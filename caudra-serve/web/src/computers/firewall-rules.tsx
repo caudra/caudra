@@ -62,6 +62,7 @@ import {
   type RuleDraft,
   type ServiceName,
 } from "@/computers/firewall"
+import { UNREACHABLE_CONSENT } from "@/computers/hub-firewall"
 import type { NodeId } from "@/lib/node"
 import { nodeFirewalls, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
@@ -314,16 +315,20 @@ export function Limits() {
   )
 }
 
-export function useAccessReview(views: FirewallView[], policy: FirewallPolicy, source: string | null, disabled: boolean) {
+/** Asks the person to allow `policy` where it gives any of `views` more access, or applies on machines the page can't
+ * reach when `unreachable`, until they change what they reviewed. */
+export function useAccessReview(views: FirewallView[], policy: FirewallPolicy, source: string | null, disabled: boolean, unreachable = false) {
   const [accepted, accept] = useState<string | null>(null)
-  const wider = views.some((view) => widens(view.policy ?? OFFLINE_POLICY, policy))
-  const review = JSON.stringify([views.map(({ id, boot, revision }) => [id, boot, revision]), source, policy])
+  const widened = views.some((view) => widens(view.policy ?? OFFLINE_POLICY, policy))
+  const wider = widened || unreachable
+  const review = JSON.stringify([views.map(({ id, boot, revision }) => [id, boot, revision]), source, policy, unreachable])
   const confirmed = accepted === review
   if (accepted !== null && (!confirmed || !wider)) accept(null)
+  const consent = [widened && (views.length === 1 ? "Allow this additional access." : `Allow this access for all ${views.length} computers.`), unreachable && UNREACHABLE_CONSENT]
   const prompt = wider && (
     <label className="flex min-h-11 shrink-0 items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 text-sm">
       <Checkbox className="mt-0.5" disabled={disabled} checked={confirmed} onCheckedChange={(checked) => accept(checked === true ? review : null)} data-testid="firewall-consent" />
-      {views.length === 1 ? "Allow this additional access." : `Allow this access for all ${views.length} computers.`}
+      {consent.filter(Boolean).join(" ")}
     </label>
   )
   return { ready: !wider || confirmed, prompt }

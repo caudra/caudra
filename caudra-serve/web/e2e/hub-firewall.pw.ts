@@ -117,6 +117,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
   test.skip(RELEASE_BUILD.test(hub.binary), "a release build runs no in-memory computers")
   const shared = `e2e-shared-${info.project.name}`
   const own = `e2e-own-${info.project.name}`
+  const away = `e2e-away-${info.project.name}`
   const follower = `e2e-fw-${info.project.name}`
   const label = `firewall box ${info.project.name}`
   const node = await nodeMachine(hub, `fw-${info.project.name}`)
@@ -273,6 +274,37 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       await expectAllDone(page, BULK_DONE.remove, 2)
       await expect(kept).toHaveCount(0)
       await expect(dropped).toHaveCount(0)
+    })
+
+    await test.step("a machine the hub can't reach shows in the review with the computers last seen using the profile", async () => {
+      await page.getByTestId("hub-profile-new").click()
+      const create = page.getByTestId("hub-profile-sheet")
+      await create.getByTestId("hub-profile-name").fill(away)
+      await allow(create, PYPI)
+      await create.locator(`[data-testid="hub-profile-machine"][data-node="${linked.id}"]`).getByRole("checkbox").click()
+      await create.getByTestId("hub-profile-save").click()
+      await expect(create.locator(`[data-testid="hub-profile-result"][data-node="${linked.id}"]`)).toHaveAttribute("data-status", "applied", { timeout: SYNC_TIMEOUT })
+      await page.keyboard.press("Escape")
+      await expect(create).toBeHidden()
+      await expect(profileRow(there, away)).toBeVisible()
+      await follow(page, linked.id, follower, away)
+      await expect(there.locator(`[data-testid="firewall-computer"][data-computer="${follower}"]`)).toBeVisible()
+      await stop(box)
+      await expect(there.getByTestId("firewalls-offline")).toBeVisible({ timeout: SYNC_TIMEOUT })
+      await hubCard(page, away).getByTestId("hub-profile-menu").click()
+      await page.getByTestId("hub-profile-edit").click()
+      const sheet = page.getByTestId("hub-profile-sheet")
+      await allow(sheet, GITHUB)
+      await expect(sheet.getByTestId("hub-profile-unreachable")).toBeVisible()
+      await expect(sheet.getByTestId("hub-profile-last-seen").filter({ hasText: follower })).toBeVisible()
+      const save = sheet.getByTestId("hub-profile-save")
+      await expect(save).toBeDisabled()
+      await sheet.getByTestId("firewall-consent").click()
+      await expectNoOverflow(page)
+      await shot(page, "unreachable", info)
+      await save.click()
+      await expect(sheet.getByTestId("hub-profile-said")).toBeVisible()
+      await expect(sheet.locator(`[data-testid="hub-profile-result"][data-node="${linked.id}"]`)).toHaveAttribute("data-status", "offline", { timeout: SYNC_TIMEOUT })
     })
   } finally {
     await stop(box)

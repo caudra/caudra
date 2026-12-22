@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { firewallPolicySchema, presetSchema, type FirewallPolicy, type FirewallProfile, type FirewallView } from "@/computers/firewall"
+import { firewallPolicySchema, followersOf, presetSchema, type FirewallCatalog, type FirewallPolicy, type FirewallProfile, type FirewallView } from "@/computers/firewall"
 import { outcomeSchema } from "@/hub-provider-accounts/api"
 import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
@@ -153,6 +153,9 @@ export const NOT_MOVABLE = "Only this machine's own profiles move to the hub."
 export const STILL_USED = "Computers still use it."
 export const HOLDER_LABELS: Record<HolderStatus, string> = { applied: "Applied", updating: "Updating", offline: "Pending (offline)", failed: "Failed", unreviewed: "Needs review" }
 export const HOLDER_TONES: Record<HolderStatus, PillTone> = { applied: "ok", updating: "busy", offline: "muted", failed: "error", unreviewed: "warn" }
+export const UNKNOWN_USAGE = "This hub doesn't know yet which of its computers use the profile."
+export const ON_RECONNECT = "When it reconnects"
+export const UNREACHABLE_CONSENT = "Apply these rules on machines this hub can't reach now, once they reconnect."
 export const REVIEW_AGAIN = "These rules give more access to computers nobody reviewed, so their machines keep the old rules for them. Review the computers below, then save."
 export const SOURCE_LABELS = { hub: "Hub", detached: "Detached from hub" } as const
 export const SOURCE_DETAILS = {
@@ -194,7 +197,37 @@ export function usedOnText(listed: Pick<ListedHubProfile, "holders">): string {
 
 /** The computers `holder` said took `profile` at its current revision, as firewall views, none while it is on its way. */
 export function holderComputers(holder: HubHolder, profile: Pick<HubProfile, "revision">): FirewallView[] {
-  if (holder.reported_revision !== profile.revision) return []
+  return holder.reported_revision === profile.revision ? reportedComputers(holder) : []
+}
+
+/** Which computers on one machine use a hub profile, and whether the page can reach the machine to say for sure. */
+export interface MachineUsage {
+  reachable: boolean
+  /** Whether the page read the machine's computers or the machine reported them, so `followers` is all of them. */
+  known: boolean
+  followers: FirewallView[]
+}
+
+/** Which computers on `holder`'s machine use hub profile `id`: as its `catalog` says, read now while `reachable` or
+ * earlier while not, else as the machine last reported. */
+export function machineUsage(id: string, holder: HubHolder, catalog: FirewallCatalog | null, reachable: boolean): MachineUsage {
+  if (catalog?.state === "ready") {
+    const mirror = mirrorOf(catalog.profiles, id)
+    return { reachable, known: true, followers: mirror ? followersOf(mirror.id, catalog.computers) : [] }
+  }
+  return { reachable: false, known: holder.reported_revision !== undefined, followers: reportedComputers(holder) }
+}
+
+export function unreachableText(machine: string): string {
+  return `${machine} isn't reachable now. It applies these rules when it reconnects.`
+}
+
+export function lastSeenOn(machine: string): string {
+  return `Computers last seen using it on ${machine}`
+}
+
+/** The computers `holder` last said took a profile, as firewall views. */
+function reportedComputers(holder: HubHolder): FirewallView[] {
   return holder.computers.map((computer) => ({
     id: computer.id,
     name: computer.name,

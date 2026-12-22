@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { policyOf, sourceOf } from "@/computers/firewall"
-import { holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
+import { policyOf, sourceOf, type FirewallCatalog } from "@/computers/firewall"
+import { holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, machineUsage, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
 import { machineRows } from "@/headless/use-hub-firewall"
 import { SELF_NODE } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
@@ -34,6 +34,28 @@ test.each([
   ["a failure it does not", { ...HOLDER, status: "failed", reason: "unknown preset" }, "Laptop couldn't apply it: unknown preset."],
 ] as const)("%s says so", (_case, holder, expected) => {
   expect(holderDetail("Laptop", holder, "failed")).toBe(expected)
+})
+
+const MIRROR_ID = 4
+const NO_COMPUTERS: HubHolder["computers"] = []
+const CATALOG: FirewallCatalog = {
+  state: "ready",
+  profiles: [{ id: MIRROR_ID, name: "Python", revision: 1, policy: PROFILE.policy, source: { kind: "hub", hub: "hub", tenure: "t", profile: PROFILE_ID } }],
+  computers: [
+    { id: "cmp_web", name: "web", boot: 1, revision: 1, profile: MIRROR_ID, policy: PROFILE.policy, status: "live", error: null },
+    { id: "cmp_own", name: "own", boot: 1, revision: 1, profile: null, policy: null, status: "live", error: null },
+  ],
+}
+
+test.each([
+  ["a machine read now", CATALOG, true, HOLDER, { reachable: true, known: true, names: ["web"] }],
+  ["a machine read before it went offline", CATALOG, false, HOLDER, { reachable: false, known: true, names: ["web"] }],
+  ["an offline machine that reported an older revision", null, false, { ...HOLDER, status: "offline", reported_revision: REVISION - 1 }, { reachable: false, known: true, names: ["dev"] }],
+  ["an offline machine that never reported", null, false, { ...HOLDER, status: "offline", reported_revision: undefined, computers: NO_COMPUTERS }, { reachable: false, known: false, names: [] }],
+  ["a machine whose read failed with nothing read", null, true, HOLDER, { reachable: false, known: true, names: ["dev"] }],
+] as const)("%s shows the computers last known to use the profile", (_case, catalog, reachable, holder, expected) => {
+  const usage = machineUsage(PROFILE_ID, holder, catalog, reachable)
+  expect({ reachable: usage.reachable, known: usage.known, names: usage.followers.map((follower) => follower.name) }).toEqual({ ...expected, names: [...expected.names] })
 })
 
 test("a hub profile counts its machines and the computers they last named", () => {

@@ -8,7 +8,6 @@ import {
   changeLines,
   CREATE_PROFILE,
   DONE,
-  followersOf,
   MAX_PROFILE_NAME,
   modeText,
   NO_CHANGES,
@@ -38,16 +37,18 @@ import {
   HUB_PROFILES,
   HUB_PROFILES_DETAIL,
   hubRefusal,
+  lastSeenOn,
   LOADING_HUB_PROFILES,
   MACHINES,
   MACHINES_DETAIL,
-  mirrorOf,
+  machineUsage,
   nameFree,
   NEW_HUB_PROFILE,
   NO_HUB_PROFILES,
   NO_MANAGED_MACHINES,
   NAME_TAKEN,
   NO_RESULTS,
+  ON_RECONNECT,
   PROFILE_GONE,
   RESULTS,
   REVIEW_AGAIN,
@@ -55,15 +56,18 @@ import {
   savedText,
   SAVING,
   THIS_HUB,
+  UNKNOWN_USAGE,
+  unreachableText,
   usedOnText,
   type HubHolder,
   type HubProfile,
   type ListedHubProfile,
+  type MachineUsage,
 } from "@/computers/hub-firewall"
 import { useHubFirewall, useHubProfileEditor, type HubProfileEditor } from "@/headless/use-hub-firewall"
 import { OUTCOME_LABELS, outcomeReason } from "@/hub-provider-accounts/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { machineLabel, nodeFirewalls, useApp, type AppState } from "@/store"
+import { machineLabel, nodeFirewalls, nodeOffline, useApp, type AppState } from "@/store"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
@@ -140,17 +144,37 @@ function HubProfileCard({ listed, edit, remove }: { listed: ListedHubProfile; ed
   )
 }
 
-/** The computers each machine runs on a copy of hub profile `id`, as each machine was last read. */
-function useHubFollowers(id: string | null, nodes: readonly NodeId[]): { node: NodeId; machine: string; followers: FirewallView[] }[] {
+/** The computers each of `holders` runs on a copy of hub profile `id`, as each machine was read, or last reported while
+ * the page can't reach it. */
+function useHubFollowers(id: string | null, holders: readonly HubHolder[]): ({ node: NodeId; machine: string } & MachineUsage)[] {
+  const nodes = holders.map((holder) => holder.node)
   const catalogs = useApp(useShallow((state) => nodes.map((node) => nodeFirewalls(state, node).catalog)))
+  const reachable = useApp(useShallow((state) => nodes.map((node) => !nodeOffline(state, node) && nodeFirewalls(state, node).error === null)))
   const machines = useApp(useShallow((state) => nodes.map((node) => holderName(state, node))))
-  return nodes.flatMap((node, at) => {
-    const catalog = catalogs[at]
-    const mirror = id !== null && catalog?.state === "ready" ? mirrorOf(catalog.profiles, id) : undefined
-    if (!mirror || catalog?.state !== "ready") return []
-    const followers = followersOf(mirror.id, catalog.computers)
-    return followers.length === 0 ? [] : [{ node, machine: machines[at] ?? node, followers }]
-  })
+  if (id === null) return []
+  return holders.map((holder, at) => ({ node: holder.node, machine: machines[at] ?? holder.node, ...machineUsage(id, holder, catalogs[at] ?? null, reachable[at] ?? false) }))
+}
+
+/** A machine the page can't reach, which takes the rules when it reconnects, with the computers last seen using them. */
+function Unreachable({ machine, known, followers }: { machine: string; known: boolean; followers: FirewallView[] }) {
+  return (
+    <section className="flex flex-col gap-2" data-testid="hub-profile-unreachable">
+      <Notice tone="warning">{known ? unreachableText(machine) : `${unreachableText(machine)} ${UNKNOWN_USAGE}`}</Notice>
+      {followers.length > 0 && (
+        <>
+          <h3 className="text-sm font-medium">{lastSeenOn(machine)}</h3>
+          <ul className="flex flex-col divide-y rounded-lg border">
+            {followers.map((follower) => (
+              <li key={follower.id} className="flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 text-sm" data-testid="hub-profile-last-seen">
+                <span className="min-w-0 flex-1 basis-40 break-all">{follower.name}</span>
+                <StatusPill size="sm" label={ON_RECONNECT} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  )
 }
 
 function Machines({ editor, disabled }: { editor: HubProfileEditor; disabled: boolean }) {
@@ -239,16 +263,17 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
   const current = editor.listed?.profile
   const gone = !creating && listing !== null && current === undefined
   const conflict = !creating && current !== undefined && current.revision !== base?.revision
-  const followers = useHubFollowers(editor.profileId, editor.listed?.holders.map((holder) => holder.node) ?? [])
+  const usage = useHubFollowers(editor.profileId, editor.listed?.holders ?? [])
+  const unreachable = usage.filter((machine) => !machine.reachable)
   const lines = base ? changeLines(base.policy, draft) : []
   const typedName = name.trim()
   const nameProblem = name === "" && creating ? null : typedName === "" || [...typedName].length > MAX_PROFILE_NAME ? PROFILE_NAME_PROBLEM : !nameFree(listing, typedName, editor.profileId) ? NAME_TAKEN : null
   const policyChanged = base === undefined || !samePolicy(base.policy, draft)
   const reviewAgain = current !== undefined && (editor.listed?.holders.some((holder) => holderStatus(holder, current) === "unreviewed") ?? false)
   const reviewing = !creating && (policyChanged || reviewAgain)
-  const reviewed = reviewing ? Object.fromEntries(followers.map((machine) => [machine.node, machine.followers.map((follower) => follower.id)])) : null
+  const reviewed = reviewing ? Object.fromEntries(usage.filter((machine) => machine.known).map((machine) => [machine.node, machine.followers.map((follower) => follower.id)])) : null
   const changed = creating || policyChanged || reviewAgain || typedName !== base?.name || editor.machinesChanged
-  const access = useAccessReview(followers.flatMap((machine) => machine.followers), draft, editor.profileId, editor.saving || conflict)
+  const access = useAccessReview(usage.flatMap((machine) => machine.followers), draft, editor.profileId, editor.saving || conflict, reviewing && unreachable.length > 0)
   const ready = access.ready && !editor.saving && !gone && !conflict && editor.assignments !== null && typedName !== "" && nameProblem === null && changed
 
   /** Takes the profile as the hub has it now as the one being edited, keeping what the person changed. */
@@ -297,7 +322,8 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
             <PolicyEditor node={SELF_NODE} policy={draft} edit={setDraft} disabled={editor.saving} offered={listing?.presets} />
             {editor.assignments === null && editor.failure === null ? <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_PROFILES}</p> : <Machines editor={editor} disabled={editor.saving} />}
             {reviewAgain && !policyChanged && <Notice tone="warning" data-testid="hub-profile-review-again">{REVIEW_AGAIN}</Notice>}
-            {reviewing && followers.map((machine) => <Followers key={machine.node} followers={machine.followers} policy={draft} title={affectedOn(machine.machine)} />)}
+            {reviewing && usage.filter((machine) => machine.reachable && machine.followers.length > 0).map((machine) => <Followers key={machine.node} followers={machine.followers} policy={draft} title={affectedOn(machine.machine)} />)}
+            {reviewing && unreachable.map((machine) => <Unreachable key={machine.node} machine={machine.machine} known={machine.known} followers={machine.followers} />)}
             {access.prompt}
             {editor.results !== null && <Results editor={editor} listed={editor.listed} />}
             <Checker node={SELF_NODE} policy={draft} />
