@@ -4,7 +4,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { bulkLabel, bulkSummary, CLEAR_SELECTION, SELECTED_PROFILES, type PowerOutcome } from "@/computers/bulk"
 import { REMOVE, sourceOf, type FirewallProfile } from "@/computers/firewall"
-import { BULK_DONE, BULK_REMOVE_DETAIL, hubRefusal, MOVE_DETAIL, MOVE_TO_HUB, moveTitle, NOT_MOVABLE, onMachine, removeTitle, STILL_USED, type ProfileBulkAction } from "@/computers/hub-firewall"
+import { BULK_DONE, BULK_REMOVE_DETAIL, hubRefusal, MOVE_DETAIL, MOVE_TO_HUB, moveRefusal, moveTitle, NOT_MOVABLE, onMachine, removeTitle, STILL_USED, type ProfileBulkAction } from "@/computers/hub-firewall"
 import type { NodeId } from "@/lib/node"
 import { machineLabel, useApp } from "@/store"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
@@ -25,7 +25,7 @@ export function ProfilesBulkBar({ chosen, grouped, clear, deselect }: { chosen: 
   const refreshHub = useApp((state) => state.refreshHubFirewall)
   const refresh = useApp((state) => state.refreshFirewalls)
   const removeProfile = useApp((state) => state.removeFirewallProfile)
-  const machines = useApp(useShallow((state) => Object.fromEntries(chosen.map((item) => [item.node, grouped ? machineLabel(state, item.node) : null]))))
+  const machines = useApp(useShallow((state) => Object.fromEntries(chosen.map((item) => [item.node, machineLabel(state, item.node) ?? item.node]))))
   const [busy, setBusy] = useState<ProfileBulkAction | null>(null)
   const [confirming, setConfirming] = useState<{ action: ProfileBulkAction; items: readonly ChosenProfile[] } | null>(null)
   const [outcomes, setOutcomes] = useState<{ action: ProfileBulkAction; items: BulkOutcome[] } | null>(null)
@@ -34,8 +34,8 @@ export function ProfilesBulkBar({ chosen, grouped, clear, deselect }: { chosen: 
     if (action === "move") {
       if (sourceOf(profile).kind !== "local") return { outcome: "skipped", reason: NOT_MOVABLE }
       try {
-        await hub.importProfile(node, profile.id, profile.revision)
-        return { outcome: "done", reason: null }
+        const refused = moveRefusal(await hub.importProfile(node, profile.id, profile.revision), machines[node] ?? node)
+        return refused === null ? { outcome: "done", reason: null } : { outcome: "failed", reason: refused }
       } catch (refused) {
         return { outcome: "failed", reason: hubRefusal(refused).message }
       }
@@ -51,7 +51,7 @@ export function ProfilesBulkBar({ chosen, grouped, clear, deselect }: { chosen: 
     const done: BulkOutcome[] = []
     for (const item of items) {
       const { outcome, reason } = await outcomeOf(action, item)
-      done.push({ key: item.key, name: onMachine(item.profile.name, machines[item.node] ?? null), outcome, label: bulkLabel(BULK_DONE[action], outcome), reason })
+      done.push({ key: item.key, name: onMachine(item.profile.name, grouped ? (machines[item.node] ?? null) : null), outcome, label: bulkLabel(BULK_DONE[action], outcome), reason })
     }
     await Promise.all([...(action === "move" ? [refreshHub()] : []), ...[...new Set(items.map((item) => item.node))].map(refresh)])
     deselect(done.filter((item) => item.outcome === "done").map((item) => item.key))

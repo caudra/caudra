@@ -27,9 +27,9 @@ mod computers {
     use std::process::ExitCode;
 
     use caudra_serve::{
-        HubProfileEdit, HubRules, Running, assign_hub_firewall, create_hub_firewall,
-        edit_hub_firewall, hub_firewall_lines, hub_firewall_profile_lines, import_hub_firewall,
-        remove_hub_firewall, review_hub_firewall,
+        HubFirewallSaid, HubProfileEdit, HubRules, Running, assign_hub_firewall,
+        create_hub_firewall, edit_hub_firewall, hub_firewall_lines, hub_firewall_profile_lines,
+        import_hub_firewall, remove_hub_firewall, review_hub_firewall,
     };
     use color_eyre::Result;
     use color_eyre::eyre::{Context, OptionExt, bail, ensure};
@@ -59,12 +59,12 @@ mod computers {
             all_nodes: Some(all_nodes),
             ..HubProfileEdit::default()
         };
-        let printed = match action {
-            HubFirewallAction::List => hub_firewall_lines(&running)?,
-            HubFirewallAction::Show { id } => hub_firewall_profile_lines(&running, &id)?,
+        let said: HubFirewallSaid = match action {
+            HubFirewallAction::List => hub_firewall_lines(&running)?.into(),
+            HubFirewallAction::Show { id } => hub_firewall_profile_lines(&running, &id)?.into(),
             HubFirewallAction::Create { name, rules, all } => {
                 let rules = rules_of(&rules)?.ok_or_eyre(RULES_REQUIRED)?;
-                create_hub_firewall(&running, &name, &rules, all)?
+                create_hub_firewall(&running, &name, &rules, all)?.into()
             }
             HubFirewallAction::Edit {
                 id,
@@ -82,25 +82,25 @@ mod computers {
                     ..HubProfileEdit::default()
                 };
                 match confirmed_save(&running, &id, edit, confirm)? {
-                    Some(saved) => saved,
+                    Some(saved) => saved.into(),
                     None => return Ok(ExitCode::FAILURE),
                 }
             }
             HubFirewallAction::Review { id, confirm } => {
                 match confirmed_save(&running, &id, HubProfileEdit::default(), confirm)? {
-                    Some(saved) => saved,
+                    Some(saved) => saved.into(),
                     None => return Ok(ExitCode::FAILURE),
                 }
             }
             HubFirewallAction::Assign { id, all: true, .. } => {
                 let edit = reach(true);
                 let review = review_hub_firewall(&running, &id, &edit)?;
-                edit_hub_firewall(&running, &id, edit, review)?
+                edit_hub_firewall(&running, &id, edit, review)?.into()
             }
             HubFirewallAction::Withdraw { id, all: true, .. } => {
                 let edit = reach(false);
                 let review = review_hub_firewall(&running, &id, &edit)?;
-                edit_hub_firewall(&running, &id, edit, review)?
+                edit_hub_firewall(&running, &id, edit, review)?.into()
             }
             HubFirewallAction::Assign { id, nodes, .. } => {
                 assign_hub_firewall(&running, &id, &nodes, true)?
@@ -108,13 +108,17 @@ mod computers {
             HubFirewallAction::Withdraw { id, nodes, .. } => {
                 assign_hub_firewall(&running, &id, &nodes, false)?
             }
-            HubFirewallAction::Remove { id } => remove_hub_firewall(&running, &id)?,
+            HubFirewallAction::Remove { id } => remove_hub_firewall(&running, &id)?.into(),
             HubFirewallAction::Import { profile } => {
                 import_hub_firewall(&running, &profile.node, &profile.name)?
             }
         };
-        println!("{printed}");
-        Ok(ExitCode::SUCCESS)
+        println!("{}", said.lines);
+        Ok(if said.refused {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        })
     }
 
     /// Saves `edit` of hub profile `id` once the computers its review lists, if any, are

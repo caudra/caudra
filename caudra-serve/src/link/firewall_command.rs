@@ -35,6 +35,8 @@ const UNREPORTED: &str =
 const NO_FOLLOWERS: &str = "no computers";
 const UNREVIEWED: &str = "held back: it gives computers nobody reviewed more access. Review them with: caudra serve firewall review";
 const RETRYING: &str = "(retrying automatically)";
+const NOT_GIVEN_BACK: &str =
+    "Its computers keep using the machine's own profile. Try giving it the hub's again with:";
 
 /// What a hub profile's rules are: a policy, or presets the hub expands, kept by name.
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +69,22 @@ impl HubProfileEdit {
     }
 }
 
+/// What a command prints, and whether a machine refused what it asked for, which fails the
+/// command.
+pub struct HubFirewallSaid {
+    pub lines: String,
+    pub refused: bool,
+}
+
+impl From<String> for HubFirewallSaid {
+    fn from(lines: String) -> Self {
+        Self {
+            lines,
+            refused: false,
+        }
+    }
+}
+
 /// What saving an edit does to computers, read with the hub's profiles at `revision`.
 pub struct HubFirewallReview {
     /// On each machine that holds the profile, the computers whose access widens or that held
@@ -87,6 +105,8 @@ struct NewProfile<'a> {
 #[derive(Deserialize)]
 struct Saved {
     profile: HubFirewallProfile,
+    #[serde(default)]
+    results: Vec<NodeResult>,
 }
 
 #[derive(Serialize)]
@@ -323,7 +343,7 @@ pub fn assign_hub_firewall(
     id: &str,
     nodes: &[String],
     give: bool,
-) -> Result<String, ServeError> {
+) -> Result<HubFirewallSaid, ServeError> {
     let client = Client::new()?;
     let read: Revision = client
         .json(
@@ -359,31 +379,28 @@ pub fn assign_hub_firewall(
         )
         .map_err(refused)?;
     let labels = labels(&client, running)?;
-    Ok(assigned
-        .results
-        .iter()
-        .map(|result| {
-            let line = format!(
-                "{}: {}",
-                machine(&result.node, &labels),
-                outcome_text(result.outcome)
-            );
-            match result.reason.as_deref().or(result.code.as_deref()) {
-                Some(said) => format!("{line}: {said}"),
-                None => line,
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
+    Ok(HubFirewallSaid {
+        lines: assigned
+            .results
+            .iter()
+            .map(|result| result_line(result, &labels))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        refused: assigned
+            .results
+            .iter()
+            .any(|result| turned_down(result.outcome)),
+    })
 }
 
 /// Moves machine `node`'s own profile `name` to the hub, which gives it back to that machine,
-/// and answers what `caudra serve firewall import` prints.
+/// and answers what `caudra serve firewall import` prints. When the machine refuses the hub's,
+/// the hub keeps the profile and the machine its own.
 pub fn import_hub_firewall(
     running: &Running,
     node: &str,
     name: &str,
-) -> Result<String, ServeError> {
+) -> Result<HubFirewallSaid, ServeError> {
     let client = Client::new()?;
     let node = node_id(node);
     let listed: NodeFirewalls = client
@@ -416,11 +433,35 @@ pub fn import_hub_firewall(
             REQUEST_TIMEOUT,
         )
         .map_err(refused)?;
-    Ok(format!(
-        "Moved {name} to the hub as {}. {KEPT_ACCESS} {}",
-        profile_line(&saved.profile),
-        saved.profile.id
-    ))
+    Ok(imported(name, &node, &saved, &labels(&client, running)?))
+}
+
+/// What moving `node`'s profile `name` to the hub prints, as the hub `saved` it.
+fn imported(
+    name: &str,
+    node: &str,
+    saved: &Saved,
+    labels: &BTreeMap<String, String>,
+) -> HubFirewallSaid {
+    let moved = format!(
+        "Moved {name} to the hub as {}.",
+        profile_line(&saved.profile)
+    );
+    let id = &saved.profile.id;
+    match saved
+        .results
+        .iter()
+        .find(|result| turned_down(result.outcome))
+    {
+        None => format!("{moved} {KEPT_ACCESS} {id}").into(),
+        Some(result) => HubFirewallSaid {
+            lines: format!(
+                "{moved}\n{}\n{NOT_GIVEN_BACK} caudra serve firewall assign {id} {node}",
+                result_line(result, labels)
+            ),
+            refused: true,
+        },
+    }
 }
 
 fn read(client: &Client, running: &Running) -> Result<HubFirewallReply, ServeError> {
@@ -549,6 +590,23 @@ fn status_text(status: HolderStatus) -> &'static str {
     }
 }
 
+fn result_line(result: &NodeResult, labels: &BTreeMap<String, String>) -> String {
+    let line = format!(
+        "{}: {}",
+        machine(&result.node, labels),
+        outcome_text(result.outcome)
+    );
+    match result.reason.as_deref().or(result.code.as_deref()) {
+        Some(said) => format!("{line}: {said}"),
+        None => line,
+    }
+}
+
+/// Whether a machine refused what the hub asked of it.
+fn turned_down(outcome: Outcome) -> bool {
+    matches!(outcome, Outcome::Refused | Outcome::Conflict)
+}
+
 fn outcome_text(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Assigned => "given",
@@ -562,16 +620,44 @@ fn outcome_text(outcome: Outcome) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use caudra_computer::firewall::Policy;
+    use caudra_storage::id::HubFirewallProfileId;
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{HubProfileEdit, HubRules};
+    use super::{HubProfileEdit, HubRules, NOT_GIVEN_BACK, Saved, imported};
 
     const PRESETS: &str = "github@1";
+    const NODE: &str = "node_laptop";
+    const PROFILE: &str = "python";
 
     #[test_case(HubProfileEdit { all_nodes: Some(true), ..HubProfileEdit::default() }, json!({ "all_nodes": true }) ; "reach_only")]
     #[test_case(HubProfileEdit { rules: Some(HubRules::Presets(PRESETS.to_owned())), ..HubProfileEdit::default() }, json!({ "presets": PRESETS }) ; "presets")]
     fn an_edit_sends_only_what_it_changes(edit: HubProfileEdit, sent: Value) {
         assert_eq!(serde_json::to_value(&edit).unwrap(), sent);
+    }
+
+    #[test_case("assigned" => (false, false) ; "given_back")]
+    #[test_case("refused" => (true, true) ; "refused")]
+    #[test_case("conflict" => (true, true) ; "held_elsewhere")]
+    fn a_move_the_machine_refuses_fails_and_says_how_to_retry(outcome: &str) -> (bool, bool) {
+        let saved: Saved = serde_json::from_value(json!({
+            "profile": {
+                "id": HubFirewallProfileId::generate(),
+                "name": PROFILE,
+                "policy": Policy::offline(),
+                "revision": 1,
+                "digest": "d",
+                "updated_ms": 1,
+            },
+            "results": [{ "node": NODE, "outcome": outcome, "reason": "busy" }],
+        }))
+        .unwrap();
+
+        let said = imported(PROFILE, NODE, &saved, &BTreeMap::new());
+
+        (said.refused, said.lines.contains(NOT_GIVEN_BACK))
     }
 }

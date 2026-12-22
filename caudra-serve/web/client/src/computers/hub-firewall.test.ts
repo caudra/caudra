@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { policyOf, sourceOf, type FirewallCatalog } from "@/computers/firewall"
-import { holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, machineUsage, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
+import { holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, machineUsage, moveRefusal, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
 import { machineRows } from "@/headless/use-hub-firewall"
 import { SELF_NODE } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
@@ -56,6 +56,15 @@ test.each([
 ] as const)("%s shows the computers last known to use the profile", (_case, catalog, reachable, holder, expected) => {
   const usage = machineUsage(PROFILE_ID, holder, catalog, reachable)
   expect({ reachable: usage.reachable, known: usage.known, names: usage.followers.map((follower) => follower.name) }).toEqual({ ...expected, names: [...expected.names] })
+})
+
+const RESOURCE = { kind: "firewall_profile", id: PROFILE_ID } as const
+
+test.each([
+  ["the machine takes it back", { node: LAPTOP, resource: RESOURCE, outcome: "assigned" }, null],
+  ["the machine refuses it", { node: LAPTOP, resource: RESOURCE, outcome: "refused" }, "Created on the hub, but couldn't assign it to Laptop. It keeps using its own profile."],
+] as const)("a move where %s says so", (_case, result, expected) => {
+  expect(moveRefusal({ results: [result] }, "Laptop")).toBe(expected)
 })
 
 test("a hub profile counts its machines and the computers they last named", () => {

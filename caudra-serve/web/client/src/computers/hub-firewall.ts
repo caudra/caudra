@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import { firewallPolicySchema, followersOf, presetSchema, type FirewallCatalog, type FirewallPolicy, type FirewallProfile, type FirewallView } from "@/computers/firewall"
 import { outcomeSchema } from "@/hub-provider-accounts/api"
+import { outcomeReason } from "@/hub-provider-accounts/text"
 import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import type { PillTone } from "@/lib/state-tone"
@@ -285,6 +286,15 @@ export function removeTitle(count: number): string {
 
 export function savedText(name: string): string {
   return `Saved ${name}.`
+}
+
+/** Why moving a profile to the hub didn't finish, from the hub's `reply`: the hub made it, but `machine` refused to take
+ * it back, so it keeps its own. `null` when the machine took it. */
+export function moveRefusal(reply: Pick<HubProfileReply, "results">, machine: string): string | null {
+  const refused = reply.results.find((result) => result.outcome === "refused" || result.outcome === "conflict")
+  if (!refused) return null
+  const why = outcomeReason(refused)
+  return `Created on the hub, but couldn't assign it to ${machine}${why ? `: ${why.replace(TRAILING_STOP, "")}` : ""}. It keeps using its own profile.`
 }
 
 export function keptText(name: string): string {
