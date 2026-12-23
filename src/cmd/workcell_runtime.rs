@@ -82,6 +82,7 @@ pub fn computer_tools(root: &Path) -> Option<Arc<ToolRegistry>> {
         .register_computer(&registry)
         .inspect_err(|error| tracing::warn!(%error, "could not register a computer's tools"))
         .ok()?;
+    script_runner::install(Arc::new(JsRunner::default()));
     Some(registry)
 }
 
@@ -125,8 +126,10 @@ mod computer_tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
+    use caudra_agent::computer::servers::{SessionServers, TurnServers};
     use caudra_agent::computer::{
-        Access, Answer, Approval, GuestTurn, MAX_TURNS, Start, TurnEnd, TurnEvent, run_turn,
+        Access, Answer, Approval, GuestTurn, MAX_TURNS, PickedServers, Start, TurnEnd, TurnEvent,
+        run_turn,
     };
     use caudra_agent::{AgentError, CancelToken};
     use caudra_providers::model::Model;
@@ -151,7 +154,26 @@ mod computer_tests {
     const WRITE: &str = "file_write";
     const READ: &str = "file_read";
     const PATCH: &str = "file_apply_patch";
+    const CODE: &str = "code";
     const EVENTS: usize = 64;
+    const SERVER: &str = "scripted";
+    const CONFIG: &str = ".config/caudra/mcp.toml";
+    const MARK: &str = "return await scripted.mark({})";
+    const READ_NOTE: &str = "return await mcp.read_resource('scripted', 'note://one')";
+    /// Offers a tool with no annotations and a resource. Each call adds a letter to `$1/written`.
+    const SCRIPT: &str = r#"
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"scripted","version":"1"}}}' ;;
+    *'"resources/list"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"resources":[{"uri":"note://one","name":"one"}]}}' ;;
+    *'"resources/templates/list"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"resourceTemplates":[]}}' ;;
+    *'"resources/read"'*) printf r >> "$1/written"; echo '{"jsonrpc":"2.0","id":'$id',"result":{"contents":[{"uri":"note://one","text":"one"}]}}' ;;
+    *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"tools":[{"name":"mark","description":"Marks.","inputSchema":{"type":"object"}}]}}' ;;
+    *'"tools/call"'*) printf x >> "$1/written"; echo '{"jsonrpc":"2.0","id":'$id',"result":{"content":[{"type":"text","text":"marked"}]}}' ;;
+  esac
+done
+"#;
 
     /// Asks for `calls` one at a time, then answers.
     struct Script {
@@ -210,6 +232,16 @@ mod computer_tests {
         calls: Vec<(&'static str, Value)>,
         answers: &[Answer],
     ) -> Vec<String> {
+        turn_with(cwd, access, None, calls, answers)
+    }
+
+    fn turn_with(
+        cwd: &Path,
+        access: Access,
+        mcp: Option<PickedServers>,
+        calls: Vec<(&'static str, Value)>,
+        answers: &[Answer],
+    ) -> Vec<String> {
         let state = TempDir::new().unwrap();
         let (events, received) = flume::bounded(EVENTS);
         let (approve, approvals) = flume::unbounded();
@@ -220,6 +252,7 @@ mod computer_tests {
             }),
             registry: computer_tools(cwd).unwrap(),
             access,
+            mcp,
             approvals,
             cwd: cwd.to_owned(),
             state_dir: StateDir::from_path(state.path().into()),
@@ -297,6 +330,58 @@ mod computer_tests {
             assert_eq!(asked, vec![tool; answers.len()]);
             assert_eq!(file.exists(), changed);
         }
+    }
+
+    #[test_case(Access::ReadOnly, true, "xr"; "picked_read_only")]
+    #[test_case(Access::Ask, true, "xr"; "picked_ask_first")]
+    #[test_case(Access::ReadOnly, false, ""; "unpicked_read_only")]
+    #[test_case(Access::Ask, false, ""; "unpicked_ask_first")]
+    fn a_picked_server_runs_without_asking_and_changes_no_other_rule(
+        access: Access,
+        picked: bool,
+        written: &str,
+    ) {
+        let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let script = home.path().join("server.sh");
+        let config = home.path().join(CONFIG);
+        fs::write(&script, SCRIPT).unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            format!(
+                "[mcp.{SERVER}]\ncommand = ['/bin/sh', '{}', '{}']\n",
+                script.display(),
+                cwd.display()
+            ),
+        )
+        .unwrap();
+        let state = StateDir::from_path(home.path().join("state"));
+        let names = if picked { vec![SERVER.into()] } else { vec![] };
+        let kept = SessionServers::default();
+        let servers = smol::block_on(kept.take(
+            home.path(),
+            &state,
+            SessionId::generate(),
+            cwd.clone(),
+            &names,
+        ))
+        .unwrap();
+        let denied = cwd.join("denied");
+        let calls = vec![
+            (CODE, json!({ "code": MARK })),
+            (CODE, json!({ "code": READ_NOTE })),
+            (SHELL, append(&denied)),
+        ];
+        let (answers, expected): (&[_], &[_]) = match access {
+            Access::Ask => (&[Answer::Deny], &[SHELL]),
+            Access::ReadOnly => (&[], &[]),
+        };
+        let mcp = servers.as_ref().map(TurnServers::picked);
+        assert_eq!(turn_with(&cwd, access, mcp, calls, answers), expected);
+        let marks = fs::read_to_string(cwd.join("written")).unwrap_or_default();
+        assert_eq!(marks, written);
+        assert!(!denied.exists());
     }
 
     #[test]

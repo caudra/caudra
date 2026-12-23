@@ -769,6 +769,7 @@ fn build_stack(
         }
     } else {
         warnings.extend(notices);
+        warnings.extend(super::provider_accounts::login_end_notice());
     }
     super::configure_native_tools(&config);
     if !cli.print {

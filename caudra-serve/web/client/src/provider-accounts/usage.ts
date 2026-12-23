@@ -6,6 +6,7 @@ const MINUTE = 60
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 const PERCENT = new Intl.NumberFormat("en", { maximumFractionDigits: 1 })
+const DAY_OF_YEAR = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" })
 const WHOLE = 100
 
 export const providerAccountStates: Record<ProviderAccount["state"], string> = { healthy: "Healthy", low: "Low", spent: "Spent", signed_out: "Signed out", hub_unreachable: "Hub unreachable" }
@@ -49,6 +50,16 @@ export function resetText(at: string | null, now = Date.now()) {
 
 export function readingAge(seconds: number | null) {
   return seconds === null ? "No quota reading" : `Read ${duration(seconds)} ago`
+}
+
+/** The day an account's login ends or ended, null while its provider has not said. */
+export function loginEndDate({ state, login_ends_at }: Pick<ProviderAccount, "state" | "login_ends_at">) {
+  if (login_ends_at === undefined) return null
+  return `Login ${state === "signed_out" ? "ended" : "ends"} ${DAY_OF_YEAR.format(Date.parse(login_ends_at))}`
+}
+
+export function loginEndText({ ended, endsAt }: { ended: boolean; endsAt: number }, now = Date.now()) {
+  return ended ? "Login ended" : `Login ends in ${duration(Math.max(0, (endsAt - now) / 1000))}`
 }
 
 /** When the page last listed a machine's accounts, which a failed read since leaves shown. */

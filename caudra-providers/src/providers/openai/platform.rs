@@ -830,7 +830,7 @@ impl Provider for OpenAi {
             let previous = self.auth_snapshot();
             self.reload_auth().await?;
             let current = self.auth_snapshot();
-            Ok(previous != current || self.auth_replacement_available(&current))
+            Ok(previous.resolved != current.resolved || self.auth_replacement_available(&current))
         })
     }
 
@@ -903,6 +903,7 @@ mod tests {
             access: TEST_ACCESS.into(),
             refresh: TEST_REFRESH.into(),
             expires: u64::MAX,
+            refresh_expires: None,
             account_id: None,
         }
     }
@@ -1289,6 +1290,7 @@ mod tests {
             access: TEST_ACCESS.into(),
             refresh: TEST_REFRESH.into(),
             expires: u64::MAX,
+            refresh_expires: None,
             account_id: None,
         });
         provider.adjust_model(&mut model);
@@ -1384,6 +1386,7 @@ mod tests {
                 access: TEST_ACCESS.into(),
                 refresh: TEST_REFRESH.into(),
                 expires: u64::MAX,
+                refresh_expires: None,
                 account_id: None,
             });
             let calls = AtomicUsize::new(0);

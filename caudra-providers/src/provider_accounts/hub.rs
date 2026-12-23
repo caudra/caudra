@@ -34,11 +34,11 @@ use crate::AgentError;
 use crate::model_data::current;
 use crate::provider::ProviderKind;
 use crate::providers::copilot::auth::{self as copilot, CopilotIdentity};
-use crate::providers::oauth::{RefreshReason, refresh_from_storage};
+use crate::providers::oauth::{RefreshReason, TokenError, refresh_from_storage};
 use crate::providers::{anthropic, openai, xai};
 use crate::providers::{custom, dynamic};
 
-type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
+type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, TokenError>;
 
 const NO_HUB: &str = "no hub lends this server";
 const ORIGIN_DOMAIN: &[u8] = b"caudra hub provider account origin\0";
@@ -653,6 +653,7 @@ fn lend_with(
     };
     Ok(Some(Lease::Access(OAuthTokens {
         refresh: String::new(),
+        refresh_expires: None,
         ..fresh
     })))
 }
@@ -727,6 +728,7 @@ mod tests {
             access: ACCESS.into(),
             refresh: REFRESH.into(),
             expires: u64::MAX,
+            refresh_expires: None,
             account_id: None,
         })
     }
@@ -858,7 +860,7 @@ mod tests {
         assert_eq!(tokens.access, ACCESS);
     }
 
-    fn counted_refresh(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentError> {
+    fn counted_refresh(tokens: &OAuthTokens) -> Result<OAuthTokens, TokenError> {
         REFRESHES.fetch_add(1, Ordering::SeqCst);
         Ok(OAuthTokens {
             access: RENEWED.into(),
@@ -899,10 +901,14 @@ mod tests {
     /// Notes each refresh in [`REFRESH_LOG`], which every process of
     /// [`separate_processes_and_the_hubs_own_session_renew_a_token_once`]
     /// appends to.
-    fn logged_refresh(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentError> {
+    fn logged_refresh(tokens: &OAuthTokens) -> Result<OAuthTokens, TokenError> {
         let log = REFRESH_LOG.get().expect("the test names its log");
-        let mut file = OpenOptions::new().create(true).append(true).open(log)?;
-        writeln!(file, "{}", process::id())?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        writeln!(file, "{}", process::id()).unwrap();
         Ok(OAuthTokens {
             access: RENEWED.into(),
             ..tokens.clone()

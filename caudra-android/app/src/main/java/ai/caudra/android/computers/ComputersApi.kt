@@ -7,6 +7,7 @@ import ai.caudra.android.network.ServerClient
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 private const val GET = "GET"
@@ -29,7 +30,7 @@ internal data class SessionTarget(val host: String, val id: String, val enrollme
     val json get() = JSONObject().put("host", host).put("id", id).put("enrollment", enrollment).put("boot", boot)
 }
 
-internal data class TurnRequest(val key: ModelKey, val access: ToolAccess, val prompt: String)
+internal data class TurnRequest(val key: ModelKey, val access: ToolAccess, val servers: Set<String>, val prompt: String)
 
 /** The hub's routes for computers and for Caudra inside them. No call is ever sent twice. */
 internal class ComputersApi(private val hub: HubCall, private val parsing: CoroutineDispatcher = Dispatchers.Default) {
@@ -75,6 +76,9 @@ internal class ComputersApi(private val hub: HubCall, private val parsing: Corou
     )
 
     suspend fun models(): List<ModelChoice> = parseChoices(send("models"))
+
+    /** The MCP servers set up in the computer. */
+    suspend fun servers(target: SessionTarget): List<String> = parseServers(send("servers", JSONObject().put("target", target.json)))
 
     suspend fun enable(node: String, computer: Computer, build: Digest) {
         val seen = requireNotNull(computer.lifecycle)
@@ -124,6 +128,7 @@ internal class ComputersApi(private val hub: HubCall, private val parsing: Corou
 
     private fun JSONObject.turn(turn: TurnRequest) =
         put("model", turn.key.model).put("account", turn.key.account).put("access", turn.access.wire).put("prompt", turn.prompt)
+            .apply { if (turn.servers.isNotEmpty()) put("servers", JSONArray(turn.servers)) }
 
     suspend fun start(target: SessionTarget, directory: String, retention: Retention, turn: TurnRequest): TurnView = session(
         "start", JSONObject().put("target", target.json).put("directory", directory).put("retention", retention.wire).turn(turn),

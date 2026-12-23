@@ -59,6 +59,8 @@ const providerAccountSchema = z.object({
   /** Saved by `caudra auth login`, so a change may make it lend only. */
   takes_lend_only: z.boolean().optional(),
   plan: z.string().nullable(),
+  /** When its login stops working, which only a new sign-in moves. `state` is `signed_out` once it has. */
+  login_ends_at: time.optional(),
   /** Percent left in the tightest window that counts, when one is known. */
   left_percent: z.number().nullable(),
   windows: z.array(windowSchema),

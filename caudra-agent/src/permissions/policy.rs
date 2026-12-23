@@ -15,7 +15,7 @@ use crate::hooks::authorization::{
     ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, is_arming, registrations_of,
 };
 use crate::session::prompt_submit::PromptSubmitHook;
-use crate::tools::native;
+use crate::tools::{CODE_TOOL_NAME, native};
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
@@ -190,6 +190,15 @@ pub(super) fn project_read_rules(project: &Path) -> Vec<PermissionRule> {
             effect: Effect::Allow,
         })
         .collect()
+}
+
+/// Lets the `code` tool run. The calls it makes are weighed on their own.
+pub(super) fn code_run_rule() -> PermissionRule {
+    PermissionRule {
+        tool: ToolKey::native(CODE_TOOL_NAME),
+        scope: None,
+        effect: Effect::Allow,
+    }
 }
 
 /// Reading the project is what the read tools are already allowed to do without

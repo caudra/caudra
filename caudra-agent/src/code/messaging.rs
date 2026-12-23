@@ -10,7 +10,7 @@ use caudra_storage::id::CommissionId;
 use futures_lite::{FutureExt, future};
 use serde_json::{Value, json};
 
-use super::module::{DurablePlan, HostModule, MemberDoc, ModuleDoc, Prepared, ToolRead};
+use super::module::{DurablePlan, HostModule, MemberDoc, ModuleDoc, Prepared, Reach, ToolRead};
 use super::names::MESSAGING_MODULE;
 use super::runner::{ErrorCode, ScriptCall, ScriptError, ScriptErrorKind};
 use super::tool_module::{no_member, tool_call};
@@ -223,6 +223,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
         "let know",
     ],
     namespace: MESSAGING_MODULE,
+    reach: Reach::Local,
     summary: "`messaging`: other agents' sessions; direct messages to an @recipient, replies, topics, broadcasts, commissions, assigned work",
     page: "messaging: this session's peers, as the peer tools reach them. Needs agent messaging and a live local main session. Each call asks and is refused exactly as its peer tool is: every call that sends, reports, or changes a commission or work asks permission and is refused in read-only mode. A profile or `disabled_tools` that turns off one peer tool turns off only the calls it backs. Answers are the objects the peer tools return.\n\
 Find peers with `sessions`, then contact one with `send`.\n\
@@ -696,7 +697,7 @@ mod tests {
         ReplLease, ReplSlot, RunRecord, ScriptErrorKind, ScriptHost, ScriptInvocation,
         ScriptOutput, ScriptReply, ScriptResume, ScriptRun, ScriptRunner, Started,
     };
-    use crate::decisions::{Flag, Withholding};
+    use crate::decisions::{Destination, Flag, Withholding};
     use crate::peers::mail::MailLink;
     use crate::peers::screening_testing::{CLEAN, FLAGGED, Reply, screening};
     use crate::peers::{PeerHost, PeerSession, RequestIdentity};
@@ -1314,7 +1315,11 @@ mod tests {
                         addressed: 1.0,
                     }]);
                     expected = flagged
-                        .notice(COMMISSION_NAME, &decisions.config().thresholds)
+                        .notice(
+                            COMMISSION_NAME,
+                            Destination::ToolCard,
+                            &decisions.config().thresholds,
+                        )
                         .into();
                 }
                 Screened::Cautioned => expected["caution"] = CONTENT_CAUTION.into(),

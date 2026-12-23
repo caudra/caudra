@@ -9,13 +9,17 @@ pub(super) mod live;
 mod tests;
 pub(super) mod turn;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use caudra_agent::computer::servers::MAX_SERVERS;
+use caudra_config::is_valid_server_name;
 use caudra_link::control::{ComputerBinding, read_json, write_json};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, NodeId, OpenHeader, Result};
 use caudra_storage::id::ComputerId;
 use futures_lite::io::AsyncWriteExt;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -41,9 +45,17 @@ pub(crate) struct ComputerTarget {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    PrepareWorkspace { directory: String },
-    History { pick: Pick },
-    Turn { start: TurnStart },
+    PrepareWorkspace {
+        directory: String,
+    },
+    /// The names of the MCP servers set up in the computer.
+    Servers,
+    History {
+        pick: Pick,
+    },
+    Turn {
+        start: TurnStart,
+    },
 }
 
 fn denied() -> LinkError {
@@ -60,7 +72,29 @@ fn valid(directory: &str) -> bool {
                 .all(|segment| !matches!(segment, "" | "." | "..")))
 }
 
+fn valid_servers(names: &[String]) -> bool {
+    names.len() <= MAX_SERVERS && names.iter().all(|name| is_valid_server_name(name))
+}
+
 impl LinkHub {
+    fn computer_permit(&self, target: &ComputerTarget) -> Result<Arc<ComputerPermit>> {
+        let permit = self
+            .pairing
+            .registry
+            .connected_computer(
+                self.own_id(),
+                target.host,
+                target.id,
+                target.enrollment,
+                now_ms(),
+            )
+            .ok_or_else(denied)?;
+        if permit.check(now_ms())?.boot != target.boot {
+            return Err(denied());
+        }
+        Ok(permit)
+    }
+
     async fn computer_work<T>(
         &self,
         service: Option<&ComputerService>,
@@ -104,19 +138,9 @@ impl LinkHub {
         target: ComputerTarget,
         directory: String,
     ) -> Result<(NodeId, Locator, bool)> {
-        let permit = self
-            .pairing
-            .registry
-            .connected_computer(
-                self.own_id(),
-                target.host,
-                target.id,
-                target.enrollment,
-                now_ms(),
-            )
-            .ok_or_else(denied)?;
+        let permit = self.computer_permit(&target)?;
         let binding = permit.check(now_ms())?;
-        if binding.boot != target.boot || !valid(&directory) {
+        if !valid(&directory) {
             return Err(denied());
         }
         let connection = permit.connection()?;
@@ -128,6 +152,25 @@ impl LinkHub {
         timeout(EXCHANGE, self.computer_work(service, &permit, operation))
             .await
             .map_err(|_| LinkError::Timeout)?
+    }
+
+    /// The MCP servers a session in the computer can pick, as the guest reports them.
+    pub(crate) async fn computer_servers(
+        &self,
+        service: Option<&ComputerService>,
+        target: ComputerTarget,
+    ) -> Result<Vec<String>> {
+        let permit = self.computer_permit(&target)?;
+        let binding = permit.check(now_ms())?;
+        let link = &permit.connection()?.link;
+        let asked = ask::<Vec<String>>(link, binding, &Request::Servers);
+        let names = timeout(EXCHANGE, self.computer_work(service, &permit, asked))
+            .await
+            .map_err(|_| LinkError::Timeout)??;
+        if !valid_servers(&names) {
+            return Err(denied());
+        }
+        Ok(names)
     }
 }
 
@@ -151,10 +194,19 @@ pub(super) async fn prepare(
     binding: &ComputerBinding,
     directory: String,
 ) -> Result<bool> {
-    let mut channel = open(link, binding, &Request::PrepareWorkspace { directory }).await?;
-    let available = read_json(&mut channel, MAX_FRAME).await?;
+    ask(link, binding, &Request::PrepareWorkspace { directory }).await
+}
+
+/// Sends a request the guest answers with one frame.
+async fn ask<T: DeserializeOwned>(
+    link: &Link,
+    binding: &ComputerBinding,
+    request: &Request,
+) -> Result<T> {
+    let mut channel = open(link, binding, request).await?;
+    let answer = read_json(&mut channel, MAX_FRAME).await?;
     channel.close().await?;
-    Ok(available)
+    Ok(answer)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -170,6 +222,7 @@ mod guest {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use caudra_agent::computer::servers::offered;
     use caudra_link::control::{read_json, write_json};
     use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, NodeId, Result};
     use caudra_storage::StateDir;
@@ -240,6 +293,10 @@ mod guest {
                     let available =
                         blocking(move || workspace(&home, &directory).is_some()).await?;
                     write_json(channel, &available, MAX_FRAME).await
+                }
+                Request::Servers => {
+                    let names = blocking(move || offered(&home)).await?;
+                    write_json(channel, &names, MAX_FRAME).await
                 }
                 Request::History { pick } => history::send(channel, state, scope, pick).await,
                 Request::Turn { .. } => Err(denied()),

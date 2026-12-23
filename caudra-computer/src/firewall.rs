@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use thiserror::Error;
 
 use address::{Target, protected};
-pub use presets::{Preset, package_mirrors, presets, unknown_preset};
+pub use presets::{Preset, presets, unknown_preset, update_access};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RULES: usize = 128;
@@ -133,6 +133,11 @@ struct Entry<'a> {
     index: usize,
     target: Target,
     rule: &'a Rule,
+}
+
+/// Whether `value` is a public host name a rule can allow, not an address or a network.
+pub fn is_host_name(value: &str) -> bool {
+    matches!(Target::parse(value), Ok(Target::Name(_)))
 }
 
 impl Policy {

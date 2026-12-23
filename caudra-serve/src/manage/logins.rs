@@ -979,6 +979,7 @@ mod tests {
                 access: OLD_ACCESS.to_owned(),
                 refresh: OLD_ACCESS.to_owned(),
                 expires: 0,
+                refresh_expires: None,
                 account_id: None,
             }),
             identity: AccountIdentity {

@@ -574,6 +574,7 @@ mod tests {
             access: LOGIN_ACCESS.into(),
             refresh: LOGIN_REFRESH.into(),
             expires: u64::MAX,
+            refresh_expires: None,
             account_id: None,
         };
         Xai {

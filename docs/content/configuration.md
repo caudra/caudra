@@ -974,7 +974,7 @@ YOLO skips permission advice, Auto screening, and permission checks for shell ef
 | `permission_advice` | `advise` | `off`, `shadow`, `advise` | Add warnings to an existing permission prompt without delaying the answer. |
 | `auto_screening` | `enforce` | `off`, `shadow`, `enforce` | Escalate an eligible Auto call to a prompt on a flag or engine failure. Only `enforce` lets Auto run scripts and other lines that cannot be checked command by command. No answer channel means denial. |
 | `shell_effect` | `advise` | `off`, `shadow`, `advise` | Warn about possible project writes during Plan review only when `shell_writes` is configured. Never establish read-only authority. |
-| `content_screening` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card. |
+| `content_screening` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Screen web and MCP output for text that tries to instruct the agent, and `code` output when text from outside could have reached the snippet. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card. |
 | `skill_suggestions` | `advise` | `off`, `shadow`, `advise` | Suggest a shortlisted skill. The agent still chooses whether to load it. |
 | `code_suggestions` | `advise` | `off`, `shadow`, `advise` | Suggest an available `code` module for the request and show one of its calls. |
 | `goal_prescreen` | `enforce` | `off`, `shadow`, `enforce` | Skip an unlikely-to-pass goal evaluation within the continuation budget and continue work. Only the normal evaluator can certify completion. |
@@ -1173,7 +1173,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `cpus` | u32 | `2` | 1 | Virtual CPUs a new computer gets when its request names none |
-| `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none |
+| `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none and its image recommends no more |
 | `disk_gib` | u32 | `16` | 1 | Size in GiB of a new computer's writable disk when its request names none. Where the file system cannot share blocks between files, each computer's disk is a full copy |
 | `max_running` | u32 | `4` | 1 | Computers that may run at once on this machine. Caudra refuses to create or start one more until another stops |
 | `max_cpus` | u32 | `64` | 1 | The most virtual CPUs a computer may have, at most 255 |

@@ -47,6 +47,10 @@ enum Action {
         target: ComputerTarget,
         directory: String,
     },
+    /// The MCP servers set up in a computer, which its sessions can use.
+    Servers {
+        target: ComputerTarget,
+    },
     Session {
         request: SessionAction,
     },
@@ -110,6 +114,9 @@ pub(crate) enum Registration {
     },
     Funding {
         view: Box<FundingView>,
+    },
+    Servers {
+        names: Vec<String>,
     },
     Session {
         view: TurnView,
@@ -326,6 +333,13 @@ pub(super) async fn apply(
             view: Box::new(view),
         });
     }
+    if let Action::Servers { target } = action {
+        let names = links
+            .computer_servers(state.computers.as_deref(), target)
+            .await
+            .map_err(unavailable)?;
+        return answer(Registration::Servers { names });
+    }
     if let Action::Session { request } = action {
         let view = links
             .computer_session(state.computers.clone(), request)
@@ -497,6 +511,7 @@ pub(super) async fn apply(
             Action::Funding { .. }
             | Action::Models
             | Action::Builds { .. }
+            | Action::Servers { .. }
             | Action::Session { .. }
             | Action::Archive { .. }
             | Action::PrepareWorkspace { .. }

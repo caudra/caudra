@@ -1146,8 +1146,9 @@ version = 14
 # Type: string.
 # shell_effect = "advise"
 
-# Screen web, MCP and `code` output for text that tries to instruct the agent.
-# `advise` adds caution to a flagged result and tightens upload/credential Auto
+# Screen web and MCP output for text that tries to instruct the agent, and
+# `code` output when text from outside could have reached the snippet. `advise`
+# adds caution to a flagged result and tightens upload/credential Auto
 # screening for the session, and the content stays available. `enforce` does
 # the same, and also withholds from the model a flagged result, or one it could
 # not screen in full, with a notice saying why. You still see the result on its
@@ -1706,7 +1707,8 @@ version = 14
 # Type: u32, at least 1.
 # cpus = 2
 
-# Memory in MiB a new computer gets when its request names none.
+# Memory in MiB a new computer gets when its request names none and its image
+# recommends no more.
 # Type: u32, at least 256.
 # memory_mib = 4096
 
