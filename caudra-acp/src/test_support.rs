@@ -732,7 +732,10 @@ impl DerefMut for Connected {
 
 pub(crate) fn pending_answer(broker: &AnswerBroker) -> PendingAnswer {
     broker.register(&EventSender::new(flume::unbounded().0, 0), |request_id| {
-        AgentEvent::AuthRequired { request_id }
+        AgentEvent::AuthRequired {
+            request_id,
+            refused: None,
+        }
     })
 }
 

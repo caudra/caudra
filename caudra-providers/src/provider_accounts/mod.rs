@@ -42,7 +42,7 @@ pub use registry::{
 pub use resolved::{CredentialSource, ProviderAccountSecret, ResolvedProviderAccount};
 pub use route::{
     Failover, ProviderAccountAlternative, ProviderAccountExhaustion, ProviderAccountSwitch,
-    ProviderAccountTier, Reroute, RerouteReason, RoutedProviderAccount, SelectionMode,
-    SwitchReason,
+    ProviderAccountTier, RefusedProviderAccount, Reroute, RerouteReason, RoutedProviderAccount,
+    SelectionMode, SwitchReason,
 };
 pub(crate) use router::RoutedProvider;

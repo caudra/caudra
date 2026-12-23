@@ -3,7 +3,7 @@ import type { ContentBlock, SessionConfigOption, SessionUpdate } from "@agentcli
 import type { AskAnswer, DeliveryNotice, RequestRefusalKind } from "@/acp/connection"
 import type { ChatPlacement } from "@/center/model"
 import type { CancelOutcome, GoalState, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
-import type { SubagentReport } from "@/acp/meta"
+import type { SignInRefusal, SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskOutput, TaskReport } from "@/acp/tasks"
 import type { StartMode } from "@/acp/wire"
@@ -28,6 +28,7 @@ export interface Failure {
   kind?: string
   /** The server's reason alone, without the message around it. */
   details?: string
+  signInRefused?: SignInRefusal
   signedOut?: boolean
 }
 
@@ -119,7 +120,7 @@ export type Inbound = Over &
     | { type: "QuestionResolved"; resolved: QuestionResolved }
     | { type: "PermissionResolved"; resolved: Omit<QuestionResolved, "status"> }
     | { type: "TurnStarted"; sessionId: string; promptId: string | null }
-    | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null }
+    | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null; signInRefused?: SignInRefusal }
     | { type: "RunSeen"; sessionId: string; runId: number }
     | { type: "RevertPending"; sessionId: string; pending: boolean }
     | { type: "GoalStateChanged"; sessionId: string; state: GoalState }

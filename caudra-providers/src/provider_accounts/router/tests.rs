@@ -13,6 +13,7 @@ use crate::provider_accounts::registry::test_support::{slot, snapshot, with_hub_
 use crate::provider_accounts::registry::{
     ProviderAccountSlot, ProviderFactory, follow_rename, register_pool,
 };
+use crate::provider_accounts::resolved::test_support::api_key_provider_account;
 use crate::provider_accounts::resolved::{CredentialSource, ProviderAccountSecret};
 use crate::provider_accounts::route::RerouteReason;
 use crate::provider_accounts::route::SelectionMode;
@@ -54,6 +55,8 @@ const RENAME_KEEPS_PROVIDER_ACCOUNT: &str =
 const HUB: &str = "hub-node-id";
 const LENT: &str = "work";
 const LENT_SLOT: &str = "work-hub";
+const KEY: &str = "sk-test";
+const KEY_VARIABLE: &str = "TEST_API_KEY";
 
 #[derive(Default)]
 struct Script {
@@ -238,6 +241,11 @@ impl Harness {
             self.router
                 .failover(error, Some(&CacheKey::task(None, key))),
         )
+    }
+
+    fn refused(&self, key: &str) -> Option<RefusedProviderAccount> {
+        self.router
+            .refused_provider_account(Some(&CacheKey::task(None, key)))
     }
 
     fn warmer(&self, key: &str) -> Option<Box<dyn CacheWarm>> {
@@ -978,6 +986,69 @@ fn an_offline_hub_moves_its_conversations_to_the_nodes_own_provider_account() {
     harness.send(OTHER_SESSION).unwrap();
 
     assert_eq!(harness.served(), vec![LENT_SLOT, PRIMARY, PRIMARY]);
+}
+
+fn refused(name: &str, hub_name: Option<&str>, renewable: bool) -> RefusedProviderAccount {
+    RefusedProviderAccount {
+        provider: SLUG.to_owned(),
+        name: name.to_owned(),
+        hub_name: hub_name.map(str::to_owned),
+        renewable,
+    }
+}
+
+#[test_case(subscription(PRIMARY), true ; "a_stored_subscription")]
+#[test_case(api_key_provider_account(SLUG, PRIMARY, KEY), false ; "a_stored_key")]
+#[test_case(ResolvedProviderAccount { source: CredentialSource::Env(KEY_VARIABLE.to_owned()), ..subscription(PRIMARY) }, false ; "an_environment_token")]
+#[test_case(ResolvedProviderAccount { source: CredentialSource::Config, ..api_key_provider_account(SLUG, PRIMARY, KEY) }, false ; "a_config_key")]
+fn a_refusal_names_the_conversations_provider_account(
+    provider_account: ResolvedProviderAccount,
+    renewable: bool,
+) {
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+    harness.state.replace_snapshot(snapshot(
+        vec![slot(provider_account, false)],
+        ProviderAccountSelection::Auto,
+    ));
+    assert_eq!(harness.refused(SESSION), None);
+    harness.send(SESSION).unwrap();
+    assert_eq!(
+        harness.refused(SESSION),
+        Some(refused(PRIMARY, None, renewable))
+    );
+}
+
+#[test]
+fn a_refusal_names_a_lent_provider_account_as_its_hub_does() {
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+    let lease = Lease::Access(OAuthTokens {
+        access: LENT.to_owned(),
+        refresh: String::new(),
+        expires: u64::MAX,
+        account_id: None,
+    });
+    harness.state.replace_snapshot(lent_first(Some(lease)));
+    harness.send(SESSION).unwrap();
+    assert_eq!(
+        harness.refused(SESSION),
+        Some(refused(LENT_SLOT, Some(LENT), true))
+    );
+}
+
+/// The turn fails with the last refusal, which is of the account the failover
+/// moved to.
+#[test]
+fn a_refusal_of_every_provider_account_names_the_last_one_refused() {
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    let unauthorized = refusal(STATUS_UNAUTHORIZED, None);
+    harness.send(SESSION).unwrap();
+    assert_eq!(harness.failover(SESSION, &unauthorized), Failover::Switched);
+    harness.send(SESSION).unwrap();
+    assert_eq!(harness.failover(SESSION, &unauthorized), Failover::STAY);
+    assert_eq!(
+        harness.refused(SESSION),
+        Some(refused(SECONDARY, None, true))
+    );
 }
 
 fn lend_only(name: &str) -> ProviderAccountSlot {

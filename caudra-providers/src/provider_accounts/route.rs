@@ -25,6 +25,18 @@ pub enum ProviderAccountTier {
     Spent,
 }
 
+/// The provider account whose sign-in a provider refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedProviderAccount {
+    pub provider: String,
+    pub name: String,
+    /// The hub's own name for a provider account it lends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_name: Option<String>,
+    /// Whether a subscription login can replace the sign-in, which no key's can.
+    pub renewable: bool,
+}
+
 /// The provider account a request went to, as the status chip shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutedProviderAccount {

@@ -127,11 +127,40 @@ export function firstPrompt(meta: unknown): string | null {
   return text(record(record(meta)?.caudra)?.firstPrompt)
 }
 
+const AUTH_REQUIRED_CODE = -32000
+
+/** The provider account whose sign-in a request was refused with. */
+export interface RefusedAccount {
+  provider: string
+  name: string
+  /** The hub's name for an account it lends. */
+  hubName?: string
+  /** Whether a subscription login can replace the sign-in, which no key's can. */
+  renewable: boolean
+}
+
+/** A turn that ended because a provider refused the sign-in. `account` is null where the server did not name it. */
+export interface SignInRefusal {
+  account: RefusedAccount | null
+}
+
+/** The sign-in refusal a JSON-RPC error reports, or undefined when it reports something else. */
+export function signInRefusal(error: { code?: unknown; data?: unknown } | null): SignInRefusal | undefined {
+  if (error?.code !== AUTH_REQUIRED_CODE) return undefined
+  const data = record(error.data)
+  const provider = text(data?.provider)
+  const name = text(data?.providerAccount)
+  if (provider === null || name === null) return { account: null }
+  const hubName = text(data?.hubProviderAccount)
+  return { account: { provider, name, renewable: data?.renewable === true, ...(hubName === null ? {} : { hubName }) } }
+}
+
 export interface TurnNotice {
   sessionId: string
   promptId: string | null
   stopReason: string | null
   error: string | null
+  signInRefused?: SignInRefusal
 }
 
 export function turnNotice(params: unknown): TurnNotice | null {
@@ -141,11 +170,13 @@ export function turnNotice(params: unknown): TurnNotice | null {
     return null
   }
   const error = notice?.error
+  const signInRefused = signInRefusal(record(error))
   return {
     sessionId,
     promptId: text(notice?.promptId),
     stopReason: text(notice?.stopReason),
     error: text(error) ?? text(record(error)?.message),
+    ...(signInRefused && { signInRefused }),
   }
 }
 

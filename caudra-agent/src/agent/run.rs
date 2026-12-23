@@ -4667,9 +4667,14 @@ impl<'h> Agent<'h> {
         };
         self.reauth_attempts += 1;
         warn!(error = %err, attempt = self.reauth_attempts, "auth error, waiting for re-authentication");
+        let refused = self
+            .provider
+            .refused_provider_account(self.cache_key.as_ref())
+            .map(Box::new);
         let rx = rx
             .request(&self.event_tx, |request_id| AgentEvent::AuthRequired {
                 request_id,
+                refused,
             })
             .await;
         enum Wake {
@@ -6910,6 +6915,7 @@ mod tests {
     };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId, StoredSession};
+    use caudra_providers::provider_accounts::RefusedProviderAccount;
     use caudra_storage::id::SessionId;
 
     const DEFAULT_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
@@ -10085,6 +10091,15 @@ mod tests {
         adjustments: AtomicUsize,
     }
 
+    fn refused_provider_account() -> RefusedProviderAccount {
+        RefusedProviderAccount {
+            provider: "anthropic".to_owned(),
+            name: "work".to_owned(),
+            hub_name: None,
+            renewable: true,
+        }
+    }
+
     struct ReauthProvider {
         state: Arc<ReauthState>,
     }
@@ -10131,6 +10146,10 @@ mod tests {
                 self.state.reloads.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
             })
+        }
+
+        fn refused_provider_account(&self, _: Option<&CacheKey>) -> Option<RefusedProviderAccount> {
+            Some(refused_provider_account())
         }
 
         fn adjust_model(&self, model: &mut Model) {
@@ -11146,11 +11165,14 @@ mod tests {
             let mut agent = agent.with_answers(Arc::clone(&broker));
             let (outcome, ()) =
                 futures_lite::future::zip(agent.wait_for_reauth(auth_error(), false), async {
-                    let AgentEvent::AuthRequired { request_id } =
-                        event_rx.recv_async().await.unwrap().event
+                    let AgentEvent::AuthRequired {
+                        request_id,
+                        refused,
+                    } = event_rx.recv_async().await.unwrap().event
                     else {
                         panic!("re-authentication publishes its request id");
                     };
+                    assert_eq!(refused.as_deref(), Some(&refused_provider_account()));
                     assert!(broker.answer(&request_id, String::new()));
                     assert!(!broker.answer(&request_id, String::new()));
                 })

@@ -38,7 +38,9 @@ The node marks borrowed accounts with `(hub)`, as in `work (hub)`. Auto chooses 
 2. Complete the provider's subscription login. xAI first asks for `Device code` or `Browser`, and GitHub Enterprise for its host.
 3. Sign in as the same account as before. If the provider reports a different one, the hub saves nothing and the dialog says so. When the provider does not name the account, the hub saves the sign-in.
 
-Running sessions use the new sign-in on their next request. API key accounts have no `Sign in again`. Use `Sign in` and enter the new key.
+A chat turn that fails because the provider refused a subscription shows the same button on its error. It signs in on the hub for an account the hub lends, and on the session's own node for any other. When Caudra cannot tell which account failed, the error links to `Open Providers`.
+
+Running sessions use the new sign-in on their next request, so send the message again. API key accounts have no `Sign in again`. Use `Sign in` and enter the new key.
 
 ### Copilot accounts
 

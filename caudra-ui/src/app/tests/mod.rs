@@ -1472,7 +1472,10 @@ fn pending_answer(app: &mut App) -> PendingAnswer {
     let broker = app.answers.get_or_insert_with(Default::default);
     broker.register(
         &caudra_agent::EventSender::new(flume::unbounded().0, app.run_id),
-        |request_id| AgentEvent::AuthRequired { request_id },
+        |request_id| AgentEvent::AuthRequired {
+            request_id,
+            refused: None,
+        },
     )
 }
 

@@ -496,7 +496,7 @@ impl Chat {
             AgentEvent::PermissionRequestResolved { request_id, .. } => {
                 return ChatEventResult::PermissionRequestResolved { request_id };
             }
-            AgentEvent::AuthRequired { request_id } => {
+            AgentEvent::AuthRequired { request_id, .. } => {
                 return ChatEventResult::AuthRequired { request_id };
             }
             AgentEvent::AuthRestored => {

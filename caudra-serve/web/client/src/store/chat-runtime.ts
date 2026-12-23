@@ -3,7 +3,7 @@ import type { StoreApi } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
 import { OPTION_UNAVAILABLE, STALE_GOAL_REVISION, type OptionOutcome } from "@/acp/controls"
-import { peerCommission } from "@/acp/meta"
+import { peerCommission, signInRefusal } from "@/acp/meta"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab, shownSessions } from "@/center/model"
@@ -107,7 +107,8 @@ export function failure(error: unknown): Failure {
   if (!(error instanceof RequestError)) return { message: message(error) }
   const kind = kindOf(error.data)
   const details = reason(error.data)
-  return { message: message(error), code: error.code, ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
+  const signInRefused = signInRefusal(error)
+  return { message: message(error), code: error.code, ...(signInRefused && { signInRefused }), ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
 }
 
 /** A one-time ticket that opens one ACP socket. */
@@ -310,7 +311,7 @@ export function createChatRuntime(
           dispatch({ type: "AskArrived", ...over, sessionId, ask })
         }),
       turnStarted: ({ sessionId, promptId }) => dispatch({ type: "TurnStarted", ...over, sessionId, promptId }),
-      turnEnded: ({ sessionId, promptId, stopReason, error }) => dispatch({ type: "TurnEnded", ...over, sessionId, promptId, stopReason, error }),
+      turnEnded: (notice) => dispatch({ type: "TurnEnded", ...over, ...notice }),
       resolved: (requestId) => dispatch({ type: "RequestResolved", ...over, requestId }),
       refused: ({ sessionId, requestId, kind, message }) => dispatch({ type: "RequestRefused", ...over, sessionId, requestId: requestId as RequestId, kind, message }),
       delivery: (notice) => dispatch({ type: "ReceivedDelivery", ...over, notice }),
