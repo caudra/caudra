@@ -32,11 +32,8 @@ const UBUNTU: &[&str] = &[
     "ports.ubuntu.com",
 ];
 const KALI: &[&str] = &["kali.download"];
-const KALI_ID: &str = "kali";
-/// Where the REA of a Kali desktop gets its updates, which its preset leaves out.
-const REA: &[&str] = &["registry.npmjs.org"];
 /// The presets that reach a system's package mirrors, each named after its `/etc/os-release` ID.
-const PACKAGE_MIRRORS: &[&str] = &["ubuntu", KALI_ID];
+const PACKAGE_MIRRORS: &[&str] = &["ubuntu", "kali"];
 static PRESETS: LazyLock<[Preset; 7]> = LazyLock::new(|| {
     [
         Preset::new("offline", "Offline", 1, Policy::offline()),
@@ -44,7 +41,7 @@ static PRESETS: LazyLock<[Preset; 7]> = LazyLock::new(|| {
         Preset::new("github", "GitHub", 1, tcp(GITHUB, &[HTTPS])),
         Preset::new("development", "Development", 1, tcp(DEVELOPMENT, &[HTTPS])),
         Preset::new("ubuntu", "Ubuntu updates", 1, tcp(UBUNTU, WEB)),
-        Preset::new(KALI_ID, "Kali updates", 1, tcp(KALI, WEB)),
+        Preset::new("kali", "Kali updates", 1, tcp(KALI, WEB)),
         Preset::new("internet", "Internet", 1, Policy::internet()),
     ]
 });
@@ -83,16 +80,19 @@ pub fn unknown_preset(selection: &str) -> Option<&str> {
     })
 }
 
-/// The policy an update of the system `/etc/os-release` names `os_id` needs.
-pub fn package_mirrors(os_id: &str) -> Option<Policy> {
-    if !PACKAGE_MIRRORS.contains(&os_id) {
-        return None;
-    }
-    let preset = presets().iter().find(|preset| preset.id == os_id)?;
-    let mut policy = preset.policy.clone();
-    if os_id == KALI_ID {
-        policy.rules.extend(tcp(REA, &[HTTPS]).rules);
-    }
+/// The policy an update needs: the package mirrors of the system `/etc/os-release` names `os_id`,
+/// if it has a package manager, and HTTPS to `hosts`.
+pub fn update_access(os_id: Option<&str>, hosts: &[String]) -> Option<Policy> {
+    let mut policy = match os_id {
+        None => Policy::restricted(Vec::new()),
+        Some(id) if PACKAGE_MIRRORS.contains(&id) => {
+            let preset = presets().iter().find(|preset| preset.id == id)?;
+            preset.policy.clone()
+        }
+        Some(_) => return None,
+    };
+    let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    policy.rules.extend(tcp(&hosts, &[HTTPS]).rules);
     Some(policy)
 }
 

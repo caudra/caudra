@@ -25,7 +25,7 @@ use super::{
 #[cfg(debug_assertions)]
 use crate::backend::Command;
 use crate::backend::{BackendError, Cancel, ExecEvent, ExecRun, ExecSpec};
-use crate::firewall::{Mode, Policy, package_mirrors};
+use crate::firewall::{Mode, Policy, update_access};
 use crate::microsandbox::node::{BuildPin, GuestTarget, NodeArchive, NodeLaunch, NodeProcess};
 
 pub(super) const SCRIPT: &str = include_str!("../../../computer-images/update-system.sh");
@@ -54,7 +54,8 @@ pub(super) const FOLLOWER_CHANGED: &str =
 const FOLLOWER_STOPPED: &str =
     "it stopped since you agreed; it gets the new version when it next starts";
 const VERSION_CHANGED: &str = "its template no longer uses the version you agreed to";
-pub(super) const UNSUPPORTED: &str = "its system uses none of apt, dnf, apk and pacman";
+pub(super) const UNSUPPORTED: &str =
+    "it has none of apt, dnf, apk and pacman, and no upgrade scripts";
 pub(super) const MIRRORS_BLOCKED: &str =
     "its firewall blocks its package mirrors. Allow them first";
 
@@ -735,7 +736,14 @@ impl Computers {
             previous + 1
         };
         let upgraded = self
-            .upgrade(target, boot, firewall.as_ref(), report, cancel)
+            .upgrade(
+                target,
+                boot,
+                firewall.as_ref(),
+                &computer.settings.capabilities.update_hosts,
+                report,
+                cancel,
+            )
             .await;
         if up {
             return Ok(match upgraded? {
@@ -763,6 +771,7 @@ impl Computers {
         target: &UpdateTarget,
         boot: u64,
         firewall: Option<&Firewall>,
+        update_hosts: &[String],
         report: Report<'_>,
         cancel: &Cancel,
     ) -> Result<Upgrade, RegistryError> {
@@ -778,8 +787,8 @@ impl Computers {
         let mirror_revision = if let Some(saved) = firewall
             && Policy::parse(&saved.policy)?.mode != Mode::Internet
         {
-            let os_id = check.lines.back().map_or("", String::as_str);
-            let Some(mirrors) = package_mirrors(os_id) else {
+            let os_id = check.lines.back().map(String::as_str);
+            let Some(mirrors) = update_access(os_id, update_hosts) else {
                 return Ok(Upgrade::Skipped(MIRRORS_BLOCKED));
             };
             self.open_mirrors(target.id, boot, saved, &mirrors).await?

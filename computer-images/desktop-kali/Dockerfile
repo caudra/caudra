@@ -5,7 +5,8 @@ LABEL ai.caudra.computer.vnc="5901" \
       ai.caudra.computer.user="kali" \
       ai.caudra.computer.title="Kali desktop" \
       ai.caudra.computer.windows="1" \
-      ai.caudra.computer.memory="2048"
+      ai.caudra.computer.memory="2048" \
+      ai.caudra.computer.update-hosts="registry.npmjs.org"
 COPY desktop-kali/mcp.toml /etc/skel/.config/caudra/mcp.toml
 RUN chmod -R u=rwX,go=rX /etc/skel/.config && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     kali-linux-headless burpsuite wireshark zaproxy ghidra chromium zsh \
@@ -46,6 +47,7 @@ RUN npm install --global --ignore-scripts --prefix /usr/local "rea-agents@$REA_V
     && rm -rf /root/.npm \
     && setpriv --reuid=kali --regid=kali --clear-groups test -r /home/kali/.config/caudra/mcp.toml \
     && rea doctor --provider ghidra
+COPY --chmod=755 upgrade.d/50-rea /etc/caudra/upgrade.d/
 ENV DISPLAY=:1 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
     GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 QT_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1
 COPY --chmod=755 desktop/start-desktop desktop/caudra-a11y /usr/local/bin/

@@ -16,9 +16,10 @@ use super::{
     CAPACITY_LOCK, FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked,
     preview, publish, request, restricted_request, user_image,
 };
-use crate::backend::Cancel;
+use crate::backend::{Cancel, ImageInfo};
+use crate::catalog::UPDATE_HOSTS_LABEL;
 use crate::fake::{CannedExec, FakeBackend};
-use crate::firewall::{Policy, package_mirrors};
+use crate::firewall::{Policy, update_access};
 use crate::microsandbox::node::NodeTransport;
 use crate::registry::update::{
     CHECK, DIRECT, FOLLOWER_CHANGED, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY,
@@ -36,8 +37,9 @@ const FAILED_EXIT: i32 = 100;
 const APT_ERROR: &str = "E: Unable to fetch some archives";
 const PROGRESS_LINE: &str = "Unpacking libc6";
 const KALI: &[u8] = b"kali\n";
-const NPM_REGISTRY: &str = "registry.npmjs.org";
-const REA_FAILED: &str = "the REA update failed";
+const UPDATE_HOST: &str = "registry.npmjs.org";
+const PACKAGE_HOST: &str = "kali.download";
+const SCRIPT_FAILED: &str = "The upgrade script 50-rea failed (exit code 1).";
 const THIRD: &str = "third";
 const FOURTH: &str = "fourth";
 const ARCHIVE: [u8; 32] = [7; 32];
@@ -656,7 +658,7 @@ fn interrupted_mirror_access_never_becomes_a_permanent_rule(restart: bool) {
         let boot = vm.lifecycle.boot;
         let binding = enroll(&fixture, &vm);
         let maintenance = owner.work_lock(id, NAME, true).await.unwrap();
-        let mirrors = package_mirrors("ubuntu").unwrap();
+        let mirrors = update_access(Some("ubuntu"), &[]).unwrap();
         let saved = owner.stored_firewall(id).await.unwrap().unwrap();
         owner
             .open_mirrors(id, boot, &saved, &mirrors)
@@ -695,7 +697,7 @@ fn restoring_mirrors_does_not_undo_an_emergency_block() {
         let vm = owner.create(online(NAME, Some(github))).await.unwrap();
         let id = vm.record.id;
         let boot = vm.lifecycle.boot;
-        let mirrors = package_mirrors("ubuntu").unwrap();
+        let mirrors = update_access(Some("ubuntu"), &[]).unwrap();
         let saved = owner.stored_firewall(id).await.unwrap().unwrap();
         let revision = owner
             .open_mirrors(id, boot, &saved, &mirrors)
@@ -751,19 +753,28 @@ fn an_offline_computer_gets_the_mirrors_of_its_system_only() {
     });
 }
 
-#[test]
-fn kali_reaches_the_npm_registry_for_its_update_only() {
+#[test_case(KALI, None, Some(&[PACKAGE_HOST]); "packages_alone")]
+#[test_case(KALI, Some(UPDATE_HOST), Some(&[PACKAGE_HOST, UPDATE_HOST]); "packages_and_scripts")]
+#[test_case(b"\n", Some(UPDATE_HOST), Some(&[UPDATE_HOST]); "scripts_without_a_package_manager")]
+#[test_case(FEDORA, Some(UPDATE_HOST), None; "packages_from_unknown_mirrors")]
+fn an_update_reaches_the_hosts_its_image_names(
+    system: &[u8],
+    label: Option<&str>,
+    reached: Option<&[&str]>,
+) {
     let fixture = Fixture::new();
-    answer(&fixture, CHECK, KALI, 0);
+    fixture.backend.add_image(
+        IMAGE,
+        ImageInfo {
+            labels: label
+                .map(|hosts| (UPDATE_HOSTS_LABEL.to_owned(), hosts.to_owned()))
+                .into_iter()
+                .collect(),
+            ..ImageInfo::default()
+        },
+    );
+    answer(&fixture, CHECK, system, 0);
     answer(&fixture, MIRRORS, PROGRESS_LINE.as_bytes(), 0);
-    let reaches_npm = |policy: &Policy| {
-        policy
-            .rules
-            .iter()
-            .any(|rule| rule.destination == NPM_REGISTRY)
-    };
-    assert!(!reaches_npm(&Policy::from_presets("kali@1").unwrap()));
-    assert!(!reaches_npm(&package_mirrors("ubuntu").unwrap()));
     block_on(async {
         let computers = fixture.open().await;
         computers
@@ -783,8 +794,31 @@ fn kali_reaches_the_npm_registry_for_its_update_only() {
         let results = computers
             .update_all(&plan.targets, &report, &Cancel::never())
             .await;
-        assert_eq!(results, [UpdateResult::Updated]);
-        assert!(reaches_npm(&during.into_inner().unwrap().unwrap()));
+        let expected = match reached {
+            Some(_) => UpdateResult::Updated,
+            None => UpdateResult::Skipped {
+                reason: MIRRORS_BLOCKED.to_owned(),
+            },
+        };
+        assert_eq!(results, [expected]);
+        let during = during.into_inner().unwrap().map(|policy| {
+            let mut hosts: Vec<String> = policy
+                .rules
+                .into_iter()
+                .map(|rule| rule.destination)
+                .collect();
+            hosts.dedup();
+            hosts
+        });
+        assert_eq!(
+            during.as_deref(),
+            reached
+                .map(|hosts| hosts
+                    .iter()
+                    .map(|host| (*host).to_owned())
+                    .collect::<Vec<_>>())
+                .as_deref()
+        );
         assert_eq!(
             fixture.backend.enforced_policy(NAME),
             Some(Policy::offline())
@@ -796,7 +830,7 @@ fn kali_reaches_the_npm_registry_for_its_update_only() {
 #[test_case(UNCHANGED_EXIT, UpdateResult::UpToDate; "unchanged")]
 fn a_warning_is_reported_beside_the_result(code: i32, expected: UpdateResult) {
     let fixture = Fixture::new();
-    let output = format!("{PROGRESS_LINE}\n{WARNING_PREFIX}{REA_FAILED}\n");
+    let output = format!("{PROGRESS_LINE}\n{WARNING_PREFIX}{SCRIPT_FAILED}\n");
     answer(&fixture, CHECK, UBUNTU, 0);
     answer(&fixture, DIRECT, output.as_bytes(), code);
     block_on(async {
@@ -819,7 +853,7 @@ fn a_warning_is_reported_beside_the_result(code: i32, expected: UpdateResult) {
             .update_all(&plan.targets, &report, &Cancel::never())
             .await;
         assert_eq!(results, [expected]);
-        assert_eq!(warnings.into_inner().unwrap(), [REA_FAILED]);
+        assert_eq!(warnings.into_inner().unwrap(), [SCRIPT_FAILED]);
     });
 }
 

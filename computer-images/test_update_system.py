@@ -32,6 +32,10 @@ class UpdateSystem(unittest.TestCase):
         self.base = Path(temp.name)
         self.etc = self.base / "etc"
         (self.etc / "apt" / "sources.list.d").mkdir(parents=True)
+        self.scripts = self.etc / "caudra" / "upgrade.d"
+        self.scripts.mkdir(parents=True)
+        for directory in (self.etc, self.scripts.parent, self.scripts):
+            directory.chmod(0o755)
         self.parts = self.base / "parts"
         self.log = self.base / "log"
         self.log.touch()
@@ -43,36 +47,33 @@ class UpdateSystem(unittest.TestCase):
             tool = tools / name
             tool.write_text(PRELUDE + body + "\n")
             tool.chmod(0o755)
-        self.rea = self.base / "local" / "bin" / "rea"
-        self.rea_version = self.base / "rea-version"
         self.path = f"{tools}:{os.environ['PATH']}"
 
-    def run_script(self, mode, os_release, newer="", fail=""):
+    def run_script(self, mode, os_release, newer="", fail="", script=SCRIPT, **changed):
         (self.etc / "os-release").write_text(os_release)
         env = {
             "PATH": self.path,
             "CAUDRA_UPDATE_ETC": str(self.etc),
             "CAUDRA_UPDATE_PARTS": str(self.parts),
-            "CAUDRA_UPDATE_REA": str(self.rea),
-            "CAUDRA_UPDATE_NPM_CACHE": str(self.base / "npm"),
-            "REA_VERSION": str(self.rea_version),
+            "CAUDRA_UPDATE_OWNER": str(os.getuid()),
             "LOG": str(self.log),
             "STATE": str(self.state),
             "NEWER": newer,
             "FAIL": fail,
+            **changed,
         }
-        return subprocess.run(["sh", "-ec", SCRIPT, "caudra-update", mode], env=env,
+        return subprocess.run(["sh", "-ec", script, "caudra-update", mode], env=env,
                               capture_output=True, text=True)
 
-    def install_rea(self, update):
-        self.rea.parent.mkdir(parents=True, exist_ok=True)
-        self.rea.write_text(PRELUDE + f"""case $1 in
-    --version) cat "$REA_VERSION" ;;
-    update) log rea update "$npm_config_prefix" "$npm_config_cache"; mkdir "$npm_config_cache"; {update} ;;
-esac
-""")
-        self.rea.chmod(0o755)
-        self.rea_version.write_text("7.1.0\n")
+    def install(self, name, body, mode=0o755):
+        script = self.scripts / name
+        script.write_text(PRELUDE + f"log {name}\n{body}\n")
+        script.chmod(mode)
+        return script
+
+    def warnings(self, result):
+        return [line.removeprefix(WARNING) for line in result.stdout.splitlines()
+                if line.startswith(WARNING)]
 
     def commands(self):
         return self.log.read_text().splitlines()
@@ -119,28 +120,84 @@ esac
         self.assertEqual(self.commands()[0], "apt-get update")
         self.assertFalse(self.parts.exists())
 
-    def test_a_rea_update_alone_is_a_change(self):
-        self.install_rea('echo 7.2.0 >"$REA_VERSION"')
-        updated = self.run_script("direct", KALI)
-        self.assertEqual(updated.returncode, 0, updated.stderr)
-        self.assertEqual(self.commands()[-1], f"rea update {self.base / 'local'} {self.base / 'npm'}")
-        self.assertFalse((self.base / "npm").exists())
-        self.assertNotIn(WARNING, updated.stdout)
-        self.assertEqual(self.run_script("direct", KALI).returncode, UNCHANGED)
-
-    def test_a_failed_rea_update_keeps_the_system_result(self):
-        self.install_rea('echo 7.2.0 >"$REA_VERSION"; rm "$0"; printf unfinished; exit 1')
+    def test_a_script_reports_whether_it_changed_anything(self):
+        self.install("rea", "exit 0")
+        changed = self.run_script("direct", KALI)
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertEqual(self.commands()[-1], "rea")
+        self.assertEqual(self.warnings(changed), [])
+        self.install("rea", f"exit {UNCHANGED}")
         unchanged = self.run_script("direct", KALI)
         self.assertEqual(unchanged.returncode, UNCHANGED, unchanged.stderr)
-        self.assertEqual(sum(line.startswith(WARNING) for line in unchanged.stdout.splitlines()), 1)
-        self.install_rea("exit 1")
+        self.assertEqual(self.warnings(unchanged), [])
+
+    def test_a_failed_script_warns_and_keeps_the_rest(self):
+        self.install("frida", "printf unfinished; exit 7")
+        self.install("rea", f"exit {UNCHANGED}")
+        unchanged = self.run_script("direct", KALI)
+        self.assertEqual(unchanged.returncode, UNCHANGED, unchanged.stderr)
+        self.assertEqual(self.commands()[-2:], ["frida", "rea"])
+        [warning] = self.warnings(unchanged)
+        self.assertIn("frida failed (exit code 7)", warning)
         upgraded = self.run_script("direct", KALI, newer="nmap 8")
         self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
 
-    def test_rea_waits_for_the_system_packages(self):
-        self.install_rea("exit 0")
+    def test_a_script_that_takes_too_long_is_stopped(self):
+        self.install("rea", "exec sleep 60")
+        script = SCRIPT.replace("script_minutes * 60", "script_minutes / 10")
+        self.assertNotEqual(script, SCRIPT)
+        result = self.run_script("direct", KALI, script=script)
+        self.assertEqual(result.returncode, UNCHANGED, result.stderr)
+        [warning] = self.warnings(result)
+        self.assertIn("rea was stopped", warning)
+
+    def test_scripts_someone_else_could_change_do_not_run(self):
+        self.install("group", "exit 0", mode=0o775)
+        self.install("world", "exit 0", mode=0o757)
+        self.install("plain", "exit 0", mode=0o644)
+        (self.scripts / "link").symlink_to(self.install("safe", "exit 0"))
+        result = self.run_script("direct", KALI)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands()[-1], "safe")
+        self.assertEqual([warning.split()[3] for warning in self.warnings(result)],
+                         ["group", "link", "plain", "world"])
+        self.log.write_text("")
+        other = self.run_script("direct", KALI, CAUDRA_UPDATE_OWNER=str(os.getuid() + 1))
+        self.assertEqual(other.returncode, UNCHANGED, other.stderr)
+        self.assertNotIn("safe", self.commands())
+        for directory in (self.etc, self.scripts.parent, self.scripts):
+            with self.subTest(directory=directory):
+                self.log.write_text("")
+                directory.chmod(0o777)
+                result = self.run_script("direct", KALI)
+                directory.chmod(0o755)
+                self.assertEqual(result.returncode, UNCHANGED, result.stderr)
+                self.assertNotIn("safe", self.commands())
+                self.assertIn(str(directory), self.warnings(result)[0])
+
+    def test_scripts_wait_for_the_system_packages(self):
+        self.install("rea", "exit 0")
         self.assertEqual(self.run_script("direct", KALI, fail="1").returncode, FAILED)
-        self.assertFalse(any(command.startswith("rea ") for command in self.commands()))
+        self.assertNotIn("rea", self.commands())
+
+    def test_scripts_update_a_system_without_a_known_package_manager(self):
+        self.install("tool", "exit 0")
+        checked = self.run_script("check", "ID=nixos\n")
+        self.assertEqual((checked.returncode, checked.stdout.strip()), (0, ""))
+        result = self.run_script("direct", "ID=nixos\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), ["tool"])
+
+    def test_image_scripts_run_in_the_images_that_install_their_tools(self):
+        root = Path(__file__).parent
+        shipped = {path.name for path in (root / "upgrade.d").iterdir()}
+        copied = set()
+        for dockerfile in root.glob("*/Dockerfile"):
+            for line in dockerfile.read_text().splitlines():
+                if line.endswith(" /etc/caudra/upgrade.d/"):
+                    self.assertTrue(line.startswith("COPY --chmod=755 "), line)
+                    copied |= {Path(name).name for name in line.split()[2:-1]}
+        self.assertEqual(copied, shipped)
 
     def test_other_package_managers(self):
         for os_release, command in [
