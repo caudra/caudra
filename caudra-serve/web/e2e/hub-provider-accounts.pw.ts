@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-provider-accounts"
 import { LEND_ONLY } from "../client/src/provider-accounts/usage"
-import { HUB_PROVIDER_ACCOUNT_WORDS, hubOwnProviderAccountsFailed, NEVER_LENT, NO_READING, sendsTo, usedBy } from "../client/src/hub-provider-accounts/text"
+import { HUB_PROVIDER_ACCOUNT_WORDS, hubOwnProviderAccountsFailed, NEVER_LENT, NO_READING, sendsTo, SIGN_IN_REFUSED, signedInAgainAs, usedBy } from "../client/src/hub-provider-accounts/text"
 import { testNodeId } from "../client/src/test/ids"
 import { openServerPage } from "./settings"
 
@@ -156,7 +156,7 @@ const linkedNode = (id: string, label: string, online: boolean) => ({
 })
 const WORK = { provider: "openai", provider_account: "key" }
 const COPILOT = { provider: "copilot", provider_account: "work" }
-const PROVIDER_NAMES: Record<string, string> = { openai: "OpenAI", copilot: "Copilot" }
+const PROVIDER_NAMES: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI", copilot: "Copilot" }
 
 /** Serves the hub's accounts page with one account, `listed` beside who holds it, and answers each Manage nodes save
  * as the hub would, keeping what each save sent. */
@@ -239,6 +239,48 @@ test("taking the last node off an account this server cannot lend keeps the resu
   await dialog.getByTestId("manage-nodes-done").click()
   await expect(card).not.toContainText(NO_READING)
   await expect(card.getByTestId("manage-nodes")).toBeFocused()
+})
+
+const SIGN_IN_FAILED = "The provider refused the account's sign-in. Sign in to it again on this server."
+const LOGINS = "/api/n/self/manage/logins"
+const CREATED = 201
+
+test("an account whose sign-in was refused is signed in to again from its card, and stays the only account", async ({ page }) => {
+  const account = { provider: "anthropic", provider_account: "work" }
+  const login = { id: "login-1", provider: account.provider, challenge: { kind: "paste", authorize_url: "https://example.invalid/authorize" } }
+  const begun: unknown[] = []
+  let signed = false
+  await serveAssignments(page, account, {
+    kind: "subscription", leasable: true,
+    get hub_reading() {
+      return signed ? { state: "read", reading: false, stale: false, observed_at_ms: Date.now(), windows: [] } : { state: "failed", reading: false, reason: SIGN_IN_FAILED, sign_in_refused: true }
+    },
+  }, new Set())
+  await page.route((url) => url.pathname === LOGINS, (route) => {
+    begun.push(route.request().postDataJSON())
+    return route.fulfill({ status: CREATED, json: { ...login, state: "pending" } })
+  })
+  await page.route((url) => url.pathname === `${LOGINS}/${login.id}/finish`, (route) => {
+    signed = true
+    return route.fulfill({ json: { ...login, state: "done", provider_account: account.provider_account } })
+  })
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  await page.getByTestId("fleet-page-providers").click()
+  const card = main.getByTestId("hub-provider-account")
+  await expect(card.getByTestId("hub-provider-account-sign-in-refused")).toHaveText(SIGN_IN_REFUSED)
+
+  await card.getByTestId("sign-in-again").click()
+  const dialog = page.getByTestId("hub-login")
+  await dialog.getByTestId("login-secret").fill("code")
+  await dialog.getByTestId("login-submit").click()
+  await expect(dialog.getByTestId("login-done")).toHaveText(signedInAgainAs(account.provider_account))
+  await dialog.getByTestId("login-close").click()
+
+  await expect(card).toHaveCount(1)
+  await expect(card.getByTestId("hub-provider-account-sign-in-refused")).toHaveCount(0)
+  await expect(card.getByTestId("sign-in-again")).toBeFocused()
+  expect(begun).toEqual([{ provider: account.provider, method: "subscription", notice_accepted: false, provider_account: account.provider_account }])
 })
 
 const SELF_PROVIDER_ACCOUNTS = "/api/n/self/manage/provider-accounts"

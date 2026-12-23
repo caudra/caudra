@@ -262,6 +262,10 @@ pub trait ScriptHost: Send + Sync {
     fn replay_safe(&self, _call: &ScriptCall) -> bool {
         false
     }
+    /// Whether what `call` answers or throws may hold text strangers wrote.
+    fn external(&self, _call: &ScriptCall) -> bool {
+        true
+    }
     /// What the run's card says it is doing; empty clears it.
     fn status(&self, _status: &str) {}
 }
@@ -406,6 +410,8 @@ pub struct ScriptOutcome {
     /// `None` when the run was cancelled.
     pub output: Option<ScriptOutput>,
     pub note: Option<ReplNote>,
+    /// Whether text strangers wrote may have reached the run, through a call or a stored value.
+    pub external: bool,
 }
 
 pub struct ScriptRun {
@@ -441,7 +447,7 @@ pub trait ScriptRunner: Send + Sync {
     fn resume(&self, _resume: ScriptResume) -> RunFuture {
         Box::pin(ready(ScriptOutcome {
             output: Some(ScriptOutput::refused(ScriptStatus::Unavailable, NO_RESUME)),
-            note: None,
+            ..ScriptOutcome::default()
         }))
     }
 

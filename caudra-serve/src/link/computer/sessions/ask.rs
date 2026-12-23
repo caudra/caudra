@@ -122,6 +122,7 @@ impl LinkHub {
             choice: Choice::Guest { model },
             retention: None,
             access,
+            servers: Vec::new(),
             prompt,
         };
         let live = match self.start_turn(service, permit, asked).await {
@@ -351,6 +352,7 @@ pub(in crate::link) mod client {
                     Refused::Mismatch => "This computer has no such session",
                     Refused::Exists
                     | Refused::Prompt
+                    | Refused::Servers
                     | Refused::Cancelled
                     | Refused::Unavailable => "The turn could not start",
                 }),

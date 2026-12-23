@@ -15,7 +15,7 @@ const storage: TokenStorage = { getItem: () => null, setItem: () => {}, removeIt
 
 function job(id: number, finished: boolean): UpdateJob {
   const target = { id: "cmp_dev", name: "dev", template: false, running: true, linked: [] }
-  return { protocol: UPDATE_PROTOCOL, job: id, finished, items: [{ target, progress: null, result: finished ? { result: "updated" } : null, restarted: [], followers: [] }], skipped: [], nodes: [] }
+  return { protocol: UPDATE_PROTOCOL, job: id, finished, logs: true, items: [{ target, progress: null, result: finished ? { result: "updated" } : null, restarted: [], followers: [] }], skipped: [], nodes: [] }
 }
 
 /** A store whose node answers each update action from `answers`, and the actions it was sent. */

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { quotaRisks, STALE_MS, type QuotaMachine } from "@/attention/quota-model"
+import { loginRisks, quotaRisks, STALE_MS, type QuotaMachine } from "@/attention/quota-model"
 import type { FleetHubProviderAccount } from "@/hub-provider-accounts/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { ProviderAccount, ProviderAccountPool } from "@/provider-accounts/api"
@@ -64,4 +64,14 @@ test("hub window filtering, lend-only, stale source and alias removal", () => {
   expect(quotaRisks([machine(SELF_NODE)], [{ ...hub, nodes: [] }], HUB, false, NOW)).toEqual([])
   expect(quotaRisks([machine(SELF_NODE), machine(A, LENT)], [hub], HUB, true, NOW)[0]).toMatchObject({ machines: [{ node: A, account: "work (hub)" }], stale: true })
   expect(quotaRisks([], [], HUB, false, NOW)).toEqual([])
+})
+
+test("only logins that end within three days are at risk, the nearest first", () => {
+  const DAY = 24 * 60 * 60_000
+  const at = (node: NodeId, endsAt: number, state: ProviderAccount["state"] = "healthy") => machine(node, { login_ends_at: ISO(endsAt), state })
+  expect(loginRisks([machine(A), at(A, NOW + 3 * DAY + 1)], NOW)).toEqual([])
+  expect(loginRisks([at(A, NOW + 3 * DAY), at(B, NOW - DAY, "signed_out")], NOW)).toMatchObject([
+    { node: B, account: "work", endsAt: NOW - DAY, ended: true },
+    { node: A, account: "work", endsAt: NOW + 3 * DAY, ended: false },
+  ])
 })

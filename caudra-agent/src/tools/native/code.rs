@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::code::module::ModuleDoc;
 use crate::code::{CODE_LANGUAGE, MODULE_DOCS, gateway};
+use crate::mcp::code::module::DOC as MCP_DOC;
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolEffect, ToolExecResult,
     ToolInvocation,
@@ -25,7 +26,11 @@ const SNIPPETS: &str = "Run JavaScript or TypeScript in an isolated runtime: com
 - Values cross as JSON. Integers above 2^53 - 1 arrive as decimal strings.
 - Variables last for one run. `store(key, value)` keeps a JSON value for later runs and `load(key)` reads it back. `reset: true` clears them.";
 const MODULES: &str = "- Modules are namespaces of async calls that reach beyond the runtime:";
-const CALLS: &str = "- A call takes its positional arguments, then one options object: `history.search(\"flaky test\", { scope: \"all\" })`. A call starts when it is made, so `await Promise.all([a(), b()])` runs calls together.";
+const CALLS: &str = "- A call takes its positional arguments, then one options object: `history.search(\"flaky test\", { scope: \"all\" })`.";
+const SERVER_CALLS: &str =
+    "- Call a server's tool with one object: `await <server>.<tool>({ ... })`.";
+const CONCURRENCY: &str =
+    " A call starts when it is made, so `await Promise.all([a(), b()])` runs calls together.";
 const HELP: &str = "- `await help()` lists the modules and what this session can reach now. Before using a module, read `help(\"<module>\")` for its calls, or `help(\"<module>.<call>\")` for one call's full reference; an MCP server's name works the same way. A call marked to read `help(...)` first throws its reference until this agent reads it.";
 const READ_FIRST_LEAD: &str = ". Before the first ";
 const READ_FIRST_JOIN: &str = " or ";
@@ -34,17 +39,22 @@ const FAILURES: &str = "- A failed call throws an `Error` and a refused one a `P
 const SANDBOX: &str = "- The runtime has the ES2022 built-ins and no Node or browser API: no filesystem, network, timers or sleep. A snippet that fails its type check never runs.";
 /// The description in reading order: each module's one-line summary, then how to load the rest.
 /// Nothing here depends on what the session connects, so the tool array stays cache-stable.
-pub static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
-    let modules = MODULE_DOCS
+pub static DESCRIPTION: LazyLock<String> = LazyLock::new(|| describe(MODULE_DOCS, CALLS));
+static MCP_DESCRIPTION: LazyLock<String> = LazyLock::new(|| describe(&[&MCP_DOC], SERVER_CALLS));
+
+fn describe(docs: &[&ModuleDoc], calls: &str) -> String {
+    let modules = docs
         .iter()
         .map(|doc| format!("  - {}{}", doc.summary, read_first_note(doc)));
     [SNIPPETS.to_owned(), MODULES.to_owned()]
         .into_iter()
         .chain(modules)
-        .chain([CALLS, HELP, FAILURES, SANDBOX].map(str::to_owned))
+        .chain([format!("{calls}{CONCURRENCY}")])
+        .chain([HELP, FAILURES, SANDBOX].map(str::to_owned))
         .collect::<Vec<_>>()
         .join("\n")
-});
+}
+
 /// `. Before the first `image.generate`, read `help("image")`.`: what a module line adds when some
 /// of its calls need their reference first, which `help("<module>")` shows in full.
 fn read_first_note(doc: &ModuleDoc) -> String {
@@ -117,23 +127,28 @@ impl Tool for CodeTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        let input = validate(&SCHEMA, input.clone())?;
-        let code = input
-            .get(CODE_FIELD)
-            .and_then(Value::as_str)
-            .filter(|code| !code.trim().is_empty())
-            .ok_or_else(|| ParseError::custom(format!("{CODE_FIELD} is required")))?
-            .to_owned();
-        let reset = input
-            .get(RESET_FIELD)
-            .and_then(Value::as_bool)
-            .unwrap_or_default();
-        let timeout = parse_timeout(input.get(TIMEOUT_FIELD))?;
-        Ok(Box::new(CodeRun {
-            code,
-            reset,
-            timeout,
-        }))
+        Ok(Box::new(CodeRun::parse(input, Reach::Session)?))
+    }
+}
+
+/// `code` for a session that reaches nothing but the MCP servers its user picked.
+pub struct McpCodeTool;
+
+impl Tool for McpCodeTool {
+    fn name(&self) -> &str {
+        CODE_TOOL_NAME
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        Cow::Borrowed(MCP_DESCRIPTION.as_str())
+    }
+
+    fn schema(&self) -> Value {
+        to_json_schema(&SCHEMA)
+    }
+
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Ok(Box::new(CodeRun::parse(input, Reach::McpServers)?))
     }
 }
 
@@ -152,10 +167,40 @@ fn parse_timeout(value: Option<&Value>) -> Result<Duration, ParseError> {
         })
 }
 
+/// The modules a run has.
+#[derive(Clone, Copy)]
+enum Reach {
+    Session,
+    McpServers,
+}
+
 struct CodeRun {
     code: String,
     reset: bool,
     timeout: Duration,
+    reach: Reach,
+}
+
+impl CodeRun {
+    fn parse(input: &Value, reach: Reach) -> Result<Self, ParseError> {
+        let input = validate(&SCHEMA, input.clone())?;
+        let code = input
+            .get(CODE_FIELD)
+            .and_then(Value::as_str)
+            .filter(|code| !code.trim().is_empty())
+            .ok_or_else(|| ParseError::custom(format!("{CODE_FIELD} is required")))?
+            .to_owned();
+        let reset = input
+            .get(RESET_FIELD)
+            .and_then(Value::as_bool)
+            .unwrap_or_default();
+        Ok(Self {
+            code,
+            reset,
+            timeout: parse_timeout(input.get(TIMEOUT_FIELD))?,
+            reach,
+        })
+    }
 }
 
 impl ToolInvocation for CodeRun {
@@ -178,7 +223,16 @@ impl ToolInvocation for CodeRun {
     /// judged on its own, and the gateway records the run once a call could change files.
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let output = gateway::run(ctx, self.code, self.reset, self.timeout).await;
+            let Self {
+                code,
+                reset,
+                timeout,
+                reach,
+            } = *self;
+            let output = match reach {
+                Reach::Session => gateway::run(ctx, code, reset, timeout).await,
+                Reach::McpServers => gateway::run_mcp(ctx, code, reset, timeout).await,
+            };
             let model_text = output.model_text();
             let told = output.told();
             let failure = output.outcome.failure();
@@ -218,6 +272,17 @@ mod tests {
         }
         let tokens = estimate_tokens(&DESCRIPTION) as usize;
         assert!(tokens <= DESCRIPTION_TOKENS, "{tokens}");
+    }
+
+    #[test]
+    fn a_session_with_only_mcp_servers_is_told_of_no_other_module() {
+        assert!(MCP_DESCRIPTION.contains(MCP_DOC.summary));
+        for doc in MODULE_DOCS {
+            if doc.namespace != MCP_DOC.namespace {
+                let call = format!("`{}", doc.namespace);
+                assert!(!MCP_DESCRIPTION.contains(&call), "{}", doc.namespace);
+            }
+        }
     }
 
     /// Every module documents both layers, and no two share a namespace. A summary is an index

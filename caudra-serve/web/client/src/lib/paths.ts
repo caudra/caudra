@@ -71,6 +71,11 @@ export function within(root: string, path: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`)
 }
 
+/** Where `path` is once `from`, the entry it is or lies under, moved to `to`. */
+export function movedPath(path: string, from: string, to: string): string {
+  return within(from, path) ? `${to}${path.slice(from.length)}` : path
+}
+
 /** Whether `path` goes through a folder whose name starts with a dot. */
 export function throughDotFolder(path: string): boolean {
   return path.split(/[\\/]/).some((name) => name.startsWith(".") && name !== "." && name !== "..")

@@ -1,4 +1,5 @@
 use std::env;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -9,7 +10,9 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use caudra_agent::computer::servers::MAX_SERVERS;
 use caudra_agent::computer::{Access as ToolAccess, TurnEnd, TurnEvent};
+use caudra_agent::tools::ToolRegistry;
 use caudra_computer::backend::ImageInfo;
 use caudra_computer::catalog::USER_LABEL;
 use caudra_computer::registry::{CreateRequest, USER_CREATOR};
@@ -63,6 +66,9 @@ const PROMPT: &str = "list the project";
 const FOLLOW_UP: &str = "now the tests";
 const ANSWER: &str = "done";
 const TOKENS: u64 = 15;
+const SERVER: &str = "scripted";
+const SERVERS: &str =
+    "[mcp.scripted]\ncommand = ['/bin/false']\n[mcp.remote]\nurl = 'https://example.com'\n";
 const WAIT: Duration = Duration::from_secs(30);
 const STREAM: &str = concat!(
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
@@ -137,7 +143,7 @@ struct Rig {
     guest: JoinHandle<Result<(), LinkError>>,
     socket: PathBuf,
     _home: TempDir,
-    _guest_home: TempDir,
+    guest_home: TempDir,
 }
 
 impl Rig {
@@ -211,7 +217,8 @@ impl Rig {
             let options = options(&session, &scope, ProcessKind::Headless).unwrap();
             let sessions = guest_root.join("sessions");
             drive(session, options, |link| {
-                serve(link, guest_root, sessions, GuestTools::none(), asks)
+                let tools = GuestTools::new(|_| Some(Arc::new(ToolRegistry::new())));
+                serve(link, guest_root, sessions, tools, asks)
             })
             .await
         });
@@ -229,7 +236,7 @@ impl Rig {
             guest,
             socket,
             _home: home,
-            _guest_home: guest_home,
+            guest_home,
         }
     }
 
@@ -295,6 +302,15 @@ impl Rig {
         directory: &str,
         retention: Option<Retention>,
     ) -> Result<TurnKey, SessionRefusal> {
+        self.start_with(directory, retention, &[]).await
+    }
+
+    async fn start_with(
+        &self,
+        directory: &str,
+        retention: Option<Retention>,
+        servers: &[&str],
+    ) -> Result<TurnKey, SessionRefusal> {
         self.ask(SessionAction::Start {
             target: self.target(),
             directory: directory.into(),
@@ -302,6 +318,7 @@ impl Rig {
             account: ACCOUNT.into(),
             retention,
             access: ToolAccess::ReadOnly,
+            servers: servers.iter().map(|name| (*name).to_owned()).collect(),
             prompt: PROMPT.into(),
         })
         .await
@@ -314,9 +331,17 @@ impl Rig {
             model: MODEL.into(),
             account: ACCOUNT.into(),
             access: ToolAccess::ReadOnly,
+            servers: Vec::new(),
             prompt: FOLLOW_UP.into(),
         })
         .await
+    }
+
+    async fn servers(&self) -> Vec<String> {
+        self.hub
+            .computer_servers(Some(&self.service), self.target())
+            .await
+            .unwrap()
     }
 
     async fn call(&self) -> Call {
@@ -554,6 +579,28 @@ async fn scenario() {
     let refused = |reason| TurnStatus::Refused { reason };
     assert_eq!(rig.finish(absent).await.0, refused(Refused::Workspace));
     assert!(!rig.authorized(absent.session));
+
+    assert!(rig.servers().await.is_empty());
+    let config = rig.guest_home.path().join(".config/caudra");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("mcp.toml"), SERVERS).unwrap();
+    assert_eq!(rig.servers().await, [SERVER]);
+    let missing = rig.start_with(".", None, &["missing"]).await.unwrap();
+    assert_eq!(rig.finish(missing).await.0, refused(Refused::Servers));
+    assert!(!rig.authorized(missing.session));
+    for servers in [vec!["not a name"], vec![SERVER; MAX_SERVERS + 1]] {
+        assert!(matches!(
+            rig.start_with(".", None, &servers).await,
+            Err(SessionRefusal::Invalid)
+        ));
+    }
+    let picked = rig.start_with(".", None, &[SERVER]).await.unwrap();
+    let call = rig.call().await;
+    assert!(call.body.to_string().contains(&format!("{SERVER} (failed")));
+    call.answer.send(()).unwrap();
+    assert_eq!(rig.finish(picked).await.0, answered());
+    rig.delete(picked.session).await.unwrap();
+
     let unknown = rig.resume(SessionId::generate()).await.unwrap();
     assert_eq!(rig.finish(unknown).await.0, refused(Refused::Mismatch));
 

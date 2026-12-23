@@ -21,6 +21,11 @@ export const BINARY_HEADER = "x-caudra-binary"
 /** The reason a merge refused with 409 gives when it stopped on conflicts. */
 export const MERGE_CONFLICTS = "conflicts"
 
+const CONFLICT = 409
+const NO_ROUTE: ReadonlySet<number> = new Set([404, 405])
+export const REPLACE_UNSUPPORTED = "Something is in the way there. Update Caudra on this machine to replace it."
+export const COPY_UNSUPPORTED = "Update Caudra on this machine to copy files."
+
 export class WorkbenchError extends Error {
   readonly status: number
   /** The refusal's JSON body, for a caller that needs more than its message. */
@@ -92,6 +97,14 @@ export function workbenchClient(id: string, options: Options) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   })
   const command = async (suffix: string, body?: unknown) => commandSchema.parse(await (await post(`git/${suffix}`, body)).json())
+  /** A server that predates copies has no route for one, which it refuses without a body, and one that
+   * predates replacing refuses it as it refuses any entry in the way. */
+  const transfer = (suffix: "rename" | "copy", from: string, to: string, replace: boolean) => post(suffix, { from, to, replace }).catch((error: unknown) => {
+    if (!(error instanceof WorkbenchError)) throw error
+    if (replace && error.status === CONFLICT) throw new WorkbenchError(error.status, REPLACE_UNSUPPORTED, error.body)
+    if (suffix === "copy" && error.body === undefined && NO_ROUTE.has(error.status)) throw new WorkbenchError(error.status, COPY_UNSUPPORTED)
+    throw error
+  })
   const originsFrom = options.originsFrom
   const hubOrigins = async (commits: string[]): Promise<CommitOrigins> => {
     if (!originsFrom || commits.length === 0) return {}
@@ -213,7 +226,10 @@ export function workbenchClient(id: string, options: Options) {
     async createFile(path: string, contents: string) {
       return hashSchema.parse(await (await post("create", { path, contents, parents: true })).json())
     },
-    async rename(from: string, to: string) { await post("rename", { from, to }) },
+    /** Moves an entry with its notes, over one already at `to` only with `replace`. */
+    async rename(from: string, to: string, replace = false) { await transfer("rename", from, to, replace) },
+    /** Copies an entry with its notes, over one already at `to` only with `replace`. */
+    async copy(from: string, to: string, replace = false) { await transfer("copy", from, to, replace) },
     /** A link that downloads the file `path` names, or the folder as a zip archive. */
     async downloadTicket(path: string) {
       return downloadTicketSchema.parse(await (await post("download-ticket", { path })).json())

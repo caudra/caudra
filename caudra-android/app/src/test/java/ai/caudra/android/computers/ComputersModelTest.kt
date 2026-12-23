@@ -13,6 +13,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,6 +24,7 @@ import org.junit.Test
 
 private const val HUB = "hub"
 private const val LINKED = "linked"
+private const val SERVER = "rea"
 private const val QUOTA = """{"maximum":{"tokens":10,"cost_micros":20},"attempts":3,"concurrent":1}"""
 private const val ACCESS = """{"initiation":"hub","retention":"hub","models":[{"model":"m","account":"a","output_cap":8}],"daily":$QUOTA,"parent":$QUOTA}"""
 private const val NO_COMPUTERS_HERE = """{"error":"this server runs no computers","reason":"unavailable"}"""
@@ -293,6 +295,76 @@ class ComputersModelTest {
         assertFalse(control.sessions.isAnswering("s1"))
         assertEquals(1, hub.names.count { it == "session/watch" })
         assertTrue(hub.sent.first { it.name == "session/watch" }.seconds!! > 25)
+    }
+
+    private fun TestScope.start(control: ComputerControl, servers: Set<String>) {
+        val access = control.funding!!.access!!
+        control.sessions.compose(access)
+        val form = control.sessions.draft!!
+        form.prompt = "go"
+        form.servers = servers
+        control.sessions.start(control.target!!, access, form)
+        runCurrent()
+    }
+
+    private fun TestScope.resume(control: ComputerControl) {
+        val open = control.sessions.opened!!
+        open.form.prompt = "more"
+        control.sessions.resume(control.target!!, control.funding!!.access!!, open)
+        runCurrent()
+    }
+
+    private fun servers(action: String): List<JSONArray?> =
+        hub.sent.filter { it.name == "session/$action" }.map { it.body!!.getJSONObject("request").optJSONArray("servers") }
+
+    @Test fun pickedServersStayWithTheirSessionThroughLaterTurnsAndClosing() = runTest {
+        hub.connected()
+        hub.answers["session/start"] = { hub.turn(1, "end_turn") }
+        hub.answers["session/continue"] = { hub.turn(2, "end_turn", started = 2) }
+        val model = model()
+        runCurrent()
+        val computer = model.listing(SELF_NODE).computers!!.single()
+        model.open(SELF_NODE, computer)
+        runCurrent()
+        model.show(Page.NewSession)
+        start(model.control!!, setOf(SERVER))
+        assertEquals("s1", model.route?.session)
+        repeat(2) { resume(model.control!!) }
+        model.close()
+        model.open(SELF_NODE, computer)
+        model.show(Page.Session, "s1")
+        runCurrent()
+        resume(model.control!!)
+        assertEquals(listOf("""["$SERVER"]"""), servers("start").map { it.toString() })
+        assertEquals(List(3) { """["$SERVER"]""" }, servers("continue").map { it.toString() })
+        model.show(Page.Session, "s2")
+        assertEquals(emptySet<String>(), model.control!!.sessions.opened!!.form.servers)
+    }
+
+    @Test fun aTurnWithoutServersNamesNone() = runTest {
+        hub.connected()
+        hub.answers["session/start"] = { hub.turn(1, "end_turn") }
+        start(opened(), emptySet())
+        assertEquals(listOf(null), servers("start"))
+    }
+
+    @Test fun serversAreReadFromAConnectedComputerAndAFailureOffersNone() = runTest {
+        hub.connected()
+        val control = opened()
+        hub.answers["servers"] = { """{"hub":"$HUB","state":"servers","names":["$SERVER"]}""" }
+        control.readServers()
+        assertEquals(listOf(SERVER), control.servers)
+        val asked = hub.sent.single { it.name == "servers" }.body!!
+        assertEquals(1, asked.getInt("protocol"))
+        assertEquals(listOf(HUB, "c1", "4", "1"), listOf("host", "id", "enrollment", "boot").map { asked.getJSONObject("target").get(it).toString() })
+        hub.answers["servers"] = { throw ServerError(503, """{"error":"unreachable","reason":"offline"}""") }
+        control.readServers()
+        assertEquals(emptyList<String>(), control.servers)
+    }
+
+    @Test fun aComputerThatIsNotConnectedIsNotAskedForServers() = runTest {
+        opened().readServers()
+        assertFalse("servers" in hub.names)
     }
 
     @Test fun openingASessionThatAnswersFollowsItEvenAfterAnEarlierTurnEndedHere() = runTest {

@@ -1082,6 +1082,7 @@ mod tests {
                 access: "old".into(),
                 refresh: "r1".into(),
                 expires: 0,
+                refresh_expires: None,
                 account_id: None,
             }),
             client_id: CLIENT_ID.into(),

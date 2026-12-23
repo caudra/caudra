@@ -161,7 +161,6 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
   const id = useId()
   const images = useApp((state) => nodeComputers(state, node).images)
   const network = useApp((state) => nodeComputers(state, node).runtime?.default_network)
-  const defaultMemory = useApp((state) => nodeComputers(state, node).runtime?.default_memory_mib)
   const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
   const readImages = useApp((state) => state.readComputerImages)
   const create = useApp((state) => state.createComputer)
@@ -272,7 +271,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
           {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
           {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
         </div>
-        <MemoryNotice recommendedMib={recommended} memoryMib={sizes.memory === undefined ? defaultMemory : sizes.memory} />
+        <MemoryNotice recommendedMib={recommended} memoryMib={sizes.memory} />
         {restricts && <RestrictAdminField checked={restricted} change={setRestricted} disabled={busy} testId="computer-create-restrict-admin" />}
         {editor}
         <p className="text-xs text-muted-foreground" data-testid="computer-create-summary">

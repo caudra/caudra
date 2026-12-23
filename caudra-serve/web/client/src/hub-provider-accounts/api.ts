@@ -6,7 +6,8 @@ import { MODEL_CLASSES, type ModelClass } from "@/models/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const JSON_TYPE = "application/json"
-export const LOGINS_PATH = `${nodePrefix(SELF_NODE)}/manage/logins`
+export const loginsPath = (node: NodeId = SELF_NODE) => `${nodePrefix(node)}/manage/logins`
+export const LOGINS_PATH = loginsPath()
 const NOTICE_STATUS = 409
 export const FLEET_HUB_PROVIDER_ACCOUNTS_PATH = "/api/hub-provider-accounts"
 export const FLEET_REFRESH_PATH = "/api/hub-provider-accounts/refresh"
@@ -17,9 +18,10 @@ export const HUB_ASSIGNMENTS_PATH = "/api/hub-assignments"
 
 export const hubProviderAccountsPath = (node: NodeId) => `/api/nodes/${node}/hub-provider-accounts`
 export const hubModelsPath = (node: NodeId) => `/api/nodes/${node}/hub-models`
-export const LOGIN_CHOICES_PATH = `${LOGINS_PATH}/choices`
-export const loginPath = (id: string) => `${LOGINS_PATH}/${id}`
-export const loginFinishPath = (id: string) => `${loginPath(id)}/finish`
+export const loginChoicesPath = (node?: NodeId) => `${loginsPath(node)}/choices`
+export const LOGIN_CHOICES_PATH = loginChoicesPath()
+export const loginPath = (id: string, node?: NodeId) => `${loginsPath(node)}/${id}`
+export const loginFinishPath = (id: string, node?: NodeId) => `${loginPath(id, node)}/finish`
 
 /** `keyless`: one of the hub's custom providers that takes no key, which a node uses with no lease. */
 const kindSchema = z.enum(["subscription", "api_key", "keyless"])
@@ -52,7 +54,13 @@ const hubReadingSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("not_read"), reading: z.boolean() }),
   z.object({ state: z.literal("read"), reading: z.boolean(), observed_at_ms: z.number(), stale: z.boolean(), windows: z.array(windowSchema), notes: z.array(noteSchema).optional() }),
   z.object({ state: z.literal("unsupported"), reading: z.boolean() }),
-  z.object({ state: z.literal("failed"), reading: z.boolean(), reason: z.string() }),
+  z.object({
+    state: z.literal("failed"),
+    reading: z.boolean(),
+    reason: z.string(),
+    /** Signing in to the account again is what mends it. Absent on a hub older than signing in again from its page. */
+    sign_in_refused: z.boolean().optional(),
+  }),
 ])
 
 const listedSchema = z.object({
@@ -265,6 +273,20 @@ export interface Assignment {
   provider_account: string
   keyless?: true
 }
+/** A saved account to sign in to again, on the machine that stores it. */
+export interface StoredAccount {
+  node: NodeId
+  provider: string
+  account: string
+}
+export interface LoginOptions {
+  /** The GitHub Enterprise host a `copilot-enterprise` login signs in at. */
+  host?: string
+  /** The machine that signs in and saves the account, the hub's own by default. */
+  node?: NodeId
+  /** The saved account the login replaces, instead of adding one. */
+  account?: string
+}
 export type LoginAnswer = { pasted: string } | { api_key: string }
 export type RefusedProvider = z.infer<typeof refusedSchema>
 export type FleetHubEndpoint = z.infer<typeof fleetModelsReplySchema>["endpoints"][number]
@@ -306,12 +328,11 @@ export interface HubProviderAccountsClient {
   read: (node: NodeId, signal?: AbortSignal) => Promise<HubProviderAccountsReply>
   /** Replaces the accounts `node` may use, while the hub's list is still at `revision`. */
   write: (node: NodeId, revision: string, assigned: Assignment[]) => Promise<HubProviderAccountsReply>
-  choices: (signal?: AbortSignal) => Promise<LoginChoice[]>
-  /** `host` is the GitHub Enterprise host a `copilot-enterprise` login signs in at. */
-  begin: (provider: string, method: LoginMethod, noticeAccepted: boolean, host?: string) => Promise<Login>
-  login: (id: string) => Promise<Login>
-  finish: (id: string, answer: LoginAnswer) => Promise<Login>
-  cancel: (id: string) => Promise<void>
+  choices: (signal?: AbortSignal, node?: NodeId) => Promise<LoginChoice[]>
+  begin: (provider: string, method: LoginMethod, noticeAccepted: boolean, options?: LoginOptions) => Promise<Login>
+  login: (id: string, node?: NodeId) => Promise<Login>
+  finish: (id: string, answer: LoginAnswer, node?: NodeId) => Promise<Login>
+  cancel: (id: string, node?: NodeId) => Promise<void>
   /** Saves a custom provider in the hub's providers.toml and answers its slug. */
   addProvider: (provider: NewProvider) => Promise<string>
   fleetModels: (signal?: AbortSignal) => Promise<FleetHubEndpoint[]>
@@ -340,11 +361,12 @@ export function hubProviderAccountsClient(fetch: Fetch, storage: TokenStorage): 
     assignments: async (signal) => assignmentsReplySchema.parse(await (await send(HUB_ASSIGNMENTS_PATH, { signal })).json()),
     changeAssignments: async (revision, changes) =>
       assignmentsReplySchema.parse(await (await send(HUB_ASSIGNMENTS_PATH, { method: "POST", headers: { "Content-Type": JSON_TYPE, "If-Match": `"${revision}"` }, body: JSON.stringify({ changes }) })).json()),
-    choices: async (signal) => loginChoicesSchema.parse(await (await send(LOGIN_CHOICES_PATH, { signal })).json()).providers,
-    begin: async (provider, method, noticeAccepted, host) => loginSchema.parse(await (await post(LOGINS_PATH, { provider, method, notice_accepted: noticeAccepted, ...(host === undefined ? {} : { host }) })).json()),
-    login: async (id) => loginSchema.parse(await (await send(loginPath(id))).json()),
-    finish: async (id, answer) => loginSchema.parse(await (await post(loginFinishPath(id), answer)).json()),
-    cancel: async (id) => { await send(loginPath(id), { method: "DELETE" }) },
+    choices: async (signal, node) => loginChoicesSchema.parse(await (await send(loginChoicesPath(node), { signal })).json()).providers,
+    begin: async (provider, method, noticeAccepted, { host, node, account } = {}) =>
+      loginSchema.parse(await (await post(loginsPath(node), { provider, method, notice_accepted: noticeAccepted, host, provider_account: account })).json()),
+    login: async (id, node) => loginSchema.parse(await (await send(loginPath(id, node))).json()),
+    finish: async (id, answer, node) => loginSchema.parse(await (await post(loginFinishPath(id, node), answer)).json()),
+    cancel: async (id, node) => { await send(loginPath(id, node), { method: "DELETE" }) },
     addProvider: async (provider) => addedSchema.parse(await (await post(HUB_PROVIDERS_PATH, provider)).json()).provider,
   }
 }

@@ -60,6 +60,7 @@ use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::launches::Jobs;
 use super::streams::Streams;
+use super::update_log::UpdateLogs;
 use super::updates::Updates;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
@@ -112,8 +113,6 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 pub(crate) struct RuntimeStatus {
     pub installed: bool,
     pub default_network: ComputerNetwork,
-    /// The memory a new computer gets when its create names none.
-    pub default_memory_mib: u32,
     /// What a consent downloads, while the kernel is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<String>,
@@ -315,6 +314,7 @@ pub(crate) struct ComputerService {
     codrives: CoDrives,
     pub(super) jobs: Jobs,
     pub(super) updates: Updates,
+    pub(super) update_logs: UpdateLogs,
     pub(crate) hub: OnceLock<Weak<AppState>>,
     names: Mutex<SessionNames>,
 }
@@ -351,6 +351,7 @@ impl ComputerService {
         #[cfg(not(debug_assertions))]
         let desktops = Desktops::rfb();
         Self {
+            update_logs: UpdateLogs::new(state_dir.clone()),
             state_dir,
             config,
             changes,
@@ -857,7 +858,6 @@ impl ComputerService {
         Ok(RuntimeStatus {
             installed: false,
             default_network: self.config.network,
-            default_memory_mib: self.config.memory_mib,
             download: Some(url),
             install: started,
             failed: self.failed(),
@@ -1147,7 +1147,6 @@ impl ComputerService {
         RuntimeStatus {
             installed: download.is_none(),
             default_network: self.config.network,
-            default_memory_mib: self.config.memory_mib,
             download,
             install: self.install.borrow().clone(),
             failed: self.failed(),

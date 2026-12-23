@@ -266,6 +266,8 @@ function Sessions({ node, host, computer, target, access, quiet }: { node: NodeI
   const control = useComputerTurn(host, computer.id)
   const [open, setOpen] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
+  const picks = useApp((state) => state.computerServerPicks)
+  const pick = useApp((state) => state.pickComputerServers)
   const ready = target !== null && access !== null
   const place = placeText(computer.name, machine)
   const { attach } = control
@@ -284,13 +286,15 @@ function Sessions({ node, host, computer, target, access, quiet }: { node: NodeI
         entry={sessions?.find((entry) => entry.session === open) ?? null}
         target={target}
         access={access}
+        servers={picks[open] ?? []}
+        chooseServers={(servers) => pick(open, servers)}
         control={control.turn?.session === open ? control : { ...control, turn: null, past: [], error: null }}
         back={() => { setOpen(null); refresh() }}
         place={place}
       />
     )
   if (creating && target && access)
-    return <NewSession target={target} access={access} control={control} place={place} close={() => setCreating(false)} started={(session) => { setCreating(false); setOpen(session); refresh() }} />
+    return <NewSession target={target} access={access} control={control} place={place} close={() => setCreating(false)} started={(session, servers) => { pick(session, servers); setCreating(false); setOpen(session); refresh() }} />
   const unlisted = answering.filter((session) => !sessions?.some((entry) => entry.session === session))
   const empty = sessions !== null && sessions.length === 0 && unlisted.length === 0
   if (quiet && (empty || sessions === null)) return null
@@ -329,13 +333,14 @@ function Sessions({ node, host, computer, target, access, quiet }: { node: NodeI
   )
 }
 
-function NewSession({ target, access, control, place, close, started }: { target: SessionTarget; access: ModelAccess; control: TurnControl; place: string; close: () => void; started: (session: string) => void }) {
+function NewSession({ target, access, control, place, close, started }: { target: SessionTarget; access: ModelAccess; control: TurnControl; place: string; close: () => void; started: (session: string, servers: string[]) => void }) {
   const api = useApp((state) => state.computerNodeApi)
   const id = useId()
   const [folder, setFolder] = useState("")
   const [prompt, setPrompt] = useState("")
   const [model, setModel] = useState(() => (access.models[0] ? choiceKey(access.models[0]) : ""))
   const [tools, setTools] = useState<SessionAccess>("read_only")
+  const [servers, setServers] = useState<string[]>([])
   const [retention, setRetention] = useState<Retention>(access.retention)
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ComputerRefusal | null>(null)
@@ -348,9 +353,9 @@ function NewSession({ target, access, control, place, close, started }: { target
     setBusy(true)
     setRefusal(null)
     try {
-      const view = await api.start(target, { directory, model: selection.model, account: selection.account, retention, access: tools, prompt })
+      const view = await api.start(target, { directory, model: selection.model, account: selection.account, retention, access: tools, servers, prompt })
       control.follow(view, prompt)
-      started(view.turn.session)
+      started(view.turn.session, servers)
     } catch (error) {
       setRefusal(computerRefusal(error))
       setBusy(false)
@@ -368,7 +373,7 @@ function NewSession({ target, access, control, place, close, started }: { target
       <Field id={`${id}-folder`} label={FOLDER} hint={FOLDER_HINT} problem={directory === null ? FOLDER_INVALID : null}>
         <Input id={`${id}-folder`} value={folder} disabled={busy} aria-invalid={directory === null} aria-describedby={`${id}-folder-hint`} onChange={(event) => setFolder(event.target.value)} data-testid="computer-session-folder" />
       </Field>
-      <TurnOptions access={access} model={selection ? choiceKey(selection) : ""} chooseModel={setModel} tools={tools} chooseTools={setTools} disabled={busy} />
+      <TurnOptions target={target} access={access} model={selection ? choiceKey(selection) : ""} chooseModel={setModel} tools={tools} chooseTools={setTools} servers={servers} chooseServers={setServers} disabled={busy} />
       <RetentionCards value={retention} choose={setRetention} disabled={busy} />
       <Refusal refusal={refusal} data-testid="computer-session-refused" />
       <div className="flex flex-wrap gap-2">

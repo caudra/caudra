@@ -1343,7 +1343,7 @@ impl Provider for Anthropic {
             let previous = self.auth_snapshot();
             self.reload_auth().await?;
             let current = self.auth_snapshot();
-            Ok(previous != current || self.auth_replacement_available(&current))
+            Ok(previous.resolved != current.resolved || self.auth_replacement_available(&current))
         })
     }
 
@@ -1680,6 +1680,7 @@ mod tests {
                 access: CREDENTIAL.into(),
                 refresh: REFRESH_TOKEN.into(),
                 expires: 0,
+                refresh_expires: None,
                 account_id: None,
             }),
             ..crate::provider_accounts::resolved::test_support::api_key_provider_account(
@@ -1781,6 +1782,7 @@ mod tests {
             access: CREDENTIAL.into(),
             refresh: REFRESH_TOKEN.into(),
             expires: u64::MAX,
+            refresh_expires: None,
             account_id: None,
         })
     }

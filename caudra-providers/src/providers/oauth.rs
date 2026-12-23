@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_storage::StateDir;
-use caudra_storage::auth::OAuthTokens;
+use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::provider_accounts::{
     ProviderAccountId, ProviderAccountName, StoredSecret, load_provider_account,
     save_provider_account_tokens_locked, try_lock_provider_account,
 };
 use serde_json::Value;
+use thiserror::Error;
 use tracing::warn;
 
 use crate::AgentError;
@@ -20,6 +21,15 @@ const LOCK_POLL_MIN_MS: u64 = 25;
 const LOCK_POLL_MAX_MS: u64 = 100;
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 const JWT_PARTS: usize = 3;
+const STATUS_UNAUTHORIZED: u16 = 401;
+/// The codes that say a refresh token is expired, revoked or spent:
+/// RFC 6749, section 5.2, then the ones OpenAI's Codex client checks for.
+const ENDED_LOGIN_CODES: [&str; 4] = [
+    "invalid_grant",
+    "refresh_token_expired",
+    "refresh_token_reused",
+    "refresh_token_invalidated",
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum RefreshReason<'a> {
@@ -36,6 +46,51 @@ impl<'a> RefreshReason<'a> {
             Self::Rejected(rejected)
         }
     }
+}
+
+/// Why a token endpoint gave no tokens.
+#[derive(Debug, Error)]
+pub(crate) enum TokenError {
+    /// The refresh token or code is expired, revoked or spent, so sending it
+    /// again never helps.
+    #[error(transparent)]
+    InvalidGrant(AgentError),
+    #[error(transparent)]
+    Other(#[from] AgentError),
+}
+
+impl TokenError {
+    /// The endpoint answered `status` with `body`, which `message` reports.
+    pub(crate) fn refused(status: u16, body: &str, message: String) -> Self {
+        if oauth_error_codes(body)
+            .iter()
+            .any(|code| ENDED_LOGIN_CODES.contains(&code.as_str()))
+        {
+            Self::InvalidGrant(AgentError::api(STATUS_UNAUTHORIZED, message))
+        } else {
+            Self::Other(AgentError::api(status, message))
+        }
+    }
+}
+
+impl From<TokenError> for AgentError {
+    fn from(error: TokenError) -> Self {
+        match error {
+            TokenError::InvalidGrant(error) | TokenError::Other(error) => error,
+        }
+    }
+}
+
+/// Every place a token endpoint puts its error code. A body may fill several,
+/// such as a general `error.type` beside the `error.code` that says why.
+fn oauth_error_codes(body: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    ["/error", "/error/code", "/error/type", "/code"]
+        .into_iter()
+        .filter_map(|place| parsed.pointer(place)?.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Where a provider account's secret lives, so the provider signing in as it
@@ -90,7 +145,7 @@ impl ProviderAccountStore {
     pub(crate) fn refresh(
         &self,
         reason: RefreshReason<'_>,
-        refresh: impl Fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>,
+        refresh: impl Fn(&OAuthTokens) -> Result<OAuthTokens, TokenError>,
     ) -> Result<OAuthTokens, AgentError> {
         match self {
             Self::Local { storage, id } => refresh_from_storage(storage, id, reason, refresh),
@@ -157,12 +212,15 @@ pub(crate) fn refresh_from_storage(
     storage: &StateDir,
     provider_account: &ProviderAccountId,
     reason: RefreshReason<'_>,
-    refresh: impl Fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>,
+    refresh: impl Fn(&OAuthTokens) -> Result<OAuthTokens, TokenError>,
 ) -> Result<OAuthTokens, AgentError> {
-    if let Some(tokens) = load_tokens(storage, provider_account)?
-        && usable_without_refresh(&tokens, reason)
-    {
-        return Ok(tokens);
+    if let Some(tokens) = load_tokens(storage, provider_account)? {
+        if usable_without_refresh(&tokens, reason) {
+            return Ok(tokens);
+        }
+        if tokens.refresh_ended() {
+            return last_access(provider_account, tokens, reason);
+        }
     }
 
     let started = Instant::now();
@@ -195,10 +253,19 @@ pub(crate) fn refresh_from_storage(
         if usable_without_refresh(&tokens, reason) {
             return Ok(tokens);
         }
+        if tokens.refresh_ended() {
+            return last_access(provider_account, tokens, reason);
+        }
 
         let fresh = match refresh(&tokens) {
             Ok(fresh) => fresh,
-            Err(error)
+            Err(TokenError::InvalidGrant(error)) => {
+                warn!(%provider_account, %error, "OAuth login ended; only a new sign-in renews it");
+                let ended = ended_now(tokens, reason);
+                save_provider_account_tokens_locked(storage, provider_account, &ended)?;
+                return last_access(provider_account, ended, reason);
+            }
+            Err(TokenError::Other(error))
                 if matches!(reason, RefreshReason::Proactive)
                     && !tokens.is_hard_expired()
                     && error.is_retryable() =>
@@ -206,7 +273,7 @@ pub(crate) fn refresh_from_storage(
                 warn!(%provider_account, %error, "OAuth refresh failed; using still-valid access token");
                 return Ok(tokens);
             }
-            Err(error) => return Err(error),
+            Err(TokenError::Other(error)) => return Err(error),
         };
         if matches!(reason, RefreshReason::Rejected(rejected) if rejected.contains(&fresh.access)) {
             return Err(AgentError::api(
@@ -217,6 +284,42 @@ pub(crate) fn refresh_from_storage(
         save_provider_account_tokens_locked(storage, provider_account, &fresh)?;
         return Ok(fresh);
     }
+}
+
+/// `tokens` once the provider refused to renew them. An access token it
+/// refused as well is over too.
+fn ended_now(tokens: OAuthTokens, reason: RefreshReason<'_>) -> OAuthTokens {
+    let now = now_millis();
+    let refused =
+        matches!(reason, RefreshReason::Rejected(rejected) if rejected.contains(&tokens.access));
+    OAuthTokens {
+        expires: if refused {
+            tokens.expires.min(now)
+        } else {
+            tokens.expires
+        },
+        refresh_expires: Some(now),
+        ..tokens
+    }
+}
+
+/// What a login that no longer renews still offers: its access token until
+/// that expires or is refused.
+fn last_access(
+    provider_account: &ProviderAccountId,
+    tokens: OAuthTokens,
+    reason: RefreshReason<'_>,
+) -> Result<OAuthTokens, AgentError> {
+    if matches!(reason, RefreshReason::Proactive) && !tokens.is_hard_expired() {
+        return Ok(tokens);
+    }
+    let ProviderAccountId { provider, name } = provider_account;
+    Err(AgentError::api(
+        STATUS_UNAUTHORIZED,
+        format!(
+            "the login of {provider} account `{name}` ended; sign in again with `caudra auth login {provider} --name {name}`"
+        ),
+    ))
 }
 
 /// The unverified payload of a JWT, for naming the account a login signed in
@@ -265,17 +368,24 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use caudra_storage::auth::now_millis;
     use caudra_storage::provider_accounts::{
         AccountIdentity, ProviderAccountName, StoredProviderAccount, save_provider_account,
     };
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
+    use crate::provider_accounts::{LoginCredential, save_login};
 
     const PROVIDER: &str = "test-oauth";
     const PROVIDER_ACCOUNT: &str = "personal";
     const CREATED_AT: u64 = 1_767_225_600_000;
+    const HOUR_MS: u64 = 3_600_000;
+    const ALMOST_EXPIRED_MS: u64 = 30_000;
+    const REFUSED: &str = "refused";
+    const REFUSED_GRANT: &str = r#"{"error":"invalid_grant"}"#;
+    const ASKED_AGAIN: &str = "a login that ended must not be renewed";
+    const SIGN_IN_AGAIN: &str = "`caudra auth login test-oauth --name personal`";
 
     fn provider_account() -> ProviderAccountId {
         ProviderAccountId::new(
@@ -308,6 +418,7 @@ mod tests {
             access: access.into(),
             refresh: refresh.into(),
             expires,
+            refresh_expires: None,
             account_id: None,
         }
     }
@@ -391,7 +502,7 @@ mod tests {
             &storage,
             &provider_account(),
             RefreshReason::Proactive,
-            |_| Err(AgentError::api(500, "temporary")),
+            |_| Err(AgentError::api(500, "temporary").into()),
         )
         .unwrap();
 
@@ -415,7 +526,7 @@ mod tests {
             &storage,
             &provider_account(),
             RefreshReason::Rejected(&rejected),
-            |_| Err(AgentError::api(500, "temporary")),
+            |_| Err(AgentError::api(500, "temporary").into()),
         )
         .unwrap_err();
 
@@ -466,5 +577,118 @@ mod tests {
             load_tokens(&storage, &provider_account()).unwrap(),
             Some(current)
         );
+    }
+
+    fn hour_ahead() -> u64 {
+        now_millis() + HOUR_MS
+    }
+
+    fn refused(_: &OAuthTokens) -> Result<OAuthTokens, TokenError> {
+        Err(TokenError::refused(400, REFUSED_GRANT, REFUSED.into()))
+    }
+
+    fn never(_: &OAuthTokens) -> Result<OAuthTokens, TokenError> {
+        panic!("{ASKED_AGAIN}")
+    }
+
+    fn saved(storage: &StateDir) -> OAuthTokens {
+        load_tokens(storage, &provider_account()).unwrap().unwrap()
+    }
+
+    #[test_case(400, r#"{"error":"invalid_grant","error_description":"expired"}"#, true ; "oauth_code")]
+    #[test_case(400, r#"{"error":{"type":"invalid_grant"}}"#, true ; "nested_type")]
+    #[test_case(401, r#"{"error":{"type":"invalid_request_error","code":"refresh_token_expired"}}"#, true ; "openai_nested_code_beside_a_type")]
+    #[test_case(401, r#"{"error":"refresh_token_reused"}"#, true ; "openai_error_string")]
+    #[test_case(401, r#"{"code":"refresh_token_invalidated"}"#, true ; "openai_top_level_code")]
+    #[test_case(400, r#"{"error":"invalid_request"}"#, false ; "another_code")]
+    #[test_case(429, r#"{"error":{"type":"requests","code":"rate_limit_exceeded"}}"#, false ; "another_nested_code")]
+    #[test_case(500, "oops", false ; "no_json")]
+    fn only_a_refused_grant_ends_a_login(status: u16, body: &str, ends: bool) {
+        let error = TokenError::refused(status, body, REFUSED.into());
+        assert_eq!(matches!(error, TokenError::InvalidGrant(_)), ends);
+        assert_eq!(AgentError::from(error).is_auth_error(), ends);
+    }
+
+    #[test]
+    fn a_refused_grant_ends_the_login_and_is_never_sent_again() {
+        let (_temp, storage) = storage();
+        save_tokens(&storage, &tokens("access", "refresh", 0));
+        let id = provider_account();
+
+        for refresh in [refused, never] {
+            let error =
+                refresh_from_storage(&storage, &id, RefreshReason::Proactive, refresh).unwrap_err();
+            assert!(error.is_auth_error());
+            assert!(error.to_string().contains(SIGN_IN_AGAIN), "{error}");
+        }
+        assert!(saved(&storage).refresh_ended());
+    }
+
+    #[test]
+    fn a_failed_refresh_does_not_end_the_login() {
+        let (_temp, storage) = storage();
+        let current = tokens("access", "refresh", 0);
+        save_tokens(&storage, &current);
+
+        refresh_from_storage(
+            &storage,
+            &provider_account(),
+            RefreshReason::Proactive,
+            |_| Err(AgentError::api(500, "temporary").into()),
+        )
+        .unwrap_err();
+
+        assert_eq!(saved(&storage), current);
+    }
+
+    #[test]
+    fn an_ended_login_keeps_its_access_token_until_that_expires() {
+        let (_temp, storage) = storage();
+        let ended = OAuthTokens {
+            refresh_expires: Some(0),
+            ..tokens("access", "refresh", now_millis() + ALMOST_EXPIRED_MS)
+        };
+        save_tokens(&storage, &ended);
+
+        let kept = refresh_from_storage(
+            &storage,
+            &provider_account(),
+            RefreshReason::Proactive,
+            never,
+        );
+
+        assert_eq!(kept.unwrap(), ended);
+    }
+
+    #[test]
+    fn a_login_refused_with_its_access_token_is_over_at_once() {
+        let (_temp, storage) = storage();
+        save_tokens(&storage, &tokens("access", "refresh", hour_ahead()));
+        let id = provider_account();
+        let rejected = vec!["access".into()];
+
+        refresh_from_storage(&storage, &id, RefreshReason::Rejected(&rejected), refused)
+            .unwrap_err();
+
+        assert!(saved(&storage).login_ends_at().unwrap() <= now_millis());
+        refresh_from_storage(&storage, &id, RefreshReason::Proactive, never).unwrap_err();
+    }
+
+    #[test]
+    fn a_new_sign_in_replaces_an_ended_login() {
+        let (_temp, storage) = storage();
+        save_tokens(&storage, &tokens("access", "refresh", 0));
+        let id = provider_account();
+        refresh_from_storage(&storage, &id, RefreshReason::Proactive, refused).unwrap_err();
+        let login = LoginCredential {
+            secret: StoredSecret::OAuth(tokens("new", "new-refresh", hour_ahead())),
+            identity: AccountIdentity::default(),
+        };
+
+        save_login(&storage, PROVIDER, login, Some(&id.name)).unwrap();
+
+        let tokens = refresh_from_storage(&storage, &id, RefreshReason::Proactive, never).unwrap();
+        assert_eq!(tokens.access, "new");
+        assert_eq!(tokens.login_ends_at(), None);
     }
 }

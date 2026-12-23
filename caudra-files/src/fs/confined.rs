@@ -11,6 +11,7 @@ use std::time::UNIX_EPOCH;
 
 use ignore::{DirEntry, WalkBuilder};
 use serde::Serialize;
+use tracing::warn;
 
 use super::read::{self, SaveError};
 
@@ -34,12 +35,11 @@ const PARENT_IS_FILE: &str = "A file is already there where the path needs a fol
 pub(crate) const TEMPORARY_PREFIX: &str = ".caudra-tmp-";
 const BINARY: &str = "Binary files cannot be edited as text";
 const GIT_DIR: &str = ".git";
-/// How many folders deep [`Root::delete_tree`] goes, so a hostile tree cannot
+/// How many folders deep [`Root::delete_tree`] and [`Root::copy`] go, so a hostile tree cannot
 /// run the recursion out of stack.
-#[cfg(unix)]
-const MAX_DELETE_DEPTH: usize = 256;
-#[cfg(unix)]
-const TOO_DEEP: &str = "Folders nested more than 256 levels deep cannot be deleted here";
+const MAX_TREE_DEPTH: usize = 256;
+const TOO_DEEP: &str = "Folders nested more than 256 levels deep cannot be copied or deleted here";
+const NOT_COPYABLE: &str = "Only files, folders and links can be copied";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -51,6 +51,8 @@ pub enum Error {
     Escape,
     #[error("The symlink target does not exist")]
     Dangling,
+    #[error("An entry cannot go onto itself, into itself, or over a folder that holds it")]
+    Contained,
     #[error("{TOO_LARGE}")]
     TooLarge,
     #[error("{DRAWING_TOO_LARGE}")]
@@ -591,15 +593,54 @@ impl Root {
         }
     }
 
-    /// Renames `from` to `to`, never over an entry already there, nor to a name that holds a file
-    /// the workbench reads whole now to a bound it is past. The file `to` holds is the one it
-    /// leads to from its new folder: a link's relative target may lead to another file there, which
-    /// the workbench reads whole now under its own name.
-    pub fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
+    /// Renames `from` to `to`, over an entry already there only with `replace`, which deletes that
+    /// entry and everything in it once `from` has its place.
+    pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), Error> {
+        let (source, destination) = self.ends(from, to)?;
+        install(&source, &destination, replace)?;
+        Ok(())
+    }
+
+    /// Copies `from`, and everything in it when it is a folder, to `to`, over an entry already
+    /// there as [`Root::rename`] goes over one. The copy appears whole or not at all, keeps
+    /// permissions, and holds links as links. Special files inside a folder are left out.
+    pub fn copy(&self, from: &str, to: &str, replace: bool) -> Result<(), Error> {
+        let (source, destination) = self.ends(from, to)?;
+        if !replace && fs::symlink_metadata(&destination).is_ok() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        let staged = temporary_beside(&destination)?;
+        #[cfg(unix)]
+        let copied = unix::copy(&source, &staged);
+        #[cfg(not(unix))]
+        let copied = copy_entry(&source, &staged, 0);
+        let result = copied
+            .and_then(|copied| {
+                copied.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, NOT_COPYABLE))
+            })
+            .and_then(|()| install(&staged, &destination, replace));
+        if result.is_err()
+            && let Err(error) = remove(&staged)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            warn!(path = %staged.display(), %error, "an unfinished copy could not be removed");
+        }
+        Ok(result?)
+    }
+
+    /// The entries `from` and `to` name, when one can take the other's place: neither holds the
+    /// other, and `to` is no name that holds a file the workbench reads whole now to a bound it is
+    /// past. The file `to` holds is the one it leads to from its new folder: a link's relative
+    /// target may lead to another file there, which the workbench reads whole now under its own
+    /// name.
+    fn ends(&self, from: &str, to: &str) -> Result<(PathBuf, PathBuf), Error> {
         let source = self.entry_path(from)?;
         let destination = self.entry_path(to)?;
         if source == self.path || destination == self.path {
             return Err(Error::Path);
+        }
+        if source.starts_with(&destination) || destination.starts_with(&source) {
+            return Err(Error::Contained);
         }
         if let Some(landing) = self.moved(&source, &destination)
             && let Ok(metadata) = fs::metadata(&landing)
@@ -618,16 +659,7 @@ impl Root {
                 return Err(then.exceeded());
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        unix::rename(&source, &destination)?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            if destination.try_exists()? {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
-            }
-            fs::rename(source, destination)?;
-        }
-        Ok(())
+        Ok((source, destination))
     }
 
     /// What the entry `source` resolves to once it moves to `destination`: a link's relative
@@ -665,13 +697,7 @@ impl Root {
         if relative.is_empty() {
             return Err(Error::Path);
         }
-        if !fs::symlink_metadata(&path)?.is_dir() {
-            return self.delete(relative);
-        }
-        #[cfg(unix)]
-        unix::delete_tree(&path)?;
-        #[cfg(not(unix))]
-        fs::remove_dir_all(path)?;
+        remove(&path)?;
         Ok(())
     }
 
@@ -752,6 +778,116 @@ impl Root {
         }
         Ok(())
     }
+}
+
+/// Moves `source` to `destination`, over an entry already there only with `replace`. That entry
+/// waits beside `destination` under a temporary name until `source` has its place, and returns
+/// when `source` cannot take it.
+fn install(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+    match rename_free(source, destination) {
+        Err(error) if replace && error.kind() == io::ErrorKind::AlreadyExists => {}
+        result => return result,
+    }
+    let replaced = temporary_beside(destination)?;
+    rename_free(destination, &replaced)?;
+    if let Err(error) = rename_free(source, destination) {
+        return Err(match rename_free(&replaced, destination) {
+            Ok(()) => error,
+            Err(_) => io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}. The replaced entry is kept at {}",
+                    replaced.display()
+                ),
+            ),
+        });
+    }
+    if let Err(error) = remove(&replaced) {
+        warn!(path = %replaced.display(), %error, "a replaced entry could not be deleted");
+    }
+    Ok(())
+}
+
+/// Moves `source` to `destination`, refusing an entry already there.
+fn rename_free(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return unix::rename(source, destination);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if fs::symlink_metadata(destination).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(source, destination)
+    }
+}
+
+/// Removes `path`, and everything under it when it is a folder, following no link.
+fn remove(path: &Path) -> io::Result<()> {
+    let directory = fs::symlink_metadata(path)?.is_dir();
+    #[cfg(unix)]
+    return match directory {
+        true => unix::delete_tree(path),
+        false => unix::delete(path, false),
+    };
+    #[cfg(not(unix))]
+    match directory {
+        true => fs::remove_dir_all(path),
+        false => fs::remove_file(path),
+    }
+}
+
+fn temporary_name() -> io::Result<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    Ok(format!(
+        "{TEMPORARY_PREFIX}{:032x}",
+        u128::from_le_bytes(random)
+    ))
+}
+
+fn temporary_beside(path: &Path) -> io::Result<PathBuf> {
+    Ok(path.with_file_name(temporary_name()?))
+}
+
+/// Copies the entry `from`, `depth` folders below the one being copied, to `to`, and answers
+/// `None` for a special file, which it leaves out.
+#[cfg(not(unix))]
+fn copy_entry(from: &Path, to: &Path, depth: usize) -> io::Result<Option<()>> {
+    let kind = fs::symlink_metadata(from)?.file_type();
+    if kind.is_symlink() {
+        copy_link(from, to, kind)?;
+    } else if kind.is_file() {
+        fs::copy(from, to)?;
+    } else if kind.is_dir() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, TOO_DEEP));
+        }
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let name = entry?.file_name();
+            if !name.to_string_lossy().starts_with(TEMPORARY_PREFIX) {
+                copy_entry(&from.join(&name), &to.join(&name), depth + 1)?;
+            }
+        }
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(()))
+}
+
+#[cfg(windows)]
+fn copy_link(from: &Path, to: &Path, kind: fs::FileType) -> io::Result<()> {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+    let target = fs::read_link(from)?;
+    match kind.is_symlink_dir() {
+        true => symlink_dir(target, to),
+        false => symlink_file(target, to),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn copy_link(_from: &Path, _to: &Path, _kind: fs::FileType) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn validate(relative: &str) -> Result<(), Error> {
@@ -851,9 +987,11 @@ fn create_new(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::OsStr;
-    use std::fs::File;
+    use std::ffi::{CString, OsStr};
+    use std::fs::{File, Permissions};
     use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Component, Path};
 
     use rustix::fs::{
@@ -865,7 +1003,7 @@ mod unix {
     use rustix::io::Errno;
     use rustix::path::Arg;
 
-    use super::{MAX_DELETE_DEPTH, TOO_DEEP};
+    use super::{MAX_TREE_DEPTH, TEMPORARY_PREFIX, TOO_DEEP, temporary_name};
 
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -875,7 +1013,13 @@ mod unix {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
-    use super::TEMPORARY_PREFIX;
+    const NEW_FILE: OFlags = OFlags::WRONLY
+        .union(OFlags::CREATE)
+        .union(OFlags::EXCL)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+    /// The permission bits a copy keeps, which leave out set-user-ID and the like.
+    const PERMISSIONS: u32 = 0o777;
 
     fn parent(path: &Path) -> io::Result<File> {
         let mut directory = File::from(open("/", DIRECTORY, Mode::empty())?);
@@ -959,45 +1103,101 @@ mod unix {
         Ok(File::from(openat(parent, name, DIRECTORY, Mode::empty())?))
     }
 
-    /// Removes everything in `directory`, `depth` folders below the one being
-    /// deleted. The names are read before any goes, since a listing that
-    /// changes under its reader may skip entries.
-    fn empty(directory: &File, depth: usize) -> io::Result<()> {
-        let mut names = Vec::new();
+    /// The entries of `directory`, read whole, since a listing that changes under its reader may
+    /// skip some.
+    fn entries(directory: &File) -> io::Result<Vec<(CString, FileType)>> {
+        let mut entries = Vec::new();
         for entry in Dir::read_from(directory)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name != c"." && name != c".." {
-                names.push((name.to_owned(), entry.file_type()));
+            if name == c"." || name == c".." {
+                continue;
             }
-        }
-        for (name, kind) in names {
-            let kind = match kind {
-                FileType::Unknown => FileType::from_raw_mode(
-                    statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
-                ),
+            let kind = match entry.file_type() {
+                FileType::Unknown => kind_of(directory, name)?,
                 kind => kind,
             };
+            entries.push((name.to_owned(), kind));
+        }
+        Ok(entries)
+    }
+
+    fn kind_of(directory: &File, name: impl Arg) -> io::Result<FileType> {
+        let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(FileType::from_raw_mode(stat.st_mode))
+    }
+
+    /// Copies `from` to `to`, which must be free, and answers `None` for a special file.
+    pub(super) fn copy(from: &Path, to: &Path) -> io::Result<Option<()>> {
+        let source = parent(from)?;
+        let name = from.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let kind = kind_of(&source, name)?;
+        let copied = to.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        copy_entry((&source, name), (&parent(to)?, copied), kind, 0)
+    }
+
+    /// Copies the entry named `name` in `source`, `depth` folders below the one being copied, to
+    /// `copied` in `target`. A folder takes its permissions last, as they may refuse writes.
+    fn copy_entry(
+        (source, name): (&File, &OsStr),
+        (target, copied): (&File, &OsStr),
+        kind: FileType,
+        depth: usize,
+    ) -> io::Result<Option<()>> {
+        match kind {
+            FileType::Symlink => {
+                symlinkat(readlinkat(source, name, Vec::new())?, target, copied)?;
+            }
+            FileType::RegularFile => {
+                let mut original = File::from(openat(source, name, FILE, Mode::empty())?);
+                if !original.metadata()?.is_file() {
+                    return Ok(None);
+                }
+                let mut copy =
+                    File::from(openat(target, copied, NEW_FILE, Mode::RUSR | Mode::WUSR)?);
+                io::copy(&mut original, &mut copy)?;
+                keep_permissions(&original, &copy)?;
+            }
+            FileType::Directory => {
+                if depth > MAX_TREE_DEPTH {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, TOO_DEEP));
+                }
+                let original = open_directory(source, name)?;
+                mkdirat(target, copied, Mode::RWXU)?;
+                let copy = open_directory(target, copied)?;
+                for (name, kind) in entries(&original)? {
+                    if !name.as_bytes().starts_with(TEMPORARY_PREFIX.as_bytes()) {
+                        let name = OsStr::from_bytes(name.as_bytes());
+                        copy_entry((&original, name), (&copy, name), kind, depth + 1)?;
+                    }
+                }
+                keep_permissions(&original, &copy)?;
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(()))
+    }
+
+    fn keep_permissions(original: &File, copy: &File) -> io::Result<()> {
+        let mode = original.metadata()?.permissions().mode() & PERMISSIONS;
+        copy.set_permissions(Permissions::from_mode(mode))
+    }
+
+    /// Removes everything in `directory`, `depth` folders below the one being
+    /// deleted.
+    fn empty(directory: &File, depth: usize) -> io::Result<()> {
+        for (name, kind) in entries(directory)? {
             if kind != FileType::Directory {
                 unlinkat(directory, &name, AtFlags::empty())?;
                 continue;
             }
-            if depth == MAX_DELETE_DEPTH {
+            if depth == MAX_TREE_DEPTH {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, TOO_DEEP));
             }
             empty(&open_directory(directory, &name)?, depth + 1)?;
             unlinkat(directory, &name, AtFlags::REMOVEDIR)?;
         }
         Ok(())
-    }
-
-    fn temporary_name() -> io::Result<String> {
-        let mut random = [0; 16];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        Ok(format!(
-            "{TEMPORARY_PREFIX}{:032x}",
-            u128::from_le_bytes(random)
-        ))
     }
 
     pub(super) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -1039,7 +1239,7 @@ mod unix {
         let mut file = File::from(openat(
             &parent,
             &temporary,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            NEW_FILE,
             Mode::RUSR | Mode::WUSR,
         )?);
         let result = (|| {
@@ -1083,15 +1283,19 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    use super::NOT_COPYABLE;
     use super::{
         Error, MAX_DRAWING_BYTES, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError,
-        TEMPORARY_PREFIX, Target, open_no_follow,
+        TEMPORARY_PREFIX, Target, install, open_no_follow,
     };
     #[cfg(unix)]
-    use super::{MAX_DELETE_DEPTH, TOO_DEEP, WalkedKind};
+    use super::{MAX_TREE_DEPTH, TOO_DEEP, WalkedKind};
+
+    /// [`Root::rename`] or [`Root::copy`].
+    type Transfer = fn(&Root, &str, &str, bool) -> Result<(), Error>;
 
     const FILE: &str = "new.txt";
-    #[cfg(unix)]
     const FOLDER: &str = "folder";
     #[cfg(unix)]
     const LINKED_FILE: &str = "linked.txt";
@@ -1562,7 +1766,7 @@ mod tests {
             .unwrap()
             .set_len(size)
             .unwrap();
-        let result = root.rename(from, to);
+        let result = root.rename(from, to, false);
         let kept = if result.is_ok() { to } else { from };
         assert_eq!(names(directory.path()), [kept]);
         result
@@ -1584,7 +1788,7 @@ mod tests {
         let link = directory.path().join(from);
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(target, &link).unwrap();
-        let result = root.rename(from, FILE);
+        let result = root.rename(from, FILE, false);
         assert_eq!(
             fs::symlink_metadata(&link).is_ok(),
             result.is_err(),
@@ -1636,7 +1840,7 @@ mod tests {
             Path::new(PHOTO_DRAWING)
         };
         symlink(target, &link).unwrap();
-        let result = root.rename(PHOTO_LINK, MOVED_PHOTO_LINK);
+        let result = root.rename(PHOTO_LINK, MOVED_PHOTO_LINK, false);
         assert_eq!(
             fs::symlink_metadata(&link).is_ok(),
             result.is_err(),
@@ -1820,8 +2024,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test_case(MAX_DELETE_DEPTH, false; "as_deep_as_it_deletes")]
-    #[test_case(MAX_DELETE_DEPTH + 1, true; "deeper_than_it_deletes")]
+    #[test_case(MAX_TREE_DEPTH, false; "as_deep_as_it_deletes")]
+    #[test_case(MAX_TREE_DEPTH + 1, true; "deeper_than_it_deletes")]
     fn delete_tree_stops_at_its_depth(levels: usize, kept: bool) {
         let directory = TempDir::new().unwrap();
         let mut deepest = directory.path().join(FOLDER);
@@ -1835,5 +2039,161 @@ mod tests {
             false => result.unwrap(),
         }
         assert_eq!(directory.path().join(FOLDER).exists(), kept);
+    }
+
+    /// Lays an entry named `name` out in `root`: a folder that holds `contents` in [`FILE`], or a
+    /// file that is `contents`.
+    fn lay_out(root: &Path, name: &str, folder: bool, contents: &str) {
+        let path = root.join(name);
+        if folder {
+            fs::create_dir(&path).unwrap();
+        }
+        fs::write(if folder { path.join(FILE) } else { path }, contents).unwrap();
+    }
+
+    fn held(root: &Path, name: &str, folder: bool) -> String {
+        let path = root.join(name);
+        fs::read_to_string(if folder { path.join(FILE) } else { path }).unwrap()
+    }
+
+    #[test_case(Root::rename, false, false, &[FOLDER]; "a_file_moves_over_a_file")]
+    #[test_case(Root::rename, true, true, &[FOLDER]; "a_folder_moves_over_a_folder")]
+    #[test_case(Root::rename, false, true, &[FOLDER]; "a_file_moves_over_a_folder")]
+    #[test_case(Root::rename, true, false, &[FOLDER]; "a_folder_moves_over_a_file")]
+    #[test_case(Root::copy, false, false, &[FOLDER, ORIGINAL_FILE]; "a_file_is_copied_over_a_file")]
+    #[test_case(Root::copy, true, true, &[FOLDER, ORIGINAL_FILE]; "a_folder_is_copied_over_a_folder")]
+    #[test_case(Root::copy, false, true, &[FOLDER, ORIGINAL_FILE]; "a_file_is_copied_over_a_folder")]
+    #[test_case(Root::copy, true, false, &[FOLDER, ORIGINAL_FILE]; "a_folder_is_copied_over_a_file")]
+    fn a_transfer_takes_the_place_of_an_entry_only_when_asked(
+        transfer: Transfer,
+        folder: bool,
+        over_folder: bool,
+        left: &[&str],
+    ) {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        lay_out(directory.path(), ORIGINAL_FILE, folder, CONTENTS);
+        lay_out(directory.path(), FOLDER, over_folder, ORIGINAL);
+
+        let refused = transfer(&root, ORIGINAL_FILE, FOLDER, false).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Io(error) if error.kind() == ErrorKind::AlreadyExists),
+            "{refused}"
+        );
+        assert_eq!(held(directory.path(), FOLDER, over_folder), ORIGINAL);
+        assert_eq!(names(directory.path()), [FOLDER, ORIGINAL_FILE]);
+
+        transfer(&root, ORIGINAL_FILE, FOLDER, true).unwrap();
+        assert_eq!(held(directory.path(), FOLDER, folder), CONTENTS);
+        assert_eq!(names(directory.path()), left);
+    }
+
+    #[test]
+    fn a_replaced_entry_returns_when_nothing_can_take_its_place() {
+        let directory = TempDir::new().unwrap();
+        let folder = directory.path().join(FOLDER);
+        lay_out(directory.path(), FOLDER, true, ORIGINAL);
+
+        install(&folder, &folder.join(FILE), true).unwrap_err();
+
+        assert_eq!(held(directory.path(), FOLDER, true), ORIGINAL);
+        assert_eq!(names(&folder), [FILE]);
+    }
+
+    #[test_case(Root::rename, "a", "a"; "moved_onto_itself")]
+    #[test_case(Root::rename, "a", "a/b"; "moved_into_itself")]
+    #[test_case(Root::rename, "a/b", "a"; "moved_over_the_folder_that_holds_it")]
+    #[test_case(Root::copy, "a", "a"; "copied_onto_itself")]
+    #[test_case(Root::copy, "a", "a/new"; "copied_into_itself")]
+    #[test_case(Root::copy, "a/b", "a"; "copied_over_the_folder_that_holds_it")]
+    fn a_transfer_refuses_ends_that_hold_each_other(transfer: Transfer, from: &str, to: &str) {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        create(&root, NESTED, CONTENTS).unwrap();
+
+        assert!(matches!(
+            transfer(&root, from, to, true),
+            Err(Error::Contained)
+        ));
+        assert_eq!(names(&directory.path().join("a")), ["b"]);
+        assert_eq!(held(directory.path(), "a/b", true), CONTENTS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_keeps_links_and_permissions_and_leaves_unfinished_files_out() {
+        const READ_ONLY: u32 = 0o555;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let directory = TempDir::new().unwrap();
+        let folder = directory.path().join(FOLDER);
+        let sealed = folder.join(DIST);
+        lay_out(directory.path(), FOLDER, true, CONTENTS);
+        lay_out(&folder, DIST, true, ORIGINAL);
+        fs::write(folder.join(format!("{TEMPORARY_PREFIX}upload")), CONTENTS).unwrap();
+        symlink(FILE, folder.join(LINKED_FILE)).unwrap();
+        symlink(MISSING, folder.join(LINK)).unwrap();
+        fs::set_permissions(folder.join(FILE), fs::Permissions::from_mode(EXECUTABLE)).unwrap();
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(READ_ONLY)).unwrap();
+
+        let copied = Root::new(directory.path())
+            .unwrap()
+            .copy(FOLDER, ALIAS, false);
+
+        let copy = directory.path().join(ALIAS);
+        let sealed_copy = copy.join(DIST);
+        let modes = [
+            mode(&copy.join(FILE)),
+            fs::metadata(&sealed_copy).map_or(0, |_| mode(&sealed_copy)),
+        ];
+        for path in [&sealed, &sealed_copy] {
+            fs::set_permissions(path, fs::Permissions::from_mode(EXECUTABLE)).unwrap();
+        }
+        copied.unwrap();
+        assert_eq!(modes, [EXECUTABLE, READ_ONLY]);
+        assert_eq!(names(directory.path()), [ALIAS, FOLDER]);
+        assert_eq!(names(&copy), [DIST, LINKED_FILE, FILE, LINK]);
+        assert_eq!(held(&copy, DIST, true), ORIGINAL);
+        assert_eq!(
+            fs::read_link(copy.join(LINKED_FILE)).unwrap(),
+            Path::new(FILE)
+        );
+        assert_eq!(fs::read_link(copy.join(LINK)).unwrap(), Path::new(MISSING));
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn copy_skips_a_fifo_in_a_folder_and_refuses_one_by_itself() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        lay_out(directory.path(), FOLDER, true, CONTENTS);
+        lay_out(directory.path(), ALIAS, false, ORIGINAL);
+        let fifo = format!("{FOLDER}/{LINK}");
+        mkfifoat(CWD, directory.path().join(&fifo), Mode::RUSR | Mode::WUSR).unwrap();
+
+        let refused = root.copy(&fifo, ALIAS, true).unwrap_err();
+        assert_eq!(refused.to_string(), NOT_COPYABLE);
+        assert_eq!(held(directory.path(), ALIAS, false), ORIGINAL);
+        assert_eq!(names(directory.path()), [ALIAS, FOLDER]);
+
+        root.copy(FOLDER, DIST, false).unwrap();
+        assert_eq!(names(&directory.path().join(DIST)), [FILE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_past_its_depth_leaves_nothing() {
+        let directory = TempDir::new().unwrap();
+        let mut deepest = directory.path().join(FOLDER);
+        for _ in 0..=MAX_TREE_DEPTH {
+            deepest.push("d");
+        }
+        fs::create_dir_all(&deepest).unwrap();
+
+        let result = Root::new(directory.path())
+            .unwrap()
+            .copy(FOLDER, ALIAS, false);
+
+        assert_eq!(result.unwrap_err().to_string(), TOO_DEEP);
+        assert_eq!(names(directory.path()), [FOLDER]);
     }
 }

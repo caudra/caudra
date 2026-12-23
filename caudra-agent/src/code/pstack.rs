@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use smol::Timer;
 
 use super::gateway::Permission;
-use super::module::{CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared};
+use super::module::{CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared, Reach};
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Param, Type};
@@ -71,6 +71,7 @@ const ARGV: &[Param] = &[Param::rest(
 pub static DOC: ModuleDoc = ModuleDoc {
     cues: &[],
     namespace: NAME,
+    reach: Reach::Local,
     summary: "`pstack`: pstack's skill scripts, ported to Rust; work logs, plan checks, worktree audits, pull request watches, orchestration, statecharts",
     page: "pstack: Caudra's built-in pstack commands. Each call takes command-line arguments as strings and returns `{\"code\", \"stdout\", \"stderr\"}`. Inspect `code` for the verdict. Plan mode refuses `log`, `orch` writes and chart generation. It allows read-only `orch` commands, `statechart` comparison and help. Commands a script runs get the environment shell commands get.\n\
 Example: `const r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] == 0`.",

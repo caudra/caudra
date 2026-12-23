@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import { APP_NAME } from "@/apps/name"
 import { canonicalNodePath, nodeIdSchema, type NodeId } from "@/lib/node"
+import { movedPath, within } from "@/lib/paths"
 import type { SessionGroup } from "@/projects/api"
 
 /** Where a browser kept its one layout before each scope had its own. */
@@ -117,8 +118,7 @@ export type ChatPlacement =
   | "follow"
   | "retarget"
   | "tab"
-  | { group: GroupId; index?: number }
-  | { split: Edge; beside: GroupId }
+  | DropPlacement
   | { bind: TabId }
 
 export interface TabGroup {
@@ -152,6 +152,9 @@ export interface CenterLayout {
 
 /** Where a tab opens: in a pane, or in a new pane split off `beside`. */
 export type TabPlacement = { group: GroupId } | { split: Edge; beside: GroupId }
+
+/** Where a tab drops: in a pane, at `index` among its tabs when given, or in a new pane split off `beside`. */
+export type DropPlacement = { group: GroupId; index?: number } | { split: Edge; beside: GroupId }
 
 /** The tab every layout holds once, pinned first in its pane, which never closes or moves. */
 export const HOME: CenterTab = { kind: "home" }
@@ -600,29 +603,45 @@ export function splitWith(layout: CenterLayout, id: TabId, target: GroupId, edge
   return settleChat(activate({ ...detached, root, groups }, group))
 }
 
+/** Opens `tab` where it drops, kept and focused, or moves it there when it is open. */
+export function dropTab(layout: CenterLayout, tab: CenterTab, placement: DropPlacement, newId: () => string): CenterLayout {
+  const id = tabId(tab)
+  const open = layout.tabs[id] !== undefined
+  if ("group" in placement) {
+    const { group, index } = placement
+    if (index === undefined) return open && groupOf(layout, id) !== group ? moveTab(layout, id, group, layout.groups[group]!.tabs.length) : openTab(layout, tab, { group, focus: true })
+    if (open) return moveTab(layout, id, group, index)
+    const opened = openTab(layout, tab, { group })
+    return moveTab(opened, id, group, index > opened.groups[group]!.tabs.indexOf(id) ? index + 1 : index)
+  }
+  const opened = open ? layout : openTab(layout, tab, { group: placement.beside })
+  const split = splitWith(opened, id, placement.beside, placement.split, newId)
+  return split === opened ? focusTab(opened, id) : split
+}
+
+/** Drops `tabs` as {@link dropTab} does the first, each next one right after the one before. */
+export function dropTabs(layout: CenterLayout, tabs: CenterTab[], placement: DropPlacement, newId: () => string): CenterLayout {
+  let next = layout
+  let place = placement
+  for (const tab of tabs) {
+    next = dropTab(next, tab, place, newId)
+    const group = groupOf(next, tabId(tab))!
+    place = { group, index: next.groups[group]!.tabs.indexOf(tabId(tab)) + 1 }
+  }
+  return next
+}
+
 /** Shows the chat `tab` as `placement` says. */
 export function placeChat(layout: CenterLayout, tab: ChatTab, placement: ChatPlacement, newId: () => string): CenterLayout {
   if (placement === "route" || placement === "background") return layout
   const id = tabId(tab)
-  const open = layout.tabs[id] !== undefined
   if (typeof placement === "object") {
     if ("bind" in placement) {
       return layout.tabs[placement.bind] === undefined ? placeChat(layout, tab, "tab", newId) : focusTab(bindTab(layout, placement.bind, tab), id)
     }
-    if ("group" in placement) {
-      const { group, index } = placement
-      if (!layout.groups[group]) return placeChat(layout, tab, "tab", newId)
-      if (index === undefined) return open && groupOf(layout, id) !== group ? moveTab(layout, id, group, layout.groups[group]!.tabs.length) : openTab(layout, tab, { group, focus: true })
-      if (open) return moveTab(layout, id, group, index)
-      const opened = openTab(layout, tab, { group })
-      return moveTab(opened, id, group, index > opened.groups[group]!.tabs.indexOf(id) ? index + 1 : index)
-    }
-    if (!layout.groups[placement.beside]) return placeChat(layout, tab, "tab", newId)
-    const opened = open ? layout : openTab(layout, tab, { group: placement.beside })
-    const split = splitWith(opened, id, placement.beside, placement.split, newId)
-    return split === opened ? focusTab(opened, id) : split
+    return layout.groups["group" in placement ? placement.group : placement.beside] ? dropTab(layout, tab, placement, newId) : placeChat(layout, tab, "tab", newId)
   }
-  if (open) return placement === "follow" && layout.chat === id ? layout : focusTab(layout, id)
+  if (layout.tabs[id] !== undefined) return placement === "follow" && layout.chat === id ? layout : focusTab(layout, id)
   if (layout.chat !== null && (placement !== "tab" || layout.tabs[layout.chat]?.kind === "chat-new")) {
     return focusTab(replaceTab(layout, layout.chat, tab), id)
   }
@@ -735,6 +754,20 @@ export function bindTab(layout: CenterLayout, from: TabId, created: CenterTab): 
   if (placeholder === undefined || from === id) return layout
   const tab = placeholder.kind === "browser-new" && placeholder.target !== undefined && created.kind === "browser" ? { ...created, target: placeholder.target } : created
   return renameTab(layout.tabs[id] === undefined ? layout : closeTab(layout, id), from, id, tab)
+}
+
+/** Keeps the file tabs of `worktree` on their files once the entry `from` moved to `to`. A tab
+ * already open at a file's new place closes. */
+export function moveFileTabs(layout: CenterLayout, worktree: WorktreeRef, from: string, to: string): CenterLayout {
+  return movedFiles(Object.values(layout.tabs), worktree, from, to).reduce((next, [id, tab]) => bindTab(next, id, tab), layout)
+}
+
+/** The file tabs among `tabs` that moving the entry `from` to `to` moves, by their ids, as they are after. */
+export function movedFiles(tabs: CenterTab[], worktree: WorktreeRef, from: string, to: string): [TabId, CenterTab][] {
+  const key = worktreeKey(worktree)
+  return tabs.flatMap((tab): [TabId, CenterTab][] =>
+    tab.kind === "file" && worktreeKey(tab) === key && within(from, tab.path) ? [[tabId(tab), { ...tab, path: movedPath(tab.path, from, to) }]] : []
+  )
 }
 
 /** Like {@link bindTab}, but opens `created` focused when `from` is already gone. */

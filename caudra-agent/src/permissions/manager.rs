@@ -2,7 +2,8 @@ use super::editor::{PermissionAuthorityProvider, PermissionPublication};
 use super::{
     BOUNDARY_UNVERIFIABLE_PREFIX, ConfiguredPolicy, PermissionBroker, PermissionLifetime,
     PermissionPolicyError, PermissionRuleRecord, PluginRuleStore, ReadRoots, SharedPermissionState,
-    builtin_rules, configured_policy, physical_boundary_check, project_read_rules, shared_policy,
+    builtin_rules, code_run_rule, configured_policy, physical_boundary_check, project_read_rules,
+    shared_policy,
 };
 use super::{
     PermissionRequest,
@@ -284,6 +285,8 @@ pub(super) struct ProjectContext {
     pub(super) policy_context_error: Option<String>,
     pub(super) builtin_rules: Vec<PermissionRule>,
     pub(super) read_roots: Arc<ReadRoots>,
+    /// MCP servers whose calls run unasked in every mode, because the user picked them for the run.
+    pub(super) picked_servers: Vec<String>,
 }
 
 impl ProjectContext {
@@ -300,6 +303,7 @@ impl ProjectContext {
             policy_context_error,
             builtin_rules: builtin_rules(&read_roots),
             read_roots: Arc::new(read_roots),
+            picked_servers: Vec::new(),
         }
     }
 }
@@ -376,8 +380,8 @@ impl PermissionManager {
     }
 
     /// A manager that asks for every change, scratch files included, and for every read outside
-    /// `project`, which must be canonical.
-    pub fn asking_for_changes(project: PathBuf) -> Self {
+    /// `project`, which must be canonical. Calls to the MCP servers in `picked_servers` never ask.
+    pub fn asking_for_changes(project: PathBuf, picked_servers: &[String]) -> Self {
         let mut manager = Self::new_nonpersistent(
             PermissionsConfig::default(),
             project.clone(),
@@ -388,6 +392,10 @@ impl PermissionManager {
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
         context.builtin_rules = project_read_rules(&project);
+        if !picked_servers.is_empty() {
+            context.builtin_rules.push(code_run_rule());
+        }
+        context.picked_servers = picked_servers.to_vec();
         context.read_roots = Arc::new(ReadRoots::project(project));
         manager
     }

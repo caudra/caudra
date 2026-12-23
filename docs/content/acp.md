@@ -66,7 +66,7 @@ sequenceDiagram
 
 - Even without a signed-in provider, `-m`, or `default_model`, ACP starts so the editor can offer sign-in. A custom provider with credentials counts as signed in, and new sessions open on one of its models. See [Default model](/docs/quick-start/#default-model-optional).
 - `session/new`, `session/load`, `session/resume`, and `session/fork` check the model's provider before starting. Keyless providers such as Ollama always pass.
-- A missing provider account or credentials rejected mid-turn fail the request with `auth_required` (`-32000`). `message` and `data.details` name the `caudra auth login` command to run.
+- A missing provider account or credentials rejected mid-turn fail the request with `auth_required` (`-32000`). `message` and `data.details` name the `caudra auth login` command to run. For a sign-in rejected mid-turn, `data` also names the [refused account](#errors).
 - After sign-in exits, send `authenticate` with `methodId: "caudra-login"`. Caudra rereads provider accounts, resolves the default model as at startup, and adds newly available models. Retry the session request after `{}`. Missing default model credentials return `auth_required` with details. Other method IDs return `invalid_params`.
 - For sign-out, run `caudra auth logout` in a terminal. ACP has no `logout` method.
 
@@ -262,6 +262,15 @@ A failed request returns the same explanation in `message` and `data.details`.
 | `-32602` (invalid params) | Malformed params, unknown config option or value, or inactive subagent or task. |
 | `-32603` (internal error) | Other failures. `data.kind: "rate_limit"` means retries ran out. |
 | `-32800` (request cancelled) | `$/cancel_request` removed a queued request. |
+
+When a provider rejects a sign-in mid-turn and Caudra knows the account, `data` of the `-32000` error adds these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `"signInRefused"` |
+| `provider`, `providerAccount` | The provider and the account's name on this machine |
+| `hubProviderAccount` | The hub's own name for an account it lends. Absent for any other account. |
+| `renewable` | `true` for a subscription. Sign in to it again on this machine, or on the hub that lends it. `false` for a key. |
 
 Caudra skips non-JSON stdin lines and lines over 64 MiB. Oversized requests get `invalid_request` if `id` appears within the first 64 KiB.
 

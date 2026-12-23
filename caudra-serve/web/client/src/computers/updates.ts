@@ -14,6 +14,8 @@ const NOT_FOUND = 404
 const NO_UPDATE_ROUTE = new Set([NOT_FOUND, 405])
 /** What a node answers a start while another update runs: `RUNNING` in `caudra-serve/src/computers/updates.rs`. */
 const CONFLICT = 409
+/** How much of a log a page keeps, as much as its node does: `MAX_BYTES` in `caudra-serve/src/computers/update_log.rs`. */
+export const MAX_LOG_CHARS = 1024 * 1024
 /** The update protocol this page speaks: `PROTOCOL` in `caudra-serve/src/computers/updates.rs`. */
 export const UPDATE_PROTOCOL = 1
 
@@ -45,7 +47,7 @@ export const UPDATE_PHASES = ["waiting", "starting", "upgrading", "stopping", "s
 /** How one computer's update goes: `UpdateProgress` in `caudra-computer/src/registry/update.rs`. */
 const progressSchema = z.object({
   phase: z.enum(UPDATE_PHASES),
-  /** The last line the package manager wrote. */
+  /** The last line the upgrade wrote. */
   line: z.string().nullable(),
 })
 /** What one computer's update came to: `UpdateResult` in `caudra-computer/src/registry/update.rs`. */
@@ -64,6 +66,8 @@ const itemSchema = z.object({
   target: targetSchema,
   progress: progressSchema.nullable(),
   result: resultSchema.nullable(),
+  /** What the update left undone, whatever its result. Older nodes name none. */
+  warning: z.string().nullish(),
   /** The followers the node restarted itself, when the job asked it to. */
   restarted: z.array(z.object({ name: z.string(), error: z.string().nullable() })),
   /** Once its template published a version, the linked computers that follow it. */
@@ -73,12 +77,16 @@ const jobSchema = z.object({
   protocol: z.literal(UPDATE_PROTOCOL),
   job: z.number(),
   finished: z.boolean(),
+  /** Whether the node keeps what each update printed. Older nodes tell only the last line. */
+  logs: z.boolean().default(false),
   items: z.array(itemSchema),
   skipped: z.array(skipSchema),
   nodes: z.array(z.object({ target: nodeTargetSchema, result: nodeResultSchema.nullable() })).default([]),
 })
 const jobsSchema = z.object({ jobs: z.array(jobSchema) })
 const refusalSchema = z.object({ error: z.string(), reason: z.string() })
+/** Part of what an update printed. Offsets count every byte from its start, dropped ones included. */
+const logPartSchema = z.object({ from: z.number(), next: z.number(), end: z.number(), text: z.string() })
 const restartedSchema = z.object({ results: z.array(z.object({ id: z.string(), error: z.string().nullable() })) })
 
 /** Why a machine gave no answer to an update across machines. */
@@ -107,7 +115,17 @@ export type UpdateResult = z.infer<typeof resultSchema>
 export type UpdateFollower = z.infer<typeof followerSchema>
 export type UpdateItem = z.infer<typeof itemSchema>
 export type UpdateJob = z.infer<typeof jobSchema>
+export type UpdateLogPart = z.infer<typeof logPartSchema>
 export type RestartResult = z.infer<typeof restartedSchema>["results"][number]
+
+/** What a page has read of an update's log. */
+export interface UpdateLog {
+  text: string
+  /** Whether the node dropped earlier lines, because the log grew past its limit. */
+  cut: boolean
+  /** Whether the last read failed. */
+  failed: boolean
+}
 
 /** A computer to restart, as long as it still runs boot `boot`. */
 export interface RestartTarget {
@@ -123,6 +141,8 @@ export interface UpdatesApi {
   list: () => Promise<UpdateJob[]>
   /** Job `job` as it stands, cancelling it first when `cancel`. */
   status: (job: number, cancel: boolean) => Promise<UpdateJob>
+  /** What the latest update of computer `id` printed from offset `after` on. */
+  log: (id: string, after: number) => Promise<UpdateLogPart>
   restart: (targets: RestartTarget[]) => Promise<RestartResult[]>
 }
 
@@ -130,7 +150,7 @@ export const UPDATE = "Update"
 export const UPDATE_ALL = "Update all"
 export const UPDATING = "Updating…"
 export const NO_UPDATE_ROUTE_TEXT = "Update Caudra on this machine to update its computers."
-export const UPDATE_DETAIL = "Caudra upgrades the system packages of each computer, a few at a time."
+export const UPDATE_DETAIL = "Caudra upgrades the system packages and tools of each computer, a few at a time."
 export const READING_PLAN = "Checking what to update…"
 export const NOTHING_TO_UPDATE = "None of these computers can be updated."
 export const WILL_UPDATE = "To update"
@@ -145,6 +165,12 @@ export const HIDE = "Close"
 export const DONE = "Done"
 export const SHOW = "Show"
 export const DISMISS = "Dismiss"
+export const SHOW_LOG = "Show log"
+export const HIDE_LOG = "Hide log"
+export const LOG_EMPTY = "Nothing printed."
+export const LOG_CUT = "The log grew too long, so its first lines are gone."
+export const LOG_FAILED = "Can't read the log right now."
+export const EMPTY_LOG: UpdateLog = { text: "", cut: false, failed: false }
 export const WAITING = "Waiting"
 export const UPDATE_GONE = "This update is no longer listed, so its results are gone."
 export const RESTART_SELECTED = "Restart selected"
@@ -163,6 +189,20 @@ export const PHASE_LABELS: Record<UpdatePhase, string> = {
   sealing: "Sealing",
   previewing: "Testing",
   publishing: "Publishing",
+}
+
+/** `log` with `part`, which a read from offset `after` answered. A part that starts elsewhere replaces it: its node
+ * dropped what came before. */
+export function appendLog(log: UpdateLog, part: UpdateLogPart, after: number): UpdateLog {
+  const follows = part.from === after
+  const text = follows ? log.text + part.text : part.text
+  const cut = follows ? log.cut : part.from > 0
+  if (text.length <= MAX_LOG_CHARS) return { text, cut, failed: false }
+  return { text: text.slice(text.indexOf("\n", text.length - MAX_LOG_CHARS / 2) + 1), cut: true, failed: false }
+}
+
+export function logLabel(name: string): string {
+  return `Update log of ${name}`
 }
 
 export function updatesPath(node: NodeId): string {
@@ -195,6 +235,7 @@ export function updatesApi(fetch: Fetch, storage: TokenStorage, node: NodeId): U
     start: async (names) => jobSchema.parse(await send({ action: "start", ...named(names) })),
     list: async () => jobsSchema.parse(await send({ action: "list" })).jobs,
     status: async (job, cancel) => jobSchema.parse(await send({ action: cancel ? "cancel" : "status", job })),
+    log: async (id, after) => logPartSchema.parse(await send({ action: "log", id, after })),
     restart: async (targets) => restartedSchema.parse(await send({ action: "restart", targets })).results,
   }
 }

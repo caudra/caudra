@@ -130,6 +130,23 @@ export function useModelChoices(): { choices: ModelChoice[] | null; error: Compu
   return view
 }
 
+/** The MCP servers a session in the computer can pick, read when the hook mounts. None while the computer does not tell. */
+export function useComputerServers({ host, id, enrollment, boot }: SessionTarget): string[] {
+  const api = useApp((state) => state.computerNodeApi)
+  const [names, setNames] = useState<string[]>([])
+  useEffect(() => {
+    let current = true
+    api.servers({ host, id, enrollment, boot }).then(
+      (offered) => current && setNames(offered),
+      () => current && setNames([]),
+    )
+    return () => {
+      current = false
+    }
+  }, [api, host, id, enrollment, boot])
+  return names
+}
+
 export interface SessionsView {
   sessions: SessionEntry[] | null
   answering: string[]

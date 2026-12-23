@@ -1388,6 +1388,7 @@ fn sign_hub_in(linked: &Linked, url: &str, expired: bool) {
             } else {
                 now_millis() + TOKEN_LIFETIME_MS
             },
+            refresh_expires: None,
             account_id: None,
         }),
         client_id: CLIENT_ID.to_owned(),

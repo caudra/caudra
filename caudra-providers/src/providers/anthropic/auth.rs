@@ -18,7 +18,7 @@ use crate::provider_accounts::LoginCredential;
 use crate::provider_accounts::login_flow::{
     Challenge, LoginCancel, LoginError, LoginErrorKind, PastedLines, Redirect, expiry,
 };
-use crate::providers::oauth::{ProviderAccountStore, RefreshReason};
+use crate::providers::oauth::{ProviderAccountStore, RefreshReason, TokenError};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,7 +42,7 @@ pub(crate) const SCOPES: &str = "org:create_api_key user:profile user:inference 
 /// billing header. The API refuses a model released after the version it is
 /// told about, and its 400 names the minimum version. This has to move when a
 /// new Claude ships.
-pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.322";
+pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.357";
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -53,6 +53,9 @@ struct TokenResponse {
     expires_in: Option<u64>,
     #[serde(default)]
     expires_at: Option<u64>,
+    /// Seconds until the login itself ends, which a refresh does not extend.
+    #[serde(default)]
+    refresh_token_expires_in: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -88,7 +91,19 @@ fn http_client() -> Result<HttpClient, AgentError> {
     })
 }
 
-fn post_token(body: &impl Serialize) -> Result<TokenResponse, AgentError> {
+fn post_token(body: &impl Serialize) -> Result<TokenResponse, TokenError> {
+    let (status, text) = send_token_request(body)?;
+    if status != 200 {
+        return Err(TokenError::refused(
+            status,
+            &text,
+            oauth_error(status, &text),
+        ));
+    }
+    Ok(serde_json::from_str(&text).map_err(AgentError::from)?)
+}
+
+fn send_token_request(body: &impl Serialize) -> Result<(u16, String), AgentError> {
     let request = Request::builder()
         .method("POST")
         .uri(TOKEN_URL)
@@ -102,29 +117,7 @@ fn post_token(body: &impl Serialize) -> Result<TokenResponse, AgentError> {
     let mut response = http_client()?.send_blocking(request)?;
     let status = response.status().as_u16();
     let text = io::read_to_string(response.body_mut()).unwrap_or_default();
-    if status != 200 {
-        return Err(AgentError::api(
-            oauth_error_status(status, &text),
-            oauth_error(status, &text),
-        ));
-    }
-    serde_json::from_str(&text).map_err(AgentError::from)
-}
-
-fn oauth_error_code(body: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(body).ok()?;
-    parsed
-        .get("error")
-        .and_then(|error| error.as_str().or_else(|| error.get("type")?.as_str()))
-        .map(ToOwned::to_owned)
-}
-
-fn oauth_error_status(status: u16, body: &str) -> u16 {
-    if oauth_error_code(body).as_deref() == Some("invalid_grant") {
-        401
-    } else {
-        status
-    }
+    Ok((status, text))
 }
 
 fn oauth_error(status: u16, body: &str) -> String {
@@ -151,7 +144,7 @@ fn oauth_error(status: u16, body: &str) -> String {
 
 fn into_oauth_tokens(
     response: TokenResponse,
-    fallback_refresh: Option<String>,
+    previous: Option<&OAuthTokens>,
 ) -> Result<OAuthTokens, AgentError> {
     if response.access_token.is_empty() {
         return Err(AgentError::Config {
@@ -161,7 +154,7 @@ fn into_oauth_tokens(
     let refresh = response
         .refresh_token
         .filter(|token| !token.is_empty())
-        .or(fallback_refresh)
+        .or_else(|| previous.map(|tokens| tokens.refresh.clone()))
         .ok_or_else(|| AgentError::Config {
             message: "Anthropic token response did not include a refresh token".into(),
         })?;
@@ -184,10 +177,15 @@ fn into_oauth_tokens(
                     .saturating_mul(1000),
             )
         });
+    let refresh_expires = response
+        .refresh_token_expires_in
+        .map(|secs| now.saturating_add(secs.saturating_mul(1000)))
+        .or_else(|| previous.and_then(|tokens| tokens.refresh_expires));
     Ok(OAuthTokens {
         access: response.access_token,
         refresh,
         expires,
+        refresh_expires,
         account_id: None,
     })
 }
@@ -209,12 +207,11 @@ pub(crate) fn refresh_from_storage(
     )
 }
 
-pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentError> {
+pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, TokenError> {
     if tokens.refresh.is_empty() {
-        return Err(AgentError::api(
-            401,
-            "Anthropic credentials do not include a refresh token",
-        ));
+        return Err(
+            AgentError::api(401, "Anthropic credentials do not include a refresh token").into(),
+        );
     }
     debug!(
         expired = tokens.is_expired(),
@@ -225,7 +222,7 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
         refresh_token: &tokens.refresh,
         client_id: CLIENT_ID,
     })?;
-    into_oauth_tokens(response, Some(tokens.refresh.clone()))
+    Ok(into_oauth_tokens(response, Some(tokens))?)
 }
 
 /// A browser login waiting for its redirect. It holds the PKCE verifier and
@@ -296,7 +293,8 @@ pub(crate) fn finish(
         client_id: CLIENT_ID,
         code_verifier: &pending.verifier,
         state: &pending.state,
-    })?;
+    })
+    .map_err(AgentError::from)?;
     cancel.check()?;
     let tokens = into_oauth_tokens(response, None).map_err(|_| LoginErrorKind::InvalidResponse)?;
     let identity = fetch_identity(&tokens).unwrap_or_else(|error| {
@@ -548,6 +546,7 @@ mod tests {
     const DENIED_REDIRECT: &str =
         "http://localhost:1234/callback?error=access_denied&state=expected";
     const CANARY: &str = "canary-41b7";
+    const LOGIN_END: u64 = 4_000_000_000_000;
     const LIFETIME: Duration = Duration::from_secs(60);
 
     fn pending(listener: Option<TcpListener>, deadline: Instant) -> PendingOAuth {
@@ -727,19 +726,37 @@ mod tests {
         assert!(browser.join().unwrap().starts_with("HTTP/1.1 200 OK"));
     }
 
+    fn stored_tokens() -> OAuthTokens {
+        OAuthTokens {
+            access: "old-access".into(),
+            refresh: "old-refresh".into(),
+            expires: 0,
+            refresh_expires: Some(LOGIN_END),
+            account_id: None,
+        }
+    }
+
     #[test]
-    fn refresh_response_preserves_rotating_token_fallback() {
-        let tokens = into_oauth_tokens(
-            TokenResponse {
-                access_token: "new-access".into(),
-                refresh_token: None,
-                expires_in: Some(60),
-                expires_at: None,
-            },
-            Some("old-refresh".into()),
-        )
-        .unwrap();
+    fn a_sparse_refresh_response_keeps_the_refresh_token_and_the_end_of_the_login() {
+        let response = serde_json::from_str(r#"{"access_token":"new-access","expires_in":60}"#);
+
+        let tokens = into_oauth_tokens(response.unwrap(), Some(&stored_tokens())).unwrap();
+
         assert_eq!(tokens.refresh, "old-refresh");
+        assert_eq!(tokens.refresh_expires, Some(LOGIN_END));
+    }
+
+    #[test]
+    fn a_token_response_says_when_the_login_ends() {
+        let response = serde_json::from_str(
+            r#"{"access_token":"a","refresh_token":"r","expires_in":60,"refresh_token_expires_in":3600}"#,
+        );
+        let before = now_millis();
+
+        let tokens = into_oauth_tokens(response.unwrap(), Some(&stored_tokens())).unwrap();
+
+        let ends = before + 3_600_000..=now_millis() + 3_600_000;
+        assert!(ends.contains(&tokens.refresh_expires.unwrap()));
     }
 
     #[test]
@@ -765,16 +782,5 @@ mod tests {
         .unwrap();
         assert!(refresh.get("scope").is_none());
         assert_eq!(refresh["refresh_token"], "refresh");
-    }
-
-    #[test]
-    fn invalid_grant_is_an_authentication_error() {
-        assert_eq!(
-            oauth_error_status(
-                400,
-                r#"{"error":"invalid_grant","error_description":"invalid refresh"}"#,
-            ),
-            401
-        );
     }
 }

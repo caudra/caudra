@@ -1178,6 +1178,7 @@ fn lent_work() -> Lease {
         access: ACCESS.into(),
         refresh: String::new(),
         expires: u64::MAX,
+        refresh_expires: None,
         account_id: None,
     })
 }

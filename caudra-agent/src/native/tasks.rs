@@ -1022,6 +1022,7 @@ mod tests {
     fn ask() -> AgentEvent {
         AgentEvent::AuthRequired {
             request_id: REQUEST.into(),
+            refused: None,
         }
     }
 

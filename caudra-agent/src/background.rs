@@ -8882,6 +8882,7 @@ mod tests {
             envelope.task = Some(origin);
             envelope.event = AgentEvent::AuthRequired {
                 request_id: String::new(),
+                refused: None,
             };
             assert!(fixture.tasks.owns_event(&envelope));
             fixture.tasks.stop().await.unwrap();
@@ -10485,6 +10486,7 @@ mod tests {
             let mut interaction = fixture.events.recv_async().await.unwrap();
             interaction.event = AgentEvent::AuthRequired {
                 request_id: String::new(),
+                refused: None,
             };
             assert!(fixture.tasks.event_is_current(&interaction));
             fixture.tasks.shutdown().await.unwrap();

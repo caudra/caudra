@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { ALREADY_RUNNING } from "../client/src/computers/bulk"
-import { RUNNING_DRAFT_NOTE, STOPPED_NOTE, UPDATE_PROTOCOL, UPDATES_ROUTE, type UpdateJob, type UpdatePlan } from "../client/src/computers/updates"
+import { HIDE_LOG, LOG_EMPTY, logLabel, RUNNING_DRAFT_NOTE, SHOW_LOG, STOPPED_NOTE, UPDATE_PROTOCOL, UPDATES_ROUTE, type UpdateJob, type UpdatePlan } from "../client/src/computers/updates"
 import { selectionAction } from "./menus"
 
 const COMPUTERS_PAGE = "/hub/computers"
@@ -23,6 +23,10 @@ const FOLLOWERS = [
 const SKIPPED = { name: "e2e-scratch", reason: "Temporary computers are not updated." }
 const UPGRADE_LINE = "Unpacking libc6 (2.39-0ubuntu8.4) over (2.39-0ubuntu8.3) ..."
 const UPGRADE_FAILED = "The package upgrade failed (exit code 100). E: Could not get lock /var/lib/dpkg/lock-frontend"
+const SCRIPT_WARNING = "The upgrade script 50-rea failed (exit code 1)."
+/** What the first computer's upgrade printed while it ran, longer than the log's box, and then up to its end. */
+const LIVE_LOG = [...Array.from({ length: 60 }, (_, index) => `Unpacking package ${index} ...`), UPGRADE_LINE, ""].join("\n")
+const WHOLE_LOG = `${LIVE_LOG}${UPGRADE_FAILED}\n`
 const RUNNING_ELSEWHERE = { error: "an update is running already. Wait for it to end or cancel it", reason: "invalid" }
 
 interface Runtime {
@@ -42,6 +46,7 @@ interface Sent {
   action: string
   names?: string[]
   job?: number
+  after?: number
   targets?: { id: string; boot: number }[]
 }
 
@@ -85,7 +90,7 @@ async function remove(page: Page, names: string[]) {
 }
 
 function job(finished: boolean, items: UpdateJob["items"]): UpdateJob {
-  return { protocol: UPDATE_PROTOCOL, job: 7, finished, items, skipped: [SKIPPED], nodes: [] }
+  return { protocol: UPDATE_PROTOCOL, job: 7, finished, logs: true, items, skipped: [SKIPPED], nodes: [] }
 }
 
 /** The update route of a node that plans `plan`, runs the job through `jobs` one status read at a time, the last one from
@@ -104,6 +109,10 @@ function updates(plan: UpdatePlan, jobs: UpdateJob[], busy: UpdateJob | null = n
         return route.fulfill({ json: { jobs: busy && sent.some((earlier) => earlier.action === "start") ? [busy] : [] } })
       case "status":
         return route.fulfill({ json: jobs.length > 1 ? jobs.shift() : jobs[0] })
+      case "log": {
+        const printed = jobs.length > 1 ? LIVE_LOG : WHOLE_LOG
+        return route.fulfill({ json: { from: body.after, next: printed.length, end: printed.length, text: printed.slice(body.after) } })
+      }
       case "restart":
         return route.fulfill({ json: { results: body.targets!.map((target) => ({ id: target.id, error: null })) } })
       default:
@@ -151,8 +160,8 @@ test("a person updates chosen computers and restarts a linked computer onto the 
       { target: TEMPLATE, progress: { phase: "waiting", line: null }, result: null, restarted: [], followers: [] },
     ])
     const finished = job(true, [
-      { target, progress: null, result: { result: "failed", error: UPGRADE_FAILED }, restarted: [], followers: [] },
-      { target: TEMPLATE, progress: null, result: { result: "published", version: 2 }, restarted: [], followers: FOLLOWERS },
+      { target, progress: { phase: "upgrading", line: UPGRADE_LINE }, result: { result: "failed", error: UPGRADE_FAILED }, restarted: [], followers: [] },
+      { target: TEMPLATE, progress: null, result: { result: "published", version: 2 }, warning: SCRIPT_WARNING, restarted: [], followers: FOLLOWERS },
     ])
     const route = updates({ targets: [target, TEMPLATE], skipped: [SKIPPED], nodes: [] }, [running, running, finished])
     await page.route(UPDATES, route.handle)
@@ -173,9 +182,18 @@ test("a person updates chosen computers and restarts a linked computer onto the 
     await expect(upgrading).toContainText(UPGRADE_LINE)
     await expect(row(page, first).getByTestId("computer-updating")).toHaveCount(1)
     await shot(page, "progress", testInfo)
+    await upgrading.getByRole("button", { name: `${SHOW_LOG} ${first}` }).click()
+    const log = upgrading.getByRole("region", { name: logLabel(first) })
+    await expect(log).toContainText(UPGRADE_LINE)
 
     await expect(upgrading).toHaveAttribute("data-result", "failed")
     await expect(upgrading).toContainText(UPGRADE_FAILED)
+    await expect(log).toHaveText(WHOLE_LOG)
+    await expect.poll(() => log.evaluate((box) => box.scrollTop > 0 && box.scrollHeight - box.scrollTop - box.clientHeight < 1)).toBe(true)
+    await shot(page, "log", testInfo)
+    await upgrading.getByRole("button", { name: `${HIDE_LOG} ${first}` }).click()
+    await expect(log).toHaveCount(0)
+    await expect(dialog.getByTestId("computer-update-warning")).toHaveText(SCRIPT_WARNING)
     await expect(dialog.getByTestId("computer-update-status")).toContainText("Update finished")
     await expect(row(page, first).getByTestId("computer-updating")).toHaveCount(0)
     const followers = dialog.getByTestId("computer-update-followers")
@@ -230,6 +248,8 @@ test("updating a stopped computer upgrades it and leaves it stopped", async ({ p
     await expect(dialog.locator(`[data-testid="computer-update-item"][data-computer="${name}"]`)).toHaveAttribute("data-result", "updated")
     await expect(dialog.getByTestId("computer-update-status")).toContainText("Update finished")
     await expect(state).toHaveAttribute("data-state", "stopped")
+    await dialog.getByTestId("computer-update-log-toggle").click()
+    await expect(dialog.getByTestId("computer-update-log")).toHaveText(LOG_EMPTY)
   } finally {
     await remove(page, [name])
   }

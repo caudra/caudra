@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
+import { Fragment, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import {
   AppWindowIcon,
@@ -33,7 +33,8 @@ import { placeTab } from "#web/center/place-tab"
 import { HOME_LABEL, NEW_CHAT, TabActionItems, usePreview } from "#web/center/tab-menu"
 import { useMachineNotes, useNewTabItems, type NewTabItem } from "#web/center/new-tab-items"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "#web/center/dnd"
+import { draggedItem, dropZone, endDrag, insertionIndex, openable, opensTab, startTabDrag, useDragged, type DropZone } from "#web/center/dnd"
+import { MENTION_DROP, mentionFiles, mentionTargetAt } from "#web/center/mention-drop"
 import {
   activeTab,
   browserProjectKey,
@@ -91,11 +92,12 @@ import { NO_PROJECTS, PLACE_SEPARATOR } from "@/projects/api"
 import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention, sessionMode } from "@/sessions/organization"
 import { MODE_TONES } from "#web/sessions/session-row"
-import { machineLabel, NO_STATUS, projectsOf, terminalKey, useApp, watchFields } from "@/store"
+import { machineLabel, NO_STATUS, projectsOf, StoreContext, terminalKey, useApp, watchFields } from "@/store"
 import { computerTerminalLabel, terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "#web/workbench/editors"
 import { FileTabTools } from "#web/workbench/file-tab-tools"
+import { DropOverlay } from "#web/workbench/uploads/drop-zone"
 import { compareTitle, mergePreviewNote } from "@/workbench/compare"
 import { dirty, SHORT_HASH } from "@/workbench/model"
 import { useCommitDetail } from "#web/workbench/source-control/commit-detail"
@@ -699,6 +701,8 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   const moveTab = useApp((state) => state.moveCenterTab)
   const splitTab = useApp((state) => state.splitCenterTab)
   const openSession = useApp((state) => state.open)
+  const dropFiles = useApp((state) => state.dropFiles)
+  const store = useContext(StoreContext)!
   const dragging = useDragged()
   const section = useRef<HTMLElement>(null)
   const slot = useRef<HTMLDivElement>(null)
@@ -706,6 +710,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   const list = useRef<HTMLDivElement>(null)
   const [insertAt, setInsertAt] = useState<number | null>(null)
   const [zone, setZone] = useState<DropZone | null>(null)
+  const [mentionBox, setMentionBox] = useState<DOMRect | null>(null)
 
   useLayoutEffect(() => {
     const element = slot.current
@@ -733,6 +738,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
     if (dragging === null) {
       setInsertAt(null)
       setZone(null)
+      setMentionBox(null)
     }
   }, [dragging])
 
@@ -755,9 +761,10 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
       <div
         className={cn("tab-bar flex shrink-0 items-center border-b", focused && "shadow-[inset_0_2px_0_0_var(--primary)]")}
         onDragOver={(event) => {
-          if (draggedItem(event.dataTransfer) === null) return
+          const item = draggedItem(event.dataTransfer)
+          if (item === null || !opensTab(item)) return
           event.preventDefault()
-          event.dataTransfer.dropEffect = "move"
+          event.dataTransfer.dropEffect = "files" in item ? "copy" : "move"
           setInsertAt(dropIndex(event.clientX))
         }}
         onDragLeave={(event) => {
@@ -765,10 +772,11 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
         }}
         onDrop={(event) => {
           const item = draggedItem(event.dataTransfer)
-          if (item === null || group === null) return
+          if (item === null || group === null || !opensTab(item)) return
           event.preventDefault()
           const index = dropIndex(event.clientX)
           if ("tab" in item) moveTab(item.tab, group, index)
+          else if ("files" in item) dropFiles(item.files.worktree, openable(item.files), { group, index })
           else openSession(item.session, { group, index })
           endDrag()
         }}
@@ -822,23 +830,37 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
             className="absolute inset-0 z-20"
             data-testid="pane-drop-target"
             onDragOver={(event) => {
-              if (draggedItem(event.dataTransfer) === null) return
+              const item = draggedItem(event.dataTransfer)
+              if (item === null) return
+              const mention = "files" in item ? mentionTargetAt(event.clientX, event.clientY) : null
+              setMentionBox(mention?.box ?? null)
+              if (mention === null && !opensTab(item)) return setZone(null)
               event.preventDefault()
-              event.dataTransfer.dropEffect = "move"
-              setZone(dropZone(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY))
+              event.dataTransfer.dropEffect = "files" in item ? "copy" : "move"
+              setZone(mention !== null ? null : dropZone(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY))
             }}
-            onDragLeave={() => setZone(null)}
+            onDragLeave={() => {
+              setZone(null)
+              setMentionBox(null)
+            }}
             onDrop={(event) => {
               const item = draggedItem(event.dataTransfer)
               if (item === null) return
               event.preventDefault()
               const target = dropZone(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY)
-              if ("session" in item) openSession(item.session, target === "center" ? { group } : { split: target, beside: group })
+              const placement = target === "center" ? { group } : { split: target, beside: group }
+              const mention = "files" in item ? mentionTargetAt(event.clientX, event.clientY) : null
+              if ("session" in item) openSession(item.session, placement)
+              else if ("files" in item) {
+                if (mention !== null) mentionFiles(store.getState(), mention.sessionId, item.files)
+                else dropFiles(item.files.worktree, openable(item.files), placement)
+              }
               else if (target !== "center") splitTab(item.tab, group, target)
               else if (!tabs.includes(item.tab)) moveTab(item.tab, group, tabs.length)
               endDrag()
             }}
           >
+            {mentionBox !== null && <DropOverlay box={mentionBox} title={MENTION_DROP} />}
             {zone !== null && <div className={cn("pointer-events-none absolute rounded-sm border-2 border-primary/60 bg-primary/15", ZONE_CLASS[zone])} />}
           </div>
         )}

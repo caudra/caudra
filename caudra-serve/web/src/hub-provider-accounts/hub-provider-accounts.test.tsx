@@ -7,8 +7,8 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubProvidersPage, LOADING_HUB_PROVIDER_ACCOUNTS } from "#web/hub-provider-accounts/providers-page"
 import { NodeHubProviderAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-provider-accounts/node-assignment"
 import { providerAccountsPath } from "@/provider-accounts/api"
-import { COPILOT_REVOKE_NOTE, HUB_READER, hubOwnProviderAccountsFailed, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, noteText, unlendableDetail } from "@/hub-provider-accounts/text"
-import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-provider-accounts"
+import { COPILOT_REVOKE_NOTE, HUB_READER, hubOwnProviderAccountsFailed, METHOD_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, noteText, SIGN_IN_REFUSED, signedInAgainAs, signInAgainTitle, unlendableDetail } from "@/hub-provider-accounts/text"
+import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT, UPDATE_TO_SIGN_IN } from "@/headless/use-hub-provider-accounts"
 import { FLEET_HUB_PROVIDER_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubEndpoint, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubProviderAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubProviderAccount, type HubProviderAccountsReply, type Login, type LoginChoice } from "@/hub-provider-accounts/api"
 import { signedInAs } from "#web/hub-provider-accounts/login-dialog"
 import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo, usedBy } from "@/hub-provider-accounts/text"
@@ -52,6 +52,7 @@ const LISTING: HubProviderAccountsReply = {
 const CHOICES: LoginChoice[] = [
   { provider: "anthropic", name: "Anthropic", source: "built_in", methods: ["subscription", "api_key"], key_optional: false, needs_host: false },
   { provider: "copilot-enterprise", name: "Copilot Enterprise", source: "built_in", methods: ["subscription"], key_optional: false, needs_host: true },
+  { provider: "xai", name: "xAI", source: "built_in", methods: ["device", "browser", "api_key"], key_optional: false, needs_host: false },
   { provider: "ninfer", name: "Ninfer", source: "custom", methods: ["api_key"], key_optional: true, needs_host: false },
   { provider: "groq", name: "Groq", source: "catalog", methods: ["api_key"], key_optional: false, needs_host: false },
 ]
@@ -62,9 +63,15 @@ const READING_POLL_MS = 1_000
 const MICROTASK_TURNS = 20
 const SERVER_ERROR = 500
 const NOT_FOUND_STATUS = 404
+const BAD_REQUEST = 400
+const CREATED = 201
 const LIST_FAILED = "The hub's accounts could not be read."
 const REFRESH_FAILED = "The hub could not start a read."
 const FAILED_READING = "The provider refused the account's sign-in. Sign in to it again on this server."
+
+const OTHER_ACCOUNT = "That is another account than work, so nothing was saved."
+const AUTHORIZE_URL = "https://example.invalid/authorize"
+const REFUSED_ACCOUNT: FleetHubProviderAccount = { ...FLEET[0]!, hub_reading: { state: "failed", reading: false, reason: FAILED_READING, sign_in_refused: true } }
 
 interface Sent {
   path: string
@@ -410,6 +417,95 @@ test("starting again cancels the login still waiting", async () => {
   await click("login-restart")
 
   expect(sent.map(({ path, method }) => [method, path])).toEqual([["POST", LOGINS_PATH], ["DELETE", loginPath(LOGIN_ID)]])
+})
+
+const pasteLogin = (state: Login["state"], extra: Partial<Login> = {}): Login => ({ ...apiKeyLogin(state, extra), challenge: { kind: "paste", authorize_url: AUTHORIZE_URL } })
+
+test("only a refused sign-in is marked on its card, and every subscription but no key can be signed in to again", async () => {
+  const listed: FleetHubProviderAccount[] = [
+    REFUSED_ACCOUNT,
+    { ...FLEET[0]!, provider_account: "unread", hub_reading: { state: "failed", reading: false, reason: LIST_FAILED } },
+    { ...FLEET[0]!, provider_account: "key", kind: "api_key" },
+  ]
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply(listed)) : undefined))
+
+  const cards = [...document.querySelectorAll('[data-testid="hub-provider-account"]')]
+  expect(cards.map((card) => card.querySelector('[data-testid="hub-provider-account-sign-in-refused"]')?.textContent ?? null)).toEqual([SIGN_IN_REFUSED, null, null])
+  expect(cards.map((card) => card.querySelector('[data-testid="sign-in-again"]') !== null)).toEqual([true, true, false])
+})
+
+test("signing in again skips the picker, names the account it replaces, and reads the accounts again", async () => {
+  let ownReads = 0
+  const { sent, refreshes } = await mount(<HubProvidersPage />, ({ path, method }) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([REFUSED_ACCOUNT]))
+    if (path === FLEET_REFRESH_PATH) return new Response(null, { status: ACCEPTED })
+    if (path === providerAccountsPath(SELF_NODE)) {
+      ownReads++
+      return Response.json({ revision: "r1", across: [], providers: [] })
+    }
+    if (path === LOGINS_PATH && method === "POST") return Response.json(pasteLogin("pending"), { status: CREATED })
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json(pasteLogin("done", { provider_account: "work" }))
+    return undefined
+  })
+  const before = [refreshes.length, ownReads]
+
+  await click("sign-in-again")
+  expect(testId("hub-login")?.textContent).toContain(signInAgainTitle("work"))
+  expect(testId("login-choices")).toBeNull()
+  await type("code")
+  await act(async () => (testId("login-answer") as HTMLFormElement).requestSubmit())
+  await settled()
+
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([
+    [LOGINS_PATH, { provider: "anthropic", method: "subscription", notice_accepted: false, provider_account: "work" }],
+    [loginFinishPath(LOGIN_ID), { pasted: "code" }],
+  ])
+  expect(testId("login-done")?.textContent).toBe(signedInAgainAs("work"))
+  expect([refreshes.length, ownReads]).toEqual(before.map((count) => count + 1))
+})
+
+test("signing in again to another account says nothing was saved, and Start again returns to the same account", async () => {
+  const { sent } = await mount(<HubProvidersPage />, ({ path, method }) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([REFUSED_ACCOUNT]))
+    if (path === LOGINS_PATH && method === "POST") return Response.json(pasteLogin("pending"), { status: CREATED })
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json(pasteLogin("failed", { problem: { kind: "other_account", error: OTHER_ACCOUNT } }))
+    return undefined
+  })
+
+  await click("sign-in-again")
+  await type("code")
+  await act(async () => (testId("login-answer") as HTMLFormElement).requestSubmit())
+  await settled()
+  expect(testId("login-ended")?.textContent).toContain(OTHER_ACCOUNT)
+
+  await click("login-restart")
+  expect(testId("login-answer")).not.toBeNull()
+  expect(sent.filter(({ path }) => path === LOGINS_PATH).map(({ body }) => (body as { provider_account: string }).provider_account)).toEqual(["work", "work"])
+})
+
+test("a machine too old to sign in to a saved account again says to update it", async () => {
+  await mount(<HubProvidersPage />, ({ path }) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([REFUSED_ACCOUNT]))
+    return path === LOGINS_PATH ? Response.json({ error: "unknown field" }, { status: BAD_REQUEST }) : undefined
+  })
+
+  await click("sign-in-again")
+
+  expect(testId("login-refused")?.textContent).toBe(UPDATE_TO_SIGN_IN)
+})
+
+test("a provider with several subscription logins asks which one to sign in again with", async () => {
+  const { sent } = await mount(<HubProvidersPage />, ({ path }) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([{ ...REFUSED_ACCOUNT, provider: "xai", provider_name: "xAI" }]))
+    return path === LOGINS_PATH ? Response.json({ ...pasteLogin("pending"), provider: "xai" }, { status: CREATED }) : undefined
+  })
+
+  await click("sign-in-again")
+  expect([...testId("login-methods")!.querySelectorAll("button")].map((button) => button.textContent)).toEqual([METHOD_LABELS.device, METHOD_LABELS.browser])
+  expect(sent).toEqual([])
+  await click("login-method-browser")
+
+  expect(sent.map(({ body }) => body)).toEqual([{ provider: "xai", method: "browser", notice_accepted: false, provider_account: "work" }])
 })
 
 test("a node's assignment saves the checked accounts against the revision read, and shows the provider's warning", async () => {

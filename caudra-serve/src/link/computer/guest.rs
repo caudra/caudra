@@ -100,7 +100,7 @@ fn run(value: &[u8], tools: BuildTools) -> Result<()> {
     };
     let identity = NodeIdentity::load_or_create(&state)?;
     let pins = ComputerHub::open(&state, binding.hub)?;
-    Builder::new_current_thread()
+    let ended = Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
@@ -137,7 +137,9 @@ fn run(value: &[u8], tools: BuildTools) -> Result<()> {
                 super::sessions::serve(link, home, storage, Arc::clone(&tools), asks)
             })
             .await
-        })
+        });
+    tools.shutdown();
+    ended
 }
 
 /// Listens at `path`, which only the holder of the node's lease may replace.

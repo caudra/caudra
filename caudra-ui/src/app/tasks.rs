@@ -1319,6 +1319,7 @@ pub(super) fn task_response_current(
         background.event_is_current(&Envelope {
             event: AgentEvent::AuthRequired {
                 request_id: String::new(),
+                refused: None,
             },
             subagent: None,
             run_id: BACKGROUND_EVENT_RUN_ID,

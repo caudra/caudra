@@ -246,6 +246,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-relay-inputs.py
 	$(PYTHON) scripts/test-relay-release.py
 	$(PYTHON) scripts/test-computer-images.py
+	$(PYTHON) computer-images/test_update_system.py
 	$(PYTHON) scripts/test-persisted-formats.py
 	$(PYTHON) scripts/test-feature-parity.py
 	$(PYTHON) scripts/test-check-syntax-locks.py

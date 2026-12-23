@@ -61,6 +61,7 @@ Paste images or PDFs, drop files anywhere in chat, or use `Images` or `PDF` in `
 - Images can be PNG, JPEG, WebP, or GIF. Pasting or picking HEIC or any other file type is refused.
 - PDF drops, pastes, and the `PDF` item need a server that supports PDF prompts. Otherwise the item is disabled with `Needs a newer server`. A model that cannot read PDFs gets a note naming each attached PDF instead. The server refuses a prompt whose PDFs have more pages than the model reads in one request.
 - Dropped files that are not images or PDFs, images and PDFs past the limits, and dropped folders upload to `.caudra/uploads` in the session's directory, with the [upload progress card](/docs/serve/files/#upload-files-and-folders). The draft links each file and folder once it is there. A `.gitignore` in that folder keeps uploads out of Git.
+- Files and folders dragged from the [`Files` tree](/docs/serve/files/#move-and-copy-files-and-folders) onto the message box become mentions. The session must be on the same machine, and its directory must contain them.
 - A session outside every listed project takes only images and PDFs.
 - Pasting 32 KiB of text or more creates a text attachment. The model still reads it as context. The 512 KiB message text limit includes text attachments.
 

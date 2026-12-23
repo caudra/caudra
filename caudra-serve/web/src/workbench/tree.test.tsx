@@ -1,18 +1,22 @@
 import { afterAll, afterEach, beforeAll, expect, jest, test } from "bun:test"
 import { act, Profiler, useState } from "react"
+import { toast } from "sonner"
 
 import { activeTab, worktreeKey } from "@/center/model"
 import * as icons from "#web/components/file-icon"
 import { LONG_PRESS_MS } from "#web/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
+import { undoHistory } from "@/lib/undo"
 import { useApp, type AppStore } from "@/store"
 import { hold, lift, type At } from "#web/test/touch"
 import { NOTHING_SELECTED, SAME_ITEM, SELECT_A_FILE } from "@/workbench/compare"
 import { COMPARE_LABELS } from "./compare-selection"
 import type { HostedWorkbench } from "./editors"
+import type { Document } from "@/workbench/model"
 import type { Tree } from "@/workbench/schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import { Listings } from "./listings"
+import { UNSAVED_MOVE } from "./use-moves"
 import { FileTree, HAS_NOTES, IGNORED, SHOW_NOTES_FILES } from "./tree"
 import { EXPAND_ON_HOVER_MS } from "./uploads/use-drop"
 
@@ -25,6 +29,7 @@ const LISTINGS: Record<string, Tree> = {
   "src/app": { entries: [entry("src/app/view.ts", "file"), entry(TARGET, "file")], truncated: false },
   "src/lib": { entries: [], truncated: false },
 }
+const EMPTY: Tree = { entries: [], truncated: false }
 const IMAGE = "shot.png"
 const IMAGE_NOTES = "shot.png.caudra.json"
 const NOTES_SETTING = "caudra-files-notes"
@@ -45,7 +50,7 @@ afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", cl
 let relist = (_path: string, _tree: Tree) => undefined as void
 
 /** The Files tree over a worktree whose folders list only once read, as the workbench reads them. */
-function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> }) {
+function Files({ client = {}, documents = {} }: { client?: Partial<HostedWorkbench["client"]>; documents?: Record<string, Partial<Document>> }) {
   const [listings] = useState(() => new Listings({ "": LISTINGS[""]! }))
   relist = (path, tree) => listings.set(previous => ({ ...previous, [path]: tree }))
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
@@ -53,8 +58,8 @@ function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> })
     const tab = state.center.tabs[activeTab(state.center)]
     return tab?.kind === "file" && worktreeKey(tab) === worktreeKey(WORKTREE) ? tab.path : null
   })
-  const loadChildren = async (path: string) => { await Promise.resolve(); listings.set(previous => ({ ...previous, [path]: LISTINGS[path]! })) }
-  const workbench = { listings, expanded, setExpanded, loadChildren, settle: async () => undefined, status: null, documents: {} }
+  const loadChildren = async (path: string) => { await Promise.resolve(); listings.set(previous => ({ ...previous, [path]: LISTINGS[path] ?? EMPTY })) }
+  const workbench = { listings, expanded, setExpanded, loadChildren, settle: async () => undefined, refresh: async () => undefined, status: null, documents }
   return <FileTree hosted={{ worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench} current={current} shown />
 }
 
@@ -282,6 +287,116 @@ test("files held over a closed folder open it after a moment", async () => {
   expect(item("src")!.getAttribute("aria-expanded")).toBe("false")
   await act(async () => jest.advanceTimersByTime(EXPAND_ON_HOVER_MS))
   expect(item("src")!.getAttribute("aria-expanded")).toBe("true")
+})
+
+/** Drags the row `from` over `to`, as a browser fires the events, and answers the effect the last hold showed. */
+async function dragRow(from: string, to: () => Element, { drop = true, ...keys }: { drop?: boolean; ctrlKey?: boolean } = {}) {
+  const types: string[] = []
+  const dataTransfer = { types, dropEffect: "none", effectAllowed: "none", setData: (type: string) => { types.push(type) }, setDragImage: () => undefined }
+  const fire = (type: string, target: Element) => act(async () => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, ...keys })
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer })
+    target.dispatchEvent(event)
+  })
+  const source = rowOf(from)
+  await fire("dragstart", source)
+  await fire("dragover", to())
+  if (drop && dataTransfer.dropEffect !== "none") await fire("drop", to())
+  await fire("dragend", source)
+  return dataTransfer.dropEffect
+}
+const root = () => document.querySelector('[aria-label="File tree"]')!
+const alertButton = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="alertdialog"] button')].find(button => button.textContent === label)!
+/** A client that lists {@link LISTINGS} and records what it is asked to move and copy. */
+function movingClient() {
+  const asked: unknown[][] = []
+  const record = (name: string) => async (...args: unknown[]) => { asked.push([name, ...args]) }
+  const client = { tree: async (path = "") => LISTINGS[path]!, rename: record("rename"), copy: record("copy") }
+  return { asked, client }
+}
+
+test("a picked row drags every picked row, into the folder of the file under the pointer", async () => {
+  const { asked, client } = movingClient()
+  await mountInApp(<Files client={client} />)
+  await click("src")
+  await click("app")
+  await click("lib")
+  await click("README.md", { ctrlKey: true })
+
+  await dragRow("lib", () => item("main.ts")!)
+
+  expect(asked).toEqual([["rename", "src/lib", "src/app/lib", false], ["rename", "README.md", "src/app/README.md", false]])
+})
+
+test("a row that is not picked drags alone, and Ctrl copies it", async () => {
+  const { asked, client } = movingClient()
+  await mountInApp(<Files client={client} />)
+  await click("src")
+  expect(await dragRow("README.md", () => item("src")!, { ctrlKey: true })).toBe("copy")
+  expect(asked).toEqual([["copy", "README.md", "src/README.md", false]])
+})
+
+test("a copy dropped into its own folder takes a free name", async () => {
+  const { asked, client } = movingClient()
+  await mountInApp(<Files client={client} />)
+  await dragRow("README.md", root, { ctrlKey: true })
+  expect(asked).toEqual([["copy", "README.md", "README copy.md", false]])
+})
+
+test.each<[string, string, () => Element]>([
+  ["a folder over a folder in it", "src", () => item("app")!],
+  ["a folder over itself", "src", () => item("src")!],
+  ["a file over the folder it is in", "README.md", root],
+])("%s shows no target and moves nothing", async (_, from, to) => {
+  const { asked, client } = movingClient()
+  await mountInApp(<Files client={client} />)
+  await click("src")
+  expect(await dragRow(from, to)).toBe("none")
+  expect(document.querySelector('[data-drop]')).toBeNull()
+  expect(asked).toEqual([])
+})
+
+test("a moved file's tab stays open on it, and Undo moves both back", async () => {
+  const { asked, client } = movingClient()
+  const { store } = await mountInApp(<Files client={client} />)
+  const open = () => Object.values(store.getState().center.tabs).flatMap(tab => tab.kind === "file" ? [tab.path] : [])
+  await act(async () => { store.getState().openFile(WORKTREE, "README.md") })
+
+  await dragRow("README.md", () => item("src")!)
+  expect(open()).toEqual(["src/README.md"])
+  await act(() => undoHistory.undo())
+
+  expect(asked).toEqual([["rename", "README.md", "src/README.md", false], ["rename", "src/README.md", "README.md", false]])
+  expect(open()).toEqual(["README.md"])
+})
+
+test.each<[string, unknown[][]]>([
+  ["Replace", [["rename", "src/app", "app", true], ["rename", "src/lib", "lib", false]]],
+  ["Skip existing", [["rename", "src/lib", "lib", false]]],
+  ["Cancel", []],
+])("a name in the way asks once before anything moves, and %s does as it says", async (choice, expected) => {
+  const { asked, client } = movingClient()
+  const taken = { entries: [...LISTINGS[""]!.entries, entry("app", "directory")], truncated: false }
+  await mountInApp(<Files client={{ ...client, tree: async () => taken }} />)
+  await click("src")
+  await click("app")
+  await click("lib", { ctrlKey: true })
+  await dragRow("lib", root)
+
+  expect(asked).toEqual([])
+  expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain("An item already exists in repo")
+  await act(async () => alertButton(choice).click())
+  expect(asked).toEqual(expected)
+})
+
+test("a file with unsaved edits stays where it is", async () => {
+  const { asked, client } = movingClient()
+  const refused = jest.spyOn(toast, "error")
+  await mountInApp(<Files client={client} documents={{ "README.md": { path: "README.md", saving: true } }} />)
+  await dragRow("README.md", () => item("src")!)
+  expect(asked).toEqual([])
+  expect(refused).toHaveBeenCalledWith(UNSAVED_MOVE)
+  refused.mockRestore()
 })
 
 const click = (name: string, keys: MouseEventInit = {}) => act(async () => { item(name)!.dispatchEvent(new MouseEvent("click", { bubbles: true, ...keys })) })

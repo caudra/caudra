@@ -38,8 +38,8 @@ use crate::backend::{
     ProcessSpec, PtyJob, PtySpec, PublishedPort, Resize, ResizeEffect, Size, SizeField,
 };
 use crate::catalog::{
-    Availability, Catalog, CatalogError, CatalogImage, ImageCapabilities, memory_warning,
-    recommended_memory_mib,
+    Availability, Catalog, CatalogError, CatalogImage, ImageCapabilities, ResolvedImage,
+    memory_warning, recommended_memory_mib,
 };
 use crate::desktop::secret::{self, SecretError};
 use crate::desktop::{DesktopError, DesktopTarget, rfb};
@@ -270,7 +270,8 @@ pub struct SizePlan {
     pub recommended_memory_mib: Option<u32>,
 }
 
-/// What a new computer asks for. Unset fields take the `[computers]` defaults.
+/// What a new computer asks for. Unset fields take the `[computers]` defaults, and unset memory at
+/// least what the image recommends.
 #[derive(Debug, Clone, Default)]
 pub struct CreateRequest {
     pub name: String,
@@ -452,6 +453,7 @@ struct HeldArchive {
     reference: String,
     /// What the load names the archive's first image by besides its own references.
     tags: Vec<String>,
+    recommended_memory_mib: Option<u32>,
 }
 
 impl Unmade {
@@ -768,11 +770,36 @@ impl Computers {
             0 => (wanted.to_owned(), vec![wanted.to_owned()]),
             _ => (chosen.reference, Vec::new()),
         };
+        let recommended_memory_mib = archive.summary().images[chosen.index].recommended_memory_mib;
         Ok(HeldArchive {
             archive,
             reference,
             tags,
+            recommended_memory_mib,
         })
+    }
+
+    /// The memory a new computer from `image` gets when its request names none.
+    async fn default_memory_mib(
+        &self,
+        image: &ResolvedImage,
+        archive: Option<&HeldArchive>,
+    ) -> u32 {
+        let label = match archive {
+            Some(held) => held.recommended_memory_mib,
+            None => self
+                .local_image(&image.reference, &image.tag)
+                .await
+                .and_then(|(_, local)| recommended_memory_mib(&local.labels)),
+        };
+        let recommended = label.or_else(|| {
+            self.catalog
+                .image(image.catalog_id.as_deref()?)?
+                .recommended_memory_mib
+        });
+        self.config
+            .memory_mib
+            .max(recommended.unwrap_or(0).min(self.config.max_memory_mib))
     }
 
     /// Records the computer, then creates and boots it, forgetting the record if that fails.
@@ -807,10 +834,14 @@ impl Computers {
             Some(path) => Some(self.open_archive(path.clone(), &image.tag).await?),
             None => None,
         };
+        let memory_mib = match request.memory_mib {
+            Some(memory_mib) => memory_mib,
+            None => self.default_memory_mib(&image, archive.as_ref()).await,
+        };
         let settings = ComputerSettings {
             image_id: image.catalog_id,
             cpus: request.cpus.unwrap_or(self.config.cpus),
-            memory_mib: request.memory_mib.unwrap_or(self.config.memory_mib),
+            memory_mib,
             disk_gib: request.disk_gib.unwrap_or(self.config.disk_gib),
             home_gib: None,
             volatile_desktop: false,
@@ -1712,9 +1743,9 @@ impl Computers {
     /// catalog's.
     fn recommended_memory_of(&self, settings: &ComputerSettings) -> Option<u32> {
         settings.capabilities.recommended_memory_mib.or_else(|| {
-            let id = settings.image_id.as_deref()?;
-            let image = self.catalog.images().iter().find(|image| image.id == id)?;
-            image.recommended_memory_mib
+            self.catalog
+                .image(settings.image_id.as_deref()?)?
+                .recommended_memory_mib
         })
     }
 
@@ -2880,6 +2911,7 @@ mod tests {
     const ABORT_WAIT: Duration = Duration::from_secs(30);
     const DEFAULT_CPUS: u32 = 2;
     const DEFAULT_MEMORY_MIB: u32 = 4096;
+    const MAX_MEMORY_MIB: u32 = 256 * 1024;
     const DEFAULT_DISK_GIB: u32 = 16;
     /// Below [`DEFAULT_MEMORY_MIB`], and [`LABEL_MEMORY_MIB`] above it.
     const CATALOG_MEMORY_MIB: u32 = 2048;
@@ -3275,12 +3307,16 @@ mod tests {
         });
     }
 
-    #[test_case(None, CATALOG_MEMORY_MIB, false ; "the_catalogs_while_the_image_has_no_label")]
-    #[test_case(Some(LABEL_MEMORY_MIB), LABEL_MEMORY_MIB, true ; "the_images_own_label_wins")]
-    fn a_computer_recommends_the_memory_its_image_labels(
+    #[test_case(None, None, MAX_MEMORY_MIB, CATALOG_MEMORY_MIB, DEFAULT_MEMORY_MIB ; "the_catalogs_while_the_image_has_no_label")]
+    #[test_case(Some(LABEL_MEMORY_MIB), None, MAX_MEMORY_MIB, LABEL_MEMORY_MIB, LABEL_MEMORY_MIB ; "the_images_own_label_wins")]
+    #[test_case(Some(LABEL_MEMORY_MIB), Some(DEFAULT_MEMORY_MIB), MAX_MEMORY_MIB, LABEL_MEMORY_MIB, DEFAULT_MEMORY_MIB ; "a_chosen_size_wins")]
+    #[test_case(Some(LABEL_MEMORY_MIB), None, DEFAULT_MEMORY_MIB + 1, LABEL_MEMORY_MIB, DEFAULT_MEMORY_MIB + 1 ; "no_more_than_the_most_allowed")]
+    fn a_new_computer_gets_the_memory_its_image_recommends(
         label: Option<u32>,
+        chosen: Option<u32>,
+        max_memory_mib: u32,
         expected: u32,
-        warned: bool,
+        given: u32,
     ) {
         let fixture = Fixture::new();
         let image = CatalogImage {
@@ -3299,11 +3335,19 @@ mod tests {
             },
         );
         block_on(async {
-            let mut computers = fixture.open().await;
+            let config = ComputersConfig {
+                max_memory_mib,
+                ..ComputersConfig::default()
+            };
+            let mut computers = fixture.open_with(config).await.computers;
             computers.catalog = Catalog::of(vec![image.clone()]);
 
             let offered = computers.recommended_memory_mib(&image).await;
-            let created = computers.create(request(NAME, OTHER)).await.unwrap();
+            let create = CreateRequest {
+                memory_mib: chosen,
+                ..request(NAME, OTHER)
+            };
+            let created = computers.create(create).await.unwrap();
             let resize = Resize {
                 cpus: Some(DEFAULT_CPUS + 1),
                 ..Resize::default()
@@ -3311,9 +3355,9 @@ mod tests {
             let plan = computers.plan_resize(NAME, None, resize).await.unwrap();
 
             assert_eq!(offered, Some(expected));
-            assert_eq!(created.settings.memory_mib, DEFAULT_MEMORY_MIB);
+            assert_eq!(created.settings.memory_mib, given);
             assert_eq!(created.recommended_memory_mib, Some(expected));
-            assert_eq!(created.memory_warning().is_some(), warned);
+            assert_eq!(created.memory_warning().is_some(), given < expected);
             assert_eq!(plan.recommended_memory_mib, Some(expected));
         });
     }

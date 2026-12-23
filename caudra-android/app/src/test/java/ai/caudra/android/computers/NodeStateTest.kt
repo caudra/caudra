@@ -47,6 +47,9 @@ class NodeStateTest {
         assertEquals("The model provider refused the request.", ended(TurnEnd.Failed, "x", "rejected", "new")?.text)
         assertEquals("what the hub said", ended(TurnEnd.Failed, "what the hub said", "new")?.text)
         assertEquals("Another turn is running in this session.", turnEndText(TurnStatus.Refused("busy"))?.text)
+        assertEquals(
+            "The computer no longer offers an MCP server you picked, so your prompt did not run. Change MCP servers, or start again if the session is new.", turnEndText(TurnStatus.Refused("servers"))?.text,
+        )
         assertEquals("The computer refused the turn.", turnEndText(TurnStatus.Refused("new"))?.text)
         assertEquals(Tone.Warning, turnEndText(TurnStatus.FundingChanged)?.tone)
         assertEquals("The computer went away. What it saved shows here once it is back.", turnEndText(TurnStatus.Interrupted)?.text)

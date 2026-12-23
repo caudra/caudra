@@ -1,4 +1,4 @@
-import type { QuotaRisk } from "@/attention/quota"
+import type { LoginRisk, QuotaRisk } from "@/attention/quota"
 import type { AppSummary } from "@/apps/api"
 import type { InboxSummary } from "@/inbox/api"
 import { nodeOf, SELF_NODE } from "@/lib/node"
@@ -12,6 +12,7 @@ export type Issue = { key: string; count: number; priority: Priority } & (
   | { kind: "review"; review: ReviewKind }
   | { kind: "session"; id: string; reason: Attention; block: string | null; inbox: boolean }
   | { kind: "quota"; risk: QuotaRisk }
+  | { kind: "login"; login: LoginRisk }
   | { kind: "app"; name: string; health: AppSummary["health"]; reason: AppSummary["reasons"][number] | undefined }
 )
 
@@ -38,7 +39,7 @@ export function sessionIssues(state: SessionState): Issue[] {
   return rows.sort((a, b) => ROLL_UP.indexOf(a.reason) - ROLL_UP.indexOf(b.reason) || a.key.localeCompare(b.key))
 }
 
-export function issues(sessions: Issue[], summary: InboxSummary | null, apps: AppSummary[] | null, risks: QuotaRisk[]): Issue[] {
+export function issues(sessions: Issue[], summary: InboxSummary | null, apps: AppSummary[] | null, risks: QuotaRisk[], logins: LoginRisk[]): Issue[] {
   const result = [...sessions]
   for (const review of REVIEW_KINDS) {
     const count = summary?.[review] ?? 0
@@ -49,5 +50,6 @@ export function issues(sessions: Issue[], summary: InboxSummary | null, apps: Ap
     result.push({ kind: "app", key: `app:${name}`, name, health, reason: reasons[0], count: 1, priority: health === "limited" ? "risk" : "failure" })
   }
   for (const risk of risks) result.push({ kind: "quota", key: `quota:${risk.key}`, risk, count: 1, priority: "risk" })
+  for (const login of logins) result.push({ kind: "login", key: `login:${login.key}`, login, count: 1, priority: login.ended ? "failure" : "risk" })
   return result
 }

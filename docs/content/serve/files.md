@@ -18,7 +18,7 @@ Expand a folder to load its contents. Chains of single folders share a row. `Fil
 
 | Menu | Actions |
 | --- | --- |
-| Row | Create a file or folder, rename with `Undo`, copy a relative path, download, [upload](#upload-files-and-folders) into a folder, or confirm permanent deletion of a file or empty folder. [`Add to session`](/docs/serve/composer/#add-to-a-session) adds a file link. |
+| Row | Create a file or folder, rename with `Undo` while open tabs follow the file, copy a relative path, download, [upload](#upload-files-and-folders) into a folder, or confirm permanent deletion of a file or empty folder. [`Add to session`](/docs/serve/composer/#add-to-a-session) adds a file link. |
 | Selected rows | Add files to a session, copy paths, or delete the selection. |
 | Tree | Create or upload at the root, download the worktree as a `.zip`, copy its full path, refresh, or collapse all folders. |
 
@@ -47,6 +47,27 @@ For existing files, choose once whether to replace or skip them. The progress ca
 
 - Pause, resume, cancel, or retry failed files. `Show in Files` selects uploaded items.
 - After a successful upload, the card closes after a few seconds unless hovered or focused.
+
+### Move and copy files and folders
+
+Drag a file or folder in the tree to move it. Dragging a selected row takes the whole selection. Drag with a mouse or trackpad, since a long press on a touch screen opens the row's menu.
+
+| Drop target | Result |
+| --- | --- |
+| Folder | Move inside it. Hold the drag over a closed folder to expand it. |
+| File | Move beside it |
+| Empty space | Move to the worktree root |
+| Middle of a pane, or its tab bar | Open the files there. Folders are left out. |
+| Edge of a pane | Open the files in a new pane on that side |
+| Message box of a chat | [Mention the files and folders](/docs/serve/composer/#attach-files-and-text) |
+
+Hold `Ctrl` (`Option` on macOS) while you drop on the tree to copy instead of move. A copy beside its original gets a name such as `main copy.ts`.
+
+- A move happens at once, and its toast offers `Undo`. Copies have no `Undo`. Open tabs follow a moved file.
+- When the folder already has an item of the same name, choose `Replace`, `Skip existing`, or `Cancel` before anything moves. Caudra deletes a replaced item permanently, and `Undo` does not bring it back.
+- Save or close tabs with unsaved edits before you move or replace their files.
+- Drags stay within one worktree. Read-only folders accept no drops, but you can open and mention their files.
+- `Replace` and copying on a [linked node](/docs/serve/nodes/) need a current Caudra there. Otherwise a message asks you to update it.
 
 ### Project and Caudra folders
 

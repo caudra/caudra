@@ -6,23 +6,25 @@ use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    BootPurpose, ComputerKind, ComputerNode, ComputerStore, ReviewedFollower,
+    BootPurpose, ComputerKind, ComputerNode, ComputerStore, FirewallSource, ReviewedFollower,
 };
 use caudra_storage::id::NodeId;
 use test_case::test_case;
-use tokio::time::timeout;
+use tokio::time::{pause, timeout};
 
 use super::{
     CAPACITY_LOCK, FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked,
     preview, publish, request, restricted_request, user_image,
 };
-use crate::backend::Cancel;
+use crate::backend::{Cancel, ComputerBackend, ImageInfo};
+use crate::catalog::UPDATE_HOSTS_LABEL;
 use crate::fake::{CannedExec, FakeBackend};
-use crate::firewall::{Policy, package_mirrors};
+use crate::firewall::{Policy, update_access};
 use crate::microsandbox::node::NodeTransport;
 use crate::registry::update::{
-    CHECK, DIRECT, FOLLOWER_CHANGED, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY,
-    UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT, update_command,
+    CHANGE_LIMIT, CHECK, DIRECT, FOLLOWER_CHANGED, MAX_WARNINGS, MIRRORS, MIRRORS_BLOCKED,
+    NEVER_ENDED, NO_NETWORK, STOP, TEMPORARY, UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT,
+    WARNING_PREFIX, update_command,
 };
 use crate::registry::{
     Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, LinkedRequest, NodeBuild,
@@ -35,10 +37,15 @@ const FEDORA: &[u8] = b"fedora\n";
 const FAILED_EXIT: i32 = 100;
 const APT_ERROR: &str = "E: Unable to fetch some archives";
 const PROGRESS_LINE: &str = "Unpacking libc6";
+const KALI: &[u8] = b"kali\n";
+const UPDATE_HOST: &str = "registry.npmjs.org";
+const PACKAGE_HOST: &str = "kali.download";
+const SCRIPT_FAILED: &str = "The upgrade script 50-rea failed (exit code 1).";
 const THIRD: &str = "third";
 const FOURTH: &str = "fourth";
 const ARCHIVE: [u8; 32] = [7; 32];
 const WORK_LIMIT: Duration = Duration::from_secs(10);
+const STILL_CHANGING: Duration = Duration::from_millis(300);
 
 fn enroll(fixture: &Fixture, computer: &Computer) -> ComputerNode {
     let hub = NodeId::generate();
@@ -550,6 +557,54 @@ fn a_restart_without_confirmation_cannot_replay_or_report_success() {
     });
 }
 
+/// A firewall change saves its policy, then installs and confirms it, all under the computer's
+/// lock.
+#[test]
+fn a_node_check_waits_for_a_firewall_change_to_end() {
+    let mut fixture = Fixture::new();
+    fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+        fixture.state.path().join(CAPACITY_LOCK),
+    ));
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let other = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let (id, boot) = (vm.record.id, vm.lifecycle.boot);
+        let binding = enroll(&fixture, &vm);
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        let mut unconfirmed = |policy: &Policy| {
+            let revision = store.firewall(id).unwrap().unwrap().revision;
+            let source = FirewallSource::Own(policy.to_json().unwrap());
+            store.set_firewall(id, revision, &source).unwrap()
+        };
+
+        let changing = other.operation_lock(id, NAME).await.unwrap();
+        let policy = Policy::internet();
+        let revision = unconfirmed(&policy);
+        let mut check = Box::pin(owner.check_node_boot(NAME, &binding, boot));
+        assert!(timeout(STILL_CHANGING, &mut check).await.is_err());
+        fixture
+            .backend
+            .replace_policy(NAME, &policy, None)
+            .await
+            .unwrap();
+        other.confirm_policy(id, boot, revision).await.unwrap();
+        drop(changing);
+        check.await.unwrap();
+
+        unconfirmed(&Policy::offline());
+        let unlocked = owner.check_node_boot(NAME, &binding, boot);
+        assert!(timeout(CHANGE_LIMIT, unlocked).await.unwrap().is_err());
+        let _stuck = other.operation_lock(id, NAME).await.unwrap();
+        pause();
+        assert!(owner.check_node_boot(NAME, &binding, boot).await.is_err());
+    });
+}
+
 #[test]
 fn node_work_and_package_upgrades_exclude_each_other_across_processes() {
     let mut fixture = Fixture::new();
@@ -674,10 +729,10 @@ fn interrupted_mirror_access_never_becomes_a_permanent_rule(restart: bool) {
         let boot = vm.lifecycle.boot;
         let binding = enroll(&fixture, &vm);
         let maintenance = owner.work_lock(id, NAME, true).await.unwrap();
-        let mirrors = package_mirrors("ubuntu").unwrap();
+        let mirrors = update_access(Some("ubuntu"), &[]).unwrap();
         let saved = owner.stored_firewall(id).await.unwrap().unwrap();
         owner
-            .open_mirrors(id, boot, &saved, mirrors)
+            .open_mirrors(id, boot, &saved, &mirrors)
             .await
             .unwrap()
             .unwrap();
@@ -713,10 +768,10 @@ fn restoring_mirrors_does_not_undo_an_emergency_block() {
         let vm = owner.create(online(NAME, Some(github))).await.unwrap();
         let id = vm.record.id;
         let boot = vm.lifecycle.boot;
-        let mirrors = package_mirrors("ubuntu").unwrap();
+        let mirrors = update_access(Some("ubuntu"), &[]).unwrap();
         let saved = owner.stored_firewall(id).await.unwrap().unwrap();
         let revision = owner
-            .open_mirrors(id, boot, &saved, mirrors)
+            .open_mirrors(id, boot, &saved, &mirrors)
             .await
             .unwrap()
             .unwrap();
@@ -726,7 +781,12 @@ fn restoring_mirrors_does_not_undo_an_emergency_block() {
             .await
             .unwrap();
         owner.restore_firewall(id, boot, revision).await.unwrap();
-        assert!(owner.open_mirrors(id, boot, &saved, mirrors).await.is_err());
+        assert!(
+            owner
+                .open_mirrors(id, boot, &saved, &mirrors)
+                .await
+                .is_err()
+        );
         assert_eq!(saved_policy(&owner, NAME).await, Policy::offline());
         assert_eq!(
             fixture.backend.enforced_policy(NAME),
@@ -752,8 +812,6 @@ fn an_offline_computer_gets_the_mirrors_of_its_system_only() {
         let (_, results) = update(&computers, &[NAME]).await;
         assert_eq!(results, [UpdateResult::Updated]);
         assert_eq!(saved_policy(&computers, NAME).await, Policy::offline());
-        assert!(package_mirrors("ubuntu").is_some());
-        assert!(package_mirrors("kali").is_some());
         answer(&fixture, CHECK, FEDORA, 0);
         let (_, results) = update(&computers, &[OTHER]).await;
         assert_eq!(
@@ -763,6 +821,113 @@ fn an_offline_computer_gets_the_mirrors_of_its_system_only() {
             }]
         );
         assert_eq!(saved_policy(&computers, OTHER).await, Policy::offline());
+    });
+}
+
+#[test_case(KALI, None, Some(&[PACKAGE_HOST]); "packages_alone")]
+#[test_case(KALI, Some(UPDATE_HOST), Some(&[PACKAGE_HOST, UPDATE_HOST]); "packages_and_scripts")]
+#[test_case(b"\n", Some(UPDATE_HOST), Some(&[UPDATE_HOST]); "scripts_without_a_package_manager")]
+#[test_case(FEDORA, Some(UPDATE_HOST), None; "packages_from_unknown_mirrors")]
+fn an_update_reaches_the_hosts_its_image_names(
+    system: &[u8],
+    label: Option<&str>,
+    reached: Option<&[&str]>,
+) {
+    let fixture = Fixture::new();
+    fixture.backend.add_image(
+        IMAGE,
+        ImageInfo {
+            labels: label
+                .map(|hosts| (UPDATE_HOSTS_LABEL.to_owned(), hosts.to_owned()))
+                .into_iter()
+                .collect(),
+            ..ImageInfo::default()
+        },
+    );
+    answer(&fixture, CHECK, system, 0);
+    answer(&fixture, MIRRORS, PROGRESS_LINE.as_bytes(), 0);
+    block_on(async {
+        let computers = fixture.open().await;
+        computers
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let during = Mutex::new(None);
+        let plan = computers
+            .plan_update(Some(&[NAME.to_owned()]))
+            .await
+            .unwrap();
+        let report = |_, report| {
+            if let UpdateReport::Progress(UpdateProgress { line: Some(_), .. }) = report {
+                *during.lock().unwrap() = fixture.backend.enforced_policy(NAME);
+            }
+        };
+        let results = computers
+            .update_all(&plan.targets, &report, &Cancel::never())
+            .await;
+        let expected = match reached {
+            Some(_) => UpdateResult::Updated,
+            None => UpdateResult::Skipped {
+                reason: MIRRORS_BLOCKED.to_owned(),
+            },
+        };
+        assert_eq!(results, [expected]);
+        let during = during.into_inner().unwrap().map(|policy| {
+            let mut hosts: Vec<String> = policy
+                .rules
+                .into_iter()
+                .map(|rule| rule.destination)
+                .collect();
+            hosts.dedup();
+            hosts
+        });
+        assert_eq!(
+            during.as_deref(),
+            reached
+                .map(|hosts| hosts
+                    .iter()
+                    .map(|host| (*host).to_owned())
+                    .collect::<Vec<_>>())
+                .as_deref()
+        );
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
+    });
+}
+
+#[test_case(0, UpdateResult::Updated; "changed")]
+#[test_case(UNCHANGED_EXIT, UpdateResult::UpToDate; "unchanged")]
+fn warnings_are_kept_beside_the_result_up_to_a_limit(code: i32, expected: UpdateResult) {
+    let fixture = Fixture::new();
+    let warning = format!("{WARNING_PREFIX}{SCRIPT_FAILED}\n");
+    let output = format!("{warning}{PROGRESS_LINE}\n{}", warning.repeat(MAX_WARNINGS));
+    answer(&fixture, CHECK, UBUNTU, 0);
+    answer(&fixture, DIRECT, output.as_bytes(), code);
+    block_on(async {
+        let computers = fixture.open().await;
+        computers
+            .create(online(NAME, Some(Policy::internet())))
+            .await
+            .unwrap();
+        let warnings = Mutex::new(Vec::new());
+        let plan = computers
+            .plan_update(Some(&[NAME.to_owned()]))
+            .await
+            .unwrap();
+        let report = |_, report| {
+            if let UpdateReport::Warning(warning) = report {
+                warnings.lock().unwrap().push(warning);
+            }
+        };
+        let results = computers
+            .update_all(&plan.targets, &report, &Cancel::never())
+            .await;
+        assert_eq!(results, [expected]);
+        let warnings = warnings.into_inner().unwrap();
+        assert_eq!(warnings.len(), MAX_WARNINGS);
+        assert_eq!(warnings[1], [SCRIPT_FAILED; 2].join("\n"));
     });
 }
 
@@ -1047,5 +1212,55 @@ fn a_cancelled_upgrade_is_killed_and_the_computer_restored() {
             .update_all(&plan.targets, &|_, _| {}, &cancel)
             .await;
         assert_eq!(item, [UpdateResult::Cancelled]);
+    });
+}
+
+#[test]
+fn an_upgrade_whose_output_never_ends_loses_its_access() {
+    let fixture = Fixture::new();
+    answer(&fixture, CHECK, KALI, 0);
+    fixture.backend.on_exec(
+        update_command(MIRRORS),
+        CannedExec {
+            stdout: format!("{PROGRESS_LINE}\n").into_bytes(),
+            hangs: true,
+            ..CannedExec::default()
+        },
+    );
+    block_on(async {
+        let computers = fixture.open().await;
+        computers
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let plan = computers
+            .plan_update(Some(&[NAME.to_owned()]))
+            .await
+            .unwrap();
+        let execs = fixture.backend.execs();
+        let report = |_, report| {
+            if let UpdateReport::Progress(UpdateProgress { line: Some(_), .. }) = report {
+                assert_ne!(
+                    fixture.backend.enforced_policy(NAME),
+                    Some(Policy::offline())
+                );
+                pause();
+            }
+        };
+        let results = computers
+            .update_all(&plan.targets, &report, &Cancel::never())
+            .await;
+        let error = RegistryError::Invalid(NEVER_ENDED.to_owned()).to_string();
+        assert_eq!(results, [UpdateResult::Failed { error }]);
+        assert_eq!(fixture.backend.kills(), 1);
+        assert_eq!(
+            fixture.backend.execs() - execs,
+            [CHECK, MIRRORS, STOP].len()
+        );
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
+        assert!(running(&computers, NAME).await);
     });
 }

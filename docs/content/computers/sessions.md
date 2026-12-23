@@ -69,7 +69,7 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 
 1. Write the prompt.
 2. Enter a folder inside `~/workspace` of the computer, or leave the field empty for the workspace itself. Caudra creates `~/workspace` when it is missing. It refuses a folder outside it, and a path that contains a symbolic link.
-3. Choose the model and the tools.
+3. Choose the model, the tools, and any [MCP servers](#use-mcp-servers-in-a-computer).
 4. Choose [where the transcript is kept](#where-transcripts-are-kept), then choose **Start**.
 
 | Tools | What the agent may do |
@@ -85,11 +85,31 @@ A computer does not [stop for being idle](/docs/computers/#idle-computers) while
 
 Sessions in computers have these limits:
 
-- No subagents, MCP servers, plugins, memory, web tools, or images.
+- No subagents, plugins, memory, web tools, or images.
 - `AGENTS.md` files and skills in the project are not loaded. Name the file in your prompt if the agent should read it.
 - A turn ends after 64 steps.
 - One computer answers in up to four sessions at once.
 - A session continues only in the computer it ran in.
+
+## Use MCP servers in a computer
+
+A session can use the [MCP servers](/docs/mcp/) set up in its computer. **MCP servers** in the form for a new session, and beside the prompt of an open one, lists them. None is picked at first. Your pick stays for the session's next prompts until you reload the page or close the app. The list is hidden when the computer has no servers.
+
+> [!WARNING]
+> A picked server runs without asking, in `Read only` sessions too. It can change files and run programs in the computer. Your choice under **Tools** covers only the agent's own file and command tools.
+
+`desktop-kali` comes with [`rea`](/docs/computers/#reverse-engineer-with-rea). To add your own, edit `~/.config/caudra/mcp.toml` in the computer:
+
+```toml
+[mcp.notes]
+command = ["/usr/local/bin/notes-server", "--stdio"]
+```
+
+- Write the full path of the command. Servers find other programs only in `/usr/bin` and `/bin`.
+- Only servers that Caudra starts with a `command` are offered. Servers with a `url`, disabled servers, and a project's own MCP file are left out.
+- You can pick up to 16 servers. A server that fails to start does not stop the turn, and the agent sees the reason. The next prompt starts it again.
+- A server keeps running between prompts, so it can keep a file open. It stops after 10 minutes without a turn, or when you change which servers are picked.
+- A turn that a program [asks for inside the computer](#ask-from-inside-the-computer) gets no MCP servers.
 
 ## Where transcripts are kept
 
