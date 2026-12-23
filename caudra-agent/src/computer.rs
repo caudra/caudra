@@ -451,7 +451,9 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
     for envelope in agent_rx.try_iter() {
         relay.observe(&record, envelope);
     }
-    held(&record).save(history.snapshot())?;
+    let mut record = held(&record);
+    record.session.meta.turns += 1;
+    record.save(history.snapshot())?;
     Ok(TurnOutcome {
         end: turn_end(result),
         text,
@@ -968,6 +970,8 @@ mod tests {
             db.session_title(fixture.session).unwrap().as_deref(),
             Some(PROMPT)
         );
+        let copy = snapshot(&db, &fixture.binding, fixture.session).unwrap();
+        assert_eq!(copy.unwrap().turns, 2);
         let items = fixture.items();
         for expected in [
             user(PROMPT),
