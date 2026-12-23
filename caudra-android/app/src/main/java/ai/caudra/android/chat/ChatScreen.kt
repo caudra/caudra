@@ -435,7 +435,7 @@ internal fun Chat(
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text("Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> CompositionLocalProvider(LocalDelegations provides agents) {
-                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output)
+                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output, waitActions(state, controller))
                     }
                 }
             }
@@ -573,14 +573,14 @@ internal fun Conversation(
     state: ChatState, list: LazyListState, searching: Boolean, earlier: () -> Unit,
     cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
     find: ConversationFind? = null, marker: ReadingStart? = null,
-    read: suspend (OutputRef) -> List<OutputSection>,
+    read: suspend (OutputRef) -> List<OutputSection>, actions: WaitActions? = null,
 ) {
     val newest = state.entries.lastOrNull()?.key
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
     ConversationList(list, state.running, jump = jumpLabel(list, state), working = {
         val steps = state.progress?.active
-        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps, lastingPrefill(state.prefill))
-        else Working(state.stopping, state.prefill)
+        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps, lastingPrefill(state.prefill), state.wait, actions)
+        else Working(state.stopping, state.prefill, state.wait, actions)
     }) {
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
             val streaming = state.running && it.key == newest

@@ -1489,6 +1489,11 @@ impl App {
                 self.retry_here();
                 Vec::new()
             }
+            StatusBarHitTarget::SendAgain => {
+                self.clear_control_hovers();
+                self.retry_chat(self.active_subagent_id().map(str::to_owned));
+                Vec::new()
+            }
             // Stands in for the first folded control, which goes through the
             // same scope check as if it had been drawn and clicked itself.
             StatusBarHitTarget::Overflow => match self.status_bar.overflow_target() {

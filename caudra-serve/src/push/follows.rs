@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use caudra_link::todos::TodoSummary;
 use caudra_storage::id::SessionId;
-use caudra_terminal_host::status::PaneState;
+use caudra_terminal_host::status::{PaneState, RequestDelay};
 use jiff::Timestamp;
 use thiserror::Error;
 
@@ -60,6 +60,7 @@ pub(crate) struct Snapshot {
     pub todos: Option<TodoSummary>,
     pub subagents: usize,
     pub shells: usize,
+    pub request: Option<RequestDelay>,
 }
 
 impl Snapshot {
@@ -69,6 +70,7 @@ impl Snapshot {
             todos: activity.todos.clone(),
             subagents: activity.subagents.len() + activity.more,
             shells: activity.shells,
+            request: activity.request.clone(),
         }
     }
 
@@ -79,6 +81,7 @@ impl Snapshot {
             todos: status.todos.clone(),
             subagents: status.subagents.len().saturating_add(status.more),
             shells: status.shells.unwrap_or_default(),
+            request: status.request.clone(),
         })
     }
 
@@ -555,6 +558,7 @@ mod tests {
             todos: Some(TodoSummary::of(&states, |state| (STEP_TEXT, *state))),
             subagents: 0,
             shells: 0,
+            request: None,
         }
     }
 

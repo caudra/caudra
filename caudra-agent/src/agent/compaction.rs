@@ -1755,7 +1755,10 @@ mod tests {
             .unwrap();
             assert_eq!(history.item_head(), old_head);
             assert_eq!(mirror.load().epoch, old_epoch);
-            assert!(rx.is_empty());
+            assert!(
+                rx.drain()
+                    .all(|told| matches!(told.event, AgentEvent::RequestWait { .. }))
+            );
             let policy = ModelPolicy::default();
             let tools = crate::tools::ToolFilter::Only(Vec::new());
             let state = crate::agent::StandingState {
@@ -1850,7 +1853,11 @@ mod tests {
             drop(prepared);
             assert_eq!(history.epoch(), epoch);
             assert_eq!(history.item_head(), head);
-            let events: Vec<_> = rx.drain().map(|envelope| envelope.event).collect();
+            let events: Vec<_> = rx
+                .drain()
+                .map(|envelope| envelope.event)
+                .filter(|event| !matches!(event, AgentEvent::RequestWait { .. }))
+                .collect();
             assert!(matches!(
                 events.as_slice(),
                 [AgentEvent::ModelUsage {

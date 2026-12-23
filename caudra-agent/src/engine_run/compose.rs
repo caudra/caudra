@@ -74,6 +74,7 @@ impl Compose for SideComposer {
             &tools,
             None,
             &self.cancel,
+            None,
             RequestOptions::for_purpose(self.purpose.storage_name()),
             None,
         );

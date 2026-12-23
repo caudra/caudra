@@ -38,7 +38,7 @@ use crate::learning::LearnedNotice;
 use crate::permissions::PermissionRequest;
 use crate::types::{
     AbandonReason, AgentEvent, Answerer, Envelope, PatchedFile, QuestionEvent, QueueConsumedItem,
-    SubagentInfo, TaskCard, TaskProvenance, TodoItem,
+    RequestWait, SubagentInfo, TaskCard, TaskProvenance, TodoItem,
 };
 
 /// An [`AgentEvent`] as a remote front end reads it. The tag is `type`, and
@@ -372,6 +372,9 @@ pub enum WireEvent {
         total: u32,
         cache: u32,
     },
+    RequestWait {
+        wait: Option<Box<RequestWait>>,
+    },
     CommissionSpan(Box<CommissionSpan>),
 }
 
@@ -390,6 +393,7 @@ impl WireEvent {
                 | Self::CacheHitSamples(_)
                 | Self::TokenCalibration(_)
                 | Self::PromptProgress { .. }
+                | Self::RequestWait { .. }
                 | Self::ThinkingProgress { .. }
                 | Self::ToolAdopted { .. }
                 | Self::ToolAbandoned { .. }
@@ -1060,6 +1064,7 @@ impl Project for AgentEvent {
                 total: *total,
                 cache: *cache,
             },
+            Self::RequestWait { wait } => WireEvent::RequestWait { wait: wait.clone() },
             Self::CommissionSpan(span) => WireEvent::CommissionSpan(span.clone()),
         }
     }
@@ -1515,6 +1520,7 @@ impl FromWire for AgentEvent {
                 total,
                 cache,
             },
+            WireEvent::RequestWait { wait } => Self::RequestWait { wait },
             WireEvent::CommissionSpan(span) => Self::CommissionSpan(span),
         })
     }
@@ -1555,10 +1561,10 @@ pub(crate) mod tests {
     use crate::session::{SequencedEnvelope, SessionStateChange};
     use crate::types::{
         Answer, AnswerSheet, AutopilotEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus,
-        BufferSnapshot, CompactOutcome, DoneReason, GuidanceOrigin, QuestionOption, SharedBuf,
-        SnapshotLine, SnapshotSpan, SpanStyle, SubagentActivity, SubagentEnd, SubagentProgress,
-        ToolAccounting, ToolDoneEvent, ToolOutput, ToolOutputLimits, ToolStartEvent,
-        TurnCompleteEvent,
+        BufferSnapshot, CompactOutcome, DoneReason, GuidanceOrigin, QuestionOption, RequestWait,
+        SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SubagentActivity, SubagentEnd,
+        SubagentProgress, ToolAccounting, ToolDoneEvent, ToolOutput, ToolOutputLimits,
+        ToolStartEvent, TurnCompleteEvent,
     };
     use caudra_storage::commission_spans::SpanKind;
     use caudra_storage::id::{CommissionId, ControllerId, ItemId, SessionId};
@@ -2261,6 +2267,15 @@ pub(crate) mod tests {
                 total: 2,
                 cache: 0,
             },
+            AgentEvent::RequestWait {
+                wait: Some(Box::new(RequestWait {
+                    provider: PROVIDER.to_owned(),
+                    model: MODEL.to_owned(),
+                    accepted: true,
+                    elapsed_ms: 1,
+                    slow_after_ms: 2,
+                })),
+            },
             AgentEvent::CommissionSpan(Box::new(CommissionSpan {
                 anchor: ItemId::generate(),
                 commission: CommissionId::generate(),
@@ -2581,6 +2596,7 @@ pub(crate) mod tests {
                 "commission_span",
                 "prompt_progress",
                 "queue_changed",
+                "request_wait",
                 "thinking_progress",
                 "token_calibration",
                 "tool_abandoned",

@@ -183,7 +183,9 @@ The status bar is the footer under the composer. It has three rows.
 | --- | --- |
 | Top | What your next message runs with: the mode, the model, and the reasoning level, plus `[fast]` and `[yolo]` while they are on |
 | Middle | Running tasks and shells, then the context and cost meters and the provider account |
-| Bottom | Messages on the left, such as an error, a retry, a notice, or `waiting for background work`. Chips that wait on you on the right, such as `[? 2]` or `[review MCP]`. The row stays empty when there is nothing to say. |
+| Bottom | Messages on the left, such as an error, a retry, `Waiting for Anthropic · 6s`, a notice, or `waiting for background work`. Chips that wait on you on the right, such as `[? 2]` or `[review MCP]`. The row stays empty when there is nothing to say. |
+
+Click a retry to end its wait. When a provider is slow to respond, click the message to send the request again. The provider may bill both requests. To move the request to another model, pick one with `/model` before the answer starts.
 
 A short terminal has fewer rows:
 

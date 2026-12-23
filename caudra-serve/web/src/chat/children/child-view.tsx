@@ -18,7 +18,8 @@ import { GUIDE_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task } from "@/orchestrati
 import { pastRunOf, taskOfKey } from "@/orchestration/target"
 import { useTaskList } from "@/orchestration/use-task-list"
 import { ActivityTrigger } from "#web/status/activity-chips"
-import { PrefillMeter } from "#web/status/prefill"
+import { PrefillActivity } from "#web/status/prefill-activity"
+import { WaitActions } from "#web/status/wait-actions"
 import { chatOpenFor, sessionFeatures, sessionWritable, useApp } from "@/store"
 
 import { ChildHeadMenu } from "./child-head-menu"
@@ -82,26 +83,27 @@ export function AncestorSteps({ sessionId, subagentId }: { sessionId: string; su
   ))
 }
 
-/** What the child's provider has read of its prompt, and its todo list's
+/** Where the child's request stands before its answer, and its todo list's
  * progress, on a row of its own over the composer that keeps its height
  * while empty, as the parent's strip does, so nothing moves or hides as the
  * bar comes and goes. */
 function ChildStrip({ subagentId, todos }: { subagentId: string; todos: ReactNode }) {
-  const progress = useParent((session) => session?.childPrefill[subagentId]?.progress ?? null)
-  const perSecond = useParent((session) => session?.childPrefill[subagentId]?.rate.perSecond ?? null)
+  const prefill = useParent((session) => session?.childPrefill[subagentId])
   return (
     <div className="status-strip" data-testid="child-prefill">
       <div className="status-lane chat-lane">
-        {progress !== null && (
-          <span className="status-activity" data-activity="working">
-            <span className="status-dot" aria-hidden />
-            <PrefillMeter progress={progress} perSecond={perSecond} />
-          </span>
-        )}
+        <PrefillActivity prefill={prefill} />
         {todos}
       </div>
     </div>
   )
+}
+
+/** What the reader can do about the child's request while it waits. */
+function ChildWaitActions({ sessionId, subagentId, taskId, ready }: { sessionId: string; subagentId: string; taskId: string; ready: boolean }) {
+  const prefill = useParent((session) => session?.childPrefill[subagentId])
+  const model = useParent((session) => session?.subagents.find((row) => row.id === subagentId)?.model ?? "")
+  return <WaitActions sessionId={sessionId} taskId={taskId} model={model} prefill={prefill} ready={ready} />
 }
 
 /** Reads the child's earlier pages, one at a time, while none it holds has
@@ -265,6 +267,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions, g
       <TodoPanel id={todoPanel} items={todos} task={label} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}
       <UnreadGuidance sessionId={sessionId} taskId={actionTaskId} />
+      <div className="child-bar"><ChildWaitActions sessionId={sessionId} subagentId={subagentId} taskId={actionTaskId} ready={ready} /></div>
       {(working || todos.length > 0) && <ChildStrip subagentId={subagentId} todos={<TodoChip panel={todoPanel} source={todoSource(sessionId, subagentId)} items={todos} task={label} />} />}
       <Guide sessionId={sessionId} taskId={actionTaskId} reason={block === null ? null : DOCK_REASONS[block]} draft={guidance} />
     </SideView>

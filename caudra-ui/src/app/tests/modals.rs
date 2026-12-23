@@ -2248,6 +2248,43 @@ fn clicking_the_retry_countdown_nudges_the_chat_on_screen() {
     assert!(cmd_rx.try_recv().is_err());
 }
 
+/// A slow request is sent again for the chat on screen only.
+#[test]
+fn clicking_a_slow_wait_sends_the_request_of_the_chat_on_screen_again() {
+    const SLOW_MS: u64 = 20_000;
+    let mut app = app_with_retrying_subagent();
+    let (control, cmd_rx) = RunController::channel();
+    app.run_control = Some(Arc::new(control));
+    let control = caudra_agent::ConversationControl::default();
+    app.subagent_controls
+        .insert(TASK_ID.into(), control.clone());
+    let slow = || AgentEvent::RequestWait {
+        wait: Some(Box::new(caudra_agent::RequestWait {
+            provider: "Anthropic".into(),
+            model: "claude".into(),
+            accepted: false,
+            elapsed_ms: SLOW_MS,
+            slow_after_ms: SLOW_MS,
+        })),
+    };
+    app.update(agent_msg(slow()));
+    app.update(subagent_msg(slow(), TASK_ID, None));
+
+    app.active_chat = 1;
+    let task_wait = control.retry_now.listen();
+    assert!(click_status(&mut app, StatusBarHitTarget::SendAgain).is_empty());
+    assert!(smol::block_on(smol::future::poll_once(task_wait)).is_some());
+    assert!(cmd_rx.try_recv().is_err());
+
+    app.active_chat = 0;
+    assert!(click_status(&mut app, StatusBarHitTarget::SendAgain).is_empty());
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(crate::agent::AgentCommand::RetryNow)
+    ));
+    assert!(cmd_rx.try_recv().is_err());
+}
+
 #[test]
 fn retry_clears_subagent_in_progress_tools() {
     let mut app = test_app();

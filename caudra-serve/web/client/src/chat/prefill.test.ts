@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 
-import { answered, NO_PREFILL, progressed, rateLabel, sampled, stopped, type Prefill, type PrefillRate } from "@/chat/prefill"
+import type { StructuredNotification } from "@/acp/structured"
+import { answered, eventsOf, NO_PREFILL, prefillAfter, progressed, rateLabel, sampled, shownWait, stopped, type Prefill, type PrefillRate } from "@/chat/prefill"
+import type { ChatEvent } from "@/chat/types"
 import { prefillText } from "@/status/prefill-words"
 
 const TOTAL = 4_000
@@ -91,5 +93,55 @@ describe("a conversation's prefill", () => {
     const measured = heard([[0, 0], [1_000, 500]])
 
     expect(progressed(measured, { processed: 2_000, total: TOTAL, cache: 0 }, null).rate).toBe(measured.rate)
+  })
+})
+
+describe("what a request without output waits for", () => {
+  const AT = 10_000
+  const DELAY = 12_000
+  const TEXT: ChatEvent = { type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi" } } }
+
+  const told = (event: StructuredNotification["event"], at: number | null = AT) => eventsOf({ sessionId: "s", runId: null, event }, at)
+  const sent = (accepted: boolean, elapsed = 0) =>
+    told({ type: "request_wait", wait: { provider: "Anthropic", model: "opus", accepted, elapsed_ms: elapsed, slow_after_ms: 30_000 } })
+  const retry = told({ type: "retry", attempt: 1, message: "overloaded", delay_ms: DELAY })
+  const after = (...events: readonly ChatEvent[][]) => events.flat().reduce(prefillAfter, NO_PREFILL)
+
+  test("a wait counts from when the request was sent", () => {
+    expect(shownWait(after(sent(true, 4_000)))).toMatchObject({ kind: "provider", accepted: true, sentAt: AT - 4_000 })
+  })
+
+  test("a failed request waits to be tried again until it is sent", () => {
+    expect(shownWait(after(sent(false), retry))).toEqual({ kind: "retry", message: "overloaded", delayMs: DELAY, retryAt: AT + DELAY })
+    expect(shownWait(after(retry, sent(false)))).toMatchObject({ kind: "provider" })
+  })
+
+  test.each<[string, ChatEvent[]]>([
+    ["output", [TEXT]],
+    ["the server saying it is over", told({ type: "request_wait", wait: null })],
+    ["the end of the turn", [{ type: "turn-ended", promptId: null, stopReason: null } as ChatEvent]],
+    ["a pending Stop", [{ type: "stop-requested" }]],
+  ])("%s ends it", (_name, events) => {
+    expect(shownWait(after(sent(true), events))).toBeNull()
+  })
+
+  test("the prompt's bar stands in for it while the prompt is read", () => {
+    const reading = after(sent(true), told({ type: "prompt_progress", processed: 1, total: 2, cache: 0 }))
+    expect(shownWait(reading)).toBeNull()
+    expect(shownWait(prefillAfter(reading, told({ type: "prompt_progress", processed: 2, total: 2, cache: 0 })[0]))).toMatchObject({ accepted: true })
+  })
+
+  test("the next request of a turn waits anew, and its prompt draws again", () => {
+    const next = after(sent(true), [TEXT], sent(false))
+    expect(shownWait(next)).toMatchObject({ accepted: false })
+    expect(next.answered).toBe(false)
+  })
+
+  test("a page that loads the chat keeps what the server told while it replayed", () => {
+    expect(shownWait(after([TEXT], sent(true), [{ type: "ready" }]))).toMatchObject({ accepted: true })
+  })
+
+  test("a notice whose arrival is not known says nothing", () => {
+    expect(told({ type: "request_wait", wait: null }, null).map(({ type }) => type)).toEqual(["structured"])
   })
 })

@@ -1,13 +1,20 @@
 import { expect, test } from "bun:test"
-import type { ReactNode } from "react"
+import { act, type ReactNode } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
+import { NO_PREFILL } from "@/chat/prefill"
 import { emptySession } from "@/chat/reducer"
 import { TODOS, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
-import { READY } from "@/status/activity"
+import { AWAITING_APPROVAL, READY } from "@/status/activity"
 import { StatusStrip } from "#web/status/strip"
 import { createAppStore, StoreContext } from "@/store"
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 const CONTEXT = { used: 50_000, size: 200_000 }
 const TOTALS = { inputTokens: 1_200, outputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.42, priced: 1, reports: 1 }
@@ -20,7 +27,13 @@ const PLAN: ChatSession["plan"] = [
   { content: "Run the tests", priority: "medium", status: "pending" },
 ]
 
-function stripOf(session: ChatSession, actions?: ReactNode): string {
+const WAITING: ChatSession = {
+  ...idle,
+  turn: { promptId: "p", stopping: false } as ChatSession["turn"],
+  prefill: { ...NO_PREFILL, wait: { kind: "provider", provider: "Anthropic", model: "claude-opus-5-6", accepted: false, sentAt: Date.now() - 6_000, slowAfterMs: 30_000 } },
+}
+
+function strip(session: ChatSession, actions?: ReactNode): ReactNode {
   const store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -30,11 +43,16 @@ function stripOf(session: ChatSession, actions?: ReactNode): string {
     newPromptId: () => "p",
     setTimeout: () => () => undefined,
   })
-  return renderToStaticMarkup(
+  store.setState({ sessions: { [session.id]: session } })
+  return (
     <StoreContext value={store}>
       <StatusStrip session={session} todoPanel={TODO_PANEL} todos={todosOf(session, null)} queueRef={() => undefined} actions={actions} />
     </StoreContext>
   )
+}
+
+function stripOf(session: ChatSession, actions?: ReactNode): string {
+  return renderToStaticMarkup(strip(session, actions))
 }
 
 test("an idle session with nothing reported says only that it is ready", () => {
@@ -75,4 +93,16 @@ test("a session with a todo list shows its progress on a closed chip that names 
 
 test("a session without a todo list shows no chip", () => {
   expect(stripOf(idle)).not.toContain('data-testid="todo-chip"')
+})
+
+test.each<[string, ChatSession["asks"], string]>([
+  ["says what it waits for", [], "Waiting for Anthropic · 6s"],
+  ["leaves the line to an approval the turn waits on", [{ kind: "permission", toolCall: { toolCallId: "call" } }] as unknown as ChatSession["asks"], AWAITING_APPROVAL],
+])("a request without output %s", (_name, asks, text) => {
+  const container = document.createElement("div")
+  const root = createRoot(container)
+  act(() => root.render(strip({ ...WAITING, asks })))
+
+  expect(container.querySelector("[data-testid='status-activity']")!.textContent).toBe(text)
+  act(() => root.unmount())
 })

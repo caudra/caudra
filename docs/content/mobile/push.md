@@ -143,6 +143,7 @@ To set `Quiet hours`, tap the hub name, then `Settings` > `Notifications`. Finis
 With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app.
 
 - The card shows the session state, running subagent and shell counts, and the todo list as steps when the agent keeps one, such as `Step 2 of 5` with that step's text.
+- If the provider takes unusually long to answer or a failed request waits to be sent again, the card says so instead of `Working`. A session that a terminal holds stays at `Working`.
 - To follow another session, press and hold its row or tap the bell in the chat. If the session is idle, the next turn must start within two minutes. You can follow up to eight sessions per hub.
 - On Android 16 and later, a Live Update shows a progress bar for one session. With several sessions, it shows steps for the first two, with sessions that need you first. Tap a session button to open its chat.
 - Tap the combined card to open `Active sessions`. Tap a step line for the task list, or `Unpin` to stop following one session. Swiping the combined card away stops updates for all its sessions.

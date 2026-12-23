@@ -1509,6 +1509,7 @@ fn told(activity: &Activity) -> Told {
                 .collect(),
             todos: activity.todos.clone(),
             mode: Some(activity.mode),
+            request: activity.request.clone(),
         }),
     }
 }

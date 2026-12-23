@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_link::todos::TodoSummary;
-use caudra_terminal_host::status::{BlockKind, PaneMode, PaneShell, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{
+    BlockKind, PaneMode, PaneShell, PaneState, PaneSubagent, RequestDelay,
+};
 use serde::{Deserialize, Serialize};
 
 /// What one session is doing, as it changes.
@@ -26,6 +28,9 @@ pub struct SessionActivity {
     /// one. An emptied list is an empty summary.
     pub todos: Option<TodoSummary>,
     pub mode: PaneMode,
+    /// Why the main agent's request takes unusually long, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestDelay>,
 }
 
 /// What a sink hears of one session: what it does each time that changes,
@@ -51,7 +56,7 @@ pub(crate) struct Activity {
     /// Whether each agent task the session's runtime lists runs in the
     /// background, by task id.
     modes: HashMap<String, bool>,
-    told: Option<(PaneState, Vec<PaneShell>)>,
+    told: Option<(PaneState, Vec<PaneShell>, Option<RequestDelay>)>,
     /// Whether a subagent started or ended, or the todo list or the mode
     /// changed, since the sink was last told.
     moved: bool,
@@ -108,25 +113,26 @@ impl Activity {
         self.moved |= self.subagents.len() != before;
     }
 
-    /// Tells the sink `state`, the `shells` that run, `todos` and `mode`,
-    /// unless it was told the first two already and nothing it lists moved
-    /// since.
+    /// Tells the sink `state`, the `shells` that run, `todos`, `mode` and
+    /// what delays the `request`, unless it was told the state, the shells and
+    /// the delay already and nothing it lists moved since.
     pub(crate) fn tell(
         &mut self,
         state: PaneState,
         shells: &[PaneShell],
         todos: Option<&TodoSummary>,
         mode: PaneMode,
+        request: Option<RequestDelay>,
     ) {
         if self
             .told
             .as_ref()
-            .is_some_and(|told| told.0 == state && told.1 == shells)
+            .is_some_and(|told| told.0 == state && told.1 == shells && told.2 == request)
             && !self.moved
         {
             return;
         }
-        self.told = Some((state, shells.to_vec()));
+        self.told = Some((state, shells.to_vec(), request.clone()));
         self.moved = false;
         (self.sink)(ActivityChange::Doing(SessionActivity {
             session: self.session.0.to_string(),
@@ -135,6 +141,7 @@ impl Activity {
             shells: shells.to_vec(),
             todos: todos.cloned(),
             mode,
+            request,
         }));
     }
 
@@ -233,18 +240,18 @@ mod tests {
         );
 
         activity.subagent_started(EARLY, NAME);
-        activity.tell(PaneState::Working, &[], None, PaneMode::Build);
+        activity.tell(PaneState::Working, &[], None, PaneMode::Build, None);
         assert_eq!(told_modes(&told), [None]);
 
         activity.subagent_modes(HashMap::from([
             (EARLY.to_owned(), true),
             (LATE.to_owned(), false),
         ]));
-        activity.tell(PaneState::Working, &[], None, PaneMode::Build);
+        activity.tell(PaneState::Working, &[], None, PaneMode::Build, None);
         assert_eq!(told_modes(&told), [Some(true)]);
 
         activity.subagent_started(LATE, NAME);
-        activity.tell(PaneState::Working, &[], None, PaneMode::Build);
+        activity.tell(PaneState::Working, &[], None, PaneMode::Build, None);
         assert_eq!(told_modes(&told), [Some(true), Some(false)]);
     }
 }

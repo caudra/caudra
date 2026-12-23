@@ -1126,7 +1126,7 @@ mod peer_tests {
             );
             fixture.bind(&mut agent);
             let (tx, events) = if done_channel_full {
-                flume::bounded(2)
+                flume::bounded(4)
             } else {
                 flume::unbounded()
             };
@@ -1141,6 +1141,8 @@ mod peer_tests {
                     events.as_slice(),
                     [
                         AgentEvent::MessageStarted { .. },
+                        AgentEvent::RequestWait { wait: Some(_) },
+                        AgentEvent::RequestWait { wait: None },
                         AgentEvent::TurnComplete(_)
                     ]
                 ));

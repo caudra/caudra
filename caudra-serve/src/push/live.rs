@@ -13,7 +13,7 @@ use caudra_link::todos::TodoSummary;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionName};
-use caudra_terminal_host::status::{BlockKind, PaneState};
+use caudra_terminal_host::status::{BlockKind, PaneState, RequestDelay};
 use jiff::Timestamp;
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -364,6 +364,8 @@ struct LivePayload<'a> {
     subagents: usize,
     shells: usize,
     todos: Option<&'a TodoSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<&'a RequestDelay>,
     url: String,
     expires: i64,
 }
@@ -397,6 +399,7 @@ pub(super) fn encode(due: &Due, title: &SessionName) -> Result<Vec<u8>, serde_js
             subagents: due.snapshot.subagents,
             shells: due.snapshot.shells,
             todos: todos.as_ref(),
+            request: due.snapshot.request.as_ref(),
             url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
             expires: due.expires,
         })?;
@@ -425,7 +428,7 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase, SessionName};
-    use caudra_terminal_host::status::{BlockKind, PaneState};
+    use caudra_terminal_host::status::{BlockKind, PaneState, RequestDelay};
     use jiff::Timestamp;
     use serde_json::{Value, json};
     use tempfile::tempdir;
@@ -475,6 +478,7 @@ mod tests {
                 todos,
                 subagents: SUBAGENTS,
                 shells: SHELLS,
+                request: None,
             },
             urgency: Urgency::Normal,
             expires: EXPIRES,
@@ -496,7 +500,7 @@ mod tests {
             .in_local_terminal()
     }
 
-    #[test_case(false, Observed::Seen(Snapshot { state: PaneState::Working, todos: None, subagents: 0, shells: SHELLS }) ; "held")]
+    #[test_case(false, Observed::Seen(Snapshot { state: PaneState::Working, todos: None, subagents: 0, shells: SHELLS, request: None }) ; "held")]
     #[test_case(true, Observed::Closed ; "after_its_terminal_went")]
     fn a_terminal_session_of_the_own_node_is_followed_through_its_link(
         offline: bool,
@@ -672,6 +676,18 @@ mod tests {
                 "expires": EXPIRES,
             })
         );
+    }
+
+    #[test_case(RequestDelay::Slow { provider: MODEL.into() }, json!({"kind": "slow", "provider": MODEL}) ; "slow")]
+    #[test_case(RequestDelay::Retrying, json!({"kind": "retrying"}) ; "retrying")]
+    fn payload_says_why_the_request_takes_long(delay: RequestDelay, told: Value) {
+        let mut due = due(Phase::Running, PaneState::Working, None);
+        due.snapshot.request = Some(delay);
+
+        let sent: Value =
+            serde_json::from_slice(&encode(&due, &SessionName::Untitled).unwrap()).unwrap();
+
+        assert_eq!(sent["request"], told);
     }
 
     #[test_case(Phase::Running, PaneState::Blocked(Some(BlockKind::Permission)), "blocked", json!("permission") ; "permission")]

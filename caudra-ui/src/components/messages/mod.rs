@@ -3708,7 +3708,6 @@ impl MessagesPanel {
         self.prompt_rate.reset();
     }
 
-    #[cfg(test)]
     pub(crate) fn shows_prompt_progress(&self) -> bool {
         self.prompt_progress.is_some()
     }

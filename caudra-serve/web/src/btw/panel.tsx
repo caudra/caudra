@@ -34,7 +34,7 @@ import { Highlights, useChipField, useLocalDraft, withChips } from "#web/compose
 import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-popup"
 import { useClickOutside } from "#web/hooks/use-click-outside"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
-import { PrefillMeter } from "#web/status/prefill"
+import { PrefillActivity } from "#web/status/prefill-activity"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 import { btwAboutOpen, btwOrigin } from "@/store/btw"
 
@@ -215,12 +215,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       {running && (
         <div className="status-strip" data-testid="btw-strip">
           <div className="status-lane">
-            {prefill?.progress ? (
-              <span className="status-activity" data-activity="working">
-                <span className="status-dot" aria-hidden />
-                <PrefillMeter progress={prefill.progress} perSecond={prefill.rate.perSecond} />
-              </span>
-            ) : waiting && <p role="status">{ANSWERING}</p>}
+            <PrefillActivity prefill={prefill} idle={waiting && <p role="status">{ANSWERING}</p>} />
           </div>
         </div>
       )}

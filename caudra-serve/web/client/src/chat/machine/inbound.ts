@@ -1,6 +1,6 @@
 import { STOP_FAILED_KIND, controllerOf } from "@/acp/controls"
 import { splitChildSession } from "@/chat/children/session"
-import { progressOf } from "@/chat/prefill"
+import { eventsOf } from "@/chat/prefill"
 import { UNSHOWN_TEXT } from "@/chat/reducer"
 import { taskOutputNotification } from "@/chat/task-output"
 import type { ChatEvent } from "@/chat/types"
@@ -54,9 +54,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
     }
     case "ReceivedStructured": {
       const { notification } = msg
-      const progress = progressOf(notification)
-      const event: ChatEvent = progress === null ? { type: "structured", notification } : { type: "prefill", progress, at: ctx.now }
-      deliverOwn(ctx, msg.key, notification.sessionId, event)
+      for (const event of eventsOf(notification, ctx.now)) deliverOwn(ctx, msg.key, notification.sessionId, event)
       return true
     }
     case "ReceivedTask":

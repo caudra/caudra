@@ -3726,6 +3726,7 @@ impl<'h> Agent<'h> {
             evaluation,
             event_tx: &self.event_tx,
             cancel: &self.cancel,
+            retry_now: &self.retry_now,
         }
         .run()
         .await;
@@ -3767,6 +3768,7 @@ impl<'h> Agent<'h> {
                     evaluation,
                     event_tx: &self.event_tx,
                     cancel: &self.cancel,
+                    retry_now: &self.retry_now,
                 }
                 .run()
                 .await
@@ -11189,7 +11191,11 @@ mod tests {
             );
             drop(agent);
 
-            let events: Vec<_> = event_rx.try_iter().map(|event| event.event).collect();
+            let events: Vec<_> = event_rx
+                .try_iter()
+                .map(|event| event.event)
+                .filter(|event| !matches!(event, AgentEvent::RequestWait { .. }))
+                .collect();
             assert!(matches!(
                 events.as_slice(),
                 [

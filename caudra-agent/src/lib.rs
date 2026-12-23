@@ -152,9 +152,9 @@ pub use types::{
     IndexOutput, IndexSourceRange, InstructionBlock, LuaToolProvenance, MEMORY_DIRECTORY_LABEL,
     MEMORY_TAG_SEPARATOR, MemoryHit, MemoryLine, MemoryNote, MemoryNoteEntry, MemoryOrigin,
     MemoryOutput, MemoryTagGroup, NO_FILES_FOUND, PatchedFile, PeerOutput, QueueConsumedItem,
-    SearchCap, SharedBuf, ShellFilterInfo, ShellOutput, SkillOutput, SnapshotLine, SnapshotSpan,
-    SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle, SubagentActivity, SubagentEnd,
-    SubagentInfo, SubagentProgress, TaskCard, TaskOutput, TaskProvenance, TextOutput,
+    RequestWait, SearchCap, SharedBuf, ShellFilterInfo, ShellOutput, SkillOutput, SnapshotLine,
+    SnapshotSpan, SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle, SubagentActivity,
+    SubagentEnd, SubagentInfo, SubagentProgress, TaskCard, TaskOutput, TaskProvenance, TextOutput,
     ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput, ToolOutputLimits, ToolStartEvent,
     TurnCompleteEvent,
 };

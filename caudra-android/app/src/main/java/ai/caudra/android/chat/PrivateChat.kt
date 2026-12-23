@@ -57,6 +57,7 @@ internal data class PrivateState(
     val error: String? = null,
     val permissions: List<PrivatePermission> = emptyList(),
     val prefill: Prefill? = null,
+    val wait: RequestWait? = null,
     val controls: ChatControls? = null,
 ) {
     val yolo get() = controls?.elevated == true
@@ -250,7 +251,7 @@ internal class PrivateChat(
         if (answer != null && chat.turns.last().entries.none { it is Message && it.role == Role.Agent }) run.transcript.apply(textChunk(AGENT_CHUNK, answer))
         run.transcript.cancelOpenCalls()
         mutable.value = chat.last(PrivateTurn(chat.turns.last().question, run.transcript.snapshot(), answer, error))
-            .copy(running = false, permissions = emptyList(), prefill = null)
+            .copy(running = false, permissions = emptyList(), prefill = null, wait = null)
     }
 
     private inner class Run(var body: String?, private var yolo: Boolean) : WebSocketListener() {
@@ -335,7 +336,7 @@ internal class PrivateChat(
         private fun shown() {
             val chat = state.value
             val turn = chat.turns.last()
-            mutable.value = chat.last(if (transcript.changed) turn.copy(entries = transcript.snapshot()) else turn).copy(prefill = transcript.prefill)
+            mutable.value = chat.last(if (transcript.changed) turn.copy(entries = transcript.snapshot()) else turn).copy(prefill = transcript.prefill, wait = transcript.wait)
         }
 
         private fun step(event: JSONObject, memory: Memory) {

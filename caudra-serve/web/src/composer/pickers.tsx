@@ -9,7 +9,7 @@ import {
   WorkflowIcon,
   type LucideIcon
 } from "lucide-react"
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 import { modelGroups, type ModelCatalog } from "@/composer/catalog"
 
@@ -224,13 +224,15 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
     choose={id => void setOption(sessionId, MODEL_OPTION, id)} />
 }
 
-export function ModelChoice({ target, catalog, value, disabled, choose, starter }: {
+/** The dialog a model is picked in, which `trigger` opens in place of the button that names `value`. */
+export function ModelChoice({ target, catalog, value, disabled, choose, starter, trigger }: {
   target: SocketTarget
   catalog: ModelCatalog
   value: string
   disabled: boolean
   choose: (id: string) => void
   starter?: boolean
+  trigger?: ReactNode
 }) {
   const refreshModels = useApp((state) => state.refreshModels)
   const favoriteModel = useApp((state) => state.favoriteModel)
@@ -248,7 +250,7 @@ export function ModelChoice({ target, catalog, value, disabled, choose, starter 
       }}
     >
       <DialogTrigger asChild>
-        <Button
+        {trigger ?? <Button
           type="button"
           variant={starter ? "ghost" : "outline"}
           className={starter ? "min-w-0 max-w-52 shrink px-2 text-[0.8125rem] text-muted-foreground pointer-coarse:min-h-11" : "composer-picker"}
@@ -259,7 +261,7 @@ export function ModelChoice({ target, catalog, value, disabled, choose, starter 
         >
           <span className="truncate">{current?.name ?? value}</span>
           <ChevronDownIcon />
-        </Button>
+        </Button>}
       </DialogTrigger>
       <DialogContent className="max-h-[85dvh]">
         <DialogHeader>
