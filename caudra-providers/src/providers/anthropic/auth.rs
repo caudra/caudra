@@ -42,7 +42,7 @@ pub(crate) const SCOPES: &str = "org:create_api_key user:profile user:inference 
 /// billing header. The API refuses a model released after the version it is
 /// told about, and its 400 names the minimum version. This has to move when a
 /// new Claude ships.
-pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.322";
+pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.357";
 
 #[derive(Deserialize)]
 struct TokenResponse {
