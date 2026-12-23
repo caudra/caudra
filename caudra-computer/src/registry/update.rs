@@ -27,7 +27,9 @@ use super::{
 use crate::backend::Command;
 use crate::backend::{BackendError, Cancel, ExecEvent, ExecRun, ExecSpec};
 use crate::firewall::{Mode, Policy, update_access};
-use crate::microsandbox::node::{BuildPin, GuestTarget, NodeArchive, NodeLaunch, NodeProcess};
+use crate::microsandbox::node::{
+    ArtifactError, BuildPin, GuestTarget, NodeArchive, NodeLaunch, NodeProcess,
+};
 
 pub(super) const SCRIPT: &str = include_str!("../../../computer-images/update-system.sh");
 pub(super) const ARGV0: &str = "caudra-update";
@@ -404,10 +406,8 @@ impl Computers {
         enrollment: Option<u64>,
         archive: &NodeArchive,
     ) -> Result<(), RegistryError> {
-        let digest = archive
-            .local_digest()
-            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
-        self.set_local_node_archive(id, enrollment, digest).await
+        self.set_local_node_archive(id, enrollment, archive.digest())
+            .await
     }
 
     pub(super) async fn set_local_node_archive(
@@ -484,11 +484,10 @@ impl Computers {
         revision: u64,
         archive: &NodeArchive,
     ) -> Result<(), RegistryError> {
-        let digest = archive
-            .local_digest()
-            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
-        self.restart_node(id, revision, digest, |node, _| node.host == node.hub)
-            .await
+        self.restart_node(id, revision, archive.digest(), |node, _| {
+            node.host == node.hub
+        })
+        .await
     }
 
     pub async fn restart_linked_node(
@@ -648,6 +647,11 @@ impl Computers {
         let target = GuestTarget::native()
             .and_then(|target| BuildPin::for_local_hub(target, node.archive_sha256))
             .map_err(|error| BackendError::Invalid(error.to_string()))?;
+        // The hub tries again every few seconds. Refusing an outdated build before the locks
+        // leaves them to the update that replaces it.
+        if !self.node_builds().await?.contains(&node.archive_sha256) {
+            return Err(BackendError::Invalid(ArtifactError::WrongBuild.to_string()).into());
+        }
         let _maintenance = self.work_lock(node.computer, name, false).await?;
         let (computer, _access) = self.node_access(name, node, boot).await?;
         let launch = NodeLaunch {

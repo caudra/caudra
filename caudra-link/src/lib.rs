@@ -33,6 +33,9 @@ pub use trust::{
 };
 
 pub const WIRE_VERSION: u16 = 12;
+/// The messages between a hub, a machine that forwards to its computers, and Caudra inside a
+/// computer. Their builds may differ while this matches.
+pub const COMPUTER_PROTOCOL_VERSION: u16 = 1;
 pub const MAX_RECORD: usize = 65_535;
 pub const MAX_PLAINTEXT: usize = 16 * 1024;
 pub const MAX_HANDSHAKE: usize = 4096;

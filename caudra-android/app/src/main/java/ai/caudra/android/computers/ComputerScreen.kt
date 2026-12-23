@@ -144,7 +144,7 @@ private fun BuildStatus(control: ComputerControl, machine: Machine) {
     when {
         refusal != null -> RefusalNotice(refusal)
         builds == null -> Unit
-        control.hubBuilds?.let { it.revision != builds.revision } == true -> Notice(otherBuildText(machine.name), tone = Tone.Warning)
+        control.hubBuilds?.let { it.protocol != builds.protocol } == true -> Notice(otherBuildText(machine.name), tone = Tone.Warning)
         builds.archives.isNotEmpty() -> Unit
         download is Download.Running -> {
             Text(DOWNLOADING_BUILD, style = MaterialTheme.typography.bodyMedium)

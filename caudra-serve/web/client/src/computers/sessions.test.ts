@@ -8,7 +8,6 @@ import {
 
 const PROMPT = "List the files"
 const ANSWER = "There are two files."
-const REVISION = "a".repeat(40)
 const CHOICE: ModelChoice = { model: "local/small", account: "work", max_output: 8192, output_cap: 4096, maximum: { tokens: 100_000, cost_micros: 300_000 } }
 const LARGE: ModelChoice = { ...CHOICE, model: "local/large", maximum: { tokens: 3_000_000, cost_micros: 9_000_000 } }
 const FUNDING: FundingView = { review: { revision: 0 }, access: null, default_initiation: "guest", default_retention: "hub" }
@@ -70,13 +69,14 @@ test.each([
   expect(canRunCaudra({ lifecycle: { kind, template: null, pinned: null, system: null, boot: 1, revision: 1, pending: null, deadline_ms: null } })).toBe(can)
 })
 
-test("a build is ready only on a machine with the hub's own build, and another chosen one is outdated", () => {
-  const builds = { version: "1.0.0", revision: REVISION, archives: [[1, 2], [3, 4]], url: "https://example.test/a", download: { state: "idle" as const } }
+test("a build is ready only on a machine that speaks the hub's protocol, and one other than its newest is outdated", () => {
+  const builds = { version: "1.0.0", protocol: 1, archives: [[1, 2], [3, 4]], url: "https://example.test/a", download: { state: "idle" as const } }
   expect(readyBuild(builds, null)).toEqual([1, 2])
-  expect(readyBuild(builds, { ...builds, revision: "b".repeat(40) })).toBeNull()
+  expect(readyBuild(builds, { ...builds, protocol: 2 })).toBeNull()
   expect(readyBuild({ ...builds, archives: [] }, null)).toBeNull()
   const status = { state: "registered" as const, enrollment: 1, hub: "node_a", repair: false }
-  expect(nodeOutdated({ ...status, archive_sha256: [3, 4] }, builds)).toBe(false)
+  expect(nodeOutdated({ ...status, archive_sha256: [1, 2] }, builds)).toBe(false)
+  expect(nodeOutdated({ ...status, archive_sha256: [3, 4] }, builds)).toBe(true)
   expect(nodeOutdated({ ...status, archive_sha256: [9, 9] }, builds)).toBe(true)
   expect(nodeOutdated({ ...status, archive_sha256: [9, 9] }, { ...builds, archives: [] })).toBe(false)
 })

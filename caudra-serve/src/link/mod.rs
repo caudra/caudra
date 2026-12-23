@@ -2441,6 +2441,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         ]),
         required_features: BTreeSet::new(),
         computer: None,
+        computer_protocol: None,
         policy: Policy::default(),
         label: None,
         management: Management::Operational,

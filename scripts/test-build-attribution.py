@@ -1236,7 +1236,9 @@ class AttributionTests(unittest.TestCase):
             evidence, _ = self.compact_fixture()
         build = json.loads((evidence / "manifest.json").read_bytes())["caudra_build"]
         self.assertEqual(build["revision"], RUNTIME_COMMIT)
+        self.assertGreater(build["computer_protocol"], 0)
         self.assertGreater(build["link_wire"], 0)
+        self.assertNotIn("revision", attribution.caudra_build(None))
         compact = attribution.write_compact_bundle(self.root / "compact", evidence)
         self.assertEqual(compact["caudra_build"], build)
         with self.assertRaises(attribution.AttributionError):
@@ -1438,6 +1440,9 @@ class AttributionTests(unittest.TestCase):
 
     def test_cli_defaults_to_compact_and_expanded_preserves_schema_one(self):
         evidence, graphs = self.compact_fixture()
+        versions = "caudra-link/src/lib.rs"
+        (self.root / versions).parent.mkdir(parents=True)
+        shutil.copy(attribution.ROOT / versions, self.root / versions)
         for layout in (None, "compact", "expanded"):
             with self.subTest(layout=layout):
                 output = self.root / (layout or "default")

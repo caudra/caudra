@@ -511,6 +511,19 @@ lto = "off"
 codegen-units = 16
 incremental = false
 
+# `make computer-node`: Caudra for a test computer. Only rebuild time matters, so our own crates
+# are incremental and unoptimized. The dependencies rarely change and keep the binary small enough
+# for a computer, which takes at most 640 MiB.
+[profile.computer-node]
+inherits = "release-fast"
+opt-level = 0
+codegen-units = 256
+incremental = true
+
+[profile.computer-node.package."*"]
+opt-level = "s"
+codegen-units = 16
+
 [profile.bench]
 debug = true
 strip = "none"

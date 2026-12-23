@@ -45,11 +45,13 @@ internal fun nodeStateText(phase: NodePhase, up: Boolean, disposable: Boolean = 
 /** The build to install, null while the machine that holds the computer has none this hub can use. `hub` is null for
  * the hub's own computers. */
 internal fun readyBuild(builds: NodeBuilds, hub: NodeBuilds?): Digest? =
-    builds.archives.firstOrNull()?.takeIf { hub == null || hub.revision == builds.revision }
+    builds.archives.firstOrNull()?.takeIf { hub == null || hub.protocol == builds.protocol }
 
-/** Whether the computer's chosen build differs from every one its machine has for this hub. */
-internal fun nodeOutdated(status: NodeStatus, builds: NodeBuilds?): Boolean =
-    status.archive != null && builds != null && builds.archives.isNotEmpty() && status.archive !in builds.archives
+/** Whether the computer's chosen build differs from the newest one its machine has for this hub. */
+internal fun nodeOutdated(status: NodeStatus, builds: NodeBuilds?): Boolean {
+    val newest = builds?.archives?.firstOrNull()
+    return status.archive != null && newest != null && status.archive != newest
+}
 
 private val refused = mapOf(
     "busy" to "Another turn is running in this session.",

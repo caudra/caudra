@@ -6,7 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use caudra_link::WIRE_VERSION;
+use caudra_link::{COMPUTER_PROTOCOL_VERSION, WIRE_VERSION};
 use flate2::bufread::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,9 +21,11 @@ const CACHE_MODE: u32 = 0o700;
 const ARCHIVE_SUFFIX: &str = ".tar.gz";
 /// How many of the newest archives the cache keeps.
 const MAX_CACHED: usize = 4;
-pub(super) const MAX_ARCHIVE: u64 = 256 << 20;
-const MAX_EXPANDED: u64 = 512 << 20;
-const MAX_BINARY: u64 = 384 << 20;
+/// An update keeps the installed binary, the new one and its archive on the computer's install
+/// disk at once, so all three limits leave room there.
+pub(super) const MAX_ARCHIVE: u64 = 320 << 20;
+const MAX_EXPANDED: u64 = 768 << 20;
+const MAX_BINARY: u64 = 640 << 20;
 const MAX_MANIFEST: u64 = 8 << 20;
 const MAX_ENTRIES: usize = 20_000;
 const ELF_PREFIX: usize = 4096;
@@ -33,8 +35,6 @@ const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const CHUNK: usize = 64 << 10;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const REVISION: Option<&str> = option_env!("CAUDRA_BUILD_REVISION");
-const REVISION_LENGTHS: [usize; 2] = [40, 64];
 const BINARY: &str = "caudra";
 const LICENSES: &str = "licenses/";
 const MANIFEST: &str = "licenses/manifest.json";
@@ -56,11 +56,7 @@ struct Stamp {
 
 #[derive(Debug, Error)]
 pub enum ArtifactError {
-    #[error(
-        "This Caudra build has no source revision. Use a release or rebuild with CAUDRA_BUILD_REVISION set to the full commit ID."
-    )]
-    Unstamped,
-    #[error("This build does not match the hub or the computer's Linux architecture.")]
+    #[error("This build does not work with the hub or the computer's Linux architecture.")]
     WrongBuild,
     #[error("The Caudra archive does not match the expected SHA-256 digest.")]
     Digest,
@@ -106,43 +102,19 @@ impl GuestTarget {
 pub struct BuildPin {
     target: GuestTarget,
     digest: [u8; 32],
-    revision: String,
 }
 
 impl BuildPin {
     pub fn for_local_hub(target: GuestTarget, digest: [u8; 32]) -> Result<Self, ArtifactError> {
-        Self::for_hub(
-            target,
-            digest,
-            REVISION.ok_or(ArtifactError::Unstamped)?,
-            WIRE_VERSION,
-        )
-    }
-
-    pub fn for_hub(
-        target: GuestTarget,
-        digest: [u8; 32],
-        revision: &str,
-        link_wire: u16,
-    ) -> Result<Self, ArtifactError> {
-        if target != GuestTarget::native()?
-            || link_wire != WIRE_VERSION
-            || !REVISION_LENGTHS.contains(&revision.len())
-            || !revision
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if target != GuestTarget::native()? {
             return Err(ArtifactError::WrongBuild);
         }
-        Ok(Self {
-            target,
-            digest,
-            revision: revision.to_owned(),
-        })
+        Ok(Self { target, digest })
     }
 
+    /// Names the folder the build installs to, which no other archive shares.
     pub(super) fn tag(&self) -> String {
-        format!("v{VERSION}+{}", self.revision)
+        format!("v{VERSION}+{}", hex(&self.digest))
     }
 
     pub fn executable(&self) -> String {
@@ -228,12 +200,8 @@ pub struct NodeArchive {
 }
 
 impl NodeArchive {
-    pub(crate) fn local_digest(&self) -> Result<[u8; 32], ArtifactError> {
-        let digest = self.pin.digest;
-        if self.pin != BuildPin::for_local_hub(GuestTarget::native()?, digest)? {
-            return Err(ArtifactError::WrongBuild);
-        }
-        Ok(digest)
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.pin.digest
     }
 
     pub fn target(&self) -> &GuestTarget {
@@ -251,7 +219,8 @@ impl NodeArchive {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequiredBuild {
     pub version: String,
-    pub revision: String,
+    /// The computer protocol it has to speak.
+    pub protocol: u16,
     pub asset: String,
 }
 
@@ -259,26 +228,16 @@ impl RequiredBuild {
     pub fn for_local_hub() -> Result<Self, ArtifactError> {
         Ok(Self {
             version: VERSION.to_owned(),
-            revision: REVISION.ok_or(ArtifactError::Unstamped)?.to_owned(),
+            protocol: COMPUTER_PROTOCOL_VERSION,
             asset: asset_name(&GuestTarget::native()?),
         })
     }
 }
 
-/// The digests of the cached archives in `home` that hold exactly this hub's Linux build,
+/// The digests of the cached archives in `home` that hold a Linux build this hub can use,
 /// newest first. Blocks.
 pub fn matching_builds(home: &Path) -> Result<Vec<[u8; 32]>, ArtifactError> {
-    RequiredBuild::for_local_hub()?;
     let target = GuestTarget::native()?;
-    builds(home, |digest| {
-        BuildPin::for_local_hub(target.clone(), digest)
-    })
-}
-
-fn builds(
-    home: &Path,
-    pin: impl Fn([u8; 32]) -> Result<BuildPin, ArtifactError>,
-) -> Result<Vec<[u8; 32]>, ArtifactError> {
     let directory = cache(home)?;
     let mut checked = CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
     let mut matching = Vec::new();
@@ -296,7 +255,9 @@ fn builds(
         let matches = match checked.get(&path) {
             Some((known, matches)) if *known == stamp => *matches,
             _ => {
-                let matches = pin(digest)?.cached(home).is_ok();
+                let matches = BuildPin::for_local_hub(target.clone(), digest)?
+                    .cached(home)
+                    .is_ok();
                 checked.insert(path, (stamp, matches));
                 matches
             }
@@ -394,7 +355,7 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct Build {
-    revision: String,
+    computer_protocol: u16,
     link_wire: u16,
 }
 
@@ -449,7 +410,7 @@ fn inspect(reader: impl Read, pin: &BuildPin) -> Result<[u8; 32], ArtifactError>
                 serde_json::from_reader(entry).map_err(|_| ArtifactError::Invalid)?;
             let build = manifest.caudra_build.ok_or(ArtifactError::WrongBuild)?;
             if manifest.target != pin.target.triple()
-                || build.revision != pin.revision
+                || build.computer_protocol != COMPUTER_PROTOCOL_VERSION
                 || build.link_wire != WIRE_VERSION
                 || !manifest
                     .graphs
@@ -517,7 +478,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use caudra_link::WIRE_VERSION;
+    use caudra_link::{COMPUTER_PROTOCOL_VERSION, WIRE_VERSION};
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use serde_json::json;
@@ -527,12 +488,11 @@ mod tests {
 
     use super::{
         ArtifactError, BINARY, BuildPin, CACHE, ELF_PREFIX, ELF_PROGRAM_HEADER, ELF64_LE,
-        GuestTarget, MANIFEST, MAX_CACHED, PT_INTERP, PT_LOAD, REQUIRED, VERSION, archives, builds,
-        hash, hex,
+        GuestTarget, MANIFEST, MAX_CACHED, PT_INTERP, PT_LOAD, REQUIRED, VERSION, archives, hash,
+        hex, matching_builds,
     };
 
     const OFFSET: usize = 64;
-    const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
     const DAMAGED: &[u8] = b"damaged";
 
     fn archive(fault: &str) -> (BuildPin, Vec<u8>, String) {
@@ -567,13 +527,9 @@ mod tests {
         let mut manifest =
             json!({"target":target.triple(), "graphs":[{"package":BINARY, "version":version}]});
         if fault != "unstamped" {
-            let revision = if fault == "revision" {
-                "a".repeat(SOURCE.len())
-            } else {
-                SOURCE.to_owned()
-            };
+            let protocol = COMPUTER_PROTOCOL_VERSION + u16::from(fault == "protocol");
             let link_wire = WIRE_VERSION - u16::from(fault == "wire");
-            manifest["caudra_build"] = json!({"revision":revision, "link_wire":link_wire});
+            manifest["caudra_build"] = json!({"computer_protocol":protocol, "link_wire":link_wire});
         }
         let manifest = manifest.to_string();
         for path in REQUIRED {
@@ -587,19 +543,13 @@ mod tests {
         if fault == "suffix" {
             data.extend_from_slice(DAMAGED);
         }
-        let pin = BuildPin::for_hub(
-            target,
-            hash(data.as_slice(), &[]).unwrap(),
-            SOURCE,
-            WIRE_VERSION,
-        )
-        .unwrap();
+        let pin = BuildPin::for_local_hub(target, hash(data.as_slice(), &[]).unwrap()).unwrap();
         (pin, data, hex(&hash(elf.as_slice(), &[]).unwrap()))
     }
 
     #[test_case("version")]
     #[test_case("unstamped")]
-    #[test_case("revision")]
+    #[test_case("protocol")]
     #[test_case("wire")]
     #[test_case("duplicate")]
     #[test_case("cpu")]
@@ -618,31 +568,25 @@ mod tests {
         let root = TempDir::new().unwrap();
         let home = root.path();
         let (pin, data, _) = archive("");
-        let found = |revision: &str| {
-            builds(home, |digest| {
-                BuildPin::for_hub(pin.target.clone(), digest, revision, WIRE_VERSION)
-            })
-            .unwrap()
-        };
-        assert!(found(SOURCE).is_empty());
+        let found = || matching_builds(home).unwrap();
+        assert!(found().is_empty());
         pin.stage(home, data.as_slice()).unwrap();
-        assert_eq!(found(SOURCE), [pin.digest]);
+        assert_eq!(found(), [pin.digest]);
         fs::write(pin.path(&home.join(CACHE)), DAMAGED).unwrap();
-        assert!(found(SOURCE).is_empty());
+        assert!(found().is_empty());
         pin.stage(home, data.as_slice()).unwrap();
-        assert_eq!(found(SOURCE), [pin.digest]);
+        assert_eq!(found(), [pin.digest]);
     }
 
     #[test]
-    fn another_revision_is_not_a_matching_build() {
-        let root = TempDir::new().unwrap();
-        let (pin, data, _) = archive("");
-        pin.stage(root.path(), data.as_slice()).unwrap();
-        let other = "f".repeat(SOURCE.len());
-        let found = builds(root.path(), |digest| {
-            BuildPin::for_hub(pin.target.clone(), digest, &other, WIRE_VERSION)
-        });
-        assert!(found.unwrap().is_empty());
+    fn two_archives_never_share_an_install_folder() {
+        let target = GuestTarget::native().unwrap();
+        let folder = |digest| {
+            BuildPin::for_local_hub(target.clone(), digest)
+                .unwrap()
+                .executable()
+        };
+        assert_ne!(folder([1; 32]), folder([2; 32]));
     }
 
     #[test]

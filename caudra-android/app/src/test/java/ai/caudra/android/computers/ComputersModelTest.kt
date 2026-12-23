@@ -66,7 +66,7 @@ private class FakeHub : HubCall {
             "/stop" in path -> computer().also { state = "stopped" }.let { computer() }
             "/start" in path -> { state = "running"; boot++; computer() }
             call.name == "status" || call.name == "remote/status" -> node
-            call.name == "builds" -> """{"view":{"version":"1","revision":"r","archives":[[1]],"url":"u","download":{"state":"idle"}}}"""
+            call.name == "builds" -> """{"view":{"version":"1","protocol":1,"archives":[[1]],"url":"u","download":{"state":"idle"}}}"""
             call.name == "archive/list" -> """{"view":{"state":"list","sessions":[],"answering":[]}}"""
             call.name == "session/watch" -> awaitCancellation()
             else -> "{}"
@@ -177,7 +177,7 @@ class ComputersModelTest {
         val control = model.control!!
         assertEquals(NodePhase.Disabled, control.status?.phase)
         assertTrue(control.unreached)
-        val answer = """{"view":{"version":"1","revision":"r","archives":[[1]],"url":"u","download":{"state":"idle"}}}"""
+        val answer = """{"view":{"version":"1","protocol":1,"archives":[[1]],"url":"u","download":{"state":"idle"}}}"""
         hub.answers["builds"] = { if (it.body!!.isNull("host")) throw ServerError(409, "") else answer }
         control.refresh()
         runCurrent()
@@ -240,7 +240,7 @@ class ComputersModelTest {
 
     @Test fun aDownloadIsPolledUntilItIsDoneAndOnlyWhileShown() = runTest {
         var state = """{"state":"downloading","progress":{"done_bytes":1}}"""
-        hub.answers["builds"] = { """{"view":{"version":"1","revision":"r","archives":[],"url":"u","download":$state}}""" }
+        hub.answers["builds"] = { """{"view":{"version":"1","protocol":1,"archives":[],"url":"u","download":$state}}""" }
         val control = opened()
         advanceTimeBy(2_500)
         assertEquals(2, hub.names.count { it == "builds" })

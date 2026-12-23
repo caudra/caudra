@@ -53,7 +53,6 @@ use crate::test_server::private_dir;
 const CHILD_ENV: &str = "CAUDRA_TEST_COMPUTER_TURNS";
 const TEST: &str = "link::computer::sessions::tests::the_owner_runs_funded_turns_in_a_computer";
 const RAN_ONE: &str = "1 passed";
-const BUILD: &str = "fixture+revision";
 const DIGEST: [u8; 32] = [3; 32];
 const IMAGE: &str = "docker.io/library/ubuntu:24.04";
 const NAME: &str = "workspace";
@@ -201,7 +200,7 @@ impl Rig {
         let via = WorkHost::Local(node.clone());
         tokio::spawn(async move {
             serving
-                .accept_computer(&route, here, server, BUILD.into(), via, Some(&computers))
+                .accept_computer(&route, here, server, via, Some(&computers))
                 .await
         });
         let guest_root = guest_home.path().canonicalize().unwrap();
@@ -215,7 +214,7 @@ impl Rig {
                 Session::pair_computer(client, &keys, &invitation.unwrap(), &pins, now_ms())
                     .await
                     .unwrap();
-            let options = options(&session, &scope, ProcessKind::Headless, BUILD.into()).unwrap();
+            let options = options(&session, &scope, ProcessKind::Headless).unwrap();
             let sessions = guest_root.join("sessions");
             drive(session, options, |link| {
                 let tools = GuestTools::new(|_| Some(Arc::new(ToolRegistry::new())));
