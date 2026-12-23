@@ -563,6 +563,27 @@ impl EndpointSpeed {
     /// Time to the first visible token of a prompt of the reference context,
     /// none of it cached, after the reference reasoning.
     pub fn reference_ttft(&self) -> Option<Duration> {
+        self.reference_prediction()
+            .map(|prediction| prediction.ttft)
+    }
+
+    /// What nine in ten responses of the reference shape take at most to start, from the
+    /// endpoint's own responses.
+    pub fn slow_ttft(&self) -> Option<Duration> {
+        if !matches!(self.status, SpeedStatus::Measured | SpeedStatus::Stale) {
+            return None;
+        }
+        let Prediction {
+            ttft,
+            total,
+            p90_total,
+            ..
+        } = self.reference_prediction()?;
+        let spread = p90_total.as_secs_f64() / total.as_secs_f64();
+        Duration::try_from_secs_f64(ttft.as_secs_f64() * spread).ok()
+    }
+
+    fn reference_prediction(&self) -> Option<Prediction> {
         self.predict(&Request {
             uncached: self.reference_context,
             cached: 0,
@@ -570,7 +591,6 @@ impl EndpointSpeed {
             expected_reasoning: self.reference_reasoning,
             concurrent: 0,
         })
-        .map(|prediction| prediction.ttft)
     }
 
     /// A streamed reply's visible tokens follow its first one; a buffered

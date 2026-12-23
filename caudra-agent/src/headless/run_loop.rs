@@ -12884,9 +12884,22 @@ mod tests {
             let session = TestSession::new(false);
             let (respond, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
+            session.provider.opens.store(true, Ordering::Release);
             let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
-            session.started.recv_async().await.unwrap();
+            // A pick before any output would take the request over at once.
+            within(TURN_NEVER_ENDED, async {
+                while !matches!(
+                    handle
+                        .event_rx
+                        .recv_async()
+                        .await
+                        .expect(EVENTS_CLOSED)
+                        .event,
+                    AgentEvent::RequestWait { wait: None }
+                ) {}
+            })
+            .await;
 
             command(&handle, |reply| SessionCommand::SetModel {
                 spec: PICKED_SPEC.into(),

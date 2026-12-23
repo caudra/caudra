@@ -464,6 +464,8 @@ impl AsideRun {
             | AgentEvent::DecisionPending(_)
             | AgentEvent::DecisionSettled(_)
             | AgentEvent::PromptProgress { .. }
+            | AgentEvent::RequestWait { .. }
+            | AgentEvent::Retry { .. }
             | AgentEvent::ToolAnnotation { .. }
             | AgentEvent::ToolOutput { .. } => {
                 self.cards
@@ -1117,6 +1119,8 @@ mod tests {
     #[test_case(AgentEvent::ToolOutput { id: TOOL_CALL_ID.into(), content: READ.into() }; "tool_output")]
     #[test_case(AgentEvent::ToolAnnotation { id: TOOL_CALL_ID.into(), annotation: SUMMARY.into() }; "tool_annotation")]
     #[test_case(AgentEvent::PromptProgress { processed: 1_000, total: 4_000, cache: 500 }; "prompt_progress")]
+    #[test_case(AgentEvent::RequestWait { wait: None }; "request_wait")]
+    #[test_case(AgentEvent::Retry { attempt: 1, message: String::new(), delay_ms: 1 }; "retry")]
     fn an_aside_wraps_the_main_tool_notice_without_publishing_it_to_chat(event: AgentEvent) {
         let (outbound, frames) = Outbound::channel();
         outbound.structured(true);

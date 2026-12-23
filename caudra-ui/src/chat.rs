@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::MouseEvent;
 
@@ -18,6 +18,7 @@ use crate::components::commit_popup::CommitIndex;
 use crate::components::messages::{MessageActionTarget, MessageDetails, MessagesPanel};
 use crate::components::producer::Producer;
 use crate::components::prompt_progress::PromptProgress;
+use crate::components::request_wait::RequestWaiting;
 use crate::components::tool_display::append_annotation;
 use crate::components::tooltip::Tip;
 use crate::components::{
@@ -129,6 +130,8 @@ pub struct Chat {
     /// chat because a subagent retrying says nothing about the main chat, and
     /// the status bar draws whichever chat is on screen.
     retry: Option<RetryInfo>,
+    /// The request this chat's stream has no output for yet.
+    request_wait: Option<RequestWaiting>,
     /// Whether harness-injected messages get a row at all. They always start
     /// folded, so this is the switch for readers who want the transcript to
     /// hold nothing but the conversation.
@@ -174,6 +177,7 @@ impl Chat {
             task_id: None,
             parent_tool_use_id: None,
             retry: None,
+            request_wait: None,
             pages: None,
         };
         chat.set_cwd(cwd);
@@ -472,11 +476,13 @@ impl Chat {
                 unreachable!("handled before handle_event")
             }
             AgentEvent::Done { .. } => {
+                self.request_wait = None;
                 self.live_todos = None;
                 self.messages_panel.flush();
                 return ChatEventResult::Done;
             }
             AgentEvent::Error { message } => {
+                self.request_wait = None;
                 self.live_todos = None;
                 self.messages_panel.flush();
                 return ChatEventResult::Error(message);
@@ -526,6 +532,9 @@ impl Chat {
             }
             AgentEvent::ToolAnnotation { id, annotation } => {
                 self.messages_panel.tool_annotation(&id, annotation);
+            }
+            AgentEvent::RequestWait { wait } => {
+                self.request_wait = wait.map(|wait| RequestWaiting::new(*wait, Instant::now()));
             }
             AgentEvent::PromptProgress {
                 processed,
@@ -956,8 +965,17 @@ impl Chat {
         self.retry = None;
     }
 
+    /// A provider that reports how much of the prompt it has read says more than the wait does,
+    /// so its bar stands instead.
+    pub(crate) fn request_wait(&self) -> Option<&RequestWaiting> {
+        self.request_wait
+            .as_ref()
+            .filter(|_| !self.messages_panel.shows_prompt_progress())
+    }
+
     pub fn stream_reset(&mut self) {
         self.retry = None;
+        self.request_wait = None;
         self.live_todos = None;
         self.messages_panel.stream_reset();
         self.messages_panel.clear_prompt_progress();
@@ -968,6 +986,7 @@ impl Chat {
     }
 
     pub fn cancel_in_progress(&mut self) {
+        self.request_wait = None;
         self.live_todos = None;
         self.messages_panel.cancel_in_progress();
     }
@@ -2196,12 +2215,13 @@ pub(crate) mod tests {
     use caudra_storage::messages::{Approval, Commission, CommissionState};
     use ratatui::{Terminal, backend::TestBackend};
     use std::hint::black_box;
-    use std::time::Instant;
     use test_case::test_case;
 
     use crate::animation::test_clock::FrozenClock;
     use crate::components::card_decisions::DecisionState;
+    use crate::components::request_wait::tests::wait;
     use crate::components::{DECISION_SEPARATOR, SHADOW_MARKER};
+    use caudra_agent::RequestWait;
 
     fn tool_start(id: &str, tool: &str) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -2373,6 +2393,41 @@ pub(crate) mod tests {
 
     fn text_delta(chat: &mut Chat, text: &str) {
         chat.handle_event(AgentEvent::TextDelta { text: text.into() }, None);
+    }
+
+    #[test_case(|chat: &mut Chat| chat.stream_reset() ; "the_stream_starts_over")]
+    #[test_case(|chat: &mut Chat| chat.cancel_in_progress() ; "the_run_is_cancelled")]
+    #[test_case(|chat: &mut Chat| told_wait(chat, None) ; "output_came")]
+    fn a_request_waits_until(ends: fn(&mut Chat)) {
+        let mut chat = chat();
+        told_wait(&mut chat, Some(wait(Duration::ZERO, false)));
+        assert!(chat.request_wait().is_some());
+
+        ends(&mut chat);
+
+        assert!(chat.request_wait().is_none());
+    }
+
+    #[test]
+    fn the_prefill_bar_stands_in_for_the_wait() {
+        let mut chat = chat();
+        told_wait(&mut chat, Some(wait(Duration::ZERO, true)));
+        for (processed, waits) in [(PREFILL_PROCESSED, false), (PREFILL_TOTAL, true)] {
+            chat.handle_event(
+                AgentEvent::PromptProgress {
+                    processed,
+                    total: PREFILL_TOTAL,
+                    cache: 0,
+                },
+                None,
+            );
+            assert_eq!(chat.request_wait().is_some(), waits);
+        }
+    }
+
+    fn told_wait(chat: &mut Chat, wait: Option<RequestWait>) {
+        let wait = wait.map(Box::new);
+        chat.handle_event(AgentEvent::RequestWait { wait }, None);
     }
 
     #[test]

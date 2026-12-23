@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use std::{iter, slice};
 
 use agent_client_protocol_schema::v1::{
@@ -27,7 +28,7 @@ use caudra_agent::{HistorySnapshot, stored_todos};
 use caudra_link::todos::TodoSummary;
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::ControllerId;
-use caudra_terminal_host::status::{BlockKind, PaneMode, PaneShell};
+use caudra_terminal_host::status::{BlockKind, PaneMode, PaneShell, RequestDelay};
 #[cfg(test)]
 use flume::Receiver;
 use serde::Serialize;
@@ -713,6 +714,13 @@ struct Unshown<'a> {
     session_id: &'a SessionId,
 }
 
+/// The latest notice of what the running request waits for, for those attaching while it does.
+struct StandingWait {
+    params: Value,
+    told_at: Instant,
+    delay: Option<RequestDelay>,
+}
+
 #[derive(Default)]
 struct Audience {
     session_children: HashSet<String>,
@@ -749,6 +757,7 @@ struct Audience {
     /// The run of the session itself in flight, whether a prompt or the
     /// agent started it.
     running: Option<u64>,
+    request_wait: Option<StandingWait>,
     /// The plan the main agent finished while planning, which waits for the user to implement
     /// or refine it.
     ready_plan: Option<PlanWriteResult>,
@@ -900,6 +909,9 @@ impl Audience {
             &self.shells,
             self.todos.as_ref(),
             self.mode,
+            self.request_wait
+                .as_ref()
+                .and_then(|wait| wait.delay.clone()),
         );
     }
 
@@ -931,6 +943,20 @@ impl Audience {
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
         if let Some(turn) = self.turn.as_ref().filter(|turn| turn.shown_by != Some(id)) {
             queue.push_line(&turn.started, false);
+        }
+    }
+
+    fn show_request_wait(&self, queue: &Queue) {
+        if let Some(wait) = &self.request_wait
+            && let Some(line) = frame(Notification {
+                method: Arc::from(structured::EVENT_METHOD),
+                params: Some(structured::request_wait_later(
+                    wait.params.clone(),
+                    wait.told_at.elapsed(),
+                )),
+            })
+        {
+            queue.push_line(&line, false);
         }
     }
 
@@ -1654,6 +1680,7 @@ impl Outbound {
             buffer.runs_ended_before(next);
         }
         if audience.running.take_if(|run| *run < next).is_some() {
+            audience.request_wait = None;
             audience.tell_activity();
         }
     }
@@ -1982,6 +2009,9 @@ impl Outbound {
             }
             if let Some((_, kept)) = kept.iter().find(|(view, _)| *view == member.child_view) {
                 member.queue.replay(kept);
+            }
+            if scope.is_none() {
+                audience.show_request_wait(&member.queue);
             }
             member.loaded_through = loaded_through;
             member.refresh_after_save = refresh.clone();
@@ -2432,6 +2462,19 @@ impl Outbound {
             return;
         };
         locked(&self.0).deliver(&line, false, |_, _| true);
+    }
+
+    /// Sends the `_caudra/event` notice `params` of what the session's request waits for, keeping
+    /// it for those that attach while it `stands`. A `delay` is told to the activity sink too.
+    pub(crate) fn request_wait(&self, params: Value, stands: bool, delay: Option<RequestDelay>) {
+        self.notify_ext(structured::EVENT_METHOD, params.clone());
+        let mut audience = locked(&self.0);
+        audience.request_wait = stands.then(|| StandingWait {
+            params,
+            told_at: Instant::now(),
+            delay,
+        });
+        audience.tell_activity();
     }
 
     pub(crate) fn notify_structured(&self, method: &str, params: Value) {
@@ -3057,6 +3100,7 @@ impl Outbound {
     pub(crate) fn turn_ended(&self, end: &Result<StopReason, AcpError>) {
         let mut audience = locked(&self.0);
         audience.told_unshown.clear();
+        audience.request_wait = None;
         let Some(turn) = audience.turn.take() else {
             return;
         };
@@ -4915,6 +4959,60 @@ mod tests {
         session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
 
         assert_eq!(steps_and_texts(&frames), [ANNOUNCED, CALL, LIVE, ENDED]);
+    }
+
+    /// What the request in flight waits for is told once to those attached, and to a connection
+    /// attaching while it still does.
+    #[test_case(|_: &Outbound| {}, true ; "still_waiting")]
+    #[test_case(|session: &Outbound| session.request_wait(request_notice(Value::Null), false, None), false ; "output_came")]
+    #[test_case(|session: &Outbound| session.turn_ended(&Ok(StopReason::Cancelled)), false ; "the_turn_ended")]
+    fn an_attaching_connection_is_told_what_the_request_waits_for(then: fn(&Outbound), told: bool) {
+        let (_, opener, first) = connection(&AskCaps::default());
+        opener.structured(true);
+        let session = opener.session();
+        session.keep_runs(SavedRun::default());
+        session.request_wait(request_notice(json!({"elapsed_ms": 0})), true, None);
+        assert_eq!(request_waits(&first), 1);
+        then(&session);
+        let (_, late, frames) = connection(&AskCaps::default());
+        late.structured(true);
+
+        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+
+        assert_eq!(request_waits(&frames), usize::from(told));
+    }
+
+    /// The delay of a request reaches the activity sink once and ends with the request.
+    #[test_case(|session: &Outbound| session.request_wait(request_notice(Value::Null), false, None) ; "output_came")]
+    #[test_case(|session: &Outbound| session.runs_ended_before(RUN + 1) ; "the_run_ended")]
+    fn a_delayed_request_is_told_until_it_ends(end: fn(&Outbound)) {
+        let (_, session, _frames) = opened();
+        session.run_started(RUN);
+        let told = watched(&session);
+        let slow = RequestDelay::Slow {
+            provider: LIVE.into(),
+        };
+        for delay in [None, Some(slow.clone()), Some(slow.clone())] {
+            session.request_wait(request_notice(json!({})), true, delay);
+        }
+        end(&session);
+
+        let delays: Vec<_> = locked(&told)
+            .iter()
+            .map(|activity| activity.request.clone())
+            .collect();
+        assert_eq!(delays, [None, Some(slow), None]);
+    }
+
+    fn request_notice(wait: Value) -> Value {
+        json!({"sessionId": SESSION, "event": {"type": "request_wait", "wait": wait}})
+    }
+
+    fn request_waits(frames: &Receiver<Frame>) -> usize {
+        frames
+            .drain()
+            .filter(|frame| frame.message()["method"] == structured::EVENT_METHOD)
+            .count()
     }
 
     /// What fills what a session keeps of its subagents.

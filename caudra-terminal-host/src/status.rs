@@ -24,6 +24,16 @@ pub enum PaneMode {
     Plan,
 }
 
+/// Why the model's answer takes unusually long.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequestDelay {
+    /// The provider sent nothing for longer than it usually takes.
+    Slow { provider: String },
+    /// The request failed and waits to be sent again.
+    Retrying,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {

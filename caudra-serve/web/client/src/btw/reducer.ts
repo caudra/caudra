@@ -1,6 +1,6 @@
 import type { BtwEnded, BtwStarted, BtwUpdate, Suggestion } from "@/acp/btw"
 import { NOTHING_TO_SUMMARIZE, SUMMARY_ACTIONS, UNSUGGESTABLE } from "@/btw/words"
-import { orderedEvent } from "@/chat/prefill"
+import { eventsOf } from "@/chat/prefill"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession, RequestId } from "@/chat/types"
 
@@ -222,15 +222,15 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
       }))
     case "update": {
       const notice = action.update
-      let event: ChatEvent
+      let events: ChatEvent[]
       switch (notice.type) {
-        case "session": event = { type: "update", update: notice.update }; break
-        case "event": event = orderedEvent(notice.notification, action.receivedAt ?? null); break
+        case "session": events = [{ type: "update", update: notice.update }]; break
+        case "event": events = eventsOf(notice.notification, action.receivedAt ?? null, true); break
         default: return thread
       }
       return withAside(thread, notice, (exchange) => ({
         ...exchange,
-        answer: reduce(exchange.answer, [event], action.receivedAt ?? null)
+        answer: reduce(exchange.answer, events, action.receivedAt ?? null)
       }))
     }
     case "ended":

@@ -786,6 +786,26 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun aWaitingRequestIsSentAgainOrHandedToAnotherModel() = runTest {
+        val chat = controller()
+        chat.start()
+        advanceUntilIdle()
+        chat.sendAgain(null)
+        chat.sendAgain("child")
+        chat.switchModel("second", "child")
+        runCurrent()
+        val again = server.sentFor(RETRY_NOW).map { it.getJSONObject("params") }
+        assertEquals(listOf(SESSION, SESSION), again.map { it.getString("sessionId") })
+        assertEquals(listOf(false, true), again.map { it.has("taskId") })
+        val switched = server.sentFor(LIVE_SWITCH).single()
+        assertEquals("second", switched.getJSONObject("params").getString("model"))
+        assertEquals("child", switched.getJSONObject("params").getString("taskId"))
+        advanceUntilIdle()
+        assertTrue(chat.state.value.phase == Phase.Ready)
+        assertTrue(chat.state.value.notice != null)
+        chat.close()
+    }
+
     @Test fun anUnlinkedHolderIsNotAConnectionFailureOrAnOfflineSendTarget() = runTest {
         server.sessionHeld = true
         server.holders = """[{"id":"other","takeOver":true}]"""

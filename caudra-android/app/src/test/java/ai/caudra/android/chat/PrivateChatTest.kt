@@ -219,6 +219,19 @@ class PrivateChatTest {
     private fun event(event: JSONObject) =
         JSONObject().put("type", "event").put("notification", JSONObject().put("sessionId", "incognito").put("event", event)).toString()
 
+    @Test fun aSilentRequestShowsItsWaitUntilOutputOrTheTurnsEnd() = runTest {
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
+        val socket = server.ask()
+        val waiting = event(JSONObject("""{"type":"request_wait","wait":{"provider":"Anthropic","model":"m","accepted":true,"elapsed_ms":3000,"slow_after_ms":30000}}"""))
+        socket.push(waiting)
+        assertEquals("Anthropic", (server.state.wait as RequestWait.Provider).name)
+        socket.push(session(chunk("agent_message_chunk", "Hi", "m1")))
+        assertNull(server.state.wait)
+        socket.push(waiting)
+        server.chat.stop()
+        assertNull(server.state.wait)
+    }
+
     @Test fun callsShowLiveOutputNestedCallsAndStopWithTheTurn() = runTest {
         val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
         val socket = server.ask()

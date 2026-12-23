@@ -76,7 +76,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-const reading = (processed: number): Prefill => ({ progress: { processed, total: TOTAL, cache: CACHED }, rate: NO_PREFILL.rate, answered: false, stopping: false })
+const reading = (processed: number): Prefill => ({ progress: { processed, total: TOTAL, cache: CACHED }, rate: NO_PREFILL.rate, answered: false, stopping: false, wait: null })
 
 function storeWith(session: ChatSession, state: Partial<AppState> = {}): AppStore {
   const store = createAppStore({

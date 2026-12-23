@@ -23,8 +23,8 @@ Every control takes `sessionId`. A `?` marks an optional field.
 | `_caudra/session/revert` | `itemId` or [`at`](#revert-at-an-anchor), `mode` of `conversation`, `files`, or `both` | [Revert status](#revert-and-unrevert) |
 | `_caudra/session/unrevert` | None | Same status as revert |
 | `_caudra/session/implementPlan` | `clearContext?` | [Run a completed plan](#run-a-completed-plan) |
-| `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. Set at least one setting. Without `taskId`, changes the main chat. Running tasks switch on the next request, stopped tasks on continuation. |
-| `_caudra/session/retryNow` | `taskId?` | `{}`. Ends the current retry delay without resending the last prompt. |
+| `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. Set at least one setting. Without `taskId`, changes the main chat. Running tasks switch on the next request, stopped tasks on continuation. A new model also interrupts a request without output and takes it over. |
+| `_caudra/session/retryNow` | `taskId?` | `{}`. Ends the current retry delay without resending the last prompt. A request without output for `slow_after_ms` is stopped and sent again, as [`request_wait`](/docs/acp/structured-output/#additional-events) reports. |
 | `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | [Cancellation status](#shared-native-queues-and-boundaries) in `_meta.caudra.cancel` |
 | `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?`, `catchUp?`, `summarize?`, `suggest?` | `{asideId, runId}` for a [native side question](#native-side-questions) |
 | `_caudra/btw/cancel` | `runId?` | `{cancelled}`. Without `runId`, stops the last side question a client asked in the session. |

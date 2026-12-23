@@ -51,6 +51,11 @@ const REFIT_AFTER_MS: u64 = 60 * 60 * 1_000;
 /// reset.
 const RESET_POLL_MS: u64 = 10_000;
 
+/// No wait shorter than this counts as unusually slow, however fast the endpoint usually is.
+const SLOW_FLOOR: Duration = Duration::from_secs(20);
+/// When a wait counts as unusually slow at an endpoint nothing was measured of.
+pub const SLOW_WITHOUT_HISTORY: Duration = Duration::from_secs(30);
+
 static INSTALLED: OnceLock<SpeedModels> = OnceLock::new();
 
 /// The endpoints of one state dir, each refitted as its responses arrive.
@@ -250,6 +255,44 @@ impl SpeedModels {
             .max_by_key(|(samples, _)| *samples)
             .map_or(DEFAULT_BYTES_PER_TOKEN, |(_, bytes_per_token)| {
                 bytes_per_token
+            })
+    }
+
+    /// How long after a request to `model` at `provider` was sent it is unusually slow to start
+    /// answering. Reads the state database for an endpoint this process has not used.
+    pub fn slow_after(&self, provider: &str, model: &str) -> Duration {
+        self.slow_after_at(provider, model, now_ms())
+    }
+
+    fn slow_after_at(&self, provider: &str, model: &str, now_ms: u64) -> Duration {
+        self.chat_endpoint(provider, model)
+            .and_then(|endpoint| self.speed_at(&endpoint, now_ms).slow_ttft())
+            .map_or(SLOW_WITHOUT_HISTORY, |slow| slow.max(SLOW_FLOOR))
+    }
+
+    /// The endpoint of `model` at `provider` that timed the most responses.
+    fn chat_endpoint(&self, provider: &str, model: &str) -> Option<SpeedEndpoint> {
+        let serves = |key: &SpeedEndpoint| {
+            key.kind == EndpointKind::Chat && key.provider == provider && key.model == model
+        };
+        let tracked: Vec<(SpeedEndpoint, Arc<Mutex<Tracked>>)> = lock(&self.0.endpoints)
+            .iter()
+            .filter(|(key, _)| serves(key))
+            .map(|(key, tracked)| (key.clone(), Arc::clone(tracked)))
+            .collect();
+        tracked
+            .into_iter()
+            .max_by_key(|(_, tracked)| lock(tracked).samples.len())
+            .map(|(key, _)| key)
+            .or_else(|| {
+                let store = SpeedSamples::open_read_only(&self.0.state_dir).ok()??;
+                store
+                    .endpoints()
+                    .ok()?
+                    .into_iter()
+                    .filter(|stored| serves(&stored.endpoint))
+                    .max_by_key(|stored| stored.samples)
+                    .map(|stored| stored.endpoint)
             })
     }
 
@@ -525,8 +568,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        MAX_FIT_SAMPLES, RESET_POLL_MS, Request, SpeedModels, SpeedStatus, StoredSpeed,
-        THINNED_SAMPLES_PER_ENDPOINT, Tracked, endpoint_key, fit_stored, sample_of, stored_speeds,
+        MAX_FIT_SAMPLES, RESET_POLL_MS, Request, SLOW_FLOOR, SLOW_WITHOUT_HISTORY, SpeedModels,
+        SpeedStatus, StoredSpeed, THINNED_SAMPLES_PER_ENDPOINT, Tracked, endpoint_key, fit_stored,
+        sample_of, stored_speeds,
     };
 
     const HALF_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -535,6 +579,8 @@ mod tests {
     const RESPONSES: u64 = 40;
     const PROVIDER: &str = "provider";
     const MODEL: &str = "model";
+    const OTHER_MODEL: &str = "other-model";
+    const LONG_WAIT: Duration = Duration::from_secs(60);
     const PURPOSE: &str = "agent";
     const OVERHEAD_MS: u64 = 300;
     const PREFILL_US_PER_TOKEN: u64 = 250;
@@ -592,6 +638,20 @@ mod tests {
                 ..TokenUsage::default()
             }),
         }
+    }
+
+    /// `timing` as a provider that starts `delay` later answers.
+    fn delayed(mut timing: ResponseTiming, delay: Duration) -> ResponseTiming {
+        for mark in [
+            &mut timing.first_event,
+            &mut timing.first_content,
+            &mut timing.first_visible,
+            &mut timing.last_content,
+        ] {
+            *mark = mark.map(|at| at + delay);
+        }
+        timing.done += delay;
+        timing
     }
 
     /// The decision reply that answered `timing`'s prompt whole.
@@ -684,6 +744,30 @@ mod tests {
         assert_eq!(samples.len(), RESPONSES as usize);
         assert!(samples[0].predicted_total_us.is_some());
         assert!(samples[RESPONSES as usize - 1].predicted_total_us.is_none());
+    }
+
+    #[test_case(Duration::ZERO, MODEL, SLOW_FLOOR, SLOW_FLOOR ; "a_fast_model_never_goes_below_the_floor")]
+    #[test_case(LONG_WAIT, MODEL, LONG_WAIT, LONG_WAIT * 4 ; "a_model_that_usually_takes_long_gets_longer")]
+    #[test_case(LONG_WAIT, OTHER_MODEL, SLOW_WITHOUT_HISTORY, SLOW_WITHOUT_HISTORY ; "a_model_never_timed")]
+    fn a_wait_is_slow_by_what_its_model_usually_takes(
+        delay: Duration,
+        model: &str,
+        least: Duration,
+        most: Duration,
+    ) {
+        let (_temp, dir) = state();
+        let running = SpeedModels::new(dir.clone(), HALF_LIFE, true);
+        let mut now_ms = START_MS;
+        for index in 0..RESPONSES {
+            now_ms = START_MS + index * SPACING_MS;
+            running.observe(sample_of(&delayed(timing(index), delay), now_ms), now_ms);
+        }
+        deferred::flush(&dir).unwrap();
+
+        let slow_after = running.slow_after_at(PROVIDER, model, now_ms);
+        assert!((least..=most).contains(&slow_after), "{slow_after:?}");
+        let restarted = SpeedModels::new(dir.clone(), HALF_LIFE, true);
+        assert_eq!(restarted.slow_after_at(PROVIDER, model, now_ms), slow_after);
     }
 
     #[test_case(false ; "one_endpoint")]

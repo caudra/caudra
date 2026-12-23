@@ -26,7 +26,9 @@ use crate::tools::profile_policy::PLAN_TOOL_NAME;
 use crate::tools::{
     TASK_CONTROL_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolContext, ToolFilter, ToolRegistry,
 };
-use crate::{AgentEvent, CancelToken, DoneReason, Envelope, EventSender, History, McpHandle};
+use crate::{
+    AgentEvent, CancelToken, DoneReason, Envelope, EventSender, History, McpHandle, RequestWait,
+};
 
 mod setup;
 
@@ -220,6 +222,12 @@ pub enum Update {
         processed: u32,
         total: u32,
         cache: u32,
+    },
+    /// Where the request in flight stands, for a chat drawn in this process as [`Self::Prefill`]
+    /// is.
+    #[serde(skip)]
+    RequestWait {
+        wait: Option<Box<RequestWait>>,
     },
     Done {
         answer: String,

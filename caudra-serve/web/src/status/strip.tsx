@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { contextPercent } from "@/provider-accounts/usage"
 import { Clock } from "#web/chat/clock-leaf"
-import { NO_PREFILL } from "@/chat/prefill"
+import { NO_PREFILL, shownWait } from "@/chat/prefill"
 import type { Todo } from "@/chat/todos/model"
 import { TodoChip } from "#web/chat/todos/panel"
 import { todoSource } from "#web/chat/todos/panel-setting"
@@ -14,6 +14,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popo
 import { activityOf, type Activity, type ActivityKind } from "@/status/activity"
 import { ActivityChips } from "#web/status/activity-chips"
 import { PrefillMeter } from "#web/status/prefill"
+import { useWaitText, WaitText } from "#web/status/request-wait"
 import { useApp } from "@/store"
 import "#web/chat/turn/turn.css"
 import "#web/status/strip.css"
@@ -22,6 +23,7 @@ export const USAGE_DETAILS = "Session usage"
 export const UNPRICED_TURNS = "Some turns have no reported price."
 /** The turn waits on the reader, whose ask the strip names rather than a prefill. */
 const WAITING: ActivityKind = "waiting"
+const WORKING: ActivityKind = "working"
 
 type Usage = ChatSession["usage"]
 
@@ -65,13 +67,23 @@ function UsageDetails({ usage, totals }: { usage: Usage; totals: UsageTotals }) 
   )
 }
 
-/** What the turn is doing, or how far the provider has read its prompt
- * unless the turn waits on the reader, which matters more. It reads the
- * prefill from the store itself, so a progress frame draws only this. */
-function ActivityText({ sessionId, activity }: { sessionId: string; activity: Activity }) {
+/** What the turn is doing and since when, or how far the provider has read its
+ * prompt unless the turn waits on the reader, which matters more. A request
+ * without output says how long it waits, in place of the turn's clock. It
+ * reads the prefill from the store itself, so a progress frame draws only this. */
+function ActivityText({ sessionId, activity, startedAt }: { sessionId: string; activity: Activity; startedAt: number | null }) {
   const prefill = useApp((state) => state.sessions[sessionId]?.prefill ?? NO_PREFILL)
-  if (prefill.progress === null || activity.kind === WAITING) return <span className="status-text">{activity.text}</span>
-  return <PrefillMeter progress={prefill.progress} perSecond={prefill.rate.perSecond} />
+  const wait = activity.kind === WORKING ? shownWait(prefill) : null
+  const waiting = useWaitText(wait)
+  if (waiting !== null) return <WaitText wait={wait} text={waiting} />
+  return (
+    <>
+      {prefill.progress === null || activity.kind === WAITING
+        ? <span className="status-text">{activity.text}</span>
+        : <PrefillMeter progress={prefill.progress} perSecond={prefill.rate.perSecond} />}
+      {startedAt !== null && <Clock since={startedAt} className="status-clock" />}
+    </>
+  )
 }
 
 /** The chat's status at the end of the composer's control line, which never
@@ -100,8 +112,7 @@ export const StatusStrip = memo(function StatusStrip({
     <div className="dock-status" data-testid="status-strip">
       <span className="status-activity" data-testid="status-activity" data-activity={activity.kind}>
         <span className="status-dot" aria-hidden />
-        <ActivityText sessionId={session.id} activity={activity} />
-        {startedAt !== null && <Clock since={startedAt} className="status-clock" />}
+        <ActivityText sessionId={session.id} activity={activity} startedAt={startedAt} />
       </span>
       <ActivityChips sessionId={session.id} />
       <TodoChip panel={todoPanel} source={todoSource(session.id, null)} items={todos} task={null} />

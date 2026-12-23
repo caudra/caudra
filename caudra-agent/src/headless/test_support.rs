@@ -6,6 +6,7 @@ use std::iter;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -384,6 +385,8 @@ pub(super) const SESSION_NEVER_STOPPED: &str = "the session never stopped";
 /// request so a test can wait for an agent to be in flight.
 pub(super) struct ScriptedProvider {
     hang: bool,
+    /// Whether each request streams `ANSWER` before it waits for its response.
+    pub(super) opens: AtomicBool,
     /// Bound by each request before it signals `started`, so swapping it
     /// afterwards never reaches a request already out.
     pub(super) responses: StdMutex<Option<Receiver<StreamResponse>>>,
@@ -441,7 +444,7 @@ impl Provider for ScriptedProvider {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        _: &'a flume::Sender<ProviderEvent>,
+        events: &'a flume::Sender<ProviderEvent>,
         options: RequestOptions,
         _: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -467,6 +470,11 @@ impl Provider for ScriptedProvider {
                 .map(|(_, responses)| responses.clone());
             let responses = routed.or_else(|| self.responses.lock().unwrap().clone());
             let _ = self.started.send(());
+            if self.opens.load(Ordering::Acquire) {
+                let _ = events.send(ProviderEvent::TextDelta {
+                    text: ANSWER.into(),
+                });
+            }
             if let Some(error) = self.errors.lock().unwrap().pop() {
                 return Err(error);
             }
@@ -542,6 +550,7 @@ impl TestSession {
             project: project.canonicalize().unwrap(),
             provider: Arc::new(ScriptedProvider {
                 hang,
+                opens: AtomicBool::new(false),
                 responses: StdMutex::new(None),
                 routes: StdMutex::default(),
                 started: started_tx,

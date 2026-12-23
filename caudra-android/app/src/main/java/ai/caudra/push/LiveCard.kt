@@ -27,6 +27,9 @@ private const val REVIEW_CHIP = "Review"
 private const val ACTIVE_CHIP = "Active"
 private const val UNTITLED = "Session"
 private const val WORKING = "Working"
+private const val SLOW = "slow"
+private const val RETRYING = "retrying"
+private const val RETRYING_TEXT = "Trying the request again"
 private const val WAITING = "Waiting for you"
 private val BLOCKED: Map<String, String> = mapOf(
   "permission" to "Needs your approval",
@@ -61,6 +64,8 @@ internal data class LiveSnapshot(
   val url: String,
   /** Unix seconds. */
   val expires: Long,
+  /** What keeps the model's answer, null while nothing unusual does. */
+  val delayed: String? = null,
 )
 
 /**
@@ -158,8 +163,15 @@ internal fun parseLive(payload: JSONObject): LiveSnapshot? = runCatching {
     todos = if (payload.isNull("todos")) null else parseTodos(payload.getJSONObject("todos")),
     url = payload.getString("url"),
     expires = payload.getLong("expires"),
+    delayed = payload.optJSONObject("request")?.let(::delayText),
   )
 }.getOrNull()
+
+private fun delayText(request: JSONObject): String? = when (request.optString("kind")) {
+  SLOW -> "${request.getString("provider")} is slow to respond"
+  RETRYING -> RETRYING_TEXT
+  else -> null
+}
 
 /** Null for an empty list, which the card shows as no list. */
 private fun parseTodos(json: JSONObject): LiveTodos? {
@@ -204,7 +216,7 @@ internal data class CardText(
 internal fun cardText(snapshot: LiveSnapshot, countsOnly: Boolean): CardText {
   val state = when (snapshot.state) {
     LiveState.BLOCKED -> BLOCKED[snapshot.reason] ?: WAITING
-    else -> WORKING
+    else -> snapshot.delayed ?: WORKING
   }
   val counts = listOfNotNull(
     plural(snapshot.subagents, "subagent").takeIf { snapshot.subagents > 0 },

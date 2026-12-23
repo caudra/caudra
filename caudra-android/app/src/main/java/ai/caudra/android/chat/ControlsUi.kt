@@ -220,6 +220,15 @@ private fun OptionRow(option: ControlOption, elevated: Boolean, busy: Boolean, o
     }
 }
 
+/** The choices of one [option] on a sheet of their own. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ChoiceSheet(controls: ChatControls, option: ControlOption, dismiss: () -> Unit, pick: (String) -> Unit) {
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().imePadding()) { Choices(controls, option, busy = false, dismiss, pick) }
+    }
+}
+
 @Composable
 private fun Choices(controls: ChatControls, option: ControlOption, busy: Boolean, back: () -> Unit, pick: (String) -> Unit) {
     var query by rememberSaveable(option.id) { mutableStateOf("") }

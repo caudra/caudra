@@ -140,7 +140,7 @@ private fun PrivateThread(state: PrivateState, list: LazyListState) {
     val latest = state.turns.lastOrNull()
     val newest = latest?.let { "${state.turns.size}:${it.entries.lastOrNull()?.key}" }
     val start = rememberStreamStart(newest, latest?.entries?.size ?: 0, state.running)
-    ConversationList(list, state.running, working = { Working(false, state.prefill) }) {
+    ConversationList(list, state.running, working = { Working(false, state.prefill, state.wait) }) {
         for ((index, turn) in state.turns.withIndex().reversed()) {
             turn.error?.let { item("status:$index") { Text(it, style = MaterialTheme.typography.bodyMedium, color = if (turn.stopped) colors.onSurfaceVariant else colors.error) } }
             items(turn.entries.asReversed(), key = { "$index:${it.key}" }, contentType = { it::class }) {

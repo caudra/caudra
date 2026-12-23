@@ -28,6 +28,7 @@ use crate::components::input::{
 };
 use crate::components::keybindings::key;
 use crate::components::modal::{ESC_LABEL, FooterHits, FooterLine, Modal};
+use crate::components::request_wait::RequestWaiting;
 use crate::components::status_bar::short_spend;
 use crate::components::tooltip::{Tip, TipKey};
 use crate::components::{DisplayMessage, DisplayRole, Overlay, counted};
@@ -1080,16 +1081,21 @@ impl SideTranscript {
         frame.render_widget(Paragraph::new(lines), area);
     }
 
-    fn draw_status(frame: &mut Frame, area: Rect, started: Instant) {
+    fn draw_status(
+        frame: &mut Frame,
+        area: Rect,
+        started: Instant,
+        waiting: Option<&RequestWaiting>,
+    ) {
         let theme = theme::current();
         let elapsed = live_elapsed(started);
+        let words = waiting
+            .and_then(|waiting| waiting.line(Instant::now()))
+            .unwrap_or_else(|| format_live_duration(elapsed));
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(spinner_str(elapsed.as_millis()), theme.spinner),
-                Span::styled(
-                    format!(" {}", format_live_duration(elapsed)),
-                    theme.tool_dim,
-                ),
+                Span::styled(format!(" {words}"), theme.tool_dim),
             ])),
             area,
         );
@@ -1154,7 +1160,8 @@ impl SideTranscript {
             apply_highlight(frame.buffer_mut(), sweep.highlight_area(), &screen);
         }
         if let Some((status, started)) = status {
-            Self::draw_status(frame, status, started);
+            let waiting = self.chat.request_wait();
+            Self::draw_status(frame, status, started, waiting);
         }
         if let Some(input) = input {
             let placeholder = self.placeholder();

@@ -69,6 +69,7 @@ pub(crate) mod providers_modal;
 pub(crate) mod question_form;
 pub(crate) mod queue_actions;
 pub mod queue_panel;
+pub(crate) mod request_wait;
 pub(crate) mod review;
 pub(crate) mod rewind_picker;
 pub(crate) mod scrollbar;

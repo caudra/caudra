@@ -39,6 +39,7 @@ use super::streaming::stream_silent_with_retry;
 use crate::EventSender;
 use crate::cancel::CancelToken;
 use crate::hooks::clock::{Clock, SystemClock};
+use crate::nudge::Nudge;
 
 pub const MAX_GOAL_CHARS: usize = 4_000;
 pub const DEFAULT_GOAL_CONTINUATION_LIMIT: u32 = 16;
@@ -1239,6 +1240,7 @@ pub(crate) struct Evaluator<'a> {
     pub evaluation: u32,
     pub event_tx: &'a EventSender,
     pub cancel: &'a CancelToken,
+    pub retry_now: &'a Nudge,
 }
 
 impl Evaluator<'_> {
@@ -1267,6 +1269,7 @@ impl Evaluator<'_> {
                 crate::prompt::GOAL_EVALUATOR,
                 self.event_tx,
                 self.cancel,
+                Some(self.retry_now),
             )
             .await
             {
@@ -1337,6 +1340,7 @@ pub(crate) async fn evaluator_request(
     system: &str,
     event_tx: &EventSender,
     cancel: &CancelToken,
+    retry_now: Option<&Nudge>,
 ) -> Result<caudra_providers::StreamResponse, AgentError> {
     let tools = json!([]);
     stream_silent_with_retry(
@@ -1347,6 +1351,7 @@ pub(crate) async fn evaluator_request(
         &tools,
         Some(event_tx),
         cancel,
+        retry_now,
         RequestOptions::for_purpose(LedgerPurpose::Goal.storage_name()),
         None,
     )
@@ -1830,6 +1835,7 @@ mod tests {
                 "system",
                 &event_tx,
                 &CancelToken::none(),
+                Some(&Nudge::default()),
             )
             .await
             .unwrap();
@@ -1839,6 +1845,7 @@ mod tests {
             assert!(matches!(
                 events.as_slice(),
                 [
+                    AgentEvent::RequestWait { wait: Some(_) },
                     AgentEvent::PromptProgress {
                         processed: 100,
                         total: 1_000,
@@ -1849,6 +1856,7 @@ mod tests {
                         total: 0,
                         cache: 0,
                     },
+                    AgentEvent::RequestWait { wait: None },
                 ]
             ));
         });

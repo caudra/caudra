@@ -74,7 +74,7 @@ Hide controls absent from the feature list for the current session.
 | `session/notices` | `notice` events, as [Session notices](/docs/acp/session-controls/#session-notices) describes. Structured clients only |
 | `session/revert`, `session/unrevert` | Conversation and file restore controls |
 | `session/revertAt` | `at` on `_caudra/session/revert` and `_caudra/session/fork`, `_meta.caudra.pendingRevert`, and `_caudra/session/revertPending`, as [Revert at an anchor](/docs/acp/session-controls/#revert-at-an-anchor) describes. Structured clients only |
-| `session/liveSwitch`, `session/retryNow` | Change the active conversation's model or thinking, or wake its retry delay |
+| `session/liveSwitch`, `session/retryNow` | Change the active conversation's model or thinking, wake its retry delay, or send a slow request again |
 | `session/compact` | `/compact` in this session |
 | `session/cancel` | Cancel by run ID with `_caudra/session/cancel` |
 
@@ -134,6 +134,7 @@ Only opted-in connections receive `_caudra/event` with `{sessionId, runId, event
 | Missing change record | `{type: "unrecorded", gap, notice}`. File revert cannot undo the call named by `gap`. |
 | Learning and memory | `{type: "learned", ...notice}`, `{type: "learner_activity", ...activity}`, or `{type: "memory_changed"}`. |
 | Prompt progress | `{type: "prompt_progress", processed, total, cache}`. When a request whose last progress was below `total` stops prefilling, because its answer starts or it restarts, fails, or is cancelled, one event with all three at `0` follows, and no later progress comes for that request. A request that reached `total` sends no reset. Subagent progress appears only in its child session. |
+| Request wait | `{type: "request_wait", wait}`. `wait` is `{provider, model, accepted, elapsed_ms, slow_after_ms}` while a request has no output. It is sent when the request goes out, with `accepted: true` when the provider responds, and once more when the wait reaches `slow_after_ms`. `null` means output started or the request ended. A client that attaches during the wait receives the current state. |
 | Credentials restored | `{type: "auth_restored"}`. |
 
 ### Shell output

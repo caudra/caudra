@@ -34,6 +34,8 @@ import { cn } from "#web/lib/utils"
 import { openChildOf, returnedOf, useApp } from "@/store"
 
 import { childSessionOf } from "@/chat/children/session"
+import { NO_PREFILL, shownWait } from "@/chat/prefill"
+import { useWaitText } from "#web/status/request-wait"
 import { ParentContext, useDelegatedAt, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, DELEGATING_TOOL, type Standing } from "@/chat/children/standing"
 import { BRIEF, CHILD_DETAILS, earlierSteps, ENDINGS, OPEN_CONVERSATION, OUTPUT_SCHEMA, returnsText, STRUCTURED, STRUCTURED_OUTPUT, SUBAGENT } from "@/chat/children/words"
@@ -228,7 +230,28 @@ function Steps({ subagentId, depth }: { subagentId: string; depth: number }) {
   const current = useParent((session) => currentStep(session?.childConversations[subagentId]?.shown, (session?.subagents.find((row) => row.id === subagentId)?.state ?? "working") === "working"))
   const callSession = useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId)))
   const place = useMemo(() => ({ subagentId, callSession, depth }), [subagentId, callSession, depth])
-  return <StepList keys={keys} depth={depth} step={(key) => <Step key={key} id={key} current={key === current} place={place} />} />
+  return (
+    <>
+      <StepList keys={keys} depth={depth} step={(key) => <Step key={key} id={key} current={key === current} place={place} />} />
+      <WaitStep subagentId={subagentId} depth={depth} />
+    </>
+  )
+}
+
+/** What the child's request waits for while it has no output, as the step the child is in. `idle` stands in while there is nothing to say of it. */
+function WaitStep({ subagentId, depth, idle = null }: { subagentId: string; depth: number; idle?: ReactNode }) {
+  const waiting = useWaitText(useParent((session) => shownWait(session?.childPrefill[subagentId] ?? NO_PREFILL)))
+  if (waiting === null) return idle
+  return (
+    <ol className="delegation-steps" data-depth={depth}>
+      <li data-testid="delegation-wait" data-now>
+        <div className="tool-header delegation-step">
+          <StateSlot state={{ execution: "running", label: STATE_LABELS.running }} />
+          <span className="tool-target">{waiting}</span>
+        </div>
+      </li>
+    </ol>
+  )
 }
 
 /** The frame every card of work done apart shares, a delegation's and a
@@ -431,7 +454,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
           {TABS.map((name) => <TabsTrigger key={name} value={name}>{name}</TabsTrigger>)}
         </TabsList>
         <TabsContent value={ACTIVITY}>
-          {count > 0 ? <div ref={held}><ReleaseHeight value={release}><Steps subagentId={subagentId} depth={0} /></ReleaseHeight></div> : <p className="delegation-empty">{working ? "No steps yet." : "No steps recorded."}</p>}
+          {count > 0 ? <div ref={held}><ReleaseHeight value={release}><Steps subagentId={subagentId} depth={0} /></ReleaseHeight></div> : <WaitStep subagentId={subagentId} depth={0} idle={<p className="delegation-empty">{working ? "No steps yet." : "No steps recorded."}</p>} />}
         </TabsContent>
         <TabsContent value={BRIEF}>
           {subagent?.prompt ? <Markdown text={subagent.prompt} /> : <p className="delegation-empty">No brief available.</p>}

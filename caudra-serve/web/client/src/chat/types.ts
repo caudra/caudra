@@ -20,6 +20,7 @@ import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotificati
 import type { TaskReport } from "@/acp/tasks"
 import type { ChildConversation, PageRead } from "@/chat/children/reconcile"
 import type { Prefill, PrefillProgress } from "@/chat/prefill"
+import type { RequestWait } from "@/chat/request-wait"
 import type { Turns, UsageTotals } from "@/chat/turns"
 import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
@@ -376,6 +377,7 @@ export type ChatEvent =
   /** The provider read this much of the request's prompt, as heard at `at`. `ordered` says the
    * run ends each request's progress before its response, so a later frame is the next request's. */
   | { type: "prefill"; progress: PrefillProgress; at: number | null; ordered?: true }
+  | { type: "request-wait"; wait: RequestWait | null }
   | { type: "background-task"; report: TaskReport }
   | { type: "update"; update: SessionUpdate; meta?: unknown }
   | { type: "prompt-sent"; promptId: string; messageId?: string; text: string; content?: ContentBlock[] }

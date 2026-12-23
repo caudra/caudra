@@ -3,6 +3,7 @@ import { createPortal } from "react-dom"
 import { useDefaultLayout } from "react-resizable-panels"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 
+import { MODEL_OPTION } from "@/acp/wire"
 import type { EditRequest } from "@/acp/changes"
 
 import { Composer } from "#web/composer/composer"
@@ -35,6 +36,7 @@ import { HeldBanner } from "#web/sessions/held-banner"
 import { StoppedBanner } from "#web/sessions/stopped-banner"
 import { OpenHooks } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
+import { WaitActions } from "#web/status/wait-actions"
 import {
   chatConnectionOf,
   linkEndedText,
@@ -283,6 +285,7 @@ function Session({ session }: { session: ChatSession }) {
               )}
               {!seatInChild && seat}
               <HeldPrompts sessionId={session.id} />
+              <ChatWaitActions session={session} ready={ready} />
             </div>
             <Composer session={session} ready={ready} statusRef={setStatusSlot} queueSummaryIn={queueSlot} />
             {statusSlot &&
@@ -307,6 +310,14 @@ function Session({ session }: { session: ChatSession }) {
       </div>
     </ParentContext>
   )
+}
+
+/** What the reader can do about the conversation's own request while it waits. It reads the prefill
+ * from the store itself, so a progress frame draws only this. */
+function ChatWaitActions({ session, ready }: { session: ChatSession; ready: boolean }) {
+  const prefill = useApp((state) => state.sessions[session.id]?.prefill)
+  const model = session.configOptions.find((option) => option.id === MODEL_OPTION)?.currentValue
+  return <WaitActions sessionId={session.id} model={typeof model === "string" ? model : ""} prefill={prefill} ready={ready} />
 }
 
 /** Whether `next` differs from `shown` only in `ignored`. */

@@ -281,7 +281,7 @@ function shownTail({ shown }: ChildConversation): string | null {
  * that streams live starts a running turn, which runs until the next prompt
  * or the child's end. */
 export function applyLive(conversation: ChildConversation, event: ChatEvent, now: number | null): ChildConversation {
-  if (event.type === "prefill") return conversation
+  if (event.type === "prefill" || event.type === "request-wait") return conversation
   let applied: ChatEvent = event
   if (event.type === "structured" && !("deferred" in event.notification.event)) {
     const told = event.notification.event

@@ -199,7 +199,7 @@ Of the [experimental native controls](/docs/acp/session-controls/#native-session
 | `Goal` | Set a condition or check its status, check count, last reason, and whether autopilot set it. In `⋯`, use `Replace` to change it or confirm `Clear goal`. Results stay until `Dismiss` or `New goal`. |
 | `Autopilot` | Toggle autopilot. Turning it on with a typed condition and no goal also sets the goal. |
 | `Hooks` | Use `⋯` for `Pause all` or `Resume all`. Each hook shows its state, such as `Needs approval`, the reason, and a `⋯` menu to arm or disarm it. |
-| `Model and effort` | Change the model or thinking effort. The next request uses it. |
+| `Model and effort` | Change the model or thinking effort. The next request uses it. A new model also takes over a request whose answer has not started. |
 | `Retry now` | End the wait shown at the top after a failed request. |
 | `Undo the last revert` | Reverse a revert. |
 

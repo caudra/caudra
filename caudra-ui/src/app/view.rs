@@ -962,6 +962,7 @@ impl App {
             chat_name,
             main_chat,
             retry_info: chat.retry(),
+            request_wait: chat.request_wait(),
             thinking,
             fast: if main_chat {
                 self.state.fast

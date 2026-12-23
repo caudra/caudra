@@ -5447,6 +5447,7 @@ mod tests {
                 shells: Vec::new(),
                 todos: None,
                 mode: PaneMode::Build,
+                request: None,
             })
             .into_iter()
             .map(|activity| (activity.session.clone(), activity))

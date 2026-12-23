@@ -73,6 +73,7 @@ internal data class Child(
     val canGuide: Boolean,
     val canStop: Boolean,
     val prefill: Prefill? = null,
+    val wait: RequestWait? = null,
 )
 
 internal fun interface ChildRpc {
@@ -511,6 +512,7 @@ internal class ChildWork(private val scope: CoroutineScope) {
             canGuide = working && GUIDE_FEATURE in features,
             canStop = working,
             prefill = conversation.prefill,
+            wait = conversation.wait,
         ).also {
             child.shown = it
             child.dirty = false
