@@ -5,11 +5,11 @@ import { computerRefusal, type ComputerRefusal } from "@/computers/api"
 import type { ApprovalAnswer, ModelAccess, SessionAccess, SessionEntry, SessionTarget, TurnAsk } from "@/computers/node-api"
 import {
   ALLOW_ONCE, ALLOW_TURN, ANSWERING, APPROVAL, APPROVAL_CUT, ASK_FIRST, ASK_FIRST_DETAIL, BACK_TO_SESSIONS, CAUDRA, choiceKey, CONTINUE, DELETE_COPY, DELETE_COPY_CONFIRM, DELETE_COPY_DETAIL,
-  DELETE_COPY_TITLE, DENY, INCOMPLETE, INCOMPLETE_DETAIL, joinTurn, MODEL, MORE_MESSAGES, PARTIAL_DETAIL, PROMPT, READ_ONLY, READ_ONLY_COPY, READ_ONLY_DETAIL, REASONING, STOP_TURN, SUMMARY,
+  DELETE_COPY_TITLE, DENY, INCOMPLETE, INCOMPLETE_DETAIL, joinTurn, MCP_SERVERS, MCP_SERVERS_DETAIL, MODEL, MORE_MESSAGES, PARTIAL_DETAIL, PROMPT, READ_ONLY, READ_ONLY_COPY, READ_ONLY_DETAIL, REASONING, STOP_TURN, SUMMARY,
   TOOL_FAILED, TOOLS, transcriptBlocks, turnEndText, YOU, type LiveBlock, type TranscriptBlock,
 } from "@/computers/sessions"
 import { callText, WORKDIR } from "@/headless/asks"
-import { useTranscript, type TurnControl } from "@/headless/use-computer-node"
+import { useComputerServers, useTranscript, type TurnControl } from "@/headless/use-computer-node"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import { Markdown } from "#web/chat/markdown"
@@ -18,6 +18,7 @@ import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "#web/components/ui/alert-dialog"
 import { Button } from "#web/components/ui/button"
+import { Checkbox } from "#web/components/ui/checkbox"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/components/ui/collapsible"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Textarea } from "#web/components/ui/textarea"
@@ -32,7 +33,7 @@ export function Refusal({ refusal, ...props }: { refusal: ComputerRefusal | null
 
 /** One session: the hub's copy, the turn it answers now, and a prompt to continue it while the computer is connected.
  * `entry` is null for a session kept only inside the computer, which shows only what this page saw of it. */
-export function SessionView({ node, host, id, session, entry, target, access, control, back, place }: {
+export function SessionView({ node, host, id, session, entry, target, access, servers, chooseServers, control, back, place }: {
   node: NodeId
   host: string
   id: string
@@ -40,6 +41,8 @@ export function SessionView({ node, host, id, session, entry, target, access, co
   entry: SessionEntry | null
   target: SessionTarget | null
   access: ModelAccess | null
+  servers: readonly string[]
+  chooseServers: (servers: string[]) => void
   control: TurnControl
   back: () => void
   place: string
@@ -59,7 +62,7 @@ export function SessionView({ node, host, id, session, entry, target, access, co
       {entry ? <StoredTurns node={node} host={host} id={id} entry={entry} control={control} /> : [...control.past, ...(turn ? [turn] : [])].map((shown, index) => <TurnBlocks key={index} {...joinTurn([], shown, false)} running={shown === turn && running} />)}
       <TurnState control={control} />
       {target && access ? (
-        <Continue target={target} session={session} model={entry?.model ?? null} access={access} control={control} />
+        <Continue target={target} session={session} model={entry?.model ?? null} access={access} servers={servers} chooseServers={chooseServers} control={control} />
       ) : (
         <Notice tone="info">{READ_ONLY_COPY}</Notice>
       )}
@@ -211,8 +214,18 @@ function CallBlock({ text }: { text: string }) {
   return <pre className="max-h-60 overflow-auto rounded-md bg-muted/40 p-2 text-xs whitespace-pre-wrap wrap-anywhere">{text}</pre>
 }
 
-/** The model and what tools may do, which each turn chooses anew. */
-export function TurnOptions({ access, model, chooseModel, tools, chooseTools, disabled }: { access: ModelAccess; model: string; chooseModel: (key: string) => void; tools: SessionAccess; chooseTools: (tools: SessionAccess) => void; disabled: boolean }) {
+/** The model, what tools may do and the MCP servers, which each turn chooses anew. */
+export function TurnOptions({ target, access, model, chooseModel, tools, chooseTools, servers, chooseServers, disabled }: {
+  target: SessionTarget
+  access: ModelAccess
+  model: string
+  chooseModel: (key: string) => void
+  tools: SessionAccess
+  chooseTools: (tools: SessionAccess) => void
+  servers: readonly string[]
+  chooseServers: (servers: string[]) => void
+  disabled: boolean
+}) {
   const id = useId()
   return (
     <>
@@ -237,11 +250,48 @@ export function TurnOptions({ access, model, chooseModel, tools, chooseTools, di
         disabled={disabled}
         choices={[{ value: "read_only", label: READ_ONLY, detail: READ_ONLY_DETAIL }, { value: "ask", label: ASK_FIRST, detail: ASK_FIRST_DETAIL }]}
       />
+      <ServerChoice target={target} picked={servers} choose={chooseServers} disabled={disabled} />
     </>
   )
 }
 
-function Continue({ target, session, model, access, control }: { target: SessionTarget; session: string; model: string | null; access: ModelAccess; control: TurnControl }) {
+/** The MCP servers set up in the computer, with a picked one it no longer offers so it can be left out. */
+function ServerChoice({ target, picked, choose, disabled }: { target: SessionTarget; picked: readonly string[]; choose: (servers: string[]) => void; disabled: boolean }) {
+  const id = useId()
+  const offered = useComputerServers(target)
+  const names = [...offered, ...picked.filter((name) => !offered.includes(name))]
+  if (names.length === 0) return null
+  return (
+    <div role="group" aria-labelledby={id} aria-describedby={`${id}-detail`} className="flex flex-col gap-1 text-sm" data-testid="computer-session-servers">
+      <span id={id} className="font-medium">{MCP_SERVERS}</span>
+      <p id={`${id}-detail`} className="text-xs text-muted-foreground">{MCP_SERVERS_DETAIL}</p>
+      <div className="flex flex-wrap gap-x-4 gap-y-1">
+        {names.map((name) => (
+          <label key={name} className={`flex min-h-8 cursor-pointer items-center gap-2 ${TALL}`}>
+            <Checkbox
+              checked={picked.includes(name)}
+              disabled={disabled}
+              onCheckedChange={(checked) => choose(checked === true ? [...picked, name] : picked.filter((other) => other !== name))}
+              data-testid="computer-session-server"
+              data-server={name}
+            />
+            <span className="break-all">{name}</span>
+          </label>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function Continue({ target, session, model, access, servers, chooseServers, control }: {
+  target: SessionTarget
+  session: string
+  model: string | null
+  access: ModelAccess
+  servers: readonly string[]
+  chooseServers: (servers: string[]) => void
+  control: TurnControl
+}) {
   const api = useApp((state) => state.computerNodeApi)
   const preferred = access.models.find((selection) => selection.model === model) ?? access.models[0]
   const [chosen, setChosen] = useState(preferred ? choiceKey(preferred) : "")
@@ -257,7 +307,7 @@ function Continue({ target, session, model, access, control }: { target: Session
     setSending(true)
     setRefusal(null)
     try {
-      control.follow(await api.resume(target, session, { model: selection.model, account: selection.account, access: tools, prompt }), prompt)
+      control.follow(await api.resume(target, session, { model: selection.model, account: selection.account, access: tools, servers: [...servers], prompt }), prompt)
       setPrompt("")
     } catch (error) {
       setRefusal(computerRefusal(error))
@@ -274,7 +324,7 @@ function Continue({ target, session, model, access, control }: { target: Session
   return (
     <form onSubmit={(event) => void send(event)} className="flex flex-col gap-3 rounded-lg border p-3">
       <Textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} disabled={sending} aria-label={PROMPT} placeholder={PROMPT} data-testid="computer-session-prompt" />
-      <TurnOptions access={access} model={selection ? choiceKey(selection) : ""} chooseModel={setChosen} tools={tools} chooseTools={setTools} disabled={sending} />
+      <TurnOptions target={target} access={access} model={selection ? choiceKey(selection) : ""} chooseModel={setChosen} tools={tools} chooseTools={setTools} servers={servers} chooseServers={chooseServers} disabled={sending} />
       <Refusal refusal={refusal} data-testid="computer-session-refused" />
       <Button type="submit" size="sm" className={`self-start ${TALL}`} disabled={prompt.trim() === "" || sending} aria-busy={sending} data-testid="computer-session-send">
         {sending ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <SendIcon aria-hidden />}

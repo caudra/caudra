@@ -1173,7 +1173,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `cpus` | u32 | `2` | 1 | Virtual CPUs a new computer gets when its request names none |
-| `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none |
+| `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none and its image recommends no more |
 | `disk_gib` | u32 | `16` | 1 | Size in GiB of a new computer's writable disk when its request names none. Where the file system cannot share blocks between files, each computer's disk is a full copy |
 | `max_running` | u32 | `4` | 1 | Computers that may run at once on this machine. Caudra refuses to create or start one more until another stops |
 | `max_cpus` | u32 | `64` | 1 | The most virtual CPUs a computer may have, at most 255 |

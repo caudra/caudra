@@ -364,6 +364,10 @@ impl McpTransport for StdioTransport {
         &self.core.name
     }
 
+    fn is_alive(&self) -> bool {
+        self.core.alive.load(Ordering::Acquire)
+    }
+
     fn transport_kind(&self) -> &'static str {
         STDIO_TRANSPORT
     }

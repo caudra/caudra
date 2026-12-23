@@ -179,7 +179,6 @@ const runtimeSchema = z.object({
   installed: z.boolean(),
   default_network: networkSchema.optional(),
   /** The memory a create that names none gets. Older nodes leave it out. */
-  default_memory_mib: z.number().optional(),
   /** Where the kernel a consent downloads comes from, while it is missing. */
   download: z.string().optional(),
   install: z.discriminatedUnion("state", [

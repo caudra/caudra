@@ -6,16 +6,11 @@ import ai.caudra.android.review.Tone
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -25,7 +20,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 
@@ -65,7 +59,7 @@ private fun Form(control: ComputerControl, form: AccessForm, funding: Funding, c
             FieldTitle(MODELS)
             for (choice in choices) {
                 val chosen = choice.key in draft.chosen
-                ModelRow(choice, chosen, enabled && (chosen || draft.chosen.size < MAX_MODELS)) {
+                CheckRow(choice.key.model, choiceDetail(choice), chosen, enabled && (chosen || draft.chosen.size < MAX_MODELS)) {
                     form.draft = draft.copy(chosen = if (it) draft.chosen + choice.key else draft.chosen - choice.key)
                 }
             }
@@ -85,21 +79,6 @@ private fun Form(control: ComputerControl, form: AccessForm, funding: Funding, c
             if (funding.access != null) TextButton({ control.allow(form, null) }, enabled = enabled) {
                 Text(REMOVE_ACCESS, color = MaterialTheme.colorScheme.error)
             }
-        }
-    }
-}
-
-@Composable
-private fun ModelRow(choice: ModelChoice, chosen: Boolean, enabled: Boolean, choose: (Boolean) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = touchTarget).toggleable(chosen, enabled = enabled, role = Role.Checkbox, onValueChange = choose)
-            .padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Checkbox(chosen, null, enabled = enabled)
-        Column(Modifier.weight(1f)) {
-            Text(choice.key.model, style = MaterialTheme.typography.bodyLarge)
-            Muted(choiceDetail(choice))
         }
     }
 }

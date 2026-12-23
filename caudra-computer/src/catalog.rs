@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::backend;
+use crate::firewall::is_host_name;
 
 const BUILTIN_CATALOG: &str = include_str!("../../computer-images/catalog.json");
 const CATALOG_VERSION: u32 = 1;
@@ -28,6 +29,11 @@ pub const WINDOWS_ON: &str = "1";
 /// The memory in MiB the image's programs need to run well. A computer with less still starts,
 /// with a warning.
 pub const MEMORY_LABEL: &str = "ai.caudra.computer.memory";
+/// The hosts, separated by spaces, that the image's scripts in `/etc/caudra/upgrade.d` download
+/// from. A firewall that blocks them lets them through on TCP port 443 while the computer updates.
+/// A script cannot name its own, because any program with root in the computer can add one.
+pub const UPDATE_HOSTS_LABEL: &str = "ai.caudra.computer.update-hosts";
+const MAX_UPDATE_HOSTS: usize = 16;
 const MAX_A11Y_PATH_BYTES: usize = 1024;
 /// `useradd` refuses longer names.
 const MAX_USER_BYTES: usize = 32;
@@ -217,9 +223,13 @@ impl Catalog {
         &self.images
     }
 
+    pub fn image(&self, id: &str) -> Option<&CatalogImage> {
+        self.images.iter().find(|image| image.id == id)
+    }
+
     /// A catalog id names its image; anything else is taken as an OCI reference.
     pub fn resolve(&self, image: &str) -> ResolvedImage {
-        match self.images.iter().find(|known| known.id == image) {
+        match self.image(image) {
             Some(known) => ResolvedImage {
                 catalog_id: Some(known.id.clone()),
                 reference: known.pull_reference(),
@@ -269,6 +279,8 @@ pub struct ImageCapabilities {
     pub windows: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_hosts: Vec<String>,
 }
 
 impl ImageCapabilities {
@@ -281,6 +293,7 @@ impl ImageCapabilities {
             title: label(labels, TITLE_LABEL, title),
             windows: label(labels, WINDOWS_LABEL, windows).is_some(),
             recommended_memory_mib: recommended_memory_mib(labels),
+            update_hosts: label(labels, UPDATE_HOSTS_LABEL, update_hosts).unwrap_or_default(),
         }
     }
 
@@ -349,6 +362,12 @@ pub fn memory_warning(recommended_mib: Option<u32>, memory_mib: u32) -> Option<S
     ))
 }
 
+fn update_hosts(value: &str) -> Option<Vec<String>> {
+    let hosts: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+    (hosts.len() <= MAX_UPDATE_HOSTS && hosts.iter().all(|host| is_host_name(host)))
+        .then_some(hosts)
+}
+
 fn windows(value: &str) -> Option<()> {
     (value == WINDOWS_ON).then_some(())
 }
@@ -371,8 +390,9 @@ mod tests {
 
     use super::{
         A11Y_LABEL, Availability, Catalog, CatalogImage, ImageCapabilities, MAX_A11Y_PATH_BYTES,
-        MAX_RECOMMENDED_MEMORY_MIB, MAX_TITLE_CHARS, MAX_USER_BYTES, MEMORY_LABEL, TITLE_LABEL,
-        USER_LABEL, VNC_LABEL, WINDOWS_LABEL, memory_warning,
+        MAX_RECOMMENDED_MEMORY_MIB, MAX_TITLE_CHARS, MAX_UPDATE_HOSTS, MAX_USER_BYTES,
+        MEMORY_LABEL, TITLE_LABEL, UPDATE_HOSTS_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL,
+        memory_warning,
     };
 
     const DESKTOP_ID: &str = "desktop-ubuntu";
@@ -584,6 +604,7 @@ mod tests {
             (TITLE_LABEL, " Ubuntu desktop "),
             (WINDOWS_LABEL, "1"),
             (MEMORY_LABEL, memory.as_str()),
+            (UPDATE_HOSTS_LABEL, " registry.npmjs.org  pypi.org "),
             ("org.opencontainers.image.title", "ignored"),
         ]));
         assert_eq!(
@@ -595,6 +616,7 @@ mod tests {
                 title: Some("Ubuntu desktop".to_owned()),
                 windows: true,
                 recommended_memory_mib: Some(DESKTOP_MEMORY_MIB),
+                update_hosts: vec!["registry.npmjs.org".to_owned(), "pypi.org".to_owned()],
             }
         );
         assert!(capabilities.has_desktop());
@@ -615,6 +637,12 @@ mod tests {
     #[test_case(MEMORY_LABEL, "2GiB"; "memory_with_a_unit")]
     #[test_case(MEMORY_LABEL, "1.5"; "memory_fractional")]
     #[test_case(MEMORY_LABEL, "4294967296"; "memory_past_u32")]
+    #[test_case(UPDATE_HOSTS_LABEL, "@public"; "every_public_address")]
+    #[test_case(UPDATE_HOSTS_LABEL, "pypi.org 0.0.0.0/0"; "update_network")]
+    #[test_case(UPDATE_HOSTS_LABEL, "pypi.org 1.1.1.1"; "update_address")]
+    #[test_case(UPDATE_HOSTS_LABEL, "*.pypi.org"; "update_wildcard")]
+    #[test_case(UPDATE_HOSTS_LABEL, "https://pypi.org"; "update_url")]
+    #[test_case(UPDATE_HOSTS_LABEL, "metadata.internal"; "update_internal_host")]
     fn malformed_labels_are_ignored(key: &str, value: &str) {
         let capabilities = ImageCapabilities::from_labels(&labels(&[(key, value)]));
         assert_eq!(capabilities, ImageCapabilities::default());
@@ -623,9 +651,11 @@ mod tests {
     #[test_case(A11Y_LABEL, MAX_A11Y_PATH_BYTES + 1; "helper_path")]
     #[test_case(USER_LABEL, MAX_USER_BYTES + 1; "user")]
     #[test_case(TITLE_LABEL, MAX_TITLE_CHARS + 1; "title")]
+    #[test_case(UPDATE_HOSTS_LABEL, MAX_UPDATE_HOSTS + 1; "update_hosts")]
     fn oversized_labels_are_ignored(key: &str, length: usize) {
         let value = match key {
             A11Y_LABEL => format!("/{}", "a".repeat(length - 1)),
+            UPDATE_HOSTS_LABEL => "pypi.org ".repeat(length),
             _ => "a".repeat(length),
         };
         let capabilities = ImageCapabilities::from_labels(&labels(&[(key, &value)]));

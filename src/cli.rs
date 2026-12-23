@@ -836,7 +836,7 @@ pub enum ComputerAction {
         /// Virtual CPUs; [computers] cpus when left out
         #[arg(long)]
         cpus: Option<u32>,
-        /// Memory in MiB; [computers] memory_mib when left out
+        /// Memory in MiB; [computers] memory_mib or what the image recommends, whichever is larger, when left out
         #[arg(long)]
         memory_mib: Option<u32>,
         /// Disk size in GiB; [computers] disk_gib when left out

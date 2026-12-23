@@ -531,15 +531,12 @@ test.each([
 })
 
 test.each([
-  ["less than it recommends", "1", undefined, LOW_MEMORY_WARNING],
-  ["what it recommends", "2", undefined, null],
-  ["nothing, on a node that does not tell its default", "", undefined, null],
-  ["nothing, which takes a default less than it recommends", "", RECOMMENDED_MIB / 2, LOW_MEMORY_WARNING],
-  ["nothing, which takes a default as large as it recommends", "", RECOMMENDED_MIB, null],
-])("the new computer dialog with memory %s warns only when it is too little, and still creates", async (_, memory, defaultMemory, warning) => {
+  ["less than it recommends", "1", LOW_MEMORY_WARNING],
+  ["what it recommends", "2", null],
+  ["nothing, which takes at least what it recommends", "", null],
+])("the new computer dialog with memory %s warns only when it is too little, and still creates", async (_, memory, warning) => {
   const desktop = { ...catalogImage("desktop-ubuntu", "Ubuntu desktop", "local"), recommended_memory_mib: RECOMMENDED_MIB }
-  const runtime: RuntimeStatus = { ...INSTALLED, default_memory_mib: defaultMemory }
-  await mount(server({ computers: [], runtime }, (path) => (path === IMAGES ? Response.json([desktop]) : undefined)), "/hub/computers?create=true")
+  await mount(server({ computers: [], runtime: INSTALLED }, (path) => (path === IMAGES ? Response.json([desktop]) : undefined)), "/hub/computers?create=true")
   await act(async () => type(testId("computer-create-name") as HTMLInputElement, NAME))
   await act(async () => type(testId("computer-create-memory") as HTMLInputElement, memory))
   expect(testId("computer-memory-warning")?.textContent ?? null).toBe(warning)

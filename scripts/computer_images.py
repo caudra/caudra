@@ -13,7 +13,7 @@ from release import ROOT, require, version
 
 CONTEXT = ROOT / "computer-images"
 CATALOG = CONTEXT / "catalog.json"
-SHARED = ("desktop", "kali")
+SHARED = ("desktop", "kali", "upgrade.d")
 REGISTRY = "ghcr.io"
 PACKAGE_SETTINGS = "https://github.com/orgs/caudra/packages/container/{}/settings"
 MEDIA_TYPES = ", ".join(

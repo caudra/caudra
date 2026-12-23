@@ -43,7 +43,9 @@ test("disposable sources list the current version first, then the others newest 
   expect(sources[0]!.size).toEqual({ size: { cpus: 4, memory_mib: 8192, disk_gib: 24 }, home_gib: 12 })
   expect(sources[2]!.source).toEqual({ kind: "image", image: "dev-ubuntu", digest: DIGEST })
   expect(sources.map((source) => source.recommendedMemoryMib)).toEqual([4096, 4096, 2048])
-  const replacement = disposableSources([], [{ ...local, local_digest: "sha256:2" }], [])
+  expect(sources[2]!.size.size.memory_mib).toBe(4096)
+  const replacement = disposableSources([], [{ ...local, local_digest: "sha256:2", recommended_memory_mib: 8192 }], [])
+  expect(replacement[0]!.size.size.memory_mib).toBe(8192)
   expect(replacement[0]!.key).not.toBe(sources[2]!.key)
 })
 
