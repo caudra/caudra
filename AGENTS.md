@@ -195,3 +195,11 @@ Style, tone, structure, and canonical format rules: `docs/AGENTS.md`. Read it be
 ## Release notes
 
 A commit with a user-visible change (a feature, a fix, changed behaviour, or a step users must take) also updates the next release's notes: the newest `release-notes/*.md`, or a new file for the next version when `git tag -l v<its version>` shows the newest already shipped. Follow [Release notes](CONTRIBUTING.md#release-notes), with `release-notes/0.3.0-preview.1.md` as the model. Write for someone updating: what they will notice and what they must do, never how it was built. Extend the bullet about the same work before adding one. Load `pstack/unslop` and apply it to every line you add. Before a release, reread the whole file and tighten it. `cargo nextest run -p caudra-docs -E 'test(/release_notes/)'` only catches bloat. No `make gen-docs` is needed: the Release notes docs page is built from the files, never checked in.
+
+<!-- caudra:learned -->
+## Learned workspace facts
+
+- `cargo nextest -p X --features caudra-serve/web-ui` fails unless caudra-serve is selected too. Add `-p caudra-serve`, or use `--workspace --features caudra-serve/web-ui -E 'package(X) & test(/.../)'`.
+- On a feature branch without an upstream, `make test` and `make lint` find no diff once the branch is merged into `main`. Set `TEST_BASE=<pre-merge main commit>`.
+- Recheck `wc -w` on the release notes after merging `main`. Both sides add bullets, and the total often passes the 2,000-word cap.
+<!-- /caudra:learned -->
