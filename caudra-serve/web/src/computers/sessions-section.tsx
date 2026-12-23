@@ -72,18 +72,24 @@ export function KeptSessions({ node, computer }: { node: NodeId; computer: Compu
 
 /** Why a linked machine does not let the hub reach the computer, and the command that does. */
 function Forwarding({ node, computer, refusal, view }: { node: NodeId; computer: Computer; refusal: ComputerRefusal; view: ComputerNodeView }) {
-  const machine = useApp((state) => machineName(state, node))
-  const hub = useHubId()
   return (
     <div className="flex flex-col gap-2">
       <FailedRead refusal={refusal} retry={view.refresh} data-testid="computer-node-failed" />
-      {hub && (
-        <>
-          <p className="text-sm">{forwardText(machine)}</p>
-          <CopyValue value={forwardCommand(hub, computer.id)} what={COMMAND} label={COPY_COMMAND} icon={TerminalIcon} testId="computer-forward-command" />
-        </>
-      )}
+      <ForwardCommand node={node} computer={computer} />
     </div>
+  )
+}
+
+function ForwardCommand({ node, computer }: { node: NodeId; computer: Computer }) {
+  const machine = useApp((state) => machineName(state, node))
+  const hub = useHubId()
+  return (
+    hub && (
+      <>
+        <p className="text-sm">{forwardText(machine)}</p>
+        <CopyValue value={forwardCommand(hub, computer.id)} what={COMMAND} label={COPY_COMMAND} icon={TerminalIcon} testId="computer-forward-command" />
+      </>
+    )
   )
 }
 
@@ -146,6 +152,7 @@ function TurnOn({ node, computer, view }: { node: NodeId; computer: Computer; vi
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ComputerRefusal | null>(null)
   const archive = view.builds && readyBuild(view.builds, view.hubBuilds)
+  const unreached = node === SELF_NODE ? null : view.buildsError
   const run = async () => {
     if (!archive) return
     setBusy(true)
@@ -159,9 +166,10 @@ function TurnOn({ node, computer, view }: { node: NodeId; computer: Computer; vi
       <p className="text-muted-foreground">{isUp(computer) ? RUN_HERE_RESTARTS : RUN_HERE_STARTS}</p>
       <p className="text-muted-foreground">{DATA_MOVES}</p>
       <p className="text-muted-foreground">{NO_SPENDING}</p>
-      <BuildStatus node={node} view={view} />
+      {unreached ? <Forwarding node={node} computer={computer} refusal={unreached} view={view} /> : <BuildStatus node={node} view={view} />}
       <Refusal refusal={refusal} data-testid="computer-node-refused" />
-      <Button className={`self-start ${TALL}`} disabled={!archive || busy} aria-busy={busy} onClick={() => void run()} data-testid="computer-node-turn-on">
+      {refusal && !unreached && node !== SELF_NODE && <ForwardCommand node={node} computer={computer} />}
+      <Button className={`self-start ${TALL}`} disabled={!archive || unreached !== null || busy} aria-busy={busy} onClick={() => void run()} data-testid="computer-node-turn-on">
         {busy ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <SparklesIcon aria-hidden />}
         {busy ? TURNING_ON : TURN_ON}
       </Button>
@@ -182,6 +190,7 @@ function NodeCard({ node, computer, view, status }: { node: NodeId; computer: Co
   const up = isUp(computer)
   const disposable = kindOf(computer) === "disposable"
   const { label, tone, detail } = nodeStateText(status, up, disposable)
+  const unreached = node === SELF_NODE || status.state === "connected" ? null : view.buildsError
   const outdated = nodeOutdated(status, view.builds)
   const archive = view.builds && readyBuild(view.builds, view.hubBuilds)
   const run = async (call: () => Promise<ComputerRefusal | null>) => {
@@ -202,7 +211,7 @@ function NodeCard({ node, computer, view, status }: { node: NodeId; computer: Co
         pill={<StatusPill size="sm" tone={tone} label={label} data-testid="computer-node-state" data-state={status.state} />}
         actions={<Button size="sm" variant="ghost" className={TALL} disabled={busy} onClick={() => setTurningOff(true)} data-testid="computer-node-turn-off">{TURN_OFF}</Button>}
       >
-        {detail && <p className="text-muted-foreground">{detail}</p>}
+        {detail && !(unreached && up) && <p className="text-muted-foreground">{detail}</p>}
         {(outdated || status.repair) && (
           <Notice
             tone="warning"
@@ -218,8 +227,8 @@ function NodeCard({ node, computer, view, status }: { node: NodeId; computer: Co
             <span>{up ? NODE_UPDATE_RUNNING : NODE_UPDATE_STOPPED}</span>
           </Notice>
         )}
-        <BuildStatus node={node} view={view} />
-        {!disposable && (status.state === "registered" || status.state === "disconnected") && (
+        {unreached ? <Forwarding node={node} computer={computer} refusal={unreached} view={view} /> : <BuildStatus node={node} view={view} />}
+        {!disposable && !(unreached && up) && (status.state === "registered" || status.state === "disconnected") && (
           <Button size="sm" variant="outline" className={`self-start ${TALL}`} disabled={busy} aria-busy={busy} onClick={() => void restart()} data-testid="computer-node-restart">
             {busy && <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />}
             {up ? RESTART_COMPUTER : START_COMPUTER}

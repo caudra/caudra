@@ -25,8 +25,9 @@ internal val RunState.tone get() = when (this) {
 
 internal data class NodeText(val label: String, val tone: PillTone, val detail: String? = null)
 
-/** How Caudra in a computer stands and what it means for the person. */
-internal fun nodeStateText(phase: NodePhase, up: Boolean, disposable: Boolean = false): NodeText = when (phase) {
+/** How Caudra in a computer stands and what it means for the person. `unreached` when its machine does not let this hub
+ * reach it. */
+internal fun nodeStateText(phase: NodePhase, up: Boolean, disposable: Boolean = false, unreached: Boolean = false): NodeText = when (phase) {
     NodePhase.Disabled -> NodeText("Off", PillTone.Muted)
     NodePhase.Connected -> NodeText("Connected", PillTone.Ok)
     NodePhase.Expired -> NodeText("Expired", PillTone.Warn, "This computer's time is over, so Caudra no longer runs in it.")
@@ -34,6 +35,7 @@ internal fun nodeStateText(phase: NodePhase, up: Boolean, disposable: Boolean = 
         NodeText("Not confirmed", PillTone.Warn, "This hub has not confirmed the computer. Turn Caudra off and on again if this stays.")
     NodePhase.Registered, NodePhase.Disconnected -> when {
         !up -> NodeText("Computer stopped", PillTone.Muted, "Start the computer to start or continue a session.")
+        unreached -> NodeText("Not connected", PillTone.Warn)
         disposable -> NodeText("Not connected", PillTone.Warn, "Caudra is starting in the computer.")
         else -> NodeText("Not connected", PillTone.Warn, "Caudra is starting in the computer. If this stays, restart the computer.")
     }

@@ -17,6 +17,7 @@ class NodeStateTest {
         assertEquals("Computer stopped", nodeStateText(NodePhase.Registered, up = false).label)
         assertEquals("Not connected", nodeStateText(NodePhase.Disconnected, up = true).label)
         assertFalse(nodeStateText(NodePhase.Disconnected, up = true, disposable = true).detail!!.contains("restart"))
+        assertNull(nodeStateText(NodePhase.Disconnected, up = true, unreached = true).detail)
         assertEquals(NodeText("Connected", PillTone.Ok), nodeStateText(NodePhase.Connected, up = true))
     }
 

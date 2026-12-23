@@ -94,13 +94,13 @@ private fun NodeSection(model: ComputersModel, control: ComputerControl, machine
             status == null && refusal?.missingRoute == true -> Notice(HUB_OUTDATED, tone = Tone.Warning)
             status == null -> {
                 RefusalNotice(refusal, control::refresh)
-                if (machine.id != SELF_NODE) model.hubId?.let { Forwarding(machine.name, forwardCommand(it, computer.id)) }
+                if (machine.id != SELF_NODE) Forwarding(model.hubId, computer, machine)
             }
             status.phase == NodePhase.Disabled && !computer.canRunCaudra ->
                 Notice(if (machine.id == SELF_NODE) NOT_FOR_DISPOSABLE else NOT_FOR_LINKED_DISPOSABLE)
             else -> {
                 RefusalNotice(refusal)
-                if (status.phase == NodePhase.Disabled) TurnOn(control, computer, machine) else NodeCard(control, computer, machine, status)
+                if (status.phase == NodePhase.Disabled) TurnOn(control, computer, machine, model.hubId) else NodeCard(control, computer, machine, status, model.hubId)
                 control.funding?.let { AccessCard(it) { control.chooseModels() } }
             }
         }
@@ -109,10 +109,11 @@ private fun NodeSection(model: ComputersModel, control: ComputerControl, machine
 
 /** The command that lets this hub reach Caudra in a computer of a linked machine. */
 @Composable
-private fun Forwarding(machine: String, command: String) {
+private fun Forwarding(hub: String?, computer: Computer, machine: Machine) {
+    val command = forwardCommand(hub ?: return, computer.id)
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    Text(forwardText(machine), style = MaterialTheme.typography.bodyMedium)
+    Text(forwardText(machine.name), style = MaterialTheme.typography.bodyMedium)
     SelectionContainer { Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium) }
     OutlinedButton({ scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(COPY_COMMAND, command))) } }) {
         ActionLabel(Icons.Rounded.ContentCopy, COPY_COMMAND)
@@ -120,14 +121,16 @@ private fun Forwarding(machine: String, command: String) {
 }
 
 @Composable
-private fun TurnOn(control: ComputerControl, computer: Computer, machine: Machine) = Card(RUN_HERE) {
+private fun TurnOn(control: ComputerControl, computer: Computer, machine: Machine, hub: String?) = Card(RUN_HERE) {
+    val unreached = control.unreached
     Text(RUN_HERE_DETAIL, style = MaterialTheme.typography.bodyMedium)
     Muted(if (computer.up) RUN_HERE_RESTARTS else RUN_HERE_STARTS)
     Muted(DATA_MOVES)
     Muted(NO_SPENDING)
-    BuildStatus(control, machine)
+    if (!unreached) BuildStatus(control, machine) else RefusalNotice(control.buildsRefusal, control::refresh)
     RefusalNotice(control.refusal)
-    Button(control::turnOn, enabled = control.build != null && !control.busy) {
+    if (unreached || control.refusal != null && machine.id != SELF_NODE) Forwarding(hub, computer, machine)
+    Button(control::turnOn, enabled = control.build != null && !unreached && !control.busy) {
         if (control.busy) BusyLabel(TURNING_ON, true) else ActionLabel(Icons.Rounded.AutoAwesome, TURN_ON)
     }
 }
@@ -159,10 +162,11 @@ private fun BuildStatus(control: ComputerControl, machine: Machine) {
 }
 
 @Composable
-private fun NodeCard(control: ComputerControl, computer: Computer, machine: Machine, status: NodeStatus) {
+private fun NodeCard(control: ComputerControl, computer: Computer, machine: Machine, status: NodeStatus, hub: String?) {
     var turningOff by rememberSaveable { mutableStateOf(false) }
     val disposable = computer.kind == ComputerKind.Disposable
-    val state = nodeStateText(status.phase, computer.up, disposable)
+    val unreached = control.unreached
+    val state = nodeStateText(status.phase, computer.up, disposable, unreached)
     Card(RUN_HERE, state) {
         state.detail?.let { Muted(it) }
         if (status.repair || nodeOutdated(status, control.builds)) {
@@ -171,10 +175,15 @@ private fun NodeCard(control: ComputerControl, computer: Computer, machine: Mach
                 if (control.busy) BusyLabel(UPDATING_NODE, true) else ActionLabel(Icons.Rounded.Refresh, UPDATE_NODE)
             }
         }
-        BuildStatus(control, machine)
+        if (unreached) {
+            RefusalNotice(control.buildsRefusal, control::refresh)
+            Forwarding(hub, computer, machine)
+        } else {
+            BuildStatus(control, machine)
+        }
         RefusalNotice(control.refusal)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!disposable && status.phase in setOf(NodePhase.Registered, NodePhase.Disconnected)) {
+            if (!disposable && !(unreached && computer.up) && status.phase in setOf(NodePhase.Registered, NodePhase.Disconnected)) {
                 OutlinedButton(control::restart, enabled = !control.busy) { BusyLabel(if (computer.up) RESTART_COMPUTER else START_COMPUTER, control.busy) }
             }
             if (status.enrollment != null) TextButton({ turningOff = true }, enabled = !control.busy) { Text(TURN_OFF) }
