@@ -9,6 +9,8 @@ export interface ScriptedTurn {
   hold?: boolean
   /** Sent before the response, which waits for a release after each. */
   prefill?: readonly PromptProgress[]
+  /** Holds the response's head, then its first output, each until a release. */
+  silent?: boolean
   text?: string
   parts?: string[]
   thinking?: string | string[]
@@ -25,6 +27,16 @@ export interface Scenario {
 /** Two requests that report their prompt progress, with a read between them. */
 export const PREFILL_PROMPT = "Report how fast the scripted prompt is read."
 export const PREFILL_REPLY = "The scripted prompt is read."
+/** Its request waits for the provider, then for the first output. */
+export const WAIT_PROMPT = "Answer once the scripted provider is ready."
+export const WAIT_REPLY = "The scripted provider was ready."
+export const WAIT_CHILD_PROMPT = "Hand the slow request to a child."
+export const WAIT_CHILD_LABEL = "Wait for the scripted provider"
+export const WAIT_CHILD_REPLY = "The child waited."
+/** Its first request is refused as overloaded, and its second answers. */
+export const OVERLOADED_PROMPT = "Answer once the scripted provider has room."
+export const OVERLOADED_REPLY = "The scripted provider had room."
+const OVERLOADED = { status: 503, headers: { "Retry-After": "60" } }
 export const PREFILL_REQUESTS = [
   [{ processed: 8_000, total: 48_000, cache: 8_000 }, { processed: 20_000, total: 48_000, cache: 8_000 }],
   [{ processed: 49_000, total: 50_000, cache: 48_000 }],
@@ -726,6 +738,9 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
   { prompt: DRAFT_PROMPT, turns: [{ tool: { name: "shell", parts: DRAFT_PARTS } }, { text: DRAFT_REPLY }] },
   { prompt: PREFILL_PROMPT, turns: [{ prefill: PREFILL_REQUESTS[0], tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { prefill: PREFILL_REQUESTS[1], text: PREFILL_REPLY }] },
+  { prompt: WAIT_PROMPT, turns: [{ silent: true, text: WAIT_REPLY }] },
+  { prompt: WAIT_CHILD_PROMPT, turns: [{ tool: childTask(WAIT_CHILD_LABEL, WAIT_PROMPT) }, { text: WAIT_CHILD_REPLY }] },
+  { prompt: OVERLOADED_PROMPT, turns: [{ text: OVERLOADED_REPLY }] },
   { prompt: THINK_PROMPT, turns: [{ thinking: THINK_TEXT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: THINK_REPLY }] },
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
@@ -833,6 +848,7 @@ function asks(message: Message, prompt: string) {
 export function scriptedModel(record: (entry: unknown) => void) {
   const held = new Set<() => void>()
   const retried = new Set<string>()
+  let refused = false
   const slots = new Map<string, string>()
   let requests = 0
   return Bun.serve({
@@ -887,16 +903,22 @@ export function scriptedModel(record: (entry: unknown) => void) {
         toolResults: body.messages.filter((message) => message.role === "tool").map(text),
       })
       if (!body.stream) return Response.json({ id: "scripted", object: "chat.completion", model: "scripted", choices: [{ index: 0, message: { role: "assistant", content: turn.text ?? "" }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
+      if (body.tools?.length && scenario?.prompt === OVERLOADED_PROMPT) {
+        refused = !refused
+        if (refused) return Response.json({ error: { message: "The scripted provider is full." } }, OVERLOADED)
+      }
+      const released = () => new Promise<void>((resolve) => {
+        const release = () => { held.delete(release); request.signal.removeEventListener("abort", release); resolve() }
+        held.add(release)
+        request.signal.addEventListener("abort", release, { once: true })
+      })
+      if (turn.silent) await released()
       const encoder = new TextEncoder()
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
           const send = (delta: unknown, finish_reason: string | null = null) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id: "scripted", object: "chat.completion.chunk", model: "scripted", choices: [{ index: 0, delta, finish_reason }] })}\n\n`))
           send({ role: "assistant" })
-          const released = () => new Promise<void>((resolve) => {
-            const release = () => { held.delete(release); request.signal.removeEventListener("abort", release); resolve() }
-            held.add(release)
-            request.signal.addEventListener("abort", release, { once: true })
-          })
+          if (turn.silent) await released()
           for (const prompt_progress of turn.prefill ?? []) {
             controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id: "scripted", object: "chat.completion.chunk", model: "scripted", choices: [], prompt_progress })}\n\n`))
             await released()

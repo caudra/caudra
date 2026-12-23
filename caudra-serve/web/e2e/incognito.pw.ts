@@ -8,8 +8,8 @@ import type { ActionLogView } from "../client/src/lib/action-log"
 import { choosePlace, openPlacePicker } from "./actions"
 import { linkNode, nodeMachine, runtime, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
-import { PREFILL_PROMPT, SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT, THINK_PROMPT, THINK_REPLY, THINK_TEXT } from "./model"
-import { expectPrefill, expectStreamingReply, shoot } from "./timeline"
+import { PREFILL_PROMPT, SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT, THINK_PROMPT, THINK_REPLY, THINK_TEXT, WAIT_PROMPT } from "./model"
+import { expectPrefill, expectStreamingReply, expectWait, shoot } from "./timeline"
 import { chooseTab, openNewTab } from "./tabs"
 
 const exec = promisify(execFile)
@@ -73,6 +73,15 @@ test("an incognito chat shows how fast each request's prompt is read until its r
   await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await chat.getByRole("textbox", { name: FOLLOW_UP }).fill(PREFILL_PROMPT)
   await expectPrefill(chat, () => chat.getByRole("button", { name: SEND }).click(), () => shoot(page, info, SHOTS, "incognito"))
+})
+
+test("an incognito chat says what its request waits for", async ({ page }, info) => {
+  const root = await projectRoot(`private-wait-${info.project.name}`)
+  await signIn(page)
+  const chat = await startIncognito(page, root, SMOKE_PROMPT)
+  await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  await chat.getByRole("textbox", { name: FOLLOW_UP }).fill(WAIT_PROMPT)
+  await expectWait(chat.getByTestId("request-wait"), () => chat.getByRole("button", { name: SEND }).click(), (stage) => shoot(page, info, "request-wait", `incognito-${stage}`))
 })
 
 test("an incognito chat answers and takes follow-ups in a tab of its own, and nothing of it outlives the page", async ({ page }, info) => {

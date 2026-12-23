@@ -304,7 +304,8 @@ private fun AgentConversation(
             ConversationList(list, running, working = {
                 val activity = agent.activity
                 val prefill = lastingPrefill(agent.prefill)
-                if (activity.isNullOrBlank() || agent.stopping || prefill != null) Working(agent.stopping, prefill)
+                val waiting = waitWords(agent.wait) != null
+                if (activity.isNullOrBlank() || agent.stopping || prefill != null || waiting) Working(agent.stopping, prefill, agent.wait)
                 else Text(activity.replaceFirstChar(Char::uppercase), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }) {
                 agent.error?.let { item("failure") { Text(it, color = MaterialTheme.colorScheme.error) } }

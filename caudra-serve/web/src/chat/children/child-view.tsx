@@ -18,7 +18,7 @@ import { GUIDE_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task } from "@/orchestrati
 import { pastRunOf, taskOfKey } from "@/orchestration/target"
 import { useTaskList } from "@/orchestration/use-task-list"
 import { ActivityTrigger } from "#web/status/activity-chips"
-import { PrefillMeter } from "#web/status/prefill"
+import { PrefillActivity } from "#web/status/prefill-activity"
 import { chatOpenFor, sessionFeatures, sessionWritable, useApp } from "@/store"
 
 import { ChildHeadMenu } from "./child-head-menu"
@@ -82,22 +82,16 @@ export function AncestorSteps({ sessionId, subagentId }: { sessionId: string; su
   ))
 }
 
-/** What the child's provider has read of its prompt, and its todo list's
+/** Where the child's request stands before its answer, and its todo list's
  * progress, on a row of its own over the composer that keeps its height
  * while empty, as the parent's strip does, so nothing moves or hides as the
  * bar comes and goes. */
 function ChildStrip({ subagentId, todos }: { subagentId: string; todos: ReactNode }) {
-  const progress = useParent((session) => session?.childPrefill[subagentId]?.progress ?? null)
-  const perSecond = useParent((session) => session?.childPrefill[subagentId]?.rate.perSecond ?? null)
+  const prefill = useParent((session) => session?.childPrefill[subagentId])
   return (
     <div className="status-strip" data-testid="child-prefill">
       <div className="status-lane chat-lane">
-        {progress !== null && (
-          <span className="status-activity" data-activity="working">
-            <span className="status-dot" aria-hidden />
-            <PrefillMeter progress={progress} perSecond={perSecond} />
-          </span>
-        )}
+        <PrefillActivity prefill={prefill} />
         {todos}
       </div>
     </div>

@@ -59,6 +59,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.status-wait {
+  display: flex;
+  min-width: 0;
+}
+.status-wait-clock {
+  flex: none;
+  white-space: pre;
+}
 .status-dot {
   flex: none;
   width: 0.4375rem;

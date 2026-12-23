@@ -710,6 +710,7 @@ export const NO_RUNTIME: RuntimeState = { goal: null, autopilot: null, retry: nu
 const runtimeEventSchema = z.discriminatedUnion("type", [
   z.looseObject({ type: z.literal("autopilot"), event: z.string() }),
   z.looseObject({ type: z.literal("retry"), attempt: count, message: z.string(), delay_ms: count }),
+  z.looseObject({ type: z.literal("request_wait") }),
   z.looseObject({ type: z.literal("settings_changed"), model: z.string(), thinking: z.string().optional() }),
   z.looseObject({ type: z.literal("goal_evaluating") }),
   z.looseObject({ type: z.literal("goal_finished") }),
@@ -738,6 +739,8 @@ export function applyRuntimeEvent(state: RuntimeState, event: unknown): RuntimeS
       return { ...state, autopilot: !AUTOPILOT_OFF.has(value.event) }
     case "retry":
       return { ...state, retry: { attempt: value.attempt, delayMs: value.delay_ms, message: value.message } }
+    case "request_wait":
+      return state.retry === null ? state : { ...state, retry: null }
     case "settings_changed":
       return { ...state, settings: { model: value.model, thinking: value.thinking ?? null } }
     default:

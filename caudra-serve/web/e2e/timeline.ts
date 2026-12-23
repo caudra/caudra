@@ -7,7 +7,7 @@ import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
 import { MS_PER_SECOND, percentOf, rateLabel } from "../client/src/chat/prefill"
 import { PROCESSING_PROMPT, prefillText } from "../client/src/status/prefill-words"
-import { PREFILL_REPLY, PREFILL_REQUESTS, STREAM_PARTS, STREAM_THOUGHT } from "./model"
+import { PREFILL_REPLY, PREFILL_REQUESTS, STREAM_PARTS, STREAM_THOUGHT, WAIT_REPLY } from "./model"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
@@ -27,6 +27,8 @@ export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
 
 /** Between two progress frames, long enough for the second to measure a rate. */
 const PREFILL_SAMPLE_MS = 500
+/** Past what any scripted model takes to be called slow. */
+const SLOW_WAIT_MS = 60_000
 
 /** `pane` shows the progress `ask` sets off for `PREFILL_PROMPT`: each request's until its response starts. */
 export async function expectPrefill(pane: Locator, ask: () => Promise<void>, measured: () => Promise<void>) {
@@ -66,6 +68,29 @@ export async function expectPrefill(pane: Locator, ask: () => Promise<void>, mea
   } finally {
     while (remaining > 0) await release()
   }
+}
+
+/** Lets the model go on once it holds a request. */
+export async function releaseModel(page: Page) {
+  const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await expect.poll(async () => (await (await page.request.post(`${modelOrigin}/release`)).json()).count).toBeGreaterThan(0)
+}
+
+/** `status` tells where the request `WAIT_PROMPT` sets off stands, until its reply starts. */
+export async function expectWait(status: Locator, ask: () => Promise<void>, seen: (stage: string) => Promise<void>) {
+  const page = status.page()
+  await ask()
+  await expect(status).toHaveText(/Waiting for scripted · \d+s$/i)
+  await seen("waiting")
+  await releaseModel(page)
+  await expect(status).toHaveText(/scripted accepted the request · \d+s$/i)
+  await seen("accepted")
+  await page.clock.setFixedTime(await page.evaluate((later) => Date.now() + later, SLOW_WAIT_MS))
+  await expect(status).toHaveText(/scripted is slow to respond · 1m \d+s$/i)
+  await seen("slow")
+  await releaseModel(page)
+  await expect(page.getByText(WAIT_REPLY, { exact: true }).first()).toBeVisible()
+  await expect(status).toHaveCount(0)
 }
 
 export async function expectStreamingReply(chat: Locator, whileRunning?: () => Promise<void>) {

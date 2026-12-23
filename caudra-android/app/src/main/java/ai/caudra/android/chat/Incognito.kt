@@ -115,7 +115,7 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
             } else {
                 LazyColumn(Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 20.dp),
                     reverseLayout = true, verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top)) {
-                    if (state.running) item { Box(Modifier.padding(bottom = 4.dp)) { Working(false, state.prefill) } }
+                    if (state.running) item { Box(Modifier.padding(bottom = 4.dp)) { Working(false, state.prefill, state.wait) } }
                     items(state.turns.asReversed()) { turn ->
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Surface(Modifier.align(Alignment.End), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {

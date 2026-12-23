@@ -11189,7 +11189,11 @@ mod tests {
             );
             drop(agent);
 
-            let events: Vec<_> = event_rx.try_iter().map(|event| event.event).collect();
+            let events: Vec<_> = event_rx
+                .try_iter()
+                .map(|event| event.event)
+                .filter(|event| !matches!(event, AgentEvent::RequestWait { .. }))
+                .collect();
             assert!(matches!(
                 events.as_slice(),
                 [

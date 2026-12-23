@@ -1839,6 +1839,7 @@ mod tests {
             assert!(matches!(
                 events.as_slice(),
                 [
+                    AgentEvent::RequestWait { wait: Some(_) },
                     AgentEvent::PromptProgress {
                         processed: 100,
                         total: 1_000,
@@ -1849,6 +1850,7 @@ mod tests {
                         total: 0,
                         cache: 0,
                     },
+                    AgentEvent::RequestWait { wait: None },
                 ]
             ));
         });

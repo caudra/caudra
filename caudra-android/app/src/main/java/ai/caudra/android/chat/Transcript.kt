@@ -221,6 +221,9 @@ internal class Transcript(private val page: String = "", private val now: () -> 
     var prefill: Prefill? = null
         private set
 
+    var wait: RequestWait? = null
+        private set
+
     fun snapshot(): List<Entry> {
         changed = false
         return entries.toList()
@@ -239,6 +242,7 @@ internal class Transcript(private val page: String = "", private val now: () -> 
         plan = null
         imageEcho = null
         prefill = null
+        wait = null
         title = null
         changed = true
     }
@@ -262,6 +266,7 @@ internal class Transcript(private val page: String = "", private val now: () -> 
     }
 
     fun sent(messageId: String, text: String, files: List<SentFile> = emptyList()) {
+        wait = null
         showPrompt("${Role.User.prefix}:$messageId", Prompt(text, files))
     }
 
@@ -284,7 +289,10 @@ internal class Transcript(private val page: String = "", private val now: () -> 
     fun apply(update: JSONObject) {
         val echo = imageEcho
         imageEcho = null
-        if (update.text("sessionUpdate") in ANSWERS) prefill = null
+        if (update.text("sessionUpdate") in ANSWERS) {
+            prefill = null
+            wait = null
+        }
         when (update.text("sessionUpdate")) {
             USER_CHUNK -> user(update, echo)
             AGENT_CHUNK -> chunk(Role.Agent, update)
@@ -303,6 +311,10 @@ internal class Transcript(private val page: String = "", private val now: () -> 
         val event = params.optJSONObject("event") ?: return
         when (event.text("type")) {
             PROMPT_PROGRESS -> prefill = prefill.after(event, now())
+            REQUEST_WAIT, RETRY -> {
+                wait = requestWait(event, now())
+                if ((wait as? RequestWait.Provider)?.accepted != true) prefill = null
+            }
             "batch_progress", "code_progress" -> {
                 var id = event.text("id") ?: return
                 val path = ArrayDeque<Int>()

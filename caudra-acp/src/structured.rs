@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     Error as AcpError, Meta, SessionId, SessionUpdate, ToolCallStatus,
@@ -823,6 +823,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::LearnerActivity(_)
         | AgentEvent::MemoryChanged
         | AgentEvent::PromptProgress { .. }
+        | AgentEvent::RequestWait { .. }
         | AgentEvent::AuthRestored => serde_json::to_value(event).ok(),
         AgentEvent::UserExchangeAdmitted { .. }
         | AgentEvent::ChildUserMessage { .. }
@@ -867,6 +868,19 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::CommissionSpan(_)
         | AgentEvent::Hook(_) => None,
     }
+}
+
+/// The `_caudra/event` notice `params` of what a request waits for, as it stands `later`: a wait
+/// for the provider lasted that much longer, and one to try again has that much less to go.
+pub(crate) fn request_wait_later(mut params: Value, later: Duration) -> Value {
+    let later = u64::try_from(later.as_millis()).unwrap_or(u64::MAX);
+    if let Some(elapsed) = params.pointer_mut("/event/wait/elapsed_ms") {
+        *elapsed = json!(elapsed.as_u64().unwrap_or_default().saturating_add(later));
+    }
+    if let Some(delay) = params.pointer_mut("/event/delay_ms") {
+        *delay = json!(delay.as_u64().unwrap_or_default().saturating_sub(later));
+    }
+    params
 }
 
 /// A decision event as the agent serializes it, with the config key its
@@ -1023,6 +1037,12 @@ impl Stream {
             match (event, subagent, run) {
                 (AgentEvent::ToolOutput { id, .. }, None, Some(run)) => {
                     outbound.call_tail(id, run, params);
+                }
+                (AgentEvent::RequestWait { wait: None }, None, _) => {
+                    outbound.request_wait(params, false);
+                }
+                (AgentEvent::RequestWait { .. } | AgentEvent::Retry { .. }, None, _) => {
+                    outbound.request_wait(params, true);
                 }
                 _ => send(params, run_scoped(event)),
             }

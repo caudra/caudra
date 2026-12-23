@@ -579,8 +579,8 @@ internal fun Conversation(
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
     ConversationList(list, state.running, jump = jumpLabel(list, state), working = {
         val steps = state.progress?.active
-        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps, lastingPrefill(state.prefill))
-        else Working(state.stopping, state.prefill)
+        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps, lastingPrefill(state.prefill), state.wait)
+        else Working(state.stopping, state.prefill, state.wait)
     }) {
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
             val streaming = state.running && it.key == newest

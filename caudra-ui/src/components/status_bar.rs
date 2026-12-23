@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::command::ChatScope;
 use super::gauge::{EMPTY_CELL, FULL_CELL, GAUGE_CLOSE, GAUGE_OPEN, PARTIAL_CELLS};
 use super::keybindings::leader;
+use super::request_wait::RequestWaiting;
 use super::tooltip::{Anchor, Tip, TipKey};
 use super::{RetryInfo, Status, format_elapsed, hover_style};
 
@@ -131,6 +132,7 @@ const TIP_SESSION_SPEND: &str = "Whole session: ";
 /// Follows [`NOT_BILLED_MARK`] on the tooltip line that explains it.
 const TIP_NOT_BILLED: &str = " marks spend your subscription covers";
 const TIP_RETRY: &str = "Attempt ";
+const TIP_REQUEST_WAIT: &str = "No output yet from ";
 const TIP_RESUME: &str = "Click to follow new output again";
 const TIP_YOLO: &str = "YOLO: tool calls run without asking. Deny rules still apply";
 const TIP_AUTO: &str = "Auto: the decision engine approves calls no rule covers";
@@ -327,6 +329,8 @@ pub enum StatusBarHitTarget {
     Shells,
     Context,
     Usage,
+    /// A request without output yet, whose model its tooltip names.
+    RequestWait,
     Retry,
     ChatName,
     Cwd,
@@ -387,6 +391,7 @@ impl StatusBarHitTarget {
             | Self::Overflow
             | Self::Model
             | Self::Thinking
+            | Self::RequestWait
             | Self::Retry => ChatScope::Any,
             Self::Mode
             | Self::Goal
@@ -398,7 +403,10 @@ impl StatusBarHitTarget {
     }
 
     pub fn accepts_click(self) -> bool {
-        !matches!(self, Self::ChatName | Self::Cwd | Self::Message(_))
+        !matches!(
+            self,
+            Self::ChatName | Self::Cwd | Self::Message(_) | Self::RequestWait
+        )
     }
 }
 
@@ -476,6 +484,7 @@ pub struct StatusBarContext<'a> {
     pub chat_name: Option<&'a str>,
     pub main_chat: bool,
     pub retry_info: Option<&'a RetryInfo>,
+    pub request_wait: Option<&'a RequestWaiting>,
     /// The effective level alone (`off`, `xhigh`, `8192`), drawn directly as a
     /// compact chip such as `[xhigh]`.
     pub thinking: Option<Cow<'static, str>>,
@@ -1990,7 +1999,10 @@ fn clickable(ctx: &StatusBarContext<'_>, target: StatusBarHitTarget) -> bool {
 fn hoverable(ctx: &StatusBarContext<'_>, target: StatusBarHitTarget) -> bool {
     matches!(
         target,
-        StatusBarHitTarget::ChatName | StatusBarHitTarget::Cwd | StatusBarHitTarget::Message(_)
+        StatusBarHitTarget::ChatName
+            | StatusBarHitTarget::Cwd
+            | StatusBarHitTarget::Message(_)
+            | StatusBarHitTarget::RequestWait
     ) || clickable(ctx, target)
 }
 
@@ -2035,6 +2047,9 @@ fn chip_body(
         StatusBarHitTarget::Retry => {
             let retry = ctx.retry_info?;
             format!("{TIP_RETRY}{}: {}", retry.attempt, retry.message)
+        }
+        StatusBarHitTarget::RequestWait => {
+            format!("{TIP_REQUEST_WAIT}{}", ctx.request_wait?.model())
         }
         StatusBarHitTarget::ChatName => ctx.chat_name?.to_owned(),
         StatusBarHitTarget::Cwd => cwd_branch.to_owned(),
@@ -2088,6 +2103,7 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::BackToMain
         | StatusBarHitTarget::ChatName
         | StatusBarHitTarget::Cwd
+        | StatusBarHitTarget::RequestWait
         | StatusBarHitTarget::ResumeAutoScroll
         | StatusBarHitTarget::Message(_) => return None,
     })
@@ -2340,6 +2356,10 @@ fn notices<'a>(ctx: &StatusBarContext<'a>, flash: Option<String>, now: Instant) 
     if let Some(retry) = ctx.retry_info {
         notices.push(retry_notice(ctx, retry, now));
     }
+    notices.extend(
+        ctx.request_wait
+            .and_then(|waiting| request_wait_notice(waiting, now)),
+    );
     if let Some(flash) = flash {
         notices.push(Notice::new(
             None,
@@ -2395,6 +2415,23 @@ fn retry_notice<'a>(ctx: &StatusBarContext<'_>, retry: &'a RetryInfo, now: Insta
             Give::Cut(StatusBarHitTarget::Retry),
         )
     }
+}
+
+/// Where a request without output stands. A cut takes the words and leaves the clock.
+fn request_wait_notice(waiting: &RequestWaiting, now: Instant) -> Option<Notice<'static>> {
+    let style = match waiting.is_slow(now) {
+        true => theme::current().tool_warning,
+        false => theme::current().status_dim,
+    };
+    Some(Notice {
+        tail: Some(Span::styled(waiting.clock(now), style)),
+        ..Notice::new(
+            Some(StatusBarHitTarget::RequestWait),
+            waiting.words(now)?,
+            style,
+            Give::Cut(StatusBarHitTarget::RequestWait),
+        )
+    })
 }
 
 /// What waits on the user, most urgent first: config the session runs
@@ -2828,6 +2865,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::components::request_wait::tests::{WAITING, wait};
     use crate::repaint::expect::QUIET;
     use crate::{HubPhase, LinkCondition, LinkedHub, NodeLink};
     use caudra_storage::thinking::EFFORT_LEVELS;
@@ -2954,6 +2992,8 @@ mod tests {
     const GOAL_CHIP_PREFIX: &str = "[goal \u{b7}";
     const RETRY_MESSAGE: &str = "Rate limited: rate_limit_error";
     const RETRY_ATTEMPT: u32 = 3;
+    /// Past six seconds, so a slow test host still reads six.
+    const WAITED: Duration = Duration::from_millis(6_010);
     const RETRY_REMAINING: Duration = Duration::from_secs(9);
     const MINUTES_RETRY_REMAINING: Duration = Duration::from_secs(134);
     const LONG_RETRY_REMAINING: Duration = Duration::from_secs(46_800);
@@ -3032,6 +3072,7 @@ mod tests {
         background_waiting: bool,
         lagging: bool,
         retry_info: Option<&'a RetryInfo>,
+        request_wait: Option<&'a RequestWaiting>,
         hooks: HooksChip,
         main_chat: bool,
         model_id: &'a str,
@@ -3066,6 +3107,7 @@ mod tests {
                 background_waiting: false,
                 lagging: false,
                 retry_info: None,
+                request_wait: None,
                 hooks: HooksChip::default(),
                 main_chat: true,
                 model_id: MODEL_ID,
@@ -3101,6 +3143,7 @@ mod tests {
                 chat_name: self.chat_name,
                 main_chat: self.main_chat,
                 retry_info: self.retry_info,
+                request_wait: self.request_wait,
                 thinking: Some(THINKING_LEVEL.into()),
                 fast: self.fast,
                 permission_mode: self.permission_mode,
@@ -3350,6 +3393,7 @@ mod tests {
             chat_name: None,
             main_chat: true,
             retry_info: None,
+            request_wait: None,
             thinking: Some(LADDER_THINKING.into()),
             fast: true,
             permission_mode: PermissionMode::Yolo,
@@ -5555,6 +5599,22 @@ mod tests {
             retry_info: Some(&retry),
             ..Default::default()
         })
+    }
+
+    #[test_case(true ; "main_chat")]
+    #[test_case(false ; "a_task")]
+    fn a_request_without_output_says_what_it_waits_for(main_chat: bool) {
+        let waiting = RequestWaiting::new(wait(WAITED, false), Instant::now());
+        let (text, hits, _) = render_at(Fixture {
+            main_chat,
+            request_wait: Some(&waiting),
+            ..Default::default()
+        });
+        assert!(text.contains(WAITING), "{text}");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.target == StatusBarHitTarget::RequestWait)
+        );
     }
 
     #[test_case(RETRY_REMAINING ; "short_wait")]

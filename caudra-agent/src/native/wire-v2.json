@@ -1,5 +1,6 @@
 {
   "WireFrame": [
-    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "thinking_progress", "body": {"estimated_tokens": 1350}}, "subagent": null, "run_id": 7, "task": null}}
+    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "thinking_progress", "body": {"estimated_tokens": 1350}}, "subagent": null, "run_id": 7, "task": null}},
+    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "request_wait", "body": {"wait": {"provider": "Anthropic", "model": "claude-opus", "accepted": true, "elapsed_ms": 1, "slow_after_ms": 2}}}, "subagent": null, "run_id": 7, "task": null}}
   ]
 }

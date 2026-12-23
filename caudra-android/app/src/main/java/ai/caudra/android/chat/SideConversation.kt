@@ -60,6 +60,8 @@ internal class SideExchange(val id: String, params: JSONObject) {
         private set
     var prefill by mutableStateOf<Prefill?>(null)
         private set
+    var wait by mutableStateOf<RequestWait?>(null)
+        private set
     var outcome by mutableStateOf(SideOutcome.Running)
         private set
     var error by mutableStateOf<String?>(null)
@@ -137,6 +139,7 @@ internal class SideExchange(val id: String, params: JSONObject) {
 
     fun flush() {
         prefill = stream?.prefill
+        wait = stream?.wait
         stream?.takeIf { it.changed }?.let { entries = it.snapshot() }
     }
 

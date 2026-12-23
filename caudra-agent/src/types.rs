@@ -4051,10 +4051,29 @@ pub enum AgentEvent {
         total: u32,
         cache: u32,
     },
+    /// Where the request in flight stands while its provider has sent no output, and `None` once
+    /// it sent some or the request ended.
+    RequestWait {
+        wait: Option<Box<RequestWait>>,
+    },
     /// The session started or stopped working on a commission: every event
     /// published from an opening marker to the one that ends it is that
     /// commission's. For display alone, never the model.
     CommissionSpan(Box<CommissionSpan>),
+}
+
+/// A request its provider has sent no output for yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestWait {
+    /// The provider as the user knows it, such as `Anthropic`.
+    pub provider: String,
+    pub model: String,
+    /// The provider answered that it takes the request, which says nothing of when output comes.
+    pub accepted: bool,
+    /// Since the request was sent.
+    pub elapsed_ms: u64,
+    /// How long after it was sent the request is unusually slow.
+    pub slow_after_ms: u64,
 }
 
 impl From<AutopilotEvent> for AgentEvent {

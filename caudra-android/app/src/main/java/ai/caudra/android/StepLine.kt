@@ -3,8 +3,10 @@ package ai.caudra.android
 import ai.caudra.android.chat.Prefill
 import ai.caudra.android.chat.PrefillBar
 import ai.caudra.android.chat.READING_PROMPT
+import ai.caudra.android.chat.RequestWait
 import ai.caudra.android.chat.TodoState
 import ai.caudra.android.chat.previewText
+import ai.caudra.android.chat.waitWords
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -57,20 +59,23 @@ private const val MAX_MARKS = 12
 private const val STEP_HEIGHT = 64
 
 @Composable
-internal fun StepLine(progress: TodoProgress, prefill: Prefill? = null) {
+internal fun StepLine(progress: TodoProgress, prefill: Prefill? = null, wait: RequestWait? = null) {
     val current = progress.current ?: return
     val label = previewText(if (current.state == TodoState.Active) current.text else "Next: ${current.text}")
     val count = "${progress.done} of ${progress.total} done"
     val large = LocalDensity.current.fontScale >= LARGE_TEXT
+    val waiting = waitWords(wait)
     var expanded by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Show steps") { expanded = true }
-        .clearAndSetSemantics { contentDescription = listOfNotNull(prefill?.let { "$READING_PROMPT, ${it.milestone}%" }, count, label).joinToString(". ") }.heightIn(min = 48.dp).padding(vertical = 4.dp),
+        .clearAndSetSemantics { contentDescription = listOfNotNull(prefill?.let { "$READING_PROMPT, ${it.milestone}%" } ?: waiting?.stands, count, label).joinToString(". ") }.heightIn(min = 48.dp).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(label, style = MaterialTheme.typography.bodyMedium, maxLines = if (large) 3 else 2, overflow = TextOverflow.Ellipsis)
             if (prefill != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 PrefillBar(prefill, Modifier.weight(1f))
                 Text("$READING_PROMPT · ${prefill.percent}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (waiting != null) {
+                Text("${waiting.stands} · ${waiting.time}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else if (progress.total > 1) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (!large) Marks(progress, Modifier.weight(1f, fill = false))
                 Text("${progress.done}/${progress.total}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)

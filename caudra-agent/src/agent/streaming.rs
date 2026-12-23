@@ -26,8 +26,9 @@ use super::tool_roster::RosterStream;
 use super::tool_todos::TodoStream;
 use crate::cancel::CancelToken;
 use crate::nudge::Nudge;
+use crate::speed::{SLOW_WITHOUT_HISTORY, SpeedModels};
 use crate::tools::native::{batch, todo_write};
-use crate::types::{BatchToolEntry, Delegation, PatchedFile, TodoItem};
+use crate::types::{BatchToolEntry, Delegation, PatchedFile, RequestWait, TodoItem};
 use crate::{AgentError, AgentEvent, EventSender};
 
 const FUNCTIONS_PREFIX: &str = "functions.";
@@ -323,6 +324,55 @@ fn prefill_ended() -> AgentEvent {
     }
 }
 
+/// A request nothing came back for yet, as the user is told of it.
+#[derive(Clone)]
+struct SilentRequest {
+    wait: RequestWait,
+    sent_at: Instant,
+}
+
+impl SilentRequest {
+    async fn new(model: &Model) -> Self {
+        let slow_after = match SpeedModels::installed() {
+            Some(models) => {
+                let (provider, id) = (model.provider.clone(), model.id.clone());
+                smol::unblock(move || models.slow_after(&provider, &id)).await
+            }
+            None => SLOW_WITHOUT_HISTORY,
+        };
+        Self {
+            wait: RequestWait {
+                provider: model.provider_display_name(),
+                model: model.id.clone(),
+                accepted: false,
+                elapsed_ms: 0,
+                slow_after_ms: millis(slow_after),
+            },
+            sent_at: Instant::now(),
+        }
+    }
+
+    fn sent(&self) -> Self {
+        Self {
+            sent_at: Instant::now(),
+            ..self.clone()
+        }
+    }
+
+    fn event(&self) -> AgentEvent {
+        AgentEvent::RequestWait {
+            wait: Some(Box::new(RequestWait {
+                elapsed_ms: millis(self.sent_at.elapsed()),
+                ..self.wait.clone()
+            })),
+        }
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Only Anthropic's SSE parser exposes reasoning block boundaries, so the
 /// durations are timed here instead, where every provider looks the same: a
 /// run starts on the first thinking delta and ends when anything else
@@ -334,6 +384,7 @@ async fn forward_provider_events(
     speculative: Option<Arc<SpeculativeRuns>>,
     mut call_ids: CallIds,
     root: Option<Arc<Path>>,
+    mut silent: Option<SilentRequest>,
 ) -> ForwardedStream {
     let mut streamed = String::new();
     let mut reasoning = Vec::new();
@@ -346,6 +397,14 @@ async fn forward_provider_events(
     let mut aliases = None;
     while let Ok(mut pe) = prx.recv_async().await {
         if matches!(pe, ProviderEvent::ResponseHead) {
+            if let Some(silent) = silent.as_mut().filter(|silent| !silent.wait.accepted) {
+                silent.wait.accepted = true;
+                if let Some(tx) = event_tx
+                    && tx.send(silent.event()).is_err()
+                {
+                    break;
+                }
+            }
             continue;
         }
         call_ids.translate(&mut pe);
@@ -391,6 +450,13 @@ async fn forward_provider_events(
             {
                 break;
             }
+        }
+        if prefill.is_none()
+            && silent.take().is_some()
+            && let Some(tx) = event_tx
+            && tx.send(AgentEvent::RequestWait { wait: None }).is_err()
+        {
+            break;
         }
         if let ProviderEvent::ThinkingDelta { text } = &pe {
             run_started.get_or_insert_with(Instant::now);
@@ -576,6 +642,11 @@ async fn forward_provider_events(
     }
     if prefilling && let Some(tx) = event_tx {
         let _ = tx.send(prefill_ended());
+    }
+    if silent.is_some()
+        && let Some(tx) = event_tx
+    {
+        let _ = tx.send(AgentEvent::RequestWait { wait: None });
     }
     if let Some(started) = run_started
         && !reasoning_text.is_empty()
@@ -814,6 +885,9 @@ impl StreamRetry {
         };
         futures_lite::future::race(waited, cancel.cancelled()).await;
         if cancel.is_cancelled() {
+            if let Some(event_tx) = event_tx {
+                let _ = event_tx.send(AgentEvent::RequestWait { wait: None });
+            }
             return Err(AgentError::Cancelled);
         }
         Ok(())
@@ -932,6 +1006,10 @@ async fn stream_with_retry_inner(
     let messages = caudra_providers::adapt_attachments_for_model(model, messages);
     let messages = &*messages;
     retry.first_attempt_at.get_or_insert_with(Instant::now);
+    let request = match event_tx {
+        Some(_) => Some(SilentRequest::new(model).await),
+        None => None,
+    };
     loop {
         if let Some(runs) = speculative {
             runs.begin_attempt();
@@ -939,6 +1017,10 @@ async fn stream_with_retry_inner(
         call_ids.begin_attempt();
         let started = Instant::now();
         let (ptx, prx) = flume::unbounded();
+        let silent = request.as_ref().map(SilentRequest::sent);
+        if let (Some(silent), Some(event_tx)) = (&silent, event_tx) {
+            event_tx.send(silent.event())?;
+        }
         let forwarder = smol::spawn({
             let event_tx = event_tx.cloned();
             let speculative = speculative.cloned();
@@ -951,6 +1033,7 @@ async fn stream_with_retry_inner(
                     speculative,
                     call_ids,
                     root,
+                    silent,
                 )
                 .await
             }
@@ -1196,7 +1279,9 @@ mod tests {
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{InvalidToolInput, ModelInfo, invalid_tool_input};
     use serde_json::json;
+    use std::collections::VecDeque;
     use std::future::pending;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use test_case::test_case;
 
@@ -1357,6 +1442,124 @@ mod tests {
         });
     }
 
+    /// Answers a request with what it holds of `script`, oldest first.
+    struct ScriptedProvider(Mutex<VecDeque<(Vec<ProviderEvent>, Result<(), AgentError>)>>);
+
+    impl Provider for ScriptedProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            events: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                let (script, result) = self.0.lock().unwrap().pop_front().unwrap();
+                for event in script {
+                    events.send(event).unwrap();
+                }
+                result.map(|()| StreamResponse::default())
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn overloaded() -> Result<(), AgentError> {
+        Err(AgentError::Api {
+            status: RETRY_STATUS,
+            message: TRANSPORT_FAILURE.into(),
+            retry_after: Some(Duration::ZERO),
+        })
+    }
+
+    fn head() -> ProviderEvent {
+        ProviderEvent::ResponseHead
+    }
+
+    fn text() -> ProviderEvent {
+        ProviderEvent::TextDelta {
+            text: ANSWER.into(),
+        }
+    }
+
+    fn progress() -> ProviderEvent {
+        ProviderEvent::PromptProgress {
+            processed: 1,
+            total: 2,
+            cache: 0,
+        }
+    }
+
+    #[test_case(vec![(vec![head(), text()], Ok(()))], &["sent", "accepted", "over", "text"] ; "output_ends_the_wait")]
+    #[test_case(vec![(vec![text(), text()], Ok(()))], &["sent", "over", "text", "text"] ; "output_before_any_head")]
+    #[test_case(vec![(vec![head(), head()], Ok(()))], &["sent", "accepted", "over"] ; "a_head_sent_again_tells_nothing")]
+    #[test_case(
+        vec![(vec![head(), progress(), text()], Ok(()))],
+        &["sent", "accepted", "progress", "progress", "over", "text"];
+        "reading_the_prompt_is_no_output"
+    )]
+    #[test_case(
+        vec![(vec![ProviderEvent::ThinkingProgress { estimated_tokens: None }], Ok(()))],
+        &["sent", "over", "thinking"];
+        "hidden_reasoning_is_output"
+    )]
+    #[test_case(
+        vec![(Vec::new(), overloaded()), (vec![head(), text()], Ok(()))],
+        &["sent", "over", "retry", "sent", "accepted", "over", "text"];
+        "each_attempt_waits_anew"
+    )]
+    fn a_request_tells_where_it_stands_until_output_comes(
+        script: Vec<(Vec<ProviderEvent>, Result<(), AgentError>)>,
+        expected: &[&str],
+    ) {
+        let provider = ScriptedProvider(Mutex::new(script.into()));
+        let model = Model::from_spec(RETRY_MODEL).unwrap();
+        let (events, rx) = flume::unbounded();
+        let result = smol::block_on(stream_with_retry(
+            &provider,
+            &model,
+            &[],
+            "",
+            &json!([]),
+            &EventSender::new(events, 0),
+            &CancelToken::none(),
+            &Nudge::default(),
+            RequestOptions::default(),
+            None,
+            None,
+            CallIds::default(),
+            &mut StreamRetry::default(),
+            None,
+            None,
+        ));
+
+        assert!(result.is_ok());
+        let told: Vec<_> = rx
+            .drain()
+            .map(|envelope| match envelope.event {
+                AgentEvent::RequestWait { wait: Some(wait) } => {
+                    assert_eq!(wait.provider, model.provider_display_name());
+                    assert_eq!(wait.model, model.id);
+                    assert_eq!(wait.slow_after_ms, millis(SLOW_WITHOUT_HISTORY));
+                    if wait.accepted { "accepted" } else { "sent" }
+                }
+                AgentEvent::RequestWait { wait: None } => "over",
+                AgentEvent::Retry { .. } => "retry",
+                AgentEvent::PromptProgress { .. } => "progress",
+                AgentEvent::ThinkingProgress { .. } => "thinking",
+                AgentEvent::TextDelta { .. } => "text",
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(told, expected);
+    }
+
     #[test_case(false ; "nudge")]
     #[test_case(true ; "cancellation")]
     fn shared_retry_wait_preserves_hint_and_can_be_interrupted(cancelled: bool) {
@@ -1395,6 +1598,10 @@ mod tests {
                 }
             })
             .await;
+            let over = rx
+                .drain()
+                .any(|envelope| matches!(envelope.event, AgentEvent::RequestWait { wait: None }));
+            assert_eq!(over, cancelled);
             if cancelled {
                 assert!(matches!(result, Err(AgentError::Cancelled)));
             } else {
@@ -1523,8 +1730,16 @@ mod tests {
             let forwarding = smol::spawn({
                 let runs = Arc::clone(&runs);
                 async move {
-                    forward_provider_events(rx, None, false, Some(runs), CallIds::default(), None)
-                        .await
+                    forward_provider_events(
+                        rx,
+                        None,
+                        false,
+                        Some(runs),
+                        CallIds::default(),
+                        None,
+                        None,
+                    )
+                    .await
                 }
             });
             tx.send(ProviderEvent::ToolUseStart {
@@ -1672,6 +1887,7 @@ mod tests {
                 false,
                 Some(Arc::clone(&runs)),
                 CallIds::default(),
+                None,
                 None,
             )
             .await;
@@ -1936,6 +2152,7 @@ mod tests {
                         Some(runs),
                         CallIds::default(),
                         None,
+                        None,
                     )
                     .await
                 }
@@ -2091,6 +2308,7 @@ mod tests {
             None,
             CallIds::default(),
             None,
+            None,
         ));
         drop(sender);
         erx.drain()
@@ -2158,6 +2376,7 @@ mod tests {
                 Some(Arc::clone(&runs)),
                 CallIds::default(),
                 None,
+                None,
             )
             .await;
             runs.settled().await;
@@ -2212,6 +2431,7 @@ mod tests {
             None,
             CallIds::default(),
             None,
+            None,
         ));
         drop(sender);
         let events: Vec<_> = erx.drain().map(|envelope| envelope.event).collect();
@@ -2258,6 +2478,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
             None,
         ));
         drop(sender);
@@ -2486,6 +2707,7 @@ mod tests {
             None,
             CallIds::default(),
             None,
+            None,
         ));
         drop(sender);
         assert_eq!(erx.drain().count(), 0);
@@ -2544,6 +2766,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
             None,
         ));
         drop(sender);
@@ -2834,6 +3057,7 @@ mod tests {
             None,
             CallIds::default(),
             None,
+            None,
         ));
         assert_eq!(forwarded.streamed, "x");
         assert_eq!(forwarded.reasoning.len(), 2);
@@ -2876,6 +3100,7 @@ mod tests {
             None,
             CallIds::default(),
             None,
+            None,
         ));
         assert_eq!(forwarded.reasoning.len(), 2);
         assert_eq!(forwarded.reasoning[0].text, "first");
@@ -2912,6 +3137,7 @@ mod tests {
             None,
             CallIds::default(),
             None,
+            None,
         ));
 
         assert_eq!(forwarded.reasoning.len(), 1);
@@ -2931,6 +3157,7 @@ mod tests {
             false,
             None,
             CallIds::default(),
+            None,
             None,
         ));
         assert!(forwarded.reasoning.is_empty());

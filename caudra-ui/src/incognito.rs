@@ -19,6 +19,7 @@ use smol::Task;
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::escape_terminal_controls;
 use crate::components::prompt_progress::{self, PromptProgress, PromptRate};
+use crate::components::request_wait::RequestWaiting;
 use crate::components::text_editor::{EditorKey, TextEditor};
 use crate::event_loop::AGENT_SHUTDOWN_TIMEOUT;
 use crate::input::InputReader;
@@ -76,6 +77,9 @@ struct Running {
     activity: String,
     prefill: Option<PromptProgress>,
     rate: PromptRate,
+    waiting: Option<RequestWaiting>,
+    /// What the last pass read off `waiting`, which moves without an update.
+    waiting_line: Option<String>,
     asks: VecDeque<Ask>,
     updates: Receiver<Update>,
     decisions: Sender<Control>,
@@ -104,6 +108,9 @@ impl Steps for TabSteps {
                 total,
                 cache,
             }),
+            AgentEvent::RequestWait { ref wait } => {
+                Some(Update::RequestWait { wait: wait.clone() })
+            }
             _ => incognito::text_only(event),
         };
         update.into_iter().collect()
@@ -151,6 +158,7 @@ impl Tabs {
                 }
                 dirty |= self.focused == Some(index);
             }
+            dirty |= tab.wait_moved(Instant::now()) && self.focused == Some(index);
         }
         dirty
     }
@@ -248,6 +256,8 @@ impl PrivateTab {
             activity: "Thinking…".into(),
             prefill: None,
             rate: PromptRate::default(),
+            waiting: None,
+            waiting_line: None,
             asks: VecDeque::new(),
             updates,
             decisions,
@@ -288,6 +298,9 @@ impl PrivateTab {
                     run.rate.reset();
                 }
             }
+            Update::RequestWait { wait } => {
+                run.waiting = wait.map(|wait| RequestWaiting::new(*wait, Instant::now()));
+            }
             Update::Permission { id, tool, detail } => {
                 let tool = escape_terminal_controls(&tool);
                 let detail = detail
@@ -325,6 +338,20 @@ impl PrivateTab {
             Update::Error { message } => self.finish(Some(message)),
             Update::Session { .. } | Update::Event { .. } => {}
         }
+    }
+
+    fn wait_moved(&mut self, now: Instant) -> bool {
+        let Some(run) = &mut self.running else {
+            return false;
+        };
+        let line = run
+            .waiting
+            .as_ref()
+            .filter(|_| run.prefill.is_none())
+            .and_then(|waiting| waiting.line(now));
+        let moved = line != run.waiting_line;
+        run.waiting_line = line;
+        moved
     }
 
     fn interrupt(&mut self) {
@@ -536,7 +563,9 @@ impl PrivateTab {
         let activity = if !self.notice.is_empty() {
             &self.notice
         } else if let Some(run) = &self.running {
-            if run.activity.is_empty() {
+            if let Some(waiting) = &run.waiting_line {
+                waiting
+            } else if run.activity.is_empty() {
                 "Answering…"
             } else {
                 &run.activity
@@ -667,6 +696,8 @@ mod tests {
 
     use super::{Action, Running, SWITCH, TabSteps, Tabs, UNAVAILABLE};
     use crate::components::prompt_progress::{PROMPT_PROGRESS_LABEL, PromptRate};
+    use crate::components::request_wait::RequestWaiting;
+    use crate::components::request_wait::tests::{WAITING, wait};
     use crate::components::{buffer_text, key};
 
     const QUESTION: &str = "Where is the parser?";
@@ -707,6 +738,8 @@ mod tests {
             activity: String::new(),
             prefill: None,
             rate: PromptRate::default(),
+            waiting: None,
+            waiting_line: None,
             asks: VecDeque::new(),
             updates,
             decisions,
@@ -853,6 +886,34 @@ mod tests {
             assert_eq!(screen.contains(PROMPT_PROGRESS_LABEL), shows, "{screen}");
             assert_eq!(screen.contains(RATE_UNIT), shows, "{screen}");
         }
+    }
+
+    /// The wait moves on without an update, so it draws again by itself.
+    #[test]
+    fn a_question_says_what_it_waits_for_until_the_answer_starts() {
+        let mut tabs = tabs();
+        let (events, _, _) = begin(&mut tabs);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        for (told, shows) in [
+            (
+                Some(Box::new(wait(Duration::from_millis(6_010), false))),
+                true,
+            ),
+            (None, false),
+        ] {
+            for update in TabSteps.steps(&AgentEvent::RequestWait { wait: told }) {
+                events.send(update).unwrap();
+            }
+            assert!(tabs.drain());
+            let frame = terminal.draw(|frame| tabs.view(frame)).unwrap();
+            let screen = buffer_text(frame.buffer);
+            assert_eq!(screen.contains(WAITING), shows, "{screen}");
+        }
+        let sent = wait(Duration::ZERO, false);
+        tabs.tabs[0].running.as_mut().unwrap().waiting =
+            Some(RequestWaiting::new(sent, Instant::now()));
+        assert!(!tabs.tabs[0].wait_moved(Instant::now()));
+        assert!(tabs.tabs[0].wait_moved(Instant::now() + Duration::from_secs(6)));
     }
 
     #[test_case('y', true; "allow_once")]

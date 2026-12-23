@@ -5,7 +5,7 @@ import { createStore } from "zustand/vanilla"
 import type { ServerAddress } from "@/acp/socket"
 import { structuredEventNotificationSchema } from "@/acp/structured"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
-import { orderedEvent } from "@/chat/prefill"
+import { eventsOf } from "@/chat/prefill"
 import { emptySession, reduce } from "@/chat/reducer"
 import { lastTurn } from "@/chat/turns"
 import type { ChatEvent, ChatSession } from "@/chat/types"
@@ -191,7 +191,7 @@ export function createIncognito(deps: Dependencies) {
       case "text": return told(id, [{ type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: event.text } } }])
       case "tool": return told(id, [{ type: "update", update: { sessionUpdate: "tool_call", toolCallId: randomId(), title: event.name, status: "completed" } }])
       case "session": return told(id, [{ type: "update", update: event.update }])
-      case "event": return told(id, [orderedEvent(event.notification, Date.now())])
+      case "event": return told(id, eventsOf(event.notification, Date.now(), true))
       case "permission": return patch(id, { permissions: [...chat.permissions.filter(p => p.id !== event.id), event] })
       case "settled": return patch(id, { permissions: chat.permissions.filter(p => p.id !== event.id) })
       case "usage": return

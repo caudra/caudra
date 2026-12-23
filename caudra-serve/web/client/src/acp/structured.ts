@@ -244,6 +244,8 @@ const waitingDecision = z.strictObject({ ...decisionFields, cause: z.string().op
 const queueItem = z.strictObject({ id: count, message_id: z.string().nullable().optional(), text: z.string() })
 const turnTotalsSchema = z.strictObject({ type: z.literal("turnTotals"), messageId: z.string(), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string(), durationMs: count.nullable() })
 const carriedTurnTotalsSchema = z.object({ caudra: z.object({ turnTotals: turnTotalsSchema }) })
+/** A request its provider sent no output for yet. */
+const requestWaitSchema = z.object({ provider: z.string(), model: z.string(), accepted: z.boolean(), elapsed_ms: count, slow_after_ms: count })
 export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("shellOutput"), toolCallId: z.string(), tail: z.string(), bytes: count, lines: count.optional() }),
   taskOutputSchema.extend({ type: z.literal("taskOutput") }),
@@ -273,9 +275,10 @@ export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("code_progress"), id: z.string(), index: count, call: codeCallSchema }),
   z.strictObject({ type: z.literal("prompt_progress"), processed: count, total: count, cache: count }),
   z.strictObject({ type: z.literal("retry"), attempt: count, message: z.string(), delay_ms: count }),
+  z.strictObject({ type: z.literal("request_wait"), wait: requestWaitSchema.nullable() }),
 ])
 /** Events the chat reads that the session's controls read too. */
-export const RUNTIME_SHARED: ReadonlySet<string> = new Set(["retry"])
+export const RUNTIME_SHARED: ReadonlySet<string> = new Set(["retry", "request_wait"])
 export const structuredEventNotificationSchema = z.strictObject({
   sessionId: z.string(), runId: count.nullable(), eventId: z.string().optional(), event: z.union([structuredEventSchema, deferredOutputSchema]),
 })

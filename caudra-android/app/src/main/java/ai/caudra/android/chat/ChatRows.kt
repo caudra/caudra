@@ -82,9 +82,13 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role as SemanticsRole
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
@@ -265,12 +269,36 @@ private fun ExecutionDetails(call: ToolCall, close: () -> Unit) {
 }
 
 @Composable
-internal fun Working(stopping: Boolean, prefill: Prefill? = null) {
+internal fun Working(stopping: Boolean, prefill: Prefill? = null, wait: RequestWait? = null) {
     val reading = lastingPrefill(prefill)
+    val waiting = waitWords(wait)
     if (reading != null && !stopping) PrefillRow(reading)
+    else if (waiting != null && !stopping) WaitRow(waiting, (wait as? RequestWait.Provider)?.model)
     else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
         Text(if (stopping) STOPPING else WORKING, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** Where the request stands, whose model shows behind a tap. A screen reader hears it change, not each second. */
+@Composable
+private fun WaitRow(words: WaitWords, model: String?) {
+    val colors = MaterialTheme.colorScheme
+    var open by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().clickable(enabled = model != null, role = SemanticsRole.Button, onClickLabel = "Show details") { open = true }
+            .clearAndSetSemantics {
+                contentDescription = words.stands
+                liveRegion = LiveRegionMode.Polite
+            },
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+        Text(words.stands, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        Text(words.time, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1)
+    }
+    DropdownMenu(open, { open = false }) {
+        Text(model.orEmpty(), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium)
     }
 }
 

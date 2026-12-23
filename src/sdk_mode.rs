@@ -3244,6 +3244,7 @@ impl EventPump {
             | AgentEvent::TokenCalibration(_)
             | AgentEvent::LearnerActivity(_)
             | AgentEvent::PromptProgress { .. }
+            | AgentEvent::RequestWait { .. }
             | AgentEvent::CommissionSpan(_) => {}
             AgentEvent::Learned(notice) => self
                 .writer

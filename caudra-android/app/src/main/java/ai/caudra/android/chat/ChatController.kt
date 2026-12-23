@@ -112,6 +112,7 @@ internal data class ChatState(
     val owner: OwnerQueue? = null,
     val progress: TodoProgress? = null,
     val prefill: Prefill? = null,
+    val wait: RequestWait? = null,
 ) {
     val canQueue get() = phase == Phase.Ready && running && !stopping && !sending && !configuring &&
         asks.isEmpty() && held.isEmpty() && owner?.features?.contains("queue/messageId") == true
@@ -771,7 +772,7 @@ internal class ChatController(
                 complete = loaded == null || !History.partial(loaded)
                 val progress = transcript.progress(complete)
                 mutableState.update { it.copy(phase = Phase.Ready, retrySafe = PROMPT_RETRY in features, attachments = attachments,
-                    entries = entries, title = renamed ?: transcript.title ?: it.title, progress = progress, prefill = transcript.prefill,
+                    entries = entries, title = renamed ?: transcript.title ?: it.title, progress = progress, prefill = transcript.prefill, wait = transcript.wait,
                     controls = loaded?.let(::controls), history = loaded?.let(History::fromLoad),
                     start = if (id == null) choices.controls(node, models) else null) }
                 if (loaded != null) sessionFeatures(opened, loaded)
@@ -1153,9 +1154,9 @@ internal class ChatController(
         val title = renamed ?: transcript.title
         val progress = transcript.progress(complete)
         if (!transcript.changed && (title == null || title == state.value.title) && progress === state.value.progress &&
-            transcript.prefill === state.value.prefill) return
+            transcript.prefill === state.value.prefill && transcript.wait == state.value.wait) return
         val entries = if (transcript.changed) transcript.snapshot() else state.value.entries
-        mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress, prefill = transcript.prefill) }
+        mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress, prefill = transcript.prefill, wait = transcript.wait) }
     }
 
     private suspend fun canTransfer(): Boolean {

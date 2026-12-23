@@ -56,6 +56,7 @@ internal data class PrivateState(
     val error: String? = null,
     val permissions: List<PrivatePermission> = emptyList(),
     val prefill: Prefill? = null,
+    val wait: RequestWait? = null,
     val controls: ChatControls? = null,
 ) {
     val yolo get() = controls?.elevated == true
@@ -245,7 +246,7 @@ internal class PrivateChat(
         val chat = state.value
         val turn = chat.turns.last()
         mutable.value = chat.last(turn.copy(error = error, answer = answer ?: turn.answer))
-            .copy(running = false, permissions = emptyList(), prefill = null)
+            .copy(running = false, permissions = emptyList(), prefill = null, wait = null)
     }
 
     private inner class Run(var body: String?, private var yolo: Boolean) : WebSocketListener() {
@@ -333,8 +334,12 @@ internal class PrivateChat(
             val chat = state.value
             when (event.string("type")) {
                 "session" -> event.optJSONObject("update")?.let { mutable.value = chat.updated(it) }
-                "event" -> event.optJSONObject("notification")?.optJSONObject("event")?.takeIf { it.text("type") == PROMPT_PROGRESS }
-                    ?.let { mutable.value = chat.copy(prefill = chat.prefill.after(it, monotonicMs())) }
+                "event" -> event.optJSONObject("notification")?.optJSONObject("event")?.let {
+                    when (it.text("type")) {
+                        PROMPT_PROGRESS -> mutable.value = chat.copy(prefill = chat.prefill.after(it, monotonicMs()))
+                        REQUEST_WAIT, RETRY -> mutable.value = chat.copy(wait = requestWait(it, monotonicMs()))
+                    }
+                }
                 "settled" -> {
                     val id = event.string("id")
                     mutable.value = chat.copy(permissions = chat.permissions.filterNot { it.id == id })
@@ -371,7 +376,7 @@ internal class PrivateChat(
                 }
                 else -> return this
             }
-            return last(next).copy(prefill = null)
+            return last(next).copy(prefill = null, wait = null)
         }
 
         private fun receive(event: JSONObject, bytes: Long) {

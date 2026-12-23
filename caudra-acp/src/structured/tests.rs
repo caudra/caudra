@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{InitializeRequest, SessionId};
 use caudra_agent::card::{CardPolicy, Tense};
@@ -16,7 +17,8 @@ use caudra_agent::tools::{CODE_TOOL_NAME, ToolEffect, ToolRegistry};
 use caudra_agent::types::{AutopilotEvent, ToolInput};
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, BatchProgressEvent, GuidanceOrigin, History, ImageMediaType,
-    ImageSource, QueueItemId, StoredSession, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    ImageSource, QueueItemId, RequestWait, StoredSession, ToolDoneEvent, ToolOutput,
+    ToolStartEvent,
 };
 use caudra_config::UiConfig;
 use caudra_config::config_file::project_config_path;
@@ -37,7 +39,7 @@ use test_case::test_case;
 
 use super::{
     CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, RENDERS, TAIL_LINES, bounded,
-    bounded_output, handle, page, preview, stored_output,
+    bounded_output, handle, page, preview, request_wait_later, stored_output,
 };
 use crate::asks::ClientProfile;
 use crate::laid_out::LAID_OUT;
@@ -398,6 +400,13 @@ fn structured_preview_contract(_: ()) {
     });
 }
 
+#[test_case(json!({"wait": {"elapsed_ms": 500}}) => json!({"wait": {"elapsed_ms": 2_500}}) ; "waiting")]
+#[test_case(json!({"delay_ms": 5_000}) => json!({"delay_ms": 3_000}) ; "retrying")]
+#[test_case(json!({"delay_ms": 500}) => json!({"delay_ms": 0}) ; "about_to_retry")]
+fn a_request_wait_told_later_moved_on(event: Value) -> Value {
+    request_wait_later(json!({ "event": event }), Duration::from_secs(2))["event"].take()
+}
+
 #[test_case((); "event_contract_and_connection_gate")]
 fn structured_events_contract(_: ()) {
     transports(|wire| {
@@ -619,6 +628,23 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
                 cache: 0,
             },
             json!({"type": "prompt_progress", "processed": 1, "total": 2, "cache": 0}),
+        ),
+        (
+            AgentEvent::RequestWait {
+                wait: Some(Box::new(RequestWait {
+                    provider: "Anthropic".into(),
+                    model: MODEL.into(),
+                    accepted: true,
+                    elapsed_ms: 1,
+                    slow_after_ms: 2,
+                })),
+            },
+            json!({"type": "request_wait", "wait": {"provider": "Anthropic", "model": MODEL,
+                "accepted": true, "elapsed_ms": 1, "slow_after_ms": 2}}),
+        ),
+        (
+            AgentEvent::RequestWait { wait: None },
+            json!({"type": "request_wait", "wait": null}),
         ),
         (AgentEvent::AuthRestored, json!({"type": "auth_restored"})),
     ]
