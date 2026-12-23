@@ -6,7 +6,7 @@ use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    BootPurpose, ComputerKind, ComputerNode, ComputerStore, ReviewedFollower,
+    BootPurpose, ComputerKind, ComputerNode, ComputerStore, FirewallSource, ReviewedFollower,
 };
 use caudra_storage::id::NodeId;
 use test_case::test_case;
@@ -16,15 +16,15 @@ use super::{
     CAPACITY_LOCK, FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked,
     preview, publish, request, restricted_request, user_image,
 };
-use crate::backend::{Cancel, ImageInfo};
+use crate::backend::{Cancel, ComputerBackend, ImageInfo};
 use crate::catalog::UPDATE_HOSTS_LABEL;
 use crate::fake::{CannedExec, FakeBackend};
 use crate::firewall::{Policy, update_access};
 use crate::microsandbox::node::NodeTransport;
 use crate::registry::update::{
-    CHECK, DIRECT, FOLLOWER_CHANGED, MAX_WARNINGS, MIRRORS, MIRRORS_BLOCKED, NEVER_ENDED,
-    NO_NETWORK, STOP, TEMPORARY, UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT, WARNING_PREFIX,
-    update_command,
+    CHANGE_LIMIT, CHECK, DIRECT, FOLLOWER_CHANGED, MAX_WARNINGS, MIRRORS, MIRRORS_BLOCKED,
+    NEVER_ENDED, NO_NETWORK, STOP, TEMPORARY, UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT,
+    WARNING_PREFIX, update_command,
 };
 use crate::registry::{
     Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, LinkedRequest, NodeBuild,
@@ -45,6 +45,7 @@ const THIRD: &str = "third";
 const FOURTH: &str = "fourth";
 const ARCHIVE: [u8; 32] = [7; 32];
 const WORK_LIMIT: Duration = Duration::from_secs(10);
+const STILL_CHANGING: Duration = Duration::from_millis(300);
 
 fn enroll(fixture: &Fixture, computer: &Computer) -> ComputerNode {
     let hub = NodeId::generate();
@@ -532,6 +533,54 @@ fn a_restart_without_confirmation_cannot_replay_or_report_success() {
                 .verify_node_restart(&pending, reviewed.boot, now_millis())
                 .is_err()
         );
+    });
+}
+
+/// A firewall change saves its policy, then installs and confirms it, all under the computer's
+/// lock.
+#[test]
+fn a_node_check_waits_for_a_firewall_change_to_end() {
+    let mut fixture = Fixture::new();
+    fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+        fixture.state.path().join(CAPACITY_LOCK),
+    ));
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let other = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let (id, boot) = (vm.record.id, vm.lifecycle.boot);
+        let binding = enroll(&fixture, &vm);
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        let mut unconfirmed = |policy: &Policy| {
+            let revision = store.firewall(id).unwrap().unwrap().revision;
+            let source = FirewallSource::Own(policy.to_json().unwrap());
+            store.set_firewall(id, revision, &source).unwrap()
+        };
+
+        let changing = other.operation_lock(id, NAME).await.unwrap();
+        let policy = Policy::internet();
+        let revision = unconfirmed(&policy);
+        let mut check = Box::pin(owner.check_node_boot(NAME, &binding, boot));
+        assert!(timeout(STILL_CHANGING, &mut check).await.is_err());
+        fixture
+            .backend
+            .replace_policy(NAME, &policy, None)
+            .await
+            .unwrap();
+        other.confirm_policy(id, boot, revision).await.unwrap();
+        drop(changing);
+        check.await.unwrap();
+
+        unconfirmed(&Policy::offline());
+        let unlocked = owner.check_node_boot(NAME, &binding, boot);
+        assert!(timeout(CHANGE_LIMIT, unlocked).await.unwrap().is_err());
+        let _stuck = other.operation_lock(id, NAME).await.unwrap();
+        pause();
+        assert!(owner.check_node_boot(NAME, &binding, boot).await.is_err());
     });
 }
 
