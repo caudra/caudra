@@ -162,6 +162,14 @@ impl AccountIdentity {
         }
     }
 
+    /// Whether the two sides name different provider accounts. Identities with
+    /// nothing to compare never differ.
+    pub fn differs_from(&self, other: &Self) -> bool {
+        let comparable = (self.subject.is_some() && other.subject.is_some())
+            || (self.email.is_some() && other.email.is_some());
+        comparable && !self.same_as(other)
+    }
+
     /// A valid provider account name drawn from the email's local part or the
     /// organization, for login to offer.
     pub fn suggested_name(&self) -> Option<ProviderAccountName> {
@@ -272,26 +280,29 @@ mod tests {
         );
     }
 
-    #[test_case(Some("u1"), None, Some("u1"), None, true ; "same_subject")]
-    #[test_case(Some("u1"), Some("a@x"), Some("u2"), Some("a@x"), false ; "subject_wins")]
-    #[test_case(None, Some("a@x"), None, Some("a@x"), true ; "same_email")]
-    #[test_case(None, None, None, None, false ; "nothing_to_compare")]
+    #[test_case(Some("u1"), None, Some("u1"), None, true, false ; "same_subject")]
+    #[test_case(Some("u1"), Some("a@x"), Some("u2"), Some("a@x"), false, true ; "subject_wins")]
+    #[test_case(None, Some("a@x"), None, Some("a@x"), true, false ; "same_email")]
+    #[test_case(Some("u1"), Some("a@x"), None, Some("b@x"), false, true ; "other_email")]
+    #[test_case(Some("u1"), None, None, Some("a@x"), false, false ; "nothing_in_common")]
+    #[test_case(None, None, None, None, false, false ; "nothing_to_compare")]
     fn identities_compare_subject_then_email(
         left_subject: Option<&str>,
         left_email: Option<&str>,
         right_subject: Option<&str>,
         right_email: Option<&str>,
-        expected: bool,
+        same: bool,
+        differ: bool,
     ) {
         let identity = |subject: Option<&str>, email: Option<&str>| AccountIdentity {
             subject: subject.map(str::to_owned),
             email: email.map(str::to_owned),
             ..AccountIdentity::default()
         };
-        assert_eq!(
-            identity(left_subject, left_email).same_as(&identity(right_subject, right_email)),
-            expected
-        );
+        let left = identity(left_subject, left_email);
+        let right = identity(right_subject, right_email);
+        assert_eq!(left.same_as(&right), same);
+        assert_eq!(left.differs_from(&right), differ);
     }
 
     #[test]

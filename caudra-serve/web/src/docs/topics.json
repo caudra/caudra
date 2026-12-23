@@ -31,6 +31,7 @@
   "decision-endpoints": "providers#decision-endpoints",
   "embedding-endpoints": "providers#embedding-endpoints",
   "hub-sign-in": "accounts#accounts-from-a-hub",
+  "hub-sign-in-again": "serve/hub#sign-in-again",
   "hub-sign-in-enterprise": "providers#copilot-enterprise",
   "hub-custom-provider": "serve/hub#custom-providers",
   "integrations": "integrations#connect-a-service",

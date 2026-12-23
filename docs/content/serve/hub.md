@@ -30,6 +30,16 @@ The node marks borrowed accounts with `(hub)`, as in `work (hub)`. Auto chooses 
 - The tab warns under a borrowed Claude subscription or Copilot account when another node shares it.
 - On the server's own `Providers` tab under `Nodes`, `Use on this hub` for an account saved by `caudra auth login` matches `This hub` in `Manage nodes…`. An account the hub's own sessions never use is marked `Lend only`, as [Lend only](/docs/accounts/#lend-only) describes.
 
+### Sign in again
+
+`Sign in again` on an account's card on the hub's `Providers` page renews a subscription that expired or was revoked. The new sign-in replaces only that account, so its assignments, order, and pins stay.
+
+1. Choose `Sign in again`. When the provider refused the saved sign-in, the card also shows `Sign-in refused`.
+2. Complete the provider's subscription login. xAI first asks for `Device code` or `Browser`, and GitHub Enterprise for its host.
+3. Sign in as the same account as before. If the provider reports a different one, the hub saves nothing and the dialog says so. When the provider does not name the account, the hub saves the sign-in.
+
+Running sessions use the new sign-in on their next request. API key accounts have no `Sign in again`. Use `Sign in` and enter the new key.
+
 ### Copilot accounts
 
 Copilot signs each request with the GitHub token itself, so the hub lends GitHub Copilot and GitHub Enterprise accounts only from its own GitHub sign-in with just `read:user` scope.
@@ -127,7 +137,7 @@ The node uses only the borrowed accounts and the hub's base URL. Local keys, var
 | `leasable`, `unlendable` | `false` for ineligible Copilot tokens or withheld custom providers. `unlendable` gives `token_origin`, `reference`, or the node's refusal code. |
 | `base_url` | Destination for a custom provider |
 | `readings` | Each reading is `{"node", "observed_at_ms", "windows": [{"label", "used_percent", "resets_at_ms"}]}`. |
-| `hub_reading` | Hub subscription status. `reading` is `true` during a read. `state` is `not_read`, `read` with `observed_at_ms`, `stale`, and `windows`, `unsupported`, or `failed` with a `reason`. |
+| `hub_reading` | Hub subscription status. `reading` is `true` during a read. `state` is `not_read`, `read` with `observed_at_ms`, `stale`, and `windows`, `unsupported`, or `failed` with a `reason`. A failed read adds `"sign_in_refused": true` when the provider refused the sign-in with `401` or `403`. |
 | `refreshing` | `true` during reads, requests to nodes, and the wait for reports of up to 20 seconds |
 
 `POST /api/hub-provider-accounts/refresh` starts a [quota refresh](#subscription-quotas) and returns `202 Accepted` before providers reply. A request during reads or requests to nodes starts no second refresh.
@@ -179,14 +189,16 @@ The hub's sign-in dialog uses `/api/n/self/manage/logins`. Each [managed node](/
 | Method and path under the login route | Request or result |
 | --- | --- |
 | `GET /choices` | Returns `{"providers": [{"provider", "name", "source", "methods", "key_optional", "needs_host"}]}` in dialog order. `source` is `built_in`, `custom`, or `catalog`. Hub-defined providers use only borrowed accounts and do not appear. |
-| `POST` to the base route | Takes `{"provider", "method", "notice_accepted"}` plus `host` for `copilot-enterprise`. Choose a listed method: `subscription`, `device`, `browser`, or `api_key`. Returns `201` with `{"id", "provider", "state", "challenge"}`. `challenge.kind` is `device_code`, `paste`, or `api_key`. |
+| `POST` to the base route | Takes `{"provider", "method", "notice_accepted"}` plus `host` for `copilot-enterprise`. Add `provider_account` to [sign in again](#sign-in-again) to a stored account of that provider. Choose a listed method: `subscription`, `device`, `browser`, or `api_key`. Returns `201` with `{"id", "provider", "state", "challenge"}`. `challenge.kind` is `device_code`, `paste`, or `api_key`. |
 | `POST /<id>/finish` | Takes `{"pasted": "..."}` or `{"api_key": "..."}`. |
-| `GET /<id>` | Returns `state`: `pending`, `in_progress`, `done`, `cancelled`, `expired`, or `failed`. A successful save gives `done` and the saved name in `provider_account`. A failed save gives `failed`. |
+| `GET /<id>` | Returns `state`: `pending`, `in_progress`, `done`, `cancelled`, `expired`, or `failed`. A successful save gives `done` and the saved name in `provider_account`. A failed save gives `failed` and says why in `problem`, as `{"kind", "error"}`. |
 | `DELETE /<id>` | Cancels the login. |
 
 Login limits:
 
 - When a notice applies, requests return `409` with `kind: "notice_required"` and the `notice` until you set `notice_accepted`.
+- With `provider_account`, the base route returns `422` when the node does not store that account. The login ends `failed` with `kind: "other_account"` when the provider reports a different account, or `"account_gone"` when the account was removed or renamed during the login. Neither saves anything.
+- Nodes that run an older Caudra return `400` for `provider_account`. Update them first.
 - Each node holds up to 8 logins, then returns `429`. Logins disappear 5 minutes after ending or 30 minutes after starting, whichever comes first.
 
 ## Hub models

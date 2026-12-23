@@ -13,14 +13,14 @@ import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
-import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
+import { HubLoginDialog, SignInAgainDialog } from "#web/hub-provider-accounts/login-dialog"
 import type { ManagedResource } from "#web/hub-provider-accounts/manage-nodes"
 import { AddProviderDialog } from "#web/hub-provider-accounts/provider-dialog"
 import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/provider-accounts/usage"
 import { useFleetHubProviderAccounts, useFleetHubModels, useHubOwnProviderAccounts, useHubOwnModels } from "@/headless/use-hub-provider-accounts"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubProviderAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-provider-accounts/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, freshestReading, HUB_PROVIDER_ACCOUNT_WORDS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, freshestReading, HUB_PROVIDER_ACCOUNT_WORDS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, READING_NOW, readingAgeOf, resetsAt, sendsTo, SIGN_IN_REFUSED, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -126,13 +126,15 @@ function HubOwnReading({ reading, freshest, providerAccount, thresholds, limitin
   )
 }
 
-function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, onChanged }: { providerAccount: FleetHubProviderAccount; label: (node: string) => string; hubSide?: HubSide; ownKnown: boolean; onChanged: () => void }) {
+function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, onChanged, onSigned }: { providerAccount: FleetHubProviderAccount; label: (node: string) => string; hubSide?: HubSide; ownKnown: boolean; onChanged: () => void; onSigned: () => void }) {
   const on = ownKnown ? (hubSide?.on ?? providerAccount.lend_only !== true) : null
   const refusal = providerAccount.leasable ? undefined : unlendableDetail(providerAccount.unlendable)
+  const signInRefused = providerAccount.hub_reading?.state === "failed" && providerAccount.hub_reading.sign_in_refused === true
   const pills = (
     <>
       <AttentionMark path={`account:${HUB_PAGE}:${providerAccount.provider}:${providerAccount.provider_account}`} />
       <StatusPill size="sm" label={KIND_LABELS[providerAccount.kind]} />
+      {signInRefused && <StatusPill size="sm" tone="error" label={SIGN_IN_REFUSED} data-testid="hub-provider-account-sign-in-refused" />}
       {!providerAccount.leasable && <StatusPill size="sm" label={NEVER_LENT} />}
       {providerAccount.lend_only && <StatusPill size="sm" label={LEND_ONLY} title={LEND_ONLY_DETAIL} data-testid="hub-provider-account-lend-only" />}
     </>
@@ -161,8 +163,9 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
       onOpened={() => setManaged(true)}
     />
   )
+  const signInAgain = providerAccount.kind === "subscription" && <SignInAgainDialog account={{ node: SELF_NODE, provider: providerAccount.provider, account: providerAccount.provider_account }} prominent={signInRefused} onSigned={onSigned} />
   return (
-    <ListCard icon={KeyRoundIcon} title={providerAccount.provider_account} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-provider-account" className={cn(focus.focused && FOCUSED_RING)} {...focus.attributes}>
+    <ListCard icon={KeyRoundIcon} title={providerAccount.provider_account} pills={<>{pills}<ResourceActions>{signInAgain}{manage}</ResourceActions></>} meta={meta} data-testid="hub-provider-account" className={cn(focus.focused && FOCUSED_RING)} {...focus.attributes}>
       {focus.note && <div className="mt-2">{focus.note}</div>}
       {(providerAccount.hub_reading || nodeReadings) && (
         <div className="mt-3 flex flex-col gap-3">
@@ -242,6 +245,10 @@ export function HubProvidersPage() {
     reload()
     reloadOwn()
   }, [reload, reloadOwn])
+  const refreshBoth = useCallback(() => {
+    void refresh()
+    reloadOwn()
+  }, [refresh, reloadOwn])
   const label = useNodeLabel()
   const providers = new Map(providerAccounts?.map((providerAccount) => [providerAccount.provider, providerAccount.provider_name]))
   const find = (provider: string, account: string): QuotaFound | null => {
@@ -257,13 +264,13 @@ export function HubProvidersPage() {
         description={HUB_PROVIDERS_DETAIL}
         actions={
           <>
-            <RefreshButton busy={busy} refresh={() => { void refresh(); reloadOwn() }} testId="hub-provider-accounts-refresh" />
+            <RefreshButton busy={busy} refresh={refreshBoth} testId="hub-provider-accounts-refresh" />
             <AddProviderDialog onAdded={(slug) => { setAdded(slug); reloadBoth() }} />
             <HubLoginDialog onSigned={reloadBoth} />
           </>
         }
       />
-      <QuotaFocusScope scope={HUB_PAGE} find={find} refresh={() => { void refresh(); reloadOwn() }}>
+      <QuotaFocusScope scope={HUB_PAGE} find={find} refresh={refreshBoth}>
         {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-refresh-failed">{refreshFailure}</Notice>}
         {failure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-failed">{failure}</Notice>}
         {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-provider-accounts-failed">{hubOwnProviderAccountsFailed(own.failure)}</Notice>}
@@ -271,7 +278,7 @@ export function HubProvidersPage() {
         {providerAccounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_PROVIDER_ACCOUNTS}</EmptyState>}
         {[...providers].map(([provider, name]) => (
           <HubProviderGroup key={provider} provider={provider} name={name}>
-            {providerAccounts?.filter((providerAccount) => providerAccount.provider === provider).map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} />)}
+            {providerAccounts?.filter((providerAccount) => providerAccount.provider === provider).map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} onSigned={refreshBoth} />)}
           </HubProviderGroup>
         ))}
         <Suspense fallback={null}>

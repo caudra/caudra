@@ -5,8 +5,8 @@
 //! `GET manage/logins/{id}` says where it stands, and `DELETE` cancels it.
 //! A device code login waits for the provider in the background from the
 //! moment it begins. Each login answers only whoever began it, and the node
-//! saves the credential it brings back as one more stored provider account, while
-//! the hub that asked still manages the node. Ended and abandoned logins
+//! saves the credential it brings back as one more stored provider account, or as
+//! the one the login names, while the hub that asked still manages the node. Ended and abandoned logins
 //! are swept, so a login's secrets never outlive it for long.
 
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProviderDef, ProvidersConfig, all_builtins};
 use caudra_link::Acting;
 use caudra_link::identity::random_id;
+use caudra_providers::AgentError;
 use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
 use caudra_providers::provider::{ProviderKind, credential_spec};
@@ -29,8 +30,13 @@ use caudra_providers::provider_accounts::login_flow::{
     Challenge, FinishedLogin, LoginError, LoginErrorKind, LoginInput, LoginOptions, LoginRequest,
     LoginState, PendingLogin, Subscription, XaiMethod, begin,
 };
-use caudra_providers::provider_accounts::save_login;
+use caudra_providers::provider_accounts::{
+    LoginCredential, RenewLoginError, renew_login, save_login,
+};
 use caudra_storage::StateDir;
+use caudra_storage::provider_accounts::{
+    ProviderAccountId, ProviderAccountName, load_provider_account,
+};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -90,6 +96,13 @@ const INVALID_BEGIN: &str = "Send {\"provider\": ..., \"method\": \"subscription
 const INVALID_FINISH: &str = "Send {\"pasted\": ...} or {\"api_key\": ...}";
 const NOT_SAVED: &str = "The node could not save the provider account the login signed in to";
 const NOT_SAVED_KIND: &str = "save_failed";
+const NOT_READ: &str = "The node could not read the provider account to sign in to again";
+const NOT_READ_KIND: &str = "read_failed";
+const ACCOUNT_GONE: &str =
+    "This machine no longer stores the account. It may have been renamed or removed";
+const ACCOUNT_GONE_KIND: &str = "account_gone";
+const OTHER_ACCOUNT: &str = "You signed in as a different account, so nothing was saved. Start again and sign in as the one you chose";
+const OTHER_ACCOUNT_KIND: &str = "other_account";
 const LOGIN_PANICKED: &str = "a login did not finish";
 
 /// Who began a login: the hub across a link and whom it acted for, or the
@@ -131,6 +144,10 @@ struct Begin {
     /// The GitHub Enterprise host a `copilot-enterprise` login signs in at.
     #[serde(default)]
     host: Option<String>,
+    /// The stored provider account to sign in to again, which the login
+    /// replaces instead of adding one.
+    #[serde(default)]
+    provider_account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -275,6 +292,15 @@ impl From<&LoginError> for Problem {
     }
 }
 
+impl Problem {
+    fn new(kind: &str, error: &str) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            error: error.to_owned(),
+        }
+    }
+}
+
 /// A login, as its owner reads it. Never the credential it brought back.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LoginView {
@@ -300,9 +326,21 @@ struct Outcome {
     unsaved: bool,
 }
 
+impl Outcome {
+    fn unsaved(problem: Problem) -> Self {
+        Self {
+            problem: Some(problem),
+            unsaved: true,
+            ..Self::default()
+        }
+    }
+}
+
 struct Login {
     owner: Owner,
     provider: String,
+    /// The provider account it signs in to again.
+    renews: Option<ProviderAccountId>,
     pending: PendingLogin,
     challenge: ChallengeView,
     begun: Instant,
@@ -527,6 +565,24 @@ fn request(begin: &Begin, choices: &LoginChoices) -> Result<LoginRequest, String
     Ok(LoginRequest::Subscription(subscription))
 }
 
+/// The stored provider account `begin` signs in to again, if it names one.
+fn renewed(begin: &Begin, state_dir: &StateDir) -> Result<Option<ProviderAccountId>, Problem> {
+    let Some(name) = &begin.provider_account else {
+        return Ok(None);
+    };
+    let gone = || Problem::new(ACCOUNT_GONE_KIND, ACCOUNT_GONE);
+    let name = ProviderAccountName::new(name.clone()).map_err(|_| gone())?;
+    let id = ProviderAccountId::new(&begin.provider, name);
+    match load_provider_account(state_dir, &id) {
+        Ok(Some(_)) => Ok(Some(id)),
+        Ok(None) => Err(gone()),
+        Err(error) => {
+            tracing::warn!(provider_account = %id, %error, "could not read a provider account to sign in to again");
+            Err(Problem::new(NOT_READ_KIND, NOT_READ))
+        }
+    }
+}
+
 /// Every provider a login on this node may sign in to, and the only logins
 /// a begin accepts: the subscription logins first, then the other built-in
 /// providers that take a key or run without one, the custom providers
@@ -619,10 +675,20 @@ async fn start(
         return refused(StatusCode::BAD_REQUEST, INVALID_BEGIN, INVALID_BODY_KIND);
     };
     let notice_accepted = asked.notice_accepted;
-    let request = match task::spawn_blocking(move || request(&asked, &choices())).await {
-        Ok(Ok(request)) => request,
-        Ok(Err(why)) => {
-            return refused(StatusCode::UNPROCESSABLE_ENTITY, &why, UNSUPPORTED_KIND);
+    let state_dir = state.state_dir.clone();
+    let checked = task::spawn_blocking(move || {
+        let request =
+            request(&asked, &choices()).map_err(|why| Problem::new(UNSUPPORTED_KIND, &why))?;
+        Ok::<_, Problem>((request, renewed(&asked, &state_dir)?))
+    });
+    let (request, renews) = match checked.await {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(problem)) => {
+            return refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &problem.error,
+                &problem.kind,
+            );
         }
         Err(error) => return panicked(&error),
     };
@@ -653,6 +719,7 @@ async fn start(
     let login = Login {
         owner: Owner::of(&principal),
         provider,
+        renews,
         challenge: ChallengeView::from(pending.challenge()),
         pending,
         begun: Instant::now(),
@@ -747,42 +814,61 @@ fn attempt(
     state_dir: &StateDir,
 ) -> Result<(), ManageRefusal> {
     let finished = login.pending.finish(input);
-    let mut outcome = Outcome::default();
-    let refusal = match finished {
+    let (outcome, refusal) = match finished {
         Ok(FinishedLogin { credential, .. }) => {
-            match guard.commit(|| save_login(state_dir, &login.provider, credential, None)) {
-                Ok(Ok(saved)) => {
+            match guard.commit(|| save(login, credential, state_dir)) {
+                Ok(Ok(name)) => {
                     tracing::info!(provider = %login.provider, "a login saved a provider account");
-                    outcome.provider_account = Some(saved.id.name.to_string());
-                    None
+                    let saved = Outcome {
+                        provider_account: Some(name.to_string()),
+                        ..Outcome::default()
+                    };
+                    (saved, None)
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(provider = %login.provider, kind = error.kind(), "{NOT_SAVED}");
-                    outcome.unsaved = true;
-                    outcome.problem = Some(Problem {
-                        kind: NOT_SAVED_KIND.to_owned(),
-                        error: NOT_SAVED.to_owned(),
-                    });
-                    None
-                }
+                Ok(Err(problem)) => (Outcome::unsaved(problem), None),
                 Err(refusal) => {
-                    outcome.unsaved = true;
-                    outcome.problem = Some(Problem {
-                        kind: refusal.kind().to_owned(),
-                        error: refusal.to_string(),
-                    });
-                    Some(refusal)
+                    let problem = Problem::new(refusal.kind(), &refusal.to_string());
+                    (Outcome::unsaved(problem), Some(refusal))
                 }
             }
         }
         Err(error) => {
             tracing::info!(provider = %login.provider, kind = %error.kind(), "a login attempt failed");
-            outcome.problem = Some(Problem::from(&error));
-            None
+            let problem = Outcome {
+                problem: Some(Problem::from(&error)),
+                ..Outcome::default()
+            };
+            (problem, None)
         }
     };
     *login.outcome.lock().unwrap_or_else(PoisonError::into_inner) = outcome;
     refusal.map_or(Ok(()), Err)
+}
+
+/// Saves `credential` as the provider account `login` signs in to again, or
+/// else where [`save_login`] puts it, and answers its name.
+fn save(
+    login: &Login,
+    credential: LoginCredential,
+    state_dir: &StateDir,
+) -> Result<ProviderAccountName, Problem> {
+    let not_saved = |error: AgentError| {
+        tracing::warn!(provider = %login.provider, kind = error.kind(), "{NOT_SAVED}");
+        Problem::new(NOT_SAVED_KIND, NOT_SAVED)
+    };
+    let Some(id) = &login.renews else {
+        return save_login(state_dir, &login.provider, credential, None)
+            .map(|saved| saved.id.name)
+            .map_err(not_saved);
+    };
+    match renew_login(state_dir, id, credential) {
+        Ok(()) => Ok(id.name.clone()),
+        Err(RenewLoginError::NotStored(_)) => Err(Problem::new(ACCOUNT_GONE_KIND, ACCOUNT_GONE)),
+        Err(RenewLoginError::OtherAccount(_)) => {
+            Err(Problem::new(OTHER_ACCOUNT_KIND, OTHER_ACCOUNT))
+        }
+        Err(RenewLoginError::Storage(error)) => Err(not_saved(error.into())),
+    }
 }
 
 fn login_refusal(error: &LoginError) -> Response {
@@ -809,6 +895,11 @@ mod tests {
     use caudra_config::providers::{Protocol, custom_provider_def};
     use caudra_providers::copilot_auth::EnterpriseHostError;
     use caudra_providers::provider_accounts::hub::{CustomProvider, define_hub_providers};
+    use caudra_storage::auth::{OAuthTokens, ProviderCredentials};
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, StoredProviderAccount, StoredSecret, list_provider_accounts,
+        save_provider_account,
+    };
 
     use super::Method as LoginMethod;
     use super::*;
@@ -816,6 +907,11 @@ mod tests {
     use crate::test_server::{TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
+    const ACCOUNT: &str = "work";
+    const EMAIL: &str = "jane@example.com";
+    const OTHER_EMAIL: &str = "sam@example.com";
+    const OLD_ACCESS: &str = "expired-access";
+    const CREATED_AT: u64 = 1_767_225_600_000;
     const LOGIN_ID: &str = "login";
     const NOT_MANAGING_KIND: &str = "not_managing";
     const API_KEY: &str = "sk-ant-canary-0451-secret";
@@ -868,6 +964,109 @@ mod tests {
         let done: LoginView = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(done.state, Phase::Done);
         assert!(done.provider_account.is_some());
+    }
+
+    fn stored_id() -> ProviderAccountId {
+        ProviderAccountId::new(
+            PROVIDER,
+            ProviderAccountName::new(ACCOUNT.to_owned()).unwrap(),
+        )
+    }
+
+    fn store(dir: &StateDir, email: Option<&str>) {
+        let stored = StoredProviderAccount {
+            secret: StoredSecret::OAuth(OAuthTokens {
+                access: OLD_ACCESS.to_owned(),
+                refresh: OLD_ACCESS.to_owned(),
+                expires: 0,
+                account_id: None,
+            }),
+            identity: AccountIdentity {
+                email: email.map(str::to_owned),
+                ..AccountIdentity::default()
+            },
+            created_at: CREATED_AT,
+        };
+        save_provider_account(dir, &stored_id(), &stored).unwrap();
+    }
+
+    #[test]
+    fn a_login_that_names_a_provider_account_replaces_it() {
+        let server = TestServer::start();
+        let token = server.device_token();
+        store(&server.state_dir, None);
+        let begun = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
+            request.bearer_auth(&token).json(
+                &json!({ "provider": PROVIDER, "method": "api_key", "provider_account": ACCOUNT }),
+            )
+        });
+        assert_eq!(begun.status, StatusCode::CREATED, "{}", begun.body);
+        let begun: LoginView = serde_json::from_str(&begun.body).unwrap();
+
+        let reply = server.send(Method::POST, &finish_path(&begun.id), |request| {
+            request
+                .bearer_auth(&token)
+                .json(&json!({ "api_key": API_KEY }))
+        });
+
+        let done: LoginView = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(done.provider_account.as_deref(), Some(ACCOUNT));
+        let stored = list_provider_accounts(&server.state_dir, PROVIDER).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(matches!(&stored[0].1.secret, StoredSecret::ApiKey(key) if key.api_key == API_KEY));
+    }
+
+    #[test_case(ACCOUNT ; "not_stored")]
+    #[test_case("../work" ; "no_account_name")]
+    fn a_login_to_an_account_not_stored_is_refused_before_it_begins(name: &str) {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
+            request.bearer_auth(&token).json(&json!({
+                "provider": DEVICE_PROVIDER, "method": "subscription", "provider_account": name,
+            }))
+        });
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        let refused: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(refused[KIND_FIELD], ACCOUNT_GONE_KIND);
+    }
+
+    #[test_case(true, OTHER_ACCOUNT_KIND ; "someone_else_signed_in")]
+    #[test_case(false, ACCOUNT_GONE_KIND ; "removed_during_the_login")]
+    fn a_renewal_that_cannot_be_saved_says_why(stored: bool, kind: &str) {
+        let temp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(temp.path().to_owned());
+        if stored {
+            store(&dir, Some(EMAIL));
+        }
+        let mut login = api_key_login(owner());
+        login.renews = Some(stored_id());
+        let credential = LoginCredential {
+            secret: StoredSecret::ApiKey(ProviderCredentials {
+                api_key: API_KEY.to_owned(),
+                host: None,
+                origin: None,
+            }),
+            identity: AccountIdentity {
+                email: Some(OTHER_EMAIL.to_owned()),
+                ..AccountIdentity::default()
+            },
+        };
+
+        let problem = save(&login, credential, &dir).unwrap_err();
+
+        assert_eq!(problem.kind, kind);
+        assert_eq!(
+            list_provider_accounts(&dir, PROVIDER).unwrap().len(),
+            usize::from(stored)
+        );
     }
 
     #[test]
@@ -997,6 +1196,7 @@ mod tests {
                     method: *method,
                     notice_accepted: false,
                     host: choice.needs_host.then(|| ENTERPRISE_HOST.to_owned()),
+                    provider_account: None,
                 };
                 assert!(
                     request(&begin, &listed).is_ok(),
@@ -1029,6 +1229,7 @@ mod tests {
             method: LoginMethod::ApiKey,
             notice_accepted: false,
             host: None,
+            provider_account: None,
         };
 
         let listed = choices();
@@ -1053,6 +1254,7 @@ mod tests {
             method: LoginMethod::Subscription,
             notice_accepted: false,
             host: host.map(str::to_owned),
+            provider_account: None,
         };
 
         let refused = request(&begin, &choices()).err().unwrap();
@@ -1071,6 +1273,7 @@ mod tests {
         Login {
             owner,
             provider: PROVIDER.to_owned(),
+            renews: None,
             challenge: ChallengeView::from(pending.challenge()),
             pending,
             begun: Instant::now(),
