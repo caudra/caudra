@@ -316,6 +316,10 @@ The first APK in each channel has `versionCode` 1. Each new APK increments it an
 
 Each release publishes a signed `ghcr.io/caudra/caudra-relay` image tagged with the version without `v`. CI pulls the Debian base and upgrades its packages every time. When the relay build inputs match the previous release in the same channel, CI verifies the signed image and copies only its relay binary. `caudra-relay --version` reports the original build version. The job summary lists both versions and the signed image digest to deploy. To force a fresh compile, set the repository variable `CAUDRA_RELAY_FORCE_REBUILD` to the exact tag, including `v`, before starting the release.
 
+Each release also publishes the computer images that have a `release` version in `computer-images/catalog.json`, `dev-kali` and `desktop-kali`. CI builds each one on x86-64 and ARM64 runners and pushes it to `ghcr.io/caudra/computer-<id>`. It then writes the digests into the catalog that the release binaries embed. The checked-in catalog keeps `preview: true` and no digests, so builds from source and Nix hide these images. An image whose files and `release` version have not changed keeps its published digests and is not built again. To ship newer Kali packages, raise `release` for both images before you tag.
+
+GitHub creates a new package as private. The first release of an image therefore stops in **Publish the computer images** with a link to the package's settings. Make the package public there, then re-run the failed jobs.
+
 The website deploys separately. `.github/workflows/website-docs.yml` keeps it current: after a successful `Rust` run on `main` it proposes the new docs commit to the website, and after a successful release it sends the release identity there. Production docs always come from the latest published release. The workflow needs the `WEBSITE_APP_ID` variable and the `WEBSITE_APP_PRIVATE_KEY` secret of the website GitHub App. Self-updates use the installer attached to the selected GitHub Release.
 
 ### Versions and persisted formats

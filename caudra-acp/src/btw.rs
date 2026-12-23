@@ -574,7 +574,10 @@ impl IncognitoSteps {
             cwd: cwd.to_path_buf(),
             home: paths::home(),
             outbound: Outbound::unattached(),
-            run: AsideRun::new(cwd, None),
+            run: AsideRun {
+                cards: structured::Stream::unstored(cwd),
+                ..AsideRun::new(cwd, None)
+            },
         }
     }
 }
@@ -704,6 +707,7 @@ mod tests {
     use caudra_agent::types::{HOST_EVENT_RUN_ID, ToolAccounting, ToolDoneEvent, ToolStartEvent};
     use caudra_agent::{BatchProgressEvent, Envelope, ToolOutput};
     use caudra_config::decisions::FeatureMode;
+    use caudra_providers::{ImageMediaType, ImageSource};
     use flume::Receiver;
     use test_case::test_case;
 
@@ -1291,6 +1295,28 @@ mod tests {
         };
         assert_eq!(notice["sessionId"], INCOGNITO_SESSION);
         assert!(notice["runId"].is_null());
+    }
+
+    /// Nothing keeps an incognito chat's outputs, so an image its client could not read back
+    /// later goes out whole.
+    #[test]
+    fn an_incognito_run_sends_a_large_image_whole() {
+        let data: Arc<str> = "A".repeat(structured::INLINE_BYTES + 4).into();
+        let output = ToolOutput::Image {
+            source: ImageSource::new(ImageMediaType::Png, Arc::clone(&data)),
+            text: SUMMARY.into(),
+        };
+        let mut done = read_done(READ);
+        if let AgentEvent::ToolDone(done) = &mut done {
+            done.output = output;
+        }
+        let mut steps = IncognitoSteps::new(Arc::default(), Path::new(FIXTURE_CWD));
+        let told = steps.steps(&done);
+        let [Update::Session { update }] = &told[..] else {
+            panic!("expected the finished call")
+        };
+        let image = &update["_meta"][translate::META_NAMESPACE]["output"]["Image"];
+        assert_eq!(image["source"]["data"], *data);
     }
 
     #[test]

@@ -46,7 +46,7 @@ PRIVATE_NAMES = frozenset("""
     .xsession-errors .dbus .vnc .mozilla .thunderbird .tor-browser .envrc .direnv
     .cache cache caches __pycache__ node_modules .venv .npm .localstorage .gradle
     .keychain keychains keyrings kwalletd keepassxc 1password bitwarden .op .vault-token
-    .bitcoin .ethereum .gpg .gem .cargo-credentials .pulumi .ansible .caudra .copilot .codex .claude
+    .bitcoin .ethereum .gpg .gem .cargo-credentials .pulumi .ansible .caudra .caudra-managed .copilot .codex .claude
     credentials credentials.json auth.json hosts.yml kubeconfig gcloud gh glab aws
     chromium chrome google-chrome google-chrome-beta firefox brave-browser bravesoftware
     opera vivaldi microsoft-edge tor-browser thunderbird cookies cookies.sqlite logins.json

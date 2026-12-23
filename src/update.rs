@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 
 use caudra_config::client::{self, HttpClient, RequestTimeoutExt, Response};
 use caudra_config::config_file;
-use caudra_storage::version::{self, Release, UpdateChannel, VersionError};
+use caudra_storage::version::{
+    self, CHECKSUM_ASSET, CHECKSUM_BYTES, Release, UpdateChannel, VersionError, asset_url,
+    asset_url_allowed, expected_digest,
+};
 use caudra_storage::{StateDir, StorageError};
 use caudra_ui::update::UpdateFlow;
-use http::{Request, Uri};
+use http::Request;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::Builder;
@@ -26,17 +29,12 @@ mod archive;
 #[cfg(windows)]
 mod windows;
 
-const RELEASE_DOWNLOAD_URL: &str = "https://github.com/caudra/caudra/releases/download";
-const CHECKSUM_FILE: &str = "sha256sums.txt";
 const INSTALLER_BYTES: u64 = 1024 * 1024;
-const CHECKSUM_BYTES: u64 = 64 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOW_SPEED_BYTES: u64 = 1024;
 const LOW_SPEED_WINDOW: Duration = Duration::from_secs(30);
 const REDIRECT_LIMIT: u32 = 5;
-const CHECKSUM_INVALID: &str = "invalid release checksum manifest";
-const CHECKSUM_MISSING: &str = "release checksum manifest must list the asset exactly once";
 const CHECKSUM_MISMATCH: &str = "release installer checksum mismatch";
 const BACKUP_FILENAME: &str = "caudra_backup";
 const INSTALL_DIR_ENV: &str = "CAUDRA_INSTALL_DIR";
@@ -219,10 +217,6 @@ fn flow_for(exe: &Path, ephemeral: bool) -> UpdateFlow {
     }
 }
 
-fn asset_url(release: &Release, name: &str) -> String {
-    format!("{RELEASE_DOWNLOAD_URL}/{}/{name}", release.tag)
-}
-
 /// Follows redirects by hand so every hop stays on an allowed HTTPS origin.
 /// `deadline` bounds the whole transfer; without one, only a stall ends it.
 fn open_asset(url: &str, deadline: Option<Duration>) -> io::Result<Response> {
@@ -290,60 +284,10 @@ fn fetch_asset(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
     Ok(bytes)
 }
 
-fn asset_url_allowed(url: &str) -> bool {
-    url.parse::<Uri>().is_ok_and(|uri| {
-        uri.scheme_str() == Some("https")
-            && matches!(uri.port_u16(), None | Some(443))
-            && matches!(
-                uri.host(),
-                Some(
-                    "github.com"
-                        | "release-assets.githubusercontent.com"
-                        | "objects.githubusercontent.com"
-                )
-            )
-    })
-}
-
-fn expected_digest(manifest: &[u8], name: &str) -> Result<[u8; 32], UpdateError> {
-    let text =
-        std::str::from_utf8(manifest).map_err(|_| UpdateError::Integrity(CHECKSUM_INVALID))?;
-    let mut expected = None;
-    let mut names = HashSet::new();
-    for line in text.lines() {
-        let (hash, filename) = line
-            .split_once("  ")
-            .ok_or(UpdateError::Integrity(CHECKSUM_INVALID))?;
-        if hash.len() != 64
-            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-            || !filename
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            || !filename
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
-        {
-            return Err(UpdateError::Integrity(CHECKSUM_INVALID));
-        }
-        if filename == name && expected.replace(hash).is_some() {
-            return Err(UpdateError::Integrity(CHECKSUM_MISSING));
-        }
-        if !names.insert(filename) {
-            return Err(UpdateError::Integrity(CHECKSUM_INVALID));
-        }
-    }
-    let expected = expected.ok_or(UpdateError::Integrity(CHECKSUM_MISSING))?;
-    let mut digest = [0; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16)
-            .map_err(|_| UpdateError::Integrity(CHECKSUM_INVALID))?;
-    }
-    Ok(digest)
-}
-
 fn verify_checksum(manifest: &[u8], name: &str, bytes: &[u8]) -> Result<(), UpdateError> {
-    if Sha256::digest(bytes).as_slice() != expected_digest(manifest, name)? {
+    if Sha256::digest(bytes).as_slice()
+        != expected_digest(manifest, name).map_err(UpdateError::Integrity)?
+    {
         return Err(UpdateError::Integrity(CHECKSUM_MISMATCH));
     }
     Ok(())
@@ -355,7 +299,7 @@ fn fetch_script(release: &Release, checksums: &[u8]) -> Result<String, UpdateErr
     } else {
         "install.sh"
     };
-    let bytes = fetch_asset(&asset_url(release, name), INSTALLER_BYTES)?;
+    let bytes = fetch_asset(&asset_url(&release.tag, name), INSTALLER_BYTES)?;
     verify_checksum(checksums, name, &bytes)?;
     String::from_utf8(bytes).map_err(|_| UpdateError::Integrity("release installer is not UTF-8"))
 }
@@ -915,7 +859,7 @@ pub fn update(
     };
     let storage = StateDir::resolve()?;
 
-    let checksums = fetch_asset(&asset_url(&release, CHECKSUM_FILE), CHECKSUM_BYTES)?;
+    let checksums = fetch_asset(&asset_url(&release.tag, CHECKSUM_ASSET), CHECKSUM_BYTES)?;
     #[cfg(not(windows))]
     let script = fetch_script(&release, &checksums)?;
 
@@ -1022,13 +966,14 @@ mod tests {
     #[cfg(unix)]
     use super::RESTORE_SCRIPT;
     use super::{
-        BACKUP_BINARY, BACKUP_FILENAME, BACKUP_LICENSES, CHECKSUM_INVALID, CHECKSUM_MISMATCH,
-        CHECKSUM_MISSING, INSTALL_DIR_ENV, LEGACY_CONTENT, LEGACY_MARKER, LICENSE_ATTRIBUTION,
-        LICENSE_MANIFEST, LICENSE_NOTICE, RESTORE_PREFIX, UpdateError, asset_url_allowed, flow_for,
-        installer_command, license_path, needs_sudo, package_manager, replace_installation,
-        restore_backup, save_snapshot, snapshot_licenses, verify_checksum,
+        BACKUP_BINARY, BACKUP_FILENAME, BACKUP_LICENSES, CHECKSUM_MISMATCH, INSTALL_DIR_ENV,
+        LEGACY_CONTENT, LEGACY_MARKER, LICENSE_ATTRIBUTION, LICENSE_MANIFEST, LICENSE_NOTICE,
+        RESTORE_PREFIX, UpdateError, asset_url_allowed, flow_for, installer_command, license_path,
+        needs_sudo, package_manager, replace_installation, restore_backup, save_snapshot,
+        snapshot_licenses, verify_checksum,
     };
     use super::{COMPACT_FILES, COMPACT_MARKER, check_bundle, is_complete_compact_bundle};
+    use caudra_storage::version::{CHECKSUM_INVALID, CHECKSUM_MISSING};
     use caudra_ui::update::UpdateFlow;
 
     const OLD_BINARY: &str = "previous executable";

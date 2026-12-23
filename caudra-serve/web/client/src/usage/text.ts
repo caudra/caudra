@@ -122,6 +122,14 @@ export const LOADING_SESSION = "Loading session…"
 export const SESSION_DETAIL = "The spend and tokens this session recorded."
 export const NO_PRICE = "No price"
 
+export const COMPUTERS = "Computers"
+export const COMPUTERS_DETAIL = "What sessions inside computers spent on your models. The totals above count it too."
+export const COMPUTER_COLUMNS = { computer: "Computer", requests: "Requests", tokens: "Tokens", billed: "Billed", covered: "Covered", held: "Cost unknown" } as const
+export const HELD_DETAIL = "The most that requests may have cost when their real cost is not known, such as a request that was cut off. It counts toward the computer's limits, but not toward billed spend."
+export const upTo = (cost: string) => `up to ${cost}`
+export const DELETED_COMPUTER = "Deleted computer"
+export const paidBy = (node: string) => `Models of ${node}`
+
 export const WARMING = "Cache warming"
 export const WARMING_DETAIL = "Resends a request just before its prompt cache expires, so the next one reads it. While off, rows estimate what it would save."
 export const ESTIMATED = "estimated if enabled"

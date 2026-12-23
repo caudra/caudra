@@ -383,6 +383,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
         native_version: Some(NATIVE_PROTOCOL),
         features: BTreeSet::from(["native".into(), "http".into()]),
         required_features: BTreeSet::new(),
+        computer: None,
         policy: Policy::default(),
         label: None,
         management: Default::default(),

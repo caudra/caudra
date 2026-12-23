@@ -13,8 +13,9 @@ LABEL ai.caudra.computer.user="kali" \
       ai.caudra.computer.title="Kali for security testing"
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     kali-linux-headless nuclei feroxbuster httpx-toolkit dnsx subfinder massdns chisel ligolo-ng \
-    dnscat2 iodine tor ncat sshuttle rizin pspy proxychains4 mitmproxy tmux screen busybox-static \
+    dnscat2 iodine tor ncat sshuttle rizin proxychains4 mitmproxy tmux screen busybox-static \
     impacket-scripts python3-pwntools peass linux-exploit-suggester pacu \
+    $([ "$(dpkg --print-architecture)" != amd64 ] || echo pspy) \
     build-essential pkg-config git curl ca-certificates openssh-client less nano zsh \
     python3 python3-venv python3-pip nodejs npm golang-go rustc cargo yarnpkg \
     ripgrep jq unzip xz-utils procps sudo locales \

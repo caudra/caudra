@@ -72,6 +72,19 @@ impl WorkcellRuntime {
     }
 }
 
+/// The tools of the sessions that run inside a computer, working under `root`.
+#[cfg(target_os = "linux")]
+pub fn computer_tools(root: &Path) -> Option<Arc<ToolRegistry>> {
+    let registry = Arc::new(ToolRegistry::new());
+    WorkcellHost::new(root)
+        .inspect_err(|error| tracing::warn!(%error, "could not start a computer's tools"))
+        .ok()?
+        .register_computer(&registry)
+        .inspect_err(|error| tracing::warn!(%error, "could not register a computer's tools"))
+        .ok()?;
+    Some(registry)
+}
+
 /// Makes the JavaScript runtime the `code` tool's runner and starts compiling it, so the first
 /// snippet waits less without holding up registration.
 fn install_code_runner() {
@@ -102,5 +115,205 @@ mod tests {
                 "{EMBEDDED_SOURCE}: {name}"
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod computer_tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use caudra_agent::computer::{
+        Access, Answer, Approval, GuestTurn, MAX_TURNS, Start, TurnEnd, TurnEvent, run_turn,
+    };
+    use caudra_agent::{AgentError, CancelToken};
+    use caudra_providers::model::Model;
+    use caudra_providers::provider::{BoxFuture, Provider};
+    use caudra_providers::{
+        CacheKey, ContentBlock, Message, ModelInfo, ProviderEvent, RequestOptions, Role,
+        StopReason, StreamResponse,
+    };
+    use caudra_storage::StateDir;
+    use caudra_storage::computer_history::{Binding, Retention};
+    use caudra_storage::id::{ComputerId, NodeId, SessionId};
+    use flume::Sender;
+    use futures_lite::future::zip;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::computer_tools;
+
+    const MODEL: &str = "anthropic/claude-test";
+    const SHELL: &str = "shell";
+    const WRITE: &str = "file_write";
+    const READ: &str = "file_read";
+    const PATCH: &str = "file_apply_patch";
+    const EVENTS: usize = 64;
+
+    /// Asks for `calls` one at a time, then answers.
+    struct Script {
+        calls: Mutex<VecDeque<(&'static str, Value)>>,
+    }
+
+    impl Provider for Script {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let (content, stop) = match self.calls.lock().unwrap().pop_front() {
+                Some((tool, input)) => (
+                    ContentBlock::tool_use(input.to_string(), tool, input),
+                    StopReason::ToolUse,
+                ),
+                None => (
+                    ContentBlock::Text {
+                        text: SHELL.to_owned(),
+                    },
+                    StopReason::EndTurn,
+                ),
+            };
+            Box::pin(async move {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![content],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(stop),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn append(file: &Path) -> Value {
+        json!({ "command": format!("printf x >> {}", file.display()) })
+    }
+
+    /// Runs one turn in `cwd` that makes `calls`, and returns each call the owner was asked about.
+    fn turn(
+        cwd: &Path,
+        access: Access,
+        calls: Vec<(&'static str, Value)>,
+        answers: &[Answer],
+    ) -> Vec<String> {
+        let state = TempDir::new().unwrap();
+        let (events, received) = flume::bounded(EVENTS);
+        let (approve, approvals) = flume::unbounded();
+        let turn = GuestTurn {
+            model: Model::from_spec(MODEL).unwrap(),
+            provider: Arc::new(Script {
+                calls: Mutex::new(calls.into()),
+            }),
+            registry: computer_tools(cwd).unwrap(),
+            access,
+            approvals,
+            cwd: cwd.to_owned(),
+            state_dir: StateDir::from_path(state.path().into()),
+            binding: Binding {
+                hub: NodeId::generate(),
+                host: NodeId::generate(),
+                computer: ComputerId::generate(),
+                enrollment: 1,
+            },
+            retention: Retention::Hub,
+            session: SessionId::generate(),
+            start: Start::New,
+            prompt: SHELL.into(),
+            max_turns: MAX_TURNS,
+            cancel: CancelToken::none(),
+            events,
+        };
+        let owner = async {
+            let mut left = answers.iter();
+            let mut asked = Vec::new();
+            while let Ok(event) = received.recv_async().await {
+                if let TurnEvent::Asked { ask } = event {
+                    assert!(!ask.cut);
+                    asked.push(ask.tool);
+                    let approval = Approval {
+                        id: ask.id,
+                        answer: *left.next().unwrap(),
+                    };
+                    approve.send(approval).unwrap();
+                }
+            }
+            assert_eq!(left.len(), 0);
+            asked
+        };
+        let (outcome, asked) = smol::block_on(zip(run_turn(turn), owner));
+        assert_eq!(outcome.unwrap().end, TurnEnd::EndTurn);
+        asked
+    }
+
+    #[test_case(Access::Ask, &[Answer::Allow, Answer::Allow], "xx"; "allowed_once_each")]
+    #[test_case(Access::Ask, &[Answer::AllowTurn], "xx"; "allowed_for_the_turn")]
+    #[test_case(Access::Ask, &[Answer::Deny, Answer::Allow], "x"; "denied_then_allowed")]
+    #[test_case(Access::ReadOnly, &[], ""; "read_only")]
+    fn a_computer_runs_commands_only_as_the_owner_answers(
+        access: Access,
+        answers: &[Answer],
+        written: &str,
+    ) {
+        let work = TempDir::new().unwrap();
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let file = cwd.join("written");
+        let calls = vec![(SHELL, append(&file)), (SHELL, append(&file))];
+        let asked = turn(&cwd, access, calls, answers);
+        assert!(asked.iter().all(|tool| tool == SHELL));
+        assert_eq!(fs::read_to_string(file).unwrap_or_default(), written);
+    }
+
+    #[test_case(Access::Ask, &[Answer::Allow], true; "allowed")]
+    #[test_case(Access::Ask, &[Answer::Deny], false; "denied")]
+    #[test_case(Access::ReadOnly, &[], false; "read_only")]
+    fn a_computer_changes_files_only_as_the_owner_answers(
+        access: Access,
+        answers: &[Answer],
+        changed: bool,
+    ) {
+        let work = TempDir::new().unwrap();
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let file = cwd.join("written");
+        let write = json!({ "filePath": file, "content": SHELL });
+        let patch = json!({
+            "patchText": "*** Begin Patch\n*** Add File: patched\n+shell\n*** End Patch",
+        });
+        for (tool, input, file) in [(WRITE, write, file), (PATCH, patch, cwd.join("patched"))] {
+            let asked = turn(&cwd, access, vec![(tool, input)], answers);
+            assert_eq!(asked, vec![tool; answers.len()]);
+            assert_eq!(file.exists(), changed);
+        }
+    }
+
+    #[test]
+    fn a_computer_reads_another_checkout_only_as_the_owner_answers() {
+        let (main, linked) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let cwd = fs::canonicalize(main.path()).unwrap();
+        let other = fs::canonicalize(linked.path()).unwrap();
+        let record = cwd.join(".git/worktrees/linked");
+        fs::create_dir_all(&record).unwrap();
+        fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(record.join("gitdir"), other.join(".git").to_str().unwrap()).unwrap();
+        fs::write(record.join("commondir"), "../..").unwrap();
+        fs::write(other.join(".git"), format!("gitdir: {}", record.display())).unwrap();
+        fs::write(cwd.join("inside"), SHELL).unwrap();
+        fs::write(other.join("notes"), SHELL).unwrap();
+        let read = |file| (READ, json!({ "filePath": file }));
+        let calls = vec![read(cwd.join("inside")), read(other.join("notes"))];
+        assert_eq!(turn(&cwd, Access::Ask, calls, &[Answer::Deny]), [READ]);
     }
 }

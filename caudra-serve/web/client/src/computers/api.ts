@@ -28,7 +28,7 @@ export const COMPUTER_STATES = ["creating", "starting", "running", "paused", "st
 const stateSchema = z.enum(COMPUTER_STATES)
 export const TRANSFER_PHASES = ["preparing", "downloading", "reading", "unpacking", "starting"] as const
 /** How a create or a download under way goes: `progress.rs` in `caudra-computer`. */
-const progressSchema = z.object({
+export const progressSchema = z.object({
   phase: z.enum(TRANSFER_PHASES),
   done_bytes: z.number(),
   total_bytes: z.number().nullable(),
@@ -103,7 +103,7 @@ const lifecycleSchema = z.object({
   pending_clone: z.object({ clone: z.string(), name: z.string() }).nullish(),
 })
 
-const computerSchema = z.object({
+export const computerSchema = z.object({
   name: z.string(),
   id: z.string(),
   /** The catalog id or OCI reference it was created from. */

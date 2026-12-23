@@ -31,7 +31,7 @@ impl Computers {
         let job = ComputerId::generate();
         let supervisor = self.operation_lock(job, JOB_LOCK).await?;
         let computer = self
-            .launch_disposable(request, owner, Some(job.to_string()))
+            .launch_disposable(request, owner, Some(job.to_string()), None)
             .await?;
         let spec = ExecSpec {
             command,

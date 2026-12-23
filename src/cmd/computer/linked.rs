@@ -80,9 +80,10 @@ pub(super) fn run(action: ComputerAction, given: String) -> Result<ExitCode> {
     }
     if let ComputerAction::Update {
         names,
-        all: _,
+        stage_node: None,
         restart_followers,
         json,
+        ..
     } = action
     {
         let update = Update::new(names, restart_followers, json);
@@ -129,6 +130,7 @@ pub(super) fn run(action: ComputerAction, given: String) -> Result<ExitCode> {
         | ComputerAction::Move(_)
         | ComputerAction::Copy { .. }
         | ComputerAction::Admin { .. }
+        | ComputerAction::Sessions { .. }
         | ComputerAction::Update { .. } => {
             unreachable!()
         }
@@ -164,6 +166,11 @@ pub(super) fn run(action: ComputerAction, given: String) -> Result<ExitCode> {
         ComputerAction::Set { .. } => bail!(NO_SET),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The ID of computer `name` on linked machine `node`, which has to answer.
+pub(super) fn computer_id(state: StateDir, node: &str, name: &str) -> Result<ComputerId> {
+    Ok(target(computer_reach(state).as_ref(), node, name)?.id)
 }
 
 /// Computer `name` on linked machine `node`, as the user sees it.
@@ -211,6 +218,7 @@ fn request(action: &ComputerAction) -> Result<AgentRequest> {
         | ComputerAction::Move(_)
         | ComputerAction::Copy { .. }
         | ComputerAction::Admin { .. }
+        | ComputerAction::Sessions { .. }
         | ComputerAction::Update { .. } => {
             unreachable!()
         }

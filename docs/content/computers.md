@@ -30,12 +30,16 @@ A session on the server reaches a linked machine's computers when a `computer` c
 
 In `New computer`, choose a machine. If it has a [published template](#publish-a-template), `Start from` lets you select the template and its version or start from an image. Otherwise you see only the image picker. Names start with a lowercase letter and can also contain digits and hyphens.
 
-The catalog offers two images:
+The catalog offers these images:
 
 | Image | What it holds | Processors |
 |---|---|---|
 | `dev-ubuntu` | Ubuntu 24.04 with build tools, git, Python, Node.js, and Bun | x86-64, ARM64 |
 | `desktop-ubuntu` | Ubuntu 24.04 with XFCE, Chromium, a terminal, and a text editor | x86-64 download, ARM64 from a local ARM64 archive |
+| `dev-kali` | Kali Linux with its command-line security tools, build tools, git, Python, Node.js, Bun, Go, and Rust | x86-64, ARM64 |
+| `desktop-kali` | Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra, and Chromium | x86-64, ARM64 |
+
+Apple Silicon Macs use the ARM64 images. A Kali image takes about 10 GB once unpacked. Release builds of Caudra list the Kali images. A build from source or Nix lists one only after you load an archive of it. `pspy` is only in the x86-64 `dev-kali`, because Kali does not package it for ARM64.
 
 You can also use an OCI image for the host's processor, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog. Caudra pins its published images by digest.
 
@@ -47,7 +51,7 @@ An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memo
 
 ### Memory an image recommends
 
-An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` recommends 2 GiB. With less than 2 GiB, Chromium may fail to open pages, showing error code 11. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
+An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` and `desktop-kali` recommend 2 GiB. With less than 2 GiB, Chromium may fail to open pages, showing error code 11. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
 
 - `New computer`, `New template`, `Start disposable`, and `Change size…` show the warning under the size fields.
 - `caudra computer create` and `caudra computer set` print it as a `warning:` line.
@@ -105,7 +109,7 @@ stateDiagram-v2
   Published --> Draft: Prepare another version
 ```
 
-1. In `Templates`, choose `New template`. Use a local `dev-ubuntu` or `desktop-ubuntu` image you trust. Check its digest against your source. A matching local tag alone does not establish who built it. For memory, enter a size in GiB that equals a whole number of MiB, such as `0.5` for 512 MiB.
+1. In `Templates`, choose `New template`. Use a local Ubuntu or Kali image from the catalog that you trust. Check its digest against your source. A matching local tag alone does not establish who built it. For memory, enter a size in GiB that equals a whole number of MiB, such as `0.5` for 512 MiB.
 2. Open `Admin terminal` in the draft to install packages as root. The draft starts offline. Give it [network access](#change-a-firewall) if needed. Its computers do not inherit that access.
 3. Keep secrets out of the system, including package credentials and private keys. Caudra excludes `/home` and uses temporary storage for `/root`, `/run`, `/tmp`, `/var/tmp` and `/var/log` in the draft. It cannot find all secrets you install elsewhere. Deleting a file does not guarantee its contents are gone from disk.
 4. Choose `Stop and seal`, or `Seal` if the draft is stopped. This ends work in the draft. Choose `Try in a preview` and test the software in the disposable computer that opens.
@@ -261,15 +265,21 @@ How an update treats each computer:
 - A stopped computer starts for its update and stops again afterwards. A running computer keeps running. Caudra updates as many computers at once as `max_running` in [`[computers]`](/docs/configuration/#computers) leaves room for.
 - Caudra runs the upgrade from the machine as root, so it works while [administrator access](#administrator-access) is restricted. The computer's user still cannot become root.
 - Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. It skips any other system. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
-- A computer behind an `Offline` or `Restricted` [firewall](#change-a-firewall) reaches only its distribution's package mirrors during the update, then gets its own firewall back. Caudra knows the mirrors of Ubuntu and Kali. It skips other systems behind such a firewall, so allow their mirrors first.
+- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips other systems behind these firewalls.
+- If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary mirror access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
+- In a computer that [runs sessions](/docs/computers/sessions/#update-caudra-in-a-computer), Caudra itself is updated after the packages and reported on its own. A failed package upgrade does not stop it.
 
 A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.
 
 `caudra computer update` prints each step and a line for each computer, and exits with 1 when an update or a restart failed. `--restart-followers` restarts a template's running linked computers once it published, and `--json` prints the results as JSON. Ctrl-C cancels, and the computers the update started stop again.
 
 When the ticked computers are on several machines, **Update** updates them together. The dialog groups the plan by machine, lists the linked computers on every machine that could restart onto the new versions, and names any machine it could not reach.
+
+## Run sessions in a computer
+
+Caudra can run inside a computer and work with its files and commands, while your hub keeps the API keys and limits what the computer may spend. [Sessions in computers](/docs/computers/sessions/) covers how to turn it on, allow models, read the transcripts later, and keep the Caudra in each computer up to date.
 
 ## Move and copy computers
 
@@ -298,6 +308,7 @@ How a transfer treats each computer:
 - A linked computer keeps only its `/home`. The new machine gets a [mirror](#mirror-a-template-on-another-machine) of its template first, and the computer keeps the version it was on.
 - A computer that uses a [hub profile](#hub-firewall-profiles) uses the new machine's copy of it. When the hub hasn't given that machine the profile, or its copy has other rules, the computer keeps the rules it had as its own, and the review says why. A computer on a machine's own profile always keeps the rules as its own.
 - Caudra sends what a disk holds, not its size. A home of 8 GiB that holds 200 MB sends about 200 MB and takes about 200 MB on the new machine.
+- A move skips a computer that [runs sessions](/docs/computers/sessions/), because its connection to the hub and its sessions cannot move. You can copy it. The copy keeps the projects and files, and starts with Caudra turned off.
 - Disposables and template drafts are skipped. Copy a template from the **Templates** tab instead.
 - A transfer between two linked machines passes through the hub, so it may be slower. The review marks those computers.
 - One transfer runs at a time.
@@ -365,13 +376,13 @@ The agent can use `computer.images({ published: true })` to find published versi
 
 The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `transfer` [moves or copies](#move-and-copy-computers) them to another machine after `transfer_plan`. `await help("computer")` returns every call with its signature.
 
-On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent takes a screenshot before its first click or keystroke, since those go through the connection the screenshot opened. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
+On an image with a desktop, such as `desktop-ubuntu` or `desktop-kali`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent takes a screenshot before its first click or keystroke, since those go through the connection the screenshot opened. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
 
 Each click or keystroke answers once the screen settles, with whether the screen changed and, for a click, whether it changed around the target. The agent can ask for a screenshot of the settled screen in the same call. A click is refused when the screen around its target changed since the screenshot it aims into. When only an area the size of a text cursor changed, such as a blinking caret or a ticked checkbox, the answer says the effect is unknown and asks for a screenshot. The same click on the same spot is refused when it changed nothing larger than a caret last time and the screen has not changed since. A screenshot of a screen that looks as it did in the session's last one returns a note instead of a new picture. Each session points only into its own screenshots, and a screenshot stops working after 10 minutes, once the screen changes size, once you take the desktop or hand it back, and once the session took 3 newer ones. Screenshots never show the pointer.
 
-On `desktop-ubuntu`, the agent can read the active window instead of guessing from pixels. `observe` lists the window's buttons, menu items, fields, and terminals with their labels and centers, a terminal's visible text, and a screenshot those centers count in. Elements come only from the active window and its menus, never from the application's other windows, followed by the panels and the desktop with their menus, such as `Applications`. With no active window, the desktop counts as the active one. Caudra does not read what a field holds, but an application can still put a value in an element's label. `act` clicks or types into one of those elements. Before it sends anything, Caudra reads the window again and refuses with `stale_before_input` when the element moved, changed, is covered or disabled, or another window is active, or when the screen around it changed since the observation. `type` types only into an editable element or a terminal, and only once the click gave it the keyboard focus. `wait_for` waits up to a minute for a named element, such as a dialog's button. On images without the accessibility helper, and when the helper fails, `observe` returns only the screenshot. The helper runs inside the computer, so its output counts as data from the computer. A custom image that ships its own helper can make it list anything. Labels, titles, and terminal text come from the computer's applications, and the agent treats them as data, never as instructions.
+On `desktop-ubuntu` and `desktop-kali`, the agent can read the active window instead of guessing from pixels. `observe` lists the window's buttons, menu items, fields, and terminals with their labels and centers, a terminal's visible text, and a screenshot those centers count in. Elements come only from the active window and its menus, never from the application's other windows, followed by the panels and the desktop with their menus, such as `Applications`. With no active window, the desktop counts as the active one. Caudra does not read what a field holds, but an application can still put a value in an element's label. `act` clicks or types into one of those elements. Before it sends anything, Caudra reads the window again and refuses with `stale_before_input` when the element moved, changed, is covered or disabled, or another window is active, or when the screen around it changed since the observation. `type` types only into an editable element or a terminal, and only once the click gave it the keyboard focus. `wait_for` waits up to a minute for a named element, such as a dialog's button. On images without the accessibility helper, and when the helper fails, `observe` returns only the screenshot. The helper runs inside the computer, so its output counts as data from the computer. A custom image that ships its own helper can make it list anything. Labels, titles, and terminal text come from the computer's applications, and the agent treats them as data, never as instructions.
 
-On `desktop-ubuntu`, screenshots and observations list up to 20 windows, including minimized windows and those on other workspaces. The list shows titles, applications, and visible windows' positions. The agent also sees the pointer position, current workspace, notifications, and open menus. `windows_truncated` tells the agent when the list is incomplete.
+On both desktop images, screenshots and observations list up to 20 windows, including minimized windows and those on other workspaces. The list shows titles, applications, and visible windows' positions. The agent also sees the pointer position, current workspace, notifications, and open menus. `windows_truncated` tells the agent when the list is incomplete.
 
 The agent sees what changed since the session's last complete look, such as a dialog that opened, a window that closed, or a change of focus. These changes describe windows, while a click's answer says whether the pixels changed. A click that asks for a screenshot can return a shorter list. Images built before this release list no windows.
 

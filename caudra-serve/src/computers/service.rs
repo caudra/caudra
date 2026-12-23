@@ -25,6 +25,7 @@ use caudra_computer::desktop::Desktops;
 use caudra_computer::desktop::fake::FakeDesktops;
 #[cfg(debug_assertions)]
 use caudra_computer::fake::FakeBackend;
+use caudra_computer::microsandbox::node::{ArtifactError, RequiredBuild, release};
 use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
 use caudra_computer::progress::{Phase, Progress, Report};
 use caudra_computer::registry::{
@@ -42,7 +43,10 @@ use caudra_storage::computers::{
 };
 use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::SessionName;
-use serde::Serialize;
+#[cfg(debug_assertions)]
+use caudra_storage::version::CURRENT;
+use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{oneshot, watch};
@@ -90,6 +94,14 @@ const KERNEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How often the running computers are checked for one idle past `[computers] idle_stop_minutes`.
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
 const MILLIS_PER_MINUTE: u64 = 60 * 1000;
+const NODE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const NODE_DOWNLOAD_TIMED_OUT: &str = "The download of Caudra for Linux took longer than an hour.";
+#[cfg(debug_assertions)]
+const FAKE_NODE_REVISION: &str = "0000000000000000000000000000000000000000";
+#[cfg(debug_assertions)]
+const FAKE_NODE_ASSET: &str = "caudra-fake-linux.tar.gz";
+#[cfg(debug_assertions)]
+pub(crate) const FAKE_NODE_DIGEST: [u8; 32] = [5; 32];
 /// The most often a create or a kernel download under way moves the computers clock.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
@@ -151,7 +163,19 @@ pub(crate) struct ImageView {
     local_digest: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+/// The Linux build this machine's computers need for their Caudra nodes, and whether it is here.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct NodeBuilds {
+    #[serde(flatten)]
+    pub required: RequiredBuild,
+    /// The digests of the verified archives on this machine that hold it, newest first.
+    pub archives: Vec<[u8; 32]>,
+    /// What a consent downloads.
+    pub url: String,
+    pub download: Install,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Install {
     #[default]
@@ -282,6 +306,7 @@ pub(crate) struct ComputerService {
     listings: AtomicU64,
     seen: Mutex<Seen>,
     install: watch::Sender<Install>,
+    node_download: watch::Sender<Install>,
     failures: Mutex<BTreeMap<ComputerId, FailedCreate>>,
     desktops: Desktops,
     windows: Arc<WindowReads>,
@@ -336,6 +361,7 @@ impl ComputerService {
             listings: AtomicU64::default(),
             seen: Mutex::default(),
             install: watch::Sender::default(),
+            node_download: watch::Sender::default(),
             failures: Mutex::default(),
             windows: Arc::default(),
             streams: Streams::default(),
@@ -835,6 +861,109 @@ impl ComputerService {
             install: started,
             failed: self.failed(),
         })
+    }
+
+    pub(crate) async fn node_builds(&self) -> Result<NodeBuilds, ComputerRefusal> {
+        let (required, url) = self.required_node()?;
+        Ok(NodeBuilds {
+            required,
+            archives: self.computers().await?.node_builds().await?,
+            url,
+            download: self.node_download.borrow().clone(),
+        })
+    }
+
+    fn required_node(&self) -> Result<(RequiredBuild, String), ComputerRefusal> {
+        #[cfg(debug_assertions)]
+        if self.fake.is_some() {
+            let required = RequiredBuild {
+                version: CURRENT.to_owned(),
+                revision: FAKE_NODE_REVISION.to_owned(),
+                asset: FAKE_NODE_ASSET.to_owned(),
+            };
+            return Ok((required, FAKE_NODE_ASSET.to_owned()));
+        }
+        let refused = |error: ArtifactError| ComputerRefusal::Request {
+            status: StatusCode::CONFLICT,
+            message: error.to_string(),
+        };
+        Ok((
+            RequiredBuild::for_local_hub().map_err(refused)?,
+            release::download_url().map_err(refused)?,
+        ))
+    }
+
+    /// Starts downloading the build the user agreed to, unless it is here or downloading, in a
+    /// task a dropped request does not cancel. Each step moves the computers clock.
+    pub(crate) async fn download_node(self: &Arc<Self>) -> Result<NodeBuilds, ComputerRefusal> {
+        let builds = self.node_builds().await?;
+        let started = builds.archives.is_empty()
+            && self.node_download.send_if_modified(|download| {
+                let idle = !matches!(download, Install::Downloading { .. });
+                if idle {
+                    *download = Install::Downloading {
+                        progress: Progress::of(Phase::Downloading),
+                    };
+                }
+                idle
+            });
+        if started {
+            self.changes.computers();
+            let service = Arc::clone(self);
+            tokio::spawn(async move {
+                let telling = tell(
+                    service.node_download.subscribe(),
+                    service.changes.clone(),
+                    service.stop.clone(),
+                );
+                let done = tokio::select! {
+                    biased;
+                    done = time::timeout(NODE_DOWNLOAD_TIMEOUT, service.fetch_node()) => done,
+                    () = telling => return,
+                };
+                let error = match done {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(_) => Some(NODE_DOWNLOAD_TIMED_OUT.to_owned()),
+                };
+                if let Some(error) = &error {
+                    tracing::warn!(%error, "the computers' Caudra build did not download");
+                }
+                service.node_download.send_replace(match error {
+                    Some(error) => Install::Failed { error },
+                    None => Install::Idle,
+                });
+                service.changes.computers();
+            });
+        }
+        Ok(NodeBuilds {
+            download: self.node_download.borrow().clone(),
+            ..builds
+        })
+    }
+
+    async fn fetch_node(&self) -> Result<(), String> {
+        #[cfg(debug_assertions)]
+        if let Some(fake) = &self.fake {
+            time::sleep(FAKE_DOWNLOAD).await;
+            fake.backend.set_node_builds(vec![FAKE_NODE_DIGEST]);
+            return Ok(());
+        }
+        let report = |moved: Progress| {
+            self.node_download.send_modify(|download| {
+                if let Install::Downloading { progress } = download {
+                    *progress = moved;
+                }
+            });
+        };
+        let home = spawn_blocking(home::resolve)
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        release::download(home, &report)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// The catalog's listed images, each with whether a new computer can start from it. While

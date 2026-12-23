@@ -41,15 +41,18 @@ import {
   type SourceOption,
 } from "@/computers/launches"
 import { dropShortcut, keepShortcut, readShortcuts, SHORTCUT_GONE, SHORTCUT_NOT_KEPT, shortcutSaved, type LaunchShortcut } from "@/computers/shortcuts"
+import { DATA_MOVES, readyBuild, RUN_HERE, RUN_IN_DISPOSABLE_DETAIL } from "@/computers/sessions"
 import { sizeValue } from "@/computers/size"
 import { CURRENT, readyText, templatesOf } from "@/computers/templates"
+import { useNodeBuilds } from "@/headless/use-computer-node"
 import { useWatchTemplates } from "@/headless/use-computers"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
-import type { NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
+import { Checkbox } from "#web/components/ui/checkbox"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/components/ui/collapsible"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
@@ -62,6 +65,7 @@ import { RestrictAdminField } from "./admin-access"
 import { CANCEL, MachineSelect, NEW_COMPUTER } from "./create-dialog"
 import { LaunchNetwork, SaveShortcut, ShortcutPicker } from "./launch-network"
 import { MemoryNotice, sentence } from "./parts"
+import { BuildStatus } from "./sessions-section"
 import { ChoiceCards, KEEPS_STARTING, SizeFields, sizeOf, typedSize, type SizeDraft } from "./template-dialogs"
 
 const MINUTE_MS = 60_000
@@ -145,6 +149,19 @@ function ViewChoice({ view, choose, desktop, disabled }: { view: LaunchView; cho
   return <ChoiceCards label={OPEN} choices={choices} value={view} choose={choose} disabled={disabled} />
 }
 
+function RunCaudraField({ checked, change, disabled }: { checked: boolean; change: (checked: boolean) => void; disabled: boolean }) {
+  const id = useId()
+  return (
+    <label className="flex min-h-9 items-start gap-2 text-sm pointer-coarse:min-h-11">
+      <Checkbox className="mt-0.5" checked={checked} disabled={disabled} onCheckedChange={(next) => change(next === true)} aria-describedby={`${id}-hint`} data-testid="disposable-caudra" />
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="font-medium">{RUN_HERE}</span>
+        <span id={`${id}-hint`} className="text-xs text-muted-foreground">{RUN_IN_DISPOSABLE_DETAIL}{checked && ` ${DATA_MOVES}`}</span>
+      </span>
+    </label>
+  )
+}
+
 /** Starts a fresh disposable computer on one of `machines`: from a template version or an image, opening its desktop or a
  * terminal once ready or running one command until it exits, offline unless the person allows more, and deleted after the
  * chosen lifetime. */
@@ -156,6 +173,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const { sources, read } = useSources(node)
   const unavailable = useUnavailable(node)
   const launch = useApp((state) => state.launchComputer)
+  const launchWithCaudra = useApp((state) => state.launchWithCaudra)
   const openDesktop = useOpenComputerDesktop()
   const openTerminal = useOpenComputerTerminal()
   const newComputer = useNewComputer()
@@ -170,6 +188,11 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const [asked, setAsked] = useState<LaunchView>("desktop")
   const view = asked === "desktop" && !option?.desktop ? "terminal" : asked
   const [command, setCommand] = useState("")
+  const [asksCaudra, setAsksCaudra] = useState(false)
+  const offersCaudra = node === SELF_NODE && view !== "task"
+  const caudra = offersCaudra && asksCaudra
+  const builds = useNodeBuilds(node, caudra)
+  const archive = builds.builds && readyBuild(builds.builds, null)
   const [minutes, setMinutes] = useState<number>(DEFAULT_LIFETIME)
   const [typed, setTyped] = useState<SizeDraft | null>(null)
   const size = typed ?? (option ? typedSize(option.size) : null)
@@ -204,7 +227,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const admin = restricts && fromImage && restricted ? { admin: "restricted" as const } : {}
   const needsFirewall = !firewalls && chosenPolicy.mode !== "offline"
   const needsAdmin = read && !restricts && fromImage && restricted
-  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (consented || !widens(OFFLINE_POLICY, policy))
+  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (!caudra || archive !== null) && (consented || !widens(OFFLINE_POLICY, policy))
   const choose = (key: string) => {
     setPicked(node)
     setConsentedFor(null)
@@ -249,7 +272,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
     const action: LaunchAction = view === "task" ? { action: "run", request, command: commandArgv(command) } : { action: "start", ...request }
     setBusy(true)
     setFailure(null)
-    const answer = await launch(node, action)
+    const answer = caudra && archive ? await launchWithCaudra(request, archive) : await launch(node, action)
     setBusy(false)
     if (isComputerRefusal(answer)) {
       if (open.current) setFailure(answer)
@@ -300,6 +323,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
                     <Textarea id={`${id}-command`} value={command} disabled={busy} rows={2} autoCapitalize="none" spellCheck={false} aria-describedby={`${id}-command-hint`} onChange={(event) => setCommand(event.target.value)} className="min-h-11 font-mono" data-testid="disposable-command" />
                   </Field>
                 )}
+                {offersCaudra && <RunCaudraField checked={asksCaudra} change={setAsksCaudra} disabled={busy} />}
+                {caudra && <BuildStatus node={node} view={builds} />}
                 {needsFirewall ? (
                   <Notice tone="warning" action={<Button type="button" variant="outline" disabled={busy} onClick={() => setPolicy(OFFLINE_POLICY)}>Use Offline</Button>}>This machine has not confirmed support for the selected firewall.</Notice>
                 ) : <LaunchNetwork key={shortcut?.name ?? node} node={node} policy={policy} presets={presets} choose={setPolicy} consented={consented} consent={(given) => setConsentedFor(given ? review : null)} firewalls={firewalls} disabled={busy} />}

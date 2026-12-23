@@ -71,6 +71,15 @@ private class PrivateServer(
     var ticket: suspend () -> String = { """{"ticket":"once"}""" }
     val chat = PrivateChat(PrivateStart(target, access, models), choices, scope.backgroundScope, ::request, ::connect)
     val state get() = chat.state.value
+    val calls get() = state.turns.last().entries.filterIsInstance<ToolCall>()
+
+    fun rows() = state.turns.last().entries.map {
+        when (it) {
+            is Message -> "${it.role}: ${it.text}"
+            is ToolCall -> it.summary().run { "$tone: ${listOfNotNull(verb, target.ifEmpty { null }).joinToString(" ")}" }
+            is Compaction -> it.key
+        }
+    }
 
     private suspend fun request(method: String, path: String): String {
         requests += "$method $path"
@@ -149,9 +158,11 @@ class PrivateChatTest {
         first.push("""{"type":"thinking","text":"closer"}""")
         first.push("""{"type":"text","text":"partial"}""")
         first.push("""{"type":"usage","input":3,"output":2,"cost":null}""")
-        assertEquals(PrivateTurn("first", "partial", listOf("read"), thinking = "look closer"), server.state.turns.single())
+        val rows = listOf("Thought: look ", "Done: Read", "Thought: closer", "Agent: partial")
+        assertEquals(rows, server.rows())
         first.push(DONE)
         assertTrue(first.cancelled)
+        assertEquals(rows, server.rows())
         assertNull(server.state.turns.single().error)
         server.ask("failed").push("""{"type":"error","message":"refused"}""")
         assertEquals("refused", server.state.turns.last().error)
@@ -180,21 +191,83 @@ class PrivateChatTest {
         socket.push(session(chunk("agent_thought_chunk", "look", "m1:thought:0")))
         assertNull(server.state.prefill)
         socket.push(session(chunk("agent_message_chunk", "Reading", "m1")))
-        val call = JSONObject().put("sessionUpdate", "tool_call").put("toolCallId", "c").put("title", "a.kt")
-            .put("_meta", JSONObject().put("caudra", JSONObject().put("toolName", "file_read")))
-        repeat(2) { socket.push(session(call)) }
-        socket.push(session(JSONObject().put("sessionUpdate", "tool_call_update").put("toolCallId", "c").put("rawOutput", "x".repeat(1024 * 1024))))
+        socket.push(session(tool("c", "file_read", "a.kt")))
+        assertEquals("Running: Reading a.kt", server.rows().last())
+        socket.push(session(result("c", JSONObject("{\"ReadCode\":{\"path\":\"a.kt\",\"start_line\":7,\"lines\":[\"fun main()\"],\"total_lines\":9}}"))
+            .put("rawOutput", "x".repeat(1024 * 1024))))
         for (skipped in listOf("""{"type":"later","nested":[{}]}""", """{"type":"session","update":{"sessionUpdate":"later"}}""",
             """{"type":"event","notification":{"event":{"type":"batch_progress"}}}""")) socket.push(skipped)
         socket.push(session(chunk("agent_message_chunk", "Do", "m2")))
         socket.push(session(chunk("agent_message_chunk", "ne", "m2")))
-        assertEquals(PrivateTurn("question", "Reading\n\nDone", listOf("file_read"), thinking = "look"), server.state.turns.single())
+        assertEquals(listOf("Thought: look", "Agent: Reading", "Done: Read a.kt", "Agent: Done"), server.rows())
+        assertEquals(listOf("fun main()"), (server.calls.single().body as ToolBody.Read).text.lines)
         socket.push(ASK)
         socket.push("""{"type":"settled","id":"1"}""")
         assertTrue(server.state.permissions.isEmpty())
         socket.push(progress(5_000))
         server.chat.stop()
         assertNull(server.state.prefill)
+    }
+
+    private fun tool(id: String, name: String, title: String, input: JSONObject? = null) = JSONObject().put("sessionUpdate", "tool_call")
+        .put("toolCallId", id).put("title", title).put("status", "in_progress").put("rawInput", input)
+        .put("_meta", JSONObject().put("caudra", JSONObject().put("toolName", name)))
+
+    private fun result(id: String, output: JSONObject) = JSONObject().put("sessionUpdate", "tool_call_update").put("toolCallId", id)
+        .put("status", "completed").put("_meta", JSONObject().put("caudra", JSONObject().put("output", output)))
+
+    private fun event(event: JSONObject) =
+        JSONObject().put("type", "event").put("notification", JSONObject().put("sessionId", "incognito").put("event", event)).toString()
+
+    @Test fun aSilentRequestShowsItsWaitUntilOutputOrTheTurnsEnd() = runTest {
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
+        val socket = server.ask()
+        val waiting = event(JSONObject("""{"type":"request_wait","wait":{"provider":"Anthropic","model":"m","accepted":true,"elapsed_ms":3000,"slow_after_ms":30000}}"""))
+        socket.push(waiting)
+        assertEquals("Anthropic", (server.state.wait as RequestWait.Provider).name)
+        socket.push(session(chunk("agent_message_chunk", "Hi", "m1")))
+        assertNull(server.state.wait)
+        socket.push(waiting)
+        server.chat.stop()
+        assertNull(server.state.wait)
+    }
+
+    @Test fun callsShowLiveOutputNestedCallsAndStopWithTheTurn() = runTest {
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
+        val socket = server.ask()
+        socket.push(session(tool("s", "shell", "ls", JSONObject().put("command", "ls -la"))))
+        socket.push(event(JSONObject().put("type", "shellOutput").put("toolCallId", "s").put("tail", "one\ntwo").put("lines", 2)))
+        assertEquals("ls -la", server.calls.last().script)
+        assertEquals("one\ntwo", server.calls.last().output)
+        socket.push(session(tool("b", "batch", "2 calls")))
+        socket.push(event(JSONObject("{\"type\":\"batch_progress\",\"id\":\"b\",\"index\":0,\"entry\":{\"tool\":\"file_grep\",\"summary\":\"Hello\",\"status\":\"Running\"}}")))
+        fun nested() = (server.calls.last().body as ToolBody.Calls).calls.single()
+        assertEquals("file_grep" to ToolTone.Running, nested().name to nested().tone)
+        server.chat.stop()
+        assertTrue(server.state.turns.single().stopped)
+        assertEquals(listOf(ToolTone.Cancelled, ToolTone.Cancelled), server.calls.map { it.summary().tone })
+        assertEquals(ToolTone.Cancelled, nested().tone)
+    }
+
+    @Test fun outputsTheNodeCannotServeAgainShowTheirTextInstead() = runTest {
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
+        val socket = server.ask()
+        val deferred = JSONObject("{\"deferred\":true,\"bytes\":300000,\"handle\":\"h\"}")
+        socket.push(session(tool("s", "shell", "ls")))
+        socket.push(session(result("s", deferred).put("rawOutput", JSONObject("{\"stdout\":\"one\",\"stderr\":\"\",\"exitCode\":2}"))))
+        val shell = server.calls.single()
+        assertNull(shell.deferred)
+        assertEquals(listOf("one"), (shell.body as ToolBody.Shell).stdout.lines)
+        assertEquals(ToolTone.Warning, shell.summary().tone)
+        socket.push(session(tool("r", "file_read", "a.kt")))
+        socket.push(session(result("r", deferred).put("rawOutput", "text")))
+        assertEquals(listOf("text"), (server.calls.last().body as ToolBody.Text).text.lines)
+        val image = "A".repeat(5 * 1024 * 1024)
+        socket.push(session(tool("i", "view_image", "a.png")))
+        socket.push(session(result("i", JSONObject().put("Image", JSONObject().put("text", "[image: a.png]").put("source",
+            JSONObject().put("type", "base64").put("media_type", "image/png").put("data", image))))))
+        assertEquals(image, ((server.calls.last().body as ToolBody.Media).image as ToolImage.Inline).data)
+        assertTrue(server.state.running)
     }
 
     @Test fun stepsReturnTheMachinesOwnRecordOfFinishedTurns() = runTest {
@@ -206,7 +279,7 @@ class PrivateChatTest {
         assertEquals(PRIVATE_STEPS, body.getInt("version"))
         assertEquals(0, body.getJSONArray("items").length())
         first.push("""{"type":"done","answer":"final","items":$items}""")
-        assertEquals("final", server.state.turns.single().answer)
+        assertEquals(listOf("Agent: final"), server.rows())
         server.ask("failed").push("""{"type":"error","message":"refused"}""")
         val last = server.ask("last").sent.single()
         assertEquals(JSONArray(items).toString(), last.getJSONArray("items").toString())

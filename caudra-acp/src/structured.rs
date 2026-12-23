@@ -948,6 +948,7 @@ pub(crate) struct Stream {
     thinking: Option<(Instant, bool)>,
     injected_user: Option<String>,
     notices: LiveNotices,
+    whole_images: bool,
 }
 
 impl Stream {
@@ -959,6 +960,16 @@ impl Stream {
             thinking: None,
             injected_user: None,
             notices: LiveNotices::default(),
+            whole_images: false,
+        }
+    }
+
+    /// The stream of a chat nothing stores, whose client cannot read a deferred output back. Its
+    /// images go out whole: any other output also reaches the client as the call's raw text.
+    pub(crate) fn unstored(cwd: &Path) -> Self {
+        Self {
+            whole_images: true,
+            ..Self::new(cwd)
         }
     }
 
@@ -1138,10 +1149,13 @@ impl Stream {
                     .calls
                     .remove(&done.id)
                     .unwrap_or_else(|| (effect(registry, &done.tool, None), done.tool.to_string()));
-                fields.insert(
-                    OUTPUT.into(),
-                    self.payload(&done.id, bounded_output(&done.output), outbound),
-                );
+                let output = if self.whole_images && matches!(done.output, ToolOutput::Image { .. })
+                {
+                    serde_json::to_value(&done.output).map(|image| (image, None))
+                } else {
+                    bounded_output(&done.output)
+                };
+                fields.insert(OUTPUT.into(), self.payload(&done.id, output, outbound));
                 if let Some(snippets) = laid_out(None, Some(&done.output)) {
                     fields.insert(LAID_OUT.into(), snippets);
                 }

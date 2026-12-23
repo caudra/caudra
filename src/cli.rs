@@ -24,7 +24,7 @@ use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::computers::FirewallProfileId;
 use caudra_storage::id::{
-    AgentId, CommissionId, ComputerId, MailTokenId, SessionId, SubscriptionId,
+    AgentId, CommissionId, ComputerId, MailTokenId, NodeId, SessionId, SubscriptionId,
 };
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
@@ -66,6 +66,8 @@ const INVALID_COMMISSION_ID: &str = "a commission id looks like com_01m74j70wsee
 const DEFAULT_COMMISSION_LIMIT: u32 = 20;
 /// The subcommand group whose help leaves out the session flags, which it accepts and ignores.
 const COMPUTER_COMMAND: &str = "computer";
+const STAGE_NODE_CONFLICT: &str =
+    "Run --stage-node and --download-node on the machine that hosts the computers, without --node.";
 const COMPUTER_PATH_SEPARATOR: char = ':';
 const INVALID_FIREWALL_TARGET: &str = "Use ID:BOOT:REVISION from `computer firewall list`.";
 const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall list`.";
@@ -372,6 +374,21 @@ impl Cli {
     }
 
     pub fn validate(self) -> Result<Self, CliError> {
+        if matches!(
+            self.command,
+            Some(Command::Computer {
+                node: Some(_),
+                action: ComputerAction::Update {
+                    stage_node: Some(_),
+                    ..
+                } | ComputerAction::Update {
+                    download_node: true,
+                    ..
+                }
+            })
+        ) {
+            return Err(Self::command().error(ErrorKind::ArgumentConflict, STAGE_NODE_CONFLICT));
+        }
         if self.auto && self.yolo {
             return Err(
                 Self::command().error(ErrorKind::ArgumentConflict, PERMISSION_MODE_CONFLICT)
@@ -607,6 +624,8 @@ pub enum Command {
         /// links to every paired hub
         #[arg(long = "hub", value_name = "HUB")]
         hubs: Vec<String>,
+        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll the computer, connect to its node, install or restart Caudra in it, and have this machine download Caudra's own Linux build. Repeat for more computers")]
+        forwarding: Vec<(NodeId, ComputerId)>,
         /// What a hub lists this machine as when it links for the first
         /// time, the host name by default. A rename on the hub wins
         #[arg(long, value_name = "NAME")]
@@ -871,19 +890,66 @@ pub enum ComputerAction {
         #[arg(long)]
         fork: bool,
     },
-    /// Upgrade the packages of computers as root. Stopped computers start and stop again. A
+    /// Upgrade the packages of computers as root, and update Caudra in the computers that run its
+    /// sessions. A stopped computer starts for its packages and stops again. A
     /// linked computer is updated through its template, which publishes a new version
     Update {
         /// The computers to update
-        #[arg(required_unless_present = "all")]
+        #[arg(required_unless_present_any = ["all", "stage_node", "download_node"])]
         names: Vec<String>,
         /// Update every computer
         #[arg(long, conflicts_with = "names")]
         all: bool,
+        #[arg(
+            long,
+            value_name = "ARCHIVE",
+            requires = "sha256",
+            conflicts_with_all = ["names", "all", "restart_followers"],
+            help = "Verify and cache a matching Linux Caudra archive on this machine without starting a computer"
+        )]
+        stage_node: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with_all = ["names", "all", "restart_followers", "stage_node"],
+            help = "Download the Linux build of this Caudra version from its release, then verify and cache it on this machine without changing a computer"
+        )]
+        download_node: bool,
+        #[arg(
+            long,
+            requires = "stage_node",
+            value_name = "ID",
+            help = "Select this build for a computer enrolled with the local hub. Without --restart-node the computer must be stopped"
+        )]
+        for_computer: Option<ComputerId>,
+        #[arg(
+            long,
+            requires = "for_computer",
+            value_name = "REVISION",
+            help = "Repair and restart only the node on a running computer. Pass lifecycle.revision from caudra computer list --json"
+        )]
+        restart_node: Option<u64>,
+        #[arg(
+            long,
+            requires = "stage_node",
+            value_parser = parse_archive_digest,
+            help = "Trusted SHA-256 digest of the archive, in hexadecimal"
+        )]
+        sha256: Option<[u8; 32]>,
         /// After a template publishes a new version, restart its running linked computers
         #[arg(long)]
         restart_followers: bool,
         /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the sessions that ran inside a computer and that this machine keeps, or print one.
+    /// They stay readable while the computer is off, and by its ID after it is removed
+    Sessions {
+        /// The computer's name or ID
+        computer: String,
+        /// The session to print. Lists the sessions when left out
+        session: Option<SessionId>,
+        /// Print each session, or the whole transcript, as a line of JSON
         #[arg(long)]
         json: bool,
     },
@@ -1065,6 +1131,27 @@ pub struct FirewallProfileArgs {
     pub profile: FirewallProfileId,
     #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Profile revision from the same listing")]
     pub profile_revision: u64,
+}
+
+fn parse_forwarding(value: &str) -> Result<(NodeId, ComputerId), &'static str> {
+    const INVALID: &str = "expected a hub ID and a computer ID separated by a colon";
+    let (hub, computer) = value.split_once(':').ok_or(INVALID)?;
+    Ok((
+        hub.parse().map_err(|_| INVALID)?,
+        computer.parse().map_err(|_| INVALID)?,
+    ))
+}
+
+fn parse_archive_digest(value: &str) -> Result<[u8; 32], &'static str> {
+    const INVALID: &str = "expected a SHA-256 digest of 64 hexadecimal digits";
+    let mut digest = [0; 32];
+    if value.len() != digest.len() * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(INVALID);
+    }
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| INVALID)?;
+    }
+    Ok(digest)
 }
 
 fn parse_firewall_profile(value: &str) -> Result<FirewallProfileId, &'static str> {
@@ -2314,6 +2401,26 @@ pub enum SessionsAction {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum NodeAction {
+    /// Inside a computer that runs Caudra, ask its agent to work there. Your
+    /// hub picks the model and pays for it, within the limits you set
+    Ask {
+        /// What the agent should do
+        prompt: String,
+        /// A folder in the computer's workspace, the current one by default
+        #[arg(long, value_name = "DIR", conflicts_with = "session")]
+        directory: Option<PathBuf>,
+        /// Continue this session of the computer
+        #[arg(long, value_name = "ID")]
+        session: Option<SessionId>,
+        /// One of the models the computer may use, such as
+        /// anthropic/claude-opus-5-6
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Let the agent change files and run commands. Your hub asks you to
+        /// allow each call
+        #[arg(long)]
+        allow_changes: bool,
+    },
     /// Start the node at login under your OS user, in the current directory
     Install {
         /// Accept restarting the node without prompting
@@ -3268,6 +3375,8 @@ mod tests {
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
     const COMPUTER: &str = "web-test";
+    const NODE_ARCHIVE: &str = "node.tar.gz";
+    const NODE_SHA: &str = "abababababababababababababababababababababababababababababababab";
     const TEMPLATE_ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
     const COMPUTER_IMAGE: &str = "dev-ubuntu";
     const LINKED_NODE: &str = "4b1d-9c2e";
@@ -3472,13 +3581,28 @@ mod tests {
     }
 
     #[test]
+    fn computer_forwarding_requires_two_immutable_ids() {
+        const FLAG: &str = "--forward-computer";
+        let hub = NodeId::generate();
+        let id = ComputerId::generate();
+        let parse = |value: &str| Cli::try_parse_from(["caudra", "node", FLAG, value]);
+        let cli = parse(&format!("{hub}:{id}")).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::Node { forwarding, .. }) if forwarding == [(hub, id)])
+        );
+        assert!(parse(&format!("{id}:{hub}")).is_err());
+        assert!(parse(&format!("{hub}:*")).is_err());
+        assert!(parse(&format!("{hub}:{id}:extra")).is_err());
+    }
+
+    #[test]
     fn a_node_run_still_takes_its_flags_without_an_action() {
         let cli =
             Cli::try_parse_from(["caudra", "node", "--root", PROJECT_DIR, "--hub", HUB]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Node { action: None, roots, hubs, name: None, invitation_file: None })
-                if roots == [PathBuf::from(PROJECT_DIR)] && hubs == [HUB]
+            Some(Command::Node { action: None, roots, hubs, name: None, invitation_file: None, forwarding })
+                if roots == [PathBuf::from(PROJECT_DIR)] && hubs == [HUB] && forwarding.is_empty()
         ));
     }
 
@@ -3552,10 +3676,15 @@ mod tests {
     #[test_case(&["caudra", "computer", "copy", COMPUTER,"--to",LINKED_NODE,"--name","second","--fork"], ComputerAction::Copy { transfer:TransferArgs { names: vec![COMPUTER.into()], to: LINKED_NODE.into(), yes:false,json:false },name:Some("second".into()),fork:true } ; "transfer_copy")]
     #[test_case(&["caudra", "computer", "template","copy", COMPUTER,"--to",LINKED_NODE,"--yes","--fork","--json"], ComputerAction::Template {action:TemplateCommand::Copy { name:COMPUTER.into(),to:LINKED_NODE.into(),yes:true,fork:true },json:true} ; "transfer_template_fork")]
     #[test_case(&["caudra", "computer", "template", "mirrors", COMPUTER,"--remove", LINKED_NODE,"--yes"], ComputerAction::Template {action:TemplateCommand::Mirrors { name:COMPUTER.into(),remove:Some(LINKED_NODE.into()),yes:true },json:false} ; "transfer_stop_mirror")]
-    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, restart_followers: true, json: false } ; "update")]
-    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, restart_followers: false, json: true } ; "update_all")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, stage_node: None, download_node: false, for_computer: None, restart_node: None, sha256: None, restart_followers: true, json: false } ; "update")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, stage_node: None, download_node: false, for_computer: None, restart_node: None, sha256: None, restart_followers: false, json: true } ; "update_all")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), download_node: false, for_computer: None, restart_node: None, sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node")]
+    #[test_case(&["caudra", "computer", "update", "--download-node"], ComputerAction::Update { names: Vec::new(), all: false, stage_node: None, download_node: true, for_computer: None, restart_node: None, sha256: None, restart_followers: false, json: false } ; "download_node")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", TEMPLATE_ID], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), download_node: false, for_computer: Some(TEMPLATE_ID.parse().unwrap()), restart_node: None, sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node_for_a_computer")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", TEMPLATE_ID, "--restart-node", "4"], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), download_node: false, for_computer: Some(TEMPLATE_ID.parse().unwrap()), restart_node: Some(4), sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "restart_node_only")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--memory-mib", "8192", "--restart", "--dry-run"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: None, memory_mib: Some(8192), disk_gib: None, restart: true, next_start: false, dry_run: true } ; "set_with_a_restart")]
+    #[test_case(&["caudra", "computer", "sessions", COMPUTER, "--json"], ComputerAction::Sessions { computer: COMPUTER.to_owned(), session: None, json: true } ; "sessions")]
     #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
     #[test_case(&["caudra", "computer", "exec", COMPUTER, "--", "ls", "-la", "/"], ComputerAction::Exec { name: COMPUTER.to_owned(), command: vec!["ls".to_owned(), "-la".to_owned(), "/".to_owned()] } ; "exec")]
     #[test_case(&["caudra", "computer", "shell", COMPUTER], ComputerAction::Shell { name: COMPUTER.to_owned() } ; "shell")]
@@ -3607,6 +3736,16 @@ mod tests {
     }
 
     #[test_case(&["caudra", "computer", "exec", COMPUTER] ; "exec_without_a_command")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE] ; "stage_without_digest")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--restart-node", "4"] ; "restart_without_id")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--restart-node", "4"] ; "no_bulk_node_restart")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--for-computer", TEMPLATE_ID] ; "no_package_update_for_staging_target")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", COMPUTER] ; "stage_for_name")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", "abcd"] ; "stage_short_digest")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--all"] ; "stage_with_bulk_upgrade")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "stage_with_package_upgrade")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--download-node"] ; "download_with_package_upgrade")]
+    #[test_case(&["caudra", "computer", "update", "--download-node", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "download_with_staging")]
     #[test_case(&["caudra", "computer", "exec", COMPUTER, "ls"] ; "exec_without_the_separator")]
     #[test_case(&["caudra", "computer", "create", COMPUTER] ; "create_without_an_image")]
     #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--network", "private"] ; "unknown_network")]
@@ -3618,6 +3757,16 @@ mod tests {
     #[test_case(&["caudra", "computer", "template", "pin", COMPUTER, "--revision", "2", "--version", "1"] ; "pin_by_reusable_name")]
     fn bad_computer_commands_are_refused(args: &[&str]) {
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test_case(&["caudra", "computer", "--node", LINKED_NODE, "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "before_update")]
+    #[test_case(&["caudra", "computer", "update", "--node", LINKED_NODE, "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "after_update")]
+    #[test_case(&["caudra", "computer", "--node", LINKED_NODE, "update", "--download-node"] ; "download_on_a_linked_machine")]
+    fn staging_is_local_only(args: &[&str]) {
+        assert!(
+            Cli::parse_validated(args.iter().map(OsString::from))
+                .is_err_and(|error| error.to_string().contains(super::STAGE_NODE_CONFLICT))
+        );
     }
 
     #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE] ; "without_a_domain")]

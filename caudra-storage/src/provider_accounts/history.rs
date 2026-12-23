@@ -67,6 +67,11 @@ fn move_rows(
     for provider in providers {
         usage_buckets += merge_usage(transaction, (provider, provider), Some((from, to)), None)?;
     }
+    transaction.execute(
+        "UPDATE inference_attempts SET account = ?3 \
+         WHERE provider IN (SELECT value FROM json_each(?1)) AND account = ?2",
+        params![keys, from, to],
+    )?;
     let switched_from = transaction.execute(
         "UPDATE provider_account_switches SET from_provider_account = ?3 \
          WHERE provider IN (SELECT value FROM json_each(?1)) AND from_provider_account = ?2",

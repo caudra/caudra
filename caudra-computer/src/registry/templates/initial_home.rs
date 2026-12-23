@@ -178,6 +178,7 @@ impl Computers {
         let spec = FreshSpec {
             name: name.clone(),
             home: Some(name.clone()),
+            node: None,
             source: FreshSource::Capture(disk.capture),
             size: Size {
                 cpus: 1,

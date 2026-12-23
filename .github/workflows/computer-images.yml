@@ -6,11 +6,13 @@ on:
     paths:
       - "computer-images/**"
       - ".github/workflows/computer-images.yml"
+      - "scripts/computer_images.py"
   pull_request:
     branches: ["main"]
     paths:
       - "computer-images/**"
       - ".github/workflows/computer-images.yml"
+      - "scripts/computer_images.py"
   workflow_dispatch:
 
 concurrency:
@@ -26,6 +28,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.catalog.outputs.matrix }}
+      released: ${{ steps.catalog.outputs.released }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,14 +36,15 @@ jobs:
       - id: catalog
         run: |
           set -euo pipefail
-          matrix=$(jq -c '[.images[] | {
-            id, preview: (.preview == true),
-            platforms: ((.build_arch // .arch) | map("linux/" + .) | join(","))
+          matrix=$(jq -c '[.images[] | select(.release | not) | {
+            id, platforms: ((.build_arch // .arch) | map("linux/" + .) | join(","))
           }]' computer-images/catalog.json)
-          for id in $(jq -r '.[].id' <<<"$matrix"); do
+          released=$(jq -c '[.images[] | select(.release) | {id, arch: .arch[]}]' computer-images/catalog.json)
+          for id in $(jq -r '.images[].id' computer-images/catalog.json); do
             test -f "computer-images/$id/Dockerfile"
           done
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "released=$released" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.image.id }}
@@ -56,13 +60,11 @@ jobs:
         image: ${{ fromJson(needs.images.outputs.matrix) }}
     env:
       IMAGE: ghcr.io/caudra/computer-${{ matrix.image.id }}
-      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !matrix.image.preview }}
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Free disk space for the Kali images
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
       - name: Build and push
         env:
           GH_TOKEN: ${{ github.token }}
@@ -84,3 +86,22 @@ jobs:
             echo "\`$IMAGE@$digest\`: verify \`${{ matrix.image.platforms }}\` before updating digest, manifests, arch and size_bytes for \`${{ matrix.image.id }}\` in computer-images/catalog.json." >> "$GITHUB_STEP_SUMMARY"
             docker buildx imagetools inspect "$IMAGE@$digest" --raw | jq -r '.manifests[]? | "- \(.platform.os)/\(.platform.architecture): `\(.digest)`"' >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  # The release workflow publishes these. Here they only have to build.
+  released:
+    name: ${{ matrix.image.id }} (${{ matrix.image.arch }})
+    needs: images
+    runs-on: ${{ matrix.image.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJson(needs.images.outputs.released) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Free disk space for the image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+      - run: docker buildx create --use
+      - run: python3 scripts/computer_images.py build --image ${{ matrix.image.id }} --arch ${{ matrix.image.arch }}

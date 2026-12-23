@@ -6,15 +6,16 @@ import java.util.TreeMap
 import org.json.JSONObject
 
 private const val USER_CHUNK = "user_message_chunk"
-private const val AGENT_CHUNK = "agent_message_chunk"
-private const val THOUGHT_CHUNK = "agent_thought_chunk"
-private const val TOOL_CALL = "tool_call"
+internal const val AGENT_CHUNK = "agent_message_chunk"
+internal const val THOUGHT_CHUNK = "agent_thought_chunk"
+internal const val TOOL_CALL = "tool_call"
 private const val TOOL_CALL_UPDATE = "tool_call_update"
 private const val SESSION_INFO = "session_info_update"
 private const val PLAN = "plan"
 private const val TODO_LIST = "TodoList"
 private const val BATCH = "Batch"
 private const val SUCCESS = "Success"
+private const val CANCELLED = "cancelled"
 private val ANSWERS = setOf(AGENT_CHUNK, THOUGHT_CHUNK, TOOL_CALL)
 internal const val TOOL_KEY_PREFIX = "tool:"
 private const val DEFAULT_TOOL_TITLE = "Tool call"
@@ -171,8 +172,14 @@ private class Prompt(private var text: String = "", sent: List<SentFile>? = null
 
 private fun String.boundedOutput(): String = if (length <= OUTPUT_LIMIT) this else cut(this, OUTPUT_LIMIT - 2) + "\n…"
 
-private fun toolOutput(update: JSONObject): String? {
-    val output = update.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("output")
+private fun rawResult(update: JSONObject): JSONObject? = when (val raw = update.opt("rawOutput")) {
+    is String -> JSONObject().put("Plain", JSONObject().put("text", raw))
+    is JSONObject -> JSONObject().put("Shell", JSONObject().put("stdout", raw.opt("stdout")).put("stderr", raw.opt("stderr"))
+        .put("exit_code", raw.opt("exitCode")))
+    else -> null
+}
+
+private fun toolOutput(update: JSONObject, output: JSONObject?): String? {
     if (output?.optBoolean("deferred") == true) return DEFERRED_OUTPUT
     val body = output?.let { it.optJSONObject(it.keys().asSequence().firstOrNull() ?: return@let null) }
     val text = body?.text("model_text") ?: body?.text("text") ?: update.text("rawOutput")
@@ -200,7 +207,7 @@ private fun batchList(batch: JSONObject?): TodoProgress? {
     return null
 }
 
-internal class Transcript(private val page: String = "", private val now: () -> Long = ::monotonicMs) {
+internal class Transcript(private val page: String = "", private val stored: Boolean = true, private val now: () -> Long = ::monotonicMs) {
     private val entries = ArrayList<Entry>()
     private val positions = HashMap<String, Int>()
     private val prompts = HashMap<String, Prompt>()
@@ -276,6 +283,13 @@ internal class Transcript(private val page: String = "", private val now: () -> 
             prompts.remove(key)
             inline.remove(key)
             remove { it.key == key }
+        }
+    }
+
+    fun cancelOpenCalls() {
+        for ((position, entry) in entries.withIndex()) {
+            if (entry !is ToolCall || entry.status == ToolStatus.Done || entry.status == ToolStatus.Failed) continue
+            replace(position, entry.copy(status = ToolStatus.Failed, outcome = CANCELLED, stage = null, body = entry.body.cancelled()))
         }
     }
 
@@ -381,9 +395,10 @@ internal class Transcript(private val page: String = "", private val now: () -> 
         while (inline.values.sum() > MAX_INLINE_CHARS) {
             val key = inline.keys.first()
             inline.remove(key)
-            val prompt = prompts.getValue(key)
-            prompt.dropInline()
-            prompt.message(key)?.let { replace(positions.getValue(key), it) }
+            val position = positions.getValue(key)
+            val call = entries[position] as? ToolCall
+            if (call != null) replace(position, call.copy(body = (call.body as? ToolBody.Media)?.copy(image = null)))
+            else prompts.getValue(key).apply { dropInline() }.message(key)?.let { replace(position, it) }
         }
     }
 
@@ -407,11 +422,16 @@ internal class Transcript(private val page: String = "", private val now: () -> 
         val position = positions[key]
         val previous = position?.let { entries[it] } as? ToolCall
         val meta = update.optJSONObject("_meta")?.optJSONObject("caudra")
-        val restarted = previous != null && (previous.outcome == "cancelled" && update.text("sessionUpdate") == TOOL_CALL ||
+        val restarted = previous != null && (previous.outcome == CANCELLED && update.text("sessionUpdate") == TOOL_CALL ||
             meta?.opt("provenance") === JSONObject.NULL || meta?.opt("abandoned") === JSONObject.NULL || meta?.opt("outcome") === JSONObject.NULL)
         val existing = previous.takeUnless { restarted }
-        val structured = meta?.optJSONObject("output")
-        val output = toolOutput(update)
+        val sent = meta?.optJSONObject("output")
+        val structured = when {
+            stored || sent?.opt("deferred") != true -> sent
+            existing?.body is ToolBody.Calls || existing?.body is ToolBody.Snippet -> null
+            else -> rawResult(update)
+        }
+        val output = toolOutput(update, structured)
         val arguments = update.opt("rawInput") as? JSONObject
         val hints = meta?.optJSONObject("card")?.let(CardHints::parse) ?: previous?.hints
         val preview = meta?.optJSONObject("preview")
@@ -454,13 +474,16 @@ internal class Transcript(private val page: String = "", private val now: () -> 
             },
         )
         if (position == null) put(call) else replace(position, call)
+        val chars = ((call.body as? ToolBody.Media)?.image as? ToolImage.Inline)?.data?.length
+        if (chars == null) inline.remove(key) else inline[key] = chars
+        trimInline()
         if (call.status == ToolStatus.Done && structured?.has("Image") == true) {
             imageEcho = (call.body as? ToolBody.Media)?.image as? ToolImage.Stored
         }
         when {
             structured == null -> Unit
             structured.has(TODO_LIST) -> write(key, structured.optJSONArray(TODO_LIST)
-                ?.takeIf { call.status == ToolStatus.Done && call.outcome != "cancelled" && meta.text("provenance") != "abandoned" }
+                ?.takeIf { call.status == ToolStatus.Done && call.outcome != CANCELLED && meta?.text("provenance") != "abandoned" }
                 ?.let { TodoProgress.fromList(it) })
             structured.has(BATCH) -> {
                 batchWrites.remove(key)

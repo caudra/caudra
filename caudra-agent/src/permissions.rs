@@ -57,7 +57,8 @@ pub use policy::{
     PERMISSION_DENIED_PREFIX, PermissionPolicyError, PluginRuleStore, VerifiedLocalSourceLocator,
 };
 use policy::{
-    ConfiguredPolicy, SharedPermissionState, builtin_rules, configured_policy, shared_policy,
+    ConfiguredPolicy, SharedPermissionState, builtin_rules, configured_policy, project_read_rules,
+    shared_policy,
 };
 #[cfg(test)]
 use policy::{builtin_structured_rules, configured_selector, is_shell_tool};

@@ -38,6 +38,7 @@ pub(super) fn admit_kind(header: &OpenHeader) -> Result<(), LinkError> {
         ChannelKind::Library,
         ChannelKind::Projects,
         ChannelKind::Firewall,
+        ChannelKind::ComputerRevocations,
     ]
     .iter()
     .any(|kind| header.kind == kind.as_str())
@@ -75,6 +76,7 @@ impl LinkHub {
     ) {
         let mut channels = JoinSet::new();
         let mail_slots = Arc::new(Semaphore::new(MAX_MAIL_CHANNELS_PER_LINK));
+        let revocations = Arc::new(Semaphore::new(1));
         loop {
             let opened = tokio::select! {
                 opened = link.link.accept() => opened,
@@ -131,6 +133,19 @@ impl LinkHub {
                 ));
                 #[cfg(not(caudra_computers))]
                 let _ = responder.refuse(CloseCode::PolicyDenied);
+                continue;
+            }
+            if header.kind == ChannelKind::ComputerRevocations.as_str() {
+                if !mail_only
+                    && kind == NodeKind::Remote
+                    && header.controller == id
+                    && let Ok(host) = id.parse()
+                    && let Ok(slot) = Arc::clone(&revocations).try_acquire_owned()
+                {
+                    channels.spawn(Arc::clone(self).receive_revocations(host, responder, slot));
+                } else {
+                    let _ = responder.refuse(CloseCode::PolicyDenied);
+                }
                 continue;
             }
             if mail_only || kind != NodeKind::Local {

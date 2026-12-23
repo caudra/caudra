@@ -8,8 +8,8 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use caudra_computer::backend::{Cancel, Canceller};
 use caudra_computer::registry::{
-    Computers, FollowerRestart, RestartOutcome, UpdatePlan, UpdateProgress, UpdateReport,
-    UpdateResult,
+    Computers, FollowerRestart, NodeUpdateResult, RestartOutcome, UpdatePlan, UpdateProgress,
+    UpdateReport, UpdateResult,
 };
 use caudra_storage::computers::ReviewedFollower;
 use caudra_storage::id::ComputerId;
@@ -85,6 +85,7 @@ struct Job {
     /// The session whose agent started it, `None` for the user.
     by: Option<String>,
     items: Vec<Item>,
+    nodes: Vec<Option<NodeUpdateResult>>,
     canceller: Canceller,
     finished: Option<Instant>,
 }
@@ -143,6 +144,15 @@ impl Updates {
                 item.result = Some(result);
                 true
             }
+        }
+    }
+
+    fn node_updated(&self, id: u64, index: usize, result: NodeUpdateResult) {
+        if let Some(node) = lock(&self.jobs)
+            .get_mut(&id)
+            .and_then(|job| job.nodes.get_mut(index))
+        {
+            *node = Some(result);
         }
     }
 
@@ -275,6 +285,7 @@ pub(super) async fn start(
             id,
             Job {
                 items: vec![Item::default(); plan.targets.len()],
+                nodes: vec![None; plan.nodes.len()],
                 plan: plan.clone(),
                 by,
                 canceller,
@@ -336,6 +347,11 @@ async fn run(
         });
         service.updates.restarted(id, index, restarted);
     }
+    let report = |index, result: &NodeUpdateResult| {
+        service.updates.node_updated(id, index, result.clone());
+        Arc::clone(&service).relist();
+    };
+    computers.update_nodes(&plan.nodes, &report, &cancel).await;
     service.updates.finish(id);
     service.updates.prune();
     Arc::clone(&service).relist();
@@ -384,10 +400,15 @@ pub(super) async fn status(
     service: &Arc<ComputerService>,
     id: u64,
 ) -> Result<Value, ComputerRefusal> {
-    let (plan, items, finished) = {
+    let (plan, items, nodes, finished) = {
         let jobs = lock(&service.updates.jobs);
         let job = jobs.get(&id).ok_or_else(unknown_job)?;
-        (job.plan.clone(), job.items.clone(), job.finished.is_some())
+        (
+            job.plan.clone(),
+            job.items.clone(),
+            job.nodes.clone(),
+            job.finished.is_some(),
+        )
     };
     let computers = service.computers().await?;
     let mut views = Vec::with_capacity(items.len());
@@ -416,11 +437,18 @@ pub(super) async fn status(
             "followers": followers,
         }));
     }
+    let nodes: Vec<_> = plan
+        .nodes
+        .iter()
+        .zip(nodes)
+        .map(|(target, result)| json!({"target": target, "result": result}))
+        .collect();
     Ok(json!({
         "protocol": PROTOCOL,
         "job": id,
         "finished": finished,
         "items": views,
+        "nodes": nodes,
         "skipped": plan.skipped,
     }))
 }

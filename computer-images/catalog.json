@@ -33,9 +33,10 @@
       "title": "Kali desktop",
       "description": "Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra and Chromium, shared over VNC",
       "desktop": true,
-      "arch": ["amd64"],
+      "arch": ["amd64", "arm64"],
       "recommended_memory_mib": 2048,
-      "preview": true
+      "preview": true,
+      "release": "2026.12"
     },
     {
       "id": "dev-kali",
@@ -43,8 +44,9 @@
       "title": "Kali for security testing",
       "description": "Kali Linux with its command-line security tools, build tools, git, Python, Node.js, Bun, Go and Rust, and no desktop",
       "desktop": false,
-      "arch": ["amd64"],
-      "preview": true
+      "arch": ["amd64", "arm64"],
+      "preview": true,
+      "release": "2026.12"
     }
   ]
 }

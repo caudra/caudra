@@ -9,6 +9,7 @@ mod codrive;
 mod desktop;
 mod firewall;
 mod launches;
+pub(crate) mod nodes;
 mod observe;
 #[cfg(test)]
 mod parity;
@@ -81,8 +82,8 @@ pub use desktop::desktop_clipboard;
 pub(crate) use firewall::PATH as FIREWALLS_PATH;
 #[cfg(debug_assertions)]
 pub use observe::desktop_element_call;
-pub(crate) use service::ComputerService;
 use service::{ArchiveView, ImageView, RuntimeStatus};
+pub(crate) use service::{ComputerService, NodeBuilds};
 #[cfg(test)]
 pub(crate) use templates::{INITIAL_HOME_PATH, PATH as TEMPLATES_PATH};
 #[cfg(test)]
@@ -174,7 +175,7 @@ pub(crate) enum ComputerRefusal {
     Catalog(#[from] CatalogError),
     #[error("downloading the kernel needs the user's consent")]
     ConsentRequired,
-    #[error("only a signed-in browser may download the kernel, with the user's consent")]
+    #[error("only a signed-in device can do this")]
     DeviceOnly,
     #[error("the kernel is already downloading")]
     Installing,
@@ -659,6 +660,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
                 .layer(DefaultBodyLimit::max(templates::INITIAL_HOME_LIMIT)),
         )
         .route(launches::PATH, post(launches::apply))
+        .route(nodes::PATH, post(nodes::apply))
         .route(updates::PATH, post(updates::apply))
         .route(firewall::PATH, get(firewall::list).post(firewall::apply))
         .route(IMAGES_PATH, get(images))
@@ -1211,7 +1213,7 @@ mod tests {
     use caudra_computer::registry::TRANSFER_PROTOCOL;
     use caudra_computer::registry::transfer::{ExportTicket, ImportTicket};
     use caudra_computer::registry::{
-        MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UPDATE_DIRECT, update_command,
+        MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UNSUPPORTED_ACCOUNT, UPDATE_DIRECT, update_command,
     };
     use caudra_config::ComputersConfig;
     use caudra_storage::id::SessionId;
@@ -1231,6 +1233,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::relay::{Relay, RelayError};
+    use super::service::FAKE_NODE_DIGEST;
     use super::transfer::{EXPORTS, IMPORTS};
     use super::*;
     use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
@@ -1244,6 +1247,8 @@ mod tests {
         TERMINALS_PATH as OWN_TERMINALS_PATH,
     };
     use crate::test_server::{RAW_MODE, Reply, TestServer, self_path, terminal_hello};
+    use caudra_link::NodeId;
+    use caudra_storage::computers::ComputerStore;
 
     const NAME: &str = "dev";
     const OTHER_NAME: &str = "other";
@@ -2449,6 +2454,220 @@ mod tests {
             ComputerRefusal::Registry(error).status_and_reason(),
             (StatusCode::NOT_FOUND, REASON_IMAGE_UNAVAILABLE)
         );
+    }
+
+    #[test]
+    fn a_device_can_disable_only_the_registration_it_reviewed() {
+        const DIGEST: [u8; 32] = [9; 32];
+        let rig = Rig::start();
+        let vm = rig.sized(false);
+        let id = serde_json::from_value(vm["id"].clone()).unwrap();
+        let links = rig.server.server.links().unwrap();
+        let mut store = ComputerStore::open(&rig.server.state_dir).unwrap();
+        let reviewed = store.lifecycle(id).unwrap().unwrap();
+        nodes::register(&mut store, links, &reviewed, DIGEST).unwrap();
+        let node = store.node_enrollment(id).unwrap().unwrap();
+        let device = rig.server.device_token();
+        let disable = |enrollment| {
+            rig.send(Method::POST, nodes::PATH, &device, Some(json!({
+            "protocol": nodes::PROTOCOL, "action":"disable", "id":id, "enrollment":enrollment
+        })))
+        };
+        assert_eq!(disable(node.revision + 1).status, StatusCode::CONFLICT);
+        assert!(links.local_computer_reserved(&node).unwrap());
+        assert_eq!(disable(node.revision).status, StatusCode::OK);
+        assert!(!links.local_computer_reserved(&node).unwrap());
+        assert_eq!(store.node_enrollment(id).unwrap(), None);
+        assert!(links.reserve_local_computer(&node, reviewed.boot).is_err());
+        assert_eq!(rig.settled(NAME)["state"], STOPPED);
+    }
+
+    #[test]
+    fn only_a_device_downloads_the_build_computers_need() {
+        let rig = Rig::start();
+        let device = rig.server.device_token();
+        let builds = |download: bool| {
+            Some(json!({
+                "protocol": nodes::PROTOCOL, "action": "builds", "download": download,
+            }))
+        };
+        let view = |download| {
+            let reply = rig.send(Method::POST, nodes::PATH, &device, builds(download));
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            json_of(&reply)["view"].clone()
+        };
+
+        let refused = rig.as_secret(Method::POST, nodes::PATH, builds(true));
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        let before = view(false);
+        assert_eq!(before["archives"], json!([]));
+        assert_eq!(before["download"]["state"], "idle");
+        assert_eq!(view(true)["download"]["state"], "downloading");
+        let deadline = Instant::now() + WAIT;
+        while view(false)["archives"] == json!([]) && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        assert_eq!(view(false)["archives"], json!([FAKE_NODE_DIGEST]));
+    }
+
+    #[test]
+    fn an_update_job_also_updates_the_node_of_an_enrolled_computer() {
+        const DIGEST: [u8; 32] = [9; 32];
+        let rig = Rig::start();
+        let backend = rig.server.server.computers().fake_backend().unwrap();
+        backend.set_node_builds(vec![FAKE_NODE_DIGEST]);
+        backend.add_image(
+            IMAGE,
+            ImageInfo {
+                labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                ..ImageInfo::default()
+            },
+        );
+        let vm = rig.sized(false);
+        let id = serde_json::from_value(vm["id"].clone()).unwrap();
+        let mut store = ComputerStore::open(&rig.server.state_dir).unwrap();
+        let reviewed = store.lifecycle(id).unwrap().unwrap();
+        let links = rig.server.server.links().unwrap();
+        nodes::register(&mut store, links, &reviewed, DIGEST).unwrap();
+        let device = rig.server.device_token();
+        let chosen = || {
+            let status = json!({"protocol": nodes::PROTOCOL, "action": "status", "id": id});
+            json_of(&rig.send(Method::POST, nodes::PATH, &device, Some(status)))["archive_sha256"]
+                .clone()
+        };
+        assert_eq!(chosen(), json!(DIGEST));
+
+        let started = json_of(&update_request(&rig, json!({"action": "start"})));
+        assert_eq!(started["nodes"][0]["target"]["build"], "ready");
+        let ended = update_ended(&rig, &started["job"]);
+
+        assert_eq!(ended["finished"], true, "{ended}");
+        assert_eq!(ended["nodes"][0]["result"]["result"], "staged", "{ended}");
+        assert_eq!(chosen(), json!(FAKE_NODE_DIGEST));
+    }
+
+    #[test]
+    fn only_a_device_reviews_what_a_computer_may_spend() {
+        const DIGEST: [u8; 32] = [9; 32];
+        const DAILY: u64 = 1_000;
+        let rig = Rig::start();
+        let vm = rig.sized(false);
+        let id = serde_json::from_value(vm["id"].clone()).unwrap();
+        let links = rig.server.server.links().unwrap();
+        let mut store = ComputerStore::open(&rig.server.state_dir).unwrap();
+        let reviewed = store.lifecycle(id).unwrap().unwrap();
+        nodes::register(&mut store, links, &reviewed, DIGEST).unwrap();
+        let node = store.node_enrollment(id).unwrap().unwrap();
+        let ask = |request| {
+            Some(json!({ "protocol": nodes::PROTOCOL, "action": "funding", "request": request }))
+        };
+        let set = |model: &str, attempts: u32| {
+            let quota = json!({
+                "maximum": { "tokens": DAILY, "cost_micros": DAILY },
+                "attempts": attempts, "concurrent": 1,
+            });
+            ask(json!({
+                "action": "set",
+                "review": {
+                    "binding": {
+                        "hub": node.hub, "host": node.host, "computer": id,
+                        "revision": node.revision, "boot": reviewed.boot, "expires_at": null,
+                    },
+                    "guest": NodeId::generate(), "revision": 0,
+                },
+                "access": {
+                    "initiation": "guest", "retention": "hub",
+                    "models": [{ "model": model, "account": "work", "output_cap": 1 }],
+                    "daily": quota, "parent": quota,
+                },
+            }))
+        };
+        let inspect = ask(json!({
+            "action": "inspect", "host": node.host, "id": id, "enrollment": node.revision,
+        }));
+        let device = rig.server.device_token();
+        let send = |body| rig.send(Method::POST, nodes::PATH, &device, body);
+
+        let secret = rig.as_secret(Method::POST, nodes::PATH, inspect.clone());
+        assert_eq!(secret.status, StatusCode::FORBIDDEN, "{}", secret.body);
+        assert_eq!(json_of(&secret)[REASON_FIELD], REASON_DEVICE_ONLY);
+        let unpaired = send(inspect);
+        assert_eq!(unpaired.status, StatusCode::CONFLICT, "{}", unpaired.body);
+        for body in [set("missing/model", 0), set("missing/model", 1)] {
+            let refused = send(body);
+            assert_eq!(
+                refused.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}",
+                refused.body
+            );
+        }
+    }
+
+    #[test_case(IMAGE_USER, nodes::BUILD_MISSING; "missing_archive")]
+    #[test_case("root", UNSUPPORTED_ACCOUNT; "privileged_image")]
+    fn node_registration_checks_the_device_build_and_reviewed_computer_without_booting_it(
+        user: &str,
+        expected: &str,
+    ) {
+        let rig = Rig::start();
+        rig.server
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .add_image(
+                IMAGE,
+                ImageInfo {
+                    labels: BTreeMap::from([(USER_LABEL.to_owned(), user.to_owned())]),
+                    ..ImageInfo::default()
+                },
+            );
+        let vm = rig.sized(false);
+        let device = rig.server.device_token();
+        let status = json!({"protocol":nodes::PROTOCOL, "action":"status", "id":vm["id"]});
+        let send = |body| rig.send(Method::POST, nodes::PATH, &device, Some(body));
+        let mut enable = json!({
+            "protocol": nodes::PROTOCOL, "action":"enable", "name":NAME, "id":vm["id"],
+            "revision": vm["lifecycle"]["revision"], "boot":vm["lifecycle"]["boot"],
+            "archive_sha256": vec![0; 32]
+        });
+        assert_eq!(
+            rig.as_secret(Method::POST, nodes::PATH, Some(enable.clone()))
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        let refused = send(enable.clone());
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(json_of(&refused)["error"], expected);
+        enable["revision"] = STALE_REVISION.into();
+        assert_eq!(json_of(&send(enable.clone()))[REASON_FIELD], REASON_CHANGED);
+        enable["model_access"] = true.into();
+        assert_eq!(send(enable).status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_of(&send(status))["state"], "disabled");
+        let after = rig.settled(NAME);
+        assert_eq!(after["state"], STOPPED);
+        assert_eq!(after["lifecycle"], vm["lifecycle"]);
+    }
+
+    #[test]
+    fn a_disposable_with_caudra_starts_only_for_a_device_and_only_with_the_build() {
+        let rig = Rig::start();
+        let launch = json!({
+            "protocol": nodes::PROTOCOL, "action": "launch", "archive_sha256": vec![0; 32],
+            "request": {
+                "source": {"kind": "image", "image": CATALOG_ID, "digest": ""},
+                "size": {"cpus": 1, "memory_mib": 512, "disk_gib": 8}, "home_gib": 1, "minutes": 5
+            }
+        });
+        let secret = rig.as_secret(Method::POST, nodes::PATH, Some(launch.clone()));
+        assert_eq!(secret.status, StatusCode::FORBIDDEN);
+        let device = rig.server.device_token();
+        let refused = rig.send(Method::POST, nodes::PATH, &device, Some(launch));
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(json_of(&refused)["error"], nodes::BUILD_MISSING);
+        let listed = rig.send(Method::GET, COMPUTERS_PATH, &device, None);
+        assert_eq!(json_of(&listed), json!([]));
     }
 
     #[test]

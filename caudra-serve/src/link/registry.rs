@@ -3,11 +3,13 @@
 //! keeps its record, so it never links again. A removed node leaves only its
 //! id and when, so it is told so until a new invitation pairs it again.
 
+pub(super) mod computers;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 #[cfg(test)]
 use std::sync::OnceLock;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 
 use caudra_link::identity::Locator;
 use caudra_link::{CloseCode, LinkError, Management, PublicIdentity, PublicKey};
@@ -16,6 +18,7 @@ use caudra_storage::private_file::{PrivateFile, PrivateFileError, PrivateFileSna
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::computers::{ComputerPermit, ComputerTrust};
 use crate::access::Scope;
 
 /// v2 types each node's scopes and grants `mail` and `mail:wake`, which a
@@ -25,7 +28,8 @@ use crate::access::Scope;
 /// v5 names nodes by `node_` ids, which an older build would not match. v6
 /// may grant `mail:control`, which an older build would not read and no
 /// upgrade grants.
-pub(crate) const NODES_VERSION: u32 = 6;
+pub(crate) const NODES_VERSION: u32 = 9;
+const FIRST_COMPUTERS_VERSION: u32 = 7;
 const UNSCOPED_NODES_VERSION: u32 = 1;
 const PRE_MEMORY_NODES_VERSION: u32 = 2;
 const PRE_REMOVAL_NODES_VERSION: u32 = 3;
@@ -140,6 +144,8 @@ struct Registry {
     version: u32,
     nodes: Vec<NodeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    computers: Vec<ComputerTrust>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed: Vec<RemovedNode>,
 }
 
@@ -163,7 +169,7 @@ pub(crate) struct NodeRegistry {
     unsaved_revocations: Mutex<BTreeSet<String>>,
     /// Held by each write, so two writes of this process never meet at the
     /// file's lock, which refuses the second as busy.
-    writing: Mutex<()>,
+    writing: Mutex<Vec<Weak<ComputerPermit>>>,
     /// Runs before every read of the file, as a slow disk would stall it.
     #[cfg(test)]
     pub(super) stall: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -204,6 +210,13 @@ impl NodeRegistry {
         self.save_revocations(now_ms)?;
         let id = identity.node_id().to_string();
         self.update(|registry| {
+            if registry
+                .computers
+                .iter()
+                .any(|entry| entry.owns(identity.node_id()))
+            {
+                return Err(LinkError::Closed(CloseCode::PolicyDenied));
+            }
             if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
                 if removed.revoked_at.is_some() {
                     return Err(LinkError::Closed(CloseCode::Revoked));
@@ -372,6 +385,7 @@ impl NodeRegistry {
             if registry.nodes[index].revoked_at.is_some() {
                 return Ok(Removal::Revoked);
             }
+            registry.revoke_computers(id, now_ms);
             registry.nodes.remove(index);
             registry.removed.push(RemovedNode {
                 id: id.to_owned(),
@@ -425,7 +439,11 @@ impl NodeRegistry {
         if unsaved.is_empty() {
             return Ok(());
         }
-        self.update(|Registry { nodes, removed, .. }| {
+        self.update(|registry| {
+            for id in unsaved.iter() {
+                registry.revoke_computers(id, now_ms);
+            }
+            let Registry { nodes, removed, .. } = registry;
             for node in nodes.iter_mut().filter(|node| unsaved.contains(&node.id)) {
                 node.revoked_at.get_or_insert(now_ms);
                 node.management = Management::Operational;
@@ -448,11 +466,12 @@ impl NodeRegistry {
         &self,
         mut change: impl FnMut(&mut Registry) -> Result<T, LinkError>,
     ) -> Result<T, LinkError> {
-        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut routes = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             let snapshot = self.load()?;
             let mut registry = decode(snapshot.data.as_deref())?;
             let changed = change(&mut registry)?;
+            routes.retain(|route| route.upgrade().is_some_and(|route| route.retain(&registry)));
             match self
                 .file
                 .compare_exchange(&snapshot.revision, Some(&serde_json::to_vec(&registry)?))
@@ -484,6 +503,7 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
         return Ok(Registry {
             version: NODES_VERSION,
             nodes: Vec::new(),
+            computers: Vec::new(),
             removed: Vec::new(),
         });
     };
@@ -508,6 +528,10 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
     }
     stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     let registry: Registry = serde_json::from_value(stored).map_err(corrupt)?;
+    if version < FIRST_COMPUTERS_VERSION && !registry.computers.is_empty() {
+        return Err(corrupt(()));
+    }
+    registry.validate_computers(version)?;
     for node in &registry.nodes {
         node.identity.verify().map_err(corrupt)?;
     }
@@ -580,9 +604,17 @@ mod tests {
     use std::thread;
 
     use caudra_link::NodeIdentity;
+    #[cfg(caudra_computers)]
+    use caudra_storage::computer_history::Retention;
+    use caudra_storage::id::ComputerId;
+    #[cfg(caudra_computers)]
+    use caudra_storage::usage_ledger::inference::{Amounts, Quota};
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
+    use super::computers::ComputerBinding;
+    #[cfg(caudra_computers)]
+    use super::computers::funding::{Access, Initiation, Selection};
     use super::*;
 
     const PAIRED_AT: u64 = 1_000;
@@ -624,6 +656,9 @@ mod tests {
     ];
     /// The nodes.json version before `mail:control`, which loads unchanged.
     const PRE_CONTROL_NODES_VERSION: u32 = 5;
+    const BEFORE_COMPUTERS: u32 = 6;
+    #[cfg(caudra_computers)]
+    const BEFORE_FUNDING: u32 = 8;
 
     const NARROWED_NAMES: &[&str] = &["sessions", "mail"];
     const NARROWED: &[Scope] = &[Scope::Sessions, Scope::Mail];
@@ -643,6 +678,499 @@ mod tests {
 
     fn identity() -> PublicIdentity {
         NodeIdentity::generate().unwrap().public().clone()
+    }
+
+    fn binding(host: &PublicIdentity) -> ComputerBinding {
+        ComputerBinding {
+            hub: identity().node_id(),
+            host: host.node_id(),
+            computer: ComputerId::generate(),
+            revision: 1,
+            boot: 1,
+            expires_at: None,
+        }
+    }
+
+    #[cfg(caudra_computers)]
+    #[test]
+    fn remote_stage_preserves_the_guest_and_fences_old_confirmations() {
+        const FIRST: [u8; 32] = [3; 32];
+        const NEXT: [u8; 32] = [5; 32];
+        let (directory, registry) = registry();
+        let host = identity();
+        let guest = identity();
+        registry.trust(&host, PAIRED_AT, &Grant::default()).unwrap();
+        let mut vm = binding(&host);
+        let revision = vm.revision;
+        registry.reserve(&vm, Some(FIRST), PAIRED_AT).unwrap();
+        assert!(
+            registry
+                .check_remote_stage(&vm, revision, NEXT, false, LATER)
+                .is_err()
+        );
+        registry.confirm_remote(&vm, FIRST, LATER).unwrap();
+        let snapshot = registry.load().unwrap();
+        let mut stored: Value = serde_json::from_slice(snapshot.data.as_deref().unwrap()).unwrap();
+        stored[VERSION_FIELD] = Value::from(BEFORE_COMPUTERS);
+        assert!(decode(Some(&serde_json::to_vec(&stored).unwrap())).is_err());
+        stored[VERSION_FIELD] = Value::from(FIRST_COMPUTERS_VERSION);
+        registry
+            .file
+            .compare_exchange(
+                &snapshot.revision,
+                Some(&serde_json::to_vec(&stored).unwrap()),
+            )
+            .unwrap();
+        registry.activate_computer(&vm, LATER).unwrap();
+        registry.pair_computer(&vm, &guest, LATER).unwrap();
+        registry
+            .confirm_remote_stage(&vm, revision, NEXT, false, LATER)
+            .unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        reopened
+            .confirm_remote_stage(&vm, revision, NEXT, false, LATER)
+            .unwrap();
+        assert!(
+            reopened
+                .confirm_remote_stage(&vm, revision + 1, FIRST, true, LATER)
+                .is_err()
+        );
+        assert!(reopened.activate_computer(&vm, LATER).is_err());
+        assert!(
+            reopened
+                .confirm_remote_stage(&vm, revision, FIRST, false, LATER)
+                .is_err()
+        );
+        assert_eq!(
+            reopened.remote_computers(vm.hub, LATER).unwrap(),
+            [(vm.clone(), NEXT)]
+        );
+        let stopped = vm.clone();
+        vm.boot += 1;
+        reopened
+            .confirm_remote_stage(&vm, revision + 1, FIRST, true, LATER)
+            .unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        assert!(!reopened.activate_computer(&vm, LATER).unwrap());
+        assert!(
+            reopened
+                .confirm_remote_stage(&stopped, revision + 1, FIRST, false, LATER)
+                .is_err()
+        );
+        reopened
+            .confirm_remote_stage(&vm, revision + 1, FIRST, true, LATER)
+            .unwrap();
+        assert!(!reopened.activate_computer(&vm, LATER).unwrap());
+        assert!(
+            reopened
+                .confirm_remote_stage(&vm, revision, NEXT, false, LATER)
+                .is_err()
+        );
+        reopened.authorize_computer(&vm, &guest, LATER).unwrap();
+    }
+
+    #[cfg(caudra_computers)]
+    #[test_case(false; "lost_confirmation")]
+    #[test_case(true; "revoked_before_confirmation")]
+    fn remote_reservation_cannot_launch_before_confirmation(cancel: bool) {
+        const DIGEST: [u8; 32] = [8; 32];
+        const DIFFERENT: [u8; 32] = [4; 32];
+        let (directory, registry) = registry();
+        let host = identity();
+        registry.trust(&host, PAIRED_AT, &Grant::default()).unwrap();
+        let vm = binding(&host);
+        registry.reserve(&vm, Some(DIGEST), PAIRED_AT).unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        assert!(reopened.remote_computers(vm.hub, LATER).unwrap().is_empty());
+        assert!(reopened.activate_computer(&vm, LATER).is_err());
+        assert!(
+            reopened
+                .next_computer_boot(&vm, vm.boot + 1, LATER)
+                .is_err()
+        );
+        assert!(reopened.reserve(&vm, Some(DIFFERENT), LATER).is_err());
+        assert!(reopened.confirm_remote(&vm, DIFFERENT, LATER).is_err());
+        reopened.reserve(&vm, Some(DIGEST), LATER).unwrap();
+        let next = ComputerBinding {
+            boot: vm.boot + 1,
+            ..vm.clone()
+        };
+        reopened.reserve(&next, Some(DIGEST), LATER).unwrap();
+        assert!(reopened.reserve(&vm, Some(DIGEST), LATER).is_err());
+        assert!(reopened.confirm_remote(&vm, DIGEST, LATER).is_err());
+        let vm = next;
+        if cancel {
+            let keys = BTreeSet::from([(vm.computer, vm.revision)]);
+            reopened
+                .revoke_computer_bindings(vm.hub, vm.host, &keys, LATER)
+                .unwrap();
+            assert!(reopened.confirm_remote(&vm, DIGEST, LATER).is_err());
+            assert!(reopened.activate_computer(&vm, LATER).is_err());
+            assert_eq!(
+                reopened.revoked_computers(vm.hub, vm.host, &keys).unwrap(),
+                keys
+            );
+            assert!(
+                reopened
+                    .revoked_computers(vm.host, vm.hub, &keys)
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            reopened.confirm_remote(&vm, DIGEST, LATER).unwrap();
+            assert!(reopened.activate_computer(&vm, LATER).unwrap());
+            reopened.confirm_remote(&vm, DIGEST, LATER).unwrap();
+            assert_eq!(
+                reopened.remote_computers(vm.hub, LATER).unwrap(),
+                [(vm, DIGEST)]
+            );
+        }
+    }
+
+    #[cfg(caudra_computers)]
+    fn access() -> Access {
+        let quota = |tokens, attempts| Quota {
+            maximum: Amounts {
+                tokens,
+                cost_micros: tokens,
+            },
+            attempts,
+            concurrent: 1,
+        };
+        Access {
+            initiation: Initiation::Guest,
+            retention: Retention::Hub,
+            models: vec![Selection {
+                model: "fixture/model".to_owned(),
+                account: "work".to_owned(),
+                output_cap: 10,
+            }],
+            daily: quota(1_000, 20),
+            parent: quota(100, 5),
+        }
+    }
+
+    #[cfg(caudra_computers)]
+    fn paired_computer(registry: &NodeRegistry) -> (ComputerBinding, PublicIdentity) {
+        let guest = identity();
+        let mut vm = binding(&identity());
+        vm.hub = vm.host;
+        registry.enable_computer(&vm, PAIRED_AT).unwrap();
+        registry.pair_computer(&vm, &guest, PAIRED_AT).unwrap();
+        (vm, guest)
+    }
+
+    #[cfg(caudra_computers)]
+    #[test]
+    fn funding_follows_only_the_review_the_owner_saw() {
+        let (directory, registry) = registry();
+        let (vm, _) = paired_computer(&registry);
+        let inspect = |registry: &NodeRegistry| {
+            registry
+                .inspect_funding(vm.hub, vm.host, vm.computer, vm.revision)
+                .unwrap()
+        };
+        let first = inspect(&registry);
+        assert_eq!((first.review.revision, &first.access), (0, &None));
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        let funding = permit.funding();
+        let grant = |review, access| registry.set_funding(vm.hub, review, Some((&permit, access)));
+
+        let mut wrong_guest = first.review.clone();
+        wrong_guest.guest = identity().node_id();
+        let mut wrong_boot = first.review.clone();
+        wrong_boot.binding.boot += 1;
+        for review in [&wrong_guest, &wrong_boot] {
+            assert!(grant(review, access()).is_err());
+            assert!(registry.set_funding(vm.hub, review, None).is_err());
+        }
+        assert!(
+            registry
+                .set_funding(identity().node_id(), &first.review, None)
+                .is_err()
+        );
+        assert!(!funding.has_changed().unwrap());
+
+        let granted = grant(&first.review, access()).unwrap();
+        assert_eq!(granted.access, Some(access()));
+        assert_eq!(*funding.borrow(), granted.review.revision);
+        let repeated = grant(&first.review, access()).unwrap();
+        assert_eq!(repeated.review.revision, granted.review.revision);
+        let mut wider = access();
+        wider.daily.attempts += 1;
+        assert!(grant(&first.review, wider).is_err());
+
+        let disabled = registry.set_funding(vm.hub, &granted.review, None).unwrap();
+        assert_eq!(disabled.access, None);
+        assert_eq!(*funding.borrow(), disabled.review.revision);
+        let restored = grant(&disabled.review, access()).unwrap();
+        assert!(registry.set_funding(vm.hub, &granted.review, None).is_err());
+        assert!(grant(&first.review, access()).is_err());
+
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        let saved = inspect(&reopened);
+        assert_eq!(saved.review.revision, restored.review.revision);
+        assert_eq!(saved.access, Some(access()));
+    }
+
+    #[cfg(caudra_computers)]
+    #[test]
+    fn a_stopped_computer_can_lose_its_funding_but_not_gain_it() {
+        let (_directory, registry) = registry();
+        let (vm, _) = paired_computer(&registry);
+        let inspect = || registry.inspect_funding(vm.hub, vm.host, vm.computer, vm.revision);
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        let review = inspect().unwrap().review;
+        let granted = registry
+            .set_funding(vm.hub, &review, Some((&permit, access())))
+            .unwrap();
+        registry.stop_computer(&vm).unwrap();
+
+        let disabled = registry.set_funding(vm.hub, &granted.review, None).unwrap();
+        assert_eq!(disabled.access, None);
+        assert!(
+            registry
+                .set_funding(vm.hub, &disabled.review, Some((&permit, access())))
+                .is_err()
+        );
+
+        let revoked = BTreeSet::from([(vm.computer, vm.revision)]);
+        registry
+            .revoke_computer_bindings(vm.hub, vm.host, &revoked, LATER)
+            .unwrap();
+        assert!(inspect().is_err());
+        let next = ComputerBinding {
+            revision: vm.revision + 1,
+            ..vm.clone()
+        };
+        registry.enable_computer(&next, LATER).unwrap();
+        registry.pair_computer(&next, &identity(), LATER).unwrap();
+        let view = registry
+            .inspect_funding(next.hub, next.host, next.computer, next.revision)
+            .unwrap();
+        assert_eq!((view.review.revision, view.access), (0, None));
+    }
+
+    #[cfg(caudra_computers)]
+    #[test_case(|a| a.models.clear() ; "no_model")]
+    #[test_case(|a| a.models.push(a.models[0].clone()) ; "repeated_model")]
+    #[test_case(|a| a.models[0].model = "model".to_owned() ; "model_without_a_provider")]
+    #[test_case(|a| a.models[0].account.clear() ; "no_account")]
+    #[test_case(|a| a.models[0].output_cap = 0 ; "no_output_limit")]
+    #[test_case(|a| a.models[0].output_cap = 101 ; "output_past_the_turn")]
+    #[test_case(|a| a.retention = Retention::Incognito ; "incognito")]
+    #[test_case(|a| a.parent.maximum.cost_micros = 0 ; "no_cost_limit")]
+    #[test_case(|a| a.parent.maximum.tokens = a.daily.maximum.tokens + 1 ; "turn_past_the_day")]
+    #[test_case(|a| a.daily.concurrent = a.daily.attempts + 1 ; "more_at_once_than_in_all")]
+    #[test_case(|a| a.daily.maximum.cost_micros = u64::MAX ; "unbounded_cost")]
+    fn unusable_funding_is_neither_granted_nor_read(spoil: fn(&mut Access)) {
+        let (_directory, registry) = registry();
+        let (vm, _) = paired_computer(&registry);
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        let review = registry
+            .inspect_funding(vm.hub, vm.host, vm.computer, vm.revision)
+            .unwrap()
+            .review;
+        let mut spoiled = access();
+        spoil(&mut spoiled);
+        assert!(
+            registry
+                .set_funding(vm.hub, &review, Some((&permit, spoiled.clone())))
+                .is_err()
+        );
+
+        registry
+            .set_funding(vm.hub, &review, Some((&permit, access())))
+            .unwrap();
+        let mut stored: Value =
+            serde_json::from_slice(registry.load().unwrap().data.as_deref().unwrap()).unwrap();
+        stored["computers"][0]["funding"]["access"] = serde_json::to_value(spoiled).unwrap();
+        assert!(decode(Some(&serde_json::to_vec(&stored).unwrap())).is_err());
+    }
+
+    #[cfg(caudra_computers)]
+    #[test]
+    fn an_older_registry_funds_no_computer() {
+        let (_directory, registry) = registry();
+        let (vm, guest) = paired_computer(&registry);
+        let inspect = || registry.inspect_funding(vm.hub, vm.host, vm.computer, vm.revision);
+        let stored = || -> Value {
+            serde_json::from_slice(registry.load().unwrap().data.as_deref().unwrap()).unwrap()
+        };
+        let mut older = stored();
+        older[VERSION_FIELD] = Value::from(BEFORE_FUNDING);
+        registry
+            .file
+            .compare_exchange(
+                &registry.load().unwrap().revision,
+                Some(&serde_json::to_vec(&older).unwrap()),
+            )
+            .unwrap();
+
+        registry.authorize_computer(&vm, &guest, LATER).unwrap();
+        let review = inspect().unwrap().review;
+        assert_eq!(review.revision, 0);
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        registry
+            .set_funding(vm.hub, &review, Some((&permit, access())))
+            .unwrap();
+
+        let mut funded = stored();
+        assert_eq!(funded[VERSION_FIELD], Value::from(NODES_VERSION));
+        funded[VERSION_FIELD] = Value::from(BEFORE_FUNDING);
+        assert!(decode(Some(&serde_json::to_vec(&funded).unwrap())).is_err());
+    }
+
+    #[test_case(true; "local")]
+    #[test_case(false; "remote")]
+    fn computer_keys_are_never_ordinary_node_credentials(local: bool) {
+        let (directory, registry) = registry();
+        let host = identity();
+        let guest = identity();
+        let ordinary = identity();
+        let mut vm = binding(&host);
+        if local {
+            vm.hub = vm.host;
+        } else {
+            registry.trust(&host, PAIRED_AT, &Grant::default()).unwrap();
+        }
+        registry
+            .trust(&ordinary, PAIRED_AT, &Grant::default())
+            .unwrap();
+        registry.enable_computer(&vm, PAIRED_AT).unwrap();
+        for peer in [&ordinary, &host] {
+            assert!(registry.pair_computer(&vm, peer, LATER).is_err());
+        }
+        registry.pair_computer(&vm, &guest, LATER).unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        reopened.authorize_computer(&vm, &guest, LATER).unwrap();
+        assert!(reopened.authorize(&guest, LATER).is_err());
+        assert!(reopened.trust(&guest, LATER, &Grant::default()).is_err());
+        assert!(reopened.pair_computer(&vm, &identity(), LATER).is_err());
+        assert!(reopened.authorize_computer(&vm, &ordinary, LATER).is_err());
+        let mut other = vm.clone();
+        other.computer = ComputerId::generate();
+        assert!(reopened.authorize_computer(&other, &guest, LATER).is_err());
+        reopened.stop_computer(&vm).unwrap();
+        assert!(reopened.authorize_computer(&vm, &guest, LATER).is_err());
+        let next = reopened
+            .next_computer_boot(&vm, vm.boot + 1, LATER)
+            .unwrap();
+        reopened.authorize_computer(&next, &guest, LATER).unwrap();
+        assert!(reopened.authorize_computer(&vm, &guest, LATER).is_err());
+        assert!(reopened.stop_computer(&vm).is_err());
+        let revoked = BTreeSet::from([(vm.computer, vm.revision)]);
+        assert!(
+            reopened
+                .revoke_computer_bindings(vm.hub, ordinary.node_id(), &revoked, LATER)
+                .unwrap()
+                .is_empty()
+        );
+        reopened.authorize_computer(&next, &guest, LATER).unwrap();
+        let mut batch = revoked.clone();
+        if !local {
+            batch.insert((vm.computer, vm.revision + 1));
+        }
+        assert_eq!(
+            reopened
+                .revoke_computer_bindings(vm.hub, vm.host, &batch, LATER)
+                .unwrap(),
+            revoked
+        );
+        assert!(reopened.authorize_computer(&next, &guest, LATER).is_err());
+        assert!(reopened.enable_computer(&vm, LATER).is_err());
+        vm.revision += 1;
+        reopened.enable_computer(&vm, LATER).unwrap();
+        assert!(reopened.pair_computer(&vm, &guest, LATER).is_err());
+        let next_guest = identity();
+        reopened.pair_computer(&vm, &next_guest, LATER).unwrap();
+        reopened
+            .revoke_computer_bindings(vm.hub, vm.host, &revoked, LATER)
+            .unwrap();
+        reopened
+            .authorize_computer(&vm, &next_guest, LATER)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_local_enrollment_cannot_pair_after_removal() {
+        let (_dir, registry) = registry();
+        let mut vm = binding(&identity());
+        vm.hub = vm.host;
+        let revoked = BTreeSet::from([(vm.computer, vm.revision)]);
+        assert_eq!(
+            registry
+                .revoke_computer_bindings(vm.hub, vm.host, &revoked, LATER)
+                .unwrap(),
+            revoked
+        );
+        assert!(registry.reserve_computer(&vm, LATER).is_err());
+        vm.revision += 1;
+        registry.reserve_computer(&vm, LATER).unwrap();
+        assert!(registry.pair_computer(&vm, &identity(), LATER).is_err());
+        registry.next_computer_boot(&vm, vm.boot, LATER).unwrap();
+        registry.stop_computer(&vm).unwrap();
+        assert!(registry.next_computer_boot(&vm, vm.boot, LATER).is_err());
+    }
+
+    #[test_case("expiry")]
+    #[test_case("revocation")]
+    #[test_case("removal")]
+    #[test_case("scope")]
+    fn host_or_deadline_fences_a_computer(event: &str) {
+        let (_directory, registry) = registry();
+        let host = identity();
+        let guest = identity();
+        let mut vm = binding(&host);
+        if event == "expiry" {
+            vm.expires_at = Some(LATER);
+        }
+        let id = registry
+            .trust(&host, PAIRED_AT, &Grant::default())
+            .unwrap()
+            .id;
+        registry.enable_computer(&vm, PAIRED_AT).unwrap();
+        registry.pair_computer(&vm, &guest, PAIRED_AT).unwrap();
+        let permit = registry.computer_permit(vm.clone(), PAIRED_AT).unwrap();
+        permit.check(PAIRED_AT).unwrap();
+        match event {
+            "scope" => {
+                registry.change(&id, None, Some(&BTreeSet::new())).unwrap();
+            }
+            "revocation" => {
+                registry.revoke(&id, LATER).unwrap();
+            }
+            "removal" => {
+                registry.remove(&id, LATER).unwrap();
+                registry.taken_back(&id).unwrap();
+                registry.trust(&host, LATER, &Grant::default()).unwrap();
+            }
+            _ => (),
+        }
+        assert!(permit.check(LATER).is_err());
+        assert!(registry.authorize_computer(&vm, &guest, LATER).is_err());
+        assert!(
+            registry
+                .next_computer_boot(&vm, vm.boot + 1, LATER)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn replacing_an_invitation_fences_a_redemption_already_in_flight() {
+        let (_directory, registry) = registry();
+        let mut vm = binding(&identity());
+        vm.host = vm.hub;
+        registry.enable_computer(&vm, PAIRED_AT).unwrap();
+        let first = registry.computer_permit(vm.clone(), PAIRED_AT).unwrap();
+        let replacement = registry.computer_permit(vm.clone(), PAIRED_AT).unwrap();
+        assert!(registry.commit_guest(&first, &identity(), LATER).is_err());
+        registry
+            .commit_guest(&replacement, &identity(), LATER)
+            .unwrap();
+        replacement.check(LATER).unwrap();
+        registry.stop_computer(&vm).unwrap();
+        assert!(replacement.check(LATER).is_err());
     }
 
     #[test]
@@ -946,6 +1474,7 @@ mod tests {
     #[test_case(UNSCOPED_NODES_VERSION, V1_SCOPES, PAIRED ; "a_v1_node_keeps_its_mail_and_drops_its_tui_grant")]
     #[test_case(PRE_MEMORY_NODES_VERSION, V2_SCOPES, PAIRED ; "a_v2_node_gains_memory")]
     #[test_case(PRE_CONTROL_NODES_VERSION, V5_SCOPES, PAIRED ; "a_v5_node_gains_no_mail_control")]
+    #[test_case(BEFORE_COMPUTERS, NARROWED_NAMES, NARROWED ; "a_v6_node_gains_no_computer_binding")]
     #[test_case(PRE_MEMORY_NODES_VERSION, NARROWED_NAMES, NARROWED ; "a_narrowed_v2_node_keeps_its_scopes")]
     #[test_case(PRE_MEMORY_NODES_VERSION, &[], &[] ; "a_v2_node_granted_nothing_gains_nothing")]
     #[test_case(PRE_REMOVAL_NODES_VERSION, NARROWED_NAMES, NARROWED ; "a_v3_node_keeps_its_scopes")]

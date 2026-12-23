@@ -462,6 +462,15 @@ internal fun ToolBody?.progress(event: JSONObject, path: List<Int>, depth: Int =
     }
 }
 
+internal fun ToolBody?.cancelled(): ToolBody? = when (this) {
+    is ToolBody.Calls -> copy(calls = calls.map(::cancelled))
+    is ToolBody.Snippet -> copy(calls = calls.map(::cancelled))
+    else -> this
+}
+
+private fun cancelled(call: NestedCall) =
+    if (call.tone.active) call.copy(tone = ToolTone.Cancelled, body = call.body.cancelled()) else call
+
 private fun nestedTone(status: String?, body: ToolBody?): ToolTone = when (status) {
     "Drafting" -> ToolTone.Drafting
     "AwaitingApproval" -> ToolTone.Approval

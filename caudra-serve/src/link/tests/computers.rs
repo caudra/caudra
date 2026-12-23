@@ -26,8 +26,11 @@ use caudra_computer::fake::CannedExec;
 use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
 use caudra_config::LinkService;
 use caudra_config::computers::ComputersConfig;
+use caudra_link::NodeIdentity;
 use caudra_link::control::ProcessKind;
-use caudra_storage::id::{ComputerId, SessionId};
+use caudra_storage::StateDir;
+use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
+use caudra_storage::id::{ComputerId, NodeId, SessionId};
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
@@ -38,7 +41,8 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    ID_FIELD, Linked, NEVER_ECHOED, POLL, StatusStream, TICKET_FIELD, TestNode, WAIT, echoes,
+    ID_FIELD, LinkStore, Linked, NEVER_ECHOED, POLL, StatusStream, TICKET_FIELD, TestNode, WAIT,
+    echoes, eventually, link_hub,
 };
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
@@ -51,14 +55,17 @@ use crate::computers::{
     TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
-use crate::link::{LiveNodePolicy, NodePolicy, SESSION_HEADER};
+use crate::link::dial::when_unlocked;
+use crate::link::now_ms;
+use crate::link::registry::computers::ComputerBinding;
+use crate::link::{LinkHub, LiveNodePolicy, NodePolicy, SESSION_HEADER};
 use crate::node::{Caller, SELF_NODE};
 use crate::roots::Roots;
 use crate::routes::NODE_OFFLINE;
 use crate::terminal::{
     TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
 };
-use crate::test_server::{Reply, self_path};
+use crate::test_server::{Reply, TestServer, private_dir, self_path};
 
 const NAME: &str = "dev";
 const TEMPLATE_BASE: &str = "desktop-ubuntu";
@@ -90,6 +97,9 @@ const CREATING: &str = "creating";
 const DESKTOP_STREAM_PROTOCOL: u64 = 6;
 const TERMINAL_ID_PLACEHOLDER: &str = "{id}";
 const NEVER_HELLO: &str = "the desktop never said hello";
+const NEVER_ACKED: &str = "the hub did not acknowledge the removed computer";
+pub(in crate::link) const ARCHIVE: [u8; 32] = [7; 32];
+pub(in crate::link) const REPLACEMENT: [u8; 32] = [9; 32];
 const MORE_CPUS: u32 = 16;
 const REASON_FIELD: &str = "reason";
 const REASON_CHANGED: &str = "changed";
@@ -154,6 +164,124 @@ pub(super) fn computing_node() -> (TestNode, Arc<ComputerService>) {
 
 fn of(path: &str) -> String {
     path.replace(NAME_PLACEHOLDER, NAME)
+}
+
+fn removed_computer(
+    links: &LinkHub,
+    state: &StateDir,
+    host: NodeId,
+) -> (ComputerBinding, NodeIdentity, ComputerStore) {
+    let registry = &links.pairing.registry;
+    let hub = links.own_id();
+    let mut store = ComputerStore::open(state).unwrap();
+    let computer = ComputerId::generate();
+    let now = now_ms();
+    store
+        .insert(&ComputerRecord {
+            id: computer,
+            name: NAME.into(),
+            backend: "fake".into(),
+            image_ref: IMAGE.into(),
+            image_digest: None,
+            project: None,
+            created_by: "user".into(),
+            created_ms: now,
+            used_ms: now,
+            desktop_port: None,
+            settings: "{}".into(),
+        })
+        .unwrap();
+    let lifecycle = store.lifecycle(computer).unwrap().unwrap();
+    let binding = ComputerBinding {
+        hub,
+        host,
+        computer,
+        revision: lifecycle.revision + 1,
+        boot: lifecycle.boot,
+        expires_at: None,
+    };
+    registry.enable_computer(&binding, now).unwrap();
+    let enrolled = store
+        .enroll_node(&lifecycle, hub, host, ARCHIVE, now)
+        .unwrap();
+    let guest = NodeIdentity::generate().unwrap();
+    registry
+        .pair_computer(&binding, guest.public(), now)
+        .unwrap();
+    assert!(store.remove_if(NAME, computer).unwrap());
+    assert_eq!(
+        store.pending_node_revocations(hub, host, now).unwrap(),
+        [enrolled]
+    );
+    registry
+        .authorize_computer(&binding, guest.public(), now)
+        .unwrap();
+    (binding, guest, store)
+}
+
+#[test]
+fn local_hub_reconciles_removals_at_startup_without_opening_a_vm() {
+    let temp = private_dir();
+    let links = link_hub(&temp.path().canonicalize().unwrap());
+    let here = links.own_id();
+    let (binding, guest, mut store) = removed_computer(&links, &links.store, here);
+    drop(links);
+    let restarted = TestServer::start_claimed_in(temp, Default::default());
+    eventually(NEVER_ACKED, || {
+        store
+            .pending_node_revocations(here, here, now_ms())
+            .unwrap()
+            .is_empty()
+    });
+    let registry = &restarted.server.links().unwrap().pairing.registry;
+    assert!(
+        registry
+            .authorize_computer(&binding, guest.public(), now_ms())
+            .is_err()
+    );
+    assert!(registry.enable_computer(&binding, now_ms()).is_err());
+}
+
+#[test_case(false; "removed_offline")]
+#[test_case(true; "ack_lost")]
+fn host_replays_removals_to_its_hub_on_reconnect(lost_ack: bool) {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start_with(TestNode::local(Arc::default()).with_store());
+    let links = rig.hub.server.links().unwrap();
+    let registry = &links.pairing.registry;
+    let hub = links.own_id();
+    let host = node.identity.public().node_id();
+    node.lose(open);
+    rig.until_online(&id, false);
+    let state = StateDir::from_path(node.root().to_owned());
+    let (binding, guest, mut store) = removed_computer(links, &state, host);
+    if lost_ack {
+        registry
+            .revoke_computer_bindings(
+                hub,
+                host,
+                &[(binding.computer, binding.revision)].into(),
+                now_ms(),
+            )
+            .unwrap();
+    }
+    let reconnected = node.reconnect(&rig.hub).unwrap();
+    eventually(NEVER_ACKED, || {
+        store
+            .pending_node_revocations(hub, host, now_ms())
+            .unwrap()
+            .is_empty()
+    });
+    assert!(
+        registry
+            .authorize_computer(&binding, guest.public(), now_ms())
+            .is_err()
+    );
+    node.lose(reconnected);
 }
 
 pub(super) fn json_of(reply: &Reply) -> Value {
@@ -720,6 +848,197 @@ fn transfer_an_unsettled_handoff_waits_aside_until_settled_or_abandoned() {
         fenced["lifecycle"]["transferring_to"], SELF_NODE,
         "{source}"
     );
+}
+
+#[test]
+fn remote_enrollment_requires_consent_and_revokes_while_offline() {
+    const PATH: &str = "/computers/_node";
+    let (linked, service) = computing();
+    let made = created(&linked);
+    let computer: ComputerId = serde_json::from_value(made[ID_FIELD].clone()).unwrap();
+    let hub = linked.rig.hub.server.links().unwrap().own_id();
+    let host = linked.node.identity.public().node_id();
+    let stop = linked.path(&of(STOP_PATH));
+    let start = linked.path(&of(START_PATH));
+    let Linked {
+        rig,
+        mut node,
+        open,
+        id,
+    } = linked;
+    let state = StateDir::from_path(node.root().to_owned());
+    let store = ComputerStore::open(&state).unwrap();
+    let remote = |request: Value| json!({"protocol":1, "action":"remote", "request":request});
+    let call = |request| rig.send(Method::POST, &self_path(PATH), Some(remote(request)));
+    let inspect = json!({"action":"review", "host":host, "id":computer, "name":NAME, "archive_sha256":ARCHIVE});
+    let status = || {
+        json_of(&call(
+            json!({"action":"status", "host":host, "id":computer}),
+        ))
+    };
+    let policy = LiveNodePolicy::from(NodePolicy {
+        roots: Arc::new(Roots::new(&[node.root().to_owned()]).unwrap()),
+        services: LinkService::ALL.into(),
+        max_permission_mode: PermissionMode::Ask,
+        allow_new_sessions: false,
+    });
+    node.live_policy = Some(policy.clone());
+    let reconnect = |node: &mut TestNode, open, grants| {
+        node.lose(open);
+        rig.until_online(&id, false);
+        node.store = Some(Arc::new(
+            LinkStore::open(node.root())
+                .unwrap()
+                .with_computer_forwarding(grants),
+        ));
+        let open = when_unlocked(|| node.reconnect(&rig.hub)).unwrap();
+        rig.until_online(&id, true);
+        open
+    };
+    let open = reconnect(
+        &mut node,
+        open,
+        vec![
+            (NodeId::generate(), computer),
+            (hub, ComputerId::generate()),
+        ],
+    );
+    assert!(!call(inspect.clone()).status.is_success());
+    let open = reconnect(&mut node, open, vec![(hub, computer)]);
+    let builds = json!({"protocol":1, "action":"builds", "host":host, "download":false});
+    service
+        .fake_backend()
+        .unwrap()
+        .set_node_builds(vec![ARCHIVE]);
+    let builds = rig.send(Method::POST, &self_path(PATH), Some(builds));
+    assert_eq!(builds.status, StatusCode::OK, "{}", builds.body);
+    assert_eq!(json_of(&builds)["view"]["archives"], json!([ARCHIVE]));
+    let mut missing = inspect.clone();
+    missing["archive_sha256"] = json!(vec![0; 32]);
+    assert!(!call(missing).status.is_success());
+    let reply = call(inspect.clone());
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let review = json_of(&reply)["review"].clone();
+    let enable = |review: &Value| call(json!({"action":"enable", "review":review}));
+    let mut stale = review.clone();
+    stale["target"]["binding"]["boot"] = json!(u64::MAX);
+    assert!(!enable(&stale).status.is_success());
+    assert_eq!(status()[STATE_FIELD], "disabled");
+    assert!(store.node_enrollment(computer).unwrap().is_none());
+    let open = reconnect(&mut node, open, vec![(hub, computer)]);
+    assert!(!enable(&review).status.is_success());
+    let review = json_of(&call(inspect.clone()))["review"].clone();
+    let reply = enable(&review);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let binding = store.node_enrollment(computer).unwrap().unwrap();
+    assert_eq!(binding.hub, hub);
+    assert_eq!(binding.host, host);
+    assert_eq!(binding.archive_sha256, ARCHIVE);
+    assert_eq!(json_of(&reply), json_of(&enable(&review)));
+    let registered = |digest: [u8; 32]| {
+        let mut registered = json_of(&reply);
+        registered["archive_sha256"] = json!(digest);
+        registered
+    };
+    assert_eq!(status(), registered(ARCHIVE));
+    let stage = |revision, digest| {
+        call(
+            json!({"action":"stage", "host":host, "id":computer, "name":NAME,
+            "archive_sha256":digest, "expected":{"enrollment":binding.revision,
+            "boot":made["lifecycle"]["boot"], "revision":revision}}),
+        )
+    };
+    let revision = || store.lifecycle(computer).unwrap().unwrap().revision;
+    assert!(!stage(revision(), REPLACEMENT).status.is_success());
+    assert_eq!(rig.send(Method::POST, &stop, None).status, StatusCode::OK);
+    let before = revision();
+    assert!(!stage(before + 1, REPLACEMENT).status.is_success());
+    assert!(!stage(before, [0; 32]).status.is_success());
+    assert_eq!(store.node_enrollment(computer).unwrap().unwrap(), binding);
+    let staged = stage(before, REPLACEMENT);
+    assert_eq!(staged.status, StatusCode::OK, "{}", staged.body);
+    assert_eq!(json_of(&staged)[STATE_FIELD], "staged");
+    assert_eq!(json_of(&stage(before, REPLACEMENT)), json_of(&staged));
+    assert!(!stage(before, ARCHIVE).status.is_success());
+    assert_eq!(revision(), before + 1);
+    let binding = ComputerNode {
+        archive_sha256: REPLACEMENT,
+        ..binding
+    };
+    assert_eq!(store.node_enrollment(computer).unwrap().unwrap(), binding);
+    assert_eq!(status(), registered(REPLACEMENT));
+    let mut inspect = inspect;
+    inspect["archive_sha256"] = json!(REPLACEMENT);
+    assert!(call(inspect.clone()).status.is_success());
+    let restart = |boot, revision, digest| {
+        call(
+            json!({"action":"restart", "host":host, "id":computer, "name":NAME,
+        "archive_sha256":digest, "expected":{"enrollment":binding.revision, "boot":boot, "revision":revision}}),
+        )
+    };
+    let stopped = store.lifecycle(computer).unwrap().unwrap();
+    assert!(
+        !restart(stopped.boot, revision(), ARCHIVE)
+            .status
+            .is_success()
+    );
+    let started = rig.send(Method::POST, &start, None);
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let current = store.lifecycle(computer).unwrap().unwrap();
+    assert!(current.boot > stopped.boot);
+    assert!(
+        !restart(stopped.boot, current.revision, ARCHIVE)
+            .status
+            .is_success()
+    );
+    assert!(
+        !restart(current.boot, current.revision, [0; 32])
+            .status
+            .is_success()
+    );
+    let verified = restart(current.boot, current.revision, ARCHIVE);
+    assert_eq!(verified.status, StatusCode::OK, "{}", verified.body);
+    assert_eq!(json_of(&verified)[STATE_FIELD], "installation_verified");
+    assert_eq!(
+        json_of(&verified),
+        json_of(&restart(current.boot, current.revision, ARCHIVE))
+    );
+    assert!(
+        !restart(current.boot, current.revision, REPLACEMENT)
+            .status
+            .is_success()
+    );
+    assert_eq!(revision(), current.revision + 1);
+    let binding = store
+        .node_for_boot(computer, current.boot, now_ms())
+        .unwrap()
+        .unwrap();
+    assert!(binding.restart_verified);
+    assert_eq!(binding.archive_sha256, ARCHIVE);
+    policy.set_paused(true).unwrap();
+    assert!(
+        !restart(current.boot, revision(), REPLACEMENT)
+            .status
+            .is_success()
+    );
+    assert!(!call(inspect).status.is_success());
+    assert!(!stage(revision(), ARCHIVE).status.is_success());
+    node.lose(open);
+    rig.until_online(&id, false);
+    assert_eq!(status()[STATE_FIELD], "disconnected");
+    let disable = |revision| {
+        call(json!({"action":"disable", "host":host, "id":computer, "enrollment":revision}))
+    };
+    assert!(!disable(binding.revision + 1).status.is_success());
+    assert_eq!(disable(binding.revision).status, StatusCode::OK);
+    assert_eq!(status()[STATE_FIELD], "disabled");
+    assert_eq!(store.node_enrollment(computer).unwrap(), Some(binding));
+    node.store = Some(Arc::new(LinkStore::open(node.root()).unwrap()));
+    let reconnected = when_unlocked(|| node.reconnect(&rig.hub)).unwrap();
+    eventually(NEVER_ACKED, || {
+        store.node_enrollment(computer).unwrap().is_none()
+    });
+    node.lose(reconnected);
 }
 
 #[test]

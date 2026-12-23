@@ -61,6 +61,14 @@ Below the chart, `Breakdown` lists models, providers, provider accounts, purpose
 - `Cache warming` matches the [block in `/usage`](/docs/token-economy/#cache-warming).
 - Quotas stay on `Providers`, which the page links to.
 
+### Computers
+
+`Computers` lists what [sessions in computers](/docs/computers/sessions/) spent on this machine's models. It appears once a computer spent something and no filter is set. The totals above it count the same spend.
+
+- `Billed` and `Covered` split the cost as everywhere on the page.
+- `Cost unknown` is the most that requests may have cost when their real cost is not known, such as a request that was cut off. It counts toward the computer's limits and never toward billed spend.
+- On `/usage`, a row names the machine that paid when several did. A computer you removed shows as `Deleted computer`.
+
 ### Merge old names
 
 A breakdown row recorded under a name its node no longer has shows `Merge into…`. Such a name can be a provider, a provider account, or a model endpoint from before a rename.

@@ -8,13 +8,13 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use caudra_storage::version::Release;
+use caudra_storage::version::{Release, asset_url, expected_digest};
 use http::header::CONTENT_LENGTH;
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
 
-use super::{HASH_BUFFER_BYTES, UpdateError, asset_url, expected_digest, open_asset};
+use super::{HASH_BUFFER_BYTES, UpdateError, open_asset};
 use crate::progress::{BAR_CHARS, BAR_REFRESH};
 
 #[cfg(not(windows))]
@@ -44,8 +44,8 @@ pub(super) fn download(
     target: &str,
 ) -> Result<Archive, UpdateError> {
     let name = format!("caudra-{}-{target}.zip", release.tag);
-    let expected = expected_digest(checksums, &name)?;
-    fetch(&asset_url(release, &name), &name, &expected)
+    let expected = expected_digest(checksums, &name).map_err(UpdateError::Integrity)?;
+    fetch(&asset_url(&release.tag, &name), &name, &expected)
 }
 
 /// `Ok(None)` leaves the download to the installer: this platform publishes
@@ -59,8 +59,8 @@ pub(super) fn download(
     let Some(name) = archive_name(OS, ARCH, &release.tag) else {
         return Ok(None);
     };
-    let expected = expected_digest(checksums, &name)?;
-    match fetch(&asset_url(release, &name), &name, &expected) {
+    let expected = expected_digest(checksums, &name).map_err(UpdateError::Integrity)?;
+    match fetch(&asset_url(&release.tag, &name), &name, &expected) {
         Ok(archive) => Ok(Some(archive)),
         Err(error @ UpdateError::Download(_)) => {
             eprintln!("warning: {error}; the installer will download it");

@@ -21,14 +21,15 @@ pub use handshake::{
     Mode, Session,
 };
 pub use identity::{NodeId, NodeIdentity, PublicIdentity, PublicKey};
-pub use invitation::Invitation;
+pub use invitation::{ComputerInvitation, Invitation};
 pub use link::{
     Acting, ChannelKind, ChannelPolicy, Driver, Link, LinkOptions, MAX_DATA_STREAMS, MAX_STREAMS,
     Negotiated, OpenHeader, Responder,
 };
 pub use secure::REKEY_BYTES;
 pub use trust::{
-    AddressKind, Enrollment, HubAddress, HubPin, HubPins, HubTrust, Management, TrustState,
+    AddressKind, ComputerHub, Enrollment, HubAddress, HubPin, HubPins, HubTrust, Management,
+    TrustState,
 };
 
 pub const WIRE_VERSION: u16 = 12;
