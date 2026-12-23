@@ -83,8 +83,7 @@ use crate::commands::{CommandCatalog, Invocation};
 use crate::compose::Composing;
 use crate::dispatch::ext_response;
 use crate::errors::{
-    AUTH_REQUIRED_DETAILS, STOP_FAILED_KIND, agent_failure, auth_required, invalid_params,
-    invalid_target, session_ended,
+    STOP_FAILED_KIND, agent_failure, invalid_params, invalid_target, session_ended, sign_in_refused,
 };
 use crate::goal_state::GoalWatch;
 use crate::methods::SessionSettings;
@@ -1801,12 +1800,12 @@ impl EventPump {
                 // see; it is told to sign in and the run stops rather than
                 // resuming behind an answered prompt, whose own end then
                 // answers nothing.
-                AgentEvent::AuthRequired { .. } => {
+                AgentEvent::AuthRequired { refused, .. } => {
                     if turn.owed() {
                         turn.settle_open_calls(&mut calls, &mut plans, true, run);
                         drain_deadline = None;
                         answerless.extend(turn_run.take());
-                        turn.answer(TurnEnd::Failed(auth_required(AUTH_REQUIRED_DETAILS)));
+                        turn.answer(TurnEnd::Failed(sign_in_refused(refused.as_deref())));
                         source.cancel(run_id);
                     }
                     continue;
@@ -2506,7 +2505,10 @@ mod tests {
     use crate::activity::{ActivityChange, ActivitySink, SessionActivity};
     use crate::asks::{ClientProfile, NATIVE_QUESTION, permission_scope_summary};
     use crate::child_work::{ChildView, SUBAGENT_FINISHED};
-    use crate::errors::DATA_DETAILS;
+    use crate::errors::{
+        AUTH_REQUIRED_DETAILS, DATA_DETAILS, DATA_HUB_PROVIDER_ACCOUNT, DATA_KIND, DATA_PROVIDER,
+        DATA_PROVIDER_ACCOUNT, DATA_RENEWABLE, SIGN_IN_REFUSED_KIND,
+    };
     use crate::lifecycle::{STOP_WITHIN, close_session};
     use crate::notices::NOTICE_EVENT;
     use crate::outbound::{
@@ -2524,6 +2526,7 @@ mod tests {
     };
     use crate::translate::tests::{FIRST_PART, SECOND_PART};
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
+    use caudra_providers::provider_accounts::RefusedProviderAccount;
 
     const PLAN_CONTENT: &str = "# Plan\nShip it.";
     const DELIVERY_ERROR: &str = "Could not stop the running task";
@@ -2558,6 +2561,9 @@ mod tests {
     const FIRST_PART_SPLIT: usize = 5;
     const FIRST_PART_DELTAS: (&str, &str) = FIRST_PART.split_at(FIRST_PART_SPLIT);
     const USAGE_UPDATE: &str = "usage_update";
+    const REFUSED_PROVIDER: &str = "anthropic";
+    const REFUSED_NAME: &str = "work-hub";
+    const REFUSED_HUB_NAME: &str = "work";
     const AUTH_FAILURE: &str =
         "authentication failed: invalid x-api-key, run `caudra auth login` or check your API key";
     const CONTEXT_WINDOW: u32 = 200_000;
@@ -4945,10 +4951,37 @@ mod tests {
         assert_eq!(error["data"][DATA_DETAILS], message);
     }
 
+    fn refused(hub_name: Option<&str>, renewable: bool) -> RefusedProviderAccount {
+        RefusedProviderAccount {
+            provider: REFUSED_PROVIDER.into(),
+            name: REFUSED_NAME.into(),
+            hub_name: hub_name.map(str::to_owned),
+            renewable,
+        }
+    }
+
     /// The agent would wait for credentials the client cannot give it, so the
     /// prompt is answered and the run stopped.
-    #[test]
-    fn a_rejected_credential_mid_turn_asks_for_sign_in_and_stops_the_run() {
+    #[test_case(None, json!({ DATA_DETAILS: AUTH_REQUIRED_DETAILS }) ; "unnamed")]
+    #[test_case(
+        Some(refused(None, true)),
+        json!({ DATA_DETAILS: AUTH_REQUIRED_DETAILS, DATA_KIND: SIGN_IN_REFUSED_KIND, DATA_PROVIDER: REFUSED_PROVIDER, DATA_PROVIDER_ACCOUNT: REFUSED_NAME, DATA_RENEWABLE: true })
+        ; "stored"
+    )]
+    #[test_case(
+        Some(refused(Some(REFUSED_HUB_NAME), true)),
+        json!({ DATA_DETAILS: AUTH_REQUIRED_DETAILS, DATA_KIND: SIGN_IN_REFUSED_KIND, DATA_PROVIDER: REFUSED_PROVIDER, DATA_PROVIDER_ACCOUNT: REFUSED_NAME, DATA_HUB_PROVIDER_ACCOUNT: REFUSED_HUB_NAME, DATA_RENEWABLE: true })
+        ; "lent_by_a_hub"
+    )]
+    #[test_case(
+        Some(refused(None, false)),
+        json!({ DATA_DETAILS: AUTH_REQUIRED_DETAILS, DATA_KIND: SIGN_IN_REFUSED_KIND, DATA_PROVIDER: REFUSED_PROVIDER, DATA_PROVIDER_ACCOUNT: REFUSED_NAME, DATA_RENEWABLE: false })
+        ; "a_key"
+    )]
+    fn a_rejected_credential_mid_turn_asks_for_sign_in_and_stops_the_run(
+        refused: Option<RefusedProviderAccount>,
+        data: Value,
+    ) {
         let pending = prompted();
         let cancels = Arc::new(RunCancels::default());
         let run = cancels.arm(ENVELOPE_RUN);
@@ -4956,12 +4989,14 @@ mod tests {
             |pump| EventPump { pending, ..pump }.with_cancels(Arc::clone(&cancels)),
             vec![AgentEvent::AuthRequired {
                 request_id: String::new(),
+                refused: refused.map(Box::new),
             }],
         );
 
         let error = &frames[0]["error"];
         assert_eq!(error["code"], i32::from(ErrorCode::AuthRequired));
-        assert_eq!(error["data"][DATA_DETAILS], AUTH_REQUIRED_DETAILS);
+        assert_eq!(error["message"], AUTH_REQUIRED_DETAILS);
+        assert_eq!(error["data"], data);
         assert!(run.token().is_cancelled());
     }
 
@@ -5962,6 +5997,7 @@ mod tests {
                 }),
                 Settle::AuthRequired => send(AgentEvent::AuthRequired {
                     request_id: String::new(),
+                    refused: None,
                 }),
                 Settle::Drained => {
                     {

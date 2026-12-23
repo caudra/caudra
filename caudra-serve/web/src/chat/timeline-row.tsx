@@ -1,5 +1,5 @@
 import { ChevronsDownUpIcon, HandIcon, InfoIcon, KeyRoundIcon, ListTreeIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
-import { memo, useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react"
+import { lazy, memo, Suspense, useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
 import { attend } from "#web/chat/attention"
@@ -51,6 +51,7 @@ export const ASK_CLOSED = "Closed"
 export const BACKGROUND_TASK = "Background task"
 export const COMPACTED = "Context compacted"
 const COMPACTING = "Compacting context…"
+const SignInAction = lazy(() => import("#web/chat/sign-in-action"))
 export const EVENT_DETAILS = "Additional event details"
 export const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 export const SECRET_ASK = "Secret"
@@ -171,12 +172,16 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
 
 /** Not a live region: the turn announcer says a failure once, not again on replay. */
 export function NoticeRow({ item }: { item: NoticeItem }) {
+  const { sessionId, childConversation, sideThread } = useContext(ServicesContext)
   if (item.observation) return <ObservationRow item={item} />
   const Icon = item.ended === "stopped" ? SquareIcon : NOTICE_ICONS[item.ended ?? item.tone ?? "info"]
   return (
     <p className="chat-notice" data-testid="notice" data-ended={item.ended} data-tone={item.tone}>
       <Icon aria-hidden />
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
+      {item.signInRefused && sessionId !== undefined && !childConversation && !sideThread && (
+        <Suspense fallback={null}><SignInAction refused={item.signInRefused} sessionId={sessionId} /></Suspense>
+      )}
       <DecisionChips decisions={item.decisions} />
     </p>
   )

@@ -74,8 +74,8 @@ export function mint(draft: Draft, prefix: string): string {
   return `${prefix}:${draft.session.minted++}`
 }
 
-export function notice(draft: Draft, text: string, ended?: NoticeItem["ended"]) {
-  put(draft, { type: "notice", key: mint(draft, "notice"), text, ...(ended === undefined ? {} : { ended }) })
+export function notice(draft: Draft, text: string, ended?: NoticeItem["ended"], signInRefused?: NoticeItem["signInRefused"]) {
+  put(draft, { type: "notice", key: mint(draft, "notice"), text, ...(ended && { ended }), ...(signInRefused && { signInRefused }) })
 }
 
 export function defined<T extends object>(fields: T): Partial<T> {

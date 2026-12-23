@@ -50,7 +50,7 @@ Caudra renews the OAuth token of every signed-in subscription in the background,
 
 - Anthropic ends a Claude sign-in about four weeks after you sign in, however often Caudra renews its token. Only a new sign-in starts another four weeks.
 - From three days before the end, `caudra auth status`, `/providers`, a message when the terminal UI starts, and `Needs you` in the web UI ask you to sign in again. The account's page in the web UI shows the date.
-- To sign in again, run `caudra auth login anthropic --name <name>` with the account's name, or use `/login`. You do not have to wait for the old sign-in to end.
+- To sign in again, run `caudra auth login anthropic --name <name>` with the account's name, use `/login`, or choose [`Sign in again`](/docs/serve/hub/#sign-in-again) in the web UI. You do not have to wait for the old sign-in to end.
 - Once a provider refuses to renew a sign-in, Caudra stops asking it and shows the account as ended or signed out. The other accounts keep working.
 - OpenAI and xAI do not announce an end date, so their accounts show no warning in advance.
 - For an account a hub lends, the warning appears on the hub.

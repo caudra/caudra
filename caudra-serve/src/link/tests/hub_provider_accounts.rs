@@ -114,6 +114,7 @@ const TIMEOUT_STATUS: &str = "status=504";
 /// What a provider that refuses a read says, which the hub must never pass on.
 const PROVIDER_ANSWER: &str = "ada@example.com may not read sk-ant-oat-canary-access";
 const UNAUTHORIZED: u16 = 401;
+const SERVER_ERROR: u16 = 500;
 const REFRESHING_FIELD: &str = "refreshing";
 const DECOY_ACCESS: &str = "sk-ant-oat-canary-routed";
 const READINGS_FIELD: &str = "readings";
@@ -1251,7 +1252,8 @@ fn refresh_and_wait(rig: &Rig) {
 #[test_case(Ok(Some(usage(vec![credits_limit()]))), json!({"reading": false, "state": "read", "stale": false, "windows": [], "notes": [{"label": CREDITS_LABEL, "detail": CREDITS_DETAIL}]}) ; "credits_alone")]
 #[test_case(Ok(Some(usage(Vec::new()))), json!({"reading": false, "state": "unsupported"}) ; "no_limits")]
 #[test_case(Ok(None), json!({"reading": false, "state": "unsupported"}) ; "unsupported")]
-#[test_case(Err(UNAUTHORIZED), json!({"reading": false, "state": "failed", "reason": SIGN_IN_REFUSED}) ; "refused")]
+#[test_case(Err(UNAUTHORIZED), json!({"reading": false, "state": "failed", "reason": SIGN_IN_REFUSED, "sign_in_refused": true}) ; "refused")]
+#[test_case(Err(SERVER_ERROR), json!({"reading": false, "state": "failed", "reason": format!("The provider answered with HTTP status {SERVER_ERROR}.")}) ; "failed_for_another_reason")]
 fn a_refresh_reads_a_stored_subscription_with_no_node_linked(
     answer: Result<Option<ProviderUsage>, u16>,
     expected: Value,

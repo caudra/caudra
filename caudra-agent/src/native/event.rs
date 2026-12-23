@@ -4,7 +4,8 @@
 
 use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::provider_accounts::{
-    ProviderAccountExhaustion, ProviderAccountSwitch, Reroute, RoutedProviderAccount,
+    ProviderAccountExhaustion, ProviderAccountSwitch, RefusedProviderAccount, Reroute,
+    RoutedProviderAccount,
 };
 use caudra_providers::{
     AutopilotOrigin, Billing, DocumentSource, HookEventOrigin, ImageSource, PeerMessageOrigin,
@@ -312,6 +313,8 @@ pub enum WireEvent {
     StreamReset,
     AuthRequired {
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<Box<RefusedProviderAccount>>,
     },
     AuthRestored,
     Aside(Box<WireAsideEvent>),
@@ -979,8 +982,12 @@ impl Project for AgentEvent {
                 by: by.clone(),
             },
             Self::StreamReset => WireEvent::StreamReset,
-            Self::AuthRequired { request_id } => WireEvent::AuthRequired {
+            Self::AuthRequired {
+                request_id,
+                refused,
+            } => WireEvent::AuthRequired {
                 request_id: request_id.clone(),
+                refused: refused.clone(),
             },
             Self::AuthRestored => WireEvent::AuthRestored,
             Self::Aside(event) => WireEvent::Aside(event.project()),
@@ -1444,7 +1451,13 @@ impl FromWire for AgentEvent {
                 by,
             },
             WireEvent::StreamReset => Self::StreamReset,
-            WireEvent::AuthRequired { request_id } => Self::AuthRequired { request_id },
+            WireEvent::AuthRequired {
+                request_id,
+                refused,
+            } => Self::AuthRequired {
+                request_id,
+                refused,
+            },
             WireEvent::AuthRestored => Self::AuthRestored,
             WireEvent::Aside(event) => Self::Aside(FromWire::from_wire(event)?),
             WireEvent::AsideStep(step) => Self::AsideStep(FromWire::from_wire(*step)?),
@@ -2176,6 +2189,12 @@ pub(crate) mod tests {
             },
             AgentEvent::AuthRequired {
                 request_id: REQUEST_ID.to_owned(),
+                refused: Some(Box::new(RefusedProviderAccount {
+                    provider: TEXT.to_owned(),
+                    name: TEXT.to_owned(),
+                    hub_name: Some(TEXT.to_owned()),
+                    renewable: true,
+                })),
             },
             AgentEvent::AuthRestored,
             AgentEvent::Aside(Box::new(AsideEvent {

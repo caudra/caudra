@@ -3176,10 +3176,12 @@ fn auth_restored_clears_only_the_matching_waiter() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
     app.update(agent_msg(AgentEvent::AuthRequired {
         request_id: main_rx.request_id().to_owned(),
+        refused: None,
     }));
     app.update(subagent_msg(
         AgentEvent::AuthRequired {
             request_id: sub_rx.request_id().to_owned(),
+            refused: None,
         },
         "sub1",
         Some("research"),

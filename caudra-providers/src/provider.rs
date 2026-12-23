@@ -24,8 +24,8 @@ use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPurpose, TokenUsage};
 use crate::model_data::Current;
 use crate::provider_accounts::{
-    Failover, ResolvedProviderAccount, RoutedProvider, RoutedProviderAccount, lend_only_here,
-    require_provider_account,
+    Failover, RefusedProviderAccount, ResolvedProviderAccount, RoutedProvider,
+    RoutedProviderAccount, lend_only_here, require_provider_account,
 };
 use crate::providers::Timeouts;
 use crate::providers::anthropic::Anthropic;
@@ -652,6 +652,15 @@ pub trait Provider: Send + Sync {
         _cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Failover> {
         Box::pin(async { Failover::STAY })
+    }
+
+    /// The provider account the conversation `cache_key` last went out under,
+    /// for a refusal of its sign-in to name.
+    fn refused_provider_account(
+        &self,
+        _cache_key: Option<&CacheKey>,
+    ) -> Option<RefusedProviderAccount> {
+        None
     }
 
     /// An adjustment that replaces the window or the output cap ends with

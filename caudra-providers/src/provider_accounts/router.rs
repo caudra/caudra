@@ -26,13 +26,13 @@ use super::registry::{
     PoolSnapshot, SlugState, no_local_provider_account_error, no_provider_account_error,
     only_lend_only, percent, slug_state,
 };
-use super::resolved::{CredentialSource, ResolvedProviderAccount};
+use super::resolved::{CredentialSource, ResolvedProviderAccount, SourceKind};
 use super::route::{
     Failover, ProviderAccountAlternative, ProviderAccountExhaustion, ProviderAccountSwitch,
-    ProviderAccountTier, Reroute, RoutedProviderAccount, SwitchReason,
+    ProviderAccountTier, RefusedProviderAccount, Reroute, RoutedProviderAccount, SwitchReason,
 };
 use crate::AgentError;
-use crate::model::{Model, ModelInfo, TokenUsage};
+use crate::model::{Billing, Model, ModelInfo, TokenUsage};
 use crate::model_data::{Current, current};
 use crate::provider::{BoxFuture, CacheWarm, Provider, WireRequest};
 use crate::providers::Timeouts;
@@ -1241,6 +1241,41 @@ impl Provider for RoutedProvider {
                 lineage.pending = Some((current_name, reason));
             }
             Failover::Switched
+        })
+    }
+
+    fn refused_provider_account(
+        &self,
+        cache_key: Option<&CacheKey>,
+    ) -> Option<RefusedProviderAccount> {
+        let name = self
+            .state
+            .lineages
+            .lock()
+            .unwrap()
+            .map
+            .get(cache_key?.as_str())?
+            .provider_account
+            .clone();
+        let snapshot = self.state.snapshot();
+        let provider_account = snapshot.provider_accounts[snapshot.position(&name)?]
+            .provider_account
+            .as_ref()?;
+        let hub_name = match &provider_account.source {
+            CredentialSource::Hub {
+                provider_account, ..
+            } => Some(provider_account.to_string()),
+            _ => None,
+        };
+        let signed_in = matches!(
+            provider_account.source.kind(),
+            SourceKind::Stored | SourceKind::Hub
+        );
+        Some(RefusedProviderAccount {
+            provider: self.state.slug.clone(),
+            name,
+            hub_name,
+            renewable: signed_in && provider_account.billing() == Billing::Subscription,
         })
     }
 

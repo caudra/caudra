@@ -5456,6 +5456,7 @@ fn session_event_provenance_is_validated(change: &str, accepted: bool) {
         let mut fixture = Fixture::after_final().await;
         let mut envelope = fixture.envelope(AgentEvent::AuthRequired {
             request_id: AUTH_REQUEST.into(),
+            refused: None,
         });
         match change {
             "session" => {
@@ -5526,6 +5527,7 @@ fn interaction_response_rechecks_invocation_liveness(stopped: bool) {
         let receiver = pending_answer(&mut fixture.app);
         let envelope = fixture.envelope(AgentEvent::AuthRequired {
             request_id: receiver.request_id().to_owned(),
+            refused: None,
         });
         fixture.app.update(Msg::Agent(Box::new(envelope)));
         if stopped {
@@ -5824,6 +5826,7 @@ fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: boo
             fixture
                 .envelope(AgentEvent::AuthRequired {
                     request_id: AUTH_REQUEST.into(),
+                    refused: None,
                 })
                 .subagent
                 .unwrap()

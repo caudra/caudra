@@ -47,6 +47,17 @@ pub struct SavedLogin {
     pub refreshed: bool,
 }
 
+/// Why [`renew_login`] saved nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum RenewLoginError {
+    #[error("the provider account {0} is no longer stored")]
+    NotStored(ProviderAccountId),
+    #[error("the login signs in as someone other than the provider account {0}")]
+    OtherAccount(ProviderAccountId),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
 /// Where a login without a name lands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginTarget {
@@ -96,6 +107,35 @@ pub fn save_login(
     };
     let id = ProviderAccountId::new(provider, name);
     let refreshed = previous.is_some();
+    store_login(dir, &id, login, previous)?;
+    Ok(SavedLogin { id, refreshed })
+}
+
+/// Stores `login` as the provider account `id` it signs in to again, which
+/// must still be stored, so a rename or a delete during the login never brings
+/// it back. A login known to be someone else's is refused.
+pub fn renew_login(
+    dir: &StateDir,
+    id: &ProviderAccountId,
+    login: LoginCredential,
+) -> Result<(), RenewLoginError> {
+    let _edits = lock_provider_account_edits(dir)?;
+    let previous =
+        load_provider_account(dir, id)?.ok_or_else(|| RenewLoginError::NotStored(id.clone()))?;
+    if previous.identity.differs_from(&login.identity) {
+        return Err(RenewLoginError::OtherAccount(id.clone()));
+    }
+    store_login(dir, id, login, Some(previous))?;
+    Ok(())
+}
+
+/// Saves `login` over `previous`, whose identity stays while the login has none.
+fn store_login(
+    dir: &StateDir,
+    id: &ProviderAccountId,
+    login: LoginCredential,
+    previous: Option<StoredProviderAccount>,
+) -> Result<(), StorageError> {
     let (created_at, identity) = match previous {
         Some(previous) if login.identity == AccountIdentity::default() => {
             (previous.created_at, previous.identity)
@@ -105,15 +145,15 @@ pub fn save_login(
     };
     save_provider_account(
         dir,
-        &id,
+        id,
         &StoredProviderAccount {
             secret: login.secret,
             identity,
             created_at,
         },
     )?;
-    invalidate(Some(provider));
-    Ok(SavedLogin { id, refreshed })
+    invalidate(Some(&id.provider));
+    Ok(())
 }
 
 /// The name [`save_login`] gives a new provider account signing in as `identity`.
@@ -202,6 +242,10 @@ mod tests {
 
     fn name(name: &str) -> ProviderAccountName {
         ProviderAccountName::new(name).unwrap()
+    }
+
+    fn work() -> ProviderAccountId {
+        ProviderAccountId::new(PROVIDER, name(WORK))
     }
 
     fn identity(subject: Option<&str>, email: Option<&str>) -> AccountIdentity {
@@ -362,5 +406,59 @@ mod tests {
         assert_eq!(saved.id, ProviderAccountId::new(PROVIDER, name(WORK)));
         assert!(!saved.refreshed);
         assert_eq!(stored(&dir, WORK).secret, api_key(API_KEY).secret);
+    }
+
+    #[test_case(AccountIdentity::default(), identity(Some(SUBJECT), Some(EMAIL)) ; "stored_identity_unknown")]
+    #[test_case(identity(Some(SUBJECT), Some(EMAIL)), AccountIdentity::default() ; "new_identity_unknown")]
+    #[test_case(identity(Some(SUBJECT), None), identity(Some(SUBJECT), None) ; "same_identity")]
+    fn a_renewed_login_replaces_only_the_named_provider_account(
+        first: AccountIdentity,
+        second: AccountIdentity,
+    ) {
+        let (_temp, dir) = state();
+        store(&dir, WORK, oauth(ACCESS, first.clone()));
+        let expected = if second == AccountIdentity::default() {
+            first
+        } else {
+            second.clone()
+        };
+
+        renew_login(&dir, &work(), oauth(NEW_ACCESS, second.clone())).unwrap();
+
+        assert_eq!(list_provider_accounts(&dir, PROVIDER).unwrap().len(), 1);
+        let renewed = stored(&dir, WORK);
+        assert_eq!(renewed.secret, oauth(NEW_ACCESS, second).secret);
+        assert_eq!(renewed.identity, expected);
+        assert_eq!(renewed.created_at, CREATED_AT, "{KEEPS_CREATION}");
+    }
+
+    #[test]
+    fn a_renewal_as_someone_else_is_refused_and_saves_nothing() {
+        let (_temp, dir) = state();
+        store(&dir, WORK, oauth(ACCESS, identity(None, Some(EMAIL))));
+        let before = stored(&dir, WORK);
+
+        let refused = renew_login(
+            &dir,
+            &work(),
+            oauth(NEW_ACCESS, identity(Some(SUBJECT), Some(OTHER_EMAIL))),
+        );
+
+        assert!(matches!(refused, Err(RenewLoginError::OtherAccount(id)) if id == work()));
+        assert_eq!(stored(&dir, WORK), before);
+    }
+
+    #[test]
+    fn a_renewal_never_brings_back_a_removed_provider_account() {
+        let (_temp, dir) = state();
+
+        let refused = renew_login(
+            &dir,
+            &work(),
+            oauth(NEW_ACCESS, identity(Some(SUBJECT), None)),
+        );
+
+        assert!(matches!(refused, Err(RenewLoginError::NotStored(id)) if id == work()));
+        assert!(list_provider_accounts(&dir, PROVIDER).unwrap().is_empty());
     }
 }
