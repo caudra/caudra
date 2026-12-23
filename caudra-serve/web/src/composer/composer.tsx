@@ -389,7 +389,7 @@ export const Composer = memo(function Composer({
   }
 
   return (
-    <div ref={root} className="composer" data-testid="composer" data-keyboard-surface>
+    <div ref={root} className="composer" data-testid="composer" data-keyboard-surface data-mention-target={session.id}>
       <ForkWarning sessionId={session.id} />
       <QueueTray sessionId={session.id} ref={tray} summaryIn={queueSummaryIn} returnFocus={() => moveKeyboardTo(input.current)} />
       <PlanChoiceDialog sessionId={session.id} input={input} />
