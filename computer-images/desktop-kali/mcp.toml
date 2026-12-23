@@ -1,0 +1,7 @@
+[mcp.rea]
+command = ["/usr/local/bin/rea", "mcp"]
+timeout = 300000
+
+[mcp.rea.environment]
+GHIDRA_INSTALL_DIR = "/usr/share/ghidra"
+REA_MCP_TOOL_FAMILIES = "session,direct,enhanced,native"
