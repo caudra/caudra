@@ -13,7 +13,7 @@ use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use super::guest::root_script;
 use super::network::FIREWALL;
@@ -37,6 +37,9 @@ pub(super) const UNSUPPORTED_EXIT: i32 = 3;
 pub(super) const UNCHANGED_EXIT: i32 = 4;
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const NODE_RECHECK: Duration = Duration::from_secs(1);
+/// How long a check waits for a change of the computer under way, such as a new firewall.
+pub(super) const CHANGE_LIMIT: Duration = Duration::from_secs(5);
+const CHANGE_POLL: Duration = Duration::from_millis(100);
 const NODE: &str = "computer node";
 const LOCAL_ENROLLMENT: &str = "Choose a computer enrolled with this machine's hub.";
 const STOPPED: &str = "To stage a node update for the next boot, choose a stopped computer.";
@@ -589,6 +592,9 @@ impl Computers {
         })
     }
 
+    /// Whether `binding` still runs at `boot` behind its enforced firewall. A change under way
+    /// holds the computer's lock and leaves the firewall unconfirmed for a moment, so a check
+    /// it fails is decided once the lock is free.
     pub async fn check_node_boot(
         &self,
         name: &str,
@@ -596,7 +602,18 @@ impl Computers {
         boot: u64,
     ) -> Result<(), RegistryError> {
         let record = self.expected(name, Some(&binding.computer)).await?;
-        self.verify_node(&record, binding, boot).await.map(drop)
+        let Err(refused) = self.verify_node(&record, binding, boot).await else {
+            return Ok(());
+        };
+        let settled = async {
+            loop {
+                match self.node_access(name, binding, boot).await {
+                    Err(RegistryError::Busy(_)) => sleep(CHANGE_POLL).await,
+                    checked => return checked.map(drop),
+                }
+            }
+        };
+        timeout(CHANGE_LIMIT, settled).await.unwrap_or(Err(refused))
     }
 
     pub async fn start_managed_node(
