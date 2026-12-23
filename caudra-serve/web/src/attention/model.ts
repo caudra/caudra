@@ -1,5 +1,6 @@
 import type { Issue, Priority, ReviewKind } from "@/attention/issues"
 import type { QuotaRisk } from "@/attention/quota"
+import { SELF_NODE } from "@/lib/node"
 import { loginEndText } from "@/provider-accounts/usage"
 import { FLEET, HUB, WORKSPACE, type FLEET_PAGES } from "#web/fleet/navigation"
 
@@ -18,6 +19,10 @@ export const countText = (n: number) => n > 99 ? "99+" : String(n)
 export const remaining = (risk: QuotaRisk) => `${risk.left > 0 && risk.left < 1 ? "<1" : Math.floor(risk.left)}% left`
 const quotaText = (risk: QuotaRisk) => `${risk.stale ? "Last known: " : ""}${remaining(risk)}`
 
+function hubPaths(provider: string, account: string): Destination[] {
+  return [`group:${HUB}`, "providers", `pool:hub-page:${provider}`, `account:hub-page:${provider}:${account}`]
+}
+
 function machinePaths(node: string, provider: string, account: string): Destination[] {
   return [`group:${FLEET}`, "nodes", "provider-accounts", `node:${node}`, `node:${node}:providers`, `pool:${node}:${provider}`, `account:${node}:${provider}:${account}`]
 }
@@ -26,10 +31,13 @@ function paths(issue: Issue): Destination[] {
   if (issue.kind === "session" && !issue.inbox) return []
   const paths: Destination[] = ["settings", "manage"]
   if (issue.kind === "app") return [...paths, `group:${WORKSPACE}`, "apps"]
-  if (issue.kind === "login") return [...paths, ...machinePaths(issue.login.node, issue.login.provider, issue.login.account)]
+  if (issue.kind === "login") {
+    const { node, provider, account } = issue.login
+    return [...paths, ...(node === SELF_NODE ? hubPaths(provider, account) : []), ...machinePaths(node, provider, account)]
+  }
   if (issue.kind !== "quota") return [...paths, `group:${WORKSPACE}`, "inbox", "messaging"]
   const { provider, node, account, machines } = issue.risk
-  if (node === null) paths.push(`group:${HUB}`, "providers", `pool:hub-page:${provider}`, `account:hub-page:${provider}:${account}`)
+  if (node === null) paths.push(...hubPaths(provider, account))
   for (const machine of machines) paths.push(...machinePaths(machine.node, provider, machine.account))
   return paths
 }

@@ -47,4 +47,7 @@ test("an ended login needs fixing, one that ends soon is at risk, and both mark 
   expect(marks.get(`account:${remote}:anthropic:work`)?.label).toBe("Login ended")
   expect(marks.get(`account:${remote}:anthropic:home`)?.label).toBe("Login ends in 2 d")
   expect(marks.get(`node:${remote}`)).toMatchObject({ total: 3, priority: "failure", label: "3 · Login ended" })
+  expect(marks.get("account:hub-page:anthropic:home")).toBeUndefined()
+  const own = attentionIndex(issues([], null, null, [], [{ ...login("home", true), node: SELF_NODE }]))
+  expect(own.marks.get("account:hub-page:anthropic:home")?.label).toBe("Login ended")
 })

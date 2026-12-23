@@ -58,15 +58,16 @@ pub(super) fn provider_status(slug: &str, display: &str, refresh: bool) -> Resul
     Ok(listed.then(|| render_pool(slug, display, &pool, now_millis())))
 }
 
-/// A line for each login that ended or ends soon, for the terminal UI to show
-/// as it starts.
-pub(super) fn login_end_notices() -> Vec<String> {
+/// Every login that ended or ends soon, for the terminal UI to show as it
+/// starts. One message, since each it shows replaces the last.
+pub(super) fn login_end_notice() -> Option<String> {
     let now_ms = now_millis();
-    listed_providers()
+    let ends: Vec<_> = listed_providers()
         .iter()
         .filter_map(|slug| pool_status(slug, None).ok())
         .flat_map(|pool| login_ends(&pool, now_ms))
-        .collect()
+        .collect();
+    (!ends.is_empty()).then(|| format!("{} ({LOGIN_SLASH_COMMAND})", ends.join(DETAIL_SEPARATOR)))
 }
 
 fn login_ends(pool: &PoolStatus, now_ms: u64) -> Vec<String> {
@@ -75,7 +76,7 @@ fn login_ends(pool: &PoolStatus, now_ms: u64) -> Vec<String> {
         .filter_map(|provider_account| {
             let end = provider_account.login_end(now_ms)?;
             Some(format!(
-                "{} account {}: {end} ({LOGIN_SLASH_COMMAND})",
+                "{} account {}: {end}",
                 pool.provider, provider_account.name
             ))
         })
@@ -703,7 +704,7 @@ mod tests {
 
         assert_eq!(
             login_ends(&pool, NOW_MS),
-            ["anthropic account work: sign in again within 5h (/login)"]
+            ["anthropic account work: sign in again within 5h"]
         );
     }
 
