@@ -188,4 +188,22 @@ class AsksTest {
         assertEquals("decline", form.dismissal.getString("action"))
         assertNull(parseAsk(Inbound.Request(RpcId.Number(2), "_caudra/editor/save", JSONObject())))
     }
+
+    private fun shellScope(command: String, workdir: String) = "$command # caudra-workdir[${workdir.length}]=$workdir # caudra-frame[${workdir.length}]"
+
+    @Test fun aCallsTextShowsItsCommandAndDirectoryOnce() {
+        assertEquals(CallText("ls", "/repo", null, emptyList()), callText("""{"command":"ls"}""", listOf(shellScope("ls", "/repo"))))
+        assertEquals(CallText("ls", null, "{\n  \"timeoutSec\": 5\n}", emptyList()), callText("""{"command":"ls","timeoutSec":5}""", listOf("ls")))
+        assertEquals(
+            CallText("ls", "/repo", null, listOf("ls\n$WORKDIR: /repo/sub")),
+            callText("""{"command":"ls","workdir":"/repo"}""", listOf(shellScope("ls", "/repo/sub"))),
+        )
+    }
+
+    @Test fun aCallsTextStaysAsSentWhereTheCardCannotShowItWhole() {
+        val scopes = listOf(shellScope("ls", "/repo"))
+        for (input in listOf("""{"command":"ls""", """{"path":"a.txt"}""", "{\"command\":\"ls\u202e\"}", """{"command":"ls\n\n\n\n\n\n\npwd"}""")) {
+            assertEquals(CallText(null, null, input, scopes), callText(input, scopes))
+        }
+    }
 }
