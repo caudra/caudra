@@ -2886,6 +2886,7 @@ mod tests {
                 access: ACCESS_CANARY.to_owned(),
                 refresh: CANARY.to_owned(),
                 expires: u64::MAX,
+                refresh_expires: None,
                 account_id: None,
             }),
             client_id: CLIENT_ID.to_owned(),

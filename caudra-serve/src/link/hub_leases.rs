@@ -1769,6 +1769,7 @@ fn lease(grant: LeaseGrant) -> Option<Lease> {
             access: access.expose().to_owned(),
             refresh: String::new(),
             expires: expires_ms,
+            refresh_expires: None,
             account_id,
         })),
         LeaseGrant::ApiKey { key, host } => Some(Lease::ApiKey {

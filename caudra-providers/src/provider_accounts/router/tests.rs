@@ -295,6 +295,7 @@ fn subscription_on(slug: &str, name: &str) -> ResolvedProviderAccount {
             access: name.to_owned(),
             refresh: name.to_owned(),
             expires: u64::MAX,
+            refresh_expires: None,
             account_id: None,
         }),
         source: CredentialSource::Stored,
@@ -968,6 +969,7 @@ fn an_offline_hub_moves_its_conversations_to_the_nodes_own_provider_account() {
         access: LENT.to_owned(),
         refresh: String::new(),
         expires: u64::MAX,
+        refresh_expires: None,
         account_id: None,
     });
     harness.state.replace_snapshot(lent_first(Some(lease)));

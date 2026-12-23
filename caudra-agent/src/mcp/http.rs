@@ -1540,6 +1540,7 @@ mod tests {
                 access: access.to_string(),
                 refresh: refresh.to_string(),
                 expires: 0,
+                refresh_expires: None,
                 account_id: None,
             }),
             client_id: "cid".to_string(),

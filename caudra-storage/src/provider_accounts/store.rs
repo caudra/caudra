@@ -488,6 +488,7 @@ mod tests {
             access: access.into(),
             refresh: REFRESH.into(),
             expires: EXPIRES,
+            refresh_expires: None,
             account_id: Some(OPENAI_ACCOUNT.into()),
         }
     }
@@ -547,6 +548,22 @@ mod tests {
                 OWNER_ONLY
             );
         }
+    }
+
+    #[test]
+    fn a_login_saved_without_its_end_loads() {
+        let (_temp, dir) = state();
+        let provider_account_id = id(PROVIDER, PERSONAL);
+        save_provider_account(&dir, &provider_account_id, &oauth(CREATED_AT)).unwrap();
+        let written = fs::read_to_string(record_path(&dir, &provider_account_id)).unwrap();
+        assert!(!written.contains("refresh_expires"));
+
+        let loaded = load_provider_account(&dir, &provider_account_id).unwrap();
+
+        let StoredSecret::OAuth(tokens) = loaded.unwrap().secret else {
+            panic!("expected a login");
+        };
+        assert_eq!(tokens.refresh_expires, None);
     }
 
     #[test]

@@ -474,6 +474,7 @@ mod tests {
             access: ACCESS.into(),
             refresh: REFRESH.into(),
             expires: EXPIRES,
+            refresh_expires: None,
             account_id: Some(OPENAI_ACCOUNT.into()),
         }
     }

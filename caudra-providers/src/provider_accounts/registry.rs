@@ -2133,6 +2133,7 @@ mod tests {
                 access: name.to_owned(),
                 refresh: name.to_owned(),
                 expires: u64::MAX,
+                refresh_expires: None,
                 account_id: None,
             }),
             identity: AccountIdentity {

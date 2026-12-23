@@ -23,7 +23,7 @@ use crate::provider_accounts::login_flow::{
     poll_device,
 };
 use crate::provider_accounts::{LoginCredential, ProviderAccountSecret};
-use crate::providers::oauth::{ProviderAccountStore, RefreshReason, jwt_claims};
+use crate::providers::oauth::{ProviderAccountStore, RefreshReason, TokenError, jwt_claims};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 use super::catalog;
@@ -184,15 +184,17 @@ fn into_oauth_tokens(
         access: resp.access_token,
         refresh,
         expires,
+        refresh_expires: None,
         account_id: None,
     })
 }
 
-pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentError> {
+pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, TokenError> {
     if tokens.refresh.is_empty() {
         return Err(AgentError::Config {
             message: "xAI credentials are expired and do not include a refresh token".into(),
-        });
+        }
+        .into());
     }
     debug!(expired = tokens.is_expired(), "refreshing xAI OAuth tokens");
 
@@ -203,12 +205,14 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
     );
     let (status, body_text) = post_form(TOKEN_URL, &form_body, TOKEN_EXCHANGE_TIMEOUT)?;
     if status != 200 {
-        return Err(AgentError::Config {
-            message: format!("xAI token refresh failed ({status}): {body_text}"),
-        });
+        return Err(TokenError::refused(
+            status,
+            &body_text,
+            format!("xAI token refresh failed ({status}): {body_text}"),
+        ));
     }
-    let token_resp: TokenResponse = serde_json::from_str(&body_text)?;
-    into_oauth_tokens(token_resp, Some(tokens.refresh.clone()))
+    let token_resp: TokenResponse = serde_json::from_str(&body_text).map_err(AgentError::from)?;
+    Ok(into_oauth_tokens(token_resp, Some(tokens.refresh.clone()))?)
 }
 
 fn oauth_headers(access: &str) -> Vec<(String, String)> {
@@ -774,6 +778,7 @@ pub(crate) fn parse_grok_auth(data: &serde_json::Value) -> Option<OAuthTokens> {
             access,
             refresh: String::new(),
             expires: now_millis() + GROK_CLI_DEFAULT_TTL_MS,
+            refresh_expires: None,
             account_id: None,
         });
     }
@@ -793,6 +798,7 @@ pub(crate) fn parse_grok_auth(data: &serde_json::Value) -> Option<OAuthTokens> {
                 .to_string(),
             expires: parse_expiry(data.get("expires_at").or_else(|| data.get("expires")))
                 .unwrap_or_else(|| now_millis() + GROK_CLI_DEFAULT_TTL_MS),
+            refresh_expires: None,
             account_id: None,
         });
     }
@@ -808,6 +814,7 @@ fn tokens_from_grok_object(
         refresh: first_string_field(obj, &["refresh_token", "refresh"]).unwrap_or_default(),
         expires: parse_expiry(obj.get("expires_at"))
             .unwrap_or_else(|| now_millis() + GROK_CLI_DEFAULT_TTL_MS),
+        refresh_expires: None,
         account_id: None,
     })
 }
@@ -1027,6 +1034,7 @@ mod tests {
             access: unsigned_jwt(&serde_json::json!({SUBJECT_CLAIM: SUBJECT, EMAIL_CLAIM: EMAIL})),
             refresh: String::new(),
             expires: 0,
+            refresh_expires: None,
             account_id: None,
         };
 
@@ -1046,6 +1054,7 @@ mod tests {
             access: OPAQUE_ACCESS.into(),
             refresh: String::new(),
             expires: 0,
+            refresh_expires: None,
             account_id: None,
         };
 

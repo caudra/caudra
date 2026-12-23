@@ -3,6 +3,7 @@
 //! and its refresh token age out. Processes share each renewal through the
 //! credential lock in [`crate::providers::oauth`].
 
+use std::collections::HashSet;
 use std::sync::{Arc, Once};
 use std::thread;
 use std::time::Duration;
@@ -28,8 +29,9 @@ pub fn start_provider_account_refresh() {
         let spawned = thread::Builder::new()
             .name(THREAD_NAME.to_owned())
             .spawn(|| {
+                let mut reported = HashSet::new();
                 loop {
-                    smol::block_on(refresh_pass());
+                    smol::block_on(refresh_pass(&mut reported));
                     thread::sleep(REFRESH_PASS_INTERVAL);
                 }
             });
@@ -39,7 +41,11 @@ pub fn start_provider_account_refresh() {
     });
 }
 
-async fn refresh_pass() {
+/// A login that no longer renews, by provider, account name, and when it
+/// ended, so a later login that ends is reported again.
+type EndedLogin = (String, String, Option<u64>);
+
+async fn refresh_pass(reported: &mut HashSet<EndedLogin>) {
     let providers = StateDir::resolve()
         .map_err(|error| error.to_string())
         .and_then(|dir| list_providers_with_accounts(&dir).map_err(|error| error.to_string()));
@@ -58,13 +64,13 @@ async fn refresh_pass() {
     let data = current();
     for provider in providers {
         match slug_state(&provider) {
-            Ok(state) => renew_pool(&state, &data).await,
+            Ok(state) => renew_pool(&state, &data, reported).await,
             Err(error) => warn!(%provider, %error, "could not load the provider account pool"),
         }
     }
 }
 
-async fn renew_pool(state: &SlugState, data: &Arc<Current>) {
+async fn renew_pool(state: &SlugState, data: &Arc<Current>, reported: &mut HashSet<EndedLogin>) {
     let snapshot = state.snapshot();
     for slot in &snapshot.provider_accounts {
         let Some(provider_account) = slot.provider_account.as_ref().filter(|provider_account| {
@@ -76,6 +82,20 @@ async fn renew_pool(state: &SlugState, data: &Arc<Current>) {
         }) else {
             continue;
         };
+        if let Some(tokens) = provider_account
+            .oauth_tokens()
+            .filter(|tokens| tokens.refresh_ended())
+        {
+            let ended = (
+                state.slug.clone(),
+                slot.name.to_string(),
+                tokens.refresh_expires,
+            );
+            if reported.insert(ended) {
+                warn!(provider = %state.slug, provider_account = %slot.name, "provider account login ended; it needs a new sign-in");
+            }
+            continue;
+        }
         let renewed = match state.instance(provider_account, Timeouts::default(), data) {
             Ok(instance) => instance.renew_auth().await,
             Err(error) => Err(error),
@@ -168,10 +188,15 @@ mod tests {
     }
 
     fn oauth() -> ProviderAccountSecret {
+        oauth_until(None)
+    }
+
+    fn oauth_until(refresh_expires: Option<u64>) -> ProviderAccountSecret {
         ProviderAccountSecret::OAuth(OAuthTokens {
             access: "access".into(),
             refresh: "refresh".into(),
             expires: 0,
+            refresh_expires,
             account_id: None,
         })
     }
@@ -196,7 +221,7 @@ mod tests {
             factory,
             snapshot(slots, ProviderAccountSelection::Auto),
         );
-        smol::block_on(renew_pool(&state, &current()));
+        smol::block_on(renew_pool(&state, &current(), &mut HashSet::new()));
         renewals.renewed.lock().unwrap().clone()
     }
 
@@ -216,6 +241,19 @@ mod tests {
             provider_account("second", oauth(), CredentialSource::Stored),
         ]);
         assert_eq!(renewed, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_login_that_ended_is_not_renewed() {
+        let renewed = renewed_by_pass(vec![
+            provider_account("ended", oauth_until(Some(0)), CredentialSource::Stored),
+            provider_account(
+                "ending",
+                oauth_until(Some(u64::MAX)),
+                CredentialSource::Stored,
+            ),
+        ]);
+        assert_eq!(renewed, ["ending"]);
     }
 
     #[test]

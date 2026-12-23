@@ -235,6 +235,7 @@ pub(super) fn vault(rig: &Rig) {
             access: ACCESS.into(),
             refresh: REFRESH.into(),
             expires: u64::MAX,
+            refresh_expires: None,
             account_id: None,
         }),
     );
@@ -479,6 +480,7 @@ pub(super) fn leased() -> Linked {
                 access: ACCESS.into(),
                 refresh: String::new(),
                 expires: u64::MAX,
+                refresh_expires: None,
                 account_id: None,
             }))
     });
@@ -1293,6 +1295,7 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
                 access: DECOY_ACCESS.into(),
                 refresh: DECOY_ACCESS.into(),
                 expires: u64::MAX,
+                refresh_expires: None,
                 account_id: None,
             }),
             identity: AccountIdentity::default(),
