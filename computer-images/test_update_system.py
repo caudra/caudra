@@ -8,6 +8,8 @@ SCRIPT = Path(__file__).with_name("update-system.sh").read_text()
 UNSUPPORTED = 3
 UNCHANGED = 4
 FAILED = 1
+KALI = "ID=kali\nID_LIKE=debian\n"
+WARNING = "caudra-warning: "
 KALI_SOURCES = "deb http://http.kali.org/kali kali-last-snapshot main contrib non-free\n"
 TOOLS = {
     "dpkg-query": "cat \"$STATE\"",
@@ -41,6 +43,8 @@ class UpdateSystem(unittest.TestCase):
             tool = tools / name
             tool.write_text(PRELUDE + body + "\n")
             tool.chmod(0o755)
+        self.rea = self.base / "local" / "bin" / "rea"
+        self.rea_version = self.base / "rea-version"
         self.path = f"{tools}:{os.environ['PATH']}"
 
     def run_script(self, mode, os_release, newer="", fail=""):
@@ -49,6 +53,9 @@ class UpdateSystem(unittest.TestCase):
             "PATH": self.path,
             "CAUDRA_UPDATE_ETC": str(self.etc),
             "CAUDRA_UPDATE_PARTS": str(self.parts),
+            "CAUDRA_UPDATE_REA": str(self.rea),
+            "CAUDRA_UPDATE_NPM_CACHE": str(self.base / "npm"),
+            "REA_VERSION": str(self.rea_version),
             "LOG": str(self.log),
             "STATE": str(self.state),
             "NEWER": newer,
@@ -56,6 +63,16 @@ class UpdateSystem(unittest.TestCase):
         }
         return subprocess.run(["sh", "-ec", SCRIPT, "caudra-update", mode], env=env,
                               capture_output=True, text=True)
+
+    def install_rea(self, update):
+        self.rea.parent.mkdir(parents=True, exist_ok=True)
+        self.rea.write_text(PRELUDE + f"""case $1 in
+    --version) cat "$REA_VERSION" ;;
+    update) log rea update "$npm_config_prefix" "$npm_config_cache"; mkdir "$npm_config_cache"; {update} ;;
+esac
+""")
+        self.rea.chmod(0o755)
+        self.rea_version.write_text("7.1.0\n")
 
     def commands(self):
         return self.log.read_text().splitlines()
@@ -87,7 +104,7 @@ class UpdateSystem(unittest.TestCase):
         (self.etc / "apt" / "sources.list").write_text(KALI_SOURCES)
         (self.etc / "apt" / "sources.list.d" / "extra.sources").write_text(
             "URIs: http://http.kali.org/kali\n")
-        result = self.run_script("mirrors", "ID=kali\nID_LIKE=debian\n", newer="nmap 8")
+        result = self.run_script("mirrors", KALI, newer="nmap 8")
         self.assertEqual(result.returncode, 0, result.stderr)
         override = f"-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts={self.parts}"
         self.assertEqual(self.commands()[0], f"apt-get {override} update")
@@ -98,9 +115,32 @@ class UpdateSystem(unittest.TestCase):
 
     def test_kali_keeps_its_sources_with_direct_access(self):
         (self.etc / "apt" / "sources.list").write_text(KALI_SOURCES)
-        self.run_script("direct", "ID=kali\nID_LIKE=debian\n", newer="nmap 8")
+        self.run_script("direct", KALI, newer="nmap 8")
         self.assertEqual(self.commands()[0], "apt-get update")
         self.assertFalse(self.parts.exists())
+
+    def test_a_rea_update_alone_is_a_change(self):
+        self.install_rea('echo 7.2.0 >"$REA_VERSION"')
+        updated = self.run_script("direct", KALI)
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertEqual(self.commands()[-1], f"rea update {self.base / 'local'} {self.base / 'npm'}")
+        self.assertFalse((self.base / "npm").exists())
+        self.assertNotIn(WARNING, updated.stdout)
+        self.assertEqual(self.run_script("direct", KALI).returncode, UNCHANGED)
+
+    def test_a_failed_rea_update_keeps_the_system_result(self):
+        self.install_rea('echo 7.2.0 >"$REA_VERSION"; rm "$0"; printf unfinished; exit 1')
+        unchanged = self.run_script("direct", KALI)
+        self.assertEqual(unchanged.returncode, UNCHANGED, unchanged.stderr)
+        self.assertEqual(sum(line.startswith(WARNING) for line in unchanged.stdout.splitlines()), 1)
+        self.install_rea("exit 1")
+        upgraded = self.run_script("direct", KALI, newer="nmap 8")
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+
+    def test_rea_waits_for_the_system_packages(self):
+        self.install_rea("exit 0")
+        self.assertEqual(self.run_script("direct", KALI, fail="1").returncode, FAILED)
+        self.assertFalse(any(command.startswith("rea ") for command in self.commands()))
 
     def test_other_package_managers(self):
         for os_release, command in [

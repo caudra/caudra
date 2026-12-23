@@ -94,6 +94,7 @@ struct Job {
 struct Item {
     progress: Option<UpdateProgress>,
     result: Option<UpdateResult>,
+    warning: Option<String>,
     restarted: Vec<FollowerRestart>,
 }
 
@@ -139,6 +140,11 @@ impl Updates {
                 let moved = item.progress.as_ref().map(|known| known.phase) != Some(progress.phase);
                 item.progress = Some(progress);
                 moved
+            }
+            UpdateReport::Warning(warning) => {
+                let changed = item.warning.as_ref() != Some(&warning);
+                item.warning = Some(warning);
+                changed
             }
             UpdateReport::Finished(result) => {
                 item.result = Some(result);
@@ -433,6 +439,7 @@ pub(super) async fn status(
             "target": target,
             "progress": item.progress,
             "result": item.result,
+            "warning": item.warning,
             "restarted": item.restarted,
             "followers": followers,
         }));

@@ -64,6 +64,8 @@ const itemSchema = z.object({
   target: targetSchema,
   progress: progressSchema.nullable(),
   result: resultSchema.nullable(),
+  /** What the update left undone, whatever its result. Older nodes name none. */
+  warning: z.string().nullish(),
   /** The followers the node restarted itself, when the job asked it to. */
   restarted: z.array(z.object({ name: z.string(), error: z.string().nullable() })),
   /** Once its template published a version, the linked computers that follow it. */

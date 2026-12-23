@@ -2,6 +2,8 @@ set -eu
 mode=$1
 etc=${CAUDRA_UPDATE_ETC:-/etc}
 parts=${CAUDRA_UPDATE_PARTS:-/run/caudra-update}
+rea=${CAUDRA_UPDATE_REA:-/usr/local/bin/rea}
+npm_cache=${CAUDRA_UPDATE_NPM_CACHE:-/var/cache/caudra-npm}
 ID=
 ID_LIKE=
 . "$etc/os-release"
@@ -31,6 +33,10 @@ packages() {
     esac | sort | cksum
 }
 
+rea_version() {
+    timeout -k 10 60 "$rea" --version </dev/null || true
+}
+
 before=$(packages)
 case $manager in
     apt)
@@ -55,4 +61,15 @@ case $manager in
     apk) apk upgrade --update-cache || exit 1 ;;
     pacman) pacman -Syu --noconfirm || exit 1 ;;
 esac
-test "$(packages)" != "$before" || exit 4
+changed=
+test "$(packages)" = "$before" || changed=1
+if test -x "$rea"; then
+    before=$(rea_version)
+    if npm_config_prefix=${rea%/bin/rea} npm_config_cache=$npm_cache timeout -k 10 600 "$rea" update </dev/null; then
+        test "$(rea_version)" = "$before" || changed=1
+    else
+        printf '\ncaudra-warning: %s\n' "The system packages are up to date, but the REA update failed."
+    fi
+    rm -rf "$npm_cache" || true
+fi
+test -n "$changed" || exit 4

@@ -223,6 +223,7 @@ function ItemRow({ item }: { item: UpdateItem }) {
         )}
       </span>
       {outcome?.detail && <p className={outcome.tone === "error" ? "text-xs break-words whitespace-pre-wrap text-destructive" : "text-xs text-muted-foreground"}>{outcome.detail}</p>}
+      {item.warning && <p className="text-xs break-words text-amber-700 dark:text-amber-400" data-testid="computer-update-warning">{item.warning}</p>}
       {!result && progress?.line && <p className="truncate font-mono text-xs text-muted-foreground" title={progress.line}>{progress.line}</p>}
       {item.restarted.map((restart) => (
         <p key={restart.name} className={restart.error ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
@@ -302,7 +303,7 @@ export function UpdateBanner({ update, show, dismiss }: { update: NodeUpdate; sh
   const { job } = update
   return (
     <Notice
-      tone={job.finished && [...job.items, ...job.nodes].some((item) => item.result?.result === "failed") ? "warning" : "info"}
+      tone={job.finished && ([...job.items, ...job.nodes].some((item) => item.result?.result === "failed") || job.items.some((item) => item.warning)) ? "warning" : "info"}
       role="status"
       data-testid="computer-update-banner"
       action={

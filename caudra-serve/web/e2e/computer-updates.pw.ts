@@ -23,6 +23,7 @@ const FOLLOWERS = [
 const SKIPPED = { name: "e2e-scratch", reason: "Temporary computers are not updated." }
 const UPGRADE_LINE = "Unpacking libc6 (2.39-0ubuntu8.4) over (2.39-0ubuntu8.3) ..."
 const UPGRADE_FAILED = "The package upgrade failed (exit code 100). E: Could not get lock /var/lib/dpkg/lock-frontend"
+const REA_WARNING = "The system packages are up to date, but the REA update failed."
 const RUNNING_ELSEWHERE = { error: "an update is running already. Wait for it to end or cancel it", reason: "invalid" }
 
 interface Runtime {
@@ -152,7 +153,7 @@ test("a person updates chosen computers and restarts a linked computer onto the 
     ])
     const finished = job(true, [
       { target, progress: null, result: { result: "failed", error: UPGRADE_FAILED }, restarted: [], followers: [] },
-      { target: TEMPLATE, progress: null, result: { result: "published", version: 2 }, restarted: [], followers: FOLLOWERS },
+      { target: TEMPLATE, progress: null, result: { result: "published", version: 2 }, warning: REA_WARNING, restarted: [], followers: FOLLOWERS },
     ])
     const route = updates({ targets: [target, TEMPLATE], skipped: [SKIPPED], nodes: [] }, [running, running, finished])
     await page.route(UPDATES, route.handle)
@@ -176,6 +177,7 @@ test("a person updates chosen computers and restarts a linked computer onto the 
 
     await expect(upgrading).toHaveAttribute("data-result", "failed")
     await expect(upgrading).toContainText(UPGRADE_FAILED)
+    await expect(dialog.getByTestId("computer-update-warning")).toHaveText(REA_WARNING)
     await expect(dialog.getByTestId("computer-update-status")).toContainText("Update finished")
     await expect(row(page, first).getByTestId("computer-updating")).toHaveCount(0)
     const followers = dialog.getByTestId("computer-update-followers")

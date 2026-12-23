@@ -43,6 +43,8 @@ const STOPPED: &str = "To stage a node update for the next boot, choose a stoppe
 const NODE_DISKS: &str = "The private node disks aren't available. Stop the computer and start it normally before restarting the node.";
 const MAX_LINE: usize = 4096;
 const KEPT_LINES: usize = 3;
+/// Starts a line of the update script that is kept beside the result.
+pub(super) const WARNING_PREFIX: &str = "caudra-warning: ";
 const PUBLISH_NOTES: &str = "Package updates";
 pub(super) const TEMPORARY: &str = "temporary computers are not updated";
 pub(super) const NO_NETWORK: &str = "it has no network";
@@ -137,6 +139,8 @@ pub struct UpdateProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateReport {
     Progress(UpdateProgress),
+    /// Something the update left undone, whatever its result.
+    Warning(String),
     Finished(UpdateResult),
 }
 
@@ -160,7 +164,7 @@ pub enum UpdateResult {
     Cancelled,
 }
 
-type Report<'a> = &'a (dyn Fn(UpdateProgress) + Send + Sync);
+type Report<'a> = &'a (dyn Fn(UpdateReport) + Send + Sync);
 
 enum Upgrade {
     Changed,
@@ -187,7 +191,11 @@ impl Output {
     }
 
     fn end_line(&mut self, report: &(dyn Fn(String) + Send + Sync)) {
-        let line = String::from_utf8_lossy(&self.partial).trim().to_owned();
+        let line: String = String::from_utf8_lossy(&self.partial)
+            .chars()
+            .filter(|&character| character == '\t' || !character.is_control())
+            .collect();
+        let line = line.trim().to_owned();
         self.partial.clear();
         if line.is_empty() {
             return;
@@ -337,13 +345,13 @@ impl Computers {
         join_all(targets.iter().enumerate().map(|(index, target)| {
             let slots = &slots;
             async move {
-                let item = |progress| report(index, UpdateReport::Progress(progress));
+                let item = |update| report(index, update);
                 let slot = if target.running {
                     Some(None)
                 } else if let Ok(permit) = slots.try_acquire() {
                     Some(Some(permit))
                 } else {
-                    item(UpdateProgress::of(UpdatePhase::Waiting));
+                    item(UpdateReport::phase(UpdatePhase::Waiting));
                     until_cancelled(cancel, slots.acquire())
                         .await
                         .and_then(Result::ok)
@@ -714,7 +722,7 @@ impl Computers {
         let boot = if up {
             previous
         } else {
-            report(UpdateProgress::of(UpdatePhase::Starting));
+            report(UpdateReport::phase(UpdatePhase::Starting));
             self.start_checked(
                 &target.name,
                 Some(&target.id),
@@ -735,7 +743,7 @@ impl Computers {
                 upgrade => upgrade.into(),
             });
         }
-        report(UpdateProgress::of(UpdatePhase::Stopping));
+        report(UpdateReport::phase(UpdatePhase::Stopping));
         let stopped = self
             .stop_at(&target.name, Some(&target.id), Some(boot))
             .await;
@@ -758,7 +766,7 @@ impl Computers {
         report: Report<'_>,
         cancel: &Cancel,
     ) -> Result<Upgrade, RegistryError> {
-        report(UpdateProgress::of(UpdatePhase::Upgrading));
+        report(UpdateReport::phase(UpdatePhase::Upgrading));
         let check = self
             .run_update(target, boot, CHECK, cancel, &|_| {})
             .await?;
@@ -774,7 +782,7 @@ impl Computers {
             let Some(mirrors) = package_mirrors(os_id) else {
                 return Ok(Upgrade::Skipped(MIRRORS_BLOCKED));
             };
-            self.open_mirrors(target.id, boot, saved, mirrors).await?
+            self.open_mirrors(target.id, boot, saved, &mirrors).await?
         } else {
             None
         };
@@ -783,10 +791,13 @@ impl Computers {
         } else {
             DIRECT
         };
-        let lines = |line| {
-            report(UpdateProgress {
-                phase: UpdatePhase::Upgrading,
-                line: Some(line),
+        let lines = |line: String| {
+            report(match line.strip_prefix(WARNING_PREFIX) {
+                Some(warning) => UpdateReport::Warning(warning.to_owned()),
+                None => UpdateReport::Progress(UpdateProgress {
+                    phase: UpdatePhase::Upgrading,
+                    line: Some(line),
+                }),
             });
         };
         let run = self.run_update(target, boot, access, cancel, &lines).await;
@@ -867,15 +878,15 @@ impl Computers {
         template: ComputerId,
         report: Report<'_>,
     ) -> Result<u32, RegistryError> {
-        report(UpdateProgress::of(UpdatePhase::Sealing));
+        report(UpdateReport::phase(UpdatePhase::Sealing));
         let revision = self.template(template).await?.revision;
         let system = self.seal_template(template, revision).await?;
-        report(UpdateProgress::of(UpdatePhase::Previewing));
+        report(UpdateReport::phase(UpdatePhase::Previewing));
         let revision = self.template(template).await?.revision;
         let preview = self.preview_template(template, revision, system).await?;
         self.remove(&preview.record.name, true, Some(&preview.record.id))
             .await?;
-        report(UpdateProgress::of(UpdatePhase::Publishing));
+        report(UpdateReport::phase(UpdatePhase::Publishing));
         let revision = self.template(template).await?.revision;
         self.publish_template(template, revision, system, PUBLISH_NOTES.to_owned())
             .await
@@ -990,9 +1001,9 @@ impl UpdatePlan {
     }
 }
 
-impl UpdateProgress {
-    fn of(phase: UpdatePhase) -> Self {
-        Self { phase, line: None }
+impl UpdateReport {
+    fn phase(phase: UpdatePhase) -> Self {
+        Self::Progress(UpdateProgress { phase, line: None })
     }
 }
 
