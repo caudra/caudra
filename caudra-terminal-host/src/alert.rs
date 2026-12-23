@@ -67,6 +67,13 @@ pub fn visible_text(text: &str) -> String {
         .join(" ")
 }
 
+/// `text` without the control characters that steer a terminal. Its lines and tabs stay.
+pub fn printable_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| matches!(character, '\n' | '\t') || !character.is_control())
+        .collect()
+}
+
 pub fn write_to_terminal(sequence: &str) -> io::Result<()> {
     let mut stdout = stdout().lock();
     stdout
@@ -108,5 +115,10 @@ mod tests {
     #[test_case("\0\t\u{7f}\u{85}\n\u{2003}", FALLBACK_MESSAGE ; "all_control_input_falls_back")]
     fn messages_are_sanitized(message: &str, expected: &str) {
         assert_eq!(sanitize(message), expected);
+    }
+
+    #[test]
+    fn printable_text_keeps_lines_and_tabs() {
+        assert_eq!(printable_text("a\u{1b}[2J\r\n\tb\u{9b}\0"), "a[2J\n\tb");
     }
 }

@@ -8,10 +8,11 @@ import { Thinking } from "#web/chat/thinking"
 import type { TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "#web/chat/timeline-row"
 import { DETAIL_LABELS } from "@/chat/tools/model"
+import { ToolView } from "#web/chat/tools/row"
 import { TranscriptContext } from "@/chat/transcript"
 import { TURN_LABELS } from "@/chat/turn/facts"
 import type { MessageItem } from "@/chat/types"
-import { sourceOf } from "@/test/transcript"
+import { runAt, sourceOf } from "@/test/transcript"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -54,7 +55,7 @@ async function shown(host: HTMLElement): Promise<string[]> {
   return [...(document.querySelector(PANEL)?.querySelectorAll("dt, dd") ?? [])].map((cell) => cell.textContent ?? "")
 }
 
-describe("what a reply's or a thought's details say", () => {
+describe("what the details of a reply, a thought or a call say", () => {
   test.each<[string, Pick<MessageItem, "model" | "thinking">, number | undefined, RowFacts]>([
     ["a model and its thinking level", { model: MODEL, thinking: THINKING }, undefined, { facts: [MODEL_FACT, THINKING_FACT] }],
     ["a model with no thinking level", { model: MODEL, thinking: null }, undefined, { facts: [MODEL_FACT] }],
@@ -80,6 +81,24 @@ describe("what a reply's or a thought's details say", () => {
 
   test("an ended thought's ⋮ says its model, its thinking level and how long it took", async () => {
     expect(await shown(drawn(message("thought", { model: MODEL, thinking: THINKING, durationMs: TOOK_MS })))).toEqual([TURN_LABELS.model, MODEL, TURN_LABELS.thinking, THINKING, DETAIL_LABELS.took, TOOK])
+  })
+
+  test.each([[40, "", "<0.1s"], [TOOK_MS, TOOK, TOOK]])("a call that ran %d ms says %p on its row and %p in its ⋮", async (durationMs, onRow, inDetails) => {
+    const call = { title: "ls", toolName: "shell", kind: null, ...runAt("completed"), durationMs, content: [], rawInput: null, rawOutput: null, subagentId: null }
+    const host = document.createElement("div")
+    document.body.append(host)
+    root = createRoot(host)
+    act(() => root!.render(<ToolView item={{ type: "tool", key: "tool:t", id: "t", early: null, call }} />))
+
+    expect(host.querySelector(".tool-clock")?.textContent).toBe(onRow)
+    expect((await shown(host)).slice(0, 2)).toEqual([DETAIL_LABELS.took, inDetails])
+  })
+
+  test("a thought under a second says its time in its ⋮ alone", async () => {
+    const host = drawn(message("thought", { durationMs: 40 }))
+
+    expect(host.querySelector(".thought-time")).toBeNull()
+    expect(await shown(host)).toEqual([DETAIL_LABELS.took, "<0.1s"])
   })
 
   test("a thought with nothing known still has a Copy menu", () => {

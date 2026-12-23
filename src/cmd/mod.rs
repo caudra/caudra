@@ -41,6 +41,8 @@ mod subcmd;
 mod tui;
 mod usage;
 mod workcell_runtime;
+#[cfg(target_os = "linux")]
+pub use workcell_runtime::computer_tools;
 mod worktree;
 
 use std::any::Any;
@@ -832,6 +834,19 @@ pub fn dispatch(
         }) => return serve::run(port, bind, replace, no_startup_link, no_open, &cli, held),
         Some(Command::Node {
             action:
+                Some(NodeAction::Ask {
+                    prompt,
+                    directory,
+                    session,
+                    model,
+                    allow_changes,
+                }),
+            ..
+        }) => {
+            return node::ask(prompt, directory, session, model, allow_changes).map(Finish::Exit);
+        }
+        Some(Command::Node {
+            action:
                 Some(NodeAction::Install {
                     yes,
                     roots,
@@ -854,8 +869,9 @@ pub fn dispatch(
             hubs,
             name,
             invitation_file,
+            forwarding,
         }) => {
-            return node::run(roots, hubs, name, invitation_file, &cli, held);
+            return node::run(roots, hubs, name, invitation_file, forwarding, &cli, held);
         }
         Some(Command::Link {
             action,

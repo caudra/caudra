@@ -224,6 +224,8 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
+#[cfg(target_os = "linux")]
+pub use link::{AskError, ComputerAsk, ask_from_computer, managed_computer_node};
 pub use link::{
     AttachError, CollectionsError, HeadlessNode, LimitDefaults, LimitsChange, LinkPath, LinkPhase,
     LinkStore, LinkTransport, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
@@ -233,9 +235,9 @@ pub use link::{
     PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE, change_limits, change_mail_token,
     collection_lines, create_mail_subscription, create_mail_token, follow_provider_account_renames,
     grant_node, hub_lines, hub_reach, hub_status, install_hub_choices, invite_node, limit_lines,
-    mail_command, mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
-    pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
-    reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
+    linked_labels, mail_command, mail_subscriptions, mail_tokens, manage_hub, node_lines,
+    own_node_id, pair_hub, pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription,
+    remove_node, reset_key, reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
 };
 #[cfg(caudra_computers)]
 pub use link::{
@@ -964,6 +966,10 @@ impl Server {
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
         #[cfg(caudra_computers)]
         {
+            if let Ok(links) = &links {
+                runtime.spawn(Arc::clone(links).reconcile_local_revocations());
+                runtime.spawn(Arc::clone(links).supervise_computers(Arc::clone(&computers)));
+            }
             runtime.spawn(Arc::clone(&computers).reconcile());
             runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
             if let Ok(links) = &links {

@@ -178,7 +178,7 @@ All `_caudra/btw/*` notifications carry `sessionId`, numeric `runId`, the same n
 | `text`, `thinking` | `text` |
 | `tool` | `toolCallId`, `tool`, `status` (`running`, `completed`, or `failed`), `summary` |
 | `session` | Parallel `update` in `session/update` format for the same step. Reuse turn rendering for `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, or `tool_call_update` with `messageId` and `_meta.caudra`. |
-| `event` | `notification` with `_caudra/event` params for annotations, batch and code progress, decisions, and live `shellOutput`. Running output has no duplicate `session` step. `runId` belongs to the side question. Apply only to its `asideId`. |
+| `event` | `notification` with `_caudra/event` params for annotations, batch and code progress, decisions, [prompt progress](/docs/acp/structured-output/#additional-events), and live `shellOutput`. Running output has no duplicate `session` step. `runId` belongs to the side question. Apply only to its `asideId`. |
 
 Tool approvals use `session/request_permission`. [Page large output](/docs/acp/structured-output/#bounded-output-pages) with `sessionId` and `toolCallId`.
 

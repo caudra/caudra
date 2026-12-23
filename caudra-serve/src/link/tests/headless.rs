@@ -58,6 +58,7 @@ use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::browser::{NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, browser_reach};
 #[cfg(unix)]
 use crate::client::Client;
+use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{read_record, record_path};
 #[cfg(unix)]
@@ -65,10 +66,13 @@ use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     ALREADY_PAIRED_LINE, HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE,
-    NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, manage_hub,
-    own_node_id, pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
+    NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status,
+    linked_labels, manage_hub, own_node_id, pair_hub, pair_unless_paired, remove_hub, reset_key,
+    reset_key_preview,
 };
 use crate::link::node_controls::NODE_PAGE_PATH;
+use crate::link::now_ms;
+use crate::link::registry::{Grant, NodeRegistry};
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
 #[cfg(unix)]
 use crate::manage::CAPABILITIES_PATH;
@@ -1040,6 +1044,30 @@ fn an_invitation_pairs_a_node_once_and_again_only_after_a_key_reset() {
     assert_ne!(second, first);
     assert!(rig.node(&first).is_some());
     assert!(rig.node(&second).is_some());
+}
+
+#[test]
+fn the_label_of_each_paired_machine_is_read_from_the_servers_state() {
+    let root = private_dir();
+    let state = state_dir(&root);
+    assert!(linked_labels(&state).unwrap().is_empty());
+    let serve = root.path().canonicalize().unwrap().join(SERVE_DIRECTORY);
+    fs::create_dir(&serve).unwrap();
+    let registry = NodeRegistry::open(&serve).unwrap();
+    let labelled = NodeIdentity::generate().unwrap().public().clone();
+    let unnamed = NodeIdentity::generate().unwrap().public().clone();
+    let grant = Grant {
+        label: Some(RENAMED.to_owned()),
+        ..Grant::default()
+    };
+    let id = registry.trust(&labelled, now_ms(), &grant).unwrap().id;
+    registry
+        .trust(&unnamed, now_ms(), &Grant::default())
+        .unwrap();
+
+    let labels = linked_labels(&state).unwrap();
+
+    assert_eq!(labels, [(id, RENAMED.to_owned())].into());
 }
 
 /// A pin under the invitation's hub id, of a key other than the one the

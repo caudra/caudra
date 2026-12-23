@@ -1,5 +1,6 @@
 pub mod calibration;
 mod cassette;
+pub mod computer;
 pub mod decision_pricing;
 pub mod embedding_pricing;
 pub mod embeddings;

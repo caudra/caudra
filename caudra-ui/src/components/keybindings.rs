@@ -5,7 +5,8 @@ use strum::EnumIter;
 use unicode_width::UnicodeWidthStr;
 
 use crate::components::{
-    audit_log, autopilot_panel, decisions_modal, env_modal, goal_panel, hooks_modal, settings_modal,
+    audit_log, autopilot_panel, computers_modal, decisions_modal, env_modal, goal_panel,
+    hooks_modal, settings_modal,
 };
 
 /// Spelled once because three tables quote it.
@@ -463,6 +464,7 @@ pub enum KeybindContext {
     Decisions,
     AutopilotPanel,
     GoalPanel,
+    Computers,
     Workbench,
     WorkbenchExplorer,
     WorkbenchEditor,
@@ -505,6 +507,7 @@ impl KeybindContext {
             Self::Decisions => "Decisions",
             Self::AutopilotPanel => "Autopilot Panel",
             Self::GoalPanel => "Goal Panel",
+            Self::Computers => "Computers",
             Self::Workbench => "Workbench",
             Self::WorkbenchExplorer => "Workbench Explorer",
             Self::WorkbenchEditor => "Workbench Editor",
@@ -532,7 +535,8 @@ impl KeybindContext {
             | Self::Hooks
             | Self::Decisions
             | Self::AutopilotPanel
-            | Self::GoalPanel => Some(Self::Picker),
+            | Self::GoalPanel
+            | Self::Computers => Some(Self::Picker),
             Self::WorkbenchExplorer
             | Self::WorkbenchEditor
             | Self::WorkbenchSourceControl
@@ -1824,6 +1828,36 @@ pub const KEYBINDS: &[Keybind] = &[
         label: KeyLabel::Single(audit_log::CLOSE_LABEL),
         description: "Close, as Esc does",
         context: KeybindContext::GoalPanel,
+    },
+    Keybind {
+        label: KeyLabel::Single(key::ENTER.label),
+        description: "Open the computer's sessions, then a session's transcript",
+        context: KeybindContext::Computers,
+    },
+    Keybind {
+        label: KeyLabel::Single(key::ESC.label),
+        description: "Go back one level, or close from the list of computers",
+        context: KeybindContext::Computers,
+    },
+    Keybind {
+        label: KeyLabel::Single(key::REFRESH.label),
+        description: "Read the list or the transcript again",
+        context: KeybindContext::Computers,
+    },
+    Keybind {
+        label: KeyLabel::Alt(computers_modal::NEXT_LABEL, computers_modal::PREVIOUS_LABEL),
+        description: "In a transcript, go to the next or previous message",
+        context: KeybindContext::Computers,
+    },
+    Keybind {
+        label: KeyLabel::Single(computers_modal::COPY_TRANSCRIPT_LABEL),
+        description: "In a transcript, copy all of it as text",
+        context: KeybindContext::Computers,
+    },
+    Keybind {
+        label: KeyLabel::Single(computers_modal::CLOSE_LABEL),
+        description: "In a transcript, close the view",
+        context: KeybindContext::Computers,
     },
     Keybind {
         label: KeyLabel::Single(leader::WORKBENCH.label),

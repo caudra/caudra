@@ -515,6 +515,16 @@ struct SseChunk {
     #[serde(default)]
     choices: Vec<ChunkChoice>,
     usage: Option<ChunkUsage>,
+    /// llama.cpp reports how much of the prompt it has read.
+    prompt_progress: Option<PromptProgress>,
+}
+
+#[derive(Deserialize)]
+struct PromptProgress {
+    processed: u32,
+    total: u32,
+    #[serde(default)]
+    cache: u32,
 }
 
 struct ToolAccumulator {
@@ -602,6 +612,21 @@ pub async fn parse_sse(
                     .map_or(0, |details| details.reasoning_tokens)
                     .min(u.completion_tokens),
             };
+        }
+
+        if let Some(PromptProgress {
+            processed,
+            total,
+            cache,
+        }) = chunk.prompt_progress
+        {
+            event_tx
+                .send_async(ProviderEvent::PromptProgress {
+                    processed,
+                    total,
+                    cache,
+                })
+                .await?;
         }
 
         let Some(choice) = chunk.choices.into_iter().next() else {
@@ -1150,6 +1175,39 @@ data: [DONE]\n";
             }
             assert_eq!(deltas, vec!["Hello", " world"]);
         })
+    }
+
+    #[test]
+    fn parse_sse_reports_prompt_progress_before_the_answer() {
+        let sse = "\
+data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"prompt_progress\":{\"total\":1000,\"cache\":50,\"processed\":50,\"time_ms\":1}}\n\
+\n\
+data: {\"choices\":[],\"prompt_progress\":{\"total\":1000,\"cache\":50,\"processed\":1000,\"time_ms\":900}}\n\
+\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\
+\n\
+data: [DONE]\n";
+        let (tx, rx) = flume::unbounded();
+        smol::block_on(parse_sse(
+            Cursor::new(sse.as_bytes()),
+            &tx,
+            TEST_STREAM_TIMEOUT,
+        ))
+        .unwrap();
+        drop(tx);
+
+        let events: Vec<_> = rx
+            .iter()
+            .map(|event| match event {
+                ProviderEvent::PromptProgress {
+                    processed,
+                    total,
+                    cache,
+                } => Some((processed, total, cache)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events, [Some((50, 1000, 50)), Some((1000, 1000, 50)), None]);
     }
 
     #[test_case(r#"{"reasoning_tokens":4}"#, 4 ; "reasoning_reported")]

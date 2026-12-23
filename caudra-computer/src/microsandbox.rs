@@ -4,6 +4,7 @@
 mod homes;
 mod initial_home;
 mod loads;
+pub mod node;
 mod policy;
 mod templates;
 
@@ -17,6 +18,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use caudra_storage::id::ComputerId;
 use microsandbox::jobs::{JobEvent, JobReplay};
 use microsandbox::logs::LogOptions;
 use microsandbox::protocol::exec::{ExecFailed, ExecFailureKind};
@@ -41,6 +43,9 @@ use thiserror::Error;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use self::homes::Homes;
+use self::node::{
+    ArtifactError, BuildPin, GuestTarget, NodeDevices, NodeLaunch, NodeProcess, matching_builds,
+};
 pub(crate) use self::policy::host_addresses;
 use crate::backend::{
     BackendError, Cancel, Capture, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
@@ -441,7 +446,77 @@ impl ComputerBackend for MicrosandboxBackend {
     }
 
     async fn verify_home(&self, name: &str, home: &str) -> Result<(), BackendError> {
-        self.verify_attachment(name, home).await
+        self.verify_attachment(name, home, None).await
+    }
+
+    async fn verify_boot_home(&self, name: &str, id: ComputerId) -> Result<(), BackendError> {
+        self.verify_attachment(name, &id.to_string(), Some(id))
+            .await
+    }
+
+    async fn prepare_node_disks(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+        enabled: bool,
+    ) -> Result<(), BackendError> {
+        NodeDevices::configure_stopped(
+            &self.sandboxes,
+            &self.context.config().home(),
+            name,
+            id,
+            private_home,
+            enabled,
+        )
+        .await
+    }
+
+    async fn remove_node_disks(&self, id: ComputerId) -> Result<(), BackendError> {
+        NodeDevices::remove_after_stop(&self.context.config().home(), id).await
+    }
+
+    async fn verify_node_disks(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+    ) -> Result<(), BackendError> {
+        self.check_node_devices(name, id, private_home).await
+    }
+
+    async fn start_node(
+        &self,
+        name: &str,
+        launch: NodeLaunch,
+    ) -> Result<NodeProcess, BackendError> {
+        self.launch_node(name, launch).await
+    }
+
+    async fn node_builds(&self) -> Result<Vec<[u8; 32]>, BackendError> {
+        let home = self.context.config().home();
+        match spawn_blocking(move || matching_builds(&home)).await {
+            Ok(Ok(builds)) => Ok(builds),
+            Ok(Err(ArtifactError::Unstamped)) => Ok(Vec::new()),
+            Ok(Err(error)) => Err(BackendError::Invalid(error.to_string())),
+            Err(error) => Err(BackendError::Invalid(error.to_string())),
+        }
+    }
+
+    async fn reconcile_local_node(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+        user: &str,
+        digest: [u8; 32],
+    ) -> Result<(), BackendError> {
+        let pin = GuestTarget::native()
+            .and_then(|target| BuildPin::for_local_hub(target, digest))
+            .map_err(|error| BackendError::Invalid(error.to_string()))?;
+        self.install_cached_node(name, id, private_home, user, pin)
+            .await
+            .map(drop)
     }
 
     async fn remove_home(&self, id: &str) -> Result<(), BackendError> {

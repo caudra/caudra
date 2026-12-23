@@ -1,3 +1,4 @@
+import type { StructuredNotification } from "@/acp/structured"
 import type { ChatEvent } from "@/chat/types"
 
 /** One EWMA over the reported deltas, as the TUI's `PromptRate` keeps it. */
@@ -94,7 +95,7 @@ function restarted(prefill: Prefill): Prefill {
 export function prefillAfter(prefill: Prefill, event: ChatEvent): Prefill {
   switch (event.type) {
     case "prefill":
-      return progressed(prefill, event.progress, event.at)
+      return progressed(event.ordered && prefill.answered ? restarted(prefill) : prefill, event.progress, event.at)
     case "update":
       return ANSWERS.has(event.update.sessionUpdate) ? answered(prefill) : prefill
     case "structured": {
@@ -115,6 +116,17 @@ export function prefillAfter(prefill: Prefill, event: ChatEvent): Prefill {
     default:
       return prefill
   }
+}
+
+/** The progress `notification` reports, or null where it reports something else. */
+export function progressOf({ event }: StructuredNotification): PrefillProgress | null {
+  return "type" in event && event.type === "prompt_progress" ? { processed: event.processed, total: event.total, cache: event.cache } : null
+}
+
+/** What `notification` tells the chat of a run whose steps arrive in order, as heard at `at`. */
+export function orderedEvent(notification: StructuredNotification, at: number | null): ChatEvent {
+  const progress = progressOf(notification)
+  return progress === null ? { type: "structured", notification } : { type: "prefill", progress, at, ordered: true }
 }
 
 /** How much of `total` `part` is, in whole percent. */

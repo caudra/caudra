@@ -62,6 +62,7 @@ private const val SESSION_IN_USE = -32001
 private const val PAGE_TIMEOUT_MS = 30_000L
 private const val CONFIG_TIMEOUT_MS = 30_000L
 internal const val CONFIG_TIMEOUT = "The hub didn't confirm the change. Reconnect to check the session settings."
+private const val CHECK_PERMISSIONS = "Check this session’s permissions before sending."
 private const val HOLDER_TIMEOUT_MS = 2_000L
 private const val HELD = "The hub couldn't open this session while it was in use. If you have it open in a terminal, close it there, then reconnect."
 private const val TRANSFERABLE = "Close this session in the terminal, or use the web app to move it to the hub. Then reconnect here."
@@ -102,6 +103,7 @@ internal data class ChatState(
     val returned: Draft? = null,
     val attachments: AttachmentSupport = AttachmentSupport(),
     val controls: ChatControls? = null,
+    val start: ChatControls? = null,
     val configuring: Boolean = false,
     val pending: List<PendingPrompt> = emptyList(),
     val inFlight: String? = null,
@@ -109,6 +111,7 @@ internal data class ChatState(
     val retrySafe: Boolean = false,
     val owner: OwnerQueue? = null,
     val progress: TodoProgress? = null,
+    val prefill: Prefill? = null,
 ) {
     val canQueue get() = phase == Phase.Ready && running && !stopping && !sending && !configuring &&
         asks.isEmpty() && held.isEmpty() && owner?.features?.contains("queue/messageId") == true
@@ -119,7 +122,9 @@ internal data class ChatState(
     val held get() = pending.filterNot { it.messageId == inFlight }
 
     fun canConfigure(option: String): Boolean {
-        if (phase != Phase.Ready || sessionId == null || configuring || sending || stopping || (inFlight != null && !running)) return false
+        if (phase != Phase.Ready || configuring || sending) return false
+        if (sessionId == null) return start != null
+        if (stopping || (inFlight != null && !running)) return false
         return option == MODEL_OPTION || option == EFFORT_OPTION || canSend
     }
 }
@@ -174,6 +179,7 @@ internal class ChatController(
     private val handoff: Launch? = null,
     private val worker: CoroutineDispatcher = Dispatchers.Default,
     val side: SideConversation = SideConversation(),
+    private val choices: StartChoices = StartChoices({ null }, { _, _ -> }),
     private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -188,6 +194,8 @@ internal class ChatController(
     private var retryable = true
     private var changing = false
     private var managing = false
+    var models: ModelCatalog? = null
+        private set
     private var complete = true
     private val mutableState = MutableStateFlow(ChatState(sessionId = sessionId, title = opening?.title?.takeIf { it.isNotBlank() } ?: NEW_TITLE,
         fresh = initialFresh.takeIf { handoff == null || handoff.destination == handoff.shown.item.place.key },
@@ -251,9 +259,15 @@ internal class ChatController(
 
     fun configure(configId: String, value: String) {
         val connection = current ?: return
-        val id = sessionId ?: return
         val state = state.value
         if (!state.canConfigure(configId)) return
+        val id = sessionId
+        if (id == null) {
+            state.start?.option(configId)?.choice(value) ?: return
+            choices.choose(node, models, configId, value)
+            mutableState.update { it.copy(start = choices.controls(node, models)) }
+            return
+        }
         val params = state.controls?.params(id, configId, value) ?: return
         mutableState.update { it.copy(configuring = true, notice = null) }
         scope.launch {
@@ -288,6 +302,8 @@ internal class ChatController(
         scope.launch {
             try {
                 startSession(connection)
+                val problem = settle(connection)
+                if (problem != CHECK_PERMISSIONS) mutableState.update { it.copy(notice = problem) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -491,9 +507,11 @@ internal class ChatController(
                 }
                 launch.session = id
                 launch.started(id)
+                val problem = settle(connection)
                 mutableState.update { it.copy(sending = false, source = null) }
-                if (!card || state.value.controls?.elevated != false || !send(message)) {
-                    mutableState.update { it.copy(returned = Draft(message), notice = if (card) "Check this session’s permissions before sending." else null) }
+                if (!card || problem != null || !send(message)) {
+                    val notice = problem ?: CHECK_PERMISSIONS
+                    mutableState.update { it.copy(returned = Draft(message), notice = notice.takeIf { card || it != CHECK_PERMISSIONS }) }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -526,8 +544,9 @@ internal class ChatController(
                 }
                 val creating = sessionId == null
                 val id = sessionId ?: startSession(requireNotNull(connection))
-                if (creating && state.value.controls?.elevated != false) {
-                    mutableState.update { it.copy(returned = restore, notice = "Check this session’s permissions before sending.") }
+                val unsettled = if (creating) settle(requireNotNull(connection)) else null
+                if (unsettled != null) {
+                    mutableState.update { it.copy(returned = restore, notice = unsettled) }
                     return@launch
                 }
                 val entry = PendingPrompt(node, id, state.value.title, MessageIds.next(), newId(), prompt, files = files)
@@ -706,7 +725,8 @@ internal class ChatController(
 
     private suspend fun connect() {
         drop()
-        mutableState.update { it.copy(phase = Phase.Connecting, asks = emptyList(), running = false, stopping = false, inFlight = null, retrySafe = false, owner = null) }
+        models = null
+        mutableState.update { it.copy(phase = Phase.Connecting, asks = emptyList(), running = false, stopping = false, inFlight = null, retrySafe = false, owner = null, start = null) }
         val frames = Channel<Frame>(Channel.UNLIMITED)
         var connection: Connection? = null
         try {
@@ -739,6 +759,7 @@ internal class ChatController(
             val features = extensions?.strings("features").orEmpty()
             opened.childSessions = extensions?.opt("childSessions") == true && extensions.opt("childWork") == true
             opened.hostFeatures = features
+            if (id == null && START_MODEL_FEATURE in features) models = ModelCatalog.parse(init.optJSONObject("_meta")?.optJSONObject("caudra"))
             val attachments = AttachmentSupport.parse(capabilities?.optJSONObject("promptCapabilities"), "prompt/pdf" in features)
             val loaded = if (id != null && cwd != null) {
                 transcript.clear()
@@ -750,8 +771,9 @@ internal class ChatController(
                 complete = loaded == null || !History.partial(loaded)
                 val progress = transcript.progress(complete)
                 mutableState.update { it.copy(phase = Phase.Ready, retrySafe = PROMPT_RETRY in features, attachments = attachments,
-                    entries = entries, title = renamed ?: transcript.title ?: it.title, progress = progress,
-                    controls = loaded?.let(::controls), history = loaded?.let(History::fromLoad)) }
+                    entries = entries, title = renamed ?: transcript.title ?: it.title, progress = progress, prefill = transcript.prefill,
+                    controls = loaded?.let(::controls), history = loaded?.let(History::fromLoad),
+                    start = if (id == null) choices.controls(node, models) else null) }
                 if (loaded != null) sessionFeatures(opened, loaded)
                 drain()
             }
@@ -928,7 +950,8 @@ internal class ChatController(
             verify()
         }
         if (connection !== current) throw ConnectionLost(CONNECTION_CLOSED)
-        val result = connection.peer.request(SESSION_NEW, newSessionParams(place.root))
+        val model = state.value.start?.option(MODEL_OPTION)?.current?.takeIf { it != NODE_DEFAULT }
+        val result = connection.peer.request(SESSION_NEW, newSessionParams(place.root, model))
         if (connection !== current) throw ConnectionLost(CONNECTION_CLOSED)
         val id = result.getString("sessionId")
         sessionId = id
@@ -936,6 +959,40 @@ internal class ChatController(
         mutableState.update { it.copy(sessionId = id, controls = controls(result)) }
         sessionFeatures(connection, result)
         return id
+    }
+
+    private suspend fun settle(connection: Connection): String? {
+        val start = state.value.start
+        for (id in listOf(MODEL_OPTION, EFFORT_OPTION, PERMISSIONS_OPTION)) {
+            val option = start?.option(id) ?: continue
+            if (option.current != NODE_DEFAULT && !settle(connection, start, option)) {
+                return "Couldn’t set ${option.name} to ${option.currentName}. Check Controls before sending."
+            }
+        }
+        val chosen = start?.option(PERMISSIONS_OPTION)?.current ?: NODE_DEFAULT
+        return CHECK_PERMISSIONS.takeIf { chosen == NODE_DEFAULT && state.value.controls?.elevated != false }
+    }
+
+    private suspend fun settle(connection: Connection, start: ChatControls, option: ControlOption): Boolean {
+        val controls = state.value.controls ?: return false
+        if (option.id == EFFORT_OPTION) {
+            val model = start.option(MODEL_OPTION)?.current?.ifEmpty { models?.default?.id }
+            if (controls.option(MODEL_OPTION)?.current != model) return false
+        }
+        if (controls.option(option.id)?.current == option.current) return true
+        if (option.id == MODEL_OPTION) return false
+        val params = controls.params(sessionId ?: return false, option.id, option.current) ?: return false
+        try {
+            val response = withTimeoutOrNull(CONFIG_TIMEOUT_MS) { connection.peer.request(SET_CONFIG_OPTION, params) }
+            if (response == null) lost(connection, CONFIG_TIMEOUT)
+            if (response == null || connection !== current) return false
+            mutableState.update { it.copy(controls = it.controls?.updated(response) ?: ChatControls(emptyList(), null, null)) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return false
+        }
+        return state.value.controls?.option(option.id)?.current == option.current
     }
 
     private suspend fun createTree(source: Place, fresh: Fresh): Place {
@@ -1037,6 +1094,10 @@ internal class ChatController(
                 val owner = params.text("sessionId") ?: sessionId
                 updateAsks(state.value.asks.filterNot { it is QuestionAsk && it.sessionId == owner && it.nativeId == nativeId })
             }
+            MODELS_CHANGED -> if (sessionId == null && models != null) {
+                models = ModelCatalog.parse(params) ?: models
+                mutableState.update { it.copy(start = it.start?.let { choices.controls(node, models) }) }
+            }
             SESSION_RENAMED -> if (ours(params)) renamed = params.text("title")
             SESSION_CLOSED -> if (ours(params)) {
                 lost(connection, SESSION_GONE)
@@ -1091,9 +1152,10 @@ internal class ChatController(
         if (state.value.phase == Phase.Connecting) return
         val title = renamed ?: transcript.title
         val progress = transcript.progress(complete)
-        if (!transcript.changed && (title == null || title == state.value.title) && progress === state.value.progress) return
+        if (!transcript.changed && (title == null || title == state.value.title) && progress === state.value.progress &&
+            transcript.prefill === state.value.prefill) return
         val entries = if (transcript.changed) transcript.snapshot() else state.value.entries
-        mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress) }
+        mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress, prefill = transcript.prefill) }
     }
 
     private suspend fun canTransfer(): Boolean {
@@ -1122,7 +1184,7 @@ internal class ChatController(
         drop()
         flush()
         mutableState.update {
-            it.copy(phase = Phase.Offline(reason, held), asks = emptyList(), running = false, stopping = false, inFlight = null, configuring = false, controls = null, owner = null)
+            it.copy(phase = Phase.Offline(reason, held), asks = emptyList(), running = false, stopping = false, inFlight = null, configuring = false, controls = null, owner = null, start = null)
         }
     }
 

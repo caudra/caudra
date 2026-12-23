@@ -3,13 +3,14 @@ use std::time::Duration;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    Claim, ComputerKind, ComputerRecord, ComputerStoreError, Intent, Launch, Lease, Lifecycle,
-    LifecycleError, Origin, Sealed, SystemId, SystemState, Template, TemplateSource,
-    TemplateSystem,
+    BootPurpose, Claim, ComputerKind, ComputerNode, ComputerRecord, ComputerStoreError, Intent,
+    Launch, Lease, Lifecycle, LifecycleError, Origin, Sealed, SystemId, SystemState, Template,
+    TemplateSource, TemplateSystem,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
+use self::disposable::NewNode;
 use super::network::FirstFirewall;
 use super::{
     AdminAccess, Computer, ComputerSettings, Computers, Creating, RegistryError, USER_CREATOR,
@@ -20,6 +21,7 @@ use crate::backend::{
 };
 use crate::catalog::{CatalogImage, ImageCapabilities};
 use crate::firewall::Policy;
+use crate::microsandbox::node::NodeTransport;
 use crate::progress::{Phase, Progress};
 
 pub(super) mod actions;
@@ -63,6 +65,17 @@ fn home_user(settings: &ComputerSettings) -> Result<&str, RegistryError> {
         .user
         .as_deref()
         .ok_or_else(|| RegistryError::Invalid(UNSUPPORTED_BASE.to_owned()))
+}
+
+impl ComputerSettings {
+    pub fn node_user(&self) -> Option<&str> {
+        let user = self.capabilities.user.as_deref()?;
+        let supported = match self.image_id.as_deref() {
+            Some(image) => base_user(image) == Some(user),
+            None => BASES.iter().any(|(_, account)| *account == user),
+        };
+        supported.then_some(user)
+    }
 }
 
 pub(super) fn claim(plan: Option<String>) -> Claim {
@@ -169,7 +182,7 @@ impl Computers {
         self.check_disks(&request.size, request.home_gib)?;
         let home_gib = request.home_gib;
         let record = self.base_record(request, AdminAccess::Allowed).await?;
-        self.reserve_private(record, None, home_gib, None, Policy::offline())
+        self.reserve_private(record, None, home_gib, None, Policy::offline(), None)
             .await
     }
 
@@ -298,6 +311,7 @@ impl Computers {
             request.home_gib,
             Some(request.version),
             firewall,
+            None,
         )
         .await
     }
@@ -345,7 +359,14 @@ impl Computers {
             },
         };
         let preview = self
-            .reserve_private(record, Some(origin), home_gib, None, Policy::offline())
+            .reserve_private(
+                record,
+                Some(origin),
+                home_gib,
+                None,
+                Policy::offline(),
+                None,
+            )
             .await?;
         if candidate.state == SystemState::Candidate
             && let Err(error) = self
@@ -399,6 +420,7 @@ impl Computers {
         home_gib: u32,
         version: Option<u32>,
         firewall: Policy,
+        node: Option<NewNode>,
     ) -> Result<Computer, RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
         let _lock = self.operation_lock(record.id, &record.name).await?;
@@ -423,6 +445,18 @@ impl Computers {
             allocated = true;
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
+            }
+            if let Some(NewNode {
+                hub,
+                host,
+                archive_sha256,
+            }) = node
+            {
+                let lease = lease.clone();
+                self.with_store(move |store| {
+                    store.enroll_new_node(&lease, hub, host, archive_sha256, now_millis())
+                })
+                .await?;
             }
             self.boot_private(&record, &state, Some(source), Some(firewall.into()))
                 .await?;
@@ -477,6 +511,57 @@ impl Computers {
         Ok((FreshSource::Capture(disk.capture), disk.admin))
     }
 
+    async fn boot_node(
+        &self,
+        state: &Lifecycle,
+        settings: &ComputerSettings,
+    ) -> Result<Option<ComputerNode>, RegistryError> {
+        if state.boot_purpose != BootPurpose::Normal
+            || state.kind == ComputerKind::Draft
+            || settings.node_user().is_none()
+        {
+            return Ok(None);
+        }
+        let id = state.computer;
+        let deadline = state.launch.deadline_ms;
+        let node = self
+            .with_store(move |store| store.node_enrollment(id))
+            .await?;
+        Ok(node.filter(|node| {
+            node.expires_at == deadline && deadline.is_none_or(|end| end > now_millis())
+        }))
+    }
+
+    async fn install_boot_node(
+        &self,
+        name: &str,
+        state: &Lifecycle,
+        settings: &ComputerSettings,
+        node: Option<ComputerNode>,
+    ) {
+        let (Some(node), Some(user)) = (node, settings.node_user()) else {
+            return;
+        };
+        let install = async {
+            if self.boot_node(state, settings).await?.as_ref() != Some(&node) {
+                return Ok(());
+            }
+            self.backend
+                .reconcile_local_node(
+                    name,
+                    node.computer,
+                    settings.home_gib.is_some(),
+                    user,
+                    node.archive_sha256,
+                )
+                .await
+                .map_err(RegistryError::from)
+        };
+        if let Err(error) = install.await {
+            tracing::warn!(computer = %node.computer, boot = state.boot, %error, "Caudra node installation unavailable for this boot");
+        }
+    }
+
     pub(super) async fn boot_private(
         &self,
         record: &ComputerRecord,
@@ -501,6 +586,7 @@ impl Computers {
             return Err(RegistryError::Invalid(MISSING_HOME.to_owned()));
         }
         let fresh = source.is_some();
+        let node = self.boot_node(state, &settings).await?;
         let name = runtime(record, state);
         let mut port = record.desktop_port;
         if let Some((source, _)) = source {
@@ -524,11 +610,16 @@ impl Computers {
                 .zip(port)
                 .map(|(guest, host)| PublishedPort { host, guest });
             let (policy, revision) = self.fresh_policy(record.id, initial_policy).await?;
+            let transport = match state.kind {
+                ComputerKind::Disposable => NodeTransport::Pipe,
+                _ => NodeTransport::Vsock,
+            };
             let spec = FreshSpec {
                 name: name.clone(),
                 source,
                 size,
                 home: settings.home_gib.map(|_| record.id.to_string()),
+                node: node.as_ref().map(|node| (node.computer, transport)),
                 policy,
                 desktop,
                 max_duration,
@@ -539,11 +630,14 @@ impl Computers {
                 .await?;
             self.confirm_policy(record.id, state.boot, revision).await?;
         } else {
-            if settings.home_gib.is_some() {
-                self.backend
-                    .verify_home(&name, &record.id.to_string())
-                    .await?;
-            }
+            self.backend
+                .prepare_node_disks(
+                    &name,
+                    record.id,
+                    settings.home_gib.is_some(),
+                    node.is_some(),
+                )
+                .await?;
             let desktop = settings.capabilities.vnc_port.zip(port);
             let policy = self.boot_policy(record.id).await?;
             port = self
@@ -559,6 +653,7 @@ impl Computers {
             self.prepare_control(&name, fresh).await?;
         }
         self.enforce_admin(&name, state, &settings).await?;
+        self.install_boot_node(&name, state, &settings, node).await;
         self.boot_volatile_desktop(record, state.boot, &settings, &name, port)
             .await?;
         check_deadline(state, now_millis())
@@ -576,9 +671,7 @@ impl Computers {
             Err(error) => return Err(error.into()),
             Ok(info) => {
                 if decode(record)?.home_gib.is_some() {
-                    self.backend
-                        .verify_home(&name, &record.id.to_string())
-                        .await?;
+                    self.backend.verify_boot_home(&name, record.id).await?;
                 }
                 if info.state.is_up() {
                     self.backend.stop(&name).await?;
@@ -667,17 +760,32 @@ impl Computers {
         Ok(state)
     }
 
+    async fn begin_start(
+        &self,
+        state: &Lifecycle,
+        purpose: BootPurpose,
+    ) -> Result<Lease, RegistryError> {
+        let id = state.computer;
+        let revision = state.revision;
+        self.with_store(move |store| store.begin_start(id, revision, &claim(None), purpose))
+            .await
+    }
+
     pub(super) async fn start_independent(
         &self,
         record: &ComputerRecord,
         desktop: Option<(u16, u16)>,
+        purpose: BootPurpose,
     ) -> Result<Option<u16>, RegistryError> {
         let mut state = self.lifecycle(record.id).await?;
         let policy = self.boot_policy(record.id).await?;
-        let lease = self.begin_operation(&state, Intent::Start, None).await?;
+        let lease = self.begin_start(&state, purpose).await?;
         state.boot = lease.boot;
+        state.boot_purpose = purpose;
         let result = async {
             let settings = decode(record)?;
+            let node = self.boot_node(&state, &settings).await?;
+            self.backend.prepare_node_disks(&record.name, record.id, false, node.is_some()).await?;
             let port = self
                 .start_with_policy(record, &state, desktop, policy.as_ref())
                 .await?;
@@ -687,6 +795,7 @@ impl Computers {
                 }
                 return Err(error);
             }
+            self.install_boot_node(&record.name, &state, &settings, node).await;
             Ok(port)
         }
         .await;
@@ -699,6 +808,7 @@ impl Computers {
         record: &ComputerRecord,
         previous: &Lifecycle,
         version: Option<u32>,
+        purpose: BootPurpose,
     ) -> Result<(), RegistryError> {
         if previous.pending.is_some() {
             return Err(RegistryError::Invalid(NEEDS_RECOVERY.to_owned()));
@@ -706,6 +816,9 @@ impl Computers {
         check_deadline(previous, now_millis())?;
         let old = runtime(record, previous);
         match self.backend.info(&old).await {
+            Ok(info) if info.state.is_up() && purpose == BootPurpose::Maintenance => {
+                return Err(RegistryError::Busy(record.name.clone()));
+            }
             Ok(info) if info.state.is_up() => return self.touch(&record.name).await,
             Ok(_) => {}
             Err(BackendError::NotFound(_)) if previous.kind == ComputerKind::Linked => {}
@@ -723,7 +836,7 @@ impl Computers {
             secret::remove_at(self.boot_secret(record.id, previous.boot)?)?;
         }
         let before = self.lifecycle(record.id).await?;
-        let lease = self.begin_operation(&before, Intent::Start, None).await?;
+        let lease = self.begin_start(&before, purpose).await?;
         let state = self.lifecycle(record.id).await?;
         let start = async {
             let source = if state.kind == ComputerKind::Linked {
@@ -805,6 +918,7 @@ impl Computers {
             self.clear_inspector(record.id).await?;
         }
         self.end_boot(record, state, true).await?;
+        self.backend.remove_node_disks(record.id).await?;
         if decode(record)?.home_gib.is_some() {
             self.backend.remove_home(&record.id.to_string()).await?;
         }

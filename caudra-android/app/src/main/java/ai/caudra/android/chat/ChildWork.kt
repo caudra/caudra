@@ -72,6 +72,7 @@ internal data class Child(
     val queuedGuidance: List<String>,
     val canGuide: Boolean,
     val canStop: Boolean,
+    val prefill: Prefill? = null,
 )
 
 internal fun interface ChildRpc {
@@ -509,6 +510,7 @@ internal class ChildWork(private val scope: CoroutineScope) {
             queuedGuidance = child.queued.mapNotNull { visible(it.text, TEXT_LIMIT, multiline = true) },
             canGuide = working && GUIDE_FEATURE in features,
             canStop = working,
+            prefill = conversation.prefill,
         ).also {
             child.shown = it
             child.dirty = false

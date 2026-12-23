@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react"
 import { VenetianMaskIcon, XIcon } from "lucide-react"
 
 import type { CenterTab, TabId } from "@/center/model"
+import type { Prefill } from "@/chat/prefill"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import { UNCITED } from "#web/chat/cite-source"
 import { safePreview } from "@/headless/asks"
@@ -16,6 +17,7 @@ import { startModels } from "@/sessions/start"
 import { DISCLOSURE, INCOGNITO, useIncognito, useIncognitoTranscript, type PrivateChat } from "@/incognito"
 import { baseName } from "@/lib/paths"
 import { MachineMark } from "#web/nodes/machine-mark"
+import { PrefillMeter } from "#web/status/prefill"
 import { machineLabel, useApp } from "@/store"
 import "./incognito.css"
 
@@ -97,6 +99,23 @@ function Permissions({ chat }: { chat: PrivateChat }) {
   ))
 }
 
+/** What the provider has read of the prompt, on a row that keeps its height while empty, so
+ * nothing moves as the bar comes and goes. */
+function PrefillStrip({ prefill: { progress, rate } }: { prefill: Prefill }) {
+  return (
+    <div className="status-strip" data-testid="incognito-prefill">
+      <div className="status-lane chat-lane">
+        {progress !== null && (
+          <span className="status-activity" data-activity="working">
+            <span className="status-dot" aria-hidden />
+            <PrefillMeter progress={progress} perSecond={rate.perSecond} />
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function IncognitoTab({ id, tab, focused }: { id: TabId; tab: Extract<CenterTab, { kind: "incognito" }>; focused: boolean }) {
   const chat = useIncognito((chats) => chats[tab.id])
   const chats = useApp((state) => state.incognito)
@@ -136,6 +155,7 @@ export default function IncognitoTab({ id, tab, focused }: { id: TabId; tab: Ext
       <ServicesContext value={SERVICES}>
         <MessageList transcript={transcript} scope={`incognito:${tab.id}`} label={INCOGNITO} running={live} />
       </ServicesContext>
+      <PrefillStrip prefill={chat.session.prefill} />
       <div className="composer" data-keyboard-surface>
         <Permissions chat={chat} />
         {chat.error !== undefined && (

@@ -1,10 +1,13 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { activeTab, chatTabId, type GroupId } from "@/center/model"
-import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type Fence, type ImageArchive, type LaunchAction, type Resize, type RuntimeStatus, type SizeChange, type SizePlan, type TaskOutput, type TemplateAction, type TemplateAnswer, type TemplateCatalog } from "@/computers/api"
+import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type DisposableRequest, type Fence, type ImageArchive, type LaunchAction, type Resize, type RuntimeStatus, type SizeChange, type SizePlan, type TaskOutput, type TemplateAction, type TemplateAnswer, type TemplateCatalog } from "@/computers/api"
 import type { LaunchedTask } from "@/computers/launches"
+import { computerNodeApi, type ComputerNodeApi } from "@/computers/node-api"
+import { seenOf } from "@/computers/sessions"
 import { fenceOf, kindOf } from "@/computers/templates"
-import { nodeOf, type NodeId } from "@/lib/node"
+import { isUp } from "@/computers/text"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import type { TerminalInfo } from "@/terminal/api"
@@ -35,6 +38,13 @@ export interface ComputersState {
   /** By node, for those the page read. */
   computers: Record<NodeId, NodeComputers>
   computersApi: (node: NodeId) => ComputersApi
+  /** The hub's route for Caudra inside computers, on any machine. */
+  computerNodeApi: ComputerNodeApi
+  /** Lets `computer` run Caudra from build `archive`, and starts it so the build is installed. A running computer is
+   * stopped first, and started again when the hub refuses. */
+  turnOnCaudra: (node: NodeId, computer: Computer, archive: number[]) => Promise<ComputerRefusal | null>
+  /** Starts a disposable computer of the hub's own machine with Caudra from build `archive` in it. */
+  launchWithCaudra: (request: DisposableRequest, archive: number[]) => Promise<Computer | ComputerRefusal>
   /** Lists `node`'s computers and reads where its kernel stands, once more after a read in flight when asked meanwhile. */
   refreshComputers: (node: NodeId) => Promise<void>
   /** Keeps `node`'s computers read while the caller watches them, reading them now unless the last read is as new as
@@ -156,6 +166,7 @@ export function agentDesktopOpener(get: () => Pick<AppState, "center" | "openCen
 export function createComputersSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], ComputersState> {
   return (set, get) => {
     const api = (node: NodeId) => computersApi(fetch, storage, node)
+    const nodes = computerNodeApi(fetch, storage)
     const running = new Map<NodeId, Promise<void>>()
     const stale = new Set<NodeId>()
     /** Counts what began on each node: reads, actions answered, and changes heard. */
@@ -258,6 +269,26 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
     return {
       computers: {},
       computersApi: api,
+      computerNodeApi: nodes,
+      turnOnCaudra: async (node, computer, archive) => {
+        const running = isUp(computer)
+        if (running) {
+          const refused = await get().stopComputer(node, computer)
+          if (refused) return refused
+        }
+        const stopped = nodeComputers(get(), node).listing?.find((listed) => listed.id === computer.id)
+        const seen = stopped && seenOf(stopped)
+        if (!seen) return { error: NOT_LISTED, reason: null }
+        let refused: ComputerRefusal | null = null
+        try {
+          await nodes.enable(node, seen, archive)
+        } catch (error) {
+          refused = computerRefusal(error)
+        }
+        const started = refused && !running ? null : await get().startComputer(node, stopped)
+        return refused ?? started
+      },
+      launchWithCaudra: (request, archive) => act(SELF_NODE, "listing", () => nodes.launch(request, archive), (computer, { listing }) => ({ listing: placed(listing, computer) })),
       refreshComputers,
       watchComputers: (node) => {
         watchers.set(node, (watchers.get(node) ?? 0) + 1)

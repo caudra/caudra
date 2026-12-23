@@ -132,6 +132,20 @@ pub const OWNER: &str = "workcell";
 pub const MISSING_READ_TARGET: &str = "No such file or directory";
 /// How a shell result's `relative_workdir` names the project directory itself.
 pub const CURRENT_WORKDIR: &str = ".";
+/// The tools that work on a computer's own files and processes. None reaches the web, another
+/// computer, or the hub.
+pub const COMPUTER_TOOL_NAMES: &[&str] = &[
+    "file_read",
+    "file_glob",
+    "file_grep",
+    "file_write",
+    "file_edit",
+    "file_apply_patch",
+    "file_index",
+    "shell",
+    "source_code_context",
+    "source_code_refs",
+];
 pub const NATIVE_TOOL_NAMES: &[&str] = &[
     "file_read",
     "file_glob",
@@ -479,6 +493,13 @@ impl WorkcellHost {
 
     pub fn register(&self, registry: &ToolRegistry) -> Result<(), RegistryError> {
         registry.register_many_audited(self.entries())
+    }
+
+    /// Registers only [`COMPUTER_TOOL_NAMES`], for the node that runs sessions inside a computer.
+    pub fn register_computer(&self, registry: &ToolRegistry) -> Result<(), RegistryError> {
+        let mut entries = self.entries();
+        entries.retain(|(tool, ..)| COMPUTER_TOOL_NAMES.contains(&tool.name()));
+        registry.register_many_audited(entries)
     }
 
     /// Workcell's catalog, then `code_intel`, which only a local host can serve because it reads
@@ -4437,6 +4458,26 @@ mod tests {
         let host = WorkcellHost::new(root.path()).expect("Workcell host");
 
         assert_embedded_file_read(&host);
+    }
+
+    #[test]
+    fn a_computer_registers_only_its_own_tools() {
+        let root = TempDir::new().expect("tempdir");
+        let host = WorkcellHost::new(root.path()).expect("Workcell host");
+        let registry = ToolRegistry::new();
+        host.register_computer(&registry).expect("registration");
+        for name in NATIVE_TOOL_NAMES {
+            assert_eq!(
+                registry.get(name).is_some(),
+                COMPUTER_TOOL_NAMES.contains(name),
+                "{name}"
+            );
+        }
+        assert!(
+            COMPUTER_TOOL_NAMES
+                .iter()
+                .all(|name| registry.get(name).is_some())
+        );
     }
 
     /// A future mtime stands in for another process touching the file, without

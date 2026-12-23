@@ -483,7 +483,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         AgentRequest::UpdatePlan { names } => {
             let computers = service.computers().await?;
             let names = updatable(&computers, names, call.user, session.as_deref()).await?;
-            json!(computers.plan_update(names.as_deref()).await?)
+            json!(plan_for(&computers, names.as_deref(), call.user).await?)
         }
         AgentRequest::Update {
             names,
@@ -493,7 +493,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         } => {
             let computers = service.computers().await?;
             let names = updatable(&computers, names, call.user, session.as_deref()).await?;
-            let planned = computers.plan_update(names.as_deref()).await?;
+            let planned = plan_for(&computers, names.as_deref(), call.user).await?;
             match plan {
                 Some(approved) if !approved.same_as(&reply_of(&planned)) => {
                     return Err(ComputerRefusal::Request {
@@ -779,6 +779,20 @@ pub(super) fn update_wait(wait_sec: Option<u64>) -> Duration {
     wait_sec.map_or(UPDATE_WAIT, |secs| {
         Duration::from_secs(secs).min(UPDATE_WAIT)
     })
+}
+
+/// What an update of `names` does. Only the user updates the Caudra nodes in computers, so an
+/// agent's plan is about packages alone.
+async fn plan_for(
+    computers: &Computers,
+    names: Option<&[String]>,
+    user: bool,
+) -> Result<UpdatePlan, RegistryError> {
+    let mut plan = computers.plan_update(names).await?;
+    if !user {
+        plan.nodes.clear();
+    }
+    Ok(plan)
 }
 
 /// `plan` as the agent saw and the user approved it.
@@ -1366,6 +1380,8 @@ mod tests {
     };
     use caudra_config::LinkService;
     use caudra_config::computers::is_observation_id;
+    use caudra_storage::auth::now_millis;
+    use caudra_storage::computers::ComputerStore;
     use caudra_storage::id::{ComputerId, SessionId};
     use caudra_storage::sessions::{PermissionMode, SessionLease};
     use futures_util::{SinkExt, StreamExt};
@@ -1389,6 +1405,7 @@ mod tests {
     use super::super::observe::{
         FOCUS_MISSED, NOT_EDITABLE, NOT_FOCUSED, TYPE_NEEDS_TEXT, helper_command,
     };
+    use super::super::service::FAKE_NODE_DIGEST;
     use super::super::updates::{self, UNKNOWN_JOB};
     use super::super::viewer::view;
     use super::{
@@ -3240,6 +3257,28 @@ mod tests {
         };
         assert_eq!(status(SESSION).unwrap()["job"], job);
         assert_eq!(status(OTHER_SESSION), Err(UNKNOWN_JOB.to_owned()));
+    }
+
+    #[test]
+    fn a_session_never_updates_the_node_inside_a_computer() {
+        const DIGEST: [u8; 32] = [9; 32];
+        let rig = Rig::start();
+        let id = serde_json::from_value(rig.created(NAME)["id"].clone()).unwrap();
+        upgradable(&rig);
+        let mut store = ComputerStore::open(&rig.server.state_dir).unwrap();
+        let reviewed = store.lifecycle(id).unwrap().unwrap();
+        let here = rig.server.server.links().unwrap().own_id();
+        store
+            .enroll_node(&reviewed, here, here, DIGEST, now_millis())
+            .unwrap();
+        rig.backend().set_node_builds(vec![FAKE_NODE_DIGEST]);
+
+        let ended = update_as(&rig, Some(update_plan(&rig))).unwrap();
+
+        assert_eq!(ended["items"][0]["result"]["result"], "updated");
+        assert_eq!(ended["nodes"], json!([]));
+        let node = store.node_enrollment(id).unwrap().unwrap();
+        assert_eq!(node.archive_sha256, DIGEST);
     }
 
     #[test_case(None, UPDATE_UNAPPROVED ; "without_an_approved_plan")]

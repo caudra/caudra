@@ -1,6 +1,6 @@
 import type { ToolOutput } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
-import { formatElapsed } from "@/chat/clock"
+import { rowElapsed } from "@/chat/clock"
 import { liveCallOutput } from "@/chat/task-output"
 import { BOXED_CLOCK, copyValue, exitLabel, STATE_LABELS, type HeaderParts } from "@/chat/tools/model"
 import type { OutputOf } from "@/chat/tools/output"
@@ -245,10 +245,11 @@ export function endingText(ending: string, duration: string | null): string {
   return duration === null ? ending : `${ending}${STATUS_SEPARATOR}${duration}`
 }
 
-/** How long a command that ended took, as its result says, else as its call does, where either says. */
+/** How long a command that ended took, as its result says, else as its call does, where either
+ * says it took a second or more. */
 export function ranFor(output: ToolOutput | null, durationMs: number | undefined): string | null {
   const ms = (output !== null && "Shell" in output ? output.Shell.duration_ms : null) ?? durationMs
-  return ms === undefined ? null : formatElapsed(ms)
+  return ms === undefined ? null : rowElapsed(ms)
 }
 
 /** What the call's box shows while it runs: the tail the server sends, else what its updates hold. */

@@ -6,7 +6,7 @@ use caudra_agent::tools::native::computer::wire::{
 };
 use caudra_computer::name::{self, MAX_NAME_CHARS};
 use caudra_computer::registry::TRANSFER_PROTOCOL;
-use caudra_computer::registry::transfer::{Candidate, FirewallMapping, Review};
+use caudra_computer::registry::transfer::{Candidate, ENROLLED, FirewallMapping, Review};
 use caudra_storage::computers::{ComputerKind, MirrorStatus, TemplateSource};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -255,6 +255,7 @@ impl Choice {
                     Some(TEMPLATE.into())
                 }
                 (_, _, Some(c)) if c.missing && !mirror => Some(NO_DISK.into()),
+                (_, _, Some(c)) if c.enrolled && self.mode == Mode::Move => Some(ENROLLED.into()),
                 (_, _, Some(c)) if c.busy && !mirror => Some(BUSY.into()),
                 (_, _, Some(c)) if c.firewall.unconfirmed && !mirror => {
                     c.firewall.check().err().map(|e| e.to_string())

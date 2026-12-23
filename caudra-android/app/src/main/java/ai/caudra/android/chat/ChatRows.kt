@@ -7,7 +7,9 @@ import ai.caudra.android.rememberSlide
 import ai.caudra.android.revealOffset
 import ai.caudra.android.revealed
 import android.content.ClipData
+import android.content.Context
 import android.os.Build
+import android.text.format.DateUtils
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -196,7 +198,12 @@ private fun RowActions(
     review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean,
 ) {
     val context = LocalContext.current
+    val copyOnly = inPager || LocalPrivateChat.current
     DropdownMenu(true, close) {
+        if (entry is Message) entryId(entry.key)?.let(MessageIds::createdAt)?.let { at ->
+            Text("${if (entry.role == Role.User) "Sent" else "Created"} ${moment(context, at)}", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (details != null) DropdownMenuItem({ Text(EXECUTION_DETAILS) }, { close(); details() }, leadingIcon = { Icon(Icons.Rounded.Info, null) })
         sources.forEach { source ->
             val action = when (source.label) {
@@ -212,7 +219,7 @@ private fun RowActions(
                 copy("Markdown", if (entry.text.length <= MAX_ACTION_CHARS) closeOpenBlocks(entry.text) else entry.text)
             }, leadingIcon = { Icon(Icons.Rounded.Code, null) })
         }
-        if (inPager) return@DropdownMenu
+        if (copyOnly) return@DropdownMenu
         if (entry is Message) DropdownMenuItem({ Text("Cite in composer") }, {
             close()
             if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
@@ -224,6 +231,11 @@ private fun RowActions(
             else review(sources)
         }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FactCheck, null) }, enabled = enabled)
     }
+}
+
+private fun moment(context: Context, at: Long): String {
+    val date = if (DateUtils.isToday(at)) 0 else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
+    return DateUtils.formatDateTime(context, at, DateUtils.FORMAT_SHOW_TIME or date)
 }
 
 @Composable
@@ -254,8 +266,10 @@ private fun ExecutionDetails(call: ToolCall, close: () -> Unit) {
 }
 
 @Composable
-internal fun Working(stopping: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+internal fun Working(stopping: Boolean, prefill: Prefill? = null) {
+    val reading = lastingPrefill(prefill)
+    if (reading != null && !stopping) PrefillRow(reading)
+    else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
         Text(if (stopping) STOPPING else WORKING, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -340,7 +354,7 @@ private fun copyText(): (String, String) -> Unit {
 }
 
 @Composable
-internal fun Thought(text: String, streaming: Boolean, privateChat: Boolean = false) {
+internal fun Thought(text: String, streaming: Boolean) {
     val colors = MaterialTheme.colorScheme
     var open by rememberSaveable { mutableStateOf(true) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -355,7 +369,7 @@ internal fun Thought(text: String, streaming: Boolean, privateChat: Boolean = fa
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
         if (open) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-            Markdown(text, Modifier.padding(start = 26.dp), privateChat = privateChat, streaming = streaming)
+            Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
         }
     }
 }

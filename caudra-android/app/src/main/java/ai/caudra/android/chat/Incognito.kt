@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,8 +16,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -60,6 +62,8 @@ import kotlinx.coroutines.flow.first
 
 private const val DISCLOSURE = "Read-only. Caudra records usage and your provider receives the messages. This chat stays in memory until you discard it, switch hubs or the app closes."
 
+private const val CONTROLS_NOTE = "Model and effort apply to your next question. Permissions change right away. This device remembers these choices, not the chat."
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun Incognito(chat: PrivateChat, hide: (Boolean) -> Unit) {
@@ -80,7 +84,7 @@ internal fun Incognito(chat: PrivateChat, hide: (Boolean) -> Unit) {
             }
         }
     }
-    CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+    CompositionLocalProvider(LocalSaveableStateRegistry provides null, LocalPrivateChat provides true) {
         InterceptPlatformTextInput(interceptor) { PrivateConversation(chat, hide) }
     }
 }
@@ -89,6 +93,8 @@ internal fun Incognito(chat: PrivateChat, hide: (Boolean) -> Unit) {
 private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
     val state by chat.state.collectAsStateWithLifecycle()
     var discard by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(false) }
+    val list = rememberLazyListState()
     val ask = state.permissions.firstOrNull()
     val back = { hide(state.turns.isEmpty() && state.draft.isEmpty()) }
     BackHandler(onBack = back)
@@ -102,29 +108,14 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
                 }
                 IconButton({ discard = true }) { Icon(Icons.Rounded.DeleteOutline, "Discard chat") }
             }
+            state.controls?.let { controls ->
+                ControlsButton(controls, controls.startSummary, { settings = true }, Modifier.align(Alignment.Start).padding(horizontal = 12.dp))
+                if (settings) ControlsSheet(controls, CONTROLS_NOTE, { true }, false, null, { settings = false }, chat::configure)
+            }
             if (ask != null) {
                 PrivateReview(ask, chat.place.root, chat::stop) { allow, seen -> chat.decide(ask, allow, seen) }
             } else {
-                LazyColumn(Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 20.dp),
-                    reverseLayout = true, verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top)) {
-                    if (state.running) item { Working(false) }
-                    items(state.turns.asReversed()) { turn ->
-                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Surface(Modifier.align(Alignment.End), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                                SelectionContainer { Text(turn.question, Modifier.padding(16.dp)) }
-                            }
-                            val streaming = state.running && turn === state.turns.lastOrNull()
-                            if (turn.thinking.isNotBlank()) Thought(turn.thinking, streaming && turn.answer.isEmpty(), privateChat = true)
-                            for (tool in turn.tools) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ToolIcon(toolIcon(tool))
-                                Text(toolName(tool), style = MaterialTheme.typography.labelLarge)
-                            }
-                            if (turn.answer.isNotEmpty()) Markdown(turn.answer, privateChat = true, streaming = streaming)
-                            turn.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        }
-                    }
-                    item { Text(DISCLOSURE, Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                }
+                Box(Modifier.weight(1f).widthIn(max = 760.dp)) { PrivateThread(state, list) }
                 state.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
                 Row(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -142,6 +133,29 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
         confirmButton = { TextButton({ hide(true) }) { Text("Discard") } },
         dismissButton = { TextButton({ discard = false }) { Text("Cancel") } })
 }
+
+@Composable
+private fun PrivateThread(state: PrivateState, list: LazyListState) {
+    val colors = MaterialTheme.colorScheme
+    val latest = state.turns.lastOrNull()
+    val newest = latest?.let { "${state.turns.size}:${it.entries.lastOrNull()?.key}" }
+    val start = rememberStreamStart(newest, latest?.entries?.size ?: 0, state.running)
+    ConversationList(list, state.running, working = { Working(false, state.prefill) }) {
+        for ((index, turn) in state.turns.withIndex().reversed()) {
+            turn.error?.let { item("status:$index") { Text(it, style = MaterialTheme.typography.bodyMedium, color = if (turn.stopped) colors.onSurfaceVariant else colors.error) } }
+            items(turn.entries.asReversed(), key = { "$index:${it.key}" }, contentType = { it::class }) {
+                val streaming = state.running && turn === latest && it === turn.entries.last()
+                PrivateRow(it, streaming, if (streaming) start else null)
+            }
+            item("question:$index", contentType = Message::class) { PrivateRow(Message("question:$index", Role.User, turn.question)) }
+        }
+        item("disclosure") { Text(DISCLOSURE, Modifier.padding(vertical = 12.dp), color = colors.onSurfaceVariant) }
+    }
+}
+
+@Composable
+private fun PrivateRow(entry: Entry, streaming: Boolean = false, start: StreamStart? = null) =
+    EntryRow(entry, { error("Incognito outputs arrive whole") }, false, {}, {}, streaming = streaming, start = start)
 
 @Composable
 internal fun PrivateReview(ask: PrivatePermission, root: String, stop: () -> Unit, decide: (Boolean, Boolean) -> Unit) = key(ask) {

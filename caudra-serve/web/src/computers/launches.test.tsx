@@ -7,6 +7,7 @@ import { computerPath, computersPath, LAUNCH_PROTOCOL, type Computer, type Lifec
 import { ADMIN_UNSUPPORTED, versionAdminText } from "@/computers/admin"
 import { OFFLINE_POLICY } from "@/computers/firewall"
 import { CLONE_UNSUPPORTED, commandArgv, copyName, launchesOutdated, pendingCloneText, sourceKey } from "@/computers/launches"
+import { computerNodePath, NODE_PROTOCOL } from "@/computers/node-api"
 import { keepShortcut } from "@/computers/shortcuts"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
@@ -88,7 +89,7 @@ async function mount(page: keyof typeof PAGES, computers: Computer[], templates:
       if (path === RUNTIME) return Response.json(INSTALLED)
       if (path === TEMPLATES) return Response.json(templates)
       if (path.endsWith("/images")) return Response.json(images)
-      if (path === LAUNCHES && body) return Response.json(launched(body))
+      if ((path === LAUNCHES || path === computerNodePath()) && body) return Response.json(launched(body))
       if (path.endsWith("/terminals")) return Response.json({ id: 7, cwd: "/home/ubuntu", command: null, exited: false, computer: DISPOSABLE })
       return new Promise<Response>(() => undefined)
     },
@@ -142,6 +143,24 @@ test("Start disposable starts the current version with its draft's size, for an 
     minutes: 60,
   }])
   expect(sent.some((request) => request.path === `${computerPath(DISPOSABLE)}/terminals`)).toBe(true)
+  expect(testId("disposable-sheet")).toBeNull()
+})
+
+test("a disposable with Caudra starts through the hub's own route, with the build it verified", async () => {
+  const builds = { version: "1.0.0", revision: "a".repeat(40), archives: [[7, 8]], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
+  const { sent } = await mount("disposable", [computer(DRAFT, lifecycle("draft"), "stopped")], SUPPORTED, (body) =>
+    body.action === "builds" ? { state: "builds", view: builds } : { state: "launched", enrollment: 1, computer: disposable() })
+  await act(async () => testId("disposable-caudra")!.click())
+  await settled()
+  await act(async () => testId("disposable-start")!.click())
+  await settled()
+  expect(launches(sent)).toEqual([])
+  expect(sent.filter((request) => request.path === computerNodePath() && request.body?.action === "launch").map((request) => request.body)).toEqual([{
+    protocol: NODE_PROTOCOL,
+    action: "launch",
+    archive_sha256: [7, 8],
+    request: { source: { kind: "template", template: TEMPLATE_ID, version: 2 }, size: { cpus: 4, memory_mib: 8192, disk_gib: 24 }, home_gib: 12, minutes: 60 },
+  }])
   expect(testId("disposable-sheet")).toBeNull()
 })
 

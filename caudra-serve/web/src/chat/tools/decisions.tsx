@@ -1,7 +1,7 @@
 import { createContext, Fragment, useContext, useState } from "react"
 import { HOVER_DELAY_MS, useHover } from "#web/hooks/use-hover"
 
-import { formatElapsed } from "@/chat/clock"
+import { formatElapsed, rowElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { DECISION_DETAILS, decisionChips, decisionHeadline, DECISIONS_TITLE, decisionsLabel, decisionTone, screeningTag, SHADOW_TAG, warningChips, type DecisionChip } from "@/chat/decisions"
 import { scoreLine } from "@/chat/tools/decision-answers"
@@ -57,9 +57,10 @@ function DecisionDetails({ decisions }: { decisions: readonly Decision[] }) {
 }
 
 function Chip({ chip }: { chip: DecisionChip }) {
+  const took = chip.took === undefined ? null : rowElapsed(chip.took)
   return <span className="tool-chip" data-tone={chip.tone}>
     {chip.tone === "pending" ? <span className="tool-spinner" /> : "◆"} {chip.words}
-    {chip.since != null ? <> <Clock since={chip.since} /></> : chip.took !== undefined && ` ${formatElapsed(chip.took)}`}
+    {chip.since != null ? <Clock since={chip.since} prefix=" " /> : took !== null && ` ${took}`}
   </span>
 }
 

@@ -31,6 +31,7 @@ const CREATION_BOOT: u64 = 1;
 const LATER_BOOT: &str = "later";
 const NO_DRAFT: &str = "a template draft cannot be cloned. Start a computer from one of its published versions instead";
 const NOT_CLONING: &str = "no copy of this computer is waiting to be retried or discarded";
+const LINKED_RUNS_CAUDRA: &str = "a running computer that is linked to a template and runs Caudra cannot be copied. Stop it, then copy it. The copy keeps /home and gets the template's system";
 const CONTROL_FAILED: &str =
     "could not give the computer a fresh desktop password and machine ID in memory";
 const DESKTOP_LATE: &str = "the desktop did not start in time";
@@ -163,6 +164,24 @@ impl Computers {
         };
         if running == Some(true) && !request.stop {
             return Err(RegistryError::Running(source.name));
+        }
+        if running.is_some()
+            && state.kind == ComputerKind::Linked
+            && let Err(error) = self
+                .backend
+                .verify_home(&target, &source.id.to_string())
+                .await
+        {
+            let id = source.id;
+            return Err(
+                match self
+                    .with_store(move |store| store.node_enrollment(id))
+                    .await?
+                {
+                    Some(_) => RegistryError::Invalid(LINKED_RUNS_CAUDRA.to_owned()),
+                    None => error.into(),
+                },
+            );
         }
         let (from, admin) = match running {
             Some(_) => (
@@ -556,6 +575,14 @@ impl Computers {
             }
         };
         let target = runtime(source, state);
+        if matches!(
+            state.kind,
+            ComputerKind::Independent | ComputerKind::Disposable
+        ) {
+            self.backend
+                .prepare_node_disks(&target, source.id, plan.home()?, false)
+                .await?;
+        }
         if plan.home()? {
             self.backend
                 .verify_home(&target, &source.id.to_string())
@@ -755,18 +782,22 @@ mod tests {
     use caudra_storage::computers::{
         ComputerKind, ComputerStore, ComputerStoreError, Intent, LifecycleError, SystemId,
     };
-    use caudra_storage::id::ComputerId;
+    use caudra_storage::id::{ComputerId, NodeId};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        CloneFrom, ClonePlan, CloneRequest, NO_DRAFT, control_spec, pending_clone, runtime,
+        CloneFrom, ClonePlan, CloneRequest, LINKED_RUNS_CAUDRA, NO_DRAFT, control_spec,
+        pending_clone, runtime,
     };
     use crate::backend::{BackendError, ComputerBackend, ComputerState, FileRead, ImageInfo, Size};
     use crate::catalog::{Catalog, CatalogImage, USER_LABEL, VNC_LABEL};
     use crate::desktop::secret;
     use crate::fake::{CannedExec, FakeBackend};
+    use crate::firewall::Policy;
+    use crate::microsandbox::node::NodeTransport;
     use crate::registry::templates::UNSUPPORTED_BASE;
+    use crate::registry::templates::disposable::{DisposableRequest, DisposableSource, NewNode};
     use crate::registry::{
         AdminAccess, Computer, Computers, CreateRequest, DraftRequest, LinkedRequest,
         RegistryError, USER_CREATOR,
@@ -786,7 +817,9 @@ mod tests {
     const WORK: &str = "work";
     const COPY: &str = "copy";
     const GROUP: &str = "clone-interrupted";
+    const ARCHIVE: [u8; 32] = [7; 32];
     const HOME_GIB: u32 = 2;
+    const MINUTES: u32 = 30;
     const HOME_FILE: &str = "/home/ubuntu/owner";
     const ROOT_FILE: &str = "/etc/version";
     const FIRST: &[u8] = b"first";
@@ -996,6 +1029,43 @@ mod tests {
                 assert_eq!(error.to_string(), UNSUPPORTED_BASE);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_linked_node_rejects_live_capture_before_stopping_and_copies_only_the_unmounted_home()
+    {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let source = linked(&computers).await;
+        let id = source.record.id;
+        computers.stop(LINKED, Some(&id)).await.unwrap();
+        let hub = NodeId::generate();
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        store
+            .enroll_node(
+                &computers.lifecycle(id).await.unwrap(),
+                hub,
+                hub,
+                ARCHIVE,
+                now_millis(),
+            )
+            .unwrap();
+        computers.start(LINKED, Some(&id)).await.unwrap();
+        let source = computers.get(LINKED).await.unwrap();
+        assert!(matches!(
+            computers.clone_computer(request(&source, true)).await,
+            Err(RegistryError::Invalid(reason)) if reason == LINKED_RUNS_CAUDRA
+        ));
+        assert!(computers.get(LINKED).await.unwrap().state.unwrap().is_up());
+        computers.stop(LINKED, Some(&id)).await.unwrap();
+        let stopped = computers.get(LINKED).await.unwrap();
+        let copy = computers
+            .clone_computer(request(&stopped, false))
+            .await
+            .unwrap();
+        assert!(store.node_enrollment(copy.record.id).unwrap().is_none());
+        assert_eq!(fixture.backend.node_disks(COPY), None);
+        assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
     }
 
     #[test_case(true; "stopped_by_the_clone")]
@@ -1238,6 +1308,91 @@ mod tests {
             assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
         }
         assert!(unknown(computers.get(&name).await));
+    }
+
+    #[tokio::test]
+    async fn a_disposable_that_runs_caudra_can_be_kept() {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let hub = NodeId::generate();
+        let disposable = computers
+            .new_enrolled_disposable(
+                DisposableRequest {
+                    source: DisposableSource::Image {
+                        image: BASE.to_owned(),
+                        digest: DIGEST.to_owned(),
+                        admin: AdminAccess::Allowed,
+                    },
+                    size: SIZE,
+                    home_gib: HOME_GIB,
+                    minutes: MINUTES,
+                    firewall: Policy::offline(),
+                },
+                NewNode {
+                    hub,
+                    host: hub,
+                    archive_sha256: ARCHIVE,
+                },
+            )
+            .await
+            .unwrap();
+        let (name, id) = (&disposable.record.name, disposable.record.id);
+        assert_eq!(
+            fixture.backend.launches().last().unwrap().node,
+            Some((id, NodeTransport::Pipe))
+        );
+        for (path, content) in [(HOME_FILE, FIRST), (ROOT_FILE, SECOND)] {
+            computers
+                .write_file(name, path, content, Some(&id))
+                .await
+                .unwrap();
+        }
+
+        let copy = computers
+            .clone_computer(request(&disposable, true))
+            .await
+            .unwrap();
+
+        let store = ComputerStore::open(&fixture.state).unwrap();
+        assert!(store.node_enrollment(copy.record.id).unwrap().is_none());
+        assert_eq!(fixture.backend.node_disks(COPY), None);
+        assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
+        assert_eq!(read(&computers, COPY, ROOT_FILE).await, SECOND);
+        assert!(unknown(computers.get(name).await));
+    }
+
+    #[tokio::test]
+    async fn an_independent_copy_detaches_node_disks_before_capturing_the_root() {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let created = computers
+            .create(CreateRequest {
+                name: WORK.to_owned(),
+                image: IMAGE.to_owned(),
+                created_by: USER_CREATOR.to_owned(),
+                ..CreateRequest::default()
+            })
+            .await
+            .unwrap();
+        let id = created.record.id;
+        let hub = NodeId::generate();
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        store
+            .enroll_node(&created.lifecycle, hub, hub, ARCHIVE, now_millis())
+            .unwrap();
+        computers.stop(WORK, Some(&id)).await.unwrap();
+        computers.start(WORK, Some(&id)).await.unwrap();
+        let source = computers.get(WORK).await.unwrap();
+        assert_eq!(fixture.backend.node_disks(WORK), Some(id));
+        let copy = computers
+            .clone_computer(request(&source, true))
+            .await
+            .unwrap();
+        assert!(store.node_enrollment(copy.record.id).unwrap().is_none());
+        assert_eq!(fixture.backend.node_disks(COPY), None);
+        assert_eq!(fixture.backend.node_disks(WORK), None);
+        computers.start(WORK, Some(&id)).await.unwrap();
+        assert_eq!(fixture.backend.node_disks(WORK), Some(id));
     }
 
     #[tokio::test]

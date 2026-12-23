@@ -112,11 +112,16 @@ To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{
 
 1. Choose a project and checkout.
 2. For a separate Git branch, turn on `New worktree`. Uncommitted changes stay in the original checkout.
-3. Write your prompt and tap `Send`. [Shared content and prompt links](#share-to-caudra) open as drafts.
+3. Tap the line under the title to choose the model, effort and [permissions](/docs/permissions/). `Default` uses the setting of the node.
+4. Write your prompt and tap `Send`. [Shared content and prompt links](#share-to-caudra) open as drafts.
 
 Caudra creates the worktree only when you start. If the session fails to start after that, retry in the new worktree.
 
+This device remembers the model, effort and permissions for each node. It keeps a separate effort for each model. If a node no longer offers the model you chose, new chats use its default until the model returns. If the session does not confirm a choice, Caudra returns your prompt to the composer and asks you to check `Controls`.
+
 Choose [Incognito](/docs/sessions/#incognito-sessions) for a read-only chat that stays on this device only while the app runs. Going back keeps the chat open. Discard it to clear the conversation and draft.
+
+An incognito chat starts with the model and effort you last chose. Tap the line under its title to change them for the next question. `Permissions` switches between `Ask` and `YOLO` right away, including during an answer. The device remembers this choice for incognito chats only, so `YOLO` there does not change your other sessions. Older nodes do not offer effort or `YOLO`.
 
 ### Chat
 
@@ -132,6 +137,16 @@ A long session opens on its latest messages. Scroll to the top to load earlier o
 ### Check Git history from chat
 
 For a session in a Git worktree, open `Review changes`, then `History`. Press Back to return to the chat.
+
+### Prompt progress
+
+While a provider reads a long prompt, the chat replaces `Working…` with `Reading prompt`, a bar, the percentage and the read speed. This works in regular, subagent, side and incognito chats.
+
+- The lighter part of the bar is the share read from cache.
+- Tap the line for token counts and an estimate of the time left.
+- In a session with a task list, the bar takes the place of the step dots. Tap the line to see the counts above the steps.
+
+The line stays on `Working…` when the prompt takes less than about a second or the provider does not report progress. llama.cpp reports it. Update the hub and its nodes to see progress in side and incognito chats.
 
 ### Tool output
 
@@ -165,7 +180,7 @@ A line above the message box counts the waiting prompts, such as `2 queued`. Tap
 
 ### Row and prompt actions
 
-Swipe left on a chat row and tap `More`. With TalkBack, use the row's actions menu. With a keyboard, focus the row and press `Shift+F10`.
+Swipe left on a chat row and tap `More`. With TalkBack, use the row's actions menu. With a keyboard, focus the row and press `Shift+F10`. For a prompt or reply, the menu starts with the time it was sent or created. Messages from another day also show the date.
 
 Choose `Review passages` in the main chat to comment on a prompt, reply, reasoning, tool input or loaded output. Tap a line. To include more lines, choose `Extend selection` and tap the other end. Tap `Add note`, write your comment and tap `Save`.
 
@@ -290,6 +305,10 @@ A card's session stays on its machine and in its project. If the checkout disapp
 `Session in use` means the hub could not open the session because another process or connection had it open. Try `Reconnect`. If it stays in use, close the session in the terminal that holds it, then reconnect. When the hub offers a transfer, you can also [move the session to the server](/docs/serve/composer/#take-over-a-session) in the web app.
 
 A [linked TUI](/docs/serve/link-tui/) can serve a session directly. It does not need to move the session first.
+
+### Computers
+
+Tap `Computers` at the top of `Home` to see the computers of your hub and its linked machines. Open one to [run Caudra inside it](/docs/computers/sessions/). You can turn Caudra on, choose its models and limits, start or continue a session, and read the copies your hub keeps while the computer is off. Start disposable computers from the web app.
 
 ### Terminals
 

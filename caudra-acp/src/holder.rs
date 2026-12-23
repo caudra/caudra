@@ -207,7 +207,7 @@ mod tests {
     use super::{EXPIRY, Holder};
     use crate::outbound::ConnectionId;
     use crate::ownership::SessionOwnership;
-    use crate::test_support::TestServer;
+    use crate::test_support::{AgentQueue, TestServer};
 
     const TASK: &str = "task";
     const GOAL: &str = "the build passes";
@@ -221,6 +221,7 @@ mod tests {
     #[test]
     fn a_prompt_waits_on_after_its_sender_leaves() {
         let mut test = holder();
+        let _agent = AgentQueue::attach(test.session_mut().owner.handle_mut());
         test.session().owner.answers().withdraw_pending();
         test.server.handle_message(json!({
             "jsonrpc": "2.0", "id": 1, "method": "session/prompt",

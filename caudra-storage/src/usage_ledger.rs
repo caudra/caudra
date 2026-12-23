@@ -11,6 +11,8 @@
 //! ephemeral run the two target different files. A crash between them loses at
 //! most the last turn's accounting.
 
+pub mod inference;
+
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +42,7 @@ pub const MAX_KEYS: usize = 50;
 const ACCOUNT_SEPARATOR: char = '/';
 pub const MAX_SERIES_POINTS: i64 = 1_000;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UsageFilters {
     /// A provider with the endpoints whose spend counts under it, or one
     /// endpoint.

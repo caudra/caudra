@@ -12,7 +12,7 @@ import {
 } from "lucide-react"
 import type { ReactNode } from "react"
 
-import { formatElapsed } from "@/chat/clock"
+import { rowElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { keepFoldInSight, measureHeader, STICKY_HEADER } from "#web/chat/sticky"
 import { DecisionChips } from "#web/chat/tools/decisions"
@@ -80,7 +80,7 @@ function ClockColumn({ clock }: { clock: HeaderClock }) {
   if (clock === null) return null
   if (clock === BLANK_CLOCK) return <span className="tool-clock" data-still />
   if (clock === BOXED_CLOCK) return <span className="tool-clock" />
-  return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock" data-still>{formatElapsed(clock.ms)}</span>
+  return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock" data-still>{rowElapsed(clock.ms)}</span>
 }
 
 /** One line naming a call, the same wherever a call is named: badged icon,

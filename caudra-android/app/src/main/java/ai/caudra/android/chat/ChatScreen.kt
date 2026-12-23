@@ -69,7 +69,6 @@ import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
@@ -169,7 +168,7 @@ internal fun ChatScreen(
     outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
     destination: String?, last: String?, queue: (Place) -> Unit, push: PushManager, handoff: Launch? = null,
     presented: (suspend (Session) -> Unit)? = null,
-    startPrivate: ((Place) -> Unit)? = null,
+    startPrivate: ((PrivateStart) -> Unit)? = null,
 ) {
     var created by rememberSaveable { mutableStateOf(handoff?.session) }
     var createdNode by rememberSaveable { mutableStateOf(handoff?.shown?.item?.place?.node ?: SELF_NODE) }
@@ -178,11 +177,13 @@ internal fun ChatScreen(
     var base by rememberSaveable { mutableStateOf("") }
     val listed = live.find { it.id == (session?.id ?: created) && it.node == (session?.node ?: createdNode) }
     val host = (listed ?: session)?.host
+    val application = LocalContext.current.applicationContext
     val controller = remember(client, server.id, session?.key, host) {
         val opening = session?.let { Opening(it.id, it.node, it.title, host) } ?: created?.let { Opening(it, createdNode, "", host) }
         ChatController(ServerLink(client, server, push), opening, outbox, target = target, recent = live.find { it.key == last },
             initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff,
-            side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation())
+            side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation(),
+            choices = StartChoices(application, server))
     }
     DisposableEffect(controller) {
         controller.start()
@@ -255,9 +256,9 @@ internal fun ChatScreen(
     val back = { if (state.source == null || !state.sending) onBack() }
     BackHandler(enabled = !reviewing, onBack = back)
     val privateTarget = state.place?.takeIf { startPrivate != null && state.sessionId == null && state.fresh == null && state.phase == Phase.Ready }
-    var supported by remember(privateTarget?.key) { mutableStateOf(false) }
+    var supported by remember(privateTarget?.key) { mutableStateOf<PrivateAccess?>(null) }
     LaunchedEffect(privateTarget?.key) {
-        if (privateTarget != null) supported = availablePrivate(client, server, privateTarget)
+        if (privateTarget != null) supported = privateAccess(client, server, privateTarget)
     }
     var image by remember(route) { mutableStateOf<String?>(null) }
     val showImage = remember(route) { { path: String -> image = path } }
@@ -270,8 +271,7 @@ internal fun ChatScreen(
         latest?.let { ToolImages(client, server, it.host ?: it.node, it.id) }
     }
     val diagrams = rememberDiagrams(route)
-    val app = LocalContext.current.applicationContext
-    val positions = remember(app, server.id) { ReadPositions(app, server) }
+    val positions = remember(application, server.id) { ReadPositions(application, server) }
     val artifacts = remember(client, server.id, latest?.key, latest?.host) {
         latest?.let { Artifacts(client, server, it.host ?: it.node, it.id) }
     }
@@ -290,7 +290,7 @@ internal fun ChatScreen(
             onBack = back,
             queue = queue,
             handoff = handoff,
-            startPrivate = startPrivate.takeIf { supported },
+            startPrivate = supported?.let { access -> startPrivate?.let { start -> { place -> start(PrivateStart(place, access, controller.models)) } } },
             onReview = current?.let { { reviewing = true } },
             onNext = next?.let { { open(it) } },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
@@ -403,7 +403,7 @@ internal fun Chat(
             Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview,
                 if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
             if (searching && canSearch) ConversationSearch(state, find, list, close = { searching = false }, earlier = controller::earlier)
-            val controls = state.controls
+            val controls = state.controls ?: state.start?.takeIf { state.sessionId == null }
             var settings by remember { mutableStateOf(false) }
             val side = controller.side
             val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
@@ -419,7 +419,7 @@ internal fun Chat(
             }
             val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
             if (!searching && (controls != null || next != null || showSide || work.count > 0)) {
-                ChatActions(controls, { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide })
+                ChatActions(controls, (if (state.sessionId == null) controls?.startSummary else controls?.summary).orEmpty(), { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide })
                 if (controls != null && settings) ControlsSheet(controls, state, { settings = false }, controller::configure, session)
             }
             if (ask != null) {
@@ -481,22 +481,13 @@ internal fun Chat(
 }
 
 @Composable
-private fun ChatActions(controls: ChatControls?, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?) {
+private fun ChatActions(controls: ChatControls?, summary: String, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         val width = maxWidth / LocalDensity.current.fontScale
         val compact = count > 0 && width < (if (next == null) 420.dp else 520.dp)
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (controls != null) {
-                val label = when {
-                    !compact -> controls.summary
-                    controls.elevated -> "Elevated"
-                    else -> "Controls"
-                }
-                TextButton(configure, Modifier.weight(1f, fill = false).semantics { if (compact) stateDescription = controls.summary }) {
-                    Icon(Icons.Rounded.Tune, "Session controls", Modifier.size(18.dp))
-                    Text(label, Modifier.padding(start = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = if (controls.elevated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                }
+                ControlsButton(controls, summary, configure, Modifier.weight(1f, fill = false), compact)
             }
             if (count > 0) RunningButton(count, width < 280.dp, running)
             if (next != null) {
@@ -588,7 +579,8 @@ internal fun Conversation(
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
     ConversationList(list, state.running, jump = jumpLabel(list, state), working = {
         val steps = state.progress?.active
-        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps) else Working(state.stopping)
+        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps, lastingPrefill(state.prefill))
+        else Working(state.stopping, state.prefill)
     }) {
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
             val streaming = state.running && it.key == newest

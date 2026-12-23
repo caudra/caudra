@@ -35,6 +35,7 @@ use caudra_link::{
 };
 #[cfg(unix)]
 use caudra_storage::StateDir;
+use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -100,6 +101,7 @@ const ROUND_TAKEN: &str = "a punch round's number is taken";
 /// This machine's link key and the hubs it trusts.
 pub struct LinkStore {
     identity: NodeIdentity,
+    pub(super) forwarding: BTreeSet<(NodeId, ComputerId)>,
     /// The state's persistent root, resolved, which holds the pins and the
     /// link limits.
     root: PathBuf,
@@ -155,6 +157,11 @@ impl Pins {
 }
 
 impl LinkStore {
+    pub fn with_computer_forwarding(mut self, grants: Vec<(NodeId, ComputerId)>) -> Self {
+        self.forwarding = grants.into_iter().collect();
+        self
+    }
+
     /// Opens the link key of the state whose persistent root is
     /// `persistent`, made when missing, and the hubs it trusts, reading them
     /// once, so storage that refuses fails here, before anything dials.
@@ -166,6 +173,7 @@ impl LinkStore {
         let hub_leases = Arc::new(HubLeases::open(&root, Arc::clone(&trust) as Managers)?);
         let store = Self {
             identity,
+            forwarding: BTreeSet::new(),
             root,
             pins: Arc::new(Pins {
                 trust,

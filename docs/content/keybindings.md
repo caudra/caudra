@@ -321,6 +321,12 @@ These pickers add bindings to the defaults.
 | Goal Panel | `f` | Cycle the log filter: all, verdicts, failures, then skipped and discarded |
 | Goal Panel | `y` | Copy the selected log entry as text |
 | Goal Panel | `q` | Close, as Esc does |
+| Computers | `Enter` | Open the computer's sessions, then a session's transcript |
+| Computers | `Esc` | Go back one level, or close from the list of computers |
+| Computers | `Ctrl+R` | Read the list or the transcript again |
+| Computers | `n` / `p` | In a transcript, go to the next or previous message |
+| Computers | `y` | In a transcript, copy all of it as text |
+| Computers | `q` | In a transcript, close the view |
 | Workbench Explorer | `Ctrl+X h` | Show hidden files |
 | Workbench Explorer | `C` | Fold the section the cursor is in back to its top level |
 | Workbench Explorer | `Ctrl+X ↑` / `Ctrl+X ↓` | Shrink / grow the section the cursor is in |
@@ -363,7 +369,7 @@ These pickers add bindings to the defaults.
 
 Child contexts inherit their parent's bindings and add their own.
 
-- **Pickers** is the base for: Rewind Picker, Theme Picker, Model Picker, Queue, Commands, Search, File Picker, Stash Picker, Environment, Settings, Session Picker, Session Relocation, Worktree Picker, Peer Manager, Hooks, Decisions, Autopilot Panel, Goal Panel
+- **Pickers** is the base for: Rewind Picker, Theme Picker, Model Picker, Queue, Commands, Search, File Picker, Stash Picker, Environment, Settings, Session Picker, Session Relocation, Worktree Picker, Peer Manager, Hooks, Decisions, Autopilot Panel, Goal Panel, Computers
 - **Workbench** is the base for: Workbench Explorer, Workbench Editor, Workbench Source Control, Workbench Search
 
 ## Overriding Keybindings

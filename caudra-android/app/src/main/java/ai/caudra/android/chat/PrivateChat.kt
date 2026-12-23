@@ -4,6 +4,7 @@ import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.available
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -21,9 +22,12 @@ import okio.utf8Size
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val VERSION = 1
+internal const val PRIVATE_TEXT = 1
+internal const val PRIVATE_STEPS = 2
 private const val PROTOCOL = "caudra.incognito"
 private const val MAX_BYTES = 1024 * 1024
+private const val MAX_STEP_BYTES = 8 * MAX_BYTES
+private const val MAX_NESTING = 128
 private const val MAX_QUESTION_BYTES = 64 * 1024
 private const val MAX_EXCHANGES = 128
 private const val INTERRUPTED = "Disconnected. The question was not resent."
@@ -35,9 +39,10 @@ private const val TOO_LARGE = "This chat reached its limit. Shorten the question
 private val ticketPattern = Regex("[A-Za-z0-9_-]+")
 
 internal data class PrivateTurn(
-    val question: String, val answer: String = "", val tools: List<String> = emptyList(), val error: String? = null,
-    val thinking: String = "",
-)
+    val question: String, val entries: List<Entry> = emptyList(), val answer: String? = null, val error: String? = null,
+) {
+    val stopped get() = error == STOPPED
+}
 
 internal class PrivatePermission(val id: String, tool: String, detail: String) {
     val tool = tool.takeIf { !jsBlank(it) && safeText(it) } ?: "Unknown tool"
@@ -51,20 +56,50 @@ internal data class PrivateState(
     val running: Boolean = false,
     val error: String? = null,
     val permissions: List<PrivatePermission> = emptyList(),
-)
+    val prefill: Prefill? = null,
+    val controls: ChatControls? = null,
+) {
+    val yolo get() = controls?.elevated == true
+}
+
+internal data class PrivateAccess(val version: Int, val yolo: Boolean? = null)
+
+internal data class PrivateStart(val place: Place, val access: PrivateAccess, val models: ModelCatalog?)
 
 private val Place.privatePath get() = "${nodePrefix(node)}/incognito"
 
-internal suspend fun availablePrivate(client: ServerClient, server: Server, place: Place): Boolean =
-    availablePrivate(place) { client.request(server, "GET", it) }
+internal suspend fun privateAccess(client: ServerClient, server: Server, place: Place): PrivateAccess? =
+    privateAccess(place) { client.request(server, "GET", it) }
 
-internal suspend fun availablePrivate(place: Place, get: suspend (String) -> String): Boolean = try {
-    val reply = privateObject(get(place.privatePath))
-    reply.length() == 1 && reply.opt("version") == VERSION
+internal suspend fun privateAccess(place: Place, get: suspend (String) -> String): PrivateAccess? = try {
+    val reply = stepObject(get("${place.privatePath}?versions"))
+    val versions = reply.optJSONArray("versions")
+    val spoken = if (versions == null) listOf(reply.opt("version")) else (0 until versions.length()).map(versions::opt)
+    listOf(PRIVATE_STEPS, PRIVATE_TEXT).firstOrNull { it in spoken }
+        ?.let { version -> PrivateAccess(version, (reply.opt("yolo") as? Boolean).takeIf { version == PRIVATE_STEPS }) }
 } catch (cancelled: CancellationException) {
     throw cancelled
 } catch (_: Exception) {
-    false
+    null
+}
+
+private fun stepObject(text: String): JSONObject {
+    require(text.utf8Size() <= MAX_STEP_BYTES)
+    var quoted = false
+    var escaped = false
+    var depth = 0
+    for (char in text) {
+        when {
+            escaped -> escaped = false
+            quoted && char == '\\' -> escaped = true
+            char == '"' -> quoted = !quoted
+            quoted -> continue
+            char == '{' || char == '[' -> require(++depth <= MAX_NESTING)
+            char == '}' || char == ']' -> depth--
+        }
+    }
+    require(strictJson(text))
+    return JSONObject(text)
 }
 
 private fun privateObject(text: String): JSONObject {
@@ -92,38 +127,59 @@ private fun JSONObject.string(name: String): String = requireNotNull(text(name))
     require(value.codePoints().noneMatch { it in 0xd800..0xdfff })
 }
 
+private fun textChunk(kind: String, text: String) =
+    JSONObject().put("sessionUpdate", kind).put("content", JSONObject().put("type", "text").put("text", text))
+
 private fun JSONObject.count(name: String): Boolean = when (val value = opt(name)) {
     is Int -> value >= 0
     is Long -> value >= 0
     else -> false
 }
 
-private fun PrivateState.request(root: String, question: String): String? {
+private class Memory {
+    val chat = UUID.randomUUID().toString()
+    var items = JSONArray()
+}
+
+private fun PrivateState.request(root: String, question: String, memory: Memory?): String? {
     if (question.utf8Size() > MAX_QUESTION_BYTES) return null
+    val body = JSONObject().put("version", if (memory == null) PRIVATE_TEXT else PRIVATE_STEPS).put("cwd", root).put("question", question)
+    controls?.picked(MODEL_OPTION)?.let { body.put("model", it) }
+    controls?.picked(EFFORT_OPTION)?.let { body.put("effort", it) }
+    if (yolo) body.put("yolo", true)
+    if (memory != null) body.put("items", memory.items).put("chat", memory.chat) else body.put("history", history() ?: return null)
+    return body.toString().takeIf { it.utf8Size() <= MAX_BYTES }
+}
+
+private fun ChatControls.picked(id: String) = option(id)?.current?.takeIf { it != NODE_DEFAULT }
+
+private fun PrivateState.history(): JSONArray? {
     val history = JSONArray()
     for (turn in turns) {
-        if (turn.error != null) continue
+        val answer = turn.answer ?: continue
         if (history.length() == MAX_EXCHANGES) return null
-        history.put(JSONObject().put("question", turn.question).put("answer", turn.answer))
+        history.put(JSONObject().put("question", turn.question).put("answer", answer))
     }
-    return JSONObject().put("version", VERSION).put("cwd", root).put("question", question)
-        .put("history", history).toString().takeIf { it.utf8Size() <= MAX_BYTES }
+    return history
 }
 
 internal class PrivateChat(
-    val place: Place,
+    private val start: PrivateStart,
+    private val choices: StartChoices,
     private val scope: CoroutineScope,
     private val request: suspend (String, String) -> String,
     private val connect: suspend (String, List<String>, WebSocketListener) -> WebSocket,
 ) {
-    constructor(client: ServerClient, server: Server, place: Place, scope: CoroutineScope) : this(
-        place, scope,
+    constructor(client: ServerClient, server: Server, start: PrivateStart, choices: StartChoices, scope: CoroutineScope) : this(
+        start, choices, scope,
         { method, path -> client.request(server, method, path) },
         { path, protocols, listener -> client.socket(server, path, protocols, listener) },
     )
 
-    private val mutable = MutableStateFlow(PrivateState())
+    val place = start.place
+    private val mutable = MutableStateFlow(PrivateState(controls = controls()))
     val state: StateFlow<PrivateState> = mutable.asStateFlow()
+    private var memory = if (start.access.version == PRIVATE_STEPS) Memory() else null
     private var active: Run? = null
     private var cleared = false
 
@@ -132,17 +188,26 @@ internal class PrivateChat(
         mutable.value = state.value.copy(draft = text, error = null)
     }
 
+    private fun controls() = choices.privateControls(place.node, start.models, start.access)
+
+    @Synchronized fun configure(option: String, value: String) {
+        if (cleared || state.value.controls?.option(option)?.choice(value) == null) return
+        choices.choose(place.node, start.models, option, value, incognito = true)
+        mutable.value = state.value.copy(controls = controls())
+        active?.steer()
+    }
+
     @Synchronized fun send() {
         if (cleared || active != null) return
         val chat = state.value
         val question = chat.draft.trim()
         if (question.isEmpty()) return
-        val body = chat.request(place.root, question)
+        val body = chat.request(place.root, question, memory)
         if (body == null) {
             mutable.value = chat.copy(error = TOO_LARGE)
             return
         }
-        val run = Run(body)
+        val run = Run(body, chat.yolo)
         active = run
         mutable.value = chat.copy(draft = "", error = null, running = true, turns = chat.turns + PrivateTurn(question))
         run.job.invokeOnCompletion { finish(run, INTERRUPTED) }
@@ -156,6 +221,7 @@ internal class PrivateChat(
     @Synchronized fun clear() {
         cleared = true
         release()
+        memory = null
         mutable.value = PrivateState()
     }
 
@@ -181,14 +247,18 @@ internal class PrivateChat(
         if (run == null || active !== run) return
         release()
         val chat = state.value
-        val turn = chat.turns.last()
-        mutable.value = chat.last(turn.copy(error = error, answer = answer ?: turn.answer))
-            .copy(running = false, permissions = emptyList())
+        if (answer != null && chat.turns.last().entries.none { it is Message && it.role == Role.Agent }) run.transcript.apply(textChunk(AGENT_CHUNK, answer))
+        run.transcript.cancelOpenCalls()
+        mutable.value = chat.last(PrivateTurn(chat.turns.last().question, run.transcript.snapshot(), answer, error))
+            .copy(running = false, permissions = emptyList(), prefill = null)
     }
 
-    private inner class Run(var body: String?) : WebSocketListener() {
+    private inner class Run(var body: String?, private var yolo: Boolean) : WebSocketListener() {
         var socket: WebSocket? = null
         private var remaining = MAX_BYTES.toLong()
+        private val steps = memory
+        private var tools = 0
+        val transcript = Transcript(stored = false)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (!place.available { request("GET", it) }) {
@@ -223,14 +293,20 @@ internal class PrivateChat(
             return sent
         }
 
+        fun steer() {
+            val wanted = state.value.yolo
+            if (body != null || yolo == wanted) return
+            yolo = wanted
+            send(JSONObject().put("type", "yolo").put("on", wanted).toString())
+        }
+
         override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(this@PrivateChat) {
             if (active !== this || !job.isActive) return@synchronized webSocket.cancel()
             socket = webSocket
             if (response.headers("Sec-WebSocket-Protocol") != listOf(PROTOCOL)) return@synchronized finish(this, INVALID)
             val question = body ?: return@synchronized finish(this, INVALID)
             body = null
-            send(question)
-            Unit
+            if (send(question)) steer()
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = finish(this, INVALID)
@@ -245,15 +321,50 @@ internal class PrivateChat(
             if (active !== this || !job.isActive) return@synchronized
             try {
                 require(body == null && socket === webSocket)
-                receive(privateObject(text), text.utf8Size())
+                if (steps == null) receive(privateObject(text), text.utf8Size()) else step(stepObject(text), steps)
             } catch (_: Exception) {
                 finish(this, INVALID)
             }
         }
 
-        private fun receive(event: JSONObject, bytes: Long) {
+        private fun show(update: JSONObject) {
+            transcript.apply(update)
+            shown()
+        }
+
+        private fun shown() {
             val chat = state.value
             val turn = chat.turns.last()
+            mutable.value = chat.last(if (transcript.changed) turn.copy(entries = transcript.snapshot()) else turn).copy(prefill = transcript.prefill)
+        }
+
+        private fun step(event: JSONObject, memory: Memory) {
+            val chat = state.value
+            when (event.string("type")) {
+                "session" -> event.optJSONObject("update")?.let {
+                    remaining -= blockText(it.optJSONObject("content")).utf8Size()
+                    require(remaining >= 0)
+                    show(it)
+                }
+                "event" -> event.optJSONObject("notification")?.let {
+                    transcript.event(it)
+                    shown()
+                }
+                "settled" -> {
+                    val id = event.string("id")
+                    mutable.value = chat.copy(permissions = chat.permissions.filterNot { it.id == id })
+                }
+                "done" -> {
+                    val items = event.optJSONArray("items")
+                    receive(event.apply { remove("items") }, 0)
+                    if (items != null) memory.items = items
+                }
+                "permission", "usage", "error" -> receive(event, 0)
+            }
+        }
+
+        private fun receive(event: JSONObject, bytes: Long) {
+            val chat = state.value
             val type = event.string("type")
             if (type != "done" && type != "error") {
                 remaining -= bytes
@@ -261,12 +372,13 @@ internal class PrivateChat(
             }
             require(event.length() == if (type == "permission" || type == "usage") 4 else 2)
             when (type) {
-                "text" -> mutable.value = chat.last(turn.copy(answer = turn.answer + event.string("text")))
-                "thinking" -> mutable.value = chat.last(turn.copy(thinking = turn.thinking + event.string("text")))
+                "text" -> show(textChunk(AGENT_CHUNK, event.string("text")))
+                "thinking" -> show(textChunk(THOUGHT_CHUNK, event.string("text")))
                 "tool" -> {
                     val name = event.string("name")
                     require(!jsBlank(name) && safeText(name))
-                    mutable.value = chat.last(turn.copy(tools = turn.tools + name))
+                    show(JSONObject().put("sessionUpdate", TOOL_CALL).put("toolCallId", "${tools++}").put("title", name).put("status", "completed")
+                        .put("_meta", JSONObject().put("caudra", JSONObject().put("toolName", name))))
                 }
                 "permission" -> {
                     val id = event.string("id")

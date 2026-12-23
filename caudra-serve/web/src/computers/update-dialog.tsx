@@ -3,9 +3,9 @@ import { LoaderCircleIcon, RotateCcwIcon } from "lucide-react"
 
 import type { ComputerRefusal } from "@/computers/api"
 import {
-  CANCEL_UPDATE, DISMISS, DONE, HIDE, jobBanner, NOTHING_TO_UPDATE, PHASE_LABELS, planSummary, READING_PLAN, RESTART_DETAIL, RESTART_SELECTED, restartable,
+  CANCEL_UPDATE, DISMISS, DONE, HIDE, jobBanner, nodeNote, nodeResultText, NODES, NODES_DETAIL, NOTHING_TO_UPDATE, PHASE_LABELS, planStarts, planSummary, READING_PLAN, RESTART_DETAIL, RESTART_SELECTED, restartable,
   RESTARTED, restartLabel, restartTargets, resultText, RUNNING, SHOW, startLabel, STOPPED, STOPPED_FOLLOWER, targetNotes, TEMPLATE, UPDATE_DETAIL, updateTitle,
-  WAITING, WILL_SKIP, WILL_UPDATE, followersTitle, type RestartResult, type UpdateItem, type UpdatePlan, type UpdateSkip,
+  WAITING, WILL_SKIP, WILL_UPDATE, followersTitle, type RestartResult, type UpdateItem, type UpdateJob, type UpdatePlan, type UpdateSkip,
 } from "@/computers/updates"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, nodeUpdate, useApp, type NodeUpdate } from "@/store"
@@ -88,7 +88,7 @@ function PlanStep({ node, request, started }: { node: NodeId; request: UpdateReq
       </DialogBody>
       <DialogFooter>
         <DialogClose asChild><Button variant="outline" className={TALL}>{CANCEL}</Button></DialogClose>
-        <Button className={TALL} disabled={count === 0 || starting} aria-busy={starting} onClick={() => void confirm()} data-testid="computer-update-start">
+        <Button className={TALL} disabled={view.state !== "ready" || !planStarts(view.plan) || starting} aria-busy={starting} onClick={() => void confirm()} data-testid="computer-update-start">
           {starting && <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />}
           {startLabel(count)}
         </Button>
@@ -100,7 +100,7 @@ function PlanStep({ node, request, started }: { node: NodeId; request: UpdateReq
 export function PlanView({ plan }: { plan: UpdatePlan }) {
   return (
     <>
-      <p data-testid="computer-update-summary">{plan.targets.length === 0 ? NOTHING_TO_UPDATE : planSummary(plan)}</p>
+      <p data-testid="computer-update-summary">{planStarts(plan) ? planSummary(plan) : NOTHING_TO_UPDATE}</p>
       {plan.targets.length > 0 && (
         <Group title={WILL_UPDATE} count={plan.targets.length}>
           {plan.targets.map((target) => (
@@ -114,6 +114,7 @@ export function PlanView({ plan }: { plan: UpdatePlan }) {
           ))}
         </Group>
       )}
+      <Nodes nodes={plan.nodes.map((target) => ({ target, result: null }))} planned />
       <Skipped skipped={plan.skipped} />
     </>
   )
@@ -126,6 +127,29 @@ function Group({ title, count, children }: { title: string; count: number; child
       <h3 id={id} className="text-sm font-medium">{title} ({count})</h3>
       <ul className="flex flex-col divide-y">{children}</ul>
     </section>
+  )
+}
+
+/** Caudra in the computers an update names, apart from their packages: what it would do, then what it came to. */
+function Nodes({ nodes, planned }: { nodes: UpdateJob["nodes"]; planned: boolean }) {
+  if (nodes.length === 0) return null
+  return (
+    <Group title={NODES} count={nodes.length}>
+      {planned && <li className="pb-1 text-xs text-muted-foreground">{NODES_DETAIL}</li>}
+      {nodes.map(({ target, result }) => {
+        const outcome = nodeResultText(result)
+        const detail = planned ? nodeNote(target) : outcome.detail
+        return (
+          <li key={target.id} className="flex flex-col gap-0.5 py-2" data-testid="computer-update-node" data-computer={target.name} data-result={result?.result ?? target.build}>
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="font-medium break-all">{target.name}</span>
+              {!planned && <StatusPill size="sm" tone={outcome.tone} label={outcome.label} />}
+            </span>
+            {detail && <span className={outcome.tone === "error" ? "text-xs break-words text-destructive" : "text-xs text-muted-foreground"}>{detail}</span>}
+          </li>
+        )
+      })}
+    </Group>
   )
 }
 
@@ -164,6 +188,7 @@ function JobView({ node, update, finish }: { node: NodeId; update: NodeUpdate; f
         <ul className="flex flex-col divide-y" aria-label={WILL_UPDATE}>
           {job.items.map((item) => <ItemRow key={item.target.id} item={item} />)}
         </ul>
+        <Nodes nodes={job.nodes} planned={false} />
         <Skipped skipped={job.skipped} />
         {restartable(job).map((item) => <FollowerRestart key={item.target.id} node={node} item={item} />)}
       </DialogBody>
@@ -277,7 +302,7 @@ export function UpdateBanner({ update, show, dismiss }: { update: NodeUpdate; sh
   const { job } = update
   return (
     <Notice
-      tone={job.finished && job.items.some((item) => item.result?.result === "failed") ? "warning" : "info"}
+      tone={job.finished && [...job.items, ...job.nodes].some((item) => item.result?.result === "failed") ? "warning" : "info"}
       role="status"
       data-testid="computer-update-banner"
       action={

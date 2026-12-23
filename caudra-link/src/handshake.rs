@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::{
-    CloseCode, HubAddress, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, Management,
-    NodeIdentity, PublicIdentity, PublicKey, Result, TrustState,
+    CloseCode, ComputerHub, ComputerInvitation, HubAddress, HubPin, HubPins, Invitation, LinkError,
+    MAX_HANDSHAKE, Management, NodeIdentity, PublicIdentity, PublicKey, Result, TrustState,
     hybrid::{self, CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, INVALID_KEY_SHARE, KEM_PSK_SLOT, Offer},
     identity::{Encoded, IDENTITY_PAYLOAD_LEN, Locator, PAIR_PATTERN},
     secure::SecureRecords,
@@ -155,6 +155,37 @@ impl Session {
         trust: &impl HubPins,
         now_ms: u64,
     ) -> Result<Self> {
+        let address =
+            HubAddress::new(invitation.dial_address().clone(), invitation.kind().clone())?;
+        Self::pair_at(
+            frames,
+            identity,
+            &invitation.proof(),
+            Some(address),
+            trust,
+            now_ms,
+        )
+        .await
+    }
+
+    pub async fn pair_computer(
+        frames: Frames,
+        identity: &NodeIdentity,
+        invitation: &ComputerInvitation,
+        trust: &ComputerHub,
+        now_ms: u64,
+    ) -> Result<Self> {
+        Self::pair_at(frames, identity, invitation, None, trust, now_ms).await
+    }
+
+    async fn pair_at(
+        frames: Frames,
+        identity: &NodeIdentity,
+        invitation: &ComputerInvitation,
+        address: Option<HubAddress>,
+        trust: &impl HubPins,
+        now_ms: u64,
+    ) -> Result<Self> {
         deadline(async {
             let preamble = Preamble {
                 mode: Mode::Pair,
@@ -181,12 +212,9 @@ impl Session {
             }
             let mut pin = HubPin {
                 id: peer.node_id().to_string(),
-                url: invitation.dial_address().to_string(),
-                url_kind: invitation.kind().clone(),
-                addresses: vec![HubAddress::new(
-                    invitation.dial_address().clone(),
-                    invitation.kind().clone(),
-                )?],
+                url: address.as_ref().map(|a| a.url.clone()).unwrap_or_default(),
+                url_kind: address.as_ref().map(|a| a.kind.clone()).unwrap_or_default(),
+                addresses: address.into_iter().collect(),
                 label: String::new(),
                 identity: peer.clone(),
                 state: TrustState::Pending,
@@ -297,9 +325,17 @@ impl<A: HubAuthenticator> Acceptor<A> {
     }
 
     pub async fn accept(&self, frames: Frames) -> Result<Session> {
+        self.accept_with(frames, &self.authenticator).await
+    }
+
+    pub async fn accept_with(
+        &self,
+        frames: Frames,
+        authenticator: &impl HubAuthenticator,
+    ) -> Result<Session> {
         let _handshake = Permit::acquire(&self.handshakes, MAX_HANDSHAKES)?;
         let permit = Permit::acquire(&self.links, MAX_LINKS)?;
-        deadline(self.authenticate(frames, permit, false)).await
+        deadline(self.authenticate(frames, permit, false, authenticator)).await
     }
 
     pub async fn accept_local(
@@ -312,7 +348,7 @@ impl<A: HubAuthenticator> Acceptor<A> {
         }
         let _handshake = Permit::acquire(&self.handshakes, MAX_HANDSHAKES)?;
         let permit = Permit::acquire(&self.links, MAX_LINKS)?;
-        deadline(self.authenticate(frames.0, permit, true)).await
+        deadline(self.authenticate(frames.0, permit, true, &self.authenticator)).await
     }
 
     async fn authenticate(
@@ -320,6 +356,7 @@ impl<A: HubAuthenticator> Acceptor<A> {
         mut frames: Frames,
         permit: Permit,
         local: bool,
+        authenticator: &impl HubAuthenticator,
     ) -> Result<Session> {
         let preamble = receive(&mut frames).await?;
         let parsed = Preamble::decode(&preamble)?;
@@ -329,7 +366,7 @@ impl<A: HubAuthenticator> Acceptor<A> {
         let prologue = [PROLOGUE, &preamble].concat();
         let pair = parsed.mode == Mode::Pair;
         let psk = if pair {
-            Some(self.authenticator.invitation(&parsed.locator).await?)
+            Some(authenticator.invitation(&parsed.locator).await?)
         } else {
             None
         };
@@ -349,7 +386,7 @@ impl<A: HubAuthenticator> Acceptor<A> {
             self.answer(&mut frames, &mut noise, &first).await?;
             let payload = read_handshake(&mut frames, &mut noise).await?;
             let peer = PublicIdentity::from_payload(&payload, noise.get_remote_static())?;
-            let told = told_refusal(self.authenticator.commit_pair(&parsed.locator, &peer).await)?;
+            let told = told_refusal(authenticator.commit_pair(&parsed.locator, &peer).await)?;
             (peer, told)
         } else {
             if first.len() != IDENTITY_PAYLOAD_LEN + ENCAPSULATION_KEY_LEN {
@@ -363,7 +400,7 @@ impl<A: HubAuthenticator> Acceptor<A> {
                 }
                 None
             } else {
-                told_refusal(self.authenticator.authorize(&peer).await)?
+                told_refusal(authenticator.authorize(&peer).await)?
             };
             self.answer(&mut frames, &mut noise, share).await?;
             (peer, told)
@@ -388,7 +425,7 @@ impl<A: HubAuthenticator> Acceptor<A> {
             return Err(LinkError::Authentication);
         }
         if !local {
-            self.authenticator.authorize(&peer).await?;
+            authenticator.authorize(&peer).await?;
         }
         Ok(Session {
             records,

@@ -373,8 +373,9 @@ export type SessionFields = Omit<ChatSession, keyof Transcript | "prefill" | "ch
 export type ChatEvent =
   | { type: "reset" }
   | { type: "structured"; notification: StructuredNotification }
-  /** The provider read this much of the request's prompt, as heard at `at`. */
-  | { type: "prefill"; progress: PrefillProgress; at: number | null }
+  /** The provider read this much of the request's prompt, as heard at `at`. `ordered` says the
+   * run ends each request's progress before its response, so a later frame is the next request's. */
+  | { type: "prefill"; progress: PrefillProgress; at: number | null; ordered?: true }
   | { type: "background-task"; report: TaskReport }
   | { type: "update"; update: SessionUpdate; meta?: unknown }
   | { type: "prompt-sent"; promptId: string; messageId?: string; text: string; content?: ContentBlock[] }

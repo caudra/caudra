@@ -26,10 +26,14 @@ pub(super) struct Homes(PathBuf);
 
 impl Homes {
     pub(super) fn new(home: &Path) -> Self {
-        Self(home.join(DIRECTORY))
+        Self::under(home, DIRECTORY)
     }
 
-    fn path(&self, id: &str) -> io::Result<PathBuf> {
+    pub(super) fn under(home: &Path, directory: &str) -> Self {
+        Self(home.join(directory))
+    }
+
+    pub(super) fn path(&self, id: &str) -> io::Result<PathBuf> {
         disk_id(id).map_err(io::Error::other)?;
         let directory = fs::symlink_metadata(&self.0)?;
         if !directory.is_dir() || !private(&directory) {
@@ -219,7 +223,7 @@ fn remove_partial(directory: &File, partial: &Path) -> io::Result<()> {
     }
 }
 
-fn private_disk(path: &Path) -> io::Result<Metadata> {
+pub(super) fn private_disk(path: &Path) -> io::Result<Metadata> {
     let file = fs::symlink_metadata(path)?;
     if !file.is_file() || !private(&file) || file.nlink() != 1 {
         return Err(io::Error::other(UNSAFE_HOME));
@@ -242,7 +246,7 @@ fn lock_disk(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn check_locked(path: &Path, file: &File) -> io::Result<()> {
+pub(super) fn check_locked(path: &Path, file: &File) -> io::Result<()> {
     let locked = file.metadata()?;
     let entry = private_disk(path)?;
     if entry.dev() != locked.dev() || entry.ino() != locked.ino() {

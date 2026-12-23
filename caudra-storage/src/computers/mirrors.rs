@@ -10,7 +10,7 @@ use super::lifecycle::{
 use super::templates::{
     SystemId, SystemState, TemplateSystem, references_in, system_in, template_in,
 };
-use super::{ComputerRecord, ComputerStore, insert_record};
+use super::{BootPurpose, ComputerRecord, ComputerStore, insert_record};
 use crate::id::ComputerId;
 use crate::sessions::{deserialize_json, to_i64};
 
@@ -357,7 +357,13 @@ impl ComputerStore {
             "UPDATE computer_lifecycles SET system_id=?2 WHERE computer_id=?1",
             params![template.to_string(), system.get()],
         )?;
-        let lease = claim_in(&tx, &required(&tx, template)?, Intent::Create, claim)?;
+        let lease = claim_in(
+            &tx,
+            &required(&tx, template)?,
+            Intent::Create,
+            claim,
+            BootPurpose::Maintenance,
+        )?;
         tx.commit()?;
         Ok(lease)
     }

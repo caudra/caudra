@@ -541,14 +541,13 @@ fn run_incognito(setup: &IncognitoSetup, turn: IncognitoTurn) {
     } = turn;
     match setup.host(Path::new(&request.cwd), max_permission_mode) {
         Ok((host, _runtime)) => {
-            let steps = IncognitoSteps::new(Arc::clone(host.registry()), Path::new(&request.cwd));
+            let steps = (request.version == incognito::VERSION).then(|| {
+                let steps =
+                    IncognitoSteps::new(Arc::clone(host.registry()), Path::new(&request.cwd));
+                Box::new(steps) as Box<dyn incognito::Steps>
+            });
             smol::block_on(incognito::run(
-                host,
-                request,
-                events,
-                decisions,
-                cancel,
-                Some(Box::new(steps)),
+                host, request, events, decisions, cancel, steps,
             ));
         }
         Err(error) => {

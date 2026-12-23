@@ -601,6 +601,47 @@ pub(crate) fn hub_provider_accounts_join(config: &ProvidersConfig, slug: &str) -
     !config.refuses_hub_provider(slug) && custom::own_definition(slug, config).is_none()
 }
 
+/// The accounts of `slug` this machine holds itself, by name.
+pub(crate) fn local_accounts(
+    state: &StateDir,
+    slug: &str,
+    providers: &ProvidersConfig,
+    data: &Current,
+) -> Option<Vec<(String, ResolvedProviderAccount)>> {
+    if providers.is_hub_defined(slug) {
+        return None;
+    }
+    let spec = credential_spec_in(slug, data).ok()?;
+    let stored = list_provider_accounts(state, slug).ok()?;
+    let configured = providers
+        .get(slug)
+        .map_or(&[][..], |def| def.accounts.as_slice());
+    let allowed = ALLOWED_SOURCES.read().ok()?;
+    let accounts = union(slug, &spec, configured, stored)
+        .iter()
+        .filter(|slot| takes_source(slot, allowed.as_deref()))
+        .filter_map(|slot| {
+            Some((
+                slot.name.to_string(),
+                slot.local_provider_account()?.clone(),
+            ))
+        })
+        .collect();
+    Some(accounts)
+}
+
+pub(crate) fn pinned_local_account(
+    state: &StateDir,
+    slug: &str,
+    name: &str,
+    providers: &ProvidersConfig,
+    data: &Current,
+) -> Option<ResolvedProviderAccount> {
+    local_accounts(state, slug, providers, data)?
+        .into_iter()
+        .find_map(|(known, account)| (known == name).then_some(account))
+}
+
 fn build_snapshot(
     slug: &str,
     storage: Option<&StateDir>,

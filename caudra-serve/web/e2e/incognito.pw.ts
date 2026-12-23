@@ -8,8 +8,8 @@ import type { ActionLogView } from "../client/src/lib/action-log"
 import { choosePlace, openPlacePicker } from "./actions"
 import { linkNode, nodeMachine, runtime, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
-import { SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT, THINK_PROMPT, THINK_REPLY, THINK_TEXT } from "./model"
-import { expectStreamingReply } from "./timeline"
+import { PREFILL_PROMPT, SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT, THINK_PROMPT, THINK_REPLY, THINK_TEXT } from "./model"
+import { expectPrefill, expectStreamingReply, shoot } from "./timeline"
 import { chooseTab, openNewTab } from "./tabs"
 
 const exec = promisify(execFile)
@@ -27,6 +27,7 @@ const EFFORT_PICKER = "picker-effort"
 const PERMISSIONS_PICKER = "picker-permissions"
 const ASK = "Ask"
 const YOLO = "YOLO"
+const SHOTS = "prefill"
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -63,6 +64,15 @@ test("an incognito reply grows before the turn ends", async ({ page }, info) => 
   const root = await projectRoot(`private-stream-${info.project.name}`)
   await signIn(page)
   await expectStreamingReply(await startIncognito(page, root, STREAM_PROMPT))
+})
+
+test("an incognito chat shows how fast each request's prompt is read until its response starts", async ({ page }, info) => {
+  const root = await projectRoot(`private-prefill-${info.project.name}`)
+  await signIn(page)
+  const chat = await startIncognito(page, root, SMOKE_PROMPT)
+  await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  await chat.getByRole("textbox", { name: FOLLOW_UP }).fill(PREFILL_PROMPT)
+  await expectPrefill(chat, () => chat.getByRole("button", { name: SEND }).click(), () => shoot(page, info, SHOTS, "incognito"))
 })
 
 test("an incognito chat answers and takes follow-ups in a tab of its own, and nothing of it outlives the page", async ({ page }, info) => {

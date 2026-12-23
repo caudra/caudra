@@ -89,6 +89,22 @@ const warmingSchema = z.object({
   outcomes: z.record(z.string(), count),
 })
 
+const amountsSchema = z.object({ tokens: count, cost_micros: count })
+
+/** What one computer spent on the node's models. */
+const computerUsageSchema = z.object({
+  host: z.string(),
+  computer: z.string(),
+  attempts: count,
+  active: count,
+  unresolved: count,
+  settled: amountsSchema,
+  /** The part of the settled cost that a subscription covered. */
+  subscription_micros: count,
+  /** The most that requests without a known cost may have spent. */
+  held: amountsSchema,
+})
+
 export const usageReportSchema = z.object({
   version: reportVersion,
   /** The zone the node used, UTC when it did not know the one asked for. */
@@ -107,6 +123,8 @@ export const usageReportSchema = z.object({
     points: z.array(z.object({ start: z.number(), parts: z.record(z.string(), partSchema), other: partSchema.nullable() })),
   }),
   warming: z.array(warmingSchema),
+  /** What each computer spent, which the totals count too. Absent when none did, under filters, and from an older node. */
+  computers: z.array(computerUsageSchema).optional(),
   /** Every project and worktree with usage in the range under the other filters. */
   places: z.array(z.object({ project: z.string(), worktree: z.string() })),
   /** The name the node shows each provider its rows name by, keyed by slug. Absent from an older node. */
@@ -191,6 +209,7 @@ export type Slice = z.infer<typeof sliceSchema>
 export type Breakdown = z.infer<typeof breakdownSchema>
 export type Part = z.infer<typeof partSchema>
 export type Warming = z.infer<typeof warmingSchema>
+export type ComputerUsage = z.infer<typeof computerUsageSchema>
 export type UsageReport = z.infer<typeof usageReportSchema>
 /** Provider names keyed by slug. */
 export type ProviderNames = Record<string, string>

@@ -6,7 +6,8 @@ pub(super) use mirrors::making_independent;
 pub use mirrors::{MirrorAction, Published};
 
 pub use independent::{
-    Candidate, ExportClaim, FirewallBinding, FirewallMapping, FirewallOrigin, HubCopy, Review,
+    Candidate, ENROLLED, ExportClaim, FirewallBinding, FirewallMapping, FirewallOrigin, HubCopy,
+    Review,
 };
 pub(super) use independent::{destination, fenced};
 
@@ -593,12 +594,18 @@ impl Computers {
             Ok(info) if info.state.is_up() => {
                 return Err(RegistryError::Running(found.name));
             }
-            Ok(_) if home.is_some() => {
-                self.backend
-                    .verify_home(&name, &computer.to_string())
-                    .await?
+            Ok(_) => {
+                if state.kind == ComputerKind::Independent {
+                    self.backend
+                        .prepare_node_disks(&name, computer, home.is_some(), false)
+                        .await?;
+                }
+                if home.is_some() {
+                    self.backend
+                        .verify_home(&name, &computer.to_string())
+                        .await?;
+                }
             }
-            Ok(_) => (),
             Err(BackendError::NotFound(_)) if linked => (),
             Err(error) => return Err(error.into()),
         }

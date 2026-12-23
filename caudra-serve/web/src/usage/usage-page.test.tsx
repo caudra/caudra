@@ -9,13 +9,14 @@ import { appRouter } from "#web/router"
 import { NodeUsagePage, UsagePage } from "#web/usage/usage-page"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
+import { computersPath } from "@/computers/api"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { USAGE_VERSION, usageMergePath, usageMergeTargetsPath, usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, type UsageMergeRequest, type UsageReport } from "@/usage/api"
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
 import { browserZone } from "@/usage/query"
-import { ALL_WORKTREES, backedUp, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, merged, nestedUnder, NO_ACCOUNT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, UNKNOWN_PROVIDER_ACCOUNT, WORKTREE } from "@/usage/text"
+import { ALL_WORKTREES, backedUp, CAPPED, CHART_CAPPED, coverageSummary, DELETED_COMPUTER, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, merged, nestedUnder, NO_ACCOUNT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, paidBy, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, UNKNOWN_PROVIDER_ACCOUNT, upTo, WORKTREE } from "@/usage/text"
 
 const HUB = "home"
 const GPU = testNodeId("gpu")
@@ -72,7 +73,7 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 /** Renders `page` at `path` against a hub that lists `nodes`, or answers that status, answering each node's usage
  * from `reports`, a status for a node that refuses, once `held` settles, any other request `answerOther` answers,
  * and noting each usage read. */
-async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number, reports: Partial<Record<NodeId, UsageReport | { version: 1 } | number>>, held?: Promise<unknown>, answerOther?: (url: string, init?: RequestInit) => Response | undefined) {
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number, reports: Partial<Record<NodeId, UsageReport | { version: 1 } | number>>, held?: Promise<unknown>, answerOther?: (url: string, init?: RequestInit) => Response | undefined, nodeId?: NodeId) {
   const asked: string[] = []
   const sessionsAsked: string[] = []
   const store = createAppStore({
@@ -102,7 +103,7 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
-  store.setState({ info: { version: "0.3.0", pid: 1, started_at: "", ephemeral: false, name: HUB } })
+  store.setState({ info: { version: "0.3.0", pid: 1, started_at: "", ephemeral: false, name: HUB, node_id: nodeId } })
   const router = appRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
@@ -134,6 +135,31 @@ test("the server page adds up every node it reads, and says which one it left ou
   const rows = [...document.querySelectorAll('[data-testid="usage-breakdown-model"] [data-testid="usage-breakdown-row"]')].map((row) => row.textContent)
   expect(rows[0]).toContain(GPT)
   expect(rows[1]).toContain(OPUS)
+})
+
+test("computers show by name with what they spent on each machine's models, and a deleted one keeps its spend", async () => {
+  const HUB_ID = testNodeId("hub")
+  const spent = (computer: string, cost_micros: number, held = 0) => ({
+    host: HUB_ID, computer, attempts: 3, active: 0, unresolved: held > 0 ? 1 : 0, settled: { tokens: 1200, cost_micros }, subscription_micros: 500_000, held: { tokens: 0, cost_micros: held },
+  })
+  const listed = { name: "dev", id: "cmp_dev", image: "dev-ubuntu", image_id: "dev-ubuntu", image_digest: null, state: "running", cpus: 2, memory_mib: 4096, disk_gib: 16, next_start: null, revision: 0, network: "none", project: null, created_by: "user", created_ms: 1, used_ms: 0, capabilities: { desktop: false, a11y: false, user: "ubuntu" } }
+  await mountAt("/usage", <UsagePage />, [NODE], {
+    [SELF_NODE]: { ...answer(2, OPUS), computers: [spent("cmp_gone", 1_500_000), spent("cmp_dev", 2_500_000, 750_000)] },
+    [GPU]: { ...answer(3, GPT), computers: [spent("cmp_dev", 600_000)] },
+  }, undefined, (url) => (url === computersPath(SELF_NODE) ? Response.json([listed]) : undefined), HUB_ID)
+  await settled()
+
+  const rows = [...document.querySelectorAll('[data-testid="usage-computer"]')].map((row) => row.textContent)
+  expect(rows).toHaveLength(3)
+  expect(rows[0]).toStartWith(`dev${paidBy(HUB)}`)
+  expect(rows[0]).toContain(`$2.00$0.50${upTo("$0.75")}`)
+  expect(rows[1]).toContain(DELETED_COMPUTER)
+  expect(rows[2]).toContain(paidBy("gpu"))
+})
+
+test("a report without computers shows no table of them", async () => {
+  await mountAt("/usage", <UsagePage />, [], { [SELF_NODE]: answer(2, OPUS) })
+  expect(document.querySelector('[data-testid="usage-computers"]')).toBeNull()
 })
 
 test.each([

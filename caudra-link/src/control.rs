@@ -1,6 +1,7 @@
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use caudra_storage::auth::{McpServerName, validate_name};
+use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::log::HIDDEN_URL;
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
 use caudra_terminal_host::status::PaneMode;
@@ -37,6 +38,7 @@ use crate::{
 
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
 pub const ADDRESSES_FEATURE: &str = "addresses";
+pub const COMPUTER_NODE_FEATURE: &str = "computer_session_v3";
 /// Offered by a process that takes [`Message::DirectCandidates`].
 pub const DIRECT_FEATURE: &str = "direct";
 /// The most candidates one [`Message::DirectCandidates`] names.
@@ -259,6 +261,23 @@ impl From<NodeLabel> for String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerBinding {
+    pub hub: NodeId,
+    pub host: NodeId,
+    pub computer: ComputerId,
+    pub revision: u64,
+    pub boot: u64,
+    pub expires_at: Option<u64>,
+}
+
+impl ComputerBinding {
+    pub fn same_computer(&self, other: &Self) -> bool {
+        self.host == other.host && self.computer == other.computer
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub node_key: PublicKey,
@@ -272,6 +291,8 @@ pub struct Hello {
     pub native_version: Option<u32>,
     pub features: BTreeSet<String>,
     pub required_features: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<ComputerBinding>,
     pub policy: Policy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<NodeLabel>,
@@ -340,6 +361,29 @@ impl Hello {
     }
 
     pub fn negotiate(&self, peer: &Self, link_epoch: Counter) -> Result<HelloAck> {
+        if self.computer != peer.computer {
+            return Err(LinkError::Authentication);
+        }
+        if self.computer.is_some() {
+            if self.app_version.is_empty()
+                || self.app_version != peer.app_version
+                || [self, peer]
+                    .iter()
+                    .any(|side| !side.required_features.contains(COMPUTER_NODE_FEATURE))
+            {
+                return Err(LinkError::Closed(CloseCode::VersionMismatch));
+            }
+            if [self, peer].iter().any(|side| {
+                side.management != Management::Operational
+                    || side.tenure.is_some()
+                    || side.policy != Policy::default()
+                    || side.native_version.is_some()
+                    || side.features.len() != 1
+                    || side.label.is_some()
+            }) {
+                return Err(LinkError::Closed(CloseCode::PolicyDenied));
+            }
+        }
         if !self.link_versions.contains(&WIRE_VERSION)
             || !peer.link_versions.contains(&WIRE_VERSION)
         {
@@ -1953,7 +1997,7 @@ pub(crate) async fn read_bytes(
     Ok(bytes)
 }
 
-pub(crate) async fn read_json<T: DeserializeOwned>(
+pub async fn read_json<T: DeserializeOwned>(
     reader: &mut (impl AsyncRead + Unpin),
     maximum: usize,
 ) -> Result<T> {
@@ -1972,7 +2016,7 @@ pub(crate) async fn write_bytes(
     Ok(())
 }
 
-pub(crate) async fn write_json(
+pub async fn write_json(
     writer: &mut (impl AsyncWrite + Unpin),
     value: &impl Serialize,
     maximum: usize,
@@ -2064,6 +2108,7 @@ mod tests {
             native_version: Some(NATIVE_PROTOCOL),
             features: BTreeSet::from([NATIVE_SERVICE.into()]),
             required_features: BTreeSet::new(),
+            computer: None,
             policy: Policy::default(),
             label: None,
             management: Default::default(),

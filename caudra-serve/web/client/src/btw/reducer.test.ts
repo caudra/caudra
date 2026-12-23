@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
+import { NO_PREFILL } from "@/chat/prefill"
 import { itemsOf } from "@/chat/reducer"
 import type { StructuredEvent } from "@/acp/structured"
 import type { ToolItem } from "@/chat/types"
@@ -131,6 +132,21 @@ describe("side question thread", () => {
     const decision = replayed.decisions?.[0]
     expect(decision).toMatchObject({ subject: tool, state: "quiet" })
     expect([replayed.call.startedAt, decision?.state === "quiet" ? decision.took : null]).toEqual([undefined, undefined])
+  })
+
+  test.each([["answered", ANSWERED], ["cancelled", CANCELLED], ["failed", FAILED]])("each request shows its prefill until its response begins, and a question that %s clears it", (_outcome, ended) => {
+    const total = 4_000
+    const read = (processed: number, receivedAt: number, of = total): Heard => ({ type: "update", receivedAt, update: btwUpdateSchema.parse({
+      ...STARTED, type: "event", notification: { sessionId: STARTED.sessionId, runId: null, event: { type: "prompt_progress", processed, total: of, cache: 0 } }
+    }) })
+    const prefill = (thread: BtwThread) => thread.exchanges[0].answer.prefill
+    const reading = run([read(0, 0), read(1_000, 500)], run(asked))
+    expect(prefill(reading)).toMatchObject({ progress: { processed: 1_000, total }, rate: { perSecond: 2_000 } })
+    const responding = run([read(0, 600, 0), ...updates], reading)
+    expect(prefill(responding).progress).toBeNull()
+    const next = run([read(2_000, 1_000)], responding)
+    expect(prefill(next)).toMatchObject({ progress: { processed: 2_000, total }, rate: { perSecond: null } })
+    expect(prefill(run([{ type: "ended", ended }], next))).toBe(NO_PREFILL)
   })
 
   test("an answer with nothing streamed shows the answer", () => {

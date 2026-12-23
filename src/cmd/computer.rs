@@ -2,6 +2,9 @@
 
 use std::process::ExitCode;
 
+use caudra_serve::{NodeError, linked_labels, own_node_id};
+use caudra_storage::StateDir;
+use caudra_ui::KnownMachines;
 use color_eyre::Result;
 #[cfg(not(caudra_computers))]
 use color_eyre::eyre::bail;
@@ -15,11 +18,34 @@ mod launches;
 #[cfg(caudra_computers)]
 mod linked;
 #[cfg(caudra_computers)]
+mod sessions;
+#[cfg(caudra_computers)]
 mod templates;
 #[cfg(caudra_computers)]
 mod transfer;
 #[cfg(caudra_computers)]
 mod update;
+
+const INVALID_NODE_ID: &str = "this machine's link key names no valid node id";
+
+/// The machines this one knows, as `/computers` names them. A machine without a link key has no
+/// id, and so keeps no session of a computer.
+pub(super) fn known_machines(state: &StateDir) -> Result<KnownMachines, String> {
+    let own = match own_node_id(state) {
+        Ok(id) => id.parse().map_err(|_| INVALID_NODE_ID.to_owned())?,
+        Err(NodeError::NoKey) => return Ok(KnownMachines::default()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let labels = linked_labels(state)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter_map(|(id, label)| Some((id.parse().ok()?, label)))
+        .collect();
+    Ok(KnownMachines {
+        own: Some(own),
+        labels,
+    })
+}
 
 #[cfg(not(caudra_computers))]
 const UNSUPPORTED_HOST: &str =
@@ -33,8 +59,26 @@ pub(super) fn run(_action: ComputerAction, _node: Option<String>, _cli: &Cli) ->
 /// Acts on the computers of linked machine `node`, or of this machine without one.
 #[cfg(caudra_computers)]
 pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Result<ExitCode> {
+    if let ComputerAction::Update {
+        stage_node: Some(archive),
+        for_computer: None,
+        sha256,
+        json,
+        ..
+    } = action
+    {
+        return update::stage_node(&archive, sha256, json, None);
+    }
     if let Some(command) = transfer::Command::from_action(&action) {
         return command.run(node.as_deref());
+    }
+    if let ComputerAction::Sessions {
+        computer,
+        session,
+        json,
+    } = &action
+    {
+        return sessions::run(node.as_deref(), computer, *session, *json);
     }
     match node {
         Some(node) => linked::run(action, node),
@@ -95,7 +139,7 @@ mod local {
     use tokio::sync::mpsc;
     use tokio::time;
 
-    use super::update::Update;
+    use super::update::{Update, download_node, stage_node};
     use super::{firewall, launches, templates};
     use crate::cli::{
         Cli, ComputerAction, ComputerAdminArg, ComputerImageAction, ComputerNetworkArg, CopyEnd,
@@ -210,6 +254,11 @@ mod local {
                 runtime.block_on(install_kernel(yes))?;
                 return Ok(ExitCode::SUCCESS);
             }
+            ComputerAction::Update {
+                download_node: true,
+                json,
+                ..
+            } => return runtime.block_on(download_node(json)),
             ComputerAction::Image { action } => {
                 runtime.block_on(image(action, configuration(cli)?))?;
                 return Ok(ExitCode::SUCCESS);
@@ -238,12 +287,29 @@ mod local {
             ComputerAction::Template { action, json } => {
                 runtime.block_on(templates::local(computers, &action, json))?;
             }
-            ComputerAction::Move(_) | ComputerAction::Copy { .. } => unreachable!(),
+            ComputerAction::Move(_)
+            | ComputerAction::Copy { .. }
+            | ComputerAction::Sessions { .. } => unreachable!(),
+            ComputerAction::Update {
+                stage_node: Some(archive),
+                for_computer: Some(id),
+                restart_node,
+                sha256,
+                json,
+                ..
+            } => {
+                return stage_node(
+                    &archive,
+                    sha256,
+                    json,
+                    Some((runtime, computers, id, restart_node)),
+                );
+            }
             ComputerAction::Update {
                 names,
-                all: _,
                 restart_followers,
                 json,
+                ..
             } => {
                 let update = Update::new(names, restart_followers, json);
                 return runtime.block_on(update.local(computers));
@@ -816,10 +882,10 @@ mod local {
 
     /// A create's or a load's progress on stderr, drawn only when stderr is a terminal and
     /// cleared when dropped.
-    struct ProgressLine(Option<ProgressBar>);
+    pub(super) struct ProgressLine(Option<ProgressBar>);
 
     impl ProgressLine {
-        fn start() -> Self {
+        pub(super) fn start() -> Self {
             Self(io::stderr().is_terminal().then(|| {
                 let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
                     .with_style(style(UNMEASURED_PROGRESS));
@@ -828,7 +894,7 @@ mod local {
             }))
         }
 
-        fn show(&self, progress: &Progress) {
+        pub(super) fn show(&self, progress: &Progress) {
             let Some(bar) = &self.0 else {
                 return;
             };

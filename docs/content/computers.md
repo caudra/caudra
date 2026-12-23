@@ -265,15 +265,21 @@ How an update treats each computer:
 - A stopped computer starts for its update and stops again afterwards. A running computer keeps running. Caudra updates as many computers at once as `max_running` in [`[computers]`](/docs/configuration/#computers) leaves room for.
 - Caudra runs the upgrade from the machine as root, so it works while [administrator access](#administrator-access) is restricted. The computer's user still cannot become root.
 - Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. It skips any other system. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
-- A computer behind an `Offline` or `Restricted` [firewall](#change-a-firewall) reaches only its distribution's package mirrors during the update, then gets its own firewall back. Caudra knows the mirrors of Ubuntu and Kali. It skips other systems behind such a firewall, so allow their mirrors first.
+- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips other systems behind these firewalls.
+- If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary mirror access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
+- In a computer that [runs sessions](/docs/computers/sessions/#update-caudra-in-a-computer), Caudra itself is updated after the packages and reported on its own. A failed package upgrade does not stop it.
 
 A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.
 
 `caudra computer update` prints each step and a line for each computer, and exits with 1 when an update or a restart failed. `--restart-followers` restarts a template's running linked computers once it published, and `--json` prints the results as JSON. Ctrl-C cancels, and the computers the update started stop again.
 
 When the ticked computers are on several machines, **Update** updates them together. The dialog groups the plan by machine, lists the linked computers on every machine that could restart onto the new versions, and names any machine it could not reach.
+
+## Run sessions in a computer
+
+Caudra can run inside a computer and work with its files and commands, while your hub keeps the API keys and limits what the computer may spend. [Sessions in computers](/docs/computers/sessions/) covers how to turn it on, allow models, read the transcripts later, and keep the Caudra in each computer up to date.
 
 ## Move and copy computers
 
@@ -302,6 +308,7 @@ How a transfer treats each computer:
 - A linked computer keeps only its `/home`. The new machine gets a [mirror](#mirror-a-template-on-another-machine) of its template first, and the computer keeps the version it was on.
 - A computer that uses a [hub profile](#hub-firewall-profiles) uses the new machine's copy of it. When the hub hasn't given that machine the profile, or its copy has other rules, the computer keeps the rules it had as its own, and the review says why. A computer on a machine's own profile always keeps the rules as its own.
 - Caudra sends what a disk holds, not its size. A home of 8 GiB that holds 200 MB sends about 200 MB and takes about 200 MB on the new machine.
+- A move skips a computer that [runs sessions](/docs/computers/sessions/), because its connection to the hub and its sessions cannot move. You can copy it. The copy keeps the projects and files, and starts with Caudra turned off.
 - Disposables and template drafts are skipped. Copy a template from the **Templates** tab instead.
 - A transfer between two linked machines passes through the hub, so it may be slower. The review marks those computers.
 - One transfer runs at a time.

@@ -27,6 +27,7 @@ import type { Draft } from "@/composer/draft"
 import { pasteLabel } from "@/composer/pastes"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { SAVE } from "#web/composer/paste-editor-dialog"
+import { prefillText } from "@/status/prefill-words"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { ABOUT_PLAN } from "@/store/btw"
 import { clickButton, openChip, paste, pasteEditor, settled, typeInEditor } from "#web/test/paste-chips"
@@ -279,6 +280,35 @@ test("session updates render thinking and a file card that pages with the parent
   await act(async () => tool.querySelector<HTMLButtonElement>(".tool-toggle")!.click())
   expect(outputPage.mock.calls).toEqual([[SESSION, toolCallId, "large", 0]])
   expect(tool.textContent).toContain("paged answer")
+})
+
+test("a question shows its prefill in place of the wait, and its focus moves to the question box as the response starts", () => {
+  const store = answering(mock(async () => undefined))
+  const container = render(store)
+  const origin = { sessionId: SESSION, asideId: ANSWERED.asideId }
+  const progress = { processed: 1_000, total: 4_000, cache: 500 }
+  const read = () => act(() => store.getState().receiveBtw(SESSION, { type: "update", update: { ...origin, type: "event", notification: {
+    sessionId: SESSION, runId: null, event: { type: "prompt_progress", ...progress }
+  } } }))
+  const bar = () => container.querySelector<HTMLElement>('[data-testid="prefill-bar"]')
+  const strip = () => container.querySelector('[data-testid="btw-strip"]')
+  expect(bar()).toBeNull()
+  expect(strip()?.textContent).toBe(ANSWERING)
+
+  read()
+  expect(bar()?.getAttribute("aria-valuetext")).toBe(prefillText(progress))
+  expect(strip()?.textContent).not.toContain(ANSWERING)
+  act(() => bar()!.focus())
+  act(() => store.getState().receiveBtw(SESSION, { type: "update", update: { ...origin, type: "session", update: {
+    sessionUpdate: "tool_call", toolCallId: "aside-read", title: "src/retry.rs", status: "in_progress"
+  } } }))
+  expect(bar()).toBeNull()
+  expect(document.activeElement === container.querySelector(INPUT)).toBe(true)
+
+  read()
+  expect(bar()).not.toBeNull()
+  act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: ANSWERED }))
+  expect(strip()).toBeNull()
 })
 
 test("a running side batch shows its child before the answer ends", () => {

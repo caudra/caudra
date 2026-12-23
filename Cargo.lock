@@ -1788,6 +1788,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "caudra-config",
+ "caudra-link",
  "caudra-storage",
  "clap",
  "flate2",
@@ -2505,6 +2506,7 @@ name = "caudra-serve"
 version = "0.3.0-preview.2"
 dependencies = [
  "alacritty_terminal",
+ "async-io",
  "axum",
  "base64 0.23.1",
  "betlang",

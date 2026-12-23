@@ -1,5 +1,8 @@
 package ai.caudra.android
 
+import ai.caudra.android.chat.Prefill
+import ai.caudra.android.chat.PrefillBar
+import ai.caudra.android.chat.READING_PROMPT
 import ai.caudra.android.chat.TodoState
 import ai.caudra.android.chat.previewText
 import androidx.compose.foundation.Canvas
@@ -48,30 +51,34 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 
+internal const val LARGE_TEXT = 1.5f
 private val PITCH = 16.dp
 private const val MAX_MARKS = 12
 private const val STEP_HEIGHT = 64
 
 @Composable
-internal fun StepLine(progress: TodoProgress) {
+internal fun StepLine(progress: TodoProgress, prefill: Prefill? = null) {
     val current = progress.current ?: return
     val label = previewText(if (current.state == TodoState.Active) current.text else "Next: ${current.text}")
     val count = "${progress.done} of ${progress.total} done"
-    val large = LocalDensity.current.fontScale >= 1.5f
+    val large = LocalDensity.current.fontScale >= LARGE_TEXT
     var expanded by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Show steps") { expanded = true }
-        .clearAndSetSemantics { contentDescription = "$count. $label" }.heightIn(min = 48.dp).padding(vertical = 4.dp),
+        .clearAndSetSemantics { contentDescription = listOfNotNull(prefill?.let { "$READING_PROMPT, ${it.milestone}%" }, count, label).joinToString(". ") }.heightIn(min = 48.dp).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(label, style = MaterialTheme.typography.bodyMedium, maxLines = if (large) 3 else 2, overflow = TextOverflow.Ellipsis)
-            if (progress.total > 1) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (prefill != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                PrefillBar(prefill, Modifier.weight(1f))
+                Text("$READING_PROMPT · ${prefill.percent}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (progress.total > 1) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (!large) Marks(progress, Modifier.weight(1f, fill = false))
                 Text("${progress.done}/${progress.total}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             }
         }
         Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp))
     }
-    if (expanded) Steps(progress) { expanded = false }
+    if (expanded) Steps(progress, prefill) { expanded = false }
 }
 
 @Composable
@@ -120,7 +127,7 @@ private fun Marks(progress: TodoProgress, modifier: Modifier) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Steps(progress: TodoProgress, close: () -> Unit) {
+private fun Steps(progress: TodoProgress, prefill: Prefill?, close: () -> Unit) {
     val position = (progress.focus ?: progress.first) - progress.first
     val state = rememberLazyListState(position)
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -133,6 +140,8 @@ private fun Steps(progress: TodoProgress, close: () -> Unit) {
         val colors = MaterialTheme.colorScheme
         Text("${progress.done} of ${progress.total} done", Modifier.padding(horizontal = 24.dp).semantics { heading() },
             style = MaterialTheme.typography.titleLarge)
+        if (prefill != null) Text("$READING_PROMPT: ${prefill.facts.joinToString(" · ")}", Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.bodySmall)
         if (progress.items.size < progress.total) {
             val last = progress.first + progress.items.size
             val omitted = listOfNotNull(progress.first.takeIf { it > 0 }?.let { "$it earlier" },

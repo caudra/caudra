@@ -170,7 +170,8 @@ impl H3Client {
             .requests
             .send_request(request.body(()).unwrap())
             .await?;
-        stream.finish().await?;
+        // A server that already answered stops reading the request, which the answer outlives.
+        let _ = stream.finish().await;
         let response = stream.recv_response().await?;
         Ok((response, stream))
     }
@@ -195,7 +196,7 @@ impl H3Client {
             .body(())
             .unwrap();
         let mut stream = self.requests.send_request(request).await.unwrap();
-        stream.finish().await.unwrap();
+        let _ = stream.finish().await;
         let response = stream.recv_response().await.unwrap();
         replied(response, stream).await
     }
@@ -212,7 +213,7 @@ impl H3Client {
             .send_data(Bytes::from(body.to_string()))
             .await
             .unwrap();
-        stream.finish().await.unwrap();
+        let _ = stream.finish().await;
         let response = stream.recv_response().await.unwrap();
         replied(response, stream).await
     }
