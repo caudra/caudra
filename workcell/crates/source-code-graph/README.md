@@ -43,9 +43,9 @@ flowchart LR
 ## What the graph is not
 
 Call edges are recovered from source text by name. Dynamic dispatch, callbacks, function pointers,
-trait objects, reflection, and macro-generated call sites contribute no edge at all. Every count is
-therefore a **floor**. A zero means "none found", never "none exists", and the tool layer states this
-in a field rather than only in prose.
+trait objects, reflection, and calls a macro generates contribute no edge at all; calls written in a
+Rust macro's arguments do. Every count is therefore a **floor**. A zero means "none found", never
+"none exists", and the tool layer states this in a field rather than only in prose.
 
 ## Determinism
 

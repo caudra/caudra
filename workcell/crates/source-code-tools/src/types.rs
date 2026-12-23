@@ -3,10 +3,11 @@
 //! # The honesty vocabulary is structural, not prose
 //!
 //! Every count this group reports is a floor. Call edges are recovered from source text by name, so
-//! dynamic dispatch, callbacks, function pointers, trait objects, reflection, and macro-generated
-//! call sites contribute no edge at all. `countsFloor` is therefore `true` on every result that
-//! carries a count, and it is a field rather than a sentence in a description because a caller that
-//! renders the number without the caveat would otherwise have no way to know.
+//! dynamic dispatch, callbacks, function pointers, trait objects, reflection, and calls a macro
+//! generates contribute no edge at all; calls written in a Rust macro's arguments do. `countsFloor`
+//! is therefore `true` on every result that carries a count, and it is a field rather than a
+//! sentence in a description because a caller that renders the number without the caveat would
+//! otherwise have no way to know.
 //!
 //! Zero means "none found". It never means "none exists".
 

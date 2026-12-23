@@ -116,7 +116,7 @@ fn reference_line(output: &SourceCodeRefsOutput, row: &ReferenceRow) -> String {
 }
 
 const SYMBOL_LEGEND: &str = "name kind path:lines in=referencing out=referenced (counts are floors: name-extracted edges \
-     miss dynamic dispatch, callbacks and macros; 0 means none found)";
+     miss dynamic dispatch, callbacks and macro-generated calls; 0 means none found)";
 const SITES_LEGEND: &str = "at=call-site lines, path:line in another file";
 const NAME_ONLY_LEGEND: &str = "~name=linked by name alone, the receiver's type was never seen";
 const NAME_ONLY_WALK_LEGEND: &str = "~name=linked by name alone, the receiver's type was never seen; \

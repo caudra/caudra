@@ -11,6 +11,7 @@
 //!
 //! Call edges are recovered from source text by name. Dynamic dispatch, callbacks, function
 //! pointers, trait objects, reflection, and macro-generated call sites contribute no edge at all.
+//! A call written in a Rust macro's arguments does.
 //! Every count is therefore a **floor**, every result says so in a field rather than only in prose,
 //! and a zero means "none found", never "none exists".
 //!

@@ -78,7 +78,7 @@ const MAX_EDGE_WEIGHT: f64 = 8.0;
 /// gate one in-tree `fn clone` collected a thousand callers. Such a call binds an in-tree method only
 /// when the calling file names the type that owns it; otherwise it is declined. Sorted by byte,
 /// because it is binary searched.
-const RUST_BUILTIN_METHODS: &[&str] = &[
+pub(crate) const RUST_BUILTIN_METHODS: &[&str] = &[
     "add",
     "all",
     "and_then",
@@ -238,7 +238,7 @@ const RUST_BUILTIN_METHODS: &[&str] = &[
 /// The qualifier naming the enclosing `impl`'s own type.
 const SELF_TYPE: &str = "Self";
 /// The receiver naming the current value, which is also the path root naming the current module.
-const SELF_VALUE: &str = "self";
+pub(crate) const SELF_VALUE: &str = "self";
 /// Path roots that name a module of this crate rather than a type.
 const RUST_MODULE_ROOTS: &[&str] = &["crate", "self", "super"];
 const RUST_EXTENSION: &str = ".rs";
@@ -1152,7 +1152,11 @@ fn select_rust(
     let caller_owner = caller.and_then(|definition| definition.owner.as_deref());
     match reference.call_form {
         CallForm::Macro => {
-            if macros.is_empty() || rust.imported_from_outside(reference.file, &reference.name) {
+            let outside = match reference.qualifier.as_deref() {
+                Some(qualifier) => !rust.reaches_this_tree(qualifier),
+                None => rust.imported_from_outside(reference.file, &reference.name),
+            };
+            if macros.is_empty() || outside {
                 return Resolution::Declined;
             }
             ladder(facts, reference, referring_file, &macros, true)
@@ -2367,6 +2371,8 @@ mod tests {
     #[test_case("fn run() { format!(\"x\"); }", Binding::Absent, Binding::Absent ; "a macro the tree does not define")]
     #[test_case("fn run() { trace!(\"x\"); }", Binding::Absent, Binding::Proven ; "a macro the tree defines")]
     #[test_case("use tracing::trace;\nfn run() { trace!(\"x\"); }", Binding::Absent, Binding::Absent ; "a macro imported from outside the tree")]
+    #[test_case("fn run() { tracing::trace!(\"x\"); }", Binding::Absent, Binding::Absent ; "a macro qualified by an outside crate")]
+    #[test_case("fn run() { crate::trace!(\"x\"); }", Binding::Absent, Binding::Proven ; "a macro qualified by this crate")]
     #[test_case("fn run() { format(); trace(); }", Binding::Proven, Binding::Absent ; "function calls")]
     fn a_rust_macro_invocation_reaches_only_a_macro(
         caller_source: &str,

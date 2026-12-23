@@ -470,6 +470,7 @@ fn facts(
     let query = language.tags_query(runtime)?;
     let matches = syntax.matches(&query, syntax.root_node(), &QueryOptions::default())?;
     Ok(extract_from_tree(
+        runtime,
         syntax.tree(),
         matches,
         &query,

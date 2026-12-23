@@ -14,13 +14,15 @@
 //! # What the graph is not
 //!
 //! The call graph is extracted from source text by name. Dynamic dispatch, callbacks, function
-//! pointers, macro-generated call sites, and declarations that parse without a call expression
-//! contribute no edge. A count of callers is therefore a **floor**, never a total, and every
-//! surface that reports one says so. A zero means "none found", never "none exists".
+//! pointers, call sites a macro generates, and declarations that parse without a call expression
+//! contribute no edge. A call written in a Rust macro's arguments does. A count of callers is
+//! therefore a **floor**, never a total, and every surface that reports one says so. A zero means
+//! "none found", never "none exists".
 
 pub mod cache;
 pub mod extract;
 pub mod ingest;
+mod macro_args;
 pub mod model;
 pub mod rank;
 pub mod resolve;

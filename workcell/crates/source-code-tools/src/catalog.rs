@@ -19,7 +19,7 @@ const CONTEXT_DESCRIPTION: &str = r#"Return the symbols worth reading before mak
 - A router classifies the task as identifier-shaped or prose-shaped and reports which, and why.
 - Results fuse a lexical match against symbol names, paths and doc comments with the graph ranking. Only symbols that actually matched participate, so an unrelated task returns nothing rather than the repository's busiest utility.
 - `confidence` is derived from how far the top result separates from the rest. It is a measure of separation, never a claim of correctness, and a single result is always low.
-- Counts are FLOORS: edges are recovered from source text by name, so dynamic dispatch, callbacks, trait objects and macro-generated calls contribute none.
+- Counts are FLOORS: edges are recovered from source text by name, so dynamic dispatch, callbacks, trait objects and calls a macro generates contribute none. Calls written in a macro's arguments count.
 - The graph stops at a directory that is its own repository and at files the repository's .gitignore excludes; pass a nested repository as `path` to search it."#;
 
 const REFS_DESCRIPTION: &str = r#"List what calls a symbol and from which lines, or what it calls. With `depth`, show what a change to it could reach and which tests already cover it. Use it instead of grep for a symbol's callers and call sites.
@@ -29,7 +29,7 @@ const REFS_DESCRIPTION: &str = r#"List what calls a symbol and from which lines,
 - `depth` walks callers further back (default 1, host-capped). Rows report their hop, nearest first, with a count per hop and how many of them are tests.
 - `symbol` may be a bare name, `Owner::name`, or `path::name`. A name matching several definitions returns their union, lists where each is, and says so, rather than silently picking one.
 - An unknown symbol is REFUSED with did-you-mean candidates, not answered with zero. A name that files use but the tree never defines is refused as external. A symbol that exists and has no callers returns zero.
-- Counts are FLOORS: dynamic dispatch, callbacks, trait objects and macro-generated calls contribute no edge, so 0 means none was found, never that none exists. A call whose receiver or path names a type outside the tree is never linked by name, and a link made by name alone is marked."#;
+- Counts are FLOORS: dynamic dispatch, callbacks, trait objects and calls a macro generates contribute no edge (calls written in its arguments do), so 0 means none was found, never that none exists. A call whose receiver or path names a type outside the tree is never linked by name, and a link made by name alone is marked."#;
 
 /// The neutral specs, in catalog order.
 ///

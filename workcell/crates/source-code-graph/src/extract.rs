@@ -21,17 +21,19 @@ use workcell_syntax_runtime::{
     SyntaxTree,
 };
 
+use crate::macro_args;
 use crate::model::{
     ByteSpan, CallForm, LineSpan, Metrics, SkipReason, SyntaxError, SyntaxErrorKind,
 };
 
 /// Path roots that are never this tree: the standard library's three crates.
 pub(crate) const STANDARD_CRATE_ROOTS: &[&str] = &["std", "core", "alloc"];
-const PATH_SEPARATOR: &str = "::";
+pub(crate) const PATH_SEPARATOR: &str = "::";
 /// The grammar field most languages use to separate a definition's head from its body.
 const BODY_FIELD: &str = "body";
 /// Rust's `name!(..)`, the one call form only a macro definition answers.
-const MACRO_INVOCATION_KIND: &str = "macro_invocation";
+pub(crate) const MACRO_INVOCATION_KIND: &str = "macro_invocation";
+pub(crate) const MACRO_DEFINITION_KIND: &str = "macro_definition";
 const PARAMETERS_FIELD: &str = "parameters";
 const PARAMETER_LIST_FIELD: &str = "parameter_list";
 /// Every field extraction looks up, the only ones the guest checks against native tree-sitter.
@@ -278,6 +280,7 @@ fn extract_in(
     };
     let (query, parsed) = parse().map_err(|error| skip_reason(&error))?;
     Ok(extract_from_tree(
+        runtime,
         parsed.tree(),
         parsed.matches(),
         &query,
@@ -310,9 +313,11 @@ const fn skip_reason(error: &ParseError) -> SkipReason {
 
 /// Extracts facts from a tree the caller parsed and keeps, such as an open editor document that
 /// reparses incrementally. `tree` must be `source` parsed with `language`'s grammar, and `matches`
-/// the matches of `query`, its tags query, over the whole tree.
+/// the matches of `query`, its tags query, over the whole tree. `runtime` parses the arguments of
+/// Rust macros, which the tree holds as bare tokens.
 #[must_use]
 pub fn extract_from_tree<'tree>(
+    runtime: &SyntaxRuntime,
     tree: &'tree SyntaxTree,
     matches: impl IntoIterator<Item = QueryMatch<'tree>>,
     query: &Query,
@@ -350,55 +355,44 @@ pub fn extract_from_tree<'tree>(
         }
     };
 
+    let mut macros = Vec::new();
     for matched in matches {
-        let mut anchor: Option<(CaptureRole, Node<'_>)> = None;
-        let mut name_node: Option<Node<'_>> = None;
-        let mut qualifier_node: Option<Node<'_>> = None;
-        let mut receiver_node: Option<Node<'_>> = None;
-        let mut owner_node: Option<Node<'_>> = None;
-        let mut doc_node: Option<Node<'_>> = None;
-
-        for capture in matched.captures() {
-            match CaptureRole::classify(&capture_names[capture.index as usize]) {
-                role @ (CaptureRole::Definition(_) | CaptureRole::Reference(_)) => {
-                    anchor = Some((role, capture.node));
-                }
-                CaptureRole::Name => name_node = Some(capture.node),
-                CaptureRole::Qualifier => qualifier_node = Some(capture.node),
-                CaptureRole::Receiver => receiver_node = Some(capture.node),
-                CaptureRole::Owner => owner_node = Some(capture.node),
-                CaptureRole::Mention => {
-                    if let Ok(text) = capture.node.utf8_text(bytes)
-                        && text.len() <= limits.max_name_bytes
-                    {
-                        mention(text);
-                    }
-                }
-                CaptureRole::Doc => doc_node = Some(capture.node),
-                CaptureRole::Ignored => {}
+        let captured = Captured::read(&matched, capture_names, |node| {
+            if let Ok(text) = node.utf8_text(bytes)
+                && text.len() <= limits.max_name_bytes
+            {
+                mention(text);
             }
+        });
+        let Some(captured) = captured else {
+            continue;
+        };
+        if language == Language::Rust
+            && matches!(
+                captured.node.kind(),
+                MACRO_INVOCATION_KIND | MACRO_DEFINITION_KIND
+            )
+        {
+            macros.push(captured.node);
         }
 
-        let (Some((role, node)), Some(name_node)) = (anchor, name_node) else {
-            continue;
-        };
-        let Some(name) = text_of(name_node, bytes, limits.max_name_bytes) else {
-            continue;
-        };
-
-        match role {
+        match captured.role {
             CaptureRole::Definition(kind) => {
+                let Some(name) = text_of(captured.name, bytes, limits.max_name_bytes) else {
+                    continue;
+                };
                 if definitions.len() >= limits.max_definitions_per_file {
                     facts.definitions_truncated = true;
                     continue;
                 }
+                let node = captured.node;
                 let span = span_of(node);
                 let metrics = measure(node, source, limits);
                 definitions.push((
                     RawDefinition {
                         name,
                         kind,
-                        name_span: span_of(name_node),
+                        name_span: span_of(captured.name),
                         span,
                         signature: signature(node, source, limits.max_signature_bytes),
                         lines: LineSpan {
@@ -407,7 +401,8 @@ pub fn extract_from_tree<'tree>(
                         },
                         metrics,
                         test_scope: in_test_scope(node, bytes),
-                        documentation: doc_node
+                        documentation: captured
+                            .doc
                             .and_then(|doc| {
                                 let mut text = DocText::default();
                                 text.comment(doc.utf8_text(bytes).ok()?);
@@ -423,7 +418,8 @@ pub fn extract_from_tree<'tree>(
                                     &mut comment_run,
                                 )
                             }),
-                        owner: owner_node
+                        owner: captured
+                            .owner
                             .and_then(|node| node.utf8_text(bytes).ok())
                             .and_then(path_ends)
                             .map(|(_, last)| last)
@@ -440,46 +436,27 @@ pub fn extract_from_tree<'tree>(
                 if kind == ReferenceKind::Call && !emits_calls {
                     continue;
                 }
+                let Some(reference) = captured.reference(kind, bytes, limits) else {
+                    continue;
+                };
                 if references.len() >= limits.max_references_per_file {
                     facts.references_truncated = true;
                     continue;
                 }
-                let qualifier = qualifier_node
-                    .and_then(|node| node.utf8_text(bytes).ok())
-                    .and_then(|path| reference_qualifier(path, kind))
-                    .filter(|qualifier| qualifier.len() <= limits.max_name_bytes);
-                if let Some(qualifier) = qualifier {
+                if let Some(qualifier) = &reference.qualifier {
                     mention(qualifier);
                 }
                 if kind == ReferenceKind::Import {
-                    mention(&name);
+                    mention(&reference.name);
                 }
-                let call_form = if node.kind() == MACRO_INVOCATION_KIND {
-                    CallForm::Macro
-                } else if receiver_node.is_some() {
-                    CallForm::Member
-                } else if qualifier_node.is_some() {
-                    CallForm::Qualified
-                } else {
-                    CallForm::Bare
-                };
-                references.push(RawReference {
-                    name,
-                    kind,
-                    qualifier: qualifier.map(str::to_owned),
-                    call_form,
-                    receiver: receiver_node
-                        .and_then(|node| node.utf8_text(bytes).ok())
-                        .filter(|text| text.len() <= limits.max_name_bytes && is_identifier(text))
-                        .map(str::to_owned),
-                    byte: node.start_byte(),
-                    line: node.start_position().row + 1,
-                    name_span: span_of(name_node),
-                    enclosing: None,
-                });
+                references.push(reference);
             }
             _ => {}
         }
+    }
+    if !macros.is_empty() {
+        facts.references_truncated |=
+            macro_args::read(runtime, query, limits, source, &macros, &mut references);
     }
 
     let mut definitions = dedup(definitions);
@@ -494,6 +471,96 @@ pub fn extract_from_tree<'tree>(
     facts.references = references;
     facts.mentions = mentions.into_iter().collect();
     facts
+}
+
+/// The nodes one match of a tags query captured.
+pub(crate) struct Captured<'tree> {
+    pub(crate) role: CaptureRole,
+    pub(crate) node: Node<'tree>,
+    name: Node<'tree>,
+    qualifier: Option<Node<'tree>>,
+    receiver: Option<Node<'tree>>,
+    owner: Option<Node<'tree>>,
+    doc: Option<Node<'tree>>,
+}
+
+impl<'tree> Captured<'tree> {
+    /// Reads one match, handing every mention it captures to `mention`. `None` when it names no
+    /// definition or reference.
+    pub(crate) fn read(
+        matched: &QueryMatch<'tree>,
+        capture_names: &[String],
+        mut mention: impl FnMut(Node<'tree>),
+    ) -> Option<Self> {
+        let mut anchor = None;
+        let mut name = None;
+        let mut qualifier = None;
+        let mut receiver = None;
+        let mut owner = None;
+        let mut doc = None;
+        for capture in matched.captures() {
+            match CaptureRole::classify(&capture_names[capture.index as usize]) {
+                role @ (CaptureRole::Definition(_) | CaptureRole::Reference(_)) => {
+                    anchor = Some((role, capture.node));
+                }
+                CaptureRole::Name => name = Some(capture.node),
+                CaptureRole::Qualifier => qualifier = Some(capture.node),
+                CaptureRole::Receiver => receiver = Some(capture.node),
+                CaptureRole::Owner => owner = Some(capture.node),
+                CaptureRole::Mention => mention(capture.node),
+                CaptureRole::Doc => doc = Some(capture.node),
+                CaptureRole::Ignored => {}
+            }
+        }
+        let (role, node) = anchor?;
+        Some(Self {
+            role,
+            node,
+            name: name?,
+            qualifier,
+            receiver,
+            owner,
+            doc,
+        })
+    }
+
+    /// The reference this match describes, positioned within `bytes` and enclosed by nothing yet.
+    pub(crate) fn reference(
+        &self,
+        kind: ReferenceKind,
+        bytes: &[u8],
+        limits: ExtractLimits,
+    ) -> Option<RawReference> {
+        let call_form = if self.node.kind() == MACRO_INVOCATION_KIND {
+            CallForm::Macro
+        } else if self.receiver.is_some() {
+            CallForm::Member
+        } else if self.qualifier.is_some() {
+            CallForm::Qualified
+        } else {
+            CallForm::Bare
+        };
+        Some(RawReference {
+            name: text_of(self.name, bytes, limits.max_name_bytes)?,
+            kind,
+            qualifier: self
+                .qualifier
+                .and_then(|node| node.utf8_text(bytes).ok())
+                .and_then(|path| reference_qualifier(path, kind))
+                .filter(|qualifier| qualifier.len() <= limits.max_name_bytes)
+                .map(str::to_owned),
+            call_form,
+            receiver: self
+                .receiver
+                .and_then(|node| node.utf8_text(bytes).ok())
+                .filter(|text| text.len() <= limits.max_name_bytes && is_identifier(text))
+                .map(str::to_owned),
+            byte: self.node.start_byte(),
+            line: self.node.start_position().row + 1,
+            name_span: span_of(self.name),
+            enclosing: None,
+        })
+    }
 }
 
 /// The scope a reference's path names, normalized the way [`crate::model::Reference::qualifier`]

@@ -68,7 +68,7 @@ impl Default for IngestLimits {
             extract: ExtractLimits::default(),
             max_files: 25_000,
             max_definitions: 400_000,
-            max_references: 1_500_000,
+            max_references: 2_000_000,
             max_extract_threads: 16,
         }
     }

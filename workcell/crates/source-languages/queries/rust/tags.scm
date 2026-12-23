@@ -144,6 +144,11 @@
 (macro_invocation
     macro: (identifier) @name) @reference.call
 
+(macro_invocation
+    macro: (scoped_identifier
+        path: (_) @qualifier
+        name: (identifier) @name)) @reference.call
+
 ; `use` declarations: one import per name the declaration binds, with the path as `@qualifier`.
 ; The resolver reads the path's first segment to tell an outside crate (`std::…`, `serde::…`) from
 ; this one (`crate::…`, `self::…`, `super::…`, an in-tree module). A glob binds no name and a nested
