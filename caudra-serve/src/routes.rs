@@ -143,6 +143,9 @@ pub(crate) const PAGE_SANDBOX: &str =
 /// What the hub adds to every reply of a node's interfaces, which no page
 /// renders.
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
+/// The longest a change holds its connection open while a node makes it. Starting a computer that
+/// first installs Caudra takes tens of seconds.
+const CHANGE_BUDGET: Duration = Duration::from_secs(10 * 60);
 const MEDIA_READ_BUDGET: Duration = Duration::from_secs(30);
 /// The headers a node's reply keeps on the hub's origin: none of them
 /// redirects the browser, stores anything on the origin or clears it.
@@ -578,6 +581,11 @@ async fn delivered(
     within: Option<Duration>,
 ) -> Response {
     let audit = ManageAudit::of(class, &caller, &request);
+    let _hold = request
+        .extensions()
+        .get::<Lifetime>()
+        .filter(|_| !matches!(*request.method(), Method::GET | Method::HEAD))
+        .map(|lifetime| lifetime.hold(CHANGE_BUDGET));
     let answered = async {
         match addressed(nodes, class, caller, request).await {
             Ok((node, request)) => {
@@ -1778,6 +1786,52 @@ mod tests {
             reading.await.unwrap().unwrap(),
             if held { SOME_VALUE } else { "" }
         );
+        time::timeout(DRAIN_BUDGET * 2, lifetime.drained(DRAIN_BUDGET))
+            .await
+            .unwrap();
+    }
+
+    struct SlowChange;
+
+    impl Node for SlowChange {
+        fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+            None
+        }
+
+        fn http(&self, _: Request) -> BoxFuture<'static, Response> {
+            async {
+                time::sleep(DRAIN_BUDGET * 3).await;
+                StatusCode::NO_CONTENT.into_response()
+            }
+            .boxed()
+        }
+    }
+
+    #[test_case(Method::POST; "post")]
+    #[test_case(Method::DELETE; "delete")]
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_change_on_an_aged_connection_drains_after_its_answer(method: Method) {
+        let nodes = Nodes::of_self(Arc::new(SlowChange));
+        let lifetime = Lifetime::starting_now(CONNECTION_LIFETIME);
+        let request = Request::builder()
+            .method(method)
+            .uri(SELF_PROJECTS)
+            .extension(lifetime.clone())
+            .body(Body::empty())
+            .unwrap();
+        let caller = Caller {
+            principal: Some(Principal::Cli),
+            same_origin: true,
+            session: None,
+        };
+        time::advance(CONNECTION_LIFETIME).await;
+        let drained = lifetime.drained(DRAIN_BUDGET);
+        let reply = tokio::select! {
+            biased;
+            reply = delivered(&nodes, NodeClass::Interface, caller, request, None) => reply,
+            () = drained => panic!("the connection drained before the answer"),
+        };
+        assert_eq!(reply.status(), StatusCode::NO_CONTENT);
         time::timeout(DRAIN_BUDGET * 2, lifetime.drained(DRAIN_BUDGET))
             .await
             .unwrap();
