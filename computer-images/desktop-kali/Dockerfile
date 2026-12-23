@@ -6,8 +6,8 @@ LABEL ai.caudra.computer.vnc="5901" \
       ai.caudra.computer.title="Kali desktop" \
       ai.caudra.computer.windows="1" \
       ai.caudra.computer.memory="2048"
-COPY --chmod=644 desktop-kali/mcp.toml /etc/skel/.config/caudra/mcp.toml
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+COPY desktop-kali/mcp.toml /etc/skel/.config/caudra/mcp.toml
+RUN chmod -R u=rwX,go=rX /etc/skel/.config && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     kali-linux-headless burpsuite wireshark zaproxy ghidra chromium zsh \
     massdns dnscat2 iodine busybox-static linux-exploit-suggester pacu \
     xfce4 xfce4-terminal xfce4-notifyd libnotify-bin dbus dbus-x11 dbus-daemon dbus-system-bus-common libglib2.0-bin \
@@ -44,6 +44,7 @@ RUN --mount=type=bind,source=kali/requirements.txt,target=/tmp/requirements.txt 
     && frida --version && objection version && vol -h >/dev/null
 RUN npm install --global --ignore-scripts --prefix /usr/local "rea-agents@$REA_VERSION" \
     && rm -rf /root/.npm \
+    && setpriv --reuid=kali --regid=kali --clear-groups test -r /home/kali/.config/caudra/mcp.toml \
     && rea doctor --provider ghidra
 ENV DISPLAY=:1 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
     GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 QT_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1
