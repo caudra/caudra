@@ -51,10 +51,17 @@ tracing-subscriber = { workspace = true }
 vnc-rs = { workspace = true }
 zeroize = { workspace = true }
 
+# A static executable has no dynamic loader, so the VMM asks `runtime::static_kernel` for the kernel.
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+msb_krun = { workspace = true, features = ["static-krunfw"] }
+object = { workspace = true }
+rustix = { workspace = true, features = ["mm"] }
+
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sysinfo.workspace = true
 
 [target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dev-dependencies]
+object = { workspace = true }
 rusqlite = { workspace = true }
 test-case = { workspace = true }
 
