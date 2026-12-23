@@ -66,7 +66,8 @@ pub struct CatalogImage {
     /// wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_memory_mib: Option<u32>,
-    /// An image CI builds but never publishes, listed only once it is on this machine.
+    /// An image this build has no digests for, listed only once it is on this machine. A release
+    /// publishes it and embeds a catalog that pins it.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub preview: bool,
     /// From `[computers] images`, whose reference the user stands behind.
