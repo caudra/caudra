@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How long a rate sample spans at least, so a burst of events reads as one rate.
 const SAMPLE_SPAN: Duration = Duration::from_millis(500);
@@ -15,7 +15,7 @@ const TIME_LEFT_AFTER: Duration = Duration::from_secs(2);
 /// Called with each step of an operation. Never blocks.
 pub type Report<'a> = &'a (dyn Fn(Progress) + Send + Sync);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     /// Finding the image.
@@ -29,7 +29,7 @@ pub enum Phase {
     Starting,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     pub phase: Phase,
     pub done_bytes: u64,
@@ -46,7 +46,7 @@ pub struct Progress {
     pub archive: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layers {
     pub done: usize,
     pub count: usize,

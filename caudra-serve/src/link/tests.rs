@@ -70,8 +70,8 @@ use super::lists::Watched;
 use super::moves::{Moves, Releases};
 use super::registry::Grant;
 use super::{
-    Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
-    punchable, round_targets,
+    Announced, LINK_PATH, LinkHub, Linked as LinkedNode, LiveNodePolicy, NodeKind, hello, now_ms,
+    parse_state, punchable, round_targets,
 };
 use crate::access::Scope;
 use crate::acp_socket::{
@@ -449,6 +449,7 @@ struct TestNode {
     /// The node's link store, which keeps what its hubs lend, when it
     /// serves its hub through one.
     store: Option<Arc<LinkStore>>,
+    live_policy: Option<LiveNodePolicy>,
     kind: ProcessKind,
 }
 
@@ -616,6 +617,7 @@ impl TestNode {
                 .unwrap(),
             state,
             store: None,
+            live_policy: None,
             kind: ProcessKind::Headless,
         }
     }
@@ -743,8 +745,12 @@ impl TestNode {
             relayed: None,
         };
         let store = self.store.clone();
+        let policy = self.live_policy.clone().map(|policy| {
+            let revision = policy.snapshot().revision;
+            (policy, revision)
+        });
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None, None, store, None).await });
+            .spawn(async move { serve_link(link, &hub, served, policy, None, store, None).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -2782,7 +2788,7 @@ mod acp_session;
 #[cfg(unix)]
 mod agents;
 #[cfg(caudra_computers)]
-mod computers;
+pub(super) mod computers;
 mod connect;
 mod directory;
 mod headless;

@@ -674,6 +674,7 @@ impl App {
         render_if_open!(self.memory_inspector);
         render_if_open!(self.task_picker);
         render_if_open!(self.shell_modal);
+        render_if_open!(self.computers_modal);
         if self.hooks_modal.is_open() {
             overlay_rect = pointer::overlay(|| self.hooks_modal.view(frame, full));
             topic = self.hooks_modal.docs_topic();

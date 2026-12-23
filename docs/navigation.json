@@ -66,6 +66,7 @@
         "serve/workbench-api",
         "serve/node-api",
         "computers",
+        "computers/sessions",
         "connect",
         "connect/security",
         "connect/self-host",

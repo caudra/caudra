@@ -180,6 +180,18 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
     rules
 }
 
+/// The rules of a run whose every change asks: only reads inside `project` are allowed.
+pub(super) fn project_read_rules(project: &Path) -> Vec<PermissionRule> {
+    PROJECT_READ_TOOLS
+        .iter()
+        .map(|tool| PermissionRule {
+            tool: ToolKey::native(tool),
+            scope: Some(format!("{}/**", project.display())),
+            effect: Effect::Allow,
+        })
+        .collect()
+}
+
 /// Reading the project is what the read tools are already allowed to do without
 /// asking, so a shell line that only observes and can only reach inside the
 /// project earns the same treatment. Without this the classifier only kept plan
@@ -2817,13 +2829,14 @@ mod tests {
                 .global_state_set(PERMISSION_RULES_STATE_KEY, &"corrupt")
                 .unwrap();
             assert!(!manager.answer("failed-persist", PermissionAnswer::AllowAlwaysGlobal));
-            assert!(
-                second_events
-                    .try_iter()
-                    .all(|event| matches!(event.event, AgentEvent::PermissionRequestUpdated(_)))
-            );
+            // A waiting prompt also polls the rules, and refuses itself once it finds them corrupt.
+            assert!(second_events.try_iter().all(|event| !matches!(
+                event.event,
+                AgentEvent::PermissionRequestResolved { source_request_id, .. }
+                    if source_request_id == "failed-persist"
+            )));
             let _ = manager.answer("failed-persist", PermissionAnswer::Deny);
-            assert!(manager.answer("second-failed-persist", PermissionAnswer::Deny));
+            let _ = manager.answer("second-failed-persist", PermissionAnswer::Deny);
 
             assert!(task.await.is_err());
             assert!(second.await.is_err());

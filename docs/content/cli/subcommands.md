@@ -440,6 +440,8 @@ caudra node --hub box
 caudra node --name build-box
 caudra node --invitation-file /run/invitation --name build-box --root ~/projects
 caudra node restart
+caudra node --forward-computer <hub-id>:<computer-id>
+caudra node ask [--directory <dir> | --session <id>] [--model <model>] [--allow-changes] <prompt>
 caudra node install [--root <dir>]... [--hub <hub>]... [--name <name>] [--yes]
 caudra node uninstall
 ```
@@ -450,10 +452,12 @@ caudra node uninstall
 | `--hub <HUB>` | Select a paired hub by id or label. Repeatable. Overrides `[link] hubs`. Without either, connect to all paired hubs that have not revoked this node |
 | `--name <NAME>` | Set the initial name until renamed on the hub. Defaults to the host name. Use 1 to 64 characters, no control characters, and at least one non-space character. Invalid names exit with code 2 |
 | `--invitation-file <FILE>` | Pair first using the URL in this file unless already paired. Pairing failure exits with code 1 |
+| `--forward-computer <HUB_ID>:<COMPUTER_ID>` | Let this hub run [sessions in this computer](/docs/computers/sessions/#sessions-on-a-linked-machine). Repeatable |
 
 | Command | Action |
 |---------|--------|
 | `restart` | On Linux and macOS, [restart](/docs/serve/nodes/#restart-a-node) this state directory's node from its possibly updated binary. Print process ID and version. Exits with code 1 if absent or refused |
+| `ask` | Inside a computer that runs Caudra, [ask its agent for a turn](/docs/computers/sessions/#ask-from-inside-the-computer) |
 | `install` | Replace the running node with a [login service](/docs/serve/nodes/#start-a-node-at-login) that runs `caudra node` in the current directory, after asking. `--yes` skips the question. `--root`, `--hub`, and `--name` after `install` are kept in the service. The installer copies `PATH` and the same variables as [`caudra serve install`](#caudra-serve) |
 | `uninstall` | Stop and remove the service. On Linux and macOS, ask whether to keep the node's terminals running |
 
@@ -640,11 +644,14 @@ caudra computer exec <name> -- <command>...
 caudra computer shell <name>
 caudra computer cp <source> <destination>
 caudra computer set <name> [--cpus <n>] [--memory-mib <mib>] [--disk-gib <gib>] [--dry-run | --restart | --next-start]
+caudra computer update <name>... | --all [--restart-followers] [--json]
+caudra computer update --download-node | --stage-node <archive> --sha256 <digest>
+caudra computer sessions <name-or-id> [<session>] [--json]
 caudra computer image load <archive> [--tag <image>]
 caudra computer install-kernel [--yes]
 ```
 
-`--node <node>` acts on a linked machine, named by its label or node ID, through the running server. Run `shell`, `set`, `image load` and `install-kernel` on the machine itself. [Computers from a shell](/docs/computers/#from-a-shell) covers output and file limits.
+`--node <node>` acts on a linked machine, named by its label or node ID, through the running server. Run `shell`, `set`, `image load` and `install-kernel` on the machine itself. [Computers from a shell](/docs/computers/#from-a-shell) covers output and file limits, [Update computers](/docs/computers/#update-computers) covers `update`, and [Sessions in computers](/docs/computers/sessions/) covers `sessions`, `--download-node`, and `--stage-node`.
 
 ### Computer templates
 

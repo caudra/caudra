@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use crate::auth::now_millis;
 use crate::cache_warming::WarmingSummary;
+use crate::computer_history::{self, Binding, HistoryError, Retention};
 use crate::permission_state::{
     PermissionHistoryScan, RawPermissionSession, RawPermissionSnapshot,
     validate_conversation_record, validate_review_only_change,
@@ -187,14 +188,72 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 93.
+/// Undoes schema 98.
+#[cfg(test)]
+macro_rules! computer_history_downgrade {
+    () => {
+        "DROP TRIGGER computer_history_saved; DROP TABLE computer_history; DROP TABLE computer_archives;\n"
+    };
+}
+
+/// Undoes schema 97 and later.
+#[cfg(test)]
+macro_rules! node_restart_downgrade {
+    () => {
+        concat!(
+            computer_history_downgrade!(),
+            "ALTER TABLE computer_nodes DROP COLUMN restart_verified;\n\
+             ALTER TABLE computer_nodes DROP COLUMN restart_revision;\n"
+        )
+    };
+}
+
+/// Undoes schema 96 and later.
+#[cfg(test)]
+macro_rules! computer_nodes_downgrade {
+    () => {
+        concat!(
+            node_restart_downgrade!(),
+            "DROP TRIGGER computer_node_removed; DROP TRIGGER computer_node_discarded;\n\
+         DROP TABLE computer_nodes;\n"
+        )
+    };
+}
+
+/// Undoes schema 95 and later.
+#[cfg(test)]
+macro_rules! boot_purpose_downgrade {
+    () => {
+        concat!(
+            computer_nodes_downgrade!(),
+            "ALTER TABLE computer_lifecycles DROP COLUMN mirror_policy;\n\
+             ALTER TABLE computer_lifecycles DROP COLUMN boot_purpose;\n"
+        )
+    };
+}
+
+/// Undoes schema 94 and later.
+#[cfg(test)]
+macro_rules! inference_downgrade {
+    () => {
+        concat!(
+            boot_purpose_downgrade!(),
+            "DROP TABLE inference_attempts;\n"
+        )
+    };
+}
+
+/// Undoes schema 93 and later.
 #[cfg(test)]
 macro_rules! template_mirrors_downgrade {
     () => {
-        "DROP TABLE computer_template_mirrors; \
-         ALTER TABLE computer_templates DROP COLUMN source; \
-         ALTER TABLE computer_templates DROP COLUMN manager; \
-         ALTER TABLE computer_template_systems DROP COLUMN kept_for_pinned;\n"
+        concat!(
+            inference_downgrade!(),
+            "DROP TABLE computer_template_mirrors; \
+             ALTER TABLE computer_templates DROP COLUMN source; \
+             ALTER TABLE computer_templates DROP COLUMN manager; \
+             ALTER TABLE computer_template_systems DROP COLUMN kept_for_pinned;\n"
+        )
     };
 }
 
@@ -906,7 +965,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = TEMPLATE_MIRRORS_VERSION;
+const SCHEMA_VERSION: i64 = 98;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -916,6 +975,10 @@ const COMPUTERS_VERSION: i64 = 90;
 const COMPUTER_LIFECYCLES_VERSION: i64 = 91;
 const HUB_FIREWALL_PROFILES_VERSION: i64 = 92;
 const TEMPLATE_MIRRORS_VERSION: i64 = 93;
+const INFERENCE_VERSION: i64 = 94;
+const BOOT_PURPOSE_VERSION: i64 = 95;
+const COMPUTER_NODES_VERSION: i64 = 96;
+const NODE_RESTART_VERSION: i64 = 97;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -2003,6 +2066,31 @@ const MIGRATIONS: &[Migration] = &[
         to: TEMPLATE_MIRRORS_VERSION,
         sql: crate::computers::TEMPLATE_MIRRORS,
     },
+    Migration {
+        from: TEMPLATE_MIRRORS_VERSION,
+        to: INFERENCE_VERSION,
+        sql: crate::usage_ledger::inference::TABLES,
+    },
+    Migration {
+        from: INFERENCE_VERSION,
+        to: BOOT_PURPOSE_VERSION,
+        sql: crate::computers::BOOT_PURPOSE,
+    },
+    Migration {
+        from: BOOT_PURPOSE_VERSION,
+        to: COMPUTER_NODES_VERSION,
+        sql: crate::computers::NODE_BINDINGS,
+    },
+    Migration {
+        from: COMPUTER_NODES_VERSION,
+        to: NODE_RESTART_VERSION,
+        sql: crate::computers::NODE_RESTART,
+    },
+    Migration {
+        from: NODE_RESTART_VERSION,
+        to: SCHEMA_VERSION,
+        sql: computer_history::TABLES,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2541,6 +2629,11 @@ fn full_schema() -> String {
             crate::computers::LIFECYCLES,
             crate::computers::HUB_FIREWALL_PROFILES,
             crate::computers::TEMPLATE_MIRRORS,
+            crate::usage_ledger::inference::TABLES,
+            crate::computers::BOOT_PURPOSE,
+            crate::computers::NODE_BINDINGS,
+            crate::computers::NODE_RESTART,
+            computer_history::TABLES,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -4994,6 +5087,30 @@ impl SessionDatabase {
             .map(|(cursor, _)| cursor)
     }
 
+    pub fn create_computer_session<M: Serialize, U: Serialize, T: Serialize>(
+        &mut self,
+        session: &Session<M, U, T>,
+        binding: &Binding,
+        retention: Retention,
+    ) -> Result<SessionCursor, HistoryError> {
+        let scope = binding.scope(self)?;
+        if retention == Retention::Incognito {
+            return Err(HistoryError::Private);
+        }
+        if session.base_write_version.load(Ordering::Acquire) >= 0
+            || !session.messages.is_empty()
+            || !session.tool_outputs.is_empty()
+            || !session.subagent_messages.is_empty()
+            || session.forked_outputs.is_some()
+            || session.forked_tasks.is_some()
+            || session.meta.rewrite_generation != 0
+        {
+            return Err(HistoryError::NotNew);
+        }
+        let pin = (scope, retention == Retention::Hub);
+        Ok(self.save_full(session, None, &[], &[], Some(pin))?.0)
+    }
+
     /// [`SessionDatabase::save`], committing `usage` with the snapshot so one
     /// commit carries both. The inner result says whether the entries were
     /// written; the snapshot commits either way.
@@ -5056,6 +5173,7 @@ impl SessionDatabase {
             cursor.map(SessionCursor::write_version),
             usage,
             journal,
+            None,
         )
     }
 
@@ -6174,6 +6292,7 @@ impl SessionDatabase {
         expected_write_version: Option<i64>,
         usage: &[LedgerEntry<'_>],
         journal: &[JournalEntry],
+        computer: Option<(Vec<u8>, bool)>,
     ) -> Result<(SessionCursor, Result<(), SessionError>), SessionError>
     where
         M: Serialize,
@@ -6237,6 +6356,12 @@ impl SessionDatabase {
                         return Err(SessionError::AlreadyExists { id: session.id });
                     }
                     Err(error) => return Err(error),
+                }
+                if let Some((scope, replicate)) = computer {
+                    transaction.execute(
+                        "INSERT INTO computer_history(session_id, scope, revision) VALUES (?1, ?2, ?3)",
+                        params![session.id.as_bytes(), scope, replicate],
+                    )?;
                 }
                 if let Some(forked) = &session.forked_outputs {
                     copy_saved_outputs(&transaction, forked.source, session.id, &forked.ids)?;
@@ -8306,7 +8431,10 @@ fn archive_directory(
     Ok(Some(path))
 }
 
-fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), SessionError> {
+pub(crate) fn insert_usage(
+    connection: &Connection,
+    entry: &LedgerEntry,
+) -> Result<(), SessionError> {
     let (cost, priced, unpriced) = match entry.cost {
         Some(cost) => (cost, 1, 0),
         None => (0.0, 0, 1),
@@ -17987,6 +18115,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(SHELL_HOST_DOWNGRADE, SHELL_HOST_PREVIOUS_SCHEMA; "shell_host_from_forty_two")]
     #[test_case(USAGE_NO_COST_ESTIMATE_DOWNGRADE, USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA; "usage_cost_estimates_from_forty_one")]
     #[test_case(SPEED_SAMPLES_DOWNGRADE, SPEED_SAMPLES_PREVIOUS_SCHEMA; "speed_samples_from_seventy_five")]
+    #[test_case(computer_history_downgrade!(), NODE_RESTART_VERSION; "computer_history_from_ninety_five")]
     fn added_tables_migrate_from_the_schema_before_them(downgrade: &str, previous: i64) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -19145,16 +19274,51 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let migrated = SessionDatabase::open_state(&state).unwrap();
 
         assert_eq!(schema_objects(&migrated), fresh);
-        let kept: (String, String, i64, i64) = migrated
+        let kept: (String, String, i64, i64, String) = migrated
             .connection
             .query_row(
-                "SELECT c.name, l.kind, l.boot, l.revision FROM computers c \
+                "SELECT c.name, l.kind, l.boot, l.revision, l.boot_purpose FROM computers c \
                  JOIN computer_lifecycles l USING (computer_id)",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .unwrap();
-        assert_eq!(kept, ("old".to_owned(), "independent".to_owned(), 0, 0));
+        assert_eq!(
+            kept,
+            (
+                "old".to_owned(),
+                "independent".to_owned(),
+                0,
+                0,
+                "unconfirmed".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn inference_migration_preserves_spend_and_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.record_usage(&ledger_entry(CWD)).unwrap();
+        let before = db.usage_buckets(None).unwrap();
+        db.connection.execute_batch(inference_downgrade!()).unwrap();
+        db.connection
+            .pragma_update(None, "user_version", TEMPLATE_MIRRORS_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(schema_objects(&migrated), fresh);
+        assert_eq!(migrated.usage_buckets(None).unwrap(), before);
     }
 
     #[test]
@@ -21371,6 +21535,11 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::NODE_RESTART, "")
+                    .replace(computer_history::TABLES, "")
+                    .replace(crate::computers::NODE_BINDINGS, "")
+                    .replace(crate::computers::BOOT_PURPOSE, "")
+                    .replace(crate::usage_ledger::inference::TABLES, "")
                     .replace(crate::computers::HUB_FIREWALL_PROFILES, "")
                     .replace(crate::computers::LIFECYCLES, "")
                     .replace(crate::computers::TEMPLATE_MIRRORS, "")
@@ -21539,6 +21708,11 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::NODE_RESTART, "")
+                    .replace(computer_history::TABLES, "")
+                    .replace(crate::computers::NODE_BINDINGS, "")
+                    .replace(crate::computers::BOOT_PURPOSE, "")
+                    .replace(crate::usage_ledger::inference::TABLES, "")
                     .replace(crate::computers::HUB_FIREWALL_PROFILES, "")
                     .replace(crate::computers::LIFECYCLES, "")
                     .replace(crate::computers::TEMPLATE_MIRRORS, "")

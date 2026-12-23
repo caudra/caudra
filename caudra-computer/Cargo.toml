@@ -22,8 +22,10 @@ workspace-hack.workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true }
 caudra-config = { workspace = true }
+caudra-link = { workspace = true }
 caudra-storage = { workspace = true }
 clap = { workspace = true }
+flate2 = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 if-addrs = { workspace = true }
@@ -53,7 +55,6 @@ zeroize = { workspace = true }
 sysinfo.workspace = true
 
 [target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dev-dependencies]
-flate2 = { workspace = true }
 rusqlite = { workspace = true }
 test-case = { workspace = true }
 

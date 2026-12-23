@@ -2,6 +2,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use caudra_storage::id::ComputerId;
 use microsandbox::sandbox::{
     PullPolicy, SandboxBuilder, SandboxConfig, SandboxStatus, VolumeMount,
 };
@@ -11,6 +12,7 @@ use microsandbox::{
     SnapshotStateKind,
 };
 
+use super::node::{NodeDevices, is_node_mount};
 use super::policy::{compile_policy, with_policy};
 use super::{MIB_PER_GIB, MicrosandboxBackend, backend_error, headroom, size_of};
 use crate::backend::{
@@ -91,12 +93,20 @@ impl MicrosandboxBackend {
         &self,
         name: &str,
         home: &str,
+        stopping: Option<ComputerId>,
     ) -> Result<(), BackendError> {
         let expected = self.homes.existing(home)?;
         let (saved, active) = self.configs(name).await.map_err(redact)?;
         for config in [Some(saved), active].into_iter().flatten() {
-            if home_mount(&config)? != Some(expected.as_path()) {
-                return Err(unsafe_mounts());
+            if matches!(home_mount(&config), Ok(Some(path)) if path == expected) {
+                continue;
+            }
+            let id = stopping.ok_or_else(unsafe_mounts)?;
+            let devices = NodeDevices::existing(&self.context.config().home(), id)?;
+            if config.spec.vsock.routes.is_empty() {
+                devices.verify_disks_only(&config, Some(&expected))?;
+            } else {
+                devices.verify(&config, Some(&expected))?;
             }
         }
         Ok(())
@@ -241,11 +251,15 @@ impl MicrosandboxBackend {
             FreshSource::Capture(capture) => {
                 let checkpoint = self.checked_capture(capture).await?;
                 let manifest = checkpoint.manifest().await.map_err(|_| unverified())?;
-                let mounts = manifest.external_mounts().map_err(|_| unverified())?;
+                // A capture lists the mounts of the computer's last run, so its node disks stay
+                // listed after they are detached. The new computer starts without them.
+                let recorded = manifest.external_mounts().map_err(|_| unverified())?;
+                let (node, mounts): (Vec<_>, Vec<_>) =
+                    recorded.into_iter().partition(|guest| is_node_mount(guest));
                 let builder = builder
                     .override_snapshot_member(&checkpoint)
                     .snapshot_launch_options(false, false)
-                    .snapshot_resource_options(false, false, None);
+                    .snapshot_resource_options(!node.is_empty(), false, None);
                 match (mounts.as_slice(), home) {
                     ([], None) => Ok(builder),
                     ([guest], Some(path)) if guest == HOME => {
@@ -285,6 +299,15 @@ impl MicrosandboxBackend {
             .workdir(ROOT)
             .pull_policy(PullPolicy::Never);
         let mut builder = with_policy(builder, policy.clone());
+        let devices = match spec.node {
+            Some((id, transport)) => NodeDevices::provision(&self.context.config().home(), id)
+                .await
+                .map(|devices| (devices, transport)),
+            None => None,
+        };
+        if let Some((devices, transport)) = &devices {
+            builder = devices.attach(builder, *transport);
+        }
         if let Some(port) = &spec.desktop {
             builder = builder.port(port.host, port.guest);
         }
@@ -303,8 +326,12 @@ impl MicrosandboxBackend {
             let saved = record.config().map_err(|_| wrong_settings())?;
             let active = record.active_config().map_err(|_| wrong_settings())?;
             for config in [saved, active.ok_or_else(wrong_settings)?] {
+                if let Some((devices, transport)) = &devices {
+                    devices.verify_over(*transport, &config, home.as_deref())?;
+                } else if home_mount(&config)? != home.as_deref() {
+                    return Err(wrong_settings());
+                }
                 if size_of(&config) != spec.size
-                    || home_mount(&config)? != home.as_deref()
                     || config.spec.lifecycle.max_duration_secs
                         != spec.max_duration.map(|limit| limit.as_secs())
                     || config.spec.network.strict
@@ -334,7 +361,10 @@ fn group_missing(store: &Path, id: &str) -> bool {
     }
 }
 
-fn home_mount(config: &SandboxConfig) -> Result<Option<&Path>, BackendError> {
+pub(super) fn home_mount(config: &SandboxConfig) -> Result<Option<&Path>, BackendError> {
+    if !config.spec.vsock.routes.is_empty() {
+        return Err(unsafe_mounts());
+    }
     match config.spec.mounts.as_slice() {
         [] => Ok(None),
         [
@@ -379,11 +409,24 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
+    use microsandbox::sandbox::{SandboxConfig, VsockRouteSpec, VsockSocketType};
     use tempfile::TempDir;
 
-    use super::group_missing;
+    use super::{group_missing, home_mount};
+    use crate::microsandbox::node::NODE_PORT;
 
     const GROUP: &str = "system-1";
+
+    #[test]
+    fn a_private_route_alone_prevents_capture() {
+        let mut config = SandboxConfig::default();
+        config.spec.vsock.routes.push(VsockRouteSpec {
+            host_socket: GROUP.into(),
+            port: NODE_PORT,
+            socket_type: VsockSocketType::Stream,
+        });
+        assert!(home_mount(&config).is_err());
+    }
 
     #[test]
     fn incomplete_snapshot_or_dangling_link_is_not_an_absent_group() {

@@ -94,6 +94,8 @@ const DOCS_QUERY: &str = "shell timeout";
 
 const IMAGE_UNDER_MODAL: &str = "a paste into an open modal reached the composer behind it";
 
+const COMPUTERS_COMMAND: &str = "/computers";
+
 const STORAGE_COMMAND: &str = "/storage";
 
 const STORAGE_ALL_COMMAND: &str = "/storage ALL";
@@ -1072,6 +1074,7 @@ fn badge(app: &mut App) -> Rect {
 #[test_case(open_usage_modal   ; "usage")]
 #[test_case(open_context_modal ; "context")]
 #[test_case(open_tools_modal   ; "tools")]
+#[test_case(open_computers_modal ; "computers")]
 #[test_case(open_help_modal    ; "help")]
 fn the_docs_badge_opens_the_docs_above_the_modal_until_esc(open: fn(&mut App)) {
     let mut app = app_without_splash();
@@ -2024,6 +2027,13 @@ fn ctrl_r_refreshes_usage_while_modal_open() {
     assert!(app.usage_modal.is_open(), "modal should stay open");
 }
 
+#[test]
+fn computers_command_asks_the_event_loop_to_open_the_modal() {
+    let mut app = test_app();
+    let actions = type_and_submit(&mut app, COMPUTERS_COMMAND);
+    assert!(matches!(&actions[..], [Action::OpenComputers]));
+}
+
 /// Opening must ask for a measurement, not take one: the walk that sizes the
 /// change record stores is far too slow to run on the command's own frame.
 #[test_case(STORAGE_COMMAND, Some(false), None ; "summary")]
@@ -2580,6 +2590,7 @@ fn open_peer_manager(app: &mut App) {
 #[test_case(open_decisions_modal ; "decisions_modal")]
 #[test_case(open_skills_modal  ; "skills_modal")]
 #[test_case(open_storage_modal ; "storage_modal")]
+#[test_case(open_computers_modal ; "computers_modal")]
 #[test_case(open_system_prompt_modal ; "system_prompt_modal")]
 #[test_case(open_projection_modal ; "projection_modal")]
 #[test_case(open_goal_panel    ; "goal_panel")]
@@ -2615,6 +2626,7 @@ fn a_press_outside_a_modal_dismisses_it(open: fn(&mut App)) {
 #[test_case(open_decisions_modal ; "decisions_modal")]
 #[test_case(open_skills_modal  ; "skills_modal")]
 #[test_case(open_storage_modal ; "storage_modal")]
+#[test_case(open_computers_modal ; "computers_modal")]
 #[test_case(open_system_prompt_modal ; "system_prompt_modal")]
 #[test_case(open_projection_modal ; "projection_modal")]
 #[test_case(open_goal_panel    ; "goal_panel")]

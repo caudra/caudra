@@ -19,7 +19,8 @@ use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lifecycle, LifecycleError,
+    BootPurpose, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lifecycle,
+    LifecycleError,
 };
 use caudra_storage::id::ComputerId;
 use microsandbox_image::Reference;
@@ -50,6 +51,7 @@ use crate::progress::{Phase, Progress};
 mod admin;
 mod guest;
 mod network;
+mod nodes;
 mod templates;
 pub mod transfer;
 mod update;
@@ -63,6 +65,7 @@ pub use network::{
     AdoptedProfile, ComputerOutcome, FIREWALL_PROTOCOL, FirewallAction, FirewallTarget, HubProfile,
     MirrorOutcome, MirrorReport, UnreadHubProfile, sync_stored_hub_profiles,
 };
+pub use nodes::{NodeBuild, NodeUpdate, NodeUpdateResult};
 pub use templates::DETACHED_MIRROR;
 pub use templates::actions::{
     ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TRANSFER_PROTOCOL,
@@ -73,7 +76,8 @@ pub(crate) use templates::cloning::CONTROL_SCRIPT;
 use templates::cloning::volatile_desktop;
 pub use templates::cloning::{CloneRequest, PendingClone, pending_clone};
 pub use templates::disposable::{
-    DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, MAX_LIFETIME_MINUTES,
+    DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, MAX_LIFETIME_MINUTES, NewNode,
+    UNSUPPORTED_ACCOUNT,
 };
 pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
@@ -549,6 +553,7 @@ pub struct Opened {
 
 pub struct Computers {
     store: Arc<Mutex<ComputerStore>>,
+    work_locks: PathBuf,
     backend: Arc<dyn ComputerBackend>,
     config: ComputersConfig,
     catalog: Catalog,
@@ -603,6 +608,11 @@ impl Activity {
 pub struct InUse {
     activity: Arc<Activity>,
     name: String,
+}
+
+struct NodeWork {
+    _lock: OperationLock,
+    in_use: InUse,
 }
 
 impl Drop for InUse {
@@ -661,6 +671,7 @@ impl Computers {
         config: ComputersConfig,
     ) -> Result<Opened, RegistryError> {
         let computers = Self {
+            work_locks: store.state_dir().path().to_owned(),
             store: Arc::new(Mutex::new(store)),
             backend,
             catalog: Catalog::new(&config.images)?,
@@ -1276,7 +1287,8 @@ impl Computers {
         expected: Option<&ComputerId>,
         boot: Option<u64>,
     ) -> Result<(), RegistryError> {
-        self.start_checked(name, expected, boot, None, None).await
+        self.start_checked(name, expected, boot, None, None, BootPurpose::Normal)
+            .await
     }
 
     pub async fn start_reviewed(
@@ -1293,6 +1305,7 @@ impl Computers {
             Some(boot),
             version,
             Some(firewall_revision),
+            BootPurpose::Normal,
         )
         .await
     }
@@ -1304,6 +1317,7 @@ impl Computers {
         boot: Option<u64>,
         version: Option<u32>,
         firewall_revision: Option<u64>,
+        purpose: BootPurpose,
     ) -> Result<(), RegistryError> {
         self.not_creating(name)?;
         let _in_use = self.in_use(name);
@@ -1326,7 +1340,7 @@ impl Computers {
         if state.kind != ComputerKind::Independent
             || settings.as_ref().is_some_and(volatile_desktop)
         {
-            return self.start_private(&record, &state, version).await;
+            return self.start_private(&record, &state, version, purpose).await;
         }
         let desktop = settings
             .as_ref()
@@ -1338,6 +1352,9 @@ impl Computers {
             .map_err(gone(name))?
             .state
             .is_up();
+        if up && purpose == BootPurpose::Maintenance {
+            return Err(RegistryError::Busy(name.to_owned()));
+        }
         if up && let Some(settings) = &settings {
             self.ensure_admin(name, &state, settings).await?;
         }
@@ -1350,7 +1367,7 @@ impl Computers {
             (true, _) => record.desktop_port,
             (false, _) => {
                 let _capacity = self.ensure_capacity().await?;
-                self.start_independent(&record, desktop)
+                self.start_independent(&record, desktop, purpose)
                     .await?
                     .or(record.desktop_port)
             }
@@ -1468,6 +1485,10 @@ impl Computers {
         {
             return Ok(false);
         }
+        let _idle = match self.work_lock(computer, name, true).await {
+            Err(RegistryError::Busy(_)) => return Ok(false),
+            other => other?,
+        };
         if state.kind == ComputerKind::Independent
             && !decode(&record).as_ref().is_ok_and(volatile_desktop)
         {
@@ -1532,6 +1553,14 @@ impl Computers {
             Ok(()) | Err(BackendError::NotFound(_)) => {}
             Err(error) => return Err(error.into()),
         }
+        self.with_store(move |store| {
+            if let Some(node) = store.node_enrollment(record.id)? {
+                store.revoke_node(&node)?;
+            }
+            Ok::<_, LifecycleError>(())
+        })
+        .await?;
+        self.backend.remove_node_disks(record.id).await?;
         let name = name.to_owned();
         if !self
             .with_store(move |store| store.remove_if(&name, record.id))
@@ -1836,8 +1865,13 @@ impl Computers {
                 self.store_size(&record, settings, saved).await?;
                 self.stop_private(&record, &state).await?;
                 let current = self.expected(name, Some(&record.id)).await?;
-                self.start_private(&current, &self.lifecycle(record.id).await?, None)
-                    .await?;
+                self.start_private(
+                    &current,
+                    &self.lifecycle(record.id).await?,
+                    None,
+                    BootPurpose::Normal,
+                )
+                .await?;
                 return self.get(name).await;
             }
             (true, ResizePolicy::Restart) => {
@@ -1901,7 +1935,10 @@ impl Computers {
         self.forget_desktop(record.id);
         let desktop = settings.capabilities.vnc_port.zip(record.desktop_port);
         let _capacity = self.ensure_capacity().await?;
-        let error = match self.start_independent(record, desktop).await {
+        let error = match self
+            .start_independent(record, desktop, BootPurpose::Normal)
+            .await
+        {
             Ok(moved) => {
                 *boot = self.begin_boot(record.id, name, settings, moved.or(record.desktop_port));
                 return Ok(());
@@ -1928,7 +1965,7 @@ impl Computers {
         };
         let restarted = match restored {
             Ok(()) => self
-                .start_independent(record, desktop)
+                .start_independent(record, desktop, BootPurpose::Normal)
                 .await
                 .map_err(|error| match error {
                     RegistryError::Backend(error) => error,
@@ -2274,6 +2311,24 @@ impl Computers {
             return Ok(None);
         };
         let path = capacity.with_file_name(format!("{id}.lock"));
+        Self::lock_path(path, name, exclusive).await.map(Some)
+    }
+
+    async fn work_lock(
+        &self,
+        id: ComputerId,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<OperationLock, RegistryError> {
+        let path = self.work_locks.join(format!("{id}.work.lock"));
+        Self::lock_path(path, name, exclusive).await
+    }
+
+    async fn lock_path(
+        path: PathBuf,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<OperationLock, RegistryError> {
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             let failed = |source| RegistryError::OperationLock {
@@ -2286,6 +2341,7 @@ impl Computers {
                 .read(true)
                 .write(true)
                 .mode(CAPACITY_LOCK_MODE)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
                 .map_err(failed)?;
             let locked = if exclusive {
@@ -2294,12 +2350,10 @@ impl Computers {
                 file.try_lock_shared()
             };
             match locked {
-                Ok(()) if file.metadata().map_err(failed)?.nlink() != 0 => {
-                    Ok(Some(OperationLock {
-                        _held: file,
-                        unlink: exclusive.then_some(path),
-                    }))
-                }
+                Ok(()) if file.metadata().map_err(failed)?.nlink() == 1 => Ok(OperationLock {
+                    _held: file,
+                    unlink: exclusive.then_some(path),
+                }),
                 Ok(()) | Err(TryLockError::WouldBlock) => Err(RegistryError::Busy(name)),
                 Err(TryLockError::Error(source)) => Err(failed(source)),
             }
@@ -2732,10 +2786,11 @@ mod tests {
     use caudra_config::ComputersConfig;
     use caudra_config::computers::ComputerNetwork;
     use caudra_storage::StateDir;
+    use caudra_storage::auth::now_millis;
     use caudra_storage::computers::{
         Claim, ComputerKind, ComputerStore, ComputerStoreError, Intent, SystemId,
     };
-    use caudra_storage::id::ComputerId;
+    use caudra_storage::id::{ComputerId, NodeId};
     use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
@@ -2746,13 +2801,13 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use super::transfer::{ExportClaim, ExportSource, Kind, MISMATCH};
+    use super::transfer::{ENROLLED, ExportClaim, ExportSource, Kind, MISMATCH};
     use super::{
         AdminAccess, BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest,
         DEFAULT_LIFETIME_MINUTES, DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest,
         DisposableSource, DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT, MAX_CPUS_KEY,
-        MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened, PORT_MOVES,
-        ROOT_USER, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
+        MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, NewNode, Opened,
+        PORT_MOVES, ROOT_USER, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
         VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH, admin, restrict_spec, runtime,
     };
     use crate::archive::write_test_images;
@@ -2773,6 +2828,7 @@ mod tests {
     use crate::name::NameError;
     use crate::progress::{Phase, Progress};
 
+    const NODE_ARCHIVE: [u8; 32] = [7; 32];
     const NAME: &str = "web-test";
     const OTHER: &str = "other";
     const IMAGE: &str = "ubuntu:24.04";
@@ -3531,6 +3587,60 @@ mod tests {
         });
     }
 
+    #[test_case(false; "copy")]
+    #[test_case(true; "move")]
+    fn an_enrolled_computer_can_be_copied_without_its_private_disks_but_not_moved(moving: bool) {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(
+            IMAGE,
+            ImageInfo {
+                labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                ..ImageInfo::default()
+            },
+        );
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+            let computer = created.record.id;
+            let hub = NodeId::generate();
+            ComputerStore::open(&fixture.state)
+                .unwrap()
+                .enroll_node(&created.lifecycle, hub, hub, NODE_ARCHIVE, now_millis())
+                .unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            computers.start(NAME, None).await.unwrap();
+            assert_eq!(fixture.backend.node_disks(NAME), Some(computer));
+            let source = computers
+                .transfer_review()
+                .await
+                .unwrap()
+                .computers
+                .remove(0);
+            assert!(source.enrolled);
+            let claim = ExportClaim {
+                job: ComputerId::generate(),
+                to: OTHER.to_owned(),
+                source,
+                moving,
+            };
+            let stopped = computers.stop_for_export(&claim).await;
+            if moving {
+                assert_eq!(stopped.unwrap_err().to_string(), ENROLLED);
+                assert!(running(&computers).await);
+                return;
+            }
+            stopped.unwrap();
+            let source = ExportSource::Computer { computer };
+            computers
+                .export_for_job(source, Default::default(), Some(claim.job), None)
+                .await
+                .unwrap();
+            assert_eq!(fixture.backend.node_disks(NAME), None);
+            computers.settle_export(&claim, false).await.unwrap();
+            assert_eq!(fixture.backend.node_disks(NAME), Some(computer));
+        });
+    }
+
     #[test]
     fn a_repeated_settle_never_restarts_a_computer_its_user_stopped() {
         let fixture = Fixture::new();
@@ -4172,6 +4282,48 @@ mod tests {
             assert_eq!(launches[before].policy, policy);
             let name = runtime(&guest.record, &guest.lifecycle);
             assert_eq!(fixture.backend.enforced_policy(&name), Some(policy));
+        });
+    }
+
+    #[test_case(true; "image")]
+    #[test_case(false; "published_template")]
+    fn an_enrolled_disposable_installs_caudra_as_it_first_boots(image: bool) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (owner, template) = draft(&fixture).await;
+            let source = if image {
+                DisposableSource::Image {
+                    image: CATALOG_IMAGE.to_owned(),
+                    digest: PUBLISHED_DIGEST.to_owned(),
+                    admin: AdminAccess::Allowed,
+                }
+            } else {
+                let version = publish(&owner, template, FIRST).await;
+                DisposableSource::Template { template, version }
+            };
+            let hub = NodeId::generate();
+            let node = NewNode {
+                hub,
+                host: hub,
+                archive_sha256: NODE_ARCHIVE,
+            };
+            let vm = owner
+                .new_enrolled_disposable(disposable(source), node)
+                .await
+                .unwrap();
+            let id = vm.record.id;
+            let boot = vm.lifecycle.boot;
+            let enrolled = owner
+                .with_store(move |store| store.node_for_boot(id, boot, now_millis()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((enrolled.hub, enrolled.host), (hub, hub));
+            assert_eq!(enrolled.expires_at, vm.lifecycle.launch.deadline_ms);
+            assert_eq!(
+                fixture.backend.node_installs(),
+                [(id, IMAGE_USER.to_owned(), NODE_ARCHIVE)]
+            );
         });
     }
 

@@ -415,6 +415,14 @@ impl App {
             ) {
                 return actions;
             }
+        } else if self.computers_modal.is_open() {
+            if let Some(actions) = self.route_overlay_mouse(
+                event,
+                |app, event| app.computers_modal.handle_mouse(event),
+                |app, action| app.handle_computers_action(action),
+            ) {
+                return actions;
+            }
         } else if self.memory_inspector.is_open() {
             if let Some(actions) = self.route_overlay_mouse(
                 event,
@@ -1633,6 +1641,7 @@ impl App {
             self.handle_task_picker_action(action)
         });
         dismiss!(self.shell_modal);
+        dismiss!(self.computers_modal);
         dismiss!(self.session_picker);
 
         None

@@ -14,6 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CAUDRA_BUILD_REVISION: ${{ github.sha }}
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
   CAUDRA_ENABLE_UPDATE_CHECK: "0"
@@ -200,6 +201,7 @@ jobs:
             -e WORKCELL_TYPESCRIPT_JS_GZ=/workspace/target/js-guest/typescript.js.gz \
             -e MSB_EMBED_AGENTD_PATH="/workspace/${MSB_EMBED_AGENTD_PATH#"$GITHUB_WORKSPACE"/}" \
             -e CAUDRA_ENABLE_UPDATE_CHECK=0 \
+            -e CAUDRA_BUILD_REVISION \
             -e GITHUB_REF_NAME \
             -e ATTRIBUTION_LAYOUT \
             -e CAUDRA_RUNNER_PROFILE \

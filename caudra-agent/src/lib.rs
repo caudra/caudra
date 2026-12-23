@@ -14,6 +14,7 @@ pub mod cancel;
 pub mod card;
 pub mod child_guard;
 pub mod code;
+pub mod computer;
 pub mod engine;
 pub(crate) mod engine_run;
 pub mod nudge;

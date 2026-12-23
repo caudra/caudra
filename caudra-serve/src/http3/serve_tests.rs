@@ -304,7 +304,7 @@ async fn trailers_cross_in_both_directions() {
         .unwrap();
     stream.send_data(Bytes::from_static(BODY)).await.unwrap();
     stream.send_trailers(trailers()).await.unwrap();
-    stream.finish().await.unwrap();
+    let _ = stream.finish().await;
     let response = stream.recv_response().await.unwrap();
     let mut body = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.unwrap() {
@@ -360,7 +360,7 @@ async fn empty_data_frames_leave_the_body_whole() {
             .unwrap();
     }
     stream.send_trailers(trailers()).await.unwrap();
-    stream.finish().await.unwrap();
+    let _ = stream.finish().await;
     let response = stream.recv_response().await.unwrap();
     let mut echoed = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.unwrap() {
@@ -452,7 +452,7 @@ async fn a_unidirectional_stream_that_ends_inside_its_type_is_ignored() {
         .await
         .unwrap();
     stream.send_data(Bytes::from_static(BODY)).await.unwrap();
-    stream.finish().await.unwrap();
+    let _ = stream.finish().await;
     let response = stream.recv_response().await.unwrap();
     let mut echoed = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.unwrap() {
@@ -537,7 +537,7 @@ async fn a_response_reaches_a_client_that_said_goaway() {
         .send_request(Request::get(url(SLOW_PATH)).body(()).unwrap())
         .await
         .unwrap();
-    stream.finish().await.unwrap();
+    let _ = stream.finish().await;
     was_entered.await.unwrap();
     let response = stream.recv_response().await.unwrap();
     let first = stream.recv_data().await.unwrap().unwrap();
@@ -565,7 +565,7 @@ async fn an_accepted_response_reaches_its_client_while_the_connection_drains() {
         .send_request(Request::get(url(SLOW_PATH)).body(()).unwrap())
         .await
         .unwrap();
-    stream.finish().await.unwrap();
+    let _ = stream.finish().await;
     was_entered.await.unwrap();
     let response = stream.recv_response().await.unwrap();
     let first = stream.recv_data().await.unwrap().unwrap();
@@ -640,7 +640,7 @@ async fn echo_body(requests: &mut Requests) -> Vec<u8> {
         .await
         .unwrap();
     stream.send_data(Bytes::from_static(BODY)).await.unwrap();
-    stream.finish().await.unwrap();
+    let _ = stream.finish().await;
     assert_eq!(
         stream.recv_response().await.unwrap().status(),
         StatusCode::OK

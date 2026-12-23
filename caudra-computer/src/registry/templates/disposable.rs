@@ -1,11 +1,11 @@
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{Launch, LifecycleError, Origin, SystemId, SystemState};
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::{
     AdminAccess, Computer, Computers, DraftRequest, RANDOM_SUFFIX_LEN, RegistryError, Size,
-    TEMPLATE_VERSION,
+    TEMPLATE_VERSION, decode,
 };
 use crate::firewall::{Mode, Policy};
 use crate::name;
@@ -14,6 +14,8 @@ use crate::registry::USER_CREATOR;
 pub const DEFAULT_LIFETIME_MINUTES: u32 = 60;
 pub const MAX_LIFETIME_MINUTES: u32 = 24 * DEFAULT_LIFETIME_MINUTES;
 const MINUTE_MS: u64 = 60_000;
+pub const UNSUPPORTED_ACCOUNT: &str =
+    "Caudra needs an Ubuntu or Kali computer with its standard unprivileged user.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -39,6 +41,15 @@ pub struct DisposableRequest {
     pub minutes: u32,
     #[serde(default = "Policy::offline")]
     pub firewall: Policy,
+}
+
+/// The hub that may run sessions in a new computer, and the build of Caudra its first boot
+/// installs.
+#[derive(Debug, Clone, Copy)]
+pub struct NewNode {
+    pub hub: NodeId,
+    pub host: NodeId,
+    pub archive_sha256: [u8; 32],
 }
 
 impl Computers {
@@ -76,6 +87,7 @@ impl Computers {
             home_gib,
             Some(version),
             firewall.normalize()?.policy,
+            None,
         )
         .await
     }
@@ -85,7 +97,17 @@ impl Computers {
         request: DisposableRequest,
         owner: &str,
     ) -> Result<Computer, RegistryError> {
-        self.launch_disposable(request, owner, None).await
+        self.launch_disposable(request, owner, None, None).await
+    }
+
+    /// Starts a disposable computer that is enrolled with `node`'s hub from its first boot.
+    pub async fn new_enrolled_disposable(
+        &self,
+        request: DisposableRequest,
+        node: NewNode,
+    ) -> Result<Computer, RegistryError> {
+        self.launch_disposable(request, USER_CREATOR, None, Some(node))
+            .await
     }
 
     pub(super) async fn launch_disposable(
@@ -93,6 +115,7 @@ impl Computers {
         request: DisposableRequest,
         owner: &str,
         job: Option<String>,
+        node: Option<NewNode>,
     ) -> Result<Computer, RegistryError> {
         let DisposableRequest {
             source,
@@ -143,6 +166,9 @@ impl Computers {
                 (child, Some(system))
             }
         };
+        if node.is_some() && decode(&record)?.node_user().is_none() {
+            return Err(RegistryError::Invalid(UNSUPPORTED_ACCOUNT.to_owned()));
+        }
         record.created_by = owner.to_owned();
         let origin = Origin::Disposable {
             from,
@@ -152,7 +178,7 @@ impl Computers {
                 job,
             },
         };
-        self.reserve_private(record, Some(origin), home_gib, None, firewall)
+        self.reserve_private(record, Some(origin), home_gib, None, firewall, node)
             .await
     }
 }

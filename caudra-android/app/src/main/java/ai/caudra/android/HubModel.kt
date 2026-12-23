@@ -6,6 +6,8 @@ import ai.caudra.android.chat.Outbox
 import ai.caudra.android.chat.PrivateChat
 import ai.caudra.android.chat.PrivateStart
 import ai.caudra.android.chat.StartChoices
+import ai.caudra.android.computers.ComputersApi
+import ai.caudra.android.computers.ComputersModel
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
@@ -26,8 +28,11 @@ import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,7 +41,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -65,6 +72,8 @@ internal data class HubState(
     val link: LaunchLink? = null,
 )
 
+private class HubComputers(val server: String, val model: ComputersModel, val scope: CoroutineScope)
+
 internal class HubModel(app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
     private val cache = SessionCache(app)
@@ -80,6 +89,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     lateinit var push: PushManager
         private set
     val shares = Shares(app, viewModelScope)
+    private var computers: HubComputers? = null
     private var observing: Job? = null
     private var foreground = false
     private var started = false
@@ -112,6 +122,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
 
     fun select(server: Server?, servers: List<Server> = state.value.servers, notification: NotificationLink? = null) {
         if (state.value.active != server) shares.resetPicker()
+        if (computers?.server != server?.id) leaveComputers()
         state.value.incognito?.clear()
         stop()
         preferences.edit().putString("server", server?.id).apply()
@@ -180,6 +191,21 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         Launches(QueueApi(client, server), links) { if (state.value.active == server) refresh() }
     }
 
+    /** The computers of `server`, kept while it is the open hub. */
+    fun computers(server: Server): ComputersModel {
+        computers?.let { if (it.server == server.id) return it.model }
+        leaveComputers()
+        val scope = viewModelScope + SupervisorJob(viewModelScope.coroutineContext.job)
+        val model = ComputersModel(ComputersApi(client, server), client.computerClocks(server), server.name, scope)
+        computers = HubComputers(server.id, model, scope)
+        return model
+    }
+
+    private fun leaveComputers() {
+        computers?.scope?.cancel()
+        computers = null
+    }
+
     fun attached(id: Long) {
         val server = state.value.active ?: return
         preferences.edit().putLong("terminal.${server.id}", id).apply()
@@ -243,6 +269,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             preferences.edit().remove("last.${server.id}").remove("terminal.${server.id}").apply()
             launches(server).forget()
             launches.remove(server.id)
+            if (computers?.server == server.id) leaveComputers()
             val active = state.value.active?.id == server.id
             val writer = observing.takeIf { active }
             if (active) {

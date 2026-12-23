@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, Firewall, FirewallProfile, FirewallProfileId, Intent, Lifecycle,
-    Mirror, Origin, ProfileSource, Template,
+    BootPurpose, ComputerKind, ComputerRecord, Firewall, FirewallProfile, FirewallProfileId,
+    Intent, Lifecycle, Mirror, Origin, ProfileSource, Template,
 };
 use caudra_storage::id::{ComputerId, HubFirewallProfileId};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,8 @@ use crate::registry::{
 
 const ADOPT: &str = "transfer:adopt";
 const CHANGED: &str = "the computer changed after review; check the transfer again";
+/// Why a move skips a computer that runs Caudra inside it.
+pub const ENROLLED: &str = "Caudra is enabled inside this computer, and its pairing and sessions can't move. Copy the computer instead.";
 const WRONG_JOB: &str = "another transfer owns this computer";
 const NOT_VERIFIED: &str = "verify this import before registering it";
 const UNCONFIRMED: &str = "This computer's firewall has a change it hasn't applied yet. Start it once or review its firewall, then try again.";
@@ -222,6 +224,9 @@ pub struct Candidate {
     /// The runtime no longer finds its disk.
     #[serde(default)]
     pub missing: bool,
+    /// Caudra runs inside it, with a pairing and sessions a move would leave behind.
+    #[serde(default)]
+    pub enrolled: bool,
     pub boot: u64,
     pub revision: u64,
     pub settings_revision: u64,
@@ -377,6 +382,10 @@ impl Computers {
             running: computer.state.is_some_and(|s| s.is_up()),
             busy: state.pending.is_some() || computer.progress.is_some(),
             missing: computer.state.is_none(),
+            enrolled: self
+                .with_store(move |store| store.node_enrollment(id))
+                .await?
+                .is_some(),
             boot: state.boot,
             revision: state.revision,
             settings_revision: settings.revision,
@@ -423,6 +432,9 @@ impl Computers {
 
     pub async fn stop_for_export(&self, request: &ExportClaim) -> Result<(), RegistryError> {
         request.source.firewall.check()?;
+        if request.moving && request.source.enrolled {
+            return Err(invalid(ENROLLED));
+        }
         let _lifecycle = self.lifecycle.lock().await;
         let _removal = self.removal.write().await;
         let source = &request.source;
@@ -509,11 +521,18 @@ impl Computers {
                 .is_up()
         {
             let start = if volatile_desktop(&decode(&record)?) {
-                self.start_private(&record, &self.lifecycle(id).await?, None)
-                    .await
+                self.start_private(
+                    &record,
+                    &self.lifecycle(id).await?,
+                    None,
+                    BootPurpose::Normal,
+                )
+                .await
             } else {
                 let _capacity = self.ensure_capacity().await?;
-                self.start_independent(&record, None).await.map(drop)
+                self.start_independent(&record, None, BootPurpose::Normal)
+                    .await
+                    .map(drop)
             };
             if let Err(error) = start {
                 self.begin_operation(

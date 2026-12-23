@@ -108,7 +108,7 @@ class InitialHome(unittest.TestCase):
         (self.draft / "sym").symlink_to(outside)
         (self.draft / "hard").hardlink_to(outside)
         os.mkfifo(self.draft / "fifo")
-        for name in (".ssh", ".gnupg", ".cache", "chromium", "keyrings", ".aws", "Documents"):
+        for name in (".ssh", ".gnupg", ".cache", "chromium", "keyrings", ".aws", "Documents", ".caudra-managed"):
             (self.draft / name).mkdir()
             (self.draft / name / "hidden").write_text("private")
         for name in (".env", "fish_history", "credentials.json", ".git-credentials", "id_ed25519", "saved.pem"):
@@ -118,6 +118,8 @@ class InitialHome(unittest.TestCase):
             self.assertEqual(len(entries), len(list(self.draft.iterdir())))
             self.assertTrue(all(row["kind"] == "excluded" and not row["token"] for row in entries.values()))
             self.assertIn("error", self.call("read", area="draft", path=".ssh/hidden", token=""))
+            self.assertIn("error", self.call("read", area="draft", path=".caudra-managed/hidden", token=""))
+            self.assertIn("error", self.call("mkdir", area="initial", path=".caudra-managed"))
         (self.initial / "folder").symlink_to(self.base)
         (self.initial / "hard").hardlink_to(outside)
         self.assertIn("error", self.write("folder/outside", b"changed"))

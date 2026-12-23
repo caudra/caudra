@@ -551,6 +551,29 @@ class ServerClientTest {
         assertNotSame(clocks, client.appClocks(server))
     }
 
+    @Test fun computerClocksFollowTheStreamAndAreForgottenWithIt() = runBlocking {
+        client.pair(link)
+        val clocks = client.computerClocks(server)
+        val told = "event: computers\ndata: {\"node\":\"self\",\"clock\":4}\n\n" +
+            "event: computers\ndata: {\"node\":\"linked\",\"clock\":2}\n\nevent: computers\ndata: {\"node\":7}\n\n"
+        answer = { MockResponse().setBody(told + "event: sessions\ndata: {}\n\n") }
+        withTimeout(5_000) { client.updates(server).first() }
+        assertEquals(mapOf("self" to 4L, "linked" to 2L), clocks.value)
+        client.reset()
+        assertTrue(clocks.value.isEmpty())
+        assertSame(clocks, client.computerClocks(server))
+        client.forget(server)
+        assertNotSame(clocks, client.computerClocks(server))
+    }
+
+    @Test fun aCallMayBoundHowLongTheServerStaysSilent() = runBlocking {
+        client.pair(link)
+        answer = { MockResponse().setBody("{}").setHeadersDelay(3, TimeUnit.SECONDS) }
+        val failure = runCatching { client.request(server, "GET", "/api/slow", readSeconds = 1) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("{}", client.request(server, "GET", "/api/slow", readSeconds = 30))
+    }
+
     @Test fun immediateResumeCancelsTheOldConnectionWithoutClosingItsReplacement() = runBlocking {
         client.pair(link)
         val started = CompletableDeferred<Unit>()

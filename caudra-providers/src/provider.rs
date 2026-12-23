@@ -926,6 +926,15 @@ fn static_specs(manifest: &ProviderManifest, at: Timestamp) -> Vec<String> {
         .collect()
 }
 
+/// The models the static table of built-in provider `slug` lists now.
+pub(crate) fn built_in_specs(slug: &str) -> Vec<String> {
+    ManifestRegistry::builtins()
+        .iter()
+        .filter(|manifest| manifest.slug == slug)
+        .flat_map(|manifest| static_specs(manifest, Timestamp::now()))
+        .collect()
+}
+
 /// Offline version of model discovery: returns specs from static tables
 /// and configured dynamic providers. See [`fetch_all_models`] for live lookups.
 /// Catalog-backed providers come from the current snapshot.

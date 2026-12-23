@@ -57,6 +57,7 @@ use caudra_workcell::editor_adapter::{
 };
 
 use super::commissions::OwnerDesk;
+use super::computer;
 use super::restart::Restart;
 use super::worktree::{self, Executed, Handled};
 use super::{ConfigFlags, LuaLayers, load_recorded_settings, resolve_config, settings_reloader};
@@ -1829,6 +1830,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 max_log_files: stack.config.storage.max_log_files,
                 docs: docs::library,
                 release_notes: release_notes::notes,
+                known_machines: computer::known_machines,
                 permissions,
                 plugin_rules: stack.plugin_host.plugin_rules(),
                 pattern_suggestion_loader: pattern_suggestions

@@ -181,6 +181,7 @@ use crate::app::{
 use crate::appearance::{self, AutoSwitch, Observation};
 use crate::chat::plan_source;
 use crate::color_compat;
+use crate::components::computers_modal::MachinesReader;
 use crate::components::input::Submission;
 use crate::components::session_picker::{SessionActivity, SessionRow};
 use crate::components::storage_modal::{StorageFetchState, StorageReport};
@@ -443,6 +444,8 @@ pub struct EventLoopParams {
     pub max_log_files: u32,
     pub docs: DocsLibrary,
     pub release_notes: ReleaseNotesSource,
+    /// Reads which machines this one knows, for `/computers`.
+    pub known_machines: MachinesReader,
     pub permissions: Arc<PermissionManager>,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub pattern_suggestion_loader: Option<PatternSuggestionLoader>,
@@ -1440,6 +1443,7 @@ struct SpawnCtx {
     max_log_files: u32,
     docs: DocsLibrary,
     release_notes: ReleaseNotesSource,
+    known_machines: MachinesReader,
     /// Prototype only: every runtime forks its own manager so session
     /// rules stay per-session.
     permissions: Arc<PermissionManager>,
@@ -2495,6 +2499,7 @@ impl<'t> EventLoop<'t> {
             max_log_files,
             docs,
             release_notes,
+            known_machines,
             permissions,
             plugin_rules,
             pattern_suggestion_loader,
@@ -2606,6 +2611,7 @@ impl<'t> EventLoop<'t> {
             max_log_files,
             docs,
             release_notes,
+            known_machines,
             permissions,
             plugin_rules,
             pattern_suggestion_loader,
@@ -5847,6 +5853,10 @@ impl<'t> EventLoop<'t> {
             Action::RefreshUsage => self.refresh_usage(),
             Action::ForceRefreshUsage => self.force_refresh_usage(),
             Action::RefreshStorage => self.refresh_storage(),
+            Action::OpenComputers => self.sessions[idx]
+                .app
+                .computers_modal
+                .open(&self.ctx.storage, self.ctx.known_machines),
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
             Action::OpenUpdatePrompt => {
                 let working = self
@@ -6408,6 +6418,7 @@ mod tests {
     use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
     use crate::app::{Mode, PlanState, RESTORE_RUN_ID};
     use crate::components::changelog_modal::fixture as changelog_fixture;
+    use crate::components::computers_modal::tests::no_machines;
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
     use crate::test_host;
@@ -6668,6 +6679,7 @@ mod tests {
             max_log_files: caudra_storage::log::DEFAULT_MAX_FILES,
             docs: docs_fixture::library,
             release_notes: changelog_fixture::notes,
+            known_machines: no_machines,
             permissions: Arc::clone(&source.permissions),
             plugin_rules: Arc::default(),
             pattern_suggestion_loader: None,

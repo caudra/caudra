@@ -8,6 +8,14 @@ mod acp_scope;
 mod api;
 mod channels;
 mod command;
+mod computer;
+#[cfg(caudra_computers)]
+pub(crate) use computer::{
+    ArchiveAction, ArchiveView, ComputerTarget, RemoteAction, Review, SessionAction,
+    SessionRefusal, TurnView,
+};
+#[cfg(target_os = "linux")]
+pub use computer::{AskError, ComputerAsk, ask_from_computer, managed_computer_node};
 mod controls;
 mod dial;
 mod directory;
@@ -48,7 +56,10 @@ mod probe;
 mod projects;
 mod quic;
 mod registry;
+#[cfg(caudra_computers)]
+pub(crate) use registry::computers::funding::{FundingAction, FundingError, FundingView};
 mod relay;
+mod revocations;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -64,7 +75,7 @@ use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process;
-#[cfg(test)]
+#[cfg(any(test, caudra_computers))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -155,8 +166,8 @@ pub(crate) use firewall_sync::keep_own_firewalls;
 pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, hub_lines, hub_status, manage_hub, own_node_id, pair_hub, pair_unless_paired,
-    remove_hub, reset_key, reset_key_preview,
+    NodePolicy, hub_lines, hub_status, linked_labels, manage_hub, own_node_id, pair_hub,
+    pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
 use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;
@@ -551,6 +562,13 @@ pub(crate) struct LinkHub {
     lease_work: LeaseWork,
     /// What the hub knows of its own sign-ins to the MCP servers it lends.
     mcp_sign_ins: McpSignIns,
+    /// Whether the hub marked the model calls an earlier server left open as
+    /// unresolved. It funds no computer until then.
+    #[cfg(caudra_computers)]
+    inference_recovered: AtomicBool,
+    /// The turns the owner runs in computers, and the last ones that ended.
+    #[cfg(caudra_computers)]
+    computer_turns: Mutex<computer::LiveTurns>,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -627,6 +645,10 @@ impl LinkHub {
             project_sync: projects::HubProjectSync::default(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
+            #[cfg(caudra_computers)]
+            inference_recovered: AtomicBool::default(),
+            #[cfg(caudra_computers)]
+            computer_turns: Mutex::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         };
@@ -2406,8 +2428,16 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             PROJECTS_FEATURE.to_owned(),
             #[cfg(caudra_computers)]
             FIREWALL_FEATURE.to_owned(),
+            ChannelKind::ComputerRevocations.as_str().to_owned(),
+            #[cfg(caudra_computers)]
+            ChannelKind::ComputerTunnel.as_str().to_owned(),
+            #[cfg(caudra_computers)]
+            ChannelKind::ComputerEnrollment.as_str().to_owned(),
+            #[cfg(caudra_computers)]
+            ChannelKind::ComputerWork.as_str().to_owned(),
         ]),
         required_features: BTreeSet::new(),
+        computer: None,
         policy: Policy::default(),
         label: None,
         management: Management::Operational,

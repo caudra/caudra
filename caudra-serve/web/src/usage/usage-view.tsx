@@ -13,6 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { usePageVisible } from "#web/hooks/use-page-visible"
 import { Breakdowns } from "#web/usage/breakdowns"
+import { ComputersCard } from "#web/usage/computers"
 import { SessionSheet, TopSessions } from "#web/usage/sessions"
 import { keyLabel } from "#web/usage/parts"
 import { TimeChart } from "#web/usage/time-chart"
@@ -165,6 +166,7 @@ export function UsageView({ only }: { only?: NodeId }) {
                 narrowed={DIMENSIONS.some((dimension) => dimension !== "project" && dimension !== "worktree" && search[dimension] !== undefined)}
                 onOpen={(session) => change({ session: session.id, sessionNode: aggregate && session.node !== SELF_NODE ? session.node : undefined })}
               />
+              <ComputersCard computers={data.computers} aggregate={aggregate} />
               <div className="grid gap-4 md:grid-cols-[2fr_1fr]">
                 <WarmingCard warming={data.warming} />
                 <QuotaCard only={only} active={visible} included={included} />

@@ -11,6 +11,7 @@ pub(crate) mod command_text;
 pub mod commission_watch;
 pub(crate) mod commit_popup;
 pub(crate) mod completion;
+pub(crate) mod computers_modal;
 pub(crate) mod context_modal;
 pub(crate) mod decision_view;
 pub(crate) mod decisions_modal;
@@ -1248,6 +1249,8 @@ pub enum Action {
     /// anyway.
     ForceRefreshUsage,
     RefreshStorage,
+    /// Shows the computers and the sessions kept of them.
+    OpenComputers,
     Compact,
     ToggleMcp(String, bool),
     TrustMcpOnce(String),

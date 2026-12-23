@@ -4,7 +4,7 @@ import { eachAtMost, managementRefusal, NODES_AT_ONCE, type ProviderAccountsProb
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { DIMENSIONS, OlderUsageVersion, type Dimension, type Part, type ProviderNames, type SessionRow, type Slice, type Step, type Totals, type UsageClient, type UsageParams, type UsageReport, type Warming } from "@/usage/api"
+import { DIMENSIONS, OlderUsageVersion, type ComputerUsage, type Dimension, type Part, type ProviderNames, type SessionRow, type Slice, type Step, type Totals, type UsageClient, type UsageParams, type UsageReport, type Warming } from "@/usage/api"
 import { stepStarts } from "@/usage/calendar"
 import type { BreakdownKey, ChartSplit, Measure, Payer } from "@/usage/query"
 
@@ -100,6 +100,12 @@ export interface FleetSession extends SessionRow {
   nodeLabel: string
 }
 
+/** What a computer spent on the models of `node`, whose ledger recorded it. */
+export interface FleetComputer extends ComputerUsage {
+  node: NodeId
+  nodeLabel: string
+}
+
 /** What the page shows of every machine a load counted. */
 export interface FleetUsage {
   tz: string
@@ -111,6 +117,7 @@ export interface FleetUsage {
   breakdowns: Record<BreakdownKey, MergedBreakdown>
   series: MergedSeries
   warming: Warming[]
+  computers: FleetComputer[]
   sessions: FleetSession[]
   places: FleetPlace[]
   providerNames: ProviderNames
@@ -297,6 +304,13 @@ function mergeSessions(read: readonly NodeUsage[]): FleetSession[] {
     .slice(0, SESSIONS_LIMIT)
 }
 
+/** What each computer spent, the costliest first. */
+function mergeComputers(read: readonly NodeUsage[]): FleetComputer[] {
+  return read
+    .flatMap(({ node, label, report }) => (report.computers ?? []).map((row) => ({ ...row, node, nodeLabel: label })))
+    .sort((left, right) => right.settled.cost_micros - left.settled.cost_micros || right.settled.tokens - left.settled.tokens || left.computer.localeCompare(right.computer))
+}
+
 /** Every machine a load counted as one: totals summed, rows of the same label summed, each project kept to its
  * machine, a breakdown by node, and the series on one list of buckets. */
 export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], params: UsageParams, split: ChartSplit, unlisted: string | null = null): FleetUsage {
@@ -315,6 +329,7 @@ export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], par
     breakdowns,
     series: mergeSeries(read, split, params.step, params.from, params.to, since, params.tz, params.filters.project),
     warming: mergeWarming(read),
+    computers: mergeComputers(read),
     sessions: mergeSessions(read),
     places: read.flatMap(({ node, label, report }) => report.places.map((place) => ({ ...place, node, nodeLabel: label }))),
     providerNames: mergeProviderNames(read),

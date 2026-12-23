@@ -85,7 +85,7 @@ async function remove(page: Page, names: string[]) {
 }
 
 function job(finished: boolean, items: UpdateJob["items"]): UpdateJob {
-  return { protocol: UPDATE_PROTOCOL, job: 7, finished, items, skipped: [SKIPPED] }
+  return { protocol: UPDATE_PROTOCOL, job: 7, finished, items, skipped: [SKIPPED], nodes: [] }
 }
 
 /** The update route of a node that plans `plan`, runs the job through `jobs` one status read at a time, the last one from
@@ -154,7 +154,7 @@ test("a person updates chosen computers and restarts a linked computer onto the 
       { target, progress: null, result: { result: "failed", error: UPGRADE_FAILED }, restarted: [], followers: [] },
       { target: TEMPLATE, progress: null, result: { result: "published", version: 2 }, restarted: [], followers: FOLLOWERS },
     ])
-    const route = updates({ targets: [target, TEMPLATE], skipped: [SKIPPED] }, [running, running, finished])
+    const route = updates({ targets: [target, TEMPLATE], skipped: [SKIPPED], nodes: [] }, [running, running, finished])
     await page.route(UPDATES, route.handle)
     await selectionAction(page, "computers-bulk-update")
     const dialog = page.getByTestId("computer-update-dialog")
@@ -248,7 +248,7 @@ test("Update all while another update runs shows the running update", async ({ p
     await expect(row(page, name).getByTestId("computer-state")).toHaveAttribute("data-state", "running")
     const target = { id: created!.id, name, template: false, running: true, linked: [] }
     const busy = job(false, [{ target, progress: { phase: "upgrading", line: UPGRADE_LINE }, result: null, restarted: [], followers: [] }])
-    const route = updates({ targets: [target], skipped: [] }, [busy], busy)
+    const route = updates({ targets: [target], skipped: [], nodes: [] }, [busy], busy)
     await page.route(UPDATES, route.handle)
     await page.getByTestId("computers-update-all").click()
     const dialog = page.getByTestId("computer-update-dialog")
