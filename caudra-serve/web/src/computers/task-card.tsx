@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { CopyIcon, FileDownIcon, LoaderCircleIcon, SquareTerminalIcon, XIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer, TaskOutput } from "@/computers/api"
-import { CANCEL_TASK, CANCEL_TASK_DETAIL, cancelTaskTitle, DISMISS, KEEP_COPY, NO_TASK_OUTPUT, SAVE_FILES, TASK_GONE, TASK_TRUNCATED, taskLatest, taskOutputLabel, taskState, type LaunchedTask } from "@/computers/launches"
+import { CANCEL_TASK, CANCEL_TASK_DETAIL, cancelTaskTitle, DISMISS, KEEP_COPY, NO_TASK_OUTPUT, SAVE_FILES, TASK_GONE, TASK_RUNNING, TASK_TRUNCATED, taskLatest, taskOutputLabel, taskState, type LaunchedTask } from "@/computers/launches"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, useApp } from "@/store"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
@@ -23,20 +23,25 @@ const GONE_REASON = "invalid"
 /** How a task's output read: what it said so far, that the node no longer holds it, or why the last read failed. */
 type Read = { state: "output"; output: TaskOutput } | { state: "gone" } | { state: "failed"; error: string }
 
-/** Reads task `id`'s output each second until it finishes or the node no longer holds it. */
-function useTaskOutput(node: NodeId, id: string) {
+/** Reads task `id`'s output each second until it finishes or the node no longer holds it. A node lists the computer
+ * before it holds the task, so a task it does not know is gone only once its computer is not `listed` either. */
+function useTaskOutput(node: NodeId, id: string, listed: boolean) {
   const readTask = useApp((state) => state.readComputerTask)
   const [read, setRead] = useState<Read | null>(null)
   const settled = read?.state === "gone" || (read?.state === "output" && read.output.finished)
+  const present = useRef(listed)
+  useEffect(() => { present.current = listed }, [listed])
   useEffect(() => {
     if (settled) return
     let current = true
     let timer: ReturnType<typeof setTimeout> | undefined
     const poll = async () => {
+      const starting = present.current
       const answer = await readTask(node, id, false)
       if (!current) return
       if (!isComputerRefusal(answer)) setRead({ state: "output", output: answer })
-      else setRead(answer.reason === GONE_REASON ? { state: "gone" } : { state: "failed", error: sentence(answer.error) })
+      else if (answer.reason !== GONE_REASON) setRead({ state: "failed", error: sentence(answer.error) })
+      else if (!starting) setRead({ state: "gone" })
       timer = setTimeout(() => void poll(), POLL_MS)
     }
     void poll()
@@ -53,12 +58,12 @@ function useTaskOutput(node: NodeId, id: string) {
 export function TaskCard({ node, task, computer }: { node: NodeId; task: LaunchedTask; computer: Computer | undefined }) {
   const readTask = useApp((state) => state.readComputerTask)
   const dismiss = useApp((state) => state.dismissComputerTask)
-  const { read, settled, show } = useTaskOutput(node, task.id)
+  const { read, settled, show } = useTaskOutput(node, task.id, computer !== undefined)
   const [asking, setAsking] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [keeping, setKeeping] = useState<KeepDialog | null>(null)
   const output = read?.state === "output" ? read.output : null
-  const { label, tone } = taskState(read?.state === "gone" ? null : output)
+  const { label, tone } = output || read?.state === "gone" ? taskState(output) : { label: TASK_RUNNING, tone: "busy" as const }
   const running = !settled && computer !== undefined
   const cancel = async () => {
     setCancelling(true)

@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { computerPath, computersPath, LAUNCH_PROTOCOL, type Computer, type Lifecycle, type RuntimeStatus, type Template, type TemplateSystem } from "@/computers/api"
 import { ADMIN_UNSUPPORTED, versionAdminText } from "@/computers/admin"
 import { OFFLINE_POLICY } from "@/computers/firewall"
-import { CLONE_UNSUPPORTED, commandArgv, copyName, launchesOutdated, pendingCloneText, sourceKey } from "@/computers/launches"
+import { CLONE_UNSUPPORTED, commandArgv, copyName, launchesOutdated, pendingCloneText, sourceKey, TASK_GONE, TASK_RUNNING } from "@/computers/launches"
 import { computerNodePath, NODE_PROTOCOL } from "@/computers/node-api"
 import { keepShortcut } from "@/computers/shortcuts"
 import { SELF_NODE } from "@/lib/node"
@@ -89,7 +89,10 @@ async function mount(page: keyof typeof PAGES, computers: Computer[], templates:
       if (path === RUNTIME) return Response.json(INSTALLED)
       if (path === TEMPLATES) return Response.json(templates)
       if (path.endsWith("/images")) return Response.json(images)
-      if ((path === LAUNCHES || path === computerNodePath()) && body) return Response.json(launched(body))
+      if ((path === LAUNCHES || path === computerNodePath()) && body) {
+        const answer = launched(body)
+        return answer instanceof Response ? answer : Response.json(answer)
+      }
       if (path.endsWith("/terminals")) return Response.json({ id: 7, cwd: "/home/ubuntu", command: null, exited: false, computer: DISPOSABLE })
       return new Promise<Response>(() => undefined)
     },
@@ -187,6 +190,27 @@ test("a command runs through the shell, its output shows until it exits, and Dis
   expect(testId("task-state", row)!.dataset.state).toBe("finished")
   await act(async () => testId("task-dismiss", row)!.click())
   expect(testId("task-row")).toBeNull()
+})
+
+test("a task whose computer is listed before the node holds it still runs", async () => {
+  const unknown = () => Response.json({ error: "unknown task", reason: "invalid" }, { status: 404 })
+  const { sent } = await mount("computers", [disposable({ task: true })], SUPPORTED, unknown)
+  await settled()
+  expect(launches(sent)).toHaveLength(1)
+  const row = testId("task-row")!
+  expect(testId("task-state", row)!.textContent).toBe(TASK_RUNNING)
+  expect(testId("task-dismiss", row)).toBeNull()
+})
+
+test("a started task the node holds no longer, with its computer gone, says its output is gone", async () => {
+  const { sent } = await mount("disposable", [computer(DRAFT, lifecycle("draft"), "stopped")], SUPPORTED, (body) =>
+    body.action === "run" ? { computer: disposable({ task: true }) } : Response.json({ error: "unknown task", reason: "invalid" }, { status: 404 }))
+  await act(async () => testId("template-choice-task")!.click())
+  await act(async () => type(testId("disposable-command") as HTMLTextAreaElement, COMMAND))
+  await act(async () => testId("disposable-start")!.click())
+  while (testId("task-dismiss") === null) await settled()
+  expect(launches(sent).filter((body) => body?.action === "job").length).toBeGreaterThan(0)
+  expect(testId("task-row")!.textContent).toContain(TASK_GONE)
 })
 
 test("Keep a copy stops a running disposable and copies it from the boot and revision it was listed at", async () => {
