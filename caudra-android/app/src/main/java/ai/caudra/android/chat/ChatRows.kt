@@ -198,6 +198,7 @@ private fun RowActions(
     review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean,
 ) {
     val context = LocalContext.current
+    val copyOnly = inPager || LocalPrivateChat.current
     DropdownMenu(true, close) {
         if (entry is Message) entryId(entry.key)?.let(MessageIds::createdAt)?.let { at ->
             Text("${if (entry.role == Role.User) "Sent" else "Created"} ${moment(context, at)}", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -218,7 +219,7 @@ private fun RowActions(
                 copy("Markdown", if (entry.text.length <= MAX_ACTION_CHARS) closeOpenBlocks(entry.text) else entry.text)
             }, leadingIcon = { Icon(Icons.Rounded.Code, null) })
         }
-        if (inPager) return@DropdownMenu
+        if (copyOnly) return@DropdownMenu
         if (entry is Message) DropdownMenuItem({ Text("Cite in composer") }, {
             close()
             if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
@@ -353,7 +354,7 @@ private fun copyText(): (String, String) -> Unit {
 }
 
 @Composable
-internal fun Thought(text: String, streaming: Boolean, privateChat: Boolean = false) {
+internal fun Thought(text: String, streaming: Boolean) {
     val colors = MaterialTheme.colorScheme
     var open by rememberSaveable { mutableStateOf(true) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -368,7 +369,7 @@ internal fun Thought(text: String, streaming: Boolean, privateChat: Boolean = fa
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
         if (open) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-            Markdown(text, Modifier.padding(start = 26.dp), privateChat = privateChat, streaming = streaming)
+            Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
         }
     }
 }
