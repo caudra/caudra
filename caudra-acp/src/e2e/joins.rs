@@ -767,6 +767,7 @@ fn a_client_reads_more_replies_than_its_links_budget_holds() {
         let (opener, _) = opened(&host, Serving::Spawned, &cwd);
         let events = opener.reads.events.clone();
         let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+        joined_frames(&mut hub);
         let large = STREAMED.repeat(LinkLimits::default().reply_bytes / STREAMED.len() + 1);
 
         say(&events, &large);

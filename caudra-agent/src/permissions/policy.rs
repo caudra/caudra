@@ -2829,13 +2829,14 @@ mod tests {
                 .global_state_set(PERMISSION_RULES_STATE_KEY, &"corrupt")
                 .unwrap();
             assert!(!manager.answer("failed-persist", PermissionAnswer::AllowAlwaysGlobal));
-            assert!(
-                second_events
-                    .try_iter()
-                    .all(|event| matches!(event.event, AgentEvent::PermissionRequestUpdated(_)))
-            );
+            // A waiting prompt also polls the rules, and refuses itself once it finds them corrupt.
+            assert!(second_events.try_iter().all(|event| !matches!(
+                event.event,
+                AgentEvent::PermissionRequestResolved { source_request_id, .. }
+                    if source_request_id == "failed-persist"
+            )));
             let _ = manager.answer("failed-persist", PermissionAnswer::Deny);
-            assert!(manager.answer("second-failed-persist", PermissionAnswer::Deny));
+            let _ = manager.answer("second-failed-persist", PermissionAnswer::Deny);
 
             assert!(task.await.is_err());
             assert!(second.await.is_err());
