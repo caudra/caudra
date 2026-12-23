@@ -17,7 +17,7 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::sessions::history;
-use super::{ComputerLink, ComputerPermit, LinkHub, blocking, build, now_ms};
+use super::{ComputerLink, ComputerPermit, LinkHub, blocking, now_ms};
 use crate::computers::ComputerService;
 use crate::link::registry::computers::{ComputerConnection, WorkHost};
 
@@ -51,7 +51,6 @@ impl LinkHub {
     }
 
     pub(crate) async fn supervise_computers(self: Arc<Self>, service: Arc<ComputerService>) {
-        let Ok(version) = build() else { return };
         let mut active = HashMap::<(NodeId, ComputerId), AbortOnDropHandle<()>>::new();
         let here = self.own_id();
         loop {
@@ -70,9 +69,8 @@ impl LinkHub {
                     active.entry((here, node.computer)).or_insert_with(|| {
                         let hub = Arc::clone(&self);
                         let service = Arc::clone(&service);
-                        let version = version.clone();
                         AbortOnDropHandle::new(tokio::spawn(async move {
-                            if let Err(error) = hub.connect_computer(&service, &node, &name, boot, version).await {
+                            if let Err(error) = hub.connect_computer(&service, &node, &name, boot).await {
                                 tracing::debug!(computer = %node.computer, boot, %error, "private computer link unavailable");
                             }
                         }))
@@ -86,9 +84,8 @@ impl LinkHub {
                 for (binding, digest) in remote {
                     active.entry((binding.host, binding.computer)).or_insert_with(|| {
                         let hub = Arc::clone(&self);
-                        let version = version.clone();
                         AbortOnDropHandle::new(tokio::spawn(async move {
-                            if let Err(error) = hub.connect_remote(&binding, digest, version).await {
+                            if let Err(error) = hub.connect_remote(&binding, digest).await {
                                 tracing::debug!(computer = %binding.computer, host = %binding.host, %error, "linked computer tunnel unavailable");
                             }
                         }))
@@ -127,7 +124,6 @@ impl LinkHub {
         node: &ComputerNode,
         name: &str,
         boot: u64,
-        version: String,
     ) -> Result<()> {
         let denied = || LinkError::Closed(CloseCode::PolicyDenied);
         let hub = Arc::clone(&self.pairing);
@@ -172,7 +168,7 @@ impl LinkHub {
         tokio::select! {
             biased;
             () = invalidated(&computers, node, name, boot) => Err(denied()),
-            result = self.accept_computer(&route, here, records(process.compat()), version, WorkHost::Local(node.clone()), Some(service)) => result,
+            result = self.accept_computer(&route, here, records(process.compat()), WorkHost::Local(node.clone()), Some(service)) => result,
         }
     }
 
@@ -197,14 +193,13 @@ impl LinkHub {
         route: &ComputerLink,
         host: NodeId,
         frames: Frames,
-        version: String,
         via: WorkHost,
         service: Option<&Arc<ComputerService>>,
     ) -> Result<()> {
         let session = route.accept(&self.acceptor, host, frames).await?;
         let guest = session.peer_identity().node_id();
         route
-            .serve(session, version, |link| async move {
+            .serve(session, |link| async move {
                 let connected = Connected {
                     hub: self,
                     permit: &route.permit,

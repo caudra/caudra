@@ -83,6 +83,7 @@ fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions 
             features: BTreeSet::from([ChannelKind::Native.as_str().to_owned()]),
             required_features: BTreeSet::new(),
             computer: None,
+            computer_protocol: None,
             policy: Policy::default(),
             label: None,
             management: Default::default(),

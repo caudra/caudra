@@ -106,7 +106,7 @@ export function BuildStatus({ node, view }: { node: NodeId; view: NodeBuildsView
   const { builds, hubBuilds, buildsError, refresh } = view
   if (buildsError) return <Refusal refusal={buildsError} data-testid="computer-builds-failed" />
   if (builds === null) return null
-  if (hubBuilds !== null && hubBuilds.revision !== builds.revision) return <Notice tone="warning" data-testid="computer-builds-differ">{otherBuildText(machine)}</Notice>
+  if (hubBuilds !== null && hubBuilds.protocol !== builds.protocol) return <Notice tone="warning" data-testid="computer-builds-differ">{otherBuildText(machine)}</Notice>
   if (builds.archives.length > 0) return null
   if (builds.download.state === "downloading") return <TransferProgress title={DOWNLOADING_BUILD} transfer={transferOf(builds.download.progress)} data-testid="computer-build-progress" />
   const download = async () => {

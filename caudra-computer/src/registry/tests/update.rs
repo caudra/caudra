@@ -218,6 +218,27 @@ fn revocation_in_another_process_ends_work_and_releases_the_update_lock() {
 }
 
 #[test]
+fn starting_an_outdated_node_leaves_the_computers_locks_to_its_update() {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let binding = enroll(&fixture, &vm);
+        let _update = owner.work_lock(binding.computer, NAME, true).await.unwrap();
+        let start =
+            || owner.start_managed_node(NAME, &binding, binding.host, vm.lifecycle.boot, None);
+        fixture.backend.set_node_builds(vec![ARCHIVE]);
+        assert!(matches!(start().await, Err(RegistryError::Busy(_))));
+        fixture.backend.set_node_builds(vec![[9; 32]]);
+        assert!(matches!(start().await, Err(RegistryError::Backend(_))));
+    });
+}
+
+#[test]
 fn staging_a_node_archive_preserves_the_pairing_and_waits_for_a_normal_boot() {
     const NEW: [u8; 32] = [9; 32];
     let fixture = Fixture::new();
@@ -408,7 +429,7 @@ fn an_update_moves_an_enrolled_node_to_the_build_its_hub_needs(
         ));
         fixture.backend.set_node_builds(vec![NEW]);
         assert_eq!(update().await, (NodeBuild::Ready, vec![expected]));
-        fixture.backend.set_node_builds(vec![[8; 32], NEW]);
+        fixture.backend.set_node_builds(vec![NEW, [8; 32]]);
         assert_eq!(
             update().await,
             (NodeBuild::Current, vec![NodeUpdateResult::UpToDate])

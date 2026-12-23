@@ -236,6 +236,15 @@ const = "WIRE_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "link-computer-protocol"
+path = "caudra-link/src/lib.rs"
+const = "COMPUTER_PROTOCOL_VERSION"
+# What a hub, a machine that forwards to its computers and Caudra inside a
+# computer send each other, which builds of different commits may do while the
+# version matches. caudra-serve/src/link/computer/samples-v1.json records it.
+kind = "protocol"
+
+[[tracked]]
 name = "link-handshake"
 path = "caudra-link/src/handshake.rs"
 const = "HANDSHAKE_VERSION"

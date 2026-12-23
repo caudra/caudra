@@ -36,7 +36,7 @@ internal sealed interface Download {
 
 /** The builds of Caudra for Linux on a machine, newest first. */
 internal data class NodeBuilds(
-    val version: String, val revision: String, val archives: List<Digest>, val url: String, val download: Download,
+    val version: String, val protocol: Int, val archives: List<Digest>, val url: String, val download: Download,
 )
 
 internal data class Amounts(val tokens: Long, val costMicros: Long)
@@ -101,7 +101,7 @@ internal fun parseBuilds(text: String): NodeBuilds {
     val archives = view.getJSONArray("archives")
     val download = view.optJSONObject("download")
     return NodeBuilds(
-        view.getString("version"), view.getString("revision"), List(archives.length()) { digest(archives.getJSONArray(it)) },
+        view.getString("version"), view.getInt("protocol"), List(archives.length()) { digest(archives.getJSONArray(it)) },
         view.getString("url"),
         when (download?.text("state")) {
             "downloading" -> Download.Running(progress(download.optJSONObject("progress") ?: JSONObject()))

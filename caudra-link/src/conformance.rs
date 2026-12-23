@@ -384,6 +384,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
         features: BTreeSet::from(["native".into(), "http".into()]),
         required_features: BTreeSet::new(),
         computer: None,
+        computer_protocol: None,
         policy: Policy::default(),
         label: None,
         management: Default::default(),

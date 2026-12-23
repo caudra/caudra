@@ -27,7 +27,7 @@ use crate::backend::BackendError;
 pub use artifact::{
     ArtifactError, BuildPin, GuestTarget, NodeArchive, RequiredBuild, matching_builds,
 };
-pub use caudra_link::WIRE_VERSION;
+pub use caudra_link::{COMPUTER_PROTOCOL_VERSION, WIRE_VERSION};
 pub use install::{Installation, NodeTransport};
 pub use pipe::relay_pipe;
 pub use process::{MANAGED_NODE, NodeBootstrap, NodeLaunch, NodeProcess};

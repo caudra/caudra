@@ -369,3 +369,14 @@ mod guest {
         }
     }
 }
+
+#[cfg(test)]
+mod recorded {
+    use super::Request;
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn requests_stay_as_recorded() {
+        assert_recorded::<Request>("sessions::Request");
+    }
+}

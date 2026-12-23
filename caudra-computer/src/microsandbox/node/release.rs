@@ -31,7 +31,7 @@ pub enum ReleaseError {
     #[error(transparent)]
     Artifact(ArtifactError),
     #[error(
-        "This Caudra is not the build that release {0} published, so its Linux archive does not match. Stage a matching archive with caudra computer update --stage-node."
+        "The Linux archive that release {0} published does not work with this Caudra. Stage one that does with caudra computer update --stage-node."
     )]
     Unpublished(String),
     #[error("Cannot set up the download of Caudra for Linux: {0}")]

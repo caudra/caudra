@@ -4,15 +4,15 @@ use std::sync::Arc;
 use caudra_computer::backend::ComputerState;
 use caudra_link::control::{ComputerBinding, Counter, read_json, write_json};
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::{Channel, ChannelKind, LinkError, NodeId, OpenHeader, Result};
+use caudra_link::{
+    COMPUTER_PROTOCOL_VERSION, Channel, ChannelKind, LinkError, NodeId, OpenHeader, Result,
+};
 use caudra_storage::computers::{BootPurpose, ComputerKind, ComputerStore, Lifecycle};
 use caudra_storage::id::ComputerId;
 use caudra_storage::{StateDir, serve_lock_held};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-#[cfg(not(test))]
-use super::build;
 use super::{
     EXCHANGE, Forwarding, LinkHub, MAX_FRAME, NODE_UPDATE_LIMIT, PAIR_LIMIT, Target, blocking,
     denied, now_ms,
@@ -24,11 +24,6 @@ use crate::computers::nodes::verify_cache;
 
 /// A machine's builds list a few digests and how one download goes.
 const MAX_BUILDS: usize = 8192;
-
-#[cfg(test)]
-fn build() -> Result<String> {
-    Ok("fixture+revision".into())
-}
 
 #[cfg(test)]
 fn verify_cache(digest: [u8; 32]) -> Result<()> {
@@ -100,7 +95,7 @@ pub(crate) enum RemoteAction {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Inspect(Inspect),
     Builds {
@@ -119,7 +114,7 @@ struct Inspect {
     id: ComputerId,
     name: String,
     epoch: Counter,
-    build: String,
+    protocol: u16,
     archive_sha256: [u8; 32],
     enable: bool,
     stage: Option<Stage>,
@@ -134,7 +129,7 @@ impl Inspect {
             && binding.host == self.host
             && binding.computer == self.id
             && target.epoch == self.epoch
-            && target.build == self.build
+            && target.protocol == self.protocol
             && review.name == self.name
             && target.archive_sha256 == self.archive_sha256
             && review.restart == self.restart
@@ -213,7 +208,7 @@ impl Inspect {
                     expires_at,
                 },
                 epoch: self.epoch,
-                build: self.build.clone(),
+                protocol: self.protocol,
                 archive_sha256: self.archive_sha256,
             },
             name: self.name.clone(),
@@ -295,7 +290,7 @@ impl Forwarding {
             || inspect.host != self.host
             || inspect.epoch != self.epoch
             || !self.allowed.contains(&inspect.id)
-            || inspect.build != build()?
+            || inspect.protocol != COMPUTER_PROTOCOL_VERSION
         {
             return Err(denied());
         }
@@ -507,7 +502,7 @@ impl LinkHub {
             id,
             name,
             epoch,
-            build: build()?,
+            protocol: COMPUTER_PROTOCOL_VERSION,
             archive_sha256,
             enable: approved.is_some() || stage.is_some(),
             stage,
@@ -619,5 +614,18 @@ impl LinkHub {
         if let Some(projects) = self.own_projects.get() {
             projects.changes().computers();
         }
+    }
+}
+
+#[cfg(test)]
+mod recorded {
+    use super::{NodeBuilds, Request, Review};
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn enrollments_stay_as_recorded() {
+        assert_recorded::<Request>("enrollment::Request");
+        assert_recorded::<Review>("enrollment::Review");
+        assert_recorded::<NodeBuilds>("enrollment::NodeBuilds");
     }
 }

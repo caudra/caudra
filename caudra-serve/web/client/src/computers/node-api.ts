@@ -27,7 +27,7 @@ const accessSchema = z.object({
 const reviewSchema = z.record(z.string(), z.unknown())
 const buildsSchema = z.object({
   version: z.string(),
-  revision: z.string(),
+  protocol: z.number(),
   /** The digests of the verified archives on the machine that hold the needed build, newest first. */
   archives: z.array(digestSchema),
   url: z.string(),

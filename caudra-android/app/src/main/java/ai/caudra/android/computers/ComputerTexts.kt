@@ -36,7 +36,7 @@ internal const val RESTART_COMPUTER = "Restart computer"
 internal const val START_COMPUTER = "Start computer"
 internal const val UPDATE_NODE = "Update Caudra"
 internal const val UPDATING_NODE = "Updating…"
-internal const val NODE_OUTDATED = "This computer has another build of Caudra than this hub. Update it before you start a session."
+internal const val NODE_OUTDATED = "A newer build of Caudra is ready for this computer."
 internal const val NODE_UPDATE_RUNNING = "Only Caudra restarts. The computer and its programs keep running."
 internal const val NODE_UPDATE_STOPPED = "The new build is installed when the computer next starts."
 internal const val NODE_REPAIR = "The last restart of Caudra in this computer was never confirmed. Update it to install it again."
@@ -128,16 +128,15 @@ internal const val MAY_HAVE_STARTED = "The turn may have started anyway. Check t
 
 private const val MICRO_DIGITS = 6
 private const val CENT_DIGITS = 2
-private const val SHORT_REVISION = 12
 
 internal fun placeText(computer: String, machine: String) = "Runs in $computer on $machine"
 
 internal fun turnsText(turns: Long) = if (turns == 1L) "1 turn" else "$turns turns"
 
 internal fun missingBuildText(builds: NodeBuilds, machine: String) =
-    "$machine needs Caudra ${builds.version} for Linux, build ${builds.revision.take(SHORT_REVISION)}, to install in its computers. The download comes from ${builds.url}"
+    "$machine needs Caudra ${builds.version} for Linux to install in its computers. The download comes from ${builds.url}"
 
-internal fun otherBuildText(machine: String) = "$machine runs another build of Caudra than this hub. Update Caudra there, then try again."
+internal fun otherBuildText(machine: String) = "$machine runs a Caudra that doesn't work with this hub's computers. Update Caudra there, then try again."
 
 internal fun outdatedMachineText(machine: String) = "$machine has an older Caudra that can't run sessions in its computers. Update Caudra there, then try again."
 

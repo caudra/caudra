@@ -150,7 +150,7 @@ test("Start disposable starts the current version with its draft's size, for an 
 })
 
 test("a disposable with Caudra starts through the hub's own route, with the build it verified", async () => {
-  const builds = { version: "1.0.0", revision: "a".repeat(40), archives: [[7, 8]], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
+  const builds = { version: "1.0.0", protocol: 1, archives: [[7, 8]], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
   const { sent } = await mount("disposable", [computer(DRAFT, lifecycle("draft"), "stopped")], SUPPORTED, (body) =>
     body.action === "builds" ? { state: "builds", view: builds } : { state: "launched", enrollment: 1, computer: disposable() })
   await act(async () => testId("disposable-caudra")!.click())

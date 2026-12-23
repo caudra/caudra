@@ -36,6 +36,8 @@ use caudra_computer::runtime::home;
 use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
+#[cfg(debug_assertions)]
+use caudra_link::COMPUTER_PROTOCOL_VERSION;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
@@ -97,7 +99,6 @@ const MILLIS_PER_MINUTE: u64 = 60 * 1000;
 const NODE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const NODE_DOWNLOAD_TIMED_OUT: &str = "The download of Caudra for Linux took longer than an hour.";
 #[cfg(debug_assertions)]
-const FAKE_NODE_REVISION: &str = "0000000000000000000000000000000000000000";
 #[cfg(debug_assertions)]
 const FAKE_NODE_ASSET: &str = "caudra-fake-linux.tar.gz";
 #[cfg(debug_assertions)]
@@ -878,7 +879,7 @@ impl ComputerService {
         if self.fake.is_some() {
             let required = RequiredBuild {
                 version: CURRENT.to_owned(),
-                revision: FAKE_NODE_REVISION.to_owned(),
+                protocol: COMPUTER_PROTOCOL_VERSION,
                 asset: FAKE_NODE_ASSET.to_owned(),
             };
             return Ok((required, FAKE_NODE_ASSET.to_owned()));

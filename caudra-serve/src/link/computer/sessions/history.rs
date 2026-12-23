@@ -520,3 +520,17 @@ pub(in crate::link::computer) mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod recorded {
+    use super::{Apply, Fetch, Item, Transfer};
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn transfers_stay_as_recorded() {
+        assert_recorded::<Fetch>("history::Fetch");
+        assert_recorded::<Transfer>("history::Transfer");
+        assert_recorded::<Vec<Item>>("history::Page");
+        assert_recorded::<Apply>("history::Apply");
+    }
+}

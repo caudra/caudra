@@ -56,8 +56,8 @@ class ComputerWireTest {
     }
 
     @Test fun buildsTellTheirDownload() {
-        fun download(json: String) = parseBuilds("""{"view":{"version":"1","revision":"abc","archives":[[1,2]],"url":"https://x","download":$json}}""")
-        assertEquals(NodeBuilds("1", "abc", listOf(Digest(listOf(1, 2))), "https://x", Download.Idle), download("""{"state":"idle"}"""))
+        fun download(json: String) = parseBuilds("""{"view":{"version":"1","protocol":1,"archives":[[1,2]],"url":"https://x","download":$json}}""")
+        assertEquals(NodeBuilds("1", 1, listOf(Digest(listOf(1, 2))), "https://x", Download.Idle), download("""{"state":"idle"}"""))
         assertEquals(Download.Failed("disk full"), download("""{"state":"failed","error":"disk full"}""").download)
         assertEquals(
             Download.Running(Progress(5, null, null, null)),

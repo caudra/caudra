@@ -1156,13 +1156,25 @@ def include_rust_runtime(output, repository, graphs, policy):
 
 
 def caudra_build(revision):
-    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision):
-        raise AttributionError("CAUDRA_BUILD_REVISION must be a full lowercase Git commit ID")
+    if revision is not None and not re.fullmatch(
+        r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision
+    ):
+        raise AttributionError(
+            "CAUDRA_BUILD_REVISION must be a full lowercase Git commit ID"
+        )
     link = (ROOT / "caudra-link/src/lib.rs").read_text(encoding="utf-8")
-    versions = re.findall(r"^pub const WIRE_VERSION: u16 = ([0-9]+);$", link, re.M)
-    if len(versions) != 1:
-        raise AttributionError("Cannot determine the Caudra link protocol version")
-    return {"revision": revision, "link_wire": int(versions[0])}
+    build = {} if revision is None else {"revision": revision}
+    for key, name in (
+        ("computer_protocol", "COMPUTER_PROTOCOL_VERSION"),
+        ("link_wire", "WIRE_VERSION"),
+    ):
+        versions = re.findall(
+            rf"^pub const {name}: u16 = ([0-9]+);$", link, re.MULTILINE
+        )
+        if len(versions) != 1:
+            raise AttributionError(f"Cannot determine {name}")
+        build[key] = int(versions[0])
+    return build
 
 
 def write_bundle(
@@ -1194,9 +1206,8 @@ def write_bundle(
         "packages": [],
         "files": [policy_file],
     }
-    revision = os.environ.get("CAUDRA_BUILD_REVISION")
-    if distribution == BINARY_DISTRIBUTION and revision is not None:
-        manifest["caudra_build"] = caudra_build(revision)
+    if distribution == BINARY_DISTRIBUTION:
+        manifest["caudra_build"] = caudra_build(os.environ.get("CAUDRA_BUILD_REVISION"))
     manifest["rust_runtime"], runtime_files = include_rust_runtime(
         output, repository, graphs, policy
     )

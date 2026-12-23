@@ -433,3 +433,15 @@ pub(in crate::link) mod client {
         }
     }
 }
+
+#[cfg(test)]
+mod recorded {
+    use super::{GuestAsk, Reply};
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn asks_stay_as_recorded() {
+        assert_recorded::<GuestAsk>("ask::GuestAsk");
+        assert_recorded::<Reply>("ask::Reply");
+    }
+}

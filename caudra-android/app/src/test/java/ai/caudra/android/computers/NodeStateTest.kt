@@ -11,7 +11,7 @@ private val old = Digest(listOf(1))
 private val new = Digest(listOf(2))
 
 class NodeStateTest {
-    private fun builds(vararg archives: Digest, revision: String = "r") = NodeBuilds("1", revision, archives.toList(), "https://x", Download.Idle)
+    private fun builds(vararg archives: Digest, protocol: Int = 1) = NodeBuilds("1", protocol, archives.toList(), "https://x", Download.Idle)
 
     @Test fun aRegisteredNodeWaitsForTheComputerOrForCaudraInIt() {
         assertEquals("Computer stopped", nodeStateText(NodePhase.Registered, up = false).label)
@@ -21,17 +21,18 @@ class NodeStateTest {
         assertEquals(NodeText("Connected", PillTone.Ok), nodeStateText(NodePhase.Connected, up = true))
     }
 
-    @Test fun aBuildIsReadyOnlyWhenTheHubHasTheSameRevision() {
+    @Test fun aBuildIsReadyOnlyWhenTheHubSpeaksTheSameProtocol() {
         assertEquals(new, readyBuild(builds(new, old), null))
         assertEquals(new, readyBuild(builds(new), builds()))
-        assertNull(readyBuild(builds(new), builds(new, revision = "other")))
+        assertNull(readyBuild(builds(new), builds(new, protocol = 2)))
         assertNull(readyBuild(builds(), builds()))
     }
 
-    @Test fun aBuildIsOutdatedOnceItsMachineHasOnlyOthers() {
+    @Test fun aBuildIsOutdatedOnceItsMachineHasANewerOne() {
         val status = NodeStatus(NodePhase.Connected, "hub", archive = old)
         assertTrue(nodeOutdated(status, builds(new)))
-        assertFalse(nodeOutdated(status, builds(new, Digest(listOf(1)))))
+        assertTrue(nodeOutdated(status, builds(new, old)))
+        assertFalse(nodeOutdated(status, builds(old, new)))
         assertFalse(nodeOutdated(status, builds()))
         assertFalse(nodeOutdated(status, null))
         assertFalse(nodeOutdated(status.copy(archive = null), builds(new)))

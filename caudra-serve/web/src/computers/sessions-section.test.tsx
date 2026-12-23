@@ -30,7 +30,7 @@ const CHOICE = { model: "local/small", account: "work", max_output: 8192, output
 const QUOTA = { maximum: { tokens: 1000, cost_micros: 1_000_000 }, attempts: 5, concurrent: 1 }
 const ACCESS = { initiation: "guest", retention: "hub", models: [{ model: CHOICE.model, account: CHOICE.account, output_cap: 4096 }], daily: QUOTA, parent: QUOTA }
 const CONNECTED = { state: "connected", enrollment: 4, boot: 7, archive_sha256: ARCHIVE }
-const BUILDS = { version: "1.0.0", revision: "a".repeat(40), asset: "caudra.tar.gz", archives: [ARCHIVE], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
+const BUILDS = { version: "1.0.0", protocol: 1, asset: "caudra.tar.gz", archives: [ARCHIVE], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
 const ENTRY = { enrollment: 4, session: SESSION, title: "Files", model: CHOICE.model, created_at: 1, updated_at: Date.UTC(2026, 11, 1) / 1000, turns: 1, pinned: false, incomplete: false }
 const TURN = { turn: { host: HUB, id: ID, session: SESSION }, started_ms: 1, status: { state: "running" }, events: [], next: 0, revision: 1, asks: [] }
 

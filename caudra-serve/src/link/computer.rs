@@ -2,6 +2,8 @@
 mod guest;
 #[cfg(caudra_computers)]
 mod local;
+#[cfg(all(test, caudra_computers))]
+mod samples;
 #[cfg(caudra_computers)]
 mod sessions;
 #[cfg(caudra_computers)]
@@ -31,8 +33,8 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
 use caudra_link::transport::Frames;
 use caudra_link::{
-    Acceptor, CloseCode, ComputerInvitation, HubAuthenticator, Link, LinkError, LinkOptions,
-    NodeId, PublicIdentity, Result, Session,
+    Acceptor, COMPUTER_PROTOCOL_VERSION, CloseCode, ComputerInvitation, HubAuthenticator, Link,
+    LinkError, LinkOptions, NodeId, PublicIdentity, Result, Session,
 };
 #[cfg(caudra_computers)]
 use caudra_storage::computers::ComputerNode;
@@ -47,19 +49,7 @@ use super::{Pairing, Trust, blocking, hello, now_ms};
 
 const PAIR_LIMIT: Duration = Duration::from_secs(60);
 
-fn build() -> Result<String> {
-    let revision = option_env!("CAUDRA_BUILD_REVISION")
-        .filter(|revision| !revision.is_empty())
-        .ok_or(LinkError::Closed(CloseCode::VersionMismatch))?;
-    Ok(format!("{}+{revision}", crate::VERSION))
-}
-
-fn options(
-    session: &Session,
-    binding: &ComputerBinding,
-    kind: ProcessKind,
-    version: String,
-) -> Result<LinkOptions> {
+fn options(session: &Session, binding: &ComputerBinding, kind: ProcessKind) -> Result<LinkOptions> {
     let (hub, guest) = match kind {
         ProcessKind::Headless => (session.peer_identity(), session.local_identity()),
         ProcessKind::Server => (session.local_identity(), session.peer_identity()),
@@ -70,7 +60,7 @@ fn options(
     }
     let mut hello = hello(session.local_identity(), random_id()?, kind);
     hello.computer = Some(binding.clone());
-    hello.app_version = version;
+    hello.computer_protocol = Some(COMPUTER_PROTOCOL_VERSION);
     hello.native_version = None;
     hello.features = [COMPUTER_NODE_FEATURE.to_owned()].into();
     hello.required_features.clone_from(&hello.features);
@@ -174,11 +164,10 @@ impl ComputerLink {
     async fn serve<F: Future<Output = Result<()>>>(
         &self,
         session: Session,
-        version: String,
         ready: impl FnOnce(Link) -> F,
     ) -> Result<()> {
         let binding = self.permit.check(now_ms())?;
-        let options = options(&session, binding, ProcessKind::Server, version)?;
+        let options = options(&session, binding, ProcessKind::Server)?;
         tokio::select! {
             biased;
             () = self.permit.ended() => Err(LinkError::Closed(CloseCode::Revoked)),
@@ -294,18 +283,17 @@ mod tests {
 
     use super::sessions::ASK_SOCKET;
     use super::{
-        ComputerBinding, ComputerLink, PAIR_LIMIT, Pairing, Trust, drive, now_ms, options,
+        COMPUTER_PROTOCOL_VERSION, ComputerBinding, ComputerLink, PAIR_LIMIT, Pairing, Trust,
+        drive, now_ms, options,
     };
     use crate::link::registry::NodeRegistry;
     use crate::link::registry::computers::{ComputerConnection, WorkHost};
     use crate::test_server::private_dir;
 
-    const BUILD: &str = "test+revision";
-
     #[test_case(true; "revoke_during_connection")]
     #[test_case(false; "stop_during_connection")]
     #[tokio::test]
-    async fn private_link_requires_matching_build_and_boot_until_disconnect(revoke: bool) {
+    async fn private_link_requires_matching_protocol_and_boot_until_disconnect(revoke: bool) {
         let root = private_dir();
         let guest_home = private_dir();
         let pairing = Arc::new(Pairing {
@@ -343,8 +331,8 @@ mod tests {
         );
         let (guest, hub) = (guest.unwrap(), hub.unwrap());
         assert!(!registry.activate_computer(&binding, now_ms()).unwrap());
-        let node = options(&guest, &binding, ProcessKind::Headless, BUILD.into()).unwrap();
-        let server = options(&hub, &binding, ProcessKind::Server, BUILD.into()).unwrap();
+        let node = options(&guest, &binding, ProcessKind::Headless).unwrap();
+        let server = options(&hub, &binding, ProcessKind::Server).unwrap();
         for kind in [
             ChannelKind::Http,
             ChannelKind::Acp,
@@ -376,7 +364,8 @@ mod tests {
                     .is_err()
             );
         };
-        reject(|hello| hello.app_version.push('x'));
+        reject(|hello| hello.computer_protocol = Some(COMPUTER_PROTOCOL_VERSION + 1));
+        reject(|hello| hello.computer_protocol = None);
         reject(|hello| hello.computer = None);
         reject(|hello| hello.computer.as_mut().unwrap().boot += 1);
         reject(|hello| {
@@ -459,7 +448,7 @@ mod tests {
                         pending().await
                     }
                 }),
-                route.serve(hub, BUILD.into(), |link| async {
+                route.serve(hub, |link| async {
                     let via = WorkHost::Local(ComputerNode {
                         computer: binding.computer,
                         hub: host,
@@ -592,5 +581,17 @@ mod tests {
             }
         );
         assert!(node.is_err() && hub.is_err());
+    }
+}
+
+#[cfg(all(test, caudra_computers))]
+mod recorded {
+    use caudra_computer::microsandbox::node::NodeBootstrap;
+
+    use super::samples::assert_recorded;
+
+    #[test]
+    fn the_bootstrap_stays_as_recorded() {
+        assert_recorded::<NodeBootstrap>("NodeBootstrap");
     }
 }

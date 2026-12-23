@@ -672,3 +672,15 @@ pub(super) mod hub {
         }
     }
 }
+
+#[cfg(test)]
+mod recorded {
+    use super::{GuestFrame, HubFrame};
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn frames_stay_as_recorded() {
+        assert_recorded::<GuestFrame>("turn::GuestFrame");
+        assert_recorded::<HubFrame>("turn::HubFrame");
+    }
+}
