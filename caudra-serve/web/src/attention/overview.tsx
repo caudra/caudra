@@ -3,6 +3,7 @@ import type { Issue } from "@/attention/issues"
 import { HEALTH, reasonText } from "@/apps/text"
 import { nodeOf } from "@/lib/node"
 import { ATTENTION_LABELS } from "@/sessions/organization"
+import { loginEndText } from "@/provider-accounts/usage"
 import { machineLabel, useApp } from "@/store"
 import { TONES, useAttention } from "#web/attention/context"
 import { groupLabel, HEADINGS, NEEDS_YOU, PRIORITIES, remaining } from "#web/attention/model"
@@ -24,6 +25,10 @@ function details(issue: Issue) {
     case "session": return { title: <SessionTitle id={issue.id} />, action: BLOCKS[issue.block ?? ""] ?? ATTENTION_LABELS[issue.reason] }
     case "review": return { title: groupLabel(issue, issue.count), action: "Review" }
     case "app": return { title: issue.name, detail: issue.reason && reasonText(issue.reason).title, action: HEALTH[issue.health].label }
+    case "login": {
+      const { login } = issue
+      return { title: [login.providerName, login.account, login.machineLabel].filter(Boolean).join(" · "), detail: `${loginEndText(login)} · ${time(login.endsAt)}`, action: "Sign in again" }
+    }
     case "quota": {
       const risk = issue.risk
       const detail = [risk.window, risk.spent && "Below switch threshold", risk.resetsAt && `Resets ${time(risk.resetsAt)}`,

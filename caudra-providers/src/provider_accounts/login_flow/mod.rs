@@ -1101,6 +1101,7 @@ mod tests {
                     access: CANARY.into(),
                     refresh: CANARY.into(),
                     expires: 0,
+                    refresh_expires: None,
                     account_id: Some(CANARY.into()),
                 }),
                 identity: signed_in.clone(),

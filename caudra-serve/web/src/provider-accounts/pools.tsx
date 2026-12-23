@@ -38,7 +38,7 @@ import {
 } from "@/provider-accounts/pool"
 import { USE_ON_HUB } from "@/env/text"
 import { HUB_PROVIDERS, RENAME_PROVIDER_ACCOUNT, renameLabel } from "@/provider-accounts/rename"
-import { providerAccountName, providerAccountStates, LEND_ONLY, readingAge } from "@/provider-accounts/usage"
+import { providerAccountName, providerAccountStates, LEND_ONLY, loginEndDate, readingAge } from "@/provider-accounts/usage"
 import { strategyOperation } from "@/bulk/apply"
 import { APPLY_TO_OTHERS } from "@/bulk/words"
 import { useProviderAccountsEditor, type ProviderAccountsEditor } from "@/headless/use-provider-accounts-editor"
@@ -299,7 +299,7 @@ function ProviderAccountRow({ node, provider, providerAccount, thresholds, draft
         {draft.selection === pinOf(providerAccount) && <StatusPill size="sm" icon={PinIcon} label={PINNED} />}
         {providerAccount.kind === "api_key" && <Badge variant="outline" className="text-muted-foreground">Key</Badge>}
         {providerAccount.lend_only && <StatusPill size="sm" label={LEND_ONLY} data-testid="pool-lend-only" />}
-        <span className="ml-auto text-xs text-muted-foreground">{[providerAccount.plan, readingAge(providerAccount.reading_age_secs)].filter(Boolean).join(" · ")}</span>
+        <span className="ml-auto text-xs text-muted-foreground">{[providerAccount.plan, loginEndDate(providerAccount), readingAge(providerAccount.reading_age_secs)].filter(Boolean).join(" · ")}</span>
         {rename && (
           <Button type="button" size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={renameLabel(name)} title={RENAME_PROVIDER_ACCOUNT} onClick={rename} data-testid="rename-provider-account" data-name={providerAccount.name}>
             <PencilIcon />

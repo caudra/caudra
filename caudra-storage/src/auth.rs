@@ -111,6 +111,10 @@ pub struct OAuthTokens {
     pub access: String,
     pub refresh: String,
     pub expires: u64,
+    /// Unix milliseconds after which `refresh` renews nothing and only a new
+    /// sign-in helps, when the provider said so or refused it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_expires: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }
@@ -122,6 +126,7 @@ impl fmt::Debug for OAuthTokens {
             .field(ACCESS_FIELD, &REDACTED)
             .field(REFRESH_FIELD, &REDACTED)
             .field(EXPIRES_FIELD, &self.expires)
+            .field("refresh_expires", &self.refresh_expires)
             .field("account_id", &self.account_id.as_ref().map(|_| REDACTED))
             .finish()
     }
@@ -134,6 +139,17 @@ impl OAuthTokens {
 
     pub fn is_hard_expired(&self) -> bool {
         now_millis() >= self.expires
+    }
+
+    /// The access token may still work for a while.
+    pub fn refresh_ended(&self) -> bool {
+        self.refresh_expires.is_some_and(|end| now_millis() >= end)
+    }
+
+    /// Unix milliseconds at which the login stops working: the last access
+    /// token may outlive the refresh token.
+    pub fn login_ends_at(&self) -> Option<u64> {
+        self.refresh_expires.map(|end| end.max(self.expires))
     }
 }
 
@@ -558,6 +574,7 @@ mod tests {
             access: "access_tok".into(),
             refresh: "refresh_tok".into(),
             expires: 9_999_999_999,
+            refresh_expires: None,
             account_id: None,
         }
     }
@@ -610,6 +627,7 @@ mod tests {
             access: "a".into(),
             refresh: "r".into(),
             expires,
+            refresh_expires: None,
             account_id: None,
         };
         assert_eq!(tokens.is_expired(), expected);
@@ -702,6 +720,7 @@ mod tests {
             access: ACCESS.into(),
             refresh: REFRESH.into(),
             expires: 0,
+            refresh_expires: None,
             account_id: Some(ACCOUNT.into()),
         };
         let key = ProviderCredentials {
@@ -810,6 +829,7 @@ mod tests {
                 access: "acc".into(),
                 refresh: "ref".into(),
                 expires: 9999999999,
+                refresh_expires: None,
                 account_id: None,
             }),
             ..test_mcp_data()

@@ -48,6 +48,12 @@ These rules decide whether a login adds an account and what it is called:
 
 Caudra renews the OAuth token of every signed-in subscription in the background, including the ones not serving requests.
 
+- Anthropic ends a Claude sign-in about four weeks after you sign in, however often Caudra renews its token. Only a new sign-in starts another four weeks.
+- From three days before the end, `caudra auth status`, `/providers`, a message when the terminal UI starts, and `Needs you` in the web UI ask you to sign in again. The account's page in the web UI shows the date.
+- To sign in again, run `caudra auth login anthropic --name <name>` with the account's name, or use `/login`. You do not have to wait for the old sign-in to end.
+- Once a provider refuses to renew a sign-in, Caudra stops asking it and shows the account as ended or signed out. The other accounts keep working.
+- OpenAI and xAI do not announce an end date, so their accounts show no warning in advance.
+- For an account a hub lends, the warning appears on the hub.
 - Each sign-in is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you.
 - Sign-ins from before Caudra supported names become the provider's `default` account.
 - Secrets for MCP, decision endpoints, [embedding endpoints](/docs/providers/#embedding-endpoints), and [image backends](/docs/providers/#image-endpoints) stay where they are.

@@ -218,6 +218,7 @@ mod tests {
                 access: access.into(),
                 refresh: access.into(),
                 expires: u64::MAX,
+                refresh_expires: None,
                 account_id: None,
             }),
             identity,

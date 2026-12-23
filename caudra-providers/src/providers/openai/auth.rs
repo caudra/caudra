@@ -15,7 +15,7 @@ use crate::provider_accounts::login_flow::{
     SystemClock, expiry, poll_device,
 };
 use crate::provider_accounts::{LoginCredential, ProviderAccountSecret};
-use crate::providers::oauth::{ProviderAccountStore, RefreshReason, jwt_claims};
+use crate::providers::oauth::{ProviderAccountStore, RefreshReason, TokenError, jwt_claims};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -230,24 +230,37 @@ fn into_oauth_tokens(
         access: resp.access_token,
         refresh,
         expires,
+        refresh_expires: None,
         account_id,
     })
 }
 
-pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentError> {
+pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, TokenError> {
     if tokens.refresh.is_empty() {
-        return Err(AgentError::api(
-            401,
-            "OpenAI credentials do not include a refresh token",
-        ));
+        return Err(
+            AgentError::api(401, "OpenAI credentials do not include a refresh token").into(),
+        );
     }
     let expired = tokens.is_expired();
     debug!(expired, "refreshing OpenAI OAuth tokens");
 
+    let (status, body_text) = send_refresh(&tokens.refresh)?;
+    if status != 200 {
+        return Err(TokenError::refused(
+            status,
+            &body_text,
+            format!("OpenAI token refresh failed ({status}): {body_text}"),
+        ));
+    }
+    let token_resp: TokenResponse = serde_json::from_str(&body_text).map_err(AgentError::from)?;
+    Ok(into_oauth_tokens(token_resp, Some(tokens))?)
+}
+
+fn send_refresh(refresh: &str) -> Result<(u16, String), AgentError> {
     let client = http_client(TOKEN_EXCHANGE_TIMEOUT)?;
     let form_body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
-        urlenc(&tokens.refresh),
+        urlenc(refresh),
         urlenc(CLIENT_ID),
     );
 
@@ -260,34 +273,13 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
     let mut resp = client.send_blocking(request)?;
 
     let status = resp.status().as_u16();
-    if status != 200 {
-        let body_text =
-            io::read_to_string(resp.body_mut()).unwrap_or_else(|_| "unknown error".into());
-        return Err(AgentError::api(
-            oauth_error_status(status, &body_text),
-            format!("OpenAI token refresh failed ({status}): {body_text}"),
-        ));
-    }
-
-    let body_text = io::read_to_string(resp.body_mut())?;
-    let token_resp: TokenResponse = serde_json::from_str(&body_text)?;
-    into_oauth_tokens(token_resp, Some(tokens))
-}
-
-fn oauth_error_code(body: &str) -> Option<String> {
-    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
-    parsed
-        .get("error")
-        .and_then(|error| error.as_str().or_else(|| error.get("type")?.as_str()))
-        .map(ToOwned::to_owned)
-}
-
-fn oauth_error_status(status: u16, body: &str) -> u16 {
-    if oauth_error_code(body).as_deref() == Some("invalid_grant") {
-        401
+    let body = io::read_to_string(resp.body_mut());
+    let body_text = if status == 200 {
+        body?
     } else {
-        status
-    }
+        body.unwrap_or_else(|_| "unknown error".into())
+    };
+    Ok((status, body_text))
 }
 
 pub(crate) fn refresh_from_storage(
@@ -415,6 +407,7 @@ mod tests {
             access: "old-access".into(),
             refresh: "old-refresh".into(),
             expires: 0,
+            refresh_expires: None,
             account_id: Some("account".into()),
         };
         let refreshed = into_oauth_tokens(
@@ -430,17 +423,6 @@ mod tests {
 
         assert_eq!(refreshed.refresh, "old-refresh");
         assert_eq!(refreshed.account_id.as_deref(), Some("account"));
-    }
-
-    #[test]
-    fn invalid_grant_is_an_authentication_error() {
-        assert_eq!(
-            oauth_error_status(
-                400,
-                r#"{"error":"invalid_grant","error_description":"invalid refresh"}"#,
-            ),
-            401
-        );
     }
 
     #[test]

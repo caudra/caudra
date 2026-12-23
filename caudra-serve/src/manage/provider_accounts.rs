@@ -28,8 +28,8 @@ use caudra_config::providers::{
 use caudra_config::settings::Applies;
 use caudra_providers::provider::provider_display_name;
 use caudra_providers::provider_accounts::{
-    EditableProviderAccounts, NextUp, PoolChange, PoolChangeError, PoolChanged, PoolStatus,
-    ProviderAccountKind, ProviderAccountStatus, ProviderAccountTier, QuotaWindow,
+    EditableProviderAccounts, LoginEnd, NextUp, PoolChange, PoolChangeError, PoolChanged,
+    PoolStatus, ProviderAccountKind, ProviderAccountStatus, ProviderAccountTier, QuotaWindow,
     ResolvedProviderAccount, change_pool, change_provider_order, editable_provider_accounts,
     fetch_provider_account_usage, fetch_quota, listed_providers, orderable, pinnable, pool_status,
     rename_provider_account, report_reading_to_hub, takes_fallback, takes_lend_only,
@@ -468,6 +468,10 @@ pub(crate) struct ProviderAccount {
     /// Saved by `caudra auth login`, so a write may make it lend only.
     pub takes_lend_only: bool,
     pub plan: Option<String>,
+    /// When its login stops working, which only a new sign-in moves. `state`
+    /// is `signed_out` once it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_ends_at: Option<Timestamp>,
     /// Percent left in the tightest window that counts, when one is known.
     pub left_percent: Option<u8>,
     pub windows: Vec<Window>,
@@ -1046,6 +1050,9 @@ fn listed(
     let state = match (provider_account.kind, kind, provider_account.tier) {
         (ProviderAccountKind::HubUnreachable, ..) => ProviderAccountState::HubUnreachable,
         (_, Kind::SignedOut, _) => ProviderAccountState::SignedOut,
+        _ if provider_account.login_end(now_ms) == Some(LoginEnd::Ended) => {
+            ProviderAccountState::SignedOut
+        }
         (.., ProviderAccountTier::Healthy) => ProviderAccountState::Healthy,
         (.., ProviderAccountTier::Low) => ProviderAccountState::Low,
         (.., ProviderAccountTier::Spent) => ProviderAccountState::Spent,
@@ -1066,6 +1073,7 @@ fn listed(
         lend_only: provider_account.lend_only,
         takes_lend_only: takes_lend_only(provider_account),
         plan: provider_account.identity.plan.clone(),
+        login_ends_at: provider_account.login_ends_at.and_then(timestamp),
         left_percent: provider_account.left_percent,
         windows: provider_account
             .windows
@@ -1375,6 +1383,7 @@ mod tests {
                 organization: None,
                 plan: Some(PLAN.to_owned()),
             },
+            login_ends_at: None,
             masked_key: (kind != ProviderAccountKind::Subscription).then(|| MASKED_KEY.to_owned()),
             env_var: (kind == ProviderAccountKind::EnvKey).then(|| ENV_VAR.to_owned()),
             windows: Vec::new(),
@@ -1868,6 +1877,7 @@ mod tests {
                 lend_only: false,
                 takes_lend_only: true,
                 plan: Some(PLAN.to_owned()),
+                login_ends_at: None,
                 left_percent: Some(LEFT_PERCENT),
                 windows: vec![
                     Window {
@@ -1912,6 +1922,22 @@ mod tests {
                 listed.reading_age_secs
             ),
             (expected_kind, expected_state, None, None)
+        );
+    }
+
+    #[test_case(NOW_MS + HOUR_MS, ProviderAccountState::Healthy ; "soon")]
+    #[test_case(NOW_MS, ProviderAccountState::SignedOut ; "ended")]
+    fn a_login_that_ends_says_when(login_ends_at: u64, expected: ProviderAccountState) {
+        let status = ProviderAccountStatus {
+            login_ends_at: Some(login_ends_at),
+            ..reading()
+        };
+
+        let listed = listed(&status, None, NOW_MS);
+
+        assert_eq!(
+            (listed.kind, listed.state, listed.login_ends_at),
+            (Kind::Subscription, expected, timestamp(login_ends_at))
         );
     }
 

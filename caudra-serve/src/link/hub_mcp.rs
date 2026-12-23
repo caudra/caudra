@@ -902,6 +902,7 @@ mod tests {
                 access: ACCESS.to_owned(),
                 refresh: refresh.to_owned(),
                 expires,
+                refresh_expires: None,
                 account_id: None,
             }),
             client_id: CLIENT_ID.to_owned(),
