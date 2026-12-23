@@ -115,7 +115,7 @@ caudra computer sessions dev ses_01jcz6vq8hf3t9xw2y5kbn4m7a
 caudra computer sessions --node web-2 dev --json
 ```
 
-The first form lists the sessions, and the second prints one. For a computer you removed, pass its ID instead of its name. In the terminal UI, `/computers` opens the same copies.
+The first form lists the sessions, and the second prints one. For a computer you removed, or one whose machine is offline, pass its ID instead of its name. The web UI lists the computers of an offline machine only until you reload the page, so read their copies here after that. In the terminal UI, `/computers` opens the same copies.
 
 In `/computers`, `Enter` opens a session and `Esc` goes back. `n` and `p` move between messages, `y` copies the transcript, and `Ctrl+R` reads the copies again.
 
