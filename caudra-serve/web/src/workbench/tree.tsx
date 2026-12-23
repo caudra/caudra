@@ -8,17 +8,18 @@ import { toast } from "sonner"
 
 import { isSidecar, originalPath } from "@/annotate/sidecar"
 import { worktreeKey } from "@/center/model"
+import { endDrag, startFilesDrag } from "#web/center/dnd"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
 import { ContextMenuContent } from "#web/components/ui/context-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
+import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { useStableHandlers } from "#web/hooks/use-stable-handlers"
 import { errorMessage } from "@/lib/error-message"
 import { HOLD_FOR_MENU } from "#web/lib/long-press"
 import { shared } from "@/lib/share"
-import { undoToast } from "#web/lib/toast"
 import { within } from "@/lib/paths"
 import { nodeOf } from "@/lib/node"
 import { fileMentions } from "@/sessions/send-to"
@@ -34,6 +35,7 @@ import type { HostedWorkbench } from "./editors"
 import { useNotesFilesShown } from "./files-view-setting"
 import { useFolders } from "./listings"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
+import { planMoves } from "@/workbench/moves"
 import { useOpenInTab } from "./open"
 import { NO_SELECTION, pick, pickOf, type Pick, type Selection } from "./selection"
 import { placeOf, useUploads } from "./uploads/flow"
@@ -42,6 +44,7 @@ import { TREE_ROW, useFileDrop } from "./uploads/use-drop"
 import type { Status } from "./source-control/model"
 import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, Section, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
 import { PinnedFolder, StickyBand, STICKY_ROW, useStickyRows } from "./sticky-band"
+import { useMoves } from "./use-moves"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { useVirtualRows } from "./virtual-rows"
 import { copy, counted } from "#web/lib/clipboard"
@@ -63,6 +66,11 @@ const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
 /** Keeps a press in a row's dropdown from reaching the row, whose own menu opens on a right click or a held finger. */
 const stop = (event: SyntheticEvent) => event.stopPropagation()
 
+const noMenu = (event: SyntheticEvent) => {
+  event.stopPropagation()
+  event.preventDefault()
+}
+
 /** Runs `change`, then `settle`, whether `change` went through or not. Outside
  * the component, as the React Compiler leaves one with a `finally` as written. */
 async function settling(change: () => Promise<void>, settle: () => Promise<void>) {
@@ -83,14 +91,16 @@ function AddFiles({ kind, worktree, paths }: { kind: MenuKind; worktree: HostedW
 /** A file tree drawn as a collapsible part of a panel, its actions in its header. */
 export type TreeSection = { title: string; open: boolean; toggle: () => void }
 
-/** A file to show: `center` for an explicit reveal, `auto` to follow the shown tab with the least scrolling. */
-type Reveal = { path: string; align: "center" | "auto" }
+/** A file to show: `center` for an explicit reveal, `auto` to follow the shown tab with the least scrolling.
+ * `picked` are the entries it selects, the file alone when unset. */
+type Reveal = { path: string; align: "center" | "auto"; picked?: string[] }
 type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: boolean; order?: TreeOrder; section?: TreeSection; header?: (add: ReactNode, options: ReactNode) => ReactNode; readOnly?: boolean }
 
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
  * A reveal request, or a change of `current`, expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
  * A `readOnly` tree offers nothing that creates, uploads, moves or deletes a file. */
-export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, header, readOnly = false }: FileTreeProps) {
+export function FileTree({ hosted, current, shown, order, section, header, readOnly = false }: FileTreeProps) {
+  const { worktree, client, workbench } = hosted
   const { listings, expanded, setExpanded, loadChildren, settle, refresh } = workbench
   const children = useFolders(listings)
   const openInTab = useOpenInTab()
@@ -114,6 +124,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const { virtualizer, shown: virtualItems, height } = useVirtualRows(scroll, keys, rowHeight, OVERSCAN)
   useEffect(() => virtualizer.measure(), [virtualizer, rowHeight])
   const sticky = useStickyRows({ scroll, depths, rowHeight })
+  const coarse = useCoarsePointer()
   const [active, setActive] = useState<string | null>(null)
   const [selection, setSelection] = useState<Selection>(NO_SELECTION)
   const select = (path: string, how: Pick) => setSelection(previous => pick(previous, keys, path, how))
@@ -130,13 +141,17 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   })
   useEffect(() => { if (current !== null) reveal({ path: current, align: "auto" }) }, [current])
   useEffect(() => { if (request) reveal({ path: request.path, align: "center" }) }, [request?.nonce])
+  const [landed, setLanded] = useState<string[] | null>(null)
+  useEffect(() => { if (landed) reveal({ path: landed[0]!, align: "auto", picked: landed }) }, [landed])
   useEffect(() => {
     const target = revealing.current
     if (target === null || !shown) return
-    const index = rows.findIndex(row => row.path === target.path)
+    const index = rows.findIndex(row => row.parents.includes(target.path))
     if (index >= 0) {
-      if (active !== target.path) setActive(target.path)
-      if (pick(selection, keys, target.path, "only") !== selection) select(target.path, "only")
+      const { path } = rows[index]!
+      if (active !== path) setActive(path)
+      if (target.picked) setSelection({ paths: new Set(rows.flatMap(row => row.parents.some(parent => target.picked!.includes(parent)) ? [row.path] : [])), anchor: path })
+      else if (pick(selection, keys, path, "only") !== selection) select(path, "only")
       if (target.align === "auto") sticky.reveal(index)
       else virtualizer.scrollToIndex(index, { align: target.align })
       revealing.current = null
@@ -171,13 +186,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     await settle(new Set([path]))
     if (!directory) open(path, true)
   } })
-  const rename = (from: string) => setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {
-    await client.rename(from, to)
-    closeTabs(from)
-    const moved = new Set([from, to])
-    await settle(moved)
-    undoToast("Renamed", () => { void client.rename(to, from).then(() => settle(moved)).catch(error => toast.error(error.message)) })
-  } })
+  const moves = useMoves(hosted, setLanded)
+  const rename = (row: TreeRow) => setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: row.path, action: "Rename", run: to => moves.rename(row, to) })
   /** Deletes `targets` deepest first, so no picked entry is already gone with its folder by its turn.
    * A file's notes go with it, so a notes file picked beside its file is left to it. */
   const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Deleting a folder deletes everything in it.`, action: "Delete", destructive: true, run: () => settling(async () => {
@@ -196,10 +206,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     client, settle, place: placeOf(worktree.root),
     reveal: path => openInTab.revealFolder(worktreeRefOf(worktree), path),
   })
-  const dropping = useFileDrop(
-    (folder, transfer) => { void fromDrop(folder, transfer).then(set => uploads.upload(folder, set)) },
-    path => { const row = rows.find(row => row.path === path); if (row && !row.expanded) toggle(row) },
-  )
+  const dropping = useFileDrop({
+    upload: (folder, transfer) => { void fromDrop(folder, transfer).then(set => uploads.upload(folder, set)) },
+    takes: ({ worktree: source, entries }, folder, copies) => worktreeKey(source) === keyOf(worktree) && planMoves(entries, folder, copies).length > 0,
+    move: ({ entries }, folder, copies) => { void moves.transfer(entries, folder, copies) },
+    expand: path => { const row = rows.find(row => row.path === path); if (row && !row.expanded) toggle(row) },
+  })
   const compareTarget = (path: string, kind: CompareItem["kind"]): CompareItem => ({ worktree: worktreeRefOf(worktree), path, kind })
   /** Two picked rows of one kind as Compare Selected takes them, the one picked first as the old side. */
   const comparedPair = (targets: TreeRow[]): [CompareItem, CompareItem] | null => {
@@ -264,7 +276,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         {!readOnly && <Separator />}
       </>}
       {!readOnly && <>
-        <Item disabled={drafts} onSelect={() => rename(row.path)}><PencilIcon />Rename…</Item>
+        <Item disabled={drafts} onSelect={() => rename(row)}><PencilIcon />Rename…</Item>
         <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}><Trash2Icon />Delete…</Item>
       </>}
       {drafts && <Note inset className={MENU_NOTE}>{UNSAVED}</Note>}
@@ -294,6 +306,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       else remove(targets)
     },
     toggle,
+    drag: (row, transfer) => startFilesDrag(transfer, { worktree: worktreeRefOf(worktree), root: worktree.root, entries: targetsOf(row).map(({ path, kind }) => ({ path, kind })) }),
     setMenu,
     menuItems,
   })
@@ -320,6 +333,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
           const row = rows[index]!
           const status = decoration.get(row.path)
           return <PinnedFolder path={row.path} label={row.label} depth={row.depth} start={TREE_START} data-folder data-drop={dropShown(dropping.target, row.path)}
+            draggable={!coarse} onDragStart={event => actions.drag(row, event.dataTransfer)} onDragEnd={endDrag}
             className={cn(selection.paths.has(row.path) && "bg-primary/10", DROP_SHOWN)} trailing={status && <StatusLetter status={status} />}
             menu={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}
             onReveal={() => revealPinned(index, slot)} onFold={() => { toggle(row); revealPinned(index, slot) }} />
@@ -331,7 +345,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
           const row = rows[item.index]!
           return <FileRow key={row.path} row={row} index={item.index} top={item.start} height={rowHeight} status={decoration.get(row.path)}
             tabbable={item.index === activeIndex} current={row.path === current} selected={selection.paths.has(row.path)} menuOpen={menu === row.path} actions={actions}
-            drop={dropShown(dropping.target, row.path)} />
+            draggable={!coarse} drop={dropShown(dropping.target, row.path)} />
         })}
       </div>
       {Object.values(children).some(tree => tree.truncated) && <p className="wb-empty">Some folders have more than 10,000 entries. Use quick open to find a file.</p>}
@@ -339,6 +353,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     </LazyContextMenu>
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
     {uploads.parts}
+    {moves.parts}
   </>
   if (section) return <Section {...section} className="flex-1" actions={<>
     {newEntry}
@@ -363,6 +378,8 @@ type RowActions = {
   /** Asks to delete the row, or every picked row when it is one of them. */
   remove: (row: TreeRow) => void
   toggle: (row: TreeRow) => void
+  /** Drags the row, or every picked row when it is one of them. */
+  drag: (row: TreeRow, transfer: DataTransfer) => void
   setMenu: (path: string | null) => void
   menuItems: (row: TreeRow, kind: MenuKind) => ReactNode
 }
@@ -378,6 +395,7 @@ type FileRowProps = {
   selected: boolean
   menuOpen: boolean
   actions: RowActions
+  draggable: boolean
   /** Whether files held over the tree would land in this folder, or in a folder above it. */
   drop: "target" | "inside" | undefined
 }
@@ -387,10 +405,11 @@ const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(afte
   .every(key => key === "row" ? shared(before.row, after.row) === before.row : Object.is(before[key], after[key]))
 
 /** A file or folder of the tree. Its menus mount only once one opens, so a tree in view costs no Radix menus. */
-const FileRow = memo(function FileRow({ row, index, top, height, status, tabbable, current, selected, menuOpen, actions, drop }: FileRowProps) {
-  const { choose, keep, focusRow, rowCount, selectAll, narrow, remove, toggle, setMenu } = actions
+const FileRow = memo(function FileRow({ row, index, top, height, status, tabbable, current, selected, menuOpen, actions, draggable, drop }: FileRowProps) {
+  const { choose, keep, focusRow, rowCount, selectAll, narrow, remove, toggle, drag, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
     <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-ignored={row.ignored || undefined} data-drop={drop}
+      draggable={draggable} onDragStart={event => drag(row, event.dataTransfer)} onDragEnd={endDrag}
       className={cn(ROW, "absolute left-0 w-full", selected ? "bg-primary/10" : current && "bg-accent/50", DROP_SHOWN)} style={{ top, height }}>
       <Indent depth={row.depth} start={TREE_START} />
       <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
@@ -440,7 +459,7 @@ function RowMenu({ label, open, setOpen, children }: { label: string; open: bool
     onKeyDown={event => { if (OPENING_KEYS.has(event.key)) { event.preventDefault(); setOpen(true) } }}>{icon}</Action>
   return <DropdownMenu open={open} onOpenChange={setOpen}>
     <DropdownMenuTrigger asChild><Action label={label} tabIndex={-1}>{icon}</Action></DropdownMenuTrigger>
-    <DropdownMenuContent align="end" className="w-52" onContextMenu={stop} onPointerDown={stop}>{children}</DropdownMenuContent>
+    <DropdownMenuContent align="end" className="w-52" onContextMenu={noMenu} onPointerDown={stop}>{children}</DropdownMenuContent>
   </DropdownMenu>
 }
 

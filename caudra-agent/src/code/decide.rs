@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use super::args::bind;
 use super::gateway::{DECISIONS_ROW, Permission};
 use super::module::{
-    CallFailure, CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    CallFailure, CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared, Reach,
 };
 use super::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER};
 use super::output::CodeCall;
@@ -38,6 +38,7 @@ Examples: `await decisions.decide({ body: b }, [{ type: \"score\", name: \"sever
 pub static DOC: ModuleDoc = ModuleDoc {
     cues: &[],
     namespace: DECISIONS_MODULE,
+    reach: Reach::Local,
     summary: "`decisions`: the session's decision engine, when one is set up; judge, classify, score or rerank what a snippet gathered",
     page: GUIDANCE,
     members: &[

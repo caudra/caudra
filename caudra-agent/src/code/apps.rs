@@ -38,6 +38,7 @@ use super::gateway::Permission;
 use super::js::GONE;
 use super::module::{
     CallFailure, CallRun, Declaration, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    Reach,
 };
 use super::names::{APPS_MODULE, is_reserved};
 use super::output::CodeCall;
@@ -154,6 +155,9 @@ const INPUT: Param = Param::positional(
 pub static DOC: ModuleDoc = ModuleDoc {
     cues: &["app", "apps", "publish"],
     namespace: APPS_MODULE,
+    reach: Reach::External {
+        exempt: &[VALIDATE, TEST, OPEN],
+    },
     summary: "`apps`: TypeScript tools with durable state that you write and publish, each app a namespace; drafts, tests, publish, run logs",
     page: "apps: published bundles of TypeScript tools with durable state. Each installed app is a namespace whose tools take one input object: `await standup.add_note({ text: \"ship it\" })`. Load the `caudra-app-dev` skill before writing or changing an app.\n\
 A draft is a directory holding `app.ts` and optional `tests/*.json`. Check it with `validate` and `test`, then `publish` it. Publishing binds each role in `meta.uses.connections` to one of the user's connections, and `bind` changes a binding. Each tool call asks permission as `app:<app>.<tool>`. A `read_only` tool may run in plan mode. A run calls each app at the revision it started with, and refuses the call once the app was published again.\n\

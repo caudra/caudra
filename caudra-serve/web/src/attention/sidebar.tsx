@@ -1,10 +1,10 @@
-import { ChevronDownIcon, ChevronRightIcon, CircleAlertIcon, MessagesSquareIcon, GaugeIcon, InboxIcon, BlocksIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronRightIcon, CircleAlertIcon, KeyRoundIcon, MessagesSquareIcon, GaugeIcon, InboxIcon, BlocksIcon } from "lucide-react"
 import { useId, useLayoutEffect, useRef, useState } from "react"
 import { TONES, useAttention, visitGroup } from "#web/attention/context"
 import { countText, NEEDS_YOU } from "#web/attention/model"
 
 const GROUP_LIMIT = 3
-const ICONS = { session: MessagesSquareIcon, quota: GaugeIcon, review: InboxIcon, app: BlocksIcon }
+const ICONS = { session: MessagesSquareIcon, quota: GaugeIcon, login: KeyRoundIcon, review: InboxIcon, app: BlocksIcon }
 const TARGET = "flex min-h-7 items-center gap-2 rounded-md px-2 text-left hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
 
 export function OverviewButton() {

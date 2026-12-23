@@ -25,7 +25,7 @@ No API key or provider sign-in enters the computer.
 Turning on Caudra installs it in a private disk of the computer. It spends nothing and allows no model.
 
 1. Open the computer from the **Computers** page and choose the **Sessions** tab.
-2. If the machine has no matching build, choose **Download**. Caudra gets the Linux archive of its own version from its GitHub release and checks it. To avoid the download, [stage an archive](#stage-a-build-without-a-download) instead.
+2. If the machine has no build for its computers yet, choose **Download**. Caudra gets the Linux archive of its own version from its GitHub release and checks it. To avoid the download, [stage an archive](#stage-a-build-without-a-download) instead.
 3. Choose **Turn on**. A running computer stops, and starts again with Caudra installed. Programs running in it end, and files in `/home` stay.
 4. [Allow models](#allow-models-and-set-limits).
 
@@ -69,7 +69,7 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 
 1. Write the prompt.
 2. Enter a folder inside `~/workspace` of the computer, or leave the field empty for the workspace itself. Caudra creates `~/workspace` when it is missing. It refuses a folder outside it, and a path that contains a symbolic link.
-3. Choose the model and the tools.
+3. Choose the model, the tools, and any [MCP servers](#use-mcp-servers-in-a-computer).
 4. Choose [where the transcript is kept](#where-transcripts-are-kept), then choose **Start**.
 
 | Tools | What the agent may do |
@@ -85,11 +85,31 @@ A computer does not [stop for being idle](/docs/computers/#idle-computers) while
 
 Sessions in computers have these limits:
 
-- No subagents, MCP servers, plugins, memory, web tools, or images.
+- No subagents, plugins, memory, web tools, or images.
 - `AGENTS.md` files and skills in the project are not loaded. Name the file in your prompt if the agent should read it.
 - A turn ends after 64 steps.
 - One computer answers in up to four sessions at once.
 - A session continues only in the computer it ran in.
+
+## Use MCP servers in a computer
+
+A session can use the [MCP servers](/docs/mcp/) set up in its computer. **MCP servers** in the form for a new session, and beside the prompt of an open one, lists them. None is picked at first. Your pick stays for the session's next prompts until you reload the page or close the app. The list is hidden when the computer has no servers.
+
+> [!WARNING]
+> A picked server runs without asking, in `Read only` sessions too. It can change files and run programs in the computer. Your choice under **Tools** covers only the agent's own file and command tools.
+
+`desktop-kali` comes with [`rea`](/docs/computers/#reverse-engineer-with-rea). To add your own, edit `~/.config/caudra/mcp.toml` in the computer:
+
+```toml
+[mcp.notes]
+command = ["/usr/local/bin/notes-server", "--stdio"]
+```
+
+- Write the full path of the command. Servers find other programs only in `/usr/bin` and `/bin`.
+- Only servers that Caudra starts with a `command` are offered. Servers with a `url`, disabled servers, and a project's own MCP file are left out.
+- You can pick up to 16 servers. A server that fails to start does not stop the turn, and the agent sees the reason. The next prompt starts it again.
+- A server keeps running between prompts, so it can keep a file open. It stops after 10 minutes without a turn, or when you change which servers are picked.
+- A turn that a program [asks for inside the computer](#ask-from-inside-the-computer) gets no MCP servers.
 
 ## Where transcripts are kept
 
@@ -144,11 +164,11 @@ The command prints the answer as it arrives and exits with 1 when the turn did n
 
 ## Update Caudra in a computer
 
-Caudra in a computer must be the same build as the hub. After you update the hub, the **Sessions** tab says that the computer has another build.
+Caudra in a computer must have the same version as Caudra on the computer's machine and speak the hub's computer protocol. After you update the machine, add the new Linux build with **Download** or [from a shell](#stage-a-build-without-a-download). The **Sessions** tab then says that a newer build is ready. The image the computer was made from does not matter, because Caudra is on a disk of its own.
 
 - **Update Caudra** on the tab installs the new build. In a running computer only Caudra restarts, and your programs keep running. In a stopped computer the build is installed at its next start.
 - [Updating computers](/docs/computers/#update-computers) in the web UI or with `caudra computer update` does this for each computer after its packages, under **Caudra in computers**. It skips a computer whose session is answering. The agent's `computer.update` upgrades packages only.
-- Update a linked machine's Caudra before the computers on it, because the machine and the hub need the same build too.
+- Update a linked machine's Caudra before the computers on it. The machine and the hub may have different versions as long as both speak the same computer protocol. Otherwise the tab asks you to update the machine.
 - `The last restart of Caudra in this computer was never confirmed` means that the machine lost track of a restart. **Update Caudra** installs the build again.
 
 ### Stage a build without a download
@@ -162,7 +182,7 @@ caudra computer update --stage-node ARCHIVE --sha256 DIGEST
 
 `--download-node` gets the archive from the GitHub release of the Caudra you run. `--stage-node` takes an archive you copied there, so the machine needs no internet access. Use the Linux musl archive for the machine's processor, which on Apple Silicon is the Linux ARM64 one. Take the digest from the release's `sha256sums.txt` or from your own build system, never from beside a copy you do not trust.
 
-Caudra checks the archive's version, source revision, and link protocol. Staging starts no computer and allows no model. A Caudra built without a source revision refuses both commands.
+Caudra checks that the archive has its own version, link protocol, and computer protocol, and that it holds a static binary for the machine's processor and its licenses. Staging starts no computer and allows no model.
 
 ### Install a staged build from a shell
 

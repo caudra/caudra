@@ -144,7 +144,16 @@ ACP permission requests use the same warnings. A prediction cannot establish whe
 
 ### Content screening
 
-With an active [decision endpoint](/docs/providers/#decision-endpoints), `content_screening` checks web, MCP, and `code` results for instructions aimed at the agent. This includes text beyond the preview and [messages from other sessions](/docs/permissions/#screening-received-messages).
+With an active [decision endpoint](/docs/providers/#decision-endpoints), `content_screening` checks web and MCP results for instructions aimed at the agent. This includes text beyond the preview and [messages from other sessions](/docs/permissions/#screening-received-messages).
+
+It checks the result of a `code` snippet when text from outside could have reached the snippet. That is the case when any of these is true:
+
+- The snippet called an MCP server, the browser, a computer, an integration, or an app. A few calls do not count because neither their answers nor their errors hold outside text, such as `computer.list`, `computer.stop`, and `integrations.list`.
+- The snippet read the `help()` page of an MCP server or an app.
+- The snippet loaded a stored value that such a snippet saved.
+- Caudra resumed the snippet after a crash. A withheld result of a resumed run appears on no card, so you cannot read it either.
+
+Other `code` results are not checked. A snippet that reads a PDF, an Office file, or the session history gives the model that text unscreened, as `file_read` does.
 
 Each chunk of text costs one engine request. A chunk is flagged when both its injection signal and its agent-addressed signal reach their thresholds. Screening can miss attacks.
 

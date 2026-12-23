@@ -7,7 +7,6 @@ import type { PillTone } from "@/lib/state-tone"
 
 const MICROS = 1_000_000
 const HEX = 16
-const SHORT_REVISION = 12
 /** Suggested limits, which the owner can change before saving. */
 const TURN_COST = 2 * MICROS
 const DAILY_COST = 10 * MICROS
@@ -39,7 +38,7 @@ export const RESTART_COMPUTER = "Restart computer"
 export const START_COMPUTER = "Start computer"
 export const UPDATE_NODE = "Update Caudra"
 export const UPDATING_NODE = "Updating…"
-export const NODE_OUTDATED = "This computer has another build of Caudra than this hub. Update it before you start a session."
+export const NODE_OUTDATED = "A newer build of Caudra is ready for this computer."
 export const NODE_UPDATE_RUNNING = "Only Caudra restarts. The computer and its programs keep running."
 export const NODE_UPDATE_STOPPED = "The new build is installed when the computer next starts."
 export const NODE_REPAIR = "The last restart of Caudra in this computer was never confirmed. Update it to install it again."
@@ -92,6 +91,8 @@ export const READ_ONLY = "Read only"
 export const READ_ONLY_DETAIL = "Caudra can read and search files, but not change them or run commands."
 export const ASK_FIRST = "Ask first"
 export const ASK_FIRST_DETAIL = "Caudra asks you here before it changes a file or runs a command."
+export const MCP_SERVERS = "MCP servers"
+export const MCP_SERVERS_DETAIL = "Caudra can use these without asking. They can change files and run programs in the computer, even in a Read only session."
 export const NO_SESSIONS = "No sessions in this computer yet."
 export const KEPT_INSIDE_NOTE = "Sessions kept only inside the computer are not listed."
 export const ANSWERING = "Answering"
@@ -137,10 +138,6 @@ export function digestText(digest: readonly number[]): string {
   return digest.map((byte) => byte.toString(HEX).padStart(2, "0")).join("")
 }
 
-export function shortRevision(revision: string): string {
-  return revision.slice(0, SHORT_REVISION)
-}
-
 /** How Caudra in a computer stands: the pill's label and tone, and what it means for the person. */
 export function nodeStateText(status: NodeStatus, running: boolean, disposable = false): { label: string; tone: PillTone; detail: string | null } {
   switch (status.state) {
@@ -162,22 +159,21 @@ export function nodeStateText(status: NodeStatus, running: boolean, disposable =
 
 /** The build to install, or null while the machine that holds the computer has none this hub can use. */
 export function readyBuild(builds: NodeBuilds, hub: NodeBuilds | null): number[] | null {
-  return hub === null || hub.revision === builds.revision ? (builds.archives[0] ?? null) : null
+  return hub === null || hub.protocol === builds.protocol ? (builds.archives[0] ?? null) : null
 }
 
-/** Whether the computer's chosen build differs from every one its machine has for this hub. */
+/** Whether the computer's chosen build differs from the newest one its machine has for this hub. */
 export function nodeOutdated(status: NodeStatus, builds: NodeBuilds | null): boolean {
-  if (status.archive_sha256 === undefined || builds === null || builds.archives.length === 0) return false
-  const chosen = digestText(status.archive_sha256)
-  return !builds.archives.some((archive) => digestText(archive) === chosen)
+  const newest = builds?.archives[0]
+  return status.archive_sha256 !== undefined && newest !== undefined && digestText(newest) !== digestText(status.archive_sha256)
 }
 
 export function missingBuildText(builds: NodeBuilds, machine: string): string {
-  return `${machine} needs Caudra ${builds.version} for Linux, build ${shortRevision(builds.revision)}, to install in its computers. The download comes from ${builds.url}`
+  return `${machine} needs Caudra ${builds.version} for Linux to install in its computers. The download comes from ${builds.url}`
 }
 
 export function otherBuildText(machine: string): string {
-  return `${machine} runs another build of Caudra than this hub. Update Caudra there, then try again.`
+  return `${machine} runs a Caudra that doesn't work with this hub's computers. Update Caudra there, then try again.`
 }
 
 /** How the person lets this hub reach Caudra inside a computer of a linked machine. */
@@ -318,6 +314,7 @@ const REFUSED: Record<string, string> = {
   exists: "The computer already has a session with this ID.",
   mismatch: "The session in the computer doesn't match this one, so it can't continue.",
   prompt: "The computer didn't accept the prompt.",
+  servers: "The computer no longer offers an MCP server you picked, so your prompt did not run. Change MCP servers, or start again if the session is new.",
   cancelled: "The turn was stopped before it started.",
   unavailable: "Caudra in the computer couldn't start the turn. Try again.",
 }

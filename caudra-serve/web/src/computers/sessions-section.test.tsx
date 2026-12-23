@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { computerPath, computersPath, type Computer } from "@/computers/api"
 import { computerNodePath, NODE_PROTOCOL } from "@/computers/node-api"
-import { forwardCommand, INCOMPLETE_DETAIL, READ_ONLY_COPY } from "@/computers/sessions"
+import { forwardCommand, INCOMPLETE_DETAIL, MCP_SERVERS_DETAIL, READ_ONLY_COPY } from "@/computers/sessions"
 import { WORKDIR } from "@/headless/asks"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
@@ -30,7 +30,7 @@ const CHOICE = { model: "local/small", account: "work", max_output: 8192, output
 const QUOTA = { maximum: { tokens: 1000, cost_micros: 1_000_000 }, attempts: 5, concurrent: 1 }
 const ACCESS = { initiation: "guest", retention: "hub", models: [{ model: CHOICE.model, account: CHOICE.account, output_cap: 4096 }], daily: QUOTA, parent: QUOTA }
 const CONNECTED = { state: "connected", enrollment: 4, boot: 7, archive_sha256: ARCHIVE }
-const BUILDS = { version: "1.0.0", revision: "a".repeat(40), asset: "caudra.tar.gz", archives: [ARCHIVE], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
+const BUILDS = { version: "1.0.0", protocol: 1, asset: "caudra.tar.gz", archives: [ARCHIVE], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
 const ENTRY = { enrollment: 4, session: SESSION, title: "Files", model: CHOICE.model, created_at: 1, updated_at: Date.UTC(2026, 11, 1) / 1000, turns: 1, pinned: false, incomplete: false }
 const TURN = { turn: { host: HUB, id: ID, session: SESSION }, started_ms: 1, status: { state: "running" }, events: [], next: 0, revision: 1, asks: [] }
 
@@ -207,6 +207,46 @@ test("a new session streams its answer and sends the owner's reply to what it as
   await press("computer-approval-allow")
   expect(sent.find((body) => body.request?.action === "answer")!.request).toMatchObject({ approval: { id: ASK, answer: "allow" } })
   expect(allowed).toBe(true)
+})
+
+test("picked MCP servers go with every prompt of their session", async () => {
+  const ended = { state: "ended", end: { type: "end_turn" }, failure: null }
+  const { sent } = await mount("running", (action) => {
+    if (action === "status") return CONNECTED
+    if (action === "builds") return { state: "builds", view: BUILDS }
+    if (action === "servers") return { state: "servers", names: ["rea", "other"] }
+    if (action.startsWith("funding")) return { state: "funding", view: { review: {}, access: ACCESS, default_initiation: "guest", default_retention: "hub" } }
+    if (action === "session/start" || action === "session/continue") return { state: "session", view: TURN }
+    if (action === "session/watch") return { state: "session", view: { ...TURN, status: ended, revision: 2 } }
+    return NO_SESSIONS
+  })
+  await press("computer-session-new")
+  expect(testId("computer-session-servers")!.textContent).toContain(MCP_SERVERS_DETAIL)
+  await press("computer-session-server")
+  await type("computer-session-prompt", PROMPT)
+  await press("computer-session-start")
+  await settled()
+  await type("computer-session-prompt", PROMPT)
+  await press("computer-session-send")
+  await settled()
+  const asked = sent.filter((body) => body.request?.action === "start" || body.request?.action === "continue")
+  expect(asked.map((body) => body.request!.servers)).toEqual([["rea"], ["rea"]])
+})
+
+test("a computer that offers no MCP servers shows no choice of them, and its prompts name none", async () => {
+  const { sent } = await mount("running", (action) => {
+    if (action === "status") return CONNECTED
+    if (action === "builds") return { state: "builds", view: BUILDS }
+    if (action === "servers") return REFUSED
+    if (action.startsWith("funding")) return { state: "funding", view: { review: {}, access: ACCESS, default_initiation: "guest", default_retention: "hub" } }
+    if (action === "session/start") return { state: "session", view: TURN }
+    return NO_SESSIONS
+  })
+  await press("computer-session-new")
+  expect(testId("computer-session-servers")).toBeNull()
+  await type("computer-session-prompt", PROMPT)
+  await press("computer-session-start")
+  expect(sent.find((body) => body.request?.action === "start")!.request).not.toHaveProperty("servers")
 })
 
 test("a session that answers again after its turn ended here is followed, and watched only while it runs", async () => {

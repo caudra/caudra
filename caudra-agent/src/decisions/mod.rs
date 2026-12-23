@@ -75,7 +75,9 @@ pub use active::{
 };
 use admission::{Admission, EngineLimits, Lane, Settled};
 pub use chip::{ChipWords, Tone};
-pub use content::{ContentVerdict, Flag, Screening, ScreeningVerdict, Unscreened, Withholding};
+pub use content::{
+    ContentVerdict, Destination, Flag, Screening, ScreeningVerdict, Unscreened, Withholding,
+};
 use lent::LentEngine;
 pub use note::{
     DecisionNote, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, PendingDecision, PendingNote,

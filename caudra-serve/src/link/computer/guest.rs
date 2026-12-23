@@ -26,7 +26,7 @@ use tokio_util::compat::{
 
 use super::sessions::turn::guest::{BuildTools, GuestTools};
 use super::sessions::{ASK_SOCKET, MANAGED_STATE};
-use super::{build, drive, now_ms, options};
+use super::{drive, now_ms, options};
 
 const MAX_BOOTSTRAP: usize = 1024;
 const GUEST_ACCOUNT: u32 = 1000;
@@ -82,7 +82,6 @@ fn run(value: &[u8], tools: BuildTools) -> Result<()> {
         transport,
         pair,
     } = serde_json::from_slice(value).map_err(|_| LinkError::Authentication)?;
-    let version = build()?;
     let root = private_state()?;
     let _lease = PrivateFile::new(root.join("node"), 0)?.try_lease(true)?;
     let state = root.join(format!("enrollment-{}", binding.revision));
@@ -101,7 +100,7 @@ fn run(value: &[u8], tools: BuildTools) -> Result<()> {
     };
     let identity = NodeIdentity::load_or_create(&state)?;
     let pins = ComputerHub::open(&state, binding.hub)?;
-    Builder::new_current_thread()
+    let ended = Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
@@ -127,7 +126,7 @@ fn run(value: &[u8], tools: BuildTools) -> Result<()> {
                         .await?
                 }
             };
-            let options = options(&session, &binding, ProcessKind::Headless, version)?;
+            let options = options(&session, &binding, ProcessKind::Headless)?;
             let home = root
                 .parent()
                 .ok_or(LinkError::Authentication)?
@@ -138,7 +137,9 @@ fn run(value: &[u8], tools: BuildTools) -> Result<()> {
                 super::sessions::serve(link, home, storage, Arc::clone(&tools), asks)
             })
             .await
-        })
+        });
+    tools.shutdown();
+    ended
 }
 
 /// Listens at `path`, which only the holder of the node's lease may replace.

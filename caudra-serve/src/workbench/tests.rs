@@ -129,6 +129,7 @@ const RENAMED_NOTES: &str = "renamed.png.caudra.json";
 #[cfg(unix)]
 const LINKED_NOTES: &str = "linked.json";
 const RENAME_ROUTE: &str = "rename";
+const COPY_ROUTE: &str = "copy";
 const DELETE_ROUTE: &str = "delete";
 const GITATTRIBUTES: &str = ".gitattributes";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
@@ -647,6 +648,65 @@ fn a_renamed_file_takes_its_notes_along_unless_notes_are_in_the_way(occupied: bo
         fs::read_to_string(root.join(MOVED_NOTES)).unwrap(),
         if occupied { CHANGED } else { NOTES }
     );
+}
+
+#[test_case(RENAME_ROUTE, true, true; "moved_with_notes_over_notes")]
+#[test_case(RENAME_ROUTE, true, false; "moved_with_notes_over_a_file_without")]
+#[test_case(RENAME_ROUTE, false, true; "moved_without_notes_over_notes")]
+#[test_case(COPY_ROUTE, true, true; "copied_with_notes_over_notes")]
+#[test_case(COPY_ROUTE, true, false; "copied_with_notes_over_a_file_without")]
+#[test_case(COPY_ROUTE, false, true; "copied_without_notes_over_notes")]
+fn a_replaced_file_goes_with_its_notes_and_only_when_asked(
+    route: &str,
+    noted: bool,
+    replaced_noted: bool,
+) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::write(root.join(IMAGE), CHANGED).unwrap();
+    fs::write(root.join(RENAMED_IMAGE), ORIGINAL).unwrap();
+    if noted {
+        fs::write(root.join(IMAGE_NOTES), NOTES).unwrap();
+    }
+    if replaced_noted {
+        fs::write(root.join(RENAMED_NOTES), ORIGINAL).unwrap();
+    }
+
+    let refused = fixture.post(route, json!({"from": IMAGE, "to": RENAMED_IMAGE}));
+
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(
+        fs::read_to_string(root.join(RENAMED_IMAGE)).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(root.join(RENAMED_NOTES).exists(), replaced_noted);
+
+    let reply = fixture.post(
+        route,
+        json!({"from": IMAGE, "to": RENAMED_IMAGE, "replace": true}),
+    );
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert_eq!(
+        fs::read_to_string(root.join(RENAMED_IMAGE)).unwrap(),
+        CHANGED
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(RENAMED_NOTES)).ok().as_deref(),
+        noted.then_some(NOTES)
+    );
+    let copied = route == COPY_ROUTE;
+    assert_eq!(root.join(IMAGE).exists(), copied);
+    assert_eq!(root.join(IMAGE_NOTES).exists(), copied && noted);
+}
+
+#[test_case(RENAME_ROUTE; "moved")]
+#[test_case(COPY_ROUTE; "copied")]
+fn a_folder_never_goes_into_itself(route: &str) {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root.path().join("src")).unwrap();
+    let reply = fixture.post(route, json!({"from": "src", "to": "src/src"}));
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
 }
 
 #[test_case(true; "with_notes")]

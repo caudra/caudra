@@ -11,7 +11,7 @@ private val old = Digest(listOf(1))
 private val new = Digest(listOf(2))
 
 class NodeStateTest {
-    private fun builds(vararg archives: Digest, revision: String = "r") = NodeBuilds("1", revision, archives.toList(), "https://x", Download.Idle)
+    private fun builds(vararg archives: Digest, protocol: Int = 1) = NodeBuilds("1", protocol, archives.toList(), "https://x", Download.Idle)
 
     @Test fun aRegisteredNodeWaitsForTheComputerOrForCaudraInIt() {
         assertEquals("Computer stopped", nodeStateText(NodePhase.Registered, up = false).label)
@@ -21,17 +21,18 @@ class NodeStateTest {
         assertEquals(NodeText("Connected", PillTone.Ok), nodeStateText(NodePhase.Connected, up = true))
     }
 
-    @Test fun aBuildIsReadyOnlyWhenTheHubHasTheSameRevision() {
+    @Test fun aBuildIsReadyOnlyWhenTheHubSpeaksTheSameProtocol() {
         assertEquals(new, readyBuild(builds(new, old), null))
         assertEquals(new, readyBuild(builds(new), builds()))
-        assertNull(readyBuild(builds(new), builds(new, revision = "other")))
+        assertNull(readyBuild(builds(new), builds(new, protocol = 2)))
         assertNull(readyBuild(builds(), builds()))
     }
 
-    @Test fun aBuildIsOutdatedOnceItsMachineHasOnlyOthers() {
+    @Test fun aBuildIsOutdatedOnceItsMachineHasANewerOne() {
         val status = NodeStatus(NodePhase.Connected, "hub", archive = old)
         assertTrue(nodeOutdated(status, builds(new)))
-        assertFalse(nodeOutdated(status, builds(new, Digest(listOf(1)))))
+        assertTrue(nodeOutdated(status, builds(new, old)))
+        assertFalse(nodeOutdated(status, builds(old, new)))
         assertFalse(nodeOutdated(status, builds()))
         assertFalse(nodeOutdated(status, null))
         assertFalse(nodeOutdated(status.copy(archive = null), builds(new)))
@@ -46,6 +47,9 @@ class NodeStateTest {
         assertEquals("The model provider refused the request.", ended(TurnEnd.Failed, "x", "rejected", "new")?.text)
         assertEquals("what the hub said", ended(TurnEnd.Failed, "what the hub said", "new")?.text)
         assertEquals("Another turn is running in this session.", turnEndText(TurnStatus.Refused("busy"))?.text)
+        assertEquals(
+            "The computer no longer offers an MCP server you picked, so your prompt did not run. Change MCP servers, or start again if the session is new.", turnEndText(TurnStatus.Refused("servers"))?.text,
+        )
         assertEquals("The computer refused the turn.", turnEndText(TurnStatus.Refused("new"))?.text)
         assertEquals(Tone.Warning, turnEndText(TurnStatus.FundingChanged)?.tone)
         assertEquals("The computer went away. What it saved shows here once it is back.", turnEndText(TurnStatus.Interrupted)?.text)

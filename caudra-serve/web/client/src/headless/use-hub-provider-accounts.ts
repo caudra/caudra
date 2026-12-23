@@ -5,11 +5,13 @@ import type { HubSide } from "@/headless/use-hub-assignments"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { ModelClass, ModelsReply } from "@/models/api"
-import { noticeOf, type Assignment, type EndpointAssignment, type FleetHubEndpoint, type HubProviderAccountsClient, type HubProviderAccountsReply, type HubModelsReply, type ListedHubProviderAccount, type ListedHubEndpoint, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-provider-accounts/api"
+import { noticeOf, type Assignment, type EndpointAssignment, type FleetHubEndpoint, type HubProviderAccountsClient, type HubProviderAccountsReply, type HubModelsReply, type ListedHubProviderAccount, type ListedHubEndpoint, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider, type StoredAccount } from "@/hub-provider-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
 const NOT_FOUND_STATUS = 404
+/** A machine too old to know which account a login names cannot read the request. */
+const UNREAD_STATUS = 400
 const UNKNOWN_NODE_KIND = "unknown_node"
 const LOGIN_POLL_MS = 2_000
 const READING_POLL_MS = 1_000
@@ -19,6 +21,8 @@ export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here 
 export const STALE_MODELS_ASSIGNMENT = "The hub's models for this node changed since this page read them, so nothing was saved. Reload them and choose again."
 export const MODELS_ASSIGNMENT_SAVED = "Saved. The node can use the models checked here from now on."
 export const KEY_NOT_SAVED = "The provider was added, but its key was not saved. Sign in to it with the key."
+export const UPDATE_TO_SIGN_IN = "Update Caudra on this machine to sign in again from here."
+export const NO_SUBSCRIPTION_LOGIN = "This provider offers no subscription sign-in from the browser."
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const unpaired = (error: unknown) => error instanceof Refused && error.status === NOT_FOUND_STATUS && (error.details as { kind?: unknown } | undefined)?.kind === UNKNOWN_NODE_KIND
@@ -334,22 +338,32 @@ export function useLoginChoices(open: boolean) {
   return { choices, failure }
 }
 
-/** Where a login from the page stands. `host` asks for the GitHub Enterprise host before the login begins. */
+/** Where a login from the page stands. `host` asks for the GitHub Enterprise host before the login begins, and `method`
+ * asks which way to sign in to a saved account again when its provider offers several. */
 export type LoginStep =
   | { step: "choosing" }
+  | { step: "method"; choice: LoginChoice; methods: LoginMethod[] }
   | { step: "host"; provider: string; method: LoginMethod }
   | { step: "starting" }
   | { step: "notice"; notice: string; provider: string; method: LoginMethod; host?: string }
   | { step: "login"; login: Login }
   | { step: "refused"; message: string }
 
-/** A login on the hub's own machine, which saves the account to the hub's vault. A device code login is read
- * until it ends; a paste or key login ends with the answer. Closing the page cancels a login still waiting. */
-export function useHubLogin(pollMs = LOGIN_POLL_MS) {
+const CHOOSING: LoginStep = { step: "choosing" }
+const STARTING: LoginStep = { step: "starting" }
+
+/** A login on the hub's own machine, which saves the account to the hub's vault, or one that signs in to `renewed`
+ * again on the machine that stores it. A device code login is read until it ends; a paste or key login ends with the
+ * answer. `providerName` names the provider of `renewed` once read. `close` cancels a login still waiting, as leaving the page does, and `restart` begins again. */
+export function useHubLogin(renewed?: StoredAccount, pollMs = LOGIN_POLL_MS) {
   const client = useApp((state) => state.hubProviderAccountsClient)
-  const [shown, setShown] = useState<LoginStep>({ step: "choosing" })
+  const [shown, setShown] = useState<LoginStep>(renewed ? STARTING : CHOOSING)
   const [answering, setAnswering] = useState(false)
   const waiting = useRef<string | null>(null)
+  /** Counts the logins begun or closed, so an answer to an earlier one is dropped. */
+  const attempt = useRef(0)
+  const node = renewed?.node
+  const [providerName, setProviderName] = useState<string>()
 
   const show = useCallback((next: LoginStep) => {
     waiting.current = next.step === "login" && WAITING.includes(next.login.state) ? next.login.id : null
@@ -357,22 +371,47 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
   }, [])
 
   const begin = async (provider: string, method: LoginMethod, noticeAccepted = false, host?: string) => {
-    show({ step: "starting" })
+    const mine = ++attempt.current
+    show(STARTING)
     try {
-      show({ step: "login", login: await client.begin(provider, method, noticeAccepted, host) })
+      const login = await client.begin(provider, method, noticeAccepted, { host, node, account: renewed?.account })
+      if (mine === attempt.current) show({ step: "login", login })
+      else void client.cancel(login.id, node).catch(() => undefined)
     } catch (error) {
+      if (mine !== attempt.current) return
       const notice = noticeOf(error)
-      show(notice === null ? { step: "refused", message: messageOf(error) } : { step: "notice", notice, provider, method, host })
+      if (notice !== null) show({ step: "notice", notice, provider, method, host })
+      else show({ step: "refused", message: renewed && error instanceof Refused && error.status === UNREAD_STATUS ? UPDATE_TO_SIGN_IN : messageOf(error) })
     }
   }
 
-  const askHost = (provider: string, method: LoginMethod) => show({ step: "host", provider, method })
+  const choose = (choice: LoginChoice, method: LoginMethod) => {
+    if (choice.needs_host) show({ step: "host", provider: choice.provider, method })
+    else void begin(choice.provider, method)
+  }
+
+  /** Begins the one subscription login the saved account's provider offers, or asks which of several. */
+  const renew = async (account: StoredAccount) => {
+    const mine = ++attempt.current
+    show(STARTING)
+    try {
+      const choice = (await client.choices(undefined, account.node)).find((offered) => offered.provider === account.provider)
+      if (mine !== attempt.current) return
+      setProviderName(choice?.name)
+      const methods = choice?.methods.filter((method) => method !== "api_key") ?? []
+      if (choice === undefined || methods.length === 0) show({ step: "refused", message: NO_SUBSCRIPTION_LOGIN })
+      else if (methods.length > 1) show({ step: "method", choice, methods })
+      else choose(choice, methods[0]!)
+    } catch (error) {
+      if (mine === attempt.current) show({ step: "refused", message: messageOf(error) })
+    }
+  }
 
   const answer = async (given: LoginAnswer) => {
     if (shown.step !== "login") return
     setAnswering(true)
     try {
-      show({ step: "login", login: await client.finish(shown.login.id, given) })
+      show({ step: "login", login: await client.finish(shown.login.id, given, node) })
     } catch (error) {
       show({ step: "refused", message: messageOf(error) })
     } finally {
@@ -381,14 +420,20 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
   }
 
   const cancel = useCallback(() => {
+    attempt.current++
     const id = waiting.current
     waiting.current = null
-    if (id !== null) void client.cancel(id).catch(() => undefined)
-  }, [client])
+    if (id !== null) void client.cancel(id, node).catch(() => undefined)
+  }, [client, node])
+
+  const close = () => {
+    cancel()
+    show(renewed ? STARTING : CHOOSING)
+  }
 
   const restart = () => {
-    cancel()
-    show({ step: "choosing" })
+    close()
+    if (renewed) void renew(renewed)
   }
 
   const polled = shown.step === "login" && shown.login.challenge.kind === "device_code" && WAITING.includes(shown.login.state) ? shown.login.id : null
@@ -396,7 +441,7 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
     if (polled === null) return
     let stopped = false
     const timer = setTimeout(() => {
-      client.login(polled).then(
+      client.login(polled, node).then(
         (login) => { if (!stopped) show({ step: "login", login }) },
         (error: unknown) => { if (!stopped) show({ step: "refused", message: messageOf(error) }) },
       )
@@ -405,11 +450,11 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
       stopped = true
       clearTimeout(timer)
     }
-  }, [client, polled, pollMs, shown, show])
+  }, [client, node, polled, pollMs, shown, show])
 
   useEffect(() => cancel, [cancel])
 
-  return { shown, answering, begin, askHost, answer, restart }
+  return { shown, providerName, answering, begin, choose, answer, restart, close }
 }
 
 /** Adds a custom provider to the hub, then stores `key` for it as an ordinary account when one is given. `add`

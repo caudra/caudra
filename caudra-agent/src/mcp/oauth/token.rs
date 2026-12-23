@@ -87,6 +87,7 @@ fn parse_token_response(body: &str) -> Result<OAuthTokens, OAuthError> {
         access,
         refresh,
         expires,
+        refresh_expires: None,
         account_id: None,
     })
 }

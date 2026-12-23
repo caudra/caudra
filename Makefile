@@ -19,7 +19,7 @@ include scripts/cargo-cache.mk
 # or the caller already set CARGO_MAKEFLAGS. The flags are computed once, on the first Cargo target.
 JOBSERVER ?= 1
 CARGO_TARGETS := build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix install \
-	install-fast gen-docs gen-docs-check syntax-parity workcell-check-native workcell-doc-test
+	install-fast computer-node gen-docs gen-docs-check syntax-parity workcell-check-native workcell-doc-test
 ifeq ($(origin CARGO_MAKEFLAGS),undefined)
 ifneq ($(JOBSERVER),)
 ifneq ($(OS),Windows_NT)
@@ -56,7 +56,7 @@ SYNTAX_PARITY := --locked --manifest-path workcell/crates/syntax-parity/Cargo.to
 ANDROID_TARGET := aarch64-linux-android
 ANDROID_FORBIDDEN := crossterm|image|hyper
 
-.PHONY: help hooks js-guest syntax-guest msb-agentd dev-dylib syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil sync-knowledge-work workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest syntax-guest msb-agentd dev-dylib syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast computer-node build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil sync-knowledge-work workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -65,6 +65,7 @@ help:
 		'  make run            Run Caudra (Cargo flags via ARGS)' \
 		'  make install        Install Caudra' \
 		'  make install-fast   Install using the release-fast profile' \
+		'  make computer-node  Build this checkout for computers and install it (COMPUTER=name to restart Caudra in one)' \
 		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make syntax-guest   Build the tree-sitter guest wasm without building Caudra' \
@@ -160,6 +161,12 @@ install install-fast: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) install --locked --path . --force $(INSTALL_PROFILE) $(WEB_UI_FEATURES) $(CAUDRA_INSTALL_FLAGS)
 	$(SIGN_INSTALL)
 
+# The hub stays the installed CAUDRA, which only has to speak the same computer protocol.
+CAUDRA ?= caudra
+computer-node: export CARGO := $(CARGO)
+computer-node: js-guest syntax-guest msb-agentd target-sweep
+	$(PYTHON) scripts/computer-node.py --caudra $(CAUDRA) $(COMPUTER)
+
 build: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS) $(SIGN_BUILD)
 
@@ -223,6 +230,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-runner-check.py
 	$(PYTHON) scripts/test-sweep-target.py
 	$(PYTHON) scripts/test-dev-dylib.py
+	$(PYTHON) scripts/test-computer-node.py
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
 	$(PYTHON) scripts/test-nextest.py
@@ -238,6 +246,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-relay-inputs.py
 	$(PYTHON) scripts/test-relay-release.py
 	$(PYTHON) scripts/test-computer-images.py
+	$(PYTHON) computer-images/test_update_system.py
 	$(PYTHON) scripts/test-persisted-formats.py
 	$(PYTHON) scripts/test-feature-parity.py
 	$(PYTHON) scripts/test-check-syntax-locks.py

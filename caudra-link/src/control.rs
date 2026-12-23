@@ -293,6 +293,9 @@ pub struct Hello {
     pub required_features: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer: Option<ComputerBinding>,
+    /// [`COMPUTER_PROTOCOL_VERSION`](crate::COMPUTER_PROTOCOL_VERSION) on a computer's link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_protocol: Option<u16>,
     pub policy: Policy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<NodeLabel>,
@@ -365,8 +368,8 @@ impl Hello {
             return Err(LinkError::Authentication);
         }
         if self.computer.is_some() {
-            if self.app_version.is_empty()
-                || self.app_version != peer.app_version
+            if self.computer_protocol.is_none()
+                || self.computer_protocol != peer.computer_protocol
                 || [self, peer]
                     .iter()
                     .any(|side| !side.required_features.contains(COMPUTER_NODE_FEATURE))
@@ -2113,6 +2116,7 @@ mod tests {
             features: BTreeSet::from([NATIVE_SERVICE.into()]),
             required_features: BTreeSet::new(),
             computer: None,
+            computer_protocol: None,
             policy: Policy::default(),
             label: None,
             management: Default::default(),

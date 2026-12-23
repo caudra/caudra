@@ -11,8 +11,8 @@ use caudra_computer::microsandbox::MicrosandboxBackend;
 #[cfg(debug_assertions)]
 use caudra_computer::microsandbox::node::NodeLaunch;
 use caudra_computer::microsandbox::node::{
-    BuildPin, GuestTarget, Installation, NODE_PORT, NodeDevices, NodeListener, NodeTransport,
-    WIRE_VERSION, relay_pipe,
+    BuildPin, COMPUTER_PROTOCOL_VERSION, GuestTarget, Installation, NODE_PORT, NodeDevices,
+    NodeListener, NodeTransport, WIRE_VERSION, relay_pipe,
 };
 use caudra_storage::id::ComputerId;
 use color_eyre::eyre::{OptionExt, Result, ensure};
@@ -32,7 +32,6 @@ const PREPARE: &str = include_str!("../../../computer-images/prepare-node.sh");
 const ROUND_TRIP: Duration = Duration::from_secs(10);
 const PIPE_BYTES: usize = 2 << 20;
 const PIPE_CHUNK: usize = 32 << 10;
-const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const CLEAN_SYSTEM: &str = "clean-system";
 const UNSAFE_SYSTEM: &str = "unsafe-system";
 const KEPT_SYSTEM: &str = "kept-system";
@@ -42,12 +41,12 @@ const CHECK_NODE: &str = "test ! -e /etc/transient && test -f /opt/caudra-node/i
 const FIXTURE: &str = r#"
 import hashlib, json, os, runpy, sys
 from pathlib import Path
-base, version, target, revision, wire, probe = sys.argv[1:]
+base, version, target, protocol, wire, probe = sys.argv[1:]
 fixture = runpy.run_path('computer-images/test_install_node.py')
 licenses = fixture['compact_licenses'](target)
 manifest = json.loads(licenses['manifest.json'])
 manifest['graphs'] = [{'package':'caudra','version':version}]
-manifest['caudra_build'] = {'revision':revision, 'link_wire':int(wire)}
+manifest['caudra_build'] = {'computer_protocol':int(protocol), 'link_wire':int(wire)}
 licenses['manifest.json'] = json.dumps(manifest, indent=2, sort_keys=True).encode()
 if probe:
     import subprocess
@@ -192,8 +191,8 @@ fn fixture(home: &Path) -> Result<BuildPin> {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["-I", "-B", "-c", FIXTURE])
         .arg(home)
-        .args([env!("CARGO_PKG_VERSION"), target.triple(), REVISION])
-        .arg(WIRE_VERSION.to_string())
+        .args([env!("CARGO_PKG_VERSION"), target.triple()])
+        .args([COMPUTER_PROTOCOL_VERSION, WIRE_VERSION].map(|version| version.to_string()))
         .arg(probe)
         .output()?;
     ensure!(
@@ -201,12 +200,7 @@ fn fixture(home: &Path) -> Result<BuildPin> {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let pin = BuildPin::for_hub(
-        target,
-        built.stdout.as_slice().try_into()?,
-        REVISION,
-        WIRE_VERSION,
-    )?;
+    let pin = BuildPin::for_local_hub(target, built.stdout.as_slice().try_into()?)?;
     pin.stage(home, File::open(home.join("fixture.tar.gz"))?)?;
     Ok(pin)
 }

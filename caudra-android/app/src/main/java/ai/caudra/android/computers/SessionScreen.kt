@@ -87,6 +87,7 @@ internal fun SessionScreen(control: ComputerControl, open: OpenSession, place: S
         snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (moving, below) -> if (moving) pinned = !below }
     }
     LaunchedEffect(running) { if (running) pinned = true }
+    LaunchedEffect(control.target, turn?.status) { if (!running) control.readServers() }
     LaunchedEffect(turn, transcript) {
         val last = list.layoutInfo.totalItemsCount - 1
         if (running && pinned && last > 0) list.scrollToItem(last)
@@ -145,7 +146,7 @@ private fun SessionEnd(control: ComputerControl, open: OpenSession, turn: LiveTu
             target == null || access == null -> Notice(READ_ONLY_COPY)
             else -> {
                 PromptField(open.form)
-                TurnOptions(open.form, access, open.entry?.model)
+                TurnOptions(open.form, access, control.servers, open.entry?.model)
                 TurnRefusal(open.form)
                 Button({ sessions.resume(target, access, open) }, enabled = open.form.prompt.isNotBlank() && !open.form.busy) {
                     if (open.form.busy) BusyLabel(SEND_PROMPT, true) else ActionLabel(Icons.AutoMirrored.Rounded.Send, SEND_PROMPT)

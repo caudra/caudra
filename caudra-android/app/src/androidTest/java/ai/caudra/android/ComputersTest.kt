@@ -81,7 +81,7 @@ class ComputersTest {
         sent += body
         return when (listOfNotNull(body.getString("action"), body.optJSONObject("request")?.getString("action")).joinToString("/")) {
             "status" -> node
-            "builds" -> """{"view":{"version":"1","revision":"r","archives":$archives,"url":"u","download":{"state":"idle"}}}"""
+            "builds" -> """{"view":{"version":"1","protocol":1,"archives":$archives,"url":"u","download":{"state":"idle"}}}"""
             "funding/inspect" -> NO_FUNDING
             "models" -> """{"choices":[{"model":"m","account":"a","output_cap":8,"maximum":{"tokens":10,"cost_micros":20}}]}"""
             "archive/list" -> """{"view":{"state":"list","sessions":[{"enrollment":4,"session":"s1","title":"$SESSION","model":"m",

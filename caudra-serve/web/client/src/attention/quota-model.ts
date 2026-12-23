@@ -6,6 +6,8 @@ import { providerAccountName, quotaTier, type Thresholds } from "@/provider-acco
 
 // caudra_providers::provider_accounts::QUOTA_STALE
 export const STALE_MS = 10 * 60_000
+// caudra_providers::provider_accounts::LOGIN_ENDS_SOON
+const LOGIN_ENDS_SOON_MS = 3 * 24 * 60 * 60_000
 const FULL = 100
 
 export type QuotaRisk = {
@@ -22,6 +24,13 @@ export type QuotaRisk = {
   resetsAt: number | null
   observedAt: number | null
   stale: boolean
+}
+
+/** An account's login that only a new sign-in on `node` keeps working. */
+export type LoginRisk = Pick<QuotaRisk, "key" | "provider" | "providerName" | "account" | "machineLabel"> & {
+  node: NodeId
+  endsAt: number
+  ended: boolean
 }
 
 export interface QuotaMachine {
@@ -160,4 +169,23 @@ export function quotaRisks(machines: QuotaMachine[], inventory: FleetHubProvider
     }
   }
   return [...owners.values()].flatMap(owner => risk(owner, now, hubStale) ?? [])
+}
+
+/** Logins that ended or end soon, the nearest end first. A lent account says nothing here, since its hub signs in to it. */
+export function loginRisks(machines: QuotaMachine[], now: number): LoginRisk[] {
+  const risks: LoginRisk[] = []
+  for (const { accounts, node, label } of machines) {
+    for (const { provider, name, accounts: listed } of accounts.providers) {
+      for (const account of listed) {
+        if (account.login_ends_at === undefined) continue
+        const endsAt = Date.parse(account.login_ends_at)
+        if (endsAt - now > LOGIN_ENDS_SOON_MS) continue
+        risks.push({
+          key: JSON.stringify(["login", node, provider, account.name]), provider, providerName: name, account: account.name,
+          node, machineLabel: label, endsAt, ended: account.state === "signed_out" || endsAt <= now,
+        })
+      }
+    }
+  }
+  return risks.sort((a, b) => a.endsAt - b.endsAt)
 }

@@ -97,7 +97,7 @@ export function FleetLayout() {
             <div key={id} className="contents">
               {group !== pages[index - 1]?.group && <h2 className="px-2.5 pt-2 text-xs font-medium text-muted-foreground max-md:hidden">{group} <AttentionMark path={`group:${group}`} compact /></h2>}
               <Link to={to} className={PAGE_LINK} data-testid={`fleet-page-${id}`}>
-                <Icon aria-hidden className="size-4" />
+                <Icon aria-hidden className="size-4 shrink-0" />
                 {label}<AttentionMark path={id} />
               </Link>
             </div>

@@ -36,6 +36,8 @@ use caudra_computer::runtime::home;
 use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
+#[cfg(debug_assertions)]
+use caudra_link::COMPUTER_PROTOCOL_VERSION;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
@@ -58,6 +60,7 @@ use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::launches::Jobs;
 use super::streams::Streams;
+use super::update_log::UpdateLogs;
 use super::updates::Updates;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
@@ -97,7 +100,6 @@ const MILLIS_PER_MINUTE: u64 = 60 * 1000;
 const NODE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const NODE_DOWNLOAD_TIMED_OUT: &str = "The download of Caudra for Linux took longer than an hour.";
 #[cfg(debug_assertions)]
-const FAKE_NODE_REVISION: &str = "0000000000000000000000000000000000000000";
 #[cfg(debug_assertions)]
 const FAKE_NODE_ASSET: &str = "caudra-fake-linux.tar.gz";
 #[cfg(debug_assertions)]
@@ -111,8 +113,6 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 pub(crate) struct RuntimeStatus {
     pub installed: bool,
     pub default_network: ComputerNetwork,
-    /// The memory a new computer gets when its create names none.
-    pub default_memory_mib: u32,
     /// What a consent downloads, while the kernel is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<String>,
@@ -314,6 +314,7 @@ pub(crate) struct ComputerService {
     codrives: CoDrives,
     pub(super) jobs: Jobs,
     pub(super) updates: Updates,
+    pub(super) update_logs: UpdateLogs,
     pub(crate) hub: OnceLock<Weak<AppState>>,
     names: Mutex<SessionNames>,
 }
@@ -350,6 +351,7 @@ impl ComputerService {
         #[cfg(not(debug_assertions))]
         let desktops = Desktops::rfb();
         Self {
+            update_logs: UpdateLogs::new(state_dir.clone()),
             state_dir,
             config,
             changes,
@@ -856,7 +858,6 @@ impl ComputerService {
         Ok(RuntimeStatus {
             installed: false,
             default_network: self.config.network,
-            default_memory_mib: self.config.memory_mib,
             download: Some(url),
             install: started,
             failed: self.failed(),
@@ -878,7 +879,7 @@ impl ComputerService {
         if self.fake.is_some() {
             let required = RequiredBuild {
                 version: CURRENT.to_owned(),
-                revision: FAKE_NODE_REVISION.to_owned(),
+                protocol: COMPUTER_PROTOCOL_VERSION,
                 asset: FAKE_NODE_ASSET.to_owned(),
             };
             return Ok((required, FAKE_NODE_ASSET.to_owned()));
@@ -1146,7 +1147,6 @@ impl ComputerService {
         RuntimeStatus {
             installed: download.is_none(),
             default_network: self.config.network,
-            default_memory_mib: self.config.memory_mib,
             download,
             install: self.install.borrow().clone(),
             failed: self.failed(),

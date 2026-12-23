@@ -658,10 +658,12 @@ fn auth_retry_wakes_every_waiting_agent() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
     app.update(agent_msg(AgentEvent::AuthRequired {
         request_id: main_rx.request_id().to_owned(),
+        refused: None,
     }));
     app.update(subagent_msg(
         AgentEvent::AuthRequired {
             request_id: sub_rx.request_id().to_owned(),
+            refused: None,
         },
         "sub1",
         Some("research"),
@@ -679,10 +681,12 @@ fn cancelling_one_auth_waiter_does_not_retry_it_as_the_main_agent() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
     app.update(agent_msg(AgentEvent::AuthRequired {
         request_id: main_rx.request_id().to_owned(),
+        refused: None,
     }));
     app.update(subagent_msg(
         AgentEvent::AuthRequired {
             request_id: sub_rx.request_id().to_owned(),
+            refused: None,
         },
         "sub1",
         Some("research"),
@@ -717,6 +721,7 @@ fn stale_auth_required_after_cancel_is_dropped() {
         task: None,
         event: AgentEvent::AuthRequired {
             request_id: AUTH_REQUEST.into(),
+            refused: None,
         },
         subagent: None,
         run_id: 1,

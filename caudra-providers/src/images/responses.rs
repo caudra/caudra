@@ -286,6 +286,7 @@ mod tests {
                 access: LENT_ACCESS.to_owned(),
                 refresh: String::new(),
                 expires: u64::MAX,
+                refresh_expires: None,
                 account_id: None,
             }))
         }

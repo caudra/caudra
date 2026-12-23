@@ -267,3 +267,15 @@ mod tests {
         assert!(work.is_err());
     }
 }
+
+#[cfg(test)]
+mod recorded {
+    use super::{Phase, Work};
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn work_stays_as_recorded() {
+        assert_recorded::<Work>("work::Work");
+        assert_recorded::<Phase>("work::Phase");
+    }
+}

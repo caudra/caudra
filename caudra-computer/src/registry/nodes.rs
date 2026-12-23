@@ -17,13 +17,13 @@ const NOT_ENROLLED: &str = "Caudra was turned off in it since you agreed";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeBuild {
-    /// It has the needed build. A stopped computer installs it when it next starts.
+    /// It has this machine's newest build. A stopped computer installs it when it next starts.
     Current,
-    /// A verified build is on this machine, ready to install.
+    /// A newer verified build is on this machine, ready to install.
     Ready,
     /// The last restart of its node was never confirmed, so it is installed again.
     Repair,
-    /// No verified build that matches the hub is on this machine.
+    /// No verified build this hub can use is on this machine.
     Missing,
     /// It is enrolled with the hub on another machine, which updates it.
     OtherHub,
@@ -69,7 +69,7 @@ impl NodeBuild {
             Self::OtherHub
         } else if builds.is_empty() {
             Self::Missing
-        } else if !builds.contains(&node.archive_sha256) {
+        } else if builds.first() != Some(&node.archive_sha256) {
             Self::Ready
         } else if node.restart_revision.is_some() && !node.restart_verified {
             Self::Repair

@@ -218,6 +218,8 @@ wire_struct!(WireCodeOutput from CodeOutput {
     unobserved: Unobserved,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     printed_truncated: bool,
+    #[serde(skip)]
+    external: bool,
 });
 
 wire_struct!(WireCodeProgress from CodeProgressEvent {

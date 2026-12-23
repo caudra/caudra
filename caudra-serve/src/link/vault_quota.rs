@@ -4,6 +4,7 @@
 //! /api/hub-provider accounts/refresh` asks the providers, and answers before they do.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Not;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -71,9 +72,27 @@ enum Outcome {
         notes: Vec<QuotaNote>,
     },
     Unsupported,
-    Failed {
-        reason: String,
-    },
+    Failed(Failure),
+}
+
+/// Why a read brought no quota.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct Failure {
+    /// In words that never quote the provider's answer.
+    pub reason: String,
+    /// Signing in to the provider account again is what mends it.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub sign_in_refused: bool,
+}
+
+impl Failure {
+    fn because(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            sign_in_refused: false,
+        }
+    }
 }
 
 impl Outcome {
@@ -169,9 +188,7 @@ pub(crate) enum LastReading {
     },
     /// The provider reports no quota for the provider account.
     Unsupported,
-    Failed {
-        reason: String,
-    },
+    Failed(Failure),
 }
 
 impl VaultQuota {
@@ -213,9 +230,7 @@ impl VaultQuota {
                     notes: notes.clone(),
                 },
                 Some(Outcome::Unsupported) => LastReading::Unsupported,
-                Some(Outcome::Failed { reason }) => LastReading::Failed {
-                    reason: reason.clone(),
-                },
+                Some(Outcome::Failed(failure)) => LastReading::Failed(failure.clone()),
             },
         }
     }
@@ -236,9 +251,7 @@ impl VaultQuota {
         let provider_account = match load_provider_account(store, &id) {
             Ok(Some(stored)) => ResolvedProviderAccount::stored_at(store.clone(), id, stored),
             Ok(None) => {
-                return Outcome::Failed {
-                    reason: NOT_STORED.to_owned(),
-                };
+                return Outcome::Failed(Failure::because(NOT_STORED));
             }
             Err(error) => {
                 tracing::warn!(
@@ -247,9 +260,7 @@ impl VaultQuota {
                     %error,
                     "{NO_READING}"
                 );
-                return Outcome::Failed {
-                    reason: UNREADABLE.to_owned(),
-                };
+                return Outcome::Failed(Failure::because(UNREADABLE));
             }
         };
         match self.source.read_vault_quota(&provider_account) {
@@ -263,9 +274,7 @@ impl VaultQuota {
                     status = error.status(),
                     "{NO_READING}"
                 );
-                Outcome::Failed {
-                    reason: failure_reason(&error),
-                }
+                Outcome::Failed(Failure::from(&error))
             }
         }
     }
@@ -329,20 +338,24 @@ impl Drop for Refresh {
     }
 }
 
-/// Why a read failed, in words that never quote the provider's answer.
-fn failure_reason(error: &AgentError) -> String {
-    match (error.status(), error) {
-        (Some(status), _) if SIGN_IN_REFUSED_STATUSES.contains(&status) => {
-            SIGN_IN_REFUSED.to_owned()
+impl From<&AgentError> for Failure {
+    fn from(error: &AgentError) -> Self {
+        match (error.status(), error) {
+            (Some(status), _) if SIGN_IN_REFUSED_STATUSES.contains(&status) => Self {
+                reason: SIGN_IN_REFUSED.to_owned(),
+                sign_in_refused: true,
+            },
+            (Some(status), _) => {
+                Self::because(format!("The provider answered with HTTP status {status}."))
+            }
+            (
+                None,
+                AgentError::Timeout { .. }
+                | AgentError::Http(_)
+                | AgentError::HttpRequest(_)
+                | AgentError::Io(_),
+            ) => Self::because(UNREACHABLE),
+            (None, _) => Self::because(UNREADABLE),
         }
-        (Some(status), _) => format!("The provider answered with HTTP status {status}."),
-        (
-            None,
-            AgentError::Timeout { .. }
-            | AgentError::Http(_)
-            | AgentError::HttpRequest(_)
-            | AgentError::Io(_),
-        ) => UNREACHABLE.to_owned(),
-        (None, _) => UNREADABLE.to_owned(),
     }
 }

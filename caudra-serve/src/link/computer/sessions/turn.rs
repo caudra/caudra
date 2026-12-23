@@ -42,6 +42,9 @@ pub(super) struct TurnStart {
     pub retention: Retention,
     pub access: Access,
     pub model: Selected,
+    /// The computer's own MCP servers the owner picked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,6 +73,8 @@ pub(crate) enum Refused {
     Exists,
     Mismatch,
     Prompt,
+    /// The computer no longer offers a server the owner picked.
+    Servers,
     Cancelled,
     Unavailable,
 }
@@ -98,6 +103,7 @@ pub(in crate::link::computer) mod guest {
 
     use caudra_agent::AgentError;
     use caudra_agent::cancel::CancelToken;
+    use caudra_agent::computer::servers::{SessionServers, TurnServers, UnknownServer};
     use caudra_agent::computer::{GuestTurn, MAX_TURNS, Start, TurnError, TurnOutcome, run_turn};
     use caudra_agent::tools::ToolRegistry;
     use caudra_link::{Channel, LinkError, Result};
@@ -128,11 +134,13 @@ pub(in crate::link::computer) mod guest {
 
     pub type BuildTools = fn(&Path) -> Option<Arc<ToolRegistry>>;
 
-    /// The tools of the computer's sessions, built for the first turn. The caller keeps them past
-    /// its async runtime, because they hold a runtime of their own.
+    /// The tools of the computer's sessions, built for the first turn, and the MCP servers they
+    /// left running. The caller keeps them past its async runtime, because they hold a runtime of
+    /// their own.
     pub struct GuestTools {
         build: BuildTools,
         built: Mutex<Option<Arc<ToolRegistry>>>,
+        servers: Arc<SessionServers>,
         active: Arc<Semaphore>,
     }
 
@@ -141,6 +149,7 @@ pub(in crate::link::computer) mod guest {
             Arc::new(Self {
                 build,
                 built: Mutex::default(),
+                servers: Arc::default(),
                 active: Arc::new(Semaphore::new(MAX_ANSWERING)),
             })
         }
@@ -148,6 +157,11 @@ pub(in crate::link::computer) mod guest {
         #[cfg(test)]
         pub fn none() -> Arc<Self> {
             Self::new(|_| Some(Arc::new(ToolRegistry::new())))
+        }
+
+        /// Stops the MCP servers, once no turn runs.
+        pub fn shutdown(&self) {
+            block_on(self.servers.shutdown());
         }
 
         fn registry(&self, root: &Path) -> Option<Arc<ToolRegistry>> {
@@ -192,6 +206,12 @@ pub(in crate::link::computer) mod guest {
                     Self::Unavailable
                 }
             }
+        }
+    }
+
+    impl From<UnknownServer> for Refused {
+        fn from(_: UnknownServer) -> Self {
+            Self::Servers
         }
     }
 
@@ -242,26 +262,44 @@ pub(in crate::link::computer) mod guest {
                 selected.spec.as_str(),
                 selected.reasoning,
             );
-            Ok(block_on(run_turn(GuestTurn {
-                model,
-                provider: Arc::new(provider),
-                registry,
-                access: self.start.access,
-                approvals: self.approvals,
-                cwd,
-                state_dir: self.state,
-                binding: self.binding,
-                retention: self.start.retention,
-                session: self.start.session,
-                start: match self.start.open {
-                    Open::New { .. } => Start::New,
-                    Open::Resume => Start::Resume,
-                },
-                prompt: self.prompt,
-                max_turns: MAX_TURNS,
-                cancel: self.cancel,
-                events: self.events,
-            }))?)
+            let kept = &self.tools.servers;
+            block_on(async {
+                let servers = kept
+                    .take(
+                        &self.home,
+                        &self.state,
+                        self.start.session,
+                        cwd.clone(),
+                        &self.start.servers,
+                    )
+                    .await?;
+                let outcome = run_turn(GuestTurn {
+                    model,
+                    provider: Arc::new(provider),
+                    registry,
+                    access: self.start.access,
+                    mcp: servers.as_ref().map(TurnServers::picked),
+                    approvals: self.approvals,
+                    cwd,
+                    state_dir: self.state,
+                    binding: self.binding,
+                    retention: self.start.retention,
+                    session: self.start.session,
+                    start: match self.start.open {
+                        Open::New { .. } => Start::New,
+                        Open::Resume => Start::Resume,
+                    },
+                    prompt: self.prompt,
+                    max_turns: MAX_TURNS,
+                    cancel: self.cancel,
+                    events: self.events,
+                })
+                .await;
+                if let Some(servers) = servers {
+                    kept.keep(servers).await;
+                }
+                Ok(outcome?)
+            })
         }
     }
 
@@ -670,5 +708,17 @@ pub(super) mod hub {
                 ended = write => ended,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod recorded {
+    use super::{GuestFrame, HubFrame};
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn frames_stay_as_recorded() {
+        assert_recorded::<GuestFrame>("turn::GuestFrame");
+        assert_recorded::<HubFrame>("turn::HubFrame");
     }
 }

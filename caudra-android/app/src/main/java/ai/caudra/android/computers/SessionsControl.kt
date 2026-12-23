@@ -13,6 +13,7 @@ internal open class TurnForm {
     var prompt by mutableStateOf("")
     var model by mutableStateOf<ModelKey?>(null)
     var tools by mutableStateOf(ToolAccess.ReadOnly)
+    var servers by mutableStateOf(emptySet<String>())
     var busy by mutableStateOf(false)
     var refusal by mutableStateOf<Refusal?>(null)
     val unclear get() = refusal?.answered == false
@@ -30,8 +31,8 @@ internal class NewSessionForm(retention: Retention) : TurnForm() {
 }
 
 /** A session as the app shows it. `entry` is null for one the hub keeps no copy of. */
-internal class OpenSession(val session: String) {
-    val form = TurnForm()
+internal class OpenSession(val session: String, servers: Set<String>) {
+    val form = TurnForm().also { it.servers = servers }
     var entry by mutableStateOf<SessionEntry?>(null)
     var transcript by mutableStateOf<Transcript?>(null)
     var refusal by mutableStateOf<Refusal?>(null)
@@ -45,10 +46,11 @@ internal class OpenSession(val session: String) {
 /** `refusal` is null while the hub answers. */
 internal data class Reply(val refusal: Refusal? = null)
 
-/** The sessions of computer `id`: the hub's copies, and the one turn the app follows. */
+/** The sessions of computer `id`: the hub's copies, and the one turn the app follows. `picks` holds the MCP servers each
+ * session was last sent. */
 internal class SessionsControl(
     private val id: String, private val api: ComputersApi, private val host: () -> String?, private val scope: CoroutineScope,
-    private val started: (session: String) -> Unit,
+    private val picks: MutableMap<String, Set<String>>, private val started: (session: String) -> Unit,
 ) {
     var sessions by mutableStateOf<List<SessionEntry>?>(null)
         private set
@@ -143,7 +145,7 @@ internal class SessionsControl(
     /** Shows `session`, or none. */
     fun open(session: String?) {
         if (opened?.session == session) return
-        opened = session?.let { known.getOrPut(it) { OpenSession(it) } }
+        opened = session?.let { known.getOrPut(it) { OpenSession(it, picks[it].orEmpty()) } }
         opened?.let(::settle)
     }
 
@@ -160,7 +162,8 @@ internal class SessionsControl(
         val directory = form.directory ?: return
         val key = form.selection(access) ?: return
         ask(form) { prompt ->
-            val view = api.start(target, directory, form.retention, TurnRequest(key, form.tools, prompt))
+            val view = api.start(target, directory, form.retention, TurnRequest(key, form.tools, form.servers, prompt))
+            picks[view.session] = form.servers
             follower.follow(view, prompt)
             if (draft === form) draft = null
             started(view.session)
@@ -171,7 +174,8 @@ internal class SessionsControl(
         val key = open.form.selection(access, open.entry?.model) ?: return
         if (isAnswering(open.session)) return
         ask(open.form) { prompt ->
-            follower.follow(api.resume(target, open.session, TurnRequest(key, open.form.tools, prompt)), prompt)
+            picks[open.session] = open.form.servers
+            follower.follow(api.resume(target, open.session, TurnRequest(key, open.form.tools, open.form.servers, prompt)), prompt)
             open.form.prompt = ""
         }
     }

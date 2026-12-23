@@ -27,7 +27,7 @@ const accessSchema = z.object({
 const reviewSchema = z.record(z.string(), z.unknown())
 const buildsSchema = z.object({
   version: z.string(),
-  revision: z.string(),
+  protocol: z.number(),
   /** The digests of the verified archives on the machine that hold the needed build, newest first. */
   archives: z.array(digestSchema),
   url: z.string(),
@@ -180,10 +180,12 @@ export interface SessionStart {
   account: string
   retention: Retention
   access: SessionAccess
+  /** The computer's own MCP servers this turn may use. */
+  servers: string[]
   prompt: string
 }
 
-export type SessionContinue = Pick<SessionStart, "model" | "account" | "access" | "prompt">
+export type SessionContinue = Pick<SessionStart, "model" | "account" | "access" | "servers" | "prompt">
 
 export interface ComputerNodeApi {
   status: (node: NodeId, id: string) => Promise<NodeStatus>
@@ -199,6 +201,8 @@ export interface ComputerNodeApi {
   funding: (host: string, id: string, enrollment: number) => Promise<FundingView>
   /** Allows what `access` says, or no model requests at all when null. */
   setFunding: (review: FundingReview, access: ModelAccess | null) => Promise<FundingView>
+  /** The names of the MCP servers set up in the computer. */
+  servers: (target: SessionTarget) => Promise<string[]>
   start: (target: SessionTarget, start: SessionStart) => Promise<TurnView>
   resume: (target: SessionTarget, session: string, next: SessionContinue) => Promise<TurnView>
   /** The turn once it changed past revision `seen` or ended, with the events past `after`. Once another turn runs in
@@ -211,6 +215,9 @@ export interface ComputerNodeApi {
   /** Deletes the hub's copy. The computer keeps the session and stops sending it. */
   forget: (host: string, id: string, enrollment: number, session: string) => Promise<void>
 }
+
+/** Leaves out an empty pick, which an older hub does not know. */
+const withServers = <T extends { servers: string[] }>({ servers, ...turn }: T) => ({ ...turn, ...(servers.length > 0 && { servers }) })
 
 export function computerNodePath(): string {
   return `${computersPath(SELF_NODE)}/_node`
@@ -249,8 +256,9 @@ export function computerNodeApi(fetch: Fetch, storage: TokenStorage): ComputerNo
     },
     funding: (host, id, enrollment) => funding("inspect", { host, id, enrollment }),
     setFunding: (review, access) => (access === null ? funding("disable", { review }) : funding("set", { review, access })),
-    start: (target, start) => session("start", { target, ...start }),
-    resume: (target, id, next) => session("continue", { target, session: id, ...next }),
+    servers: async (target) => z.object({ names: z.array(z.string()) }).parse(await send("servers", { target })).names,
+    start: (target, start) => session("start", { target, ...withServers(start) }),
+    resume: (target, id, next) => session("continue", { target, session: id, ...withServers(next) }),
     watch: (host, id, key, started_ms, seen, after) => session("watch", { turn: { host, id, session: key }, started_ms, seen, after }),
     answer: (host, id, key, ask, answer) => session("answer", { turn: { host, id, session: key }, approval: { id: ask, answer } }),
     cancel: (host, id, key) => session("cancel", { turn: { host, id, session: key } }),

@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState, type DragEvent } from "react"
 
+import { draggedItem, endDrag, type DraggedFiles } from "#web/center/dnd"
+import { onMac } from "#web/terminal/clipboard"
 import { STICKY_ROW } from "../sticky-band"
 
 /** How long files held over a closed folder take to open it. */
 export const EXPAND_ON_HOVER_MS = 600
 /** What marks a tree row, whose `data-path` names it, `data-folder` marks a folder and `data-collapsed` a closed one. */
 export const TREE_ROW = "[data-tree-row]"
+
+/** Whether the key that makes a drag copy rather than move is held: Option on Apple's systems, else Ctrl. */
+const copying = (event: DragEvent) => onMac() ? event.altKey : event.ctrlKey
 
 const carriesFiles = (event: DragEvent) => event.dataTransfer.types.includes("Files")
 
@@ -21,10 +26,19 @@ function folderOf(row: HTMLElement | null): string {
   return row!.dataset.folder !== undefined ? path : path.slice(0, Math.max(0, path.lastIndexOf("/")))
 }
 
-/** Files dragged from the desktop over a tree: `target` is the folder they would land in, "" for
- * the root, or null while none are held over it. Holding them over a closed folder opens it with
- * `expand`, and dropping them hands the drop to `drop`. Drags of anything else pass through. */
-export function useFileDrop(drop: (folder: string, transfer: DataTransfer) => void, expand: (path: string) => void) {
+type TreeDrops = {
+  /** Takes files from the desktop into `folder`. */
+  upload: (folder: string, transfer: DataTransfer) => void
+  /** Whether `folder` takes files dragged from a Files tree. */
+  takes: (files: DraggedFiles, folder: string, copy: boolean) => boolean
+  move: (files: DraggedFiles, folder: string, copy: boolean) => void
+  expand: (path: string) => void
+}
+
+/** Files dragged over a tree, from the desktop or from a Files tree: `target` is the folder they
+ * would land in, "" for the root, or null while none are held over it that it takes. Holding them
+ * over a closed folder opens it with `expand`. Drags of anything else pass through. */
+export function useFileDrop({ upload, takes, move, expand }: TreeDrops) {
   const [target, setTarget] = useState<string | null>(null)
   const hovered = useRef<string | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
@@ -34,13 +48,23 @@ export function useFileDrop(drop: (folder: string, transfer: DataTransfer) => vo
     clearTimeout(timer.current)
   }
   useEffect(() => () => clearTimeout(timer.current), [])
+  /** What a drop of `event` does, and what to show for it meanwhile, or null when nothing here takes it. */
+  const dropOf = (event: DragEvent<HTMLElement>) => {
+    const folder = folderOf(rowAt(event.target))
+    if (carriesFiles(event)) return { folder, effect: "copy" as const, run: () => upload(folder, event.dataTransfer) }
+    const item = draggedItem(event.dataTransfer)
+    const copy = copying(event)
+    if (item === null || !("files" in item) || !takes(item.files, folder, copy)) return null
+    return { folder, effect: copy ? "copy" as const : "move" as const, run: () => { endDrag(); move(item.files, folder, copy) } }
+  }
   const handlers = {
     onDragOver: (event: DragEvent<HTMLElement>) => {
-      if (!carriesFiles(event)) return
+      const drop = dropOf(event)
+      if (drop === null) return end()
       event.preventDefault()
-      event.dataTransfer.dropEffect = "copy"
+      event.dataTransfer.dropEffect = drop.effect
+      setTarget(drop.folder)
       const row = rowAt(event.target)
-      setTarget(folderOf(row))
       const path = pathOf(row) ?? null
       if (path === hovered.current) return
       hovered.current = path
@@ -51,10 +75,11 @@ export function useFileDrop(drop: (folder: string, transfer: DataTransfer) => vo
       if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) end()
     },
     onDrop: (event: DragEvent<HTMLElement>) => {
-      if (!carriesFiles(event)) return
-      event.preventDefault()
+      const drop = dropOf(event)
       end()
-      drop(folderOf(rowAt(event.target)), event.dataTransfer)
+      if (drop === null) return
+      event.preventDefault()
+      drop.run()
     },
   }
   return { target, handlers }

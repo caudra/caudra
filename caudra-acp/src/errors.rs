@@ -4,6 +4,7 @@ use std::path::Path;
 use agent_client_protocol_schema::v1::{Error as AcpError, ErrorCode, SessionId};
 use caudra_agent::session::control::ControlError;
 use caudra_providers::UserFailure;
+use caudra_providers::provider_accounts::RefusedProviderAccount;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -39,6 +40,11 @@ pub(crate) const AUTH_REQUIRED_DETAILS: &str =
 /// Where a failure's human text lives in `data`, beside `message`.
 pub(crate) const DATA_DETAILS: &str = "details";
 pub(crate) const DATA_KIND: &str = "kind";
+pub(crate) const DATA_PROVIDER: &str = "provider";
+pub(crate) const DATA_PROVIDER_ACCOUNT: &str = "providerAccount";
+pub(crate) const DATA_HUB_PROVIDER_ACCOUNT: &str = "hubProviderAccount";
+pub(crate) const DATA_RENEWABLE: &str = "renewable";
+pub(crate) const SIGN_IN_REFUSED_KIND: &str = "signInRefused";
 pub(crate) const RATE_LIMIT_KIND: &str = "rate_limit";
 pub(crate) const PLAN_CHOICE_NEEDED: &str = "the prompt would run in Plan behind work running outside Plan; send it again with _meta.caudra.planChoice \"queue\" to run it next or \"stop\" to stop that work";
 pub(crate) const PLAN_CHOICE_KIND: &str = "planChoice";
@@ -74,6 +80,25 @@ pub(crate) fn internal(e: &(impl Display + ?Sized)) -> AcpError {
 
 pub(crate) fn auth_required(text: &str) -> AcpError {
     described(ErrorCode::AuthRequired, text, json!({ DATA_DETAILS: text }))
+}
+
+/// [`auth_required`] naming the provider account whose sign-in was refused,
+/// so a client can offer to sign in to it again.
+pub(crate) fn sign_in_refused(refused: Option<&RefusedProviderAccount>) -> AcpError {
+    let Some(refused) = refused else {
+        return auth_required(AUTH_REQUIRED_DETAILS);
+    };
+    let mut data = json!({
+        DATA_DETAILS: AUTH_REQUIRED_DETAILS,
+        DATA_KIND: SIGN_IN_REFUSED_KIND,
+        DATA_PROVIDER: refused.provider,
+        DATA_PROVIDER_ACCOUNT: refused.name,
+        DATA_RENEWABLE: refused.renewable,
+    });
+    if let Some(hub_name) = &refused.hub_name {
+        data[DATA_HUB_PROVIDER_ACCOUNT] = json!(hub_name);
+    }
+    described(ErrorCode::AuthRequired, AUTH_REQUIRED_DETAILS, data)
 }
 
 /// A failure the agent or its provider reported, coded for what the client

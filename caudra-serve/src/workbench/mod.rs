@@ -146,6 +146,7 @@ impl From<confined::Error> for ApiError {
         let status = match &error {
             confined::Error::Path | confined::Error::Escape => StatusCode::FORBIDDEN,
             confined::Error::Dangling => StatusCode::NOT_FOUND,
+            confined::Error::Contained => StatusCode::BAD_REQUEST,
             confined::Error::TooLarge
             | confined::Error::DrawingTooLarge
             | confined::Error::UploadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -507,6 +508,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(DRAWING_EXPORT_PATH, post(drawing::export))
         .route("/worktrees/{id}/graph/review", post(graphs::review))
         .route("/worktrees/{id}/rename", post(files::rename))
+        .route("/worktrees/{id}/copy", post(files::copy))
         .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/upload", put(upload::upload))
         .route("/worktrees/{id}/upload/check", post(upload::check))

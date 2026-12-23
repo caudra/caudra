@@ -56,14 +56,20 @@ class ComputerWireTest {
     }
 
     @Test fun buildsTellTheirDownload() {
-        fun download(json: String) = parseBuilds("""{"view":{"version":"1","revision":"abc","archives":[[1,2]],"url":"https://x","download":$json}}""")
-        assertEquals(NodeBuilds("1", "abc", listOf(Digest(listOf(1, 2))), "https://x", Download.Idle), download("""{"state":"idle"}"""))
+        fun download(json: String) = parseBuilds("""{"view":{"version":"1","protocol":1,"archives":[[1,2]],"url":"https://x","download":$json}}""")
+        assertEquals(NodeBuilds("1", 1, listOf(Digest(listOf(1, 2))), "https://x", Download.Idle), download("""{"state":"idle"}"""))
         assertEquals(Download.Failed("disk full"), download("""{"state":"failed","error":"disk full"}""").download)
         assertEquals(
             Download.Running(Progress(5, null, null, null)),
             download("""{"state":"downloading","progress":{"phase":"downloading","done_bytes":5,"total_bytes":null,"bytes_per_second":null,"seconds_left":null}}""").download,
         )
         assertEquals(Download.Idle, download("""{"state":"verifying"}""").download)
+    }
+
+    @Test fun serverNamesParseAndAnAnswerWithoutThemHasNone() {
+        assertEquals(listOf("files", "rea"), parseServers("""{"hub":"h","state":"servers","names":["files","rea"]}"""))
+        assertEquals(emptyList<String>(), parseServers("""{"hub":"h","state":"servers","names":[]}"""))
+        assertEquals(emptyList<String>(), parseServers("{}"))
     }
 
     @Test fun accessSurvivesTheRoundTrip() {

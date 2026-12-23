@@ -10,7 +10,8 @@ use std::time::Duration;
 use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::images::ImageCost;
 use caudra_providers::provider_accounts::{
-    ProviderAccountExhaustion, ProviderAccountSwitch, Reroute, RoutedProviderAccount,
+    ProviderAccountExhaustion, ProviderAccountSwitch, RefusedProviderAccount, Reroute,
+    RoutedProviderAccount,
 };
 use caudra_providers::{
     AgentError, AutopilotOrigin, Billing, ContentBlock, DocumentSource, HookEventOrigin,
@@ -3966,6 +3967,9 @@ pub enum AgentEvent {
     StreamReset,
     AuthRequired {
         request_id: String,
+        /// The provider account whose sign-in was refused, where it is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<Box<RefusedProviderAccount>>,
     },
     AuthRestored,
     /// A side question's run started, took a step, or ended. It never enters
@@ -7731,6 +7735,7 @@ mod tests {
         rebound
             .send(AgentEvent::AuthRequired {
                 request_id: String::new(),
+                refused: None,
             })
             .unwrap();
         let envelope = rx.recv().unwrap();
@@ -7742,6 +7747,7 @@ mod tests {
             .send_envelope(Envelope {
                 event: AgentEvent::AuthRequired {
                     request_id: String::new(),
+                    refused: None,
                 },
                 subagent: None,
                 run_id: 1,
@@ -7759,6 +7765,7 @@ mod tests {
             .send_envelope(Envelope {
                 event: AgentEvent::AuthRequired {
                     request_id: String::new(),
+                    refused: None,
                 },
                 subagent: None,
                 run_id: BACKGROUND_EVENT_RUN_ID,

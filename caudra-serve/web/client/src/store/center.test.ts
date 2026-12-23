@@ -437,3 +437,24 @@ test.each([true, false])("an incognito chat closed in another scope does not com
 
   expect(tabsOf(page)).toEqual([HOME_TAB])
 })
+
+test("the tabs of a moved folder's files follow them in every scope, where they stand and as they showed them", () => {
+  const page = store(memoryStorage())
+  const file = (path: string, worktree = WORKTREE): CenterTab => ({ kind: "file", ...worktree, path })
+  const elsewhere = file("src/app.ts", { ...WORKTREE, worktree: "other" })
+  const state = page.getState()
+  state.openCenterTab(file("src/kept.ts"))
+  state.pickProject(APP)
+  for (const tab of [file("src/app.ts"), file("src2/app.ts"), elsewhere, file("lib/src/app.ts")]) state.openCenterTab(tab, { focus: true })
+  state.focusCenterTab(tabId(file("src/app.ts")))
+  state.setTextView(tabId(file("src/app.ts")), "source")
+
+  state.moveFileTabs(WORKTREE, "src", "lib/src")
+
+  const moved = tabId(file("lib/src/app.ts"))
+  expect(tabsOf(page).toSorted()).toEqual([HOME_TAB, moved, tabId(file("src2/app.ts")), tabId(elsewhere)].toSorted())
+  expect(focusedTab(page)).toBe(moved)
+  expect(page.getState().textView).toEqual({ [moved]: "source" })
+  state.pickProject(null)
+  expect(tabsOf(page)).toEqual([HOME_TAB, tabId(file("lib/src/kept.ts"))])
+})

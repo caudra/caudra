@@ -412,10 +412,14 @@ fn model_unavailable_message(message: &str) -> bool {
 fn api_user_message(status: u16, body: &str) -> String {
     match status {
         401 | 403 if is_html(body) => gateway_message(status).to_owned(),
-        401 => format!(
-            "{}{AUTH_HINT}",
-            labeled(AUTH_LABEL, AUTH_LABEL, body, DETAIL_CAP)
-        ),
+        401 => {
+            let message = labeled(AUTH_LABEL, AUTH_LABEL, body, DETAIL_CAP);
+            if message.contains(AUTH_LOGIN_COMMAND) {
+                message
+            } else {
+                message + AUTH_HINT
+            }
+        }
         429 => labeled(RATE_LIMIT_LABEL, RATE_LIMIT_FALLBACK, body, DETAIL_CAP),
         529 => labeled(OVERLOADED_LABEL, OVERLOADED_FALLBACK, body, DETAIL_CAP),
         _ => {
@@ -825,6 +829,15 @@ mod tests {
         assert_eq!(
             api_msg(401, BODY).user_message(),
             format!("{AUTH_LABEL}: {BODY}{AUTH_HINT}")
+        );
+    }
+
+    #[test]
+    fn a_failure_that_names_its_own_login_command_gets_no_second_one() {
+        const ENDED: &str = "sign in again with `caudra auth login openai --name work`";
+        assert_eq!(
+            api_msg(401, ENDED).user_message(),
+            format!("{AUTH_LABEL}: {ENDED}")
         );
     }
 

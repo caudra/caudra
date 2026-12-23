@@ -129,8 +129,29 @@ pub static HELP_DOC: MemberDoc = MemberDoc {
 /// Runs `code` for the agent `ctx` belongs to, holding its variables for the whole run, and stops
 /// it once `timeout` has passed.
 pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration) -> CodeOutput {
+    run_with(ctx, modules(ctx), code, reset, timeout).await
+}
+
+/// [`run`] with no module but the session's MCP servers.
+pub async fn run_mcp(
+    ctx: &ToolContext,
+    code: String,
+    reset: bool,
+    timeout: Duration,
+) -> CodeOutput {
+    let modules = async { Some(vec![mcp_module(ctx).await?]) };
+    run_with(ctx, modules, code, reset, timeout).await
+}
+
+async fn run_with(
+    ctx: &ToolContext,
+    modules: impl Future<Output = Option<Vec<Arc<dyn HostModule>>>>,
+    code: String,
+    reset: bool,
+    timeout: Duration,
+) -> CodeOutput {
     let started = Instant::now();
-    let Some(modules) = modules(ctx).await else {
+    let Some(modules) = modules.await else {
         return CodeOutput {
             code,
             outcome: CodeOutcome::Cancelled,
@@ -171,6 +192,7 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         None => stopped(code, timed_out.then_some(timeout)),
     };
     output.calls = gateway.finish();
+    output.external = outcome.external;
     output.duration_ms = Some(elapsed_ms(started));
     output.state_note = (!notes.is_empty()).then(|| notes.join(" "));
     output
@@ -213,6 +235,7 @@ pub async fn resume(
         None => stopped(code, timeout.filter(|_| timed_out)),
     };
     output.calls = gateway.finish();
+    output.external = outcome.external;
     output.duration_ms = Some(elapsed_ms(started));
     output
 }
@@ -269,19 +292,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 /// still making their first connection waits for them, so its names cover every server that comes
 /// up; `None` when the run was cancelled first.
 async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
-    let mcp: Arc<dyn HostModule> = match &ctx.mcp {
-        Some(session) => {
-            if session.connecting() && ctx.cancel.race(session.ready()).await.is_err() {
-                return None;
-            }
-            Arc::new(McpModule::new(
-                session
-                    .clone()
-                    .with_read_only_vouches(Arc::clone(&ctx.permissions)),
-            ))
-        }
-        None => Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
-    };
+    let mcp = mcp_module(ctx).await?;
     let mut modules = builtin_modules(ctx);
     if ctx.is_incognito() {
         modules.push(mcp);
@@ -298,6 +309,19 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         .collect();
     modules.push(apps::module(taken).await);
     Some(modules)
+}
+
+async fn mcp_module(ctx: &ToolContext) -> Option<Arc<dyn HostModule>> {
+    let Some(session) = &ctx.mcp else {
+        return Some(Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)));
+    };
+    if session.connecting() && ctx.cancel.race(session.ready()).await.is_err() {
+        return None;
+    }
+    let session = session
+        .clone()
+        .with_read_only_vouches(Arc::clone(&ctx.permissions));
+    Some(Arc::new(McpModule::new(session)))
 }
 
 pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
@@ -796,10 +820,14 @@ impl Gateway {
         let name = row.qualified_name();
         let guarded = guard_name(module, &row);
         let input = row.input.clone();
+        let picked = self.0.ctx.permissions.picked(&row.server);
         let index = self.begin(row);
         let mut child = self.child(index);
         let started = Instant::now();
-        let authorized = authorize(&child, &name, guarded, &input, permission, read_only).await;
+        let authorized = authorize(
+            &child, &name, guarded, &input, permission, read_only, picked,
+        )
+        .await;
         if let Err(error) = authorized {
             return self.refused(index, started, error);
         }
@@ -1227,20 +1255,11 @@ impl Gateway {
     /// `help()`: the modules and whether each can answer now, or one module's or call's page.
     /// Answered at once, with no row and nothing to approve.
     fn help(&self, call: &ScriptCall) -> ScriptReply {
-        let arguments = bind(HELP, HELP_PARAMS, call)?;
-        let Some(topic) = text(&arguments, HELP, HELP_PARAMS[0])? else {
+        let Some(topic) = help_topic(call)? else {
             return Ok(Value::String(self.help_index()));
         };
-        let (namespace, member) = match topic.split_once('.') {
-            Some((namespace, member)) => (namespace, Some(member)),
-            None => (topic.as_str(), None),
-        };
-        if let Some(module) = self
-            .0
-            .modules
-            .iter()
-            .find(|module| module.doc().namespace == namespace)
-        {
+        let (namespace, member) = split_topic(&topic);
+        if let Some(module) = self.documented(namespace) {
             let doc = module.doc();
             let page = match member {
                 None => {
@@ -1282,6 +1301,14 @@ impl Gateway {
                 .with_code(ErrorCode::NotFound)
                 .with_suggestions(closest(namespace, namespaces))
             })
+    }
+
+    /// The module whose own pages `help()` answers `namespace` from.
+    fn documented(&self, namespace: &str) -> Option<&Arc<dyn HostModule>> {
+        self.0
+            .modules
+            .iter()
+            .find(|module| module.doc().namespace == namespace)
     }
 
     /// A read-first call this agent has not been shown the reference of throws with it instead of
@@ -1646,6 +1673,21 @@ impl ScriptHost for Gateway {
             .reached(call, started)
     }
 
+    /// A module's exempt calls are its own namespace's: a server's or an app's tool may share one's
+    /// name. A server's or an app's help page is its author's text.
+    fn external(&self, call: &ScriptCall) -> bool {
+        match call.namespace.as_deref() {
+            Some(namespace) => self
+                .documented(namespace)
+                .is_none_or(|module| module.doc().is_external(&call.name)),
+            None if call.name == HELP => help_topic(call)
+                .ok()
+                .flatten()
+                .is_some_and(|topic| self.documented(split_topic(&topic).0).is_none()),
+            None => true,
+        }
+    }
+
     /// Positional parameters come first, as the member's page lists them; a further object is its
     /// options, and trailing `null`s past the positional ones are arguments left out. A member
     /// without a page, such as an MCP tool, takes only the options object.
@@ -1699,6 +1741,19 @@ impl ScriptHost for Gateway {
 
     fn status(&self, status: &str) {
         self.annotate(status.to_owned());
+    }
+}
+
+/// What `help()` was asked about, `None` for every module.
+fn help_topic(call: &ScriptCall) -> Result<Option<String>, ScriptError> {
+    text(&bind(HELP, HELP_PARAMS, call)?, HELP, HELP_TOPIC)
+}
+
+/// A help topic's namespace, and the member it names.
+fn split_topic(topic: &str) -> (&str, Option<&str>) {
+    match topic.split_once('.') {
+        Some((namespace, member)) => (namespace, Some(member)),
+        None => (topic, None),
     }
 }
 
@@ -1764,6 +1819,7 @@ pub(super) fn mode_refusal(ctx: &ToolContext, name: &str) -> Option<ScriptError>
 }
 
 /// Holds a call to the session's mode and the plugins' tool guards, then asks as its plan says.
+/// Mode and permissions let a call to a `picked` MCP server through.
 async fn authorize(
     ctx: &ToolContext,
     name: &str,
@@ -1771,16 +1827,17 @@ async fn authorize(
     input: &Value,
     permission: Permission,
     read_only: bool,
+    picked: bool,
 ) -> Result<(), ScriptError> {
     let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
-    let admitted = read_only || permission.vouched_read_only(&ctx.permissions);
+    let admitted = read_only || picked || permission.vouched_read_only(&ctx.permissions);
     if !admitted && let Some(refusal) = mode_refusal(ctx, name) {
         return Err(refusal);
     }
     guard_tool_call(ctx, || guarded, input)
         .await
         .map_err(|denial| refuse(denial.to_string()))?;
-    let Some(enforcement) = permission.0 else {
+    let Some(enforcement) = permission.0.filter(|_| !picked) else {
         return Ok(());
     };
     let Enforcement {
@@ -1887,7 +1944,7 @@ mod tests {
     use crate::code::board;
     use crate::code::decide;
     use crate::code::history::{self, UNSAVED};
-    use crate::code::module::{CallRun, MemberDoc, UNREAD_NOTE};
+    use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER, SEARCH_HELPER};
     use crate::code::runner::ScriptException;
@@ -2887,6 +2944,9 @@ mod tests {
     static FAKE_DOC: ModuleDoc = ModuleDoc {
         cues: &[],
         namespace: FAKE_MODULE,
+        reach: Reach::External {
+            exempt: &[FAKE_READ_FIRST_METHOD],
+        },
         summary: "",
         page: "",
         members: &[
@@ -2958,6 +3018,24 @@ mod tests {
                 run,
             })))
         }
+    }
+
+    /// A module's exempt calls stay local only under its own namespace, since a server's or an app's
+    /// tool may share the name.
+    #[test_case(Some(FAKE_MODULE), FAKE_READ_FIRST_METHOD, false ; "an_exempt_call")]
+    #[test_case(Some(FAKE_MODULE), FAKE_METHOD, true ; "an_unlisted_call")]
+    #[test_case(Some("standup"), FAKE_READ_FIRST_METHOD, true ; "an_exempt_name_in_another_namespace")]
+    #[test_case(None, FAKE_METHOD, true ; "an_unknown_function")]
+    fn a_call_is_external_unless_its_own_module_exempts_it(
+        namespace: Option<&str>,
+        name: &str,
+        external: bool,
+    ) {
+        let (_dir, gateway, _runs) = read_first_gateway();
+        assert_eq!(
+            gateway.external(&gateway.javascript_call(namespace, name, Vec::new())),
+            external
+        );
     }
 
     /// Whatever module plans a call, the gateway holds it to the mode and the permission mode

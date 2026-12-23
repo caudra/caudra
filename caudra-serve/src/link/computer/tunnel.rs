@@ -11,8 +11,8 @@ use caudra_link::control::{ComputerBinding, Counter, Message, ProcessKind, read_
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::records;
 use caudra_link::{
-    Channel, ChannelKind, CloseCode, ComputerInvitation, Link, LinkError, NodeId, OpenHeader,
-    PublicIdentity, Responder, Result,
+    COMPUTER_PROTOCOL_VERSION, Channel, ChannelKind, CloseCode, ComputerInvitation, Link,
+    LinkError, NodeId, OpenHeader, PublicIdentity, Responder, Result,
 };
 use caudra_storage::computers::ComputerStore;
 use caudra_storage::id::ComputerId;
@@ -25,7 +25,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::local::{RECHECK, invalidated};
-use super::{LinkHub, PAIR_LIMIT, blocking, build, now_ms};
+use super::{LinkHub, PAIR_LIMIT, blocking, now_ms};
 use crate::access::Scope;
 use crate::computers::ComputerService;
 use crate::computers::nodes::NODE_UPDATE_LIMIT;
@@ -44,7 +44,7 @@ struct Target {
     binding: ComputerBinding,
     archive_sha256: [u8; 32],
     epoch: Counter,
-    build: String,
+    protocol: u16,
 }
 
 impl Target {
@@ -52,7 +52,7 @@ impl Target {
         if current.binding.boot < self.binding.boot
             || current.archive_sha256 != self.archive_sha256
             || current.epoch != self.epoch
-            || current.build != self.build
+            || current.protocol != self.protocol
         {
             return Err(denied());
         }
@@ -224,7 +224,7 @@ impl Forwarding {
         let (hub, host) = (self.hub, self.host);
         if target.epoch != self.epoch
             || !self.allowed.contains(&target.binding.computer)
-            || target.build != build()?
+            || target.protocol != COMPUTER_PROTOCOL_VERSION
             || target.binding.hub != hub
             || target.binding.host != host
         {
@@ -339,7 +339,6 @@ impl LinkHub {
         self: &Arc<Self>,
         binding: &ComputerBinding,
         archive_sha256: [u8; 32],
-        version: String,
     ) -> Result<()> {
         if binding.hub != self.own_id() || binding.host == binding.hub {
             return Err(denied());
@@ -358,7 +357,7 @@ impl LinkHub {
             binding: binding.clone(),
             archive_sha256,
             epoch,
-            build: version.clone(),
+            protocol: COMPUTER_PROTOCOL_VERSION,
         };
         let header = OpenHeader::new(
             ChannelKind::ComputerTunnel,
@@ -406,7 +405,7 @@ impl LinkHub {
                     Ok(())
                 }).await.map_err(|_| LinkError::Timeout)??;
                 let via = WorkHost::Linked { link: link.clone(), tunnel: id };
-                self.accept_computer(&route, binding.host, records(channel), version, via, None).await
+                self.accept_computer(&route, binding.host, records(channel), via, None).await
             } => result,
         };
         if let Err(error) = &result {
@@ -432,8 +431,8 @@ mod tests {
     use caudra_link::invitation::INVITATION_TTL;
     use caudra_link::transport::{memory_pair, records};
     use caudra_link::{
-        ChannelKind, CloseCode, ComputerHub, HubTrust, Invitation, Link, LinkError, LinkOptions,
-        NodeIdentity, PIPE_CAPACITY, Session,
+        COMPUTER_PROTOCOL_VERSION, ChannelKind, CloseCode, ComputerHub, HubTrust, Invitation, Link,
+        LinkError, LinkOptions, NodeIdentity, PIPE_CAPACITY, Session,
     };
     use caudra_storage::StateDir;
     use caudra_storage::computers::ComputerStore;
@@ -458,7 +457,6 @@ mod tests {
     use crate::route::tests::loopback;
     use crate::test_server::private_dir;
 
-    const BUILD: &str = "fixture+revision";
     const DIGEST: [u8; 32] = [3; 32];
     const ADDRESS: &str = "ws://127.0.0.1/link";
     const IMAGE: &str = "docker.io/library/ubuntu:24.04";
@@ -481,7 +479,7 @@ mod tests {
             binding: binding(NodeId::generate(), NodeId::generate()),
             archive_sha256: DIGEST,
             epoch: Counter(1),
-            build: BUILD.into(),
+            protocol: COMPUTER_PROTOCOL_VERSION,
         };
         let reject = |change: fn(&mut Target)| {
             let mut offered = target.clone();
@@ -492,7 +490,7 @@ mod tests {
             assert!(previous == target);
         };
         reject(|t| t.epoch.0 += 1);
-        reject(|t| t.build.push('x'));
+        reject(|t| t.protocol += 1);
         reject(|t| t.archive_sha256[0] += 1);
         reject(|t| t.binding.boot = 0);
         reject(|t| t.binding.revision += 1);
@@ -629,13 +627,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                    let opts = options(
-                        &session,
-                        &request.binding,
-                        ProcessKind::Headless,
-                        BUILD.into(),
-                    )
-                    .unwrap();
+                    let opts = options(&session, &request.binding, ProcessKind::Headless).unwrap();
                     drive(session, opts, |link| async {
                         ready.send(()).unwrap();
                         sessions::serve(
@@ -732,11 +724,8 @@ mod tests {
                         .unwrap();
                 }
             };
-            let (result, (), ()) = tokio::join!(
-                hub.connect_remote(&binding, DIGEST, BUILD.into()),
-                answering,
-                end
-            );
+            let (result, (), ()) =
+                tokio::join!(hub.connect_remote(&binding, DIGEST), answering, end);
             if !lost {
                 assert!(matches!(result, Err(LinkError::Closed(CloseCode::Revoked))));
             }
@@ -746,5 +735,17 @@ mod tests {
         .unwrap();
         driver.abort();
         serving.abort();
+    }
+}
+
+#[cfg(test)]
+mod recorded {
+    use super::{Start, Target};
+    use crate::link::computer::samples::assert_recorded;
+
+    #[test]
+    fn targets_stay_as_recorded() {
+        assert_recorded::<Target>("tunnel::Target");
+        assert_recorded::<Start>("tunnel::Start");
     }
 }

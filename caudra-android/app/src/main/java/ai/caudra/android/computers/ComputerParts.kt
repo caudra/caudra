@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -161,19 +162,49 @@ internal fun <T> Choices(title: String, value: T, choices: List<Choice<T>>, enab
 }
 
 @Composable
+internal fun CheckRow(label: String, detail: String?, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = touchTarget).toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = change)
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = if (detail == null) Alignment.CenterVertically else Alignment.Top,
+    ) {
+        Checkbox(checked, null, enabled = enabled)
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge)
+            detail?.let { Muted(it) }
+        }
+    }
+}
+
+@Composable
 internal fun RetentionChoices(value: Retention, enabled: Boolean, choose: (Retention) -> Unit) = Choices(
     KEEPING, value,
     listOf(Choice(Retention.Hub, KEEP_ON_HUB, KEEP_ON_HUB_DETAIL), Choice(Retention.GuestOnly, KEEP_INSIDE, KEEP_INSIDE_DETAIL)), enabled, choose,
 )
 
-/** The model and what tools may do, which each turn chooses anew. */
+/** The MCP servers the computer offers, and those picked before that it no longer does, so they can be dropped. */
 @Composable
-internal fun TurnOptions(form: TurnForm, access: ModelAccess, last: String? = null) {
+private fun ServerChoices(form: TurnForm, offered: List<String>) {
+    val names = (offered + form.servers).distinct()
+    if (names.isEmpty()) return
+    Column {
+        FieldTitle(SERVERS)
+        Muted(SERVERS_DETAIL)
+        for (name in names) CheckRow(name, null, name in form.servers, !form.busy) {
+            form.servers = if (it) form.servers + name else form.servers - name
+        }
+    }
+}
+
+/** The model, what tools may do and the MCP servers, which go with each turn. */
+@Composable
+internal fun TurnOptions(form: TurnForm, access: ModelAccess, servers: List<String>, last: String? = null) {
     Choices(MODEL, form.selection(access, last), access.models.map { Choice(it.key, it.key.model, it.key.account) }, !form.busy) { form.model = it }
     Choices(
         TOOLS, form.tools,
         listOf(Choice(ToolAccess.ReadOnly, READ_ONLY, READ_ONLY_DETAIL), Choice(ToolAccess.Ask, ASK_FIRST, ASK_FIRST_DETAIL)), !form.busy,
     ) { form.tools = it }
+    ServerChoices(form, servers)
 }
 
 /** Why a prompt did not start a turn, or may have although the hub never answered. */

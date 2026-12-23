@@ -536,7 +536,7 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.asks = session.asks.filter(isDeferred)
       const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
       unsettle(draft, (subagentId) => subagentId === null || !working.has(subagentId))
-      if (event.error !== null) notice(draft, event.error, "error")
+      if (event.error !== null) notice(draft, event.error, "error", event.signInRefused)
       else if (event.stopReason === "cancelled") notice(draft, STOPPED_TEXT, "stopped")
       draft.turns.end(event.error !== null ? "failed" : event.stopReason === "cancelled" ? "cancelled" : "finished", draft.now)
       return

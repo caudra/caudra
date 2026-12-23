@@ -10,7 +10,7 @@ use caudra_config::providers::{SwitchStrategy, SwitchingDef};
 use caudra_grab::grab_scope;
 use caudra_providers::Billing;
 use caudra_providers::provider_accounts::{
-    PoolStatus, ProviderAccountExhaustion, ProviderAccountKind, ProviderAccountStatus,
+    LoginEnd, PoolStatus, ProviderAccountExhaustion, ProviderAccountKind, ProviderAccountStatus,
     ProviderAccountTier, QuotaWindow, SelectionMode, pinnable,
 };
 use caudra_storage::provider_accounts::{
@@ -53,6 +53,8 @@ const MILLIS_PER_SECOND: u64 = 1_000;
 const CARD_SWITCH_LIMIT: usize = 3;
 const RENAME_HINT: &str = "Lowercase letters, digits, - and _, then Enter";
 const SIGNED_OUT_HINT: &str = "Signed out. Enter signs in again.";
+const LOGIN_ENDED_HINT: &str = "The provider ended this login. Enter signs in again.";
+const LOGIN_ENDS_SOON_HINT: &str = "The provider ends this login soon. Sign in again with /login.";
 const NO_READING_HINT: &str = "No quota reading yet. Ctrl+R asks for one.";
 const METERED_HINT: &str = "Pay per token.";
 const FALLBACK_HINT: &str = "Auto moves a session onto it once every subscription is spent.";
@@ -1183,6 +1185,8 @@ pub(crate) fn provider_account_detail(
         ProviderAccountKind::HubUnreachable => vec![HUB_UNREACHABLE.into()],
     };
     details.extend(email.as_ref().or(organization.as_ref()).cloned());
+    let login_end = provider_account.login_end(now_ms);
+    details.extend(login_end.map(|end| end.to_string()));
     if provider_account.fallback {
         details.push("fallback".into());
     }
@@ -1202,6 +1206,7 @@ pub(crate) fn provider_account_detail(
             format_elapsed(until_ms.saturating_sub(now_ms) / MILLIS_PER_SECOND)
         )),
         None if provider_account.tier == ProviderAccountTier::Spent
+            && login_end != Some(LoginEnd::Ended)
             && provider_account.kind != ProviderAccountKind::SignedOut =>
         {
             details.push("spent".into());
@@ -1228,6 +1233,14 @@ fn info_lines(
     if provider_account.kind == ProviderAccountKind::SignedOut {
         lines.push(note(SIGNED_OUT_HINT));
         return lines;
+    }
+    match provider_account.login_end(view.now_ms) {
+        Some(LoginEnd::Ended) => {
+            lines.push(note(LOGIN_ENDED_HINT));
+            return lines;
+        }
+        Some(LoginEnd::Soon { .. }) => lines.push(note(LOGIN_ENDS_SOON_HINT)),
+        None => {}
     }
     if provider_account.lend_only {
         lines.push(note(LEND_ONLY_HINT));
@@ -1468,6 +1481,7 @@ pub(crate) mod tests {
             lend_only: false,
             configured: false,
             identity: AccountIdentity::default(),
+            login_ends_at: None,
             masked_key: None,
             env_var: (kind == ProviderAccountKind::EnvKey).then(|| ENV_VAR.into()),
             windows: Vec::new(),
@@ -1704,16 +1718,12 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn enter_on_a_signed_out_provider_account_signs_in_to_it() {
-        let mut modal = opened(view(
-            ProviderAccountSelection::Auto,
-            vec![provider_account(
-                PERSONAL,
-                ProviderAccountKind::SignedOut,
-                Billing::Api,
-            )],
-        ));
+    #[test_case(provider_account(PERSONAL, ProviderAccountKind::SignedOut, Billing::Api) ; "signed_out")]
+    #[test_case(ProviderAccountStatus { login_ends_at: Some(NOW_MS), ..subscription(PERSONAL) } ; "login_ended")]
+    fn enter_on_a_provider_account_without_a_login_signs_in_to_it(
+        provider_account: ProviderAccountStatus,
+    ) {
+        let mut modal = opened(view(ProviderAccountSelection::Auto, vec![provider_account]));
 
         assert_eq!(
             press(&mut modal, key::ENTER),
@@ -2035,6 +2045,19 @@ pub(crate) mod tests {
             provider_account_detail(&provider_account, NOW_MS),
             "Max · me@example.com · 5h 41% left · blocked for 2h00m"
         );
+    }
+
+    #[test_case(None, "subscription" ; "unknown")]
+    #[test_case(Some(NOW_MS + 73 * HOUR_MS), "subscription" ; "later")]
+    #[test_case(Some(NOW_MS + 5 * HOUR_MS), "subscription · sign in again within 5h" ; "soon")]
+    #[test_case(Some(NOW_MS), "subscription · login ended" ; "ended")]
+    fn the_detail_says_when_a_login_ends(login_ends_at: Option<u64>, expected: &str) {
+        let provider_account = ProviderAccountStatus {
+            login_ends_at,
+            ..subscription(PERSONAL)
+        };
+
+        assert_eq!(provider_account_detail(&provider_account, NOW_MS), expected);
     }
 
     #[test]
