@@ -66,6 +66,12 @@ class ComputerWireTest {
         assertEquals(Download.Idle, download("""{"state":"verifying"}""").download)
     }
 
+    @Test fun serverNamesParseAndAnAnswerWithoutThemHasNone() {
+        assertEquals(listOf("files", "rea"), parseServers("""{"hub":"h","state":"servers","names":["files","rea"]}"""))
+        assertEquals(emptyList<String>(), parseServers("""{"hub":"h","state":"servers","names":[]}"""))
+        assertEquals(emptyList<String>(), parseServers("{}"))
+    }
+
     @Test fun accessSurvivesTheRoundTrip() {
         val quota = """{"maximum":{"tokens":10,"cost_micros":20},"attempts":3,"concurrent":1}"""
         val access = """{"initiation":"guest","retention":"hub","models":[{"model":"m","account":"a","output_cap":8}],"daily":$quota,"parent":$quota}"""
