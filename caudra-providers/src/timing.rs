@@ -19,7 +19,7 @@ use url::Url;
 use crate::model::{Model, ModelInfo, TokenUsage};
 use crate::model_data::Current;
 use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, WireRequest};
-use crate::provider_accounts::Failover;
+use crate::provider_accounts::{Failover, RefusedProviderAccount};
 use crate::providers::aperture;
 use crate::providers::local::{LLAMACPP, OLLAMA};
 use crate::{
@@ -456,6 +456,13 @@ impl Provider for Timed {
         cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Failover> {
         self.inner.failover(error, cache_key)
+    }
+
+    fn refused_provider_account(
+        &self,
+        cache_key: Option<&CacheKey>,
+    ) -> Option<RefusedProviderAccount> {
+        self.inner.refused_provider_account(cache_key)
     }
 
     fn adjust_model(&self, model: &mut Model) {

@@ -4,6 +4,7 @@
 //! crash or a closed session kept back.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use caudra_storage::StateDir;
@@ -17,6 +18,9 @@ use workcell_js_runtime::Surface;
 
 use super::gateway;
 use super::js::started_store;
+use crate::ToolDoneEvent;
+use crate::agent::tool_dispatch::screen_result;
+use crate::decisions::Destination;
 use crate::mailbox::SessionMailbox;
 use crate::restart::{DanglingCall, InterruptedCodeRun, OwedCodeReport, RestoredWork, RunDeadline};
 #[cfg(test)]
@@ -116,7 +120,7 @@ pub fn plan(work: &RestoredWork, dangling: &[DanglingCall]) -> (Vec<CodeResume>,
 
 /// The reports resumed runs of `session` still owe it, as a load finds them: one a crash or a
 /// closed session kept from reaching it. A run that ended before its report was written owes one
-/// built from how it ended.
+/// that says only its status.
 pub fn owed_reports(
     database: &SessionDatabase,
     session: SessionId,
@@ -140,8 +144,9 @@ pub async fn redeliver(state_dir: StateDir, session: SessionId, reports: Vec<Owe
 
 /// Resumes `resume` under `ctx`, then mails what it came to to `session` as a report. The run owes
 /// the report from before it starts until the session has it, so a crash or a closed session in
-/// between leaves it to the next load. A run the runner refused before it opened its journal is
-/// finished here, so no later load finds it.
+/// between leaves it to the next load. What strangers wrote may have reached the run, so its result
+/// is screened before the report is written, as tool dispatch screens a `code` result. A run the
+/// runner refused before it opened its journal is finished here, so no later load finds it.
 pub async fn resume(
     ctx: &ToolContext,
     state_dir: StateDir,
@@ -173,7 +178,19 @@ pub async fn resume(
         .outcome
         .describe()
         .unwrap_or_else(|| INTERRUPTED_DETAIL.to_owned());
-    let report = format!("{}\n\n{}", resumed_headline(&call_id), output.model_text());
+    let mut done = ToolDoneEvent::success(
+        call_id.clone(),
+        Arc::from(CODE_TOOL_NAME),
+        output.model_text(),
+    );
+    if output.external {
+        screen_result(&mut done, CODE_TOOL_NAME, Destination::Report, ctx).await;
+    }
+    let report = format!(
+        "{}\n\n{}",
+        resumed_headline(&call_id),
+        done.composed_model_output()
+    );
     let kept = {
         let (state_dir, run_id, report) = (state_dir.clone(), run_id.clone(), report.clone());
         let detail = format!("{INTERRUPTED_DETAIL}, and {reason}");
@@ -225,16 +242,14 @@ fn resumed_headline(call_id: &str) -> String {
     format!("The `code` call `{call_id}` that Caudra stopped resumed from its journal.")
 }
 
-/// The report of a resumed run that ended before its report was written, from how it ended.
+/// The report of a resumed run that ended before its report was written. It leaves out what the run
+/// returned or threw, which nothing screened.
 fn unreported(run: &ScriptRunRow) -> String {
     let call = run.tool_use_id.as_deref().unwrap_or_default();
-    let ended = match &run.detail {
-        Some(detail) => format!("{}: {detail}", run.status.as_str()),
-        None => run.status.as_str().to_owned(),
-    };
     format!(
-        "{} Caudra stopped again before it reported the result, so only how the run ended was kept: {ended}",
-        resumed_headline(call)
+        "{} Caudra stopped again before it checked and reported the result, so only the run's status is known: {}. Its calls may have taken effect, so check before repeating one.",
+        resumed_headline(call),
+        run.status.as_str()
     )
 }
 
@@ -444,12 +459,13 @@ mod tests {
     /// A crash after a resumed run finished, before its report reached the session, leaves the
     /// report to the next load, which delivers it once.
     #[test_case(Some(REPORT), REPORT ; "its_report_written")]
-    #[test_case(None, RESULT ; "before_its_report_was_written")]
+    #[test_case(None, ScriptRunStatus::Fulfilled.as_str() ; "before_its_report_was_written")]
     fn a_report_a_crash_kept_back_reaches_the_next_load_once(report: Option<&str>, expected: &str) {
         let stored = Stored::new();
         let reports = reload_twice(&stored, report);
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].contains(expected), "{reports:?}");
+        assert!(!reports[0].contains(RESULT), "{reports:?}");
     }
 
     #[test]

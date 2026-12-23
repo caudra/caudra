@@ -3,7 +3,7 @@ import { cn } from "cn"
 
 import type { ProviderAccount, ProviderAccountPool } from "@/provider-accounts/api"
 import type { NodeProviderAccounts } from "@/provider-accounts/fleet"
-import { providerAccountName, providerAccountStates, LEND_ONLY, LEND_ONLY_DETAIL, listedAge, NO_PROVIDER_ACCOUNTS, NODE_NO_PROVIDER_ACCOUNTS, readingAge, sessionUsage, type Thresholds } from "@/provider-accounts/usage"
+import { providerAccountName, providerAccountStates, LEND_ONLY, LEND_ONLY_DETAIL, listedAge, loginEndDate, NO_PROVIDER_ACCOUNTS, NODE_NO_PROVIDER_ACCOUNTS, readingAge, sessionUsage, type Thresholds } from "@/provider-accounts/usage"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { QuotaWindowRow } from "#web/provider-accounts/quota-bar"
 import { AttentionMark } from "#web/attention/context"
@@ -45,7 +45,7 @@ function ProviderAccountCard({ node, provider, providerAccount, thresholds }: { 
           {providerAccount.lend_only && <StatusPill size="sm" label={LEND_ONLY} title={LEND_ONLY_DETAIL} />}
         </>
       }
-      meta={[providerAccount.plan, readingAge(providerAccount.reading_age_secs)].filter(Boolean).join(" · ")}
+      meta={[providerAccount.plan, loginEndDate(providerAccount), readingAge(providerAccount.reading_age_secs)].filter(Boolean).join(" · ")}
       className={cn(focus.focused && FOCUSED_RING)}
       {...focus.attributes}
     >

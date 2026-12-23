@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::future::pending;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_link::control::ComputerBinding;
@@ -13,7 +14,7 @@ use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use super::guest::root_script;
 use super::network::FIREWALL;
@@ -25,7 +26,7 @@ use super::{
 #[cfg(debug_assertions)]
 use crate::backend::Command;
 use crate::backend::{BackendError, Cancel, ExecEvent, ExecRun, ExecSpec};
-use crate::firewall::{Mode, Policy, package_mirrors};
+use crate::firewall::{Mode, Policy, update_access};
 use crate::microsandbox::node::{BuildPin, GuestTarget, NodeArchive, NodeLaunch, NodeProcess};
 
 pub(super) const SCRIPT: &str = include_str!("../../../computer-images/update-system.sh");
@@ -33,16 +34,27 @@ pub(super) const ARGV0: &str = "caudra-update";
 pub const CHECK: &str = "check";
 pub const DIRECT: &str = "direct";
 pub(super) const MIRRORS: &str = "mirrors";
+/// Ends the upgrade script that an update cut short left running.
+pub(super) const STOP: &str = "stop";
 pub(super) const UNSUPPORTED_EXIT: i32 = 3;
 pub(super) const UNCHANGED_EXIT: i32 = 4;
-const UPGRADE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much longer than a command may run its output may stay open, as a process it left does.
+const OUTPUT_GRACE: Duration = Duration::from_secs(30);
 const NODE_RECHECK: Duration = Duration::from_secs(1);
+/// How long a check waits for a change of the computer under way, such as a new firewall.
+pub(super) const CHANGE_LIMIT: Duration = Duration::from_secs(5);
+const CHANGE_POLL: Duration = Duration::from_millis(100);
 const NODE: &str = "computer node";
 const LOCAL_ENROLLMENT: &str = "Choose a computer enrolled with this machine's hub.";
 const STOPPED: &str = "To stage a node update for the next boot, choose a stopped computer.";
 const NODE_DISKS: &str = "The private node disks aren't available. Stop the computer and start it normally before restarting the node.";
 const MAX_LINE: usize = 4096;
 const KEPT_LINES: usize = 3;
+pub(super) const MAX_WARNINGS: usize = 16;
+/// Starts a line of the update script that is kept beside the result.
+pub(super) const WARNING_PREFIX: &str = "caudra-warning: ";
 const PUBLISH_NOTES: &str = "Package updates";
 pub(super) const TEMPORARY: &str = "temporary computers are not updated";
 pub(super) const NO_NETWORK: &str = "it has no network";
@@ -51,8 +63,11 @@ pub(super) const FOLLOWER_CHANGED: &str =
     "it started again since you agreed, so it was left as it is";
 const FOLLOWER_STOPPED: &str =
     "it stopped since you agreed; it gets the new version when it next starts";
+pub(super) const NEVER_ENDED: &str =
+    "The package upgrade took too long or left a program running, so it was stopped.";
 const VERSION_CHANGED: &str = "its template no longer uses the version you agreed to";
-pub(super) const UNSUPPORTED: &str = "its system uses none of apt, dnf, apk and pacman";
+pub(super) const UNSUPPORTED: &str =
+    "it has none of apt, dnf, apk and pacman, and no upgrade scripts";
 pub(super) const MIRRORS_BLOCKED: &str =
     "its firewall blocks its package mirrors. Allow them first";
 
@@ -137,6 +152,8 @@ pub struct UpdateProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateReport {
     Progress(UpdateProgress),
+    /// What the update left undone so far, a line each, whatever its result.
+    Warning(String),
     Finished(UpdateResult),
 }
 
@@ -160,7 +177,7 @@ pub enum UpdateResult {
     Cancelled,
 }
 
-type Report<'a> = &'a (dyn Fn(UpdateProgress) + Send + Sync);
+type Report<'a> = &'a (dyn Fn(UpdateReport) + Send + Sync);
 
 enum Upgrade {
     Changed,
@@ -187,7 +204,11 @@ impl Output {
     }
 
     fn end_line(&mut self, report: &(dyn Fn(String) + Send + Sync)) {
-        let line = String::from_utf8_lossy(&self.partial).trim().to_owned();
+        let line: String = String::from_utf8_lossy(&self.partial)
+            .chars()
+            .filter(|&character| character == '\t' || !character.is_control())
+            .collect();
+        let line = line.trim().to_owned();
         self.partial.clear();
         if line.is_empty() {
             return;
@@ -337,13 +358,13 @@ impl Computers {
         join_all(targets.iter().enumerate().map(|(index, target)| {
             let slots = &slots;
             async move {
-                let item = |progress| report(index, UpdateReport::Progress(progress));
+                let item = |update| report(index, update);
                 let slot = if target.running {
                     Some(None)
                 } else if let Ok(permit) = slots.try_acquire() {
                     Some(Some(permit))
                 } else {
-                    item(UpdateProgress::of(UpdatePhase::Waiting));
+                    item(UpdateReport::phase(UpdatePhase::Waiting));
                     until_cancelled(cancel, slots.acquire())
                         .await
                         .and_then(Result::ok)
@@ -589,6 +610,9 @@ impl Computers {
         })
     }
 
+    /// Whether `binding` still runs at `boot` behind its enforced firewall. A change under way
+    /// holds the computer's lock and leaves the firewall unconfirmed for a moment, so a check
+    /// it fails is decided once the lock is free.
     pub async fn check_node_boot(
         &self,
         name: &str,
@@ -596,7 +620,18 @@ impl Computers {
         boot: u64,
     ) -> Result<(), RegistryError> {
         let record = self.expected(name, Some(&binding.computer)).await?;
-        self.verify_node(&record, binding, boot).await.map(drop)
+        let Err(refused) = self.verify_node(&record, binding, boot).await else {
+            return Ok(());
+        };
+        let settled = async {
+            loop {
+                match self.node_access(name, binding, boot).await {
+                    Err(RegistryError::Busy(_)) => sleep(CHANGE_POLL).await,
+                    checked => return checked.map(drop),
+                }
+            }
+        };
+        timeout(CHANGE_LIMIT, settled).await.unwrap_or(Err(refused))
     }
 
     pub async fn start_managed_node(
@@ -714,7 +749,7 @@ impl Computers {
         let boot = if up {
             previous
         } else {
-            report(UpdateProgress::of(UpdatePhase::Starting));
+            report(UpdateReport::phase(UpdatePhase::Starting));
             self.start_checked(
                 &target.name,
                 Some(&target.id),
@@ -727,7 +762,14 @@ impl Computers {
             previous + 1
         };
         let upgraded = self
-            .upgrade(target, boot, firewall.as_ref(), report, cancel)
+            .upgrade(
+                target,
+                boot,
+                firewall.as_ref(),
+                &computer.settings.capabilities.update_hosts,
+                report,
+                cancel,
+            )
             .await;
         if up {
             return Ok(match upgraded? {
@@ -735,7 +777,7 @@ impl Computers {
                 upgrade => upgrade.into(),
             });
         }
-        report(UpdateProgress::of(UpdatePhase::Stopping));
+        report(UpdateReport::phase(UpdatePhase::Stopping));
         let stopped = self
             .stop_at(&target.name, Some(&target.id), Some(boot))
             .await;
@@ -755,10 +797,11 @@ impl Computers {
         target: &UpdateTarget,
         boot: u64,
         firewall: Option<&Firewall>,
+        update_hosts: &[String],
         report: Report<'_>,
         cancel: &Cancel,
     ) -> Result<Upgrade, RegistryError> {
-        report(UpdateProgress::of(UpdatePhase::Upgrading));
+        report(UpdateReport::phase(UpdatePhase::Upgrading));
         let check = self
             .run_update(target, boot, CHECK, cancel, &|_| {})
             .await?;
@@ -770,11 +813,11 @@ impl Computers {
         let mirror_revision = if let Some(saved) = firewall
             && Policy::parse(&saved.policy)?.mode != Mode::Internet
         {
-            let os_id = check.lines.back().map_or("", String::as_str);
-            let Some(mirrors) = package_mirrors(os_id) else {
+            let os_id = check.lines.back().map(String::as_str);
+            let Some(mirrors) = update_access(os_id, update_hosts) else {
                 return Ok(Upgrade::Skipped(MIRRORS_BLOCKED));
             };
-            self.open_mirrors(target.id, boot, saved, mirrors).await?
+            self.open_mirrors(target.id, boot, saved, &mirrors).await?
         } else {
             None
         };
@@ -783,15 +826,31 @@ impl Computers {
         } else {
             DIRECT
         };
-        let lines = |line| {
-            report(UpdateProgress {
+        let warnings = Mutex::new(Vec::new());
+        let lines = |line: String| {
+            let warning = line.strip_prefix(WARNING_PREFIX).map(str::to_owned);
+            report(UpdateReport::Progress(UpdateProgress {
                 phase: UpdatePhase::Upgrading,
-                line: Some(line),
-            });
+                line: Some(warning.clone().unwrap_or(line)),
+            }));
+            let mut warnings = warnings.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(warning) = warning
+                && warnings.len() < MAX_WARNINGS
+            {
+                warnings.push(warning);
+                report(UpdateReport::Warning(warnings.join("\n")));
+            }
         };
         let run = self.run_update(target, boot, access, cancel, &lines).await;
         if let Some(revision) = mirror_revision {
             self.restore_firewall(target.id, boot, revision).await?;
+        }
+        if run.is_err()
+            && let Err(error) = self
+                .run_update(target, boot, STOP, &Cancel::never(), &|_| {})
+                .await
+        {
+            tracing::warn!(computer = %target.id, %error, "could not end what an update left running");
         }
         let run = run?;
         match run.code {
@@ -810,25 +869,36 @@ impl Computers {
         report: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Output, RegistryError> {
         let mut spec = root_script(SCRIPT, &[ARGV0, mode]);
-        spec.timeout = Some(UPGRADE_TIMEOUT);
+        let limit = match mode {
+            CHECK | STOP => STEP_TIMEOUT,
+            _ => UPGRADE_TIMEOUT,
+        };
+        spec.timeout = Some(limit);
         let mut run = self
             .exec_root(&target.name, &target.id, boot, &spec)
             .await?;
         let mut output = Output::default();
-        let drained = until_cancelled(cancel, async {
-            while let Some(event) = run.next().await? {
-                match event {
-                    ExecEvent::Stdout(chunk) | ExecEvent::Stderr(chunk) => {
-                        output.push(&chunk, report);
+        let drained = until_cancelled(
+            cancel,
+            timeout(limit + OUTPUT_GRACE, async {
+                while let Some(event) = run.next().await? {
+                    match event {
+                        ExecEvent::Stdout(chunk) | ExecEvent::Stderr(chunk) => {
+                            output.push(&chunk, report);
+                        }
+                        ExecEvent::Exited(code) => output.code = Some(code),
                     }
-                    ExecEvent::Exited(code) => output.code = Some(code),
                 }
-            }
-            Ok::<_, BackendError>(())
-        })
+                Ok::<_, BackendError>(())
+            }),
+        )
         .await;
         match drained {
-            Some(drained) => drained.map_err(gone(&target.name))?,
+            Some(Ok(drained)) => drained.map_err(gone(&target.name))?,
+            Some(Err(_)) => {
+                run.kill().await.map_err(gone(&target.name))?;
+                return Err(RegistryError::Invalid(NEVER_ENDED.to_owned()));
+            }
             None => {
                 run.kill().await.map_err(gone(&target.name))?;
                 return Err(RegistryError::Cancelled(target.name.clone()));
@@ -867,15 +937,15 @@ impl Computers {
         template: ComputerId,
         report: Report<'_>,
     ) -> Result<u32, RegistryError> {
-        report(UpdateProgress::of(UpdatePhase::Sealing));
+        report(UpdateReport::phase(UpdatePhase::Sealing));
         let revision = self.template(template).await?.revision;
         let system = self.seal_template(template, revision).await?;
-        report(UpdateProgress::of(UpdatePhase::Previewing));
+        report(UpdateReport::phase(UpdatePhase::Previewing));
         let revision = self.template(template).await?.revision;
         let preview = self.preview_template(template, revision, system).await?;
         self.remove(&preview.record.name, true, Some(&preview.record.id))
             .await?;
-        report(UpdateProgress::of(UpdatePhase::Publishing));
+        report(UpdateReport::phase(UpdatePhase::Publishing));
         let revision = self.template(template).await?.revision;
         self.publish_template(template, revision, system, PUBLISH_NOTES.to_owned())
             .await
@@ -990,9 +1060,9 @@ impl UpdatePlan {
     }
 }
 
-impl UpdateProgress {
-    fn of(phase: UpdatePhase) -> Self {
-        Self { phase, line: None }
+impl UpdateReport {
+    fn phase(phase: UpdatePhase) -> Self {
+        Self::Progress(UpdateProgress { phase, line: None })
     }
 }
 

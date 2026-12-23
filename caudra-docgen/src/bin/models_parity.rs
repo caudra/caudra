@@ -245,6 +245,7 @@ fn requests() -> Result<Value> {
                     access: PROBE_CREDENTIAL.into(),
                     refresh: PROBE_CREDENTIAL.into(),
                     expires: u64::MAX,
+                    refresh_expires: None,
                     account_id: None,
                 })
             } else {

@@ -74,7 +74,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "turn-started", promptId: msg.promptId })
       return true
     case "TurnEnded":
-      deliverFrom(ctx, msg.key, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: msg.stopReason, error: msg.error })
+      deliverFrom(ctx, msg.key, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: msg.stopReason, error: msg.error, signInRefused: msg.signInRefused })
       emit(ctx, { type: "EndRun", sessionId: msg.sessionId })
       return true
     case "RunSeen":

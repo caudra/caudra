@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::sync::LazyLock;
 
-use super::{FirewallError, Mode, PUBLIC_ADDRESSES, Policy, Protocol, Rule};
+use super::{FirewallError, Mode, PUBLIC_ADDRESSES, Policy, Protocol, Rule, is_host_name};
 
 const HTTP: u16 = 80;
 const HTTPS: u16 = 443;
@@ -80,15 +80,25 @@ pub fn unknown_preset(selection: &str) -> Option<&str> {
     })
 }
 
-/// The policy that reaches the package mirrors of the system `/etc/os-release` names `os_id`.
-pub fn package_mirrors(os_id: &str) -> Option<&'static Policy> {
-    if !PACKAGE_MIRRORS.contains(&os_id) {
-        return None;
-    }
-    presets()
+/// The policy an update needs: the package mirrors of the system `/etc/os-release` names `os_id`,
+/// if it has a package manager, and HTTPS to those of `hosts` that are host names, since another
+/// machine may have sent them.
+pub fn update_access(os_id: Option<&str>, hosts: &[String]) -> Option<Policy> {
+    let mut policy = match os_id {
+        None => Policy::restricted(Vec::new()),
+        Some(id) if PACKAGE_MIRRORS.contains(&id) => {
+            let preset = presets().iter().find(|preset| preset.id == id)?;
+            preset.policy.clone()
+        }
+        Some(_) => return None,
+    };
+    let hosts: Vec<&str> = hosts
         .iter()
-        .find(|preset| preset.id == os_id)
-        .map(|preset| &preset.policy)
+        .map(String::as_str)
+        .filter(|host| is_host_name(host))
+        .collect();
+    policy.rules.extend(tcp(&hosts, &[HTTPS]).rules);
+    Some(policy)
 }
 
 fn tcp(destinations: &[&str], ports: &[u16]) -> Policy {

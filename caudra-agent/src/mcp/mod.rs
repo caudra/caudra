@@ -1277,6 +1277,18 @@ impl McpHandle {
             .any(|info| !matches!(info.status, McpServerStatus::Disabled))
     }
 
+    /// Whether every server connected and its process still runs.
+    pub fn all_running(&self) -> bool {
+        let index = self.index.load();
+        self.snapshot.load().infos.iter().all(|info| {
+            info.status == McpServerStatus::Running
+                && index
+                    .servers
+                    .get(&info.name)
+                    .is_some_and(|server| server.transport.is_alive())
+        })
+    }
+
     /// Whether `name` is a recognised server's tool annotated read-only,
     /// which plan mode and read-only policies keep.
     pub fn is_read_only(&self, name: &str) -> bool {

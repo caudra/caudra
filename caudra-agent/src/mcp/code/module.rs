@@ -20,6 +20,7 @@ use crate::code::args::{bind, count, required_text, text};
 use crate::code::gateway::Permission;
 use crate::code::module::{
     CallFailure, CallRun, Declaration, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    Reach,
 };
 use crate::code::names::{
     MCP_MODULE, READ_RESOURCE_HELPER, RESOURCES_HELPER, SEARCH_HELPER, SERVERS_HELPER,
@@ -43,6 +44,7 @@ use crate::tools::{CODE_TOOL_NAME, ToolContext};
 pub static DOC: ModuleDoc = ModuleDoc {
     cues: &[],
     namespace: MCP_MODULE,
+    reach: Reach::External { exempt: &[] },
     summary: "`mcp`: the MCP servers the `# MCP servers` reminder lists, each a namespace of its own; finding their tools, server status, resources",
     page: "mcp: the MCP servers this session connects. Each server is a namespace whose tools are async methods that take one object of arguments: `const issues = await github.list_issues({ owner: \"o\", repo: \"r\" })`. Run independent calls together with `await Promise.all([...])`. `mcp.search(\"query\")` finds the tools the `# MCP servers` reminder leaves out.\n\
 A tool returns its structured content, else its text, parsed when it is JSON. Images and other media come back as an object naming their type and size. A tool that reports an error throws an `Error` with its text.\n\

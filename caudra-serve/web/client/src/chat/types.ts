@@ -15,7 +15,7 @@ import type {
 import type { BtwEnded } from "@/acp/btw"
 import type { RequestRefusalKind } from "@/acp/connection"
 import type { AskedQuestion, QuestionDelivery, QuestionSource } from "@/acp/controls"
-import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
+import type { Interrupted, SignInRefusal, SubagentReport, SubagentState } from "@/acp/meta"
 import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import type { ChildConversation, PageRead } from "@/chat/children/reconcile"
@@ -152,6 +152,7 @@ export interface NoticeItem extends DecisionHost {
   tone?: Extract<StructuredEvent, { type: "notice" }>["tone"]
   /** What the harness showed the model, with the first line as its title. */
   observation?: boolean
+  signInRefused?: SignInRefusal
 }
 
 export type TimelineEventItem = DecisionHost & (
@@ -391,6 +392,7 @@ export type ChatEvent =
       promptId: string | null
       stopReason: StopReason | string | null
       error: string | null
+      signInRefused?: SignInRefusal
     }
   | { type: "ask"; ask: Ask }
   | { type: "ask-settled"; requestId: RequestId; answer?: string }

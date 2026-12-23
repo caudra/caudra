@@ -31,12 +31,12 @@
       "id": "desktop-kali",
       "ref": "ghcr.io/caudra/computer-desktop-kali:latest",
       "title": "Kali desktop",
-      "description": "Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra and Chromium, shared over VNC",
+      "description": "Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra, REA and Chromium, shared over VNC",
       "desktop": true,
       "arch": ["amd64", "arm64"],
-      "recommended_memory_mib": 2048,
+      "recommended_memory_mib": 8192,
       "preview": true,
-      "release": "2026.12"
+      "release": "2026.12.1"
     },
     {
       "id": "dev-kali",

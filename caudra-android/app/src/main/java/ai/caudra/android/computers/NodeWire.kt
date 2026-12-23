@@ -1,6 +1,7 @@
 package ai.caudra.android.computers
 
 import ai.caudra.android.chat.objects
+import ai.caudra.android.chat.strings
 import ai.caudra.android.chat.text
 import org.json.JSONArray
 import org.json.JSONObject
@@ -116,6 +117,8 @@ private fun progress(row: JSONObject) =
 
 internal fun parseChoices(text: String): List<ModelChoice> = JSONObject(text).also { it.getJSONArray("choices") }.objects("choices")
     .map { ModelChoice(modelKey(it), it.getLong("output_cap"), amounts(it.getJSONObject("maximum"))) }
+
+internal fun parseServers(text: String): List<String> = JSONObject(text).strings("names")
 
 internal fun parseFunding(text: String): Funding {
     val view = JSONObject(text).getJSONObject("view")

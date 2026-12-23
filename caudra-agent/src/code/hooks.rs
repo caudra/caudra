@@ -20,6 +20,7 @@ use super::args::{bind, count, required_text};
 use super::gateway::{Permission, mode_refusal};
 use super::module::{
     AbsentModule, CallFailure, CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    Reach,
 };
 use super::names::HOOK_MODULE;
 use super::output::CodeCall;
@@ -295,6 +296,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
         "every hour",
     ],
     namespace: HOOK_MODULE,
+    reach: Reach::Local,
     summary: "`hooks`: prompts or handlers this session runs on a schedule or a session event; reminders, idle triggers, arming, disarming",
     page: "This session's hooks: a fixed prompt or a short TypeScript handler that runs when one of its events fires, such as the session going idle, a goal finishing or a schedule coming due. A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook. Arming asks for permission unless YOLO, an allow rule or autopilot settles it; plan and read-only modes refuse it. Listing, history and disarming ask nothing. Times are Unix milliseconds. Tell the user what you armed. The `caudra-hooks` skill has the handler's functions and examples.",
     members: &[

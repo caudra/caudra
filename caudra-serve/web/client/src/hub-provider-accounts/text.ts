@@ -18,6 +18,13 @@ export const LOGIN_ENDED: Record<Exclude<Login["state"], "pending" | "in_progres
   expired: "The login expired before it finished.",
   failed: "The login failed.",
 }
+export const SIGN_IN_AGAIN = "Sign in again"
+export const SIGN_IN_REFUSED = "Sign-in refused"
+export const signInAgainTitle = (account: string) => `Sign in again to ${account}`
+export const signInAgainDetail = (account: string) => `Use the same account as before. The new sign-in replaces the one saved as ${account}.`
+export const signedInAgainAs = (account: string) => `Signed in again as ${account}.`
+export const SEND_AGAIN = "Send your message again."
+export const OPEN_PROVIDERS = "Open Providers"
 export const NO_READING = "No node has read its quota yet."
 export const HUB_READER = "This server"
 export const STALE = "Stale"

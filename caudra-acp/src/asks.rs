@@ -1592,10 +1592,16 @@ mod tests {
         let broker = AnswerBroker::default();
         let events = EventSender::new(flume::unbounded().0, 0);
         let earlier = broker.register(&events, |request_id| {
-            caudra_agent::AgentEvent::AuthRequired { request_id }
+            caudra_agent::AgentEvent::AuthRequired {
+                request_id,
+                refused: None,
+            }
         });
         let current = broker.register(&events, |request_id| {
-            caudra_agent::AgentEvent::AuthRequired { request_id }
+            caudra_agent::AgentEvent::AuthRequired {
+                request_id,
+                refused: None,
+            }
         });
         let stale_id = earlier.request_id().to_owned();
         drop(earlier);

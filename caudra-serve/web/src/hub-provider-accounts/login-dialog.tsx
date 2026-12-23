@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent, type ReactElement } from "react"
+import { useEffect, useId, useState, type FormEvent, type ReactElement, type ReactNode } from "react"
 import { ExternalLinkIcon, KeyRoundIcon, LoaderCircleIcon, LogInIcon, SearchIcon } from "lucide-react"
 
 import { CopyValue } from "#web/components/surfaces/copy-value"
@@ -9,8 +9,8 @@ import { Input } from "#web/components/ui/input"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { useHubLogin, useLoginChoices } from "@/headless/use-hub-provider-accounts"
 import { useApp } from "@/store"
-import type { Login, LoginChoice, LoginMethod } from "@/hub-provider-accounts/api"
-import { apiKeyHint, enterpriseHostProblem, KEY_OPTIONAL, LOGIN_ENDED, matchingChoices, METHOD_LABELS, SOURCE_LABELS } from "@/hub-provider-accounts/text"
+import type { Login, LoginChoice, LoginMethod, StoredAccount } from "@/hub-provider-accounts/api"
+import { apiKeyHint, enterpriseHostProblem, KEY_OPTIONAL, LOGIN_ENDED, matchingChoices, METHOD_LABELS, SIGN_IN_AGAIN, signInAgainDetail, signInAgainTitle, signedInAgainAs, SOURCE_LABELS } from "@/hub-provider-accounts/text"
 
 export const SIGN_IN = "Sign in"
 export const SIGN_IN_TITLE = "Add account"
@@ -29,6 +29,7 @@ export const STARTING_LOGIN = "Starting the login…"
 export const WAITING_FOR_PROVIDER = "Waiting for the provider to confirm…"
 export const ACCEPT_NOTICE = "Accept and continue"
 export const START_AGAIN = "Start again"
+export const CHOOSE_METHOD = "Choose how to sign in."
 export const signedInAs = (providerAccount: string) => `Signed in. The hub saved the account as ${providerAccount}.`
 
 function AnswerForm({ login, answering, answer }: { login: Login; answering: boolean; answer: (given: { pasted: string } | { api_key: string }) => void }) {
@@ -175,16 +176,10 @@ function HostForm({ begin }: { begin: (host: string) => void }) {
   )
 }
 
-/** Signs the hub in to a provider account from the browser. Closing it cancels a login still waiting. */
-export function HubLoginDialog({ onSigned, trigger }: { onSigned?: () => void; trigger?: ReactElement }) {
-  const [open, setOpen] = useState(false)
-  const { shown, answering, begin, askHost, answer, restart } = useHubLogin()
-  const [chosen, setChosen] = useState<LoginChoice | null>(null)
-  const choose = (choice: LoginChoice, method: LoginMethod) => {
-    setChosen(choice)
-    if (choice.needs_host) askHost(choice.provider, method)
-    else void begin(choice.provider, method)
-  }
+type HubLogin = ReturnType<typeof useHubLogin>
+
+/** The steps of a login once its provider is known, inside an open dialog. `onSigned` hears it succeed. */
+function LoginSteps({ login: { shown, answering, begin, choose, answer, restart }, open, header, name, signedIn, onSigned, onDone }: { login: HubLogin; open: boolean; header: ReactNode; name: string | undefined; signedIn: (account: string) => string; onSigned?: () => void; onDone: () => void }) {
   const done = shown.step === "login" && shown.login.state === "done"
   const refreshSetup = useApp(state => state.refreshSetup)
   useEffect(() => {
@@ -193,10 +188,78 @@ export function HubLoginDialog({ onSigned, trigger }: { onSigned?: () => void; t
       onSigned?.()
     }
   }, [done, onSigned, refreshSetup])
+  return (
+    <>
+      {header}
+      <DialogBody className="flex flex-col gap-3">
+        {shown.step === "choosing" && <ProviderPicker open={open} choose={choose} />}
+        {shown.step === "method" && (
+          <>
+            <p>{CHOOSE_METHOD}</p>
+            <div className="flex flex-wrap gap-2" data-testid="login-methods">
+              {shown.methods.map((method) => (
+                <Button key={method} variant="outline" className="pointer-coarse:min-h-11" onClick={() => choose(shown.choice, method)} data-testid={`login-method-${method}`}>{METHOD_LABELS[method]}</Button>
+              ))}
+            </div>
+          </>
+        )}
+        {shown.step === "host" && <HostForm begin={(host) => void begin(shown.provider, shown.method, false, host)} />}
+        {shown.step === "starting" && <p role="status" className="text-muted-foreground">{STARTING_LOGIN}</p>}
+        {shown.step === "notice" && (
+          <>
+            <p className="whitespace-pre-wrap text-sm" data-testid="login-notice">{shown.notice}</p>
+            <Button className="self-start pointer-coarse:min-h-11" onClick={() => void begin(shown.provider, shown.method, true, shown.host)} data-testid="login-accept-notice">{ACCEPT_NOTICE}</Button>
+          </>
+        )}
+        {shown.step === "refused" && <Notice tone="danger" role="alert" data-testid="login-refused">{shown.message}</Notice>}
+        {shown.step === "login" && (
+          <>
+            <p className="font-medium">{name ?? shown.login.provider}</p>
+            {done && <p role="status" data-testid="login-done">{signedIn(shown.login.provider_account ?? shown.login.provider)}</p>}
+            {(shown.login.state === "pending" || shown.login.state === "in_progress") && <AnswerForm login={shown.login} answering={answering} answer={(given) => void answer(given)} />}
+            {shown.login.state !== "done" && shown.login.state !== "pending" && shown.login.state !== "in_progress" && (
+              <Notice tone="danger" role="alert" data-testid="login-ended">
+                {LOGIN_ENDED[shown.login.state]} {shown.login.problem?.error}
+              </Notice>
+            )}
+          </>
+        )}
+      </DialogBody>
+      {shown.step !== "choosing" && (
+        <DialogFooter>
+          {done ? (
+            <Button onClick={onDone} data-testid="login-close">Done</Button>
+          ) : (
+            <Button variant="outline" onClick={restart} data-testid="login-restart">{START_AGAIN}</Button>
+          )}
+        </DialogFooter>
+      )}
+    </>
+  )
+}
+
+/** Signs the hub in to a provider account from the browser. Closing it cancels a login still waiting. */
+export function HubLoginDialog({ onSigned, trigger }: { onSigned?: () => void; trigger?: ReactElement }) {
+  const [open, setOpen] = useState(false)
+  const [chosen, setChosen] = useState<LoginChoice | null>(null)
+  const login = useHubLogin()
+  const { shown } = login
+  const choose = (choice: LoginChoice, method: LoginMethod) => {
+    setChosen(choice)
+    login.choose(choice, method)
+  }
   const openChange = (next: boolean) => {
     setOpen(next)
-    if (!next) restart()
+    if (!next) login.close()
   }
+  const header = (
+    <DialogHeader>
+      {shown.step === "choosing" && <DialogHelpTitle topic="hub-sign-in">{SIGN_IN_TITLE}</DialogHelpTitle>}
+      {shown.step === "host" && <DialogHelpTitle topic="hub-sign-in-enterprise">{ENTERPRISE_TITLE}</DialogHelpTitle>}
+      {shown.step !== "choosing" && shown.step !== "host" && <DialogTitle>{SIGN_IN_TITLE}</DialogTitle>}
+      <DialogDescription>{shown.step === "host" ? ENTERPRISE_DETAIL : LOGIN_DETAIL}</DialogDescription>
+    </DialogHeader>
+  )
   return (
     <Dialog open={open} onOpenChange={openChange}>
       <DialogTrigger asChild>
@@ -206,45 +269,38 @@ export function HubLoginDialog({ onSigned, trigger }: { onSigned?: () => void; t
         </Button>}
       </DialogTrigger>
       <DialogContent className="sm:max-w-md" data-testid="hub-login">
-        <DialogHeader>
-          {shown.step === "choosing" && <DialogHelpTitle topic="hub-sign-in">{SIGN_IN_TITLE}</DialogHelpTitle>}
-          {shown.step === "host" && <DialogHelpTitle topic="hub-sign-in-enterprise">{ENTERPRISE_TITLE}</DialogHelpTitle>}
-          {shown.step !== "choosing" && shown.step !== "host" && <DialogTitle>{SIGN_IN_TITLE}</DialogTitle>}
-          <DialogDescription>{shown.step === "host" ? ENTERPRISE_DETAIL : LOGIN_DETAIL}</DialogDescription>
-        </DialogHeader>
-        <DialogBody className="flex flex-col gap-3">
-          {shown.step === "choosing" && <ProviderPicker open={open} choose={choose} />}
-          {shown.step === "host" && <HostForm begin={(host) => void begin(shown.provider, shown.method, false, host)} />}
-          {shown.step === "starting" && <p role="status" className="text-muted-foreground">{STARTING_LOGIN}</p>}
-          {shown.step === "notice" && (
-            <>
-              <p className="whitespace-pre-wrap text-sm" data-testid="login-notice">{shown.notice}</p>
-              <Button className="self-start pointer-coarse:min-h-11" onClick={() => void begin(shown.provider, shown.method, true, shown.host)} data-testid="login-accept-notice">{ACCEPT_NOTICE}</Button>
-            </>
-          )}
-          {shown.step === "refused" && <Notice tone="danger" role="alert" data-testid="login-refused">{shown.message}</Notice>}
-          {shown.step === "login" && (
-            <>
-              <p className="font-medium">{chosen?.provider === shown.login.provider ? chosen.name : shown.login.provider}</p>
-              {done && <p role="status" data-testid="login-done">{signedInAs(shown.login.provider_account ?? shown.login.provider)}</p>}
-              {(shown.login.state === "pending" || shown.login.state === "in_progress") && <AnswerForm login={shown.login} answering={answering} answer={(given) => void answer(given)} />}
-              {shown.login.state !== "done" && shown.login.state !== "pending" && shown.login.state !== "in_progress" && (
-                <Notice tone="danger" role="alert" data-testid="login-ended">
-                  {LOGIN_ENDED[shown.login.state]} {shown.login.problem?.error}
-                </Notice>
-              )}
-            </>
-          )}
-        </DialogBody>
-        {shown.step !== "choosing" && (
-          <DialogFooter>
-            {done ? (
-              <Button onClick={() => openChange(false)} data-testid="login-close">Done</Button>
-            ) : (
-              <Button variant="outline" onClick={restart} data-testid="login-restart">{START_AGAIN}</Button>
-            )}
-          </DialogFooter>
-        )}
+        <LoginSteps login={{ ...login, choose }} open={open} header={header} name={chosen?.name} signedIn={signedInAs} onSigned={onSigned} onDone={() => openChange(false)} />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** Signs in to `account` again on the machine that stores it, which replaces its saved sign-in and no other. `next`
+ * says what to do once it is done. */
+export function SignInAgainDialog({ account, prominent = false, next, onSigned }: { account: StoredAccount; prominent?: boolean; next?: string; onSigned?: () => void }) {
+  const [open, setOpen] = useState(false)
+  const login = useHubLogin(account)
+  const openChange = (opening: boolean) => {
+    setOpen(opening)
+    if (opening) login.restart()
+    else login.close()
+  }
+  const header = (
+    <DialogHeader>
+      <DialogHelpTitle topic="hub-sign-in-again">{signInAgainTitle(account.account)}</DialogHelpTitle>
+      <DialogDescription>{login.shown.step === "host" ? ENTERPRISE_DETAIL : signInAgainDetail(account.account)}</DialogDescription>
+    </DialogHeader>
+  )
+  return (
+    <Dialog open={open} onOpenChange={openChange}>
+      <DialogTrigger asChild>
+        <Button size="sm" variant={prominent ? "default" : "outline"} className="pointer-coarse:min-h-11" data-testid="sign-in-again">
+          <LogInIcon />
+          {SIGN_IN_AGAIN}
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-md" data-testid="hub-login">
+        <LoginSteps login={login} open={open} header={header} name={login.providerName} signedIn={(name) => [signedInAgainAs(name), next].filter(Boolean).join(" ")} onSigned={onSigned} onDone={() => openChange(false)} />
       </DialogContent>
     </Dialog>
   )

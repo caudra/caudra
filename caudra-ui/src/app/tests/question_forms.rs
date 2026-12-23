@@ -498,6 +498,7 @@ fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
 
     app.update(agent_msg(AgentEvent::AuthRequired {
         request_id: rx.request_id().to_owned(),
+        refused: None,
     }));
     assert_eq!(
         app.pending_input,
@@ -520,7 +521,10 @@ fn a_reauth_answer_from_another_controller_clears_the_retry_prompt() {
     let (tx, events) = flume::unbounded();
     let pending = broker.register(
         &caudra_agent::EventSender::new(tx, app.run_id),
-        |request_id| AgentEvent::AuthRequired { request_id },
+        |request_id| AgentEvent::AuthRequired {
+            request_id,
+            refused: None,
+        },
     );
     app.update(Msg::Agent(Box::new(events.recv().unwrap())));
     assert!(matches!(app.pending_input, PendingInput::AuthRetry { .. }));

@@ -20,8 +20,8 @@ pub use across::{CrossRoute, cross_route};
 pub use health::{QUOTA_STALE, quota_window};
 pub use keepalive::start_provider_account_refresh;
 pub use login::{
-    LoginCredential, LoginTarget, SavedLogin, login_target, save_login,
-    suggest_provider_account_name,
+    LoginCredential, LoginTarget, RenewLoginError, SavedLogin, login_target, renew_login,
+    save_login, suggest_provider_account_name,
 };
 pub use manage::{
     EditableProviderAccounts, PoolChange, PoolChangeError, PoolChanged, RenameFollower, SignedOut,
@@ -32,17 +32,18 @@ pub use manage::{
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
-    NextUp, PoolStatus, ProviderAccountKind, ProviderAccountOverrideError, ProviderAccountStatus,
-    api_key_provider_account, fetch_provider_account_usage, fetch_quota, follow_hub_rename,
-    implicit_provider_account, invalidate, lend_only_here, lent_slot_name, listed_providers,
-    oauth_provider_account, parse_provider_account_override, parse_provider_account_overrides,
-    pool_status, provider_account_providers, report_reading_to_hub, require_provider_account,
+    LOGIN_ENDS_SOON, LoginEnd, NextUp, PoolStatus, ProviderAccountKind,
+    ProviderAccountOverrideError, ProviderAccountStatus, api_key_provider_account,
+    fetch_provider_account_usage, fetch_quota, follow_hub_rename, implicit_provider_account,
+    invalidate, lend_only_here, lent_slot_name, listed_providers, oauth_provider_account,
+    parse_provider_account_override, parse_provider_account_overrides, pool_status,
+    provider_account_providers, report_reading_to_hub, require_provider_account,
     select_provider_account, set_process_selection,
 };
 pub use resolved::{CredentialSource, ProviderAccountSecret, ResolvedProviderAccount};
 pub use route::{
     Failover, ProviderAccountAlternative, ProviderAccountExhaustion, ProviderAccountSwitch,
-    ProviderAccountTier, Reroute, RerouteReason, RoutedProviderAccount, SelectionMode,
-    SwitchReason,
+    ProviderAccountTier, RefusedProviderAccount, Reroute, RerouteReason, RoutedProviderAccount,
+    SelectionMode, SwitchReason,
 };
 pub(crate) use router::RoutedProvider;

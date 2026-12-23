@@ -57,11 +57,13 @@ function watch(watcher: () => void) {
   }
 }
 
+type FocusRequest = Pick<QuotaRisk, "node" | "provider" | "providerName" | "account"> & Partial<Pick<QuotaRisk, "machines" | "window" | "stale">>
+
 /** Asks the page `risk` leads to to show its account once: the hub's Providers page when no node owns it, else the
  * owning node's. Call it right before navigating there. A later request replaces it. */
-export function requestQuotaFocus(risk: QuotaRisk): void {
-  const account = risk.node === null ? risk.account : (risk.machines.find((machine) => machine.node === risk.node)?.account ?? risk.account)
-  ask({ scope: risk.node ?? HUB_PAGE, provider: risk.provider, providerName: risk.providerName, account, window: risk.window, stale: risk.stale, requestedAt: Date.now() })
+export function requestQuotaFocus(risk: FocusRequest): void {
+  const account = risk.node === null ? risk.account : (risk.machines?.find((machine) => machine.node === risk.node)?.account ?? risk.account)
+  ask({ scope: risk.node ?? HUB_PAGE, provider: risk.provider, providerName: risk.providerName, account, window: risk.window ?? null, stale: risk.stale ?? false, requestedAt: Date.now() })
 }
 
 /**

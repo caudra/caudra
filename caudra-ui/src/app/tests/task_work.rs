@@ -2341,6 +2341,7 @@ fn auth_required_in_subagent_shows_in_both_chats() {
     app.update(subagent_msg(
         AgentEvent::AuthRequired {
             request_id: AUTH_REQUEST.into(),
+            refused: None,
         },
         "sub1",
         Some("research"),
@@ -2362,6 +2363,7 @@ fn auth_retry_in_subagent_routes_to_subagent_channel() {
     app.update(subagent_msg(
         AgentEvent::AuthRequired {
             request_id: sub_rx.request_id().to_owned(),
+            refused: None,
         },
         "sub1",
         Some("research"),
@@ -2380,6 +2382,7 @@ fn cancel_clears_subagent_auth_retry() {
     app.update(subagent_msg(
         AgentEvent::AuthRequired {
             request_id: sub_rx.request_id().to_owned(),
+            refused: None,
         },
         "sub1",
         Some("research"),
@@ -2828,6 +2831,7 @@ fn cancel_subagent_removes_its_auth_waiter() {
     app.update(subagent_msg(
         AgentEvent::AuthRequired {
             request_id: sub_rx.request_id().to_owned(),
+            refused: None,
         },
         TASK_ID,
         None,
