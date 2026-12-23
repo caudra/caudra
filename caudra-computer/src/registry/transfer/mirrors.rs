@@ -300,8 +300,13 @@ impl Computers {
             self.backend
                 .create_home(&template.to_string(), home_gib)
                 .await?;
-            self.boot_private(&record, &state, Some(source), Some(Policy::offline().into()))
-                .await
+            self.boot_private(
+                &record,
+                &state,
+                Some(source),
+                Some(Policy::offline().into()),
+            )
+            .await
         }
         .await;
         if let Err(error) = result {
