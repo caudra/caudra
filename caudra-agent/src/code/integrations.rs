@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use super::args::{bind, required_text};
 use super::gateway::Permission;
 use super::module::{
-    AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared, Reach,
 };
 use super::names::INTEGRATIONS_MODULE;
 use super::output::CodeCall;
@@ -187,6 +187,7 @@ const REPO_PARAM: Param = Param::optional(
 
 pub static DOC: ModuleDoc = ModuleDoc {
     namespace: INTEGRATIONS_MODULE,
+    reach: Reach::External { exempt: &[LIST] },
     cues: &[
         "github",
         "gitlab",

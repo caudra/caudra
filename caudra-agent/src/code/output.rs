@@ -129,6 +129,9 @@ pub struct CodeOutput {
     /// Whether the snippet printed more than a run keeps, so `stdout` ends where it was cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub printed_truncated: bool,
+    /// Whether text strangers wrote may have reached the run, so its result is screened.
+    #[serde(skip)]
+    pub external: bool,
 }
 
 /// Promises that rejected while nothing awaited or caught them, the snippet's own excepted.

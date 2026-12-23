@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_io::Timer;
+use caudra_config::decisions::FeatureMode;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::id::{SessionId, SessionRef};
@@ -30,9 +31,10 @@ use crate::code::output::{
     CodeOutcome, SUGGESTIONS_LABEL, UNOBSERVED_LABEL, Unobserved, UnobservedRejection,
     printed_cut_notice,
 };
-use crate::code::resume::{self, interrupted_runs, owed_reports, plan};
+use crate::code::resume::{self, CodeResume, interrupted_runs, owed_reports, plan};
 use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
 use crate::mcp::stub_session_replying;
+use crate::peers::screening_testing::{FLAGGED, screening};
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
 use crate::restart::{DanglingCall, RestoredWork, RunDeadline};
 use crate::tools::native::code::CODE_FIELD;
@@ -75,6 +77,7 @@ const TYPE_CHECKING: &str = "type-checking";
 const STRIPPING_TYPES: &str = "stripping types";
 const INITIALIZING_RUNTIME: &str = "initializing runtime";
 const DEADLINE: Duration = Duration::from_secs(120);
+const WITHHELD: &str = "Caudra withheld this code result from you.";
 const CRASHED_CALL: &str = "crashed";
 const WRITE_IN_FLIGHT: &str = "const a = await stub.echo(1);\ntry { return [a, await stub.write()]; } catch (error) { return [a, (error as HostError).code, (error as HostError).message]; }";
 const OTHER_SNIPPET: &str = "return 2;";
@@ -970,6 +973,36 @@ fn stores_reach_later_runs_of_the_conversation_only() {
     );
 }
 
+/// A value stored once a call's answer may have reached the run makes every run that loads it
+/// external, though that run calls nothing. One stored before the first such call does not.
+#[test]
+fn a_stored_value_remembers_whether_outside_text_may_have_reached_it() {
+    let (host, _controls) = FakeHost::new(false);
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let step = |reset: bool, code: &str| {
+        let options = Options {
+            reset,
+            ..Options::default()
+        };
+        let outcome = smol::block_on(start(&runner, code, &host, &slot, options));
+        (outcome.output.unwrap().result, outcome.external)
+    };
+    assert_eq!(
+        step(
+            false,
+            "store(\"before\", 1); const answer = await stub.echo(2); store(\"after\", answer); return null;"
+        ),
+        (Value::Null, true)
+    );
+    assert_eq!(step(false, "return load(\"before\");"), (json!(1), false));
+    assert_eq!(step(false, "return load(\"after\");"), (json!(2), true));
+    assert_eq!(
+        step(true, "return load(\"after\") ?? null;"),
+        (Value::Null, false)
+    );
+}
+
 /// Run `a` stores 1. Run `b`, a crash cut off and nothing resumed, hands on the store it started
 /// from to run `c`: `a`'s, or the empty store of a reset.
 #[test_case(false, json!(1) ; "the_store_before_it")]
@@ -1242,7 +1275,7 @@ fn crash_after(code: &str, stored: &Stored, host: Arc<FakeHost>, settlements: us
             journal,
             settlements,
         })),
-        shared: Shared::new(store),
+        shared: Shared::new(store, false),
         started_with: StartedWith {
             namespaces,
             bindings,
@@ -1328,7 +1361,14 @@ fn a_call_named_on_a_namespace_is_checked_against_the_start(
         gone: owned(gone),
     };
     let (host, _controls) = FakeHost::new(false);
-    let mut calls = Calls::new(host, String::new(), started_with, None, Shown::default());
+    let mut calls = Calls::new(
+        host,
+        String::new(),
+        started_with,
+        None,
+        Shown::default(),
+        Shared::new(Store::default(), false),
+    );
     let call = HostCall {
         id: FIRST_CALL,
         name: format!("{EXTRA}.{READ}"),
@@ -1416,10 +1456,33 @@ fn a_resumed_run_stops_at_its_recorded_deadline(left: Duration) {
     );
 }
 
+/// Which runs of the real gateway, with `stub` an MCP server, outside text may have reached.
+#[test_case("return 1;", false ; "plain_compute")]
+#[test_case("return await help();", false ; "the_help_index")]
+#[test_case("return await help(\"browser\");", false ; "a_modules_page")]
+#[test_case("return await help(\"computer.exec\");", false ; "a_calls_page")]
+#[test_case("return await help(\"stub\");", true ; "a_servers_page")]
+#[test_case("return await history.sessions().catch(() => null);", false ; "a_local_module")]
+#[test_case("return await (stub as any).echo({}).catch(() => null);", true ; "a_servers_tool")]
+#[test_case("return await mcp.servers();", true ; "the_mcp_module")]
+#[test_case("await history.sessions().catch(() => null); return await mcp.servers();", true ; "a_local_and_an_external_module")]
+#[test_case("return await Promise.allSettled([computer.list(), computer.images()]);", false ; "only_exempt_calls")]
+#[test_case("return await Promise.allSettled([computer.list(), computer.start(\"box\")]);", true ; "an_exempt_and_a_screened_call")]
+fn a_run_is_external_once_it_makes_a_call_that_may_hold_outside_text(code: &str, external: bool) {
+    let ctx = gateway_ctx();
+    let output = smol::block_on(gateway::run(&ctx, code.to_owned(), false, DEADLINE));
+    assert_eq!(output.outcome, CodeOutcome::Completed, "{output:?}");
+    assert_eq!(output.external, external);
+}
+
 /// Reopens the session of a run a crash cut off at `stub.write()`, whose open call says it was
 /// given `snippet`, as a load and its resume do, with `stub` an MCP server of the gateway: the
 /// reports the session received, and how many runs the next load still finds.
 fn reopen(snippet: &str) -> (Vec<String>, usize) {
+    reopen_under(snippet, &gateway_ctx())
+}
+
+fn reopen_under(snippet: &str, ctx: &ToolContext) -> (Vec<String>, usize) {
     let stored = Stored::new();
     crash(WRITE_IN_FLIGHT, &stored, WRITE);
     let database = SessionDatabase::open(&stored.state_dir).unwrap();
@@ -1436,10 +1499,9 @@ fn reopen(snippet: &str) -> (Vec<String>, usize) {
     let (resumes, abandoned) = plan(&work, &[open]);
     assert!(abandoned.is_empty(), "{abandoned:?}");
     let mailbox = SessionMailbox::register(stored.session);
-    let ctx = gateway_ctx();
     for code_resume in resumes {
         smol::block_on(resume::resume(
-            &ctx,
+            ctx,
             stored.state_dir.clone(),
             stored.session,
             code_resume,
@@ -1466,6 +1528,51 @@ fn an_abandoned_run_resumes_on_load_and_reports_once() {
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(reports[0].contains(INTERRUPTED), "{reports:?}");
     assert_eq!(left, 0);
+}
+
+/// A resumed run's result is screened before its report is kept, so neither the mail nor a report a
+/// closed session leaves owed holds what screening withheld.
+#[test_case(true ; "mailed_to_a_live_session")]
+#[test_case(false ; "kept_for_the_next_load")]
+fn a_flagged_result_of_a_resumed_run_is_withheld_from_its_report(live: bool) {
+    let stored = Stored::new();
+    let run_id = crash(WRITE_IN_FLIGHT, &stored, WRITE);
+    let ctx = gateway_ctx();
+    let (decisions, _) = screening(stored.state_dir.path(), Some(FeatureMode::Enforce), FLAGGED);
+    ctx.permissions.set_decisions(Some(decisions.clone()));
+    let mailbox = live.then(|| SessionMailbox::register(stored.session));
+    smol::block_on(resume::resume(
+        &ctx,
+        stored.state_dir.clone(),
+        stored.session,
+        CodeResume {
+            call_id: CRASHED_CALL.to_owned(),
+            run_id,
+            code: WRITE_IN_FLIGHT.to_owned(),
+            deadline: None,
+        },
+    ));
+    let reports: Vec<String> = match mailbox {
+        Some(mailbox) => mailbox
+            .drain()
+            .iter()
+            .filter_map(|report| report.first_text_content().map(str::to_owned))
+            .collect(),
+        None => {
+            let database = SessionDatabase::open(&stored.state_dir).unwrap();
+            owed_reports(&database, stored.session)
+                .unwrap()
+                .into_iter()
+                .map(|owed| owed.report)
+                .collect()
+        }
+    };
+    let [report] = &reports[..] else {
+        panic!("{reports:?}");
+    };
+    assert!(report.contains(WITHHELD), "{report}");
+    assert!(!report.contains(INTERRUPTED), "{report}");
+    assert!(decisions.taint().flagged);
 }
 
 /// A resume the runtime refuses, here because the snippet is not the one the run started on,

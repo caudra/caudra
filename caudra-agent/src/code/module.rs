@@ -41,10 +41,23 @@ pub type CallRun = Box<
     dyn FnOnce(ToolContext) -> BoxFuture<'static, Result<(McpOutput, Value), CallFailure>> + Send,
 >;
 
+/// Whether a module's calls can hand the snippet text strangers wrote, which decides whether the
+/// run's result is screened.
+#[derive(Clone, Copy, Debug)]
+pub enum Reach {
+    /// They cannot, beyond what the agent's other tools read unscreened, such as files, or tool
+    /// dispatch screens it before the snippet sees it, as it does for `messaging`.
+    Local,
+    /// Every call may, except those in `exempt`. List a call only after checking in its code that
+    /// neither its answer nor its error text can hold outside text.
+    External { exempt: &'static [&'static str] },
+}
+
 /// What a module says about itself in two layers: `summary` sits in the `code` tool's description
 /// for every session, and the pages answer `help()` on demand.
 pub struct ModuleDoc {
     pub namespace: &'static str,
+    pub reach: Reach,
     /// Request words that suggest this namespace, singular: a plural in the request matches
     /// too. A multi-word cue needs every word.
     pub cues: &'static [&'static str],
@@ -202,6 +215,14 @@ impl ModuleDoc {
 
     pub fn member(&self, name: &str) -> Option<&MemberDoc> {
         self.members.iter().find(|member| member.name == name)
+    }
+
+    /// Whether what `member` answers or throws may hold outside text.
+    pub fn is_external(&self, member: &str) -> bool {
+        match self.reach {
+            Reach::Local => false,
+            Reach::External { exempt } => !exempt.contains(&member),
+        }
     }
 
     pub fn member_names(&self) -> impl Iterator<Item = &'static str> {
@@ -481,7 +502,7 @@ impl CallFailure {
 mod tests {
     use test_case::test_case;
 
-    use super::{MemberDoc, ModuleDoc};
+    use super::{MemberDoc, ModuleDoc, Reach};
     use crate::code::gateway::HELP_DOC;
     use crate::code::{MODULE_DOCS, history, pstack, tool_module};
 
@@ -594,6 +615,19 @@ mod tests {
         "pstack.statechart",
     ];
 
+    const EXTERNAL_MODULES: &[(&str, &[&str])] = &[
+        ("mcp", &[]),
+        ("browser", &[]),
+        (
+            "computer",
+            &[
+                "images", "list", "get", "stop", "remove", "send", "resize", "close",
+            ],
+        ),
+        ("integrations", &["list"]),
+        ("apps", &["validate", "test", "open"]),
+    ];
+
     fn member(doc: &'static ModuleDoc, name: &str) -> &'static MemberDoc {
         doc.member(name).expect("a documented member")
     }
@@ -623,5 +657,28 @@ mod tests {
             .collect();
         assert_eq!(unsafe_calls, UNSAFE_CALLS);
         assert!(HELP_DOC.replay_safe);
+    }
+
+    #[test]
+    fn only_the_listed_calls_of_external_modules_go_unscreened() {
+        let external: Vec<(&str, &[&str])> = MODULE_DOCS
+            .iter()
+            .copied()
+            .chain([&pstack::DOC])
+            .filter_map(|doc| match doc.reach {
+                Reach::Local => None,
+                Reach::External { exempt } => Some((doc.namespace, exempt)),
+            })
+            .collect();
+        assert_eq!(external, EXTERNAL_MODULES);
+        for doc in MODULE_DOCS {
+            if let Reach::External { exempt } = doc.reach {
+                assert!(
+                    exempt.iter().all(|name| doc.member(name).is_some()),
+                    "{}",
+                    doc.namespace
+                );
+            }
+        }
     }
 }

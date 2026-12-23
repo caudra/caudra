@@ -25,6 +25,7 @@ use super::args::{bind, count, required_text, text};
 use super::gateway::Permission;
 use super::module::{
     CallFailure, CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    Reach as ModuleReach,
 };
 use super::names::HISTORY_MODULE;
 use super::output::CodeCall;
@@ -127,6 +128,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
         "previous session",
     ],
     namespace: HISTORY_MODULE,
+    reach: ModuleReach::Local,
     summary: "`history`: past conversations stored on this machine; what was said or decided, earlier sessions, compacted messages, subagent turns",
     page: "history: the conversations stored on this machine, compacted parts and subagents included, searched by word with BM25 ranking.\n\
 Scopes: `\"session\"` (this conversation), `\"project\"` (this checkout and its linked worktrees), `\"all\"`, or a project path. The current project needs no approval. Another project or `\"all\"` asks first.\n\

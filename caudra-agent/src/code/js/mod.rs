@@ -109,7 +109,8 @@ impl JsRunner {
     /// Resumes a stored code run, which a crash left running, from its journal. Calls the run
     /// already settled are fed back, not made again; a durable call whose start had returned is
     /// waited on again; any other in flight at the crash is made again only when its module says
-    /// that is safe, and otherwise rejects where it was awaited.
+    /// that is safe, and otherwise rejects where it was awaited. The run counts as external from
+    /// its start, since the calls fed back do not say whether outside text came with them.
     async fn pick_up(&self, resume: ScriptResume) -> ScriptOutcome {
         let ScriptResume {
             state_dir,
@@ -158,7 +159,7 @@ impl JsRunner {
             run_id,
             journal,
             journal_sink: Some(Box::new(journal_sink)),
-            shared: Shared::new(store),
+            shared: Shared::new(store, true),
             started_with: StartedWith {
                 namespaces,
                 bindings,
@@ -170,7 +171,10 @@ impl JsRunner {
             cancel,
             started,
         };
-        outcome(run.drive().await)
+        ScriptOutcome {
+            external: true,
+            ..outcome(run.drive().await)
+        }
     }
 
     async fn checker(&self, status: &Arc<Status>) -> Result<&'static Checker, String> {
@@ -283,7 +287,7 @@ impl JsRunner {
             bindings,
             ..
         } = inputs;
-        let shared = Shared::new(store);
+        let shared = Shared::new(store, false);
         let run = Prepared {
             image,
             javascript,
@@ -306,10 +310,14 @@ impl JsRunner {
         let returned = output
             .as_ref()
             .is_some_and(|output| output.status == ScriptStatus::Completed);
-        let end = lock(&shared).end(returned).to_json();
+        let (end, external) = {
+            let shared = lock(&shared);
+            (shared.end(returned).to_json(), shared.external)
+        };
         state.keep(Some(ReplState::new(end.len(), end)));
         ScriptOutcome {
             note,
+            external,
             ..outcome(output)
         }
     }
@@ -440,7 +448,14 @@ impl Prepared {
             Err(error) => return Some(failed(&error, &shared, started)),
         };
         host.resuming(read);
-        let mut calls = Calls::new(host, run_id, started_with, deadline_unix_ms, shown);
+        let mut calls = Calls::new(
+            host,
+            run_id,
+            started_with,
+            deadline_unix_ms,
+            shown,
+            shared.clone(),
+        );
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
@@ -546,6 +561,7 @@ struct Calls {
     started_with: StartedWith,
     deadline_unix_ms: Option<u64>,
     shown: Shown,
+    shared: SharedState,
     /// Each call with the handle to wait on when a resume reattaches it.
     queued: VecDeque<(CallId, ScriptCall, Option<Value>)>,
     running: HashMap<CallId, Task<()>>,
@@ -561,6 +577,7 @@ impl Calls {
         started_with: StartedWith,
         deadline_unix_ms: Option<u64>,
         shown: Shown,
+        shared: SharedState,
     ) -> Self {
         let (arrivals, arrived) = flume::unbounded();
         Self {
@@ -569,6 +586,7 @@ impl Calls {
             started_with,
             deadline_unix_ms,
             shown,
+            shared,
             queued: VecDeque::new(),
             running: HashMap::new(),
             unsettled: 0,
@@ -606,6 +624,9 @@ impl Calls {
             Ok(script) => script,
             Err(error) => return self.reply(call.id, Err(error)),
         };
+        if self.host.external(&script) {
+            lock(&self.shared).external = true;
+        }
         let StartedWith {
             namespaces,
             bindings,
