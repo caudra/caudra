@@ -192,7 +192,7 @@ fn attempt(javascript: &str, journal: Journal) -> Attempt {
         run_id: RUN_ID.to_owned(),
         journal,
         journal_sink: Some(Box::new(memory.clone())),
-        shared: Shared::new(store),
+        shared: Shared::new(store, false),
         started_with: StartedWith {
             namespaces,
             bindings,

@@ -168,6 +168,7 @@ mod tests {
                     more: SMALL,
                 },
                 printed_truncated: true,
+                external: false,
             })),
         ]);
     }

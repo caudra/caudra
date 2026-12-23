@@ -395,7 +395,7 @@ features! {
     shell_effect: [Advise] = Advise,
         "Warn about possible project writes during Plan review only when `shell_writes` is configured. Never establish read-only authority.";
     content_screening: [Advise, Enforce] = Enforce,
-        "Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card.";
+        "Screen web and MCP output for text that tries to instruct the agent, and `code` output when text from outside could have reached the snippet. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card.";
     skill_suggestions: [Advise] = Advise,
         "Suggest a shortlisted skill. The agent still chooses whether to load it.";
     code_suggestions: [Advise] = Advise,

@@ -171,6 +171,7 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         None => stopped(code, timed_out.then_some(timeout)),
     };
     output.calls = gateway.finish();
+    output.external = outcome.external;
     output.duration_ms = Some(elapsed_ms(started));
     output.state_note = (!notes.is_empty()).then(|| notes.join(" "));
     output
@@ -213,6 +214,7 @@ pub async fn resume(
         None => stopped(code, timeout.filter(|_| timed_out)),
     };
     output.calls = gateway.finish();
+    output.external = outcome.external;
     output.duration_ms = Some(elapsed_ms(started));
     output
 }
@@ -1227,20 +1229,11 @@ impl Gateway {
     /// `help()`: the modules and whether each can answer now, or one module's or call's page.
     /// Answered at once, with no row and nothing to approve.
     fn help(&self, call: &ScriptCall) -> ScriptReply {
-        let arguments = bind(HELP, HELP_PARAMS, call)?;
-        let Some(topic) = text(&arguments, HELP, HELP_PARAMS[0])? else {
+        let Some(topic) = help_topic(call)? else {
             return Ok(Value::String(self.help_index()));
         };
-        let (namespace, member) = match topic.split_once('.') {
-            Some((namespace, member)) => (namespace, Some(member)),
-            None => (topic.as_str(), None),
-        };
-        if let Some(module) = self
-            .0
-            .modules
-            .iter()
-            .find(|module| module.doc().namespace == namespace)
-        {
+        let (namespace, member) = split_topic(&topic);
+        if let Some(module) = self.documented(namespace) {
             let doc = module.doc();
             let page = match member {
                 None => {
@@ -1282,6 +1275,14 @@ impl Gateway {
                 .with_code(ErrorCode::NotFound)
                 .with_suggestions(closest(namespace, namespaces))
             })
+    }
+
+    /// The module whose own pages `help()` answers `namespace` from.
+    fn documented(&self, namespace: &str) -> Option<&Arc<dyn HostModule>> {
+        self.0
+            .modules
+            .iter()
+            .find(|module| module.doc().namespace == namespace)
     }
 
     /// A read-first call this agent has not been shown the reference of throws with it instead of
@@ -1646,6 +1647,21 @@ impl ScriptHost for Gateway {
             .reached(call, started)
     }
 
+    /// A module's exempt calls are its own namespace's: a server's or an app's tool may share one's
+    /// name. A server's or an app's help page is its author's text.
+    fn external(&self, call: &ScriptCall) -> bool {
+        match call.namespace.as_deref() {
+            Some(namespace) => self
+                .documented(namespace)
+                .is_none_or(|module| module.doc().is_external(&call.name)),
+            None if call.name == HELP => help_topic(call)
+                .ok()
+                .flatten()
+                .is_some_and(|topic| self.documented(split_topic(&topic).0).is_none()),
+            None => true,
+        }
+    }
+
     /// Positional parameters come first, as the member's page lists them; a further object is its
     /// options, and trailing `null`s past the positional ones are arguments left out. A member
     /// without a page, such as an MCP tool, takes only the options object.
@@ -1699,6 +1715,19 @@ impl ScriptHost for Gateway {
 
     fn status(&self, status: &str) {
         self.annotate(status.to_owned());
+    }
+}
+
+/// What `help()` was asked about, `None` for every module.
+fn help_topic(call: &ScriptCall) -> Result<Option<String>, ScriptError> {
+    text(&bind(HELP, HELP_PARAMS, call)?, HELP, HELP_TOPIC)
+}
+
+/// A help topic's namespace, and the member it names.
+fn split_topic(topic: &str) -> (&str, Option<&str>) {
+    match topic.split_once('.') {
+        Some((namespace, member)) => (namespace, Some(member)),
+        None => (topic, None),
     }
 }
 
@@ -1887,7 +1916,7 @@ mod tests {
     use crate::code::board;
     use crate::code::decide;
     use crate::code::history::{self, UNSAVED};
-    use crate::code::module::{CallRun, MemberDoc, UNREAD_NOTE};
+    use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER, SEARCH_HELPER};
     use crate::code::runner::ScriptException;
@@ -2887,6 +2916,9 @@ mod tests {
     static FAKE_DOC: ModuleDoc = ModuleDoc {
         cues: &[],
         namespace: FAKE_MODULE,
+        reach: Reach::External {
+            exempt: &[FAKE_READ_FIRST_METHOD],
+        },
         summary: "",
         page: "",
         members: &[
@@ -2958,6 +2990,24 @@ mod tests {
                 run,
             })))
         }
+    }
+
+    /// A module's exempt calls stay local only under its own namespace, since a server's or an app's
+    /// tool may share the name.
+    #[test_case(Some(FAKE_MODULE), FAKE_READ_FIRST_METHOD, false ; "an_exempt_call")]
+    #[test_case(Some(FAKE_MODULE), FAKE_METHOD, true ; "an_unlisted_call")]
+    #[test_case(Some("standup"), FAKE_READ_FIRST_METHOD, true ; "an_exempt_name_in_another_namespace")]
+    #[test_case(None, FAKE_METHOD, true ; "an_unknown_function")]
+    fn a_call_is_external_unless_its_own_module_exempts_it(
+        namespace: Option<&str>,
+        name: &str,
+        external: bool,
+    ) {
+        let (_dir, gateway, _runs) = read_first_gateway();
+        assert_eq!(
+            gateway.external(&gateway.javascript_call(namespace, name, Vec::new())),
+            external
+        );
     }
 
     /// Whatever module plans a call, the gateway holds it to the mode and the permission mode
