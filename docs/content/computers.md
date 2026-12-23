@@ -37,7 +37,7 @@ The catalog offers these images:
 | `dev-ubuntu` | Ubuntu 24.04 with build tools, git, Python, Node.js, and Bun | x86-64, ARM64 |
 | `desktop-ubuntu` | Ubuntu 24.04 with XFCE, Chromium, a terminal, and a text editor | x86-64 download, ARM64 from a local ARM64 archive |
 | `dev-kali` | Kali Linux with its command-line security tools, build tools, git, Python, Node.js, Bun, Go, and Rust | x86-64, ARM64 |
-| `desktop-kali` | Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra, and Chromium | x86-64, ARM64 |
+| `desktop-kali` | Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra, [REA](#reverse-engineer-with-rea), and Chromium | x86-64, ARM64 |
 
 Apple Silicon Macs use the ARM64 images. A Kali image takes about 10 GB once unpacked. Release builds of Caudra list the Kali images. A build from source or Nix lists one only after you load an archive of it. `pspy` is only in the x86-64 `dev-kali`, because Kali does not package it for ARM64.
 
@@ -47,11 +47,25 @@ You can also use an OCI image for the host's processor, such as `ubuntu:24.04`. 
 
 The new computer shows in the list as soon as the machine accepts it, with a progress bar, the bytes done, the speed, and the time left while its image downloads, unpacks, and starts. Every web page shows the same progress, and it survives a reload. **Cancel** stops the create and forgets the computer. A create that fails stays in the list with its reason, **Try again** with the same settings, and **Remove**. A download that stopped, whether cancelled, failed, or interrupted, picks up where it stopped the next time you create from the same image. `caudra computer create` and `image load` print the same progress in a terminal, and Ctrl-C during `create` cancels it as **Cancel** does.
 
-An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
+An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. An image that [recommends more memory](#memory-an-image-recommends) gets that instead. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
+
+### Reverse engineer with REA
+
+[REA](https://www.npmjs.com/package/rea-agents) lets an agent open a program in Ghidra, list its functions, and decompile them. `desktop-kali` includes it as an [MCP server](/docs/computers/sessions/#use-mcp-servers-in-a-computer) for sessions that run in the computer.
+
+1. Create a computer from `desktop-kali` and [turn on Caudra](/docs/computers/sessions/#turn-on-caudra-in-a-computer) in it.
+2. Copy the program you want to study into `~/workspace`.
+3. Start a session, tick `rea` under **MCP servers**, and ask about the program by its path.
+
+- REA works behind an `Offline` [firewall](#change-a-firewall). What it reads from the program still goes to your hub and to the model.
+- Study files you do not trust in a [disposable](#start-a-disposable). Text inside a program can mislead the agent.
+- [Updating the computer](#update-tools-with-scripts) updates REA too. To go back to an older version, run `sudo npm install -g --prefix /usr/local rea-agents@VERSION` in the computer or the template's draft.
 
 ### Memory an image recommends
 
-An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` and `desktop-kali` recommend 2 GiB. With less than 2 GiB, Chromium may fail to open pages, showing error code 11. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
+An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` recommends 2 GiB, because Chromium may fail to open pages with less, showing error code 11. `desktop-kali` recommends 8 GiB, so REA has room to analyze programs in Ghidra. Caudra reads the label of your own image once it is downloaded, so the first computer from it gets the default.
+
+When you choose no size, a new computer gets the recommended memory or your `[computers]` default, whichever is larger. `New template` and `Start disposable` fill in the recommended size when it is over 4 GiB. Existing computers keep their size. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
 
 - `New computer`, `New template`, `Start disposable`, and `Change size…` show the warning under the size fields.
 - `caudra computer create` and `caudra computer set` print it as a `warning:` line.
@@ -257,23 +271,51 @@ Limits and edge cases:
 **Update all** on a machine's list, or **Update** in the bar that appears once you tick computers, upgrades the system packages of each computer as root. From a shell, run `caudra computer update NAME...` or `caudra computer update --all`.
 
 1. The dialog lists the computers to update and the ones it skips, each with the reason. Check the list and confirm.
-2. Each computer shows its current step and the last line the package manager printed, then its result. **Cancel update** stops the upgrades that still run. **Close** keeps the update running behind a banner.
+2. Each computer shows its current step and the last line the upgrade printed, then its result. **Show log** opens everything the update printed and follows new lines. **Cancel update** stops the upgrades that still run. **Close** keeps the update running behind a banner.
 3. When a template published a new version, the dialog lists the computers linked to it and which of them run. Tick the ones to restart onto the new version and choose **Restart selected**. Nothing restarts unless you choose it.
 
 How an update treats each computer:
 
 - A stopped computer starts for its update and stops again afterwards. A running computer keeps running. Caudra updates as many computers at once as `max_running` in [`[computers]`](/docs/configuration/#computers) leaves room for.
 - Caudra runs the upgrade from the machine as root, so it works while [administrator access](#administrator-access) is restricted. The computer's user still cannot become root.
-- Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. It skips any other system. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
-- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips other systems behind these firewalls.
-- If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary mirror access can last until Caudra checks the running computer again or the computer restarts.
+- Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. Then it runs the computer's [upgrade scripts](#update-tools-with-scripts). It skips a computer that has neither. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
+- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips systems with other package mirrors behind these firewalls.
+- If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
+- Each machine keeps the log of the latest update that the page or the agent started on a computer, up to 1 MiB. `caudra computer update` keeps no log. A longer log loses its first lines. A linked machine with an older Caudra shows only the last line.
 - In a computer that [runs sessions](/docs/computers/sessions/#update-caudra-in-a-computer), Caudra itself is updated after the packages and reported on its own. A failed package upgrade does not stop it.
 
 A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.
 
 `caudra computer update` prints each step and a line for each computer, and exits with 1 when an update or a restart failed. `--restart-followers` restarts a template's running linked computers once it published, and `--json` prints the results as JSON. Ctrl-C cancels, and the computers the update started stop again.
+
+### Update tools with scripts
+
+Upgrade scripts update tools the package manager does not know about. After the system packages, Caudra runs each file in the computer's `/etc/caudra/upgrade.d` as root, in the order of their names. `desktop-kali` comes with `50-rea`, which updates [REA](#reverse-engineer-with-rea). Frida, objection, Volatility, `one_gadget`, and Bun keep the version their image was built with.
+
+To update your own tools, add a script to an image or to a template's draft:
+
+```sh
+#!/bin/sh
+set -eu
+before=$(mytool --version)
+npm install -g --prefix /usr/local mytool@latest
+test "$(mytool --version)" != "$before" || exit 4
+```
+
+The exit code tells Caudra what happened:
+
+| Exit code | Result |
+|---|---|
+| `0` | The script changed something |
+| `4` | Nothing to update |
+| Any other | The update shows a warning and keeps every other change |
+
+- Make the script executable. Only root may own and change it, its directory, `/etc/caudra`, and `/etc`. Caudra warns about a script that breaks this rule and does not run it.
+- Each script may take 10 minutes, and the whole update 2 hours. A program a script leaves running is stopped when the script ends.
+- Behind an `Offline` or `Restricted` [firewall](#change-a-firewall), scripts also need the hosts they download from. Name them in the image's label `ai.caudra.computer.update-hosts`, such as `ai.caudra.computer.update-hosts="registry.npmjs.org"`. During the update, Caudra opens TCP port 443 to them for the whole computer. A script cannot add hosts, because malware in the computer could then add its own.
+- The label takes up to 16 full host names, separated by spaces. Caudra ignores a label with an address or a wildcard.
 
 When the ticked computers are on several machines, **Update** updates them together. The dialog groups the plan by machine, lists the linked computers on every machine that could restart onto the new versions, and names any machine it could not reach.
 

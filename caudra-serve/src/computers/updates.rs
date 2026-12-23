@@ -30,6 +30,7 @@ const MAX_WAIT: u64 = 30;
 const WRONG_PROTOCOL: &str = "update Caudra on both machines to update computers";
 pub(super) const UNKNOWN_JOB: &str = "this update ended a while ago and is no longer listed";
 const RUNNING: &str = "an update is running already. Wait for it to end or cancel it";
+const LOG_UNREADABLE: &str = "this machine could not read the update's log";
 const NAMES_OR_IDS: &str = "choose computers by name or by ID, not both";
 
 #[derive(Deserialize)]
@@ -55,6 +56,12 @@ enum Action {
         job: u64,
         #[serde(default)]
         wait: u64,
+    },
+    /// What the latest update of a computer printed, from offset `after` on.
+    Log {
+        id: ComputerId,
+        #[serde(default)]
+        after: u64,
     },
     Cancel {
         job: u64,
@@ -94,6 +101,7 @@ struct Job {
 struct Item {
     progress: Option<UpdateProgress>,
     result: Option<UpdateResult>,
+    warning: Option<String>,
     restarted: Vec<FollowerRestart>,
 }
 
@@ -139,6 +147,10 @@ impl Updates {
                 let moved = item.progress.as_ref().map(|known| known.phase) != Some(progress.phase);
                 item.progress = Some(progress);
                 moved
+            }
+            UpdateReport::Warning(warning) => {
+                item.warning = Some(warning);
+                false
             }
             UpdateReport::Finished(result) => {
                 item.result = Some(result);
@@ -222,6 +234,16 @@ pub(super) async fn request(
         Action::Status { job, wait: seconds } => {
             wait(service, job, Duration::from_secs(seconds.min(MAX_WAIT))).await
         }
+        Action::Log { id, after } => match service.update_logs.read(id, after) {
+            Ok(part) => Ok(json!(part)),
+            Err(error) => {
+                tracing::warn!(computer = %id, %error, "could not read the log of an update");
+                Err(ComputerRefusal::Request {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: LOG_UNREADABLE.to_owned(),
+                })
+            }
+        },
         Action::Cancel { job } => {
             service.updates.cancel(job)?;
             status(service, job).await
@@ -271,6 +293,12 @@ pub(super) async fn start(
     by: Option<String>,
 ) -> Result<u64, ComputerRefusal> {
     let computers = service.computers().await?;
+    let known: Vec<_> = computers
+        .list()
+        .await?
+        .iter()
+        .map(|computer| computer.record.id)
+        .collect();
     let (canceller, cancel) = Cancel::new();
     let id = {
         let mut jobs = lock(&service.updates.jobs);
@@ -294,6 +322,10 @@ pub(super) async fn start(
         );
         id
     };
+    let updated: Vec<_> = plan.targets.iter().map(|target| target.id).collect();
+    if let Err(error) = service.update_logs.begin(&updated, &known) {
+        tracing::warn!(%error, "could not start the logs of an update");
+    }
     tokio::spawn(run(
         Arc::clone(service),
         computers,
@@ -313,12 +345,19 @@ async fn run(
     cancel: Cancel,
     restarts: Restarts,
 ) {
-    let report = |index, report| {
+    let report = |index: usize, report| {
+        if let UpdateReport::Progress(UpdateProgress {
+            line: Some(line), ..
+        }) = &report
+        {
+            service.update_logs.append(plan.targets[index].id, line);
+        }
         if service.updates.record(id, index, report) {
             Arc::clone(&service).relist();
         }
     };
     let results = computers.update_all(&plan.targets, &report, &cancel).await;
+    service.update_logs.end();
     for (index, (target, result)) in plan.targets.iter().zip(&results).enumerate() {
         let UpdateResult::Published { version } = *result else {
             continue;
@@ -433,6 +472,7 @@ pub(super) async fn status(
             "target": target,
             "progress": item.progress,
             "result": item.result,
+            "warning": item.warning,
             "restarted": item.restarted,
             "followers": followers,
         }));
@@ -447,6 +487,7 @@ pub(super) async fn status(
         "protocol": PROTOCOL,
         "job": id,
         "finished": finished,
+        "logs": true,
         "items": views,
         "nodes": nodes,
         "skipped": plan.skipped,

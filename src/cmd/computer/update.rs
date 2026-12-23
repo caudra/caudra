@@ -106,6 +106,8 @@ struct Item {
     progress: Option<UpdateProgress>,
     result: Option<UpdateResult>,
     #[serde(default)]
+    warning: Option<String>,
+    #[serde(default)]
     restarted: Vec<Restarted>,
 }
 
@@ -178,10 +180,15 @@ impl Update {
             return Ok(ExitCode::SUCCESS);
         }
         let phases = Phases::default();
-        let report = |index: usize, report| {
-            if let UpdateReport::Progress(progress) = report {
+        let warnings = Mutex::new(vec![None; plan.targets.len()]);
+        let report = |index: usize, report| match report {
+            UpdateReport::Progress(progress) => {
                 phases.show(&plan.targets[index].name, progress.phase);
             }
+            UpdateReport::Warning(warning) => {
+                warnings.lock().unwrap_or_else(PoisonError::into_inner)[index] = Some(warning);
+            }
+            UpdateReport::Finished(_) => {}
         };
         let (canceller, cancel) = Cancel::new();
         let updating = async {
@@ -198,6 +205,7 @@ impl Update {
                     target,
                     progress: None,
                     result: Some(result),
+                    warning: None,
                     restarted,
                 });
             }
@@ -208,7 +216,7 @@ impl Update {
         };
         tokio::pin!(updating);
         let mut interrupt = signal(SignalKind::interrupt()).context("watch for Ctrl-C")?;
-        let (items, nodes) = tokio::select! {
+        let (mut items, nodes) = tokio::select! {
             updated = &mut updating => updated,
             _ = interrupt.recv() => {
                 eprintln!("{CANCELLING}");
@@ -216,6 +224,10 @@ impl Update {
                 updating.await
             }
         };
+        let mut warnings = warnings.lock().unwrap_or_else(PoisonError::into_inner);
+        for (item, warning) in items.iter_mut().zip(warnings.iter_mut()) {
+            item.warning = warning.take();
+        }
         let nodes = plan
             .nodes
             .iter()
@@ -325,6 +337,9 @@ fn finish(outcome: &Outcome, json: bool) -> Result<ExitCode> {
                     !item.restarted.is_empty()
                 )
             );
+            if let Some(warning) = &item.warning {
+                println!("Warning for {}: {warning}", item.target.name);
+            }
             for restarted in &item.restarted {
                 match &restarted.error {
                     None => println!("Restarted {}.", restarted.name),
@@ -464,6 +479,7 @@ mod tests {
                 target: target(&[]),
                 progress: None,
                 result: Some(result),
+                warning: None,
                 restarted,
             }],
             nodes: Vec::new(),
@@ -496,9 +512,11 @@ mod tests {
     }
 
     #[test]
-    fn a_linked_machine_that_predates_node_updates_is_understood() {
-        let status = json!({"job": 1, "finished": true, "items": [], "skipped": []});
+    fn a_linked_machine_that_predates_node_updates_and_warnings_is_understood() {
+        let item = json!({"target": target(&[]), "result": UpdateResult::Updated});
+        let status = json!({"job": 1, "finished": true, "items": [item], "skipped": []});
         let status: Status = serde_json::from_value(status).unwrap();
         assert!(status.outcome.nodes.is_empty());
+        assert_eq!(status.outcome.items[0].warning, None);
     }
 }

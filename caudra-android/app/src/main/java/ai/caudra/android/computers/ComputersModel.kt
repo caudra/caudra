@@ -48,6 +48,8 @@ internal class ComputersModel(
     var control by mutableStateOf<ComputerControl?>(null)
         private set
 
+    /** By session, the MCP servers it was last sent. They outlast `close`, as another pick stops the running servers. */
+    val picks = mutableMapOf<String, Set<String>>()
     private var watching = false
 
     val machines get() = listOf(Machine(SELF_NODE, hubName)) + linked

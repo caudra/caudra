@@ -129,8 +129,29 @@ pub static HELP_DOC: MemberDoc = MemberDoc {
 /// Runs `code` for the agent `ctx` belongs to, holding its variables for the whole run, and stops
 /// it once `timeout` has passed.
 pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration) -> CodeOutput {
+    run_with(ctx, modules(ctx), code, reset, timeout).await
+}
+
+/// [`run`] with no module but the session's MCP servers.
+pub async fn run_mcp(
+    ctx: &ToolContext,
+    code: String,
+    reset: bool,
+    timeout: Duration,
+) -> CodeOutput {
+    let modules = async { Some(vec![mcp_module(ctx).await?]) };
+    run_with(ctx, modules, code, reset, timeout).await
+}
+
+async fn run_with(
+    ctx: &ToolContext,
+    modules: impl Future<Output = Option<Vec<Arc<dyn HostModule>>>>,
+    code: String,
+    reset: bool,
+    timeout: Duration,
+) -> CodeOutput {
     let started = Instant::now();
-    let Some(modules) = modules(ctx).await else {
+    let Some(modules) = modules.await else {
         return CodeOutput {
             code,
             outcome: CodeOutcome::Cancelled,
@@ -271,19 +292,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 /// still making their first connection waits for them, so its names cover every server that comes
 /// up; `None` when the run was cancelled first.
 async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
-    let mcp: Arc<dyn HostModule> = match &ctx.mcp {
-        Some(session) => {
-            if session.connecting() && ctx.cancel.race(session.ready()).await.is_err() {
-                return None;
-            }
-            Arc::new(McpModule::new(
-                session
-                    .clone()
-                    .with_read_only_vouches(Arc::clone(&ctx.permissions)),
-            ))
-        }
-        None => Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
-    };
+    let mcp = mcp_module(ctx).await?;
     let mut modules = builtin_modules(ctx);
     if ctx.is_incognito() {
         modules.push(mcp);
@@ -300,6 +309,19 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         .collect();
     modules.push(apps::module(taken).await);
     Some(modules)
+}
+
+async fn mcp_module(ctx: &ToolContext) -> Option<Arc<dyn HostModule>> {
+    let Some(session) = &ctx.mcp else {
+        return Some(Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)));
+    };
+    if session.connecting() && ctx.cancel.race(session.ready()).await.is_err() {
+        return None;
+    }
+    let session = session
+        .clone()
+        .with_read_only_vouches(Arc::clone(&ctx.permissions));
+    Some(Arc::new(McpModule::new(session)))
 }
 
 pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
@@ -798,10 +820,14 @@ impl Gateway {
         let name = row.qualified_name();
         let guarded = guard_name(module, &row);
         let input = row.input.clone();
+        let picked = self.0.ctx.permissions.picked(&row.server);
         let index = self.begin(row);
         let mut child = self.child(index);
         let started = Instant::now();
-        let authorized = authorize(&child, &name, guarded, &input, permission, read_only).await;
+        let authorized = authorize(
+            &child, &name, guarded, &input, permission, read_only, picked,
+        )
+        .await;
         if let Err(error) = authorized {
             return self.refused(index, started, error);
         }
@@ -1793,6 +1819,7 @@ pub(super) fn mode_refusal(ctx: &ToolContext, name: &str) -> Option<ScriptError>
 }
 
 /// Holds a call to the session's mode and the plugins' tool guards, then asks as its plan says.
+/// Mode and permissions let a call to a `picked` MCP server through.
 async fn authorize(
     ctx: &ToolContext,
     name: &str,
@@ -1800,16 +1827,17 @@ async fn authorize(
     input: &Value,
     permission: Permission,
     read_only: bool,
+    picked: bool,
 ) -> Result<(), ScriptError> {
     let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
-    let admitted = read_only || permission.vouched_read_only(&ctx.permissions);
+    let admitted = read_only || picked || permission.vouched_read_only(&ctx.permissions);
     if !admitted && let Some(refusal) = mode_refusal(ctx, name) {
         return Err(refusal);
     }
     guard_tool_call(ctx, || guarded, input)
         .await
         .map_err(|denial| refuse(denial.to_string()))?;
-    let Some(enforcement) = permission.0 else {
+    let Some(enforcement) = permission.0.filter(|_| !picked) else {
         return Ok(());
     };
     let Enforcement {

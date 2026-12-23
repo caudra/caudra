@@ -46,7 +46,10 @@ internal class ComputerControl(
         private set
     var access by mutableStateOf<AccessForm?>(null)
         private set
-    val sessions = SessionsControl(id, api, { host }, scope) { session ->
+    /** The MCP servers set up in the computer, none while it does not tell them. */
+    var servers by mutableStateOf(emptyList<String>())
+        private set
+    val sessions = SessionsControl(id, api, { host }, scope, computers.picks) { session ->
         if (shows(Page.NewSession)) computers.show(Page.Session, session)
     }
     /** Whether the machine that holds the computer told its builds when last asked. */
@@ -106,6 +109,11 @@ internal class ComputerControl(
             }
             if (nameless) sessions.refresh()
         }
+    }
+
+    suspend fun readServers() {
+        val computer = target ?: return
+        if (refused { servers = api.servers(computer) } != null) servers = emptyList()
     }
 
     private suspend fun readBuilds() {

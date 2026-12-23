@@ -1,5 +1,5 @@
 import type { AdminAccess, Computer, ComputerImage, ComputerKind, DisposableSource, TaskOutput, Template, TemplateCatalog, TemplateSize } from "@/computers/api"
-import { DISPOSABLE_PILL, TEMPLATE_DEFAULTS, templateBases, versionsOf, versionText } from "@/computers/templates"
+import { DEFAULT_HOME_GIB, DISPOSABLE_PILL, startingSize, templateBases, versionsOf, versionText } from "@/computers/templates"
 import type { PillTone } from "@/lib/state-tone"
 
 const MIB_PER_GIB = 1024
@@ -124,9 +124,8 @@ export function sourceKey(source: DisposableSource): string {
   return source.kind === "template" ? `${source.template}@${source.version}` : `image:${source.image}@${source.digest}`
 }
 
-function sizeOf(computer: Pick<Computer, "cpus" | "memory_mib" | "disk_gib" | "home_gib"> | undefined): TemplateSize {
-  if (!computer) return { size: { cpus: TEMPLATE_DEFAULTS.cpus, memory_mib: TEMPLATE_DEFAULTS.memory_gib * MIB_PER_GIB, disk_gib: TEMPLATE_DEFAULTS.disk_gib }, home_gib: TEMPLATE_DEFAULTS.home_gib }
-  return { size: { cpus: computer.cpus, memory_mib: computer.memory_mib, disk_gib: computer.disk_gib }, home_gib: computer.home_gib ?? TEMPLATE_DEFAULTS.home_gib }
+function sizeOf(computer: Pick<Computer, "cpus" | "memory_mib" | "disk_gib" | "home_gib">): TemplateSize {
+  return { size: { cpus: computer.cpus, memory_mib: computer.memory_mib, disk_gib: computer.disk_gib }, home_gib: computer.home_gib ?? DEFAULT_HOME_GIB }
 }
 
 /** Each published version of each template, newest first after the current one, then each image a template could start
@@ -138,12 +137,12 @@ export function disposableSources(templates: Template[], images: ComputerImage[]
       .sort((a, b) => Number(b.version === template.current) - Number(a.version === template.current))
       .map((system): SourceOption => {
         const source: DisposableSource = { kind: "template", template: template.id, version: system.version }
-        return { key: sourceKey(source), label: `${template.name} ${versionText(system.version)}`, source, desktop: draft?.capabilities.desktop ?? false, current: system.version === template.current, size: sizeOf(draft), admin: system.admin ?? null, recommendedMemoryMib: draft?.capabilities.recommended_memory_mib }
+        return { key: sourceKey(source), label: `${template.name} ${versionText(system.version)}`, source, desktop: draft?.capabilities.desktop ?? false, current: system.version === template.current, size: draft ? sizeOf(draft) : startingSize(), admin: system.admin ?? null, recommendedMemoryMib: draft?.capabilities.recommended_memory_mib }
       })
   })
   const fromImages = templateBases(images).map((image): SourceOption => {
     const source: DisposableSource = { kind: "image", image: image.id, digest: image.local_digest }
-    return { key: sourceKey(source), label: image.title ?? image.id, source, desktop: image.desktop, current: false, size: sizeOf(undefined), admin: null, recommendedMemoryMib: image.recommended_memory_mib }
+    return { key: sourceKey(source), label: image.title ?? image.id, source, desktop: image.desktop, current: false, size: startingSize(image.recommended_memory_mib), admin: null, recommendedMemoryMib: image.recommended_memory_mib }
   })
   return [...fromTemplates, ...fromImages]
 }
