@@ -175,6 +175,13 @@ class ComputersModelTest {
         val control = model.control!!
         assertEquals(NodePhase.Disabled, control.status?.phase)
         assertTrue(control.unreached)
+        val answer = """{"view":{"version":"1","revision":"r","archives":[[1]],"url":"u","download":{"state":"idle"}}}"""
+        hub.answers["builds"] = { if (it.body!!.isNull("host")) throw ServerError(409, "") else answer }
+        control.refresh()
+        runCurrent()
+        assertNotNull(control.buildsRefusal)
+        assertFalse(control.unreached)
+        assertNull(control.build)
         hub.answers.remove("builds")
         control.refresh()
         runCurrent()

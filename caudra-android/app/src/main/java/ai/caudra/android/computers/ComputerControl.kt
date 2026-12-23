@@ -49,6 +49,8 @@ internal class ComputerControl(
     val sessions = SessionsControl(id, api, { host }, scope) { session ->
         if (shows(Page.NewSession)) computers.show(Page.Session, session)
     }
+    /** Whether the machine that holds the computer told its builds when last asked. */
+    private var told by mutableStateOf(true)
     private var awake = false
     private val statusReader = Reader(scope, ::readStatus)
     private val buildsReader = Reader(scope, ::readBuilds)
@@ -56,7 +58,7 @@ internal class ComputerControl(
     val computer get() = computers.computer(node, id)
     val build get() = builds?.let { readyBuild(it, hubBuilds) }
     /** Whether the linked machine that holds the computer does not let this hub reach it. */
-    val unreached get() = node != SELF_NODE && buildsRefusal != null && status?.phase != NodePhase.Connected
+    val unreached get() = node != SELF_NODE && !told && status?.phase != NodePhase.Connected
 
     /** The ID the hub's session calls name the machine by, which for its own computers is the hub's. */
     private val host get() = if (node == SELF_NODE) status?.hub ?: computers.hubId else node
@@ -108,11 +110,14 @@ internal class ComputerControl(
 
     private suspend fun readBuilds() {
         do {
+            var answered = false
             buildsRefusal = refused {
-                val hub = if (node == SELF_NODE) null else api.builds(SELF_NODE, false)
-                builds = api.builds(node, false)
-                hubBuilds = hub
+                val here = api.builds(node, false)
+                answered = true
+                hubBuilds = if (node == SELF_NODE) null else api.builds(SELF_NODE, false)
+                builds = here
             }
+            told = answered
             val downloading = buildsRefusal == null && builds?.download is Download.Running
             if (downloading) delay(DOWNLOAD_POLL_MS)
         } while (downloading)

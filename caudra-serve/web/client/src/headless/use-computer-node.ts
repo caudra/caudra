@@ -29,8 +29,10 @@ export interface NodeBuildsView {
   builds: NodeBuilds | null
   /** The hub's own builds, for a computer of a linked machine. */
   hubBuilds: NodeBuilds | null
-  /** Why the machine told nothing of its builds. */
+  /** Why the builds of the machine or of the hub are not known. */
   buildsError: ComputerRefusal | null
+  /** Why a linked machine told nothing of its builds, as while it does not let this hub reach its computers. */
+  unreached: ComputerRefusal | null
   refresh: () => void
 }
 
@@ -42,7 +44,7 @@ export interface ComputerNodeView extends NodeBuildsView {
 
 type Builds = Omit<NodeBuildsView, "refresh">
 type Read = Omit<ComputerNodeView, keyof NodeBuildsView>
-const NO_BUILDS: Builds = { builds: null, hubBuilds: null, buildsError: null }
+const NO_BUILDS: Builds = { builds: null, hubBuilds: null, buildsError: null, unreached: null }
 const UNREAD: Read = { status: null, funding: null, error: null }
 
 /** The verified builds of Caudra that `node` has, read while `reading`, again with each new `clock` and while one
@@ -55,10 +57,13 @@ export function useNodeBuilds(node: NodeId, reading = true, clock: object | null
   useEffect(() => {
     if (!reading) return
     let current = true
-    Promise.all([api.builds(node, false), node === SELF_NODE ? null : api.builds(SELF_NODE, false)]).then(
-      ([builds, hubBuilds]) => current && setView({ builds, hubBuilds, buildsError: null }),
-      (error: unknown) => current && setView((before) => ({ ...before, buildsError: computerRefusal(error) })),
-    )
+    void Promise.allSettled([api.builds(node, false), node === SELF_NODE ? null : api.builds(SELF_NODE, false)]).then(([here, hub]) => {
+      if (!current) return
+      if (here.status === "fulfilled" && hub.status === "fulfilled") return setView({ ...NO_BUILDS, builds: here.value, hubBuilds: hub.value })
+      const refused = here.status === "rejected" ? here : hub
+      const buildsError = refused.status === "rejected" ? computerRefusal(refused.reason) : null
+      setView((before) => ({ ...before, buildsError, unreached: node !== SELF_NODE && here.status === "rejected" ? buildsError : null }))
+    })
     return () => {
       current = false
     }
