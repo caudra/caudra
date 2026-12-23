@@ -45,9 +45,25 @@ cd caudra
 make run           # start a debug build
 ```
 
-Cargo-compiling targets depend on `js-guest` automatically: `build`, `check`, `run`, `test`, `test-all`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. It builds the QuickJS WebAssembly module and downloads the pinned TypeScript compiler that `workcell-js-runtime` embeds, so no manual bootstrap is needed. Later runs reuse both until their sources or the toolchain change. Run `make js-guest` for an optional warmup.
+Cargo-compiling targets depend on `js-guest` automatically: `build`, `check`, `run`, `test`, `test-all`, `lint`, `install`, `install-fast`, `computer-node`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. It builds the QuickJS WebAssembly module and downloads the pinned TypeScript compiler that `workcell-js-runtime` embeds, so no manual bootstrap is needed. Later runs reuse both until their sources or the toolchain change. Run `make js-guest` for an optional warmup.
 
 A debug build keeps its own config, sessions, sign-ins, and logs in `caudra-debug` directories, such as `~/.config/caudra-debug/`. Your everyday Caudra keeps using its own, and the two share only project `.caudra/` directories. Sign in once inside the debug build with `make run ARGS='-- auth login'`. The `run` target passes `ARGS` to Cargo, so arguments for Caudra go after the `--`. To choose another directory name, set `CAUDRA_NAMESPACE`.
+
+### Caudra in a test computer
+
+To try a change to the Caudra that runs [inside a computer](docs/content/computers/sessions.md), build it from your checkout, committed or not:
+
+```bash
+make computer-node COMPUTER=dev
+```
+
+It builds a static binary, packs it with its licenses, and hands it to your installed `caudra`, which restarts only Caudra in that computer. The first time, choose **Turn on** in the computer's **Sessions** tab, after `make computer-node` without `COMPUTER` staged a build. The first build downloads a pinned Zig, which compiles the C and C++ code for musl.
+
+The first build compiles every dependency and takes much longer than the ones after it. Caudra's own crates are not optimized in this build, so it runs slower than a release.
+
+The installed `caudra` needs no rebuild while its version, `WIRE_VERSION`, and `COMPUTER_PROTOCOL_VERSION` match the checkout's. `CAUDRA=path` picks another one. The target runs on x86-64 and ARM64 Linux.
+
+When you change a message in `caudra-serve/src/link/computer/`, a test compares it with `samples-v1.json` there. Update the sample if no release has shipped the protocol version yet. Otherwise raise `COMPUTER_PROTOCOL_VERSION` and record the new samples.
 
 ### Git hooks
 
