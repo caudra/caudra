@@ -47,7 +47,7 @@ You can also use an OCI image for the host's processor, such as `ubuntu:24.04`. 
 
 The new computer shows in the list as soon as the machine accepts it, with a progress bar, the bytes done, the speed, and the time left while its image downloads, unpacks, and starts. Every web page shows the same progress, and it survives a reload. **Cancel** stops the create and forgets the computer. A create that fails stays in the list with its reason, **Try again** with the same settings, and **Remove**. A download that stopped, whether cancelled, failed, or interrupted, picks up where it stopped the next time you create from the same image. `caudra computer create` and `image load` print the same progress in a terminal, and Ctrl-C during `create` cancels it as **Cancel** does.
 
-An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
+An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. An image that [recommends more memory](#memory-an-image-recommends) gets that instead. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
 
 ### Reverse engineer with REA
 
@@ -63,7 +63,9 @@ An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memo
 
 ### Memory an image recommends
 
-An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` and `desktop-kali` recommend 2 GiB. With less than 2 GiB, Chromium may fail to open pages, showing error code 11. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
+An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` recommends 2 GiB, because Chromium may fail to open pages with less, showing error code 11. `desktop-kali` recommends 8 GiB, so REA has room to analyze programs in Ghidra.
+
+When you choose no size, a new computer gets the recommended memory or your `[computers]` default, whichever is larger. `New template` and `Start disposable` fill in the recommended size when it is over 4 GiB. Existing computers keep their size. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
 
 - `New computer`, `New template`, `Start disposable`, and `Change size…` show the warning under the size fields.
 - `caudra computer create` and `caudra computer set` print it as a `warning:` line.

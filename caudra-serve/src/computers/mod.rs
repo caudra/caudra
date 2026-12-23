@@ -2687,7 +2687,7 @@ mod tests {
         assert_eq!(json_of(&installed)["installed"], true);
         assert_eq!(
             json_of(&runtime),
-            json!({ "installed": true, "default_network": ComputersConfig::default().network, "default_memory_mib": ComputersConfig::default().memory_mib, "install": { "state": "idle" }, "failed": [] })
+            json!({ "installed": true, "default_network": ComputersConfig::default().network, "install": { "state": "idle" }, "failed": [] })
         );
     }
 

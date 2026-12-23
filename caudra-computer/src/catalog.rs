@@ -223,9 +223,13 @@ impl Catalog {
         &self.images
     }
 
+    pub fn image(&self, id: &str) -> Option<&CatalogImage> {
+        self.images.iter().find(|image| image.id == id)
+    }
+
     /// A catalog id names its image; anything else is taken as an OCI reference.
     pub fn resolve(&self, image: &str) -> ResolvedImage {
-        match self.images.iter().find(|known| known.id == image) {
+        match self.image(image) {
             Some(known) => ResolvedImage {
                 catalog_id: Some(known.id.clone()),
                 reference: known.pull_reference(),

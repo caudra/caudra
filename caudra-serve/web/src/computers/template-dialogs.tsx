@@ -12,6 +12,7 @@ import {
   CANDIDATE_CHANGED,
   capacityText,
   CURRENT,
+  DEFAULT_HOME_GIB,
   FOLLOW,
   FOLLOW_DETAIL,
   HOME_DISK,
@@ -34,7 +35,7 @@ import {
   publishTitle,
   readyText,
   SECRETS_WARNING,
-  TEMPLATE_DEFAULTS,
+  startingSize,
   templateBases,
   UPDATES,
   VERSION,
@@ -116,8 +117,7 @@ export function typedSize({ size, home_gib }: TemplateSize): SizeDraft {
 
 /** The size of `computer` as typed, else the defaults. */
 function draftOf(computer: Computer | undefined): SizeDraft {
-  if (!computer) return { cpus: String(TEMPLATE_DEFAULTS.cpus), memory: String(TEMPLATE_DEFAULTS.memory_gib), disk: String(TEMPLATE_DEFAULTS.disk_gib), home: String(TEMPLATE_DEFAULTS.home_gib) }
-  return typedSize({ size: computer, home_gib: computer.home_gib ?? TEMPLATE_DEFAULTS.home_gib })
+  return typedSize(computer ? { size: computer, home_gib: computer.home_gib ?? DEFAULT_HOME_GIB } : startingSize())
 }
 
 /** The CPUs, memory, system disk and `/home` disk, each required. */
@@ -226,10 +226,11 @@ export function NewTemplateDialog({ machines, on, close, created }: { machines: 
   const change = useApp((state) => state.changeTemplates)
   const [chosen, setChosen] = useState<string | null>(null)
   const [name, setName] = useState("")
-  const [size, setSize] = useState(() => draftOf(undefined))
+  const [typed, setTyped] = useState<SizeDraft | null>(null)
   useEffect(() => void readImages(node), [readImages, node])
   const bases = templateBases(images)
   const base = bases.find((image) => image.id === chosen) ?? bases[0]
+  const size = typed ?? typedSize(startingSize(base?.recommended_memory_mib))
   const asked = sizeOf(size)
   const { busy, failure, run } = useStarting((answer) => {
     if (answer.computer) created(node, answer.computer.id)
@@ -273,7 +274,7 @@ export function NewTemplateDialog({ machines, on, close, created }: { machines: 
             <Field id={`${id}-name`} label={NAME} hint={NAME_HINT} problem={null}>
               <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="template-new-name" />
             </Field>
-            <SizeFields draft={size} change={setSize} disabled={busy} />
+            <SizeFields draft={size} change={setTyped} disabled={busy} />
             <MemoryNotice recommendedMib={base?.recommended_memory_mib} memoryMib={amount("memory", size.memory)} />
             <p className="text-xs text-muted-foreground">{`${OFFLINE_START} ${HOME_EXCLUDED}`}</p>
             {busy && <p role="status" className="text-xs text-muted-foreground">{KEEPS_STARTING}</p>}

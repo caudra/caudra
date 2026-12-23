@@ -1706,7 +1706,8 @@ version = 14
 # Type: u32, at least 1.
 # cpus = 2
 
-# Memory in MiB a new computer gets when its request names none.
+# Memory in MiB a new computer gets when its request names none and its image
+# recommends no more.
 # Type: u32, at least 256.
 # memory_mib = 4096
 

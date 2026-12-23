@@ -5,7 +5,7 @@ LABEL ai.caudra.computer.vnc="5901" \
       ai.caudra.computer.user="kali" \
       ai.caudra.computer.title="Kali desktop" \
       ai.caudra.computer.windows="1" \
-      ai.caudra.computer.memory="2048" \
+      ai.caudra.computer.memory="8192" \
       ai.caudra.computer.update-hosts="registry.npmjs.org"
 COPY desktop-kali/mcp.toml /etc/skel/.config/caudra/mcp.toml
 RUN chmod -R u=rwX,go=rX /etc/skel/.config && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
