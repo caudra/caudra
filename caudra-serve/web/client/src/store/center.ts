@@ -9,6 +9,7 @@ import {
   CENTER_LAYOUTS_KEY,
   closeTab,
   DEFAULT_LAYOUT,
+  dropTabs,
   focusGroup,
   focusTab,
   groupOf,
@@ -20,6 +21,8 @@ import {
   parseLayout,
   keepLayout,
   keepTab,
+  movedFiles,
+  moveFileTabs,
   languageTab,
   parseLayouts,
   pinTab,
@@ -47,6 +50,7 @@ import {
   type CompareFolders,
   type CompareSide,
   type DiffTarget,
+  type DropPlacement,
   type Edge,
   type GroupId,
   type OpenOptions,
@@ -189,6 +193,8 @@ export interface CenterState {
   setTabLanguage: (id: TabId, language: string | null) => void
   placeChat: (tab: ChatTab, placement: ChatPlacement) => void
   openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
+  /** Opens the files `paths` where they drop, kept, or moves the tabs of those open there. */
+  dropFiles: (worktree: WorktreeRef, paths: string[], placement: DropPlacement) => void
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
   /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
   openGraph: (worktree: WorktreeRef, commit?: string) => void
@@ -225,6 +231,9 @@ export interface CenterState {
   /** Closes the tabs `drop` names in every scope's layout, and opens those of
    * `add` that no layout holds in the one shown. */
   reconcileCenterTabs: (drop: (tab: CenterTab) => boolean, add: CenterTab[]) => void
+  /** Keeps every scope's file tabs of `worktree` on their files once the entry `from` moved to `to`,
+   * each showing its file as it did. */
+  moveFileTabs: (worktree: WorktreeRef, from: string, to: string) => void
   /** Focuses `tab` where it is open: in the layout shown, else in the layout
    * put aside that showed last, whose scope it picks. A tab no layout holds
    * opens in the shown one, after picking a row that lists `cwd` when given. */
@@ -346,21 +355,17 @@ export function createCenterSlice(
       return [...Object.values(get().center.tabs), ...savedTabs(savedLayouts())]
     }
 
-    function reconcileCenterTabs(drop: (tab: CenterTab) => boolean, add: CenterTab[]) {
-      const shown = scopeKey(scope)
+    /** Changes every layout put aside, and answers them. */
+    function updateAside(change: (layout: CenterLayout) => CenterLayout): CenterLayout[] {
       const layouts = savedLayouts()
-      let changed = false
-      const elsewhere = new Set<TabId>()
-      for (const [key, saved] of Object.entries(layouts)) {
-        if (key === shown) continue
-        const layout = reconcileTabs(saved.layout, drop, [])
-        if (layout !== saved.layout) {
-          layouts[key] = { ...saved, layout }
-          changed = true
-        }
-        for (const id of Object.keys(layout.tabs)) elsewhere.add(id)
-      }
-      if (changed) keepLayouts(layouts)
+      const aside = Object.entries(layouts).filter(([key]) => key !== scopeKey(scope))
+      const changed = aside.map(([key, saved]): [string, SavedLayout] => [key, { ...saved, layout: change(saved.layout) }])
+      if (changed.some(([, { layout }], index) => layout !== aside[index]![1].layout)) keepLayouts({ ...layouts, ...Object.fromEntries(changed) })
+      return changed.map(([, { layout }]) => layout)
+    }
+
+    function reconcileCenterTabs(drop: (tab: CenterTab) => boolean, add: CenterTab[]) {
+      const elsewhere = new Set(updateAside((layout) => reconcileTabs(layout, drop, [])).flatMap((layout) => Object.keys(layout.tabs)))
       update((layout) => reconcileTabs(layout, drop, add.filter((tab) => !elsewhere.has(tabId(tab)))))
     }
 
@@ -433,6 +438,7 @@ export function createCenterSlice(
         const nonce = (get().reveal[id]?.nonce ?? 0) + 1
         set({ reveal: { ...get().reveal, [id]: { line, column, nonce } } })
       },
+      dropFiles: (worktree, paths, placement) => update((layout) => dropTabs(layout, paths.map((path) => ({ kind: "file", ...worktreeRef(worktree), path })), placement, newId)),
       openDiff: (worktree, path, target, { revision, base, from, label, folders, ...placing } = {}) =>
         openPlaced({ kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}), ...(label ? { label } : {}), ...(folders ? { folders } : {}) }, placing),
       openCompare: (worktree, base, head, { direct, keep = true, ...placing } = {}) =>
@@ -482,6 +488,15 @@ export function createCenterSlice(
       splitCenterTab: (id, group, edge) => update((layout) => splitWith(layout, id, group, edge, newId)),
       resizeCenterSplit: (split, sizes) => update((layout) => resize(layout, split, sizes)),
       reconcileCenterTabs,
+      moveFileTabs: (worktree, from, to) => {
+        const ids = new Map(movedFiles(everyTab(), worktree, from, to).map(([id, tab]) => [id, tabId(tab)]))
+        if (ids.size === 0) return
+        const follow = <T>(shown: Record<TabId, T>) => Object.fromEntries(Object.entries(shown).map(([id, value]) => [ids.get(id) ?? id, value]))
+        set({ sourceOpen: follow(get().sourceOpen), textView: follow(get().textView), typstPreviewHidden: follow(get().typstPreviewHidden) })
+        const move = (layout: CenterLayout) => moveFileTabs(layout, worktree, from, to)
+        updateAside(move)
+        update(move)
+      },
       revealCenterTab: (tab, cwd) => {
         const id = tabId(tab)
         if (get().center.tabs[id] === undefined) {

@@ -15,6 +15,7 @@ import {
   type ChatPlacement,
   closeTab,
   DEFAULT_LAYOUT,
+  dropTabs,
   flatTabs,
   focusTab,
   groupOf,
@@ -48,6 +49,7 @@ import {
   type CenterLayout,
   type CenterTab,
   type CloseScope,
+  type DropPlacement,
   type Edge,
   type TabId,
 } from "@/center/model"
@@ -760,4 +762,29 @@ test("a stored layout that names an incognito chat comes back without it", () =>
   const layout = openTab(DEFAULT_LAYOUT, { kind: "incognito", id: "private" }, { focus: true })
 
   expect(parseLayout(JSON.stringify(layout))).toEqual(DEFAULT_LAYOUT)
+})
+
+test.each<[string, DropPlacement, TabId[][]]>([
+  ["on a pane", { group: "main" }, [[HOME_TAB, "a.ts", "b.ts", T1], ["open.ts"]]],
+  ["before a tab", { group: "main", index: 1 }, [[HOME_TAB, "a.ts", "b.ts", T1], ["open.ts"]]],
+  ["after every tab", { group: "main", index: 2 }, [[HOME_TAB, T1, "a.ts", "b.ts"], ["open.ts"]]],
+  ["on another pane", { group: "g1" }, [[HOME_TAB, T1], ["open.ts", "a.ts", "b.ts"]]],
+  ["on an edge", { split: "right", beside: "g1" }, [[HOME_TAB, T1], ["open.ts"], ["a.ts", "b.ts"]]],
+])("files dropped %s open there in order, kept", (_, placement, expected) => {
+  const open = file("open.ts")
+  const layout = splitWith(openTab(withTerminals(1), open, { preview: true }), tabId(open), "main", "right", ids())
+  const named = (group: TabId[]) => group.map((id) => (id.startsWith("file:") ? id.slice(id.lastIndexOf("/") + 1) : id))
+
+  const dropped = dropTabs(focusTab(layout, HOME_TAB), [file("a.ts"), file("b.ts")], placement, ids("n"))
+
+  expect(groupOrder(dropped.root).map((group) => named(dropped.groups[group]!.tabs))).toEqual(expected)
+  expect(Object.values(dropped.groups).every((group) => group.preview === undefined)).toBe(true)
+  expect(named([dropped.groups[dropped.activeGroup]!.active])).toEqual(["b.ts"])
+})
+
+test("an open file dropped on another pane moves there", () => {
+  const layout = splitWith(openTab(withTerminals(1), file("a.ts")), T1, "main", "right", ids())
+  const dropped = dropTabs(layout, [file("a.ts")], { group: "g1" }, ids("n"))
+  expect(groupOf(dropped, tabId(file("a.ts")))).toBe("g1")
+  expect(dropped.groups.main!.tabs).toEqual([HOME_TAB])
 })

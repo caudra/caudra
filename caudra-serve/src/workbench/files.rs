@@ -107,9 +107,12 @@ pub(super) struct CreateRequest {
 }
 
 #[derive(Deserialize)]
-pub(super) struct RenameRequest {
+pub(super) struct TransferRequest {
     from: String,
     to: String,
+    /// Takes the place of an entry at `to`, which goes for good.
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
@@ -549,16 +552,37 @@ pub(super) async fn create(
 pub(super) async fn rename(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
-    Json(request): Json<RenameRequest>,
+    Json(request): Json<TransferRequest>,
+) -> Result<StatusCode, ApiError> {
+    transfer(state, id, request, Root::rename).await
+}
+
+pub(super) async fn copy(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<TransferRequest>,
+) -> Result<StatusCode, ApiError> {
+    transfer(state, id, request, Root::copy).await
+}
+
+/// Renames or copies an entry with its notes. The notes on a file it replaces go with that file.
+async fn transfer(
+    state: Arc<NodeState>,
+    id: String,
+    TransferRequest { from, to, replace }: TransferRequest,
+    act: fn(&Root, &str, &str, bool) -> Result<(), confined::Error>,
 ) -> Result<StatusCode, ApiError> {
     run(state, id, Access::Write, move |root, _| {
-        let noted = has_sidecar(root, &request.from);
-        root.rename(&request.from, &request.to)?;
+        let noted = has_sidecar(root, &from);
+        let replaces_notes = replace && has_sidecar(root, &to);
+        act(root, &from, &to, replace)?;
         if noted {
             follow_sidecar(
-                root.rename(&sidecar(&request.from), &sidecar(&request.to)),
-                &request.from,
+                act(root, &sidecar(&from), &sidecar(&to), replaces_notes),
+                &from,
             );
+        } else if replaces_notes {
+            follow_sidecar(root.delete(&sidecar(&to)), &to);
         }
         Ok(StatusCode::NO_CONTENT)
     })

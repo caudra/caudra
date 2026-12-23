@@ -28,7 +28,15 @@ export type Destination = {
   finished?: (paths: string[]) => void
 }
 
-type Conflict = { where: string; existing: string[]; go: (replace: boolean) => void }
+export type Conflict = {
+  where: string
+  existing: string[]
+  /** What the entries in the way are called. */
+  kind: "file" | "item"
+  /** What Replace and Skip existing do. */
+  detail: string
+  go: (replace: boolean) => void
+}
 
 /** Uploads into a worktree: `upload` checks what is in the way, asks once whether to replace
  * the files already there, then starts the batch. `parts` holds the dialog, which the caller renders. */
@@ -44,7 +52,10 @@ export function useUploadFlow() {
       client, target: folder, place, entries: entriesOf(set, check, replace), files: set.files, settle, reveal: () => reveal(shown), finished,
     })
     if (check.existing.length === 0) go(false)
-    else setConflict({ where: folder || place, existing: check.existing, go })
+    else {
+      const one = check.existing.length === 1
+      setConflict({ where: folder || place, existing: check.existing, kind: "file", detail: `Replace ${one ? "it" : "them"} with the uploaded ${one ? "file" : "files"}, or upload only the others.`, go })
+    }
   }
   return { upload, parts: conflict && <ConflictDialog conflict={conflict} close={() => setConflict(null)} /> }
 }
@@ -76,17 +87,17 @@ export function useUploads(destination: Destination) {
   return { upload, pick, parts }
 }
 
-function ConflictDialog({ conflict: { where, existing, go }, close }: { conflict: Conflict; close: () => void }) {
+export function ConflictDialog({ conflict: { where, existing, kind, detail, go }, close }: { conflict: Conflict; close: () => void }) {
   const choose = (replace: boolean) => { close(); go(replace) }
   const more = existing.length - LISTED_CONFLICTS
   return <AlertDialog open onOpenChange={open => { if (!open) close() }}>
     <AlertDialogContent className="workbench sm:max-w-md">
       <AlertDialogHeader>
-        <AlertDialogTitle>{existing.length === 1 ? "A file" : counted(existing.length, "file", "files")} already {existing.length === 1 ? "exists" : "exist"} in {where}</AlertDialogTitle>
-        <AlertDialogDescription>Replace {existing.length === 1 ? "it" : "them"} with the uploaded {existing.length === 1 ? "file" : "files"}, or upload only the others.</AlertDialogDescription>
+        <AlertDialogTitle>{existing.length > 1 ? counted(existing.length, kind, `${kind}s`) : kind === "file" ? "A file" : "An item"} already {existing.length === 1 ? "exists" : "exist"} in {where}</AlertDialogTitle>
+        <AlertDialogDescription>{detail}</AlertDialogDescription>
       </AlertDialogHeader>
       <AlertDialogBody>
-        <ul aria-label="Files already there" className="max-h-48 space-y-0.5 overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs">
+        <ul aria-label={kind === "file" ? "Files already there" : "Items already there"} className="max-h-48 space-y-0.5 overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs">
           {existing.slice(0, LISTED_CONFLICTS).map(path => <li key={path} className="truncate" title={path}>{path}</li>)}
           {more > 0 && <li className="font-sans text-muted-foreground">and {counted(more, "more", "more")}</li>}
         </ul>

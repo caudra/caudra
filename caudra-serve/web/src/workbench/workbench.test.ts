@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test"
 import { z } from "zod"
 import { sourceUrl } from "@/media/source"
 import { workbenchBinarySource } from "./binary-source"
-import { MERGE_CONFLICTS, workbenchClient, WorkbenchError } from "@/workbench/client"
+import { MERGE_CONFLICTS, workbenchClient, WorkbenchError, COPY_UNSUPPORTED, REPLACE_UNSUPPORTED } from "@/workbench/client"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   mergeabilitySchema, originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
@@ -101,6 +101,16 @@ describe("workbench wire contracts", () => {
 })
 
 describe("workbench client", () => {
+  test.each<[string, "rename" | "copy", boolean, Response, string]>([
+    ["a server without replacing", "rename", true, Response.json({ error: "taken" }, { status: 409 }), REPLACE_UNSUPPORTED],
+    ["an entry in the way", "rename", false, Response.json({ error: "taken" }, { status: 409 }), "taken"],
+    ["a server without copies", "copy", false, new Response(null, { status: 404 }), COPY_UNSUPPORTED],
+    ["a copy of a missing file", "copy", false, Response.json({ error: "gone" }, { status: 404 }), "gone"],
+  ])("%s refuses in words that say what to do", async (_, act, replace, reply, message) => {
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => reply })
+    await expect(client[act]("a", "b", replace)).rejects.toThrow(message)
+  })
+
   test("encodes paths and sends the current device token", async () => {
     let token = TOKEN
     const requests: { path: string; headers: Headers }[] = []

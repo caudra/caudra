@@ -6,6 +6,8 @@ import { createRoot, type Root } from "react-dom/client"
 import type { Tab } from "@/browser/schema"
 import { attachmentsWaiting } from "@/sessions/send-to"
 import { CenterArea } from "#web/center/center-area"
+import { endDrag, startFilesDrag, type DraggedFiles } from "#web/center/dnd"
+import { MENTION_DROP } from "#web/center/mention-drop"
 import { activeTab, chatTab, chatTabId, groupOrder, HOME_TAB, tabId } from "@/center/model"
 import { sessionTitle } from "#web/chat/chat-pane"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -39,6 +41,12 @@ const LONG_TITLE = "Find why the nightly release job uploads its artifacts twice
 const TITLE_INPUT = 'input[aria-label="Session title"]'
 const TAB_ACTIONS = "Tab actions"
 const NEW_TAB = "New tab"
+const PANE_DROP = '[data-testid="pane-drop-target"]'
+const DROP_OVERLAY = '[data-testid="drop-overlay"]'
+const WORKTREE = { node: SELF_NODE, worktree: "w1" }
+const PANE_SIZE = 100
+const PANE_CENTER = { clientX: PANE_SIZE / 2, clientY: PANE_SIZE / 2 }
+const PANE_RIGHT = { clientX: PANE_SIZE - 1, clientY: PANE_SIZE / 2 }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -48,6 +56,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
+  act(endDrag)
   for (const root of mounted.splice(0)) act(() => root.unmount())
   jest.useRealTimers()
   document.body.replaceChildren()
@@ -464,4 +473,75 @@ test("closing an incognito tab gives the keyboard to the tab its pane shows next
 
   expect(store.getState().center.tabs[tab]).toBeUndefined()
   expect(document.activeElement === document.querySelector(`[data-tab-id="${activeTab(store.getState().center)}"] ${TAB}`)).toBe(true)
+})
+
+const fileTabId = (path: string) => tabId({ kind: "file", path, ...WORKTREE })
+
+/** Drags `entries` over the only pane at `point`, above `under`, and drops them where the pane accepts them. */
+async function dropOnPane(entries: DraggedFiles["entries"], point: { clientX: number; clientY: number }, under: Element[] = []) {
+  document.elementsFromPoint = () => under
+  const types: string[] = []
+  const dataTransfer = { types, dropEffect: "none", effectAllowed: "none", setData: (type: string) => void types.push(type), setDragImage: () => undefined }
+  await act(async () => startFilesDrag(dataTransfer as unknown as DataTransfer, { worktree: WORKTREE, root: DIR, entries }))
+  const target = document.querySelector<HTMLElement>(PANE_DROP)!
+  target.getBoundingClientRect = () => new DOMRect(0, 0, PANE_SIZE, PANE_SIZE)
+  const fire = async (type: string) => {
+    const event = Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, ...point }), { dataTransfer })
+    await act(async () => void target.dispatchEvent(event))
+    return event.defaultPrevented
+  }
+  const accepted = await fire("dragover")
+  const overlay = document.querySelector(DROP_OVERLAY)?.textContent
+  if (accepted) await fire("drop")
+  return { accepted, overlay }
+}
+
+test("files dropped in the middle of a pane open there as kept tabs, without their folders", async () => {
+  const store = signedOutStore()
+  await mount(store)
+
+  await dropOnPane([{ path: "src", kind: "directory" }, { path: "a.ts", kind: "file" }, { path: "b.ts", kind: "file" }], PANE_CENTER)
+
+  expect(store.getState().center.groups.main!.tabs).toEqual([HOME_TAB, fileTabId("a.ts"), fileTabId("b.ts"), tabId(SECOND), tabId(FIRST)])
+  expect(store.getState().center.groups.main!.preview ?? null).toBeNull()
+})
+
+test("files dropped on a pane's edge open in a new pane there", async () => {
+  const store = signedOutStore()
+  await mount(store)
+
+  await dropOnPane([{ path: "a.ts", kind: "file" }, { path: "b.ts", kind: "file" }], PANE_RIGHT)
+
+  const { center } = store.getState()
+  const [left, right] = groupOrder(center.root)
+  expect(center.groups[left!]!.tabs).toEqual([HOME_TAB, tabId(SECOND), tabId(FIRST)])
+  expect(center.groups[right!]!.tabs).toEqual([fileTabId("a.ts"), fileTabId("b.ts")])
+})
+
+test("a pane refuses folders alone", async () => {
+  await mount(signedOutStore())
+
+  expect((await dropOnPane([{ path: "src", kind: "directory" }], PANE_CENTER)).accepted).toBe(false)
+})
+
+test("files and folders dropped on the message box are mentioned in its chat, not opened", async () => {
+  const store = signedOutStore()
+  store.setState({
+    connection: "online",
+    refreshTerminals: async () => undefined,
+    refresh: async () => undefined,
+    reached: () => undefined,
+    sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready" as const } },
+  })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  store.getState().focusCenterTab(chatTabId(SESSION))
+  await mount(store)
+  const tabs = store.getState().center.groups.main!.tabs
+  const box = document.querySelector(`[data-mention-target="${SESSION}"]`)!
+
+  const dropped = await dropOnPane([{ path: "src", kind: "directory" }, { path: "a.ts", kind: "file" }], PANE_CENTER, [box.firstElementChild!])
+
+  expect(dropped).toEqual({ accepted: true, overlay: MENTION_DROP })
+  expect(store.getState().drafts[SESSION]!.attachments).toHaveLength(2)
+  expect(store.getState().center.groups.main!.tabs).toEqual(tabs)
 })
