@@ -35,6 +35,7 @@ const PIPE_CHUNK: usize = 32 << 10;
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const CLEAN_SYSTEM: &str = "clean-system";
 const UNSAFE_SYSTEM: &str = "unsafe-system";
+const KEPT_SYSTEM: &str = "kept-system";
 const NO_NODE: &str = "! mountpoint -q /opt/caudra-node && ! mountpoint -q /var/lib/caudra-node && test ! -e /home/ubuntu/.caudra-managed/marker";
 const WRITE_NODE: &str = "set -e; mountpoint -q /opt/caudra-node; mountpoint -q /var/lib/caudra-node; touch /etc/transient /opt/caudra-node/installed /var/lib/caudra-node/persistent; sync";
 const CHECK_NODE: &str = "test ! -e /etc/transient && test -f /opt/caudra-node/installed && test -f /var/lib/caudra-node/persistent";
@@ -440,9 +441,47 @@ async fn linked_disks(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result
         backend.stop(name).await?;
         backend.remove(name).await?;
     }
+    spec.node = Some((id, NodeTransport::Pipe));
+    backend.launch(&spec).await?;
+    backend.stop(FIRST).await?;
+    let own_home = id.to_string();
+    ensure!(backend.verify_home(FIRST, &own_home).await.is_err());
+    backend.prepare_node_disks(FIRST, id, true, false).await?;
+    backend.verify_home(FIRST, &own_home).await?;
+    copy_without_node(&backend, sandboxes, Some(SECOND)).await?;
+    backend.remove(FIRST).await?;
     backend.remove_node_disks(id).await?;
     ensure!(NodeDevices::existing(home, id).is_err());
     backend.remove_capture(&capture).await?;
+    Ok(())
+}
+
+async fn copy_without_node(
+    backend: &MicrosandboxBackend,
+    sandboxes: &Sandboxes,
+    home: Option<&str>,
+) -> Result<()> {
+    let kept = backend.capture(FIRST, KEPT_SYSTEM).await?;
+    backend
+        .launch(&FreshSpec {
+            name: SECOND.into(),
+            source: FreshSource::Capture(kept.clone()),
+            size: Size {
+                cpus: CPUS,
+                memory_mib: DESKTOP_MEMORY_MIB,
+                disk_gib: STOPPED_DISK_GIB,
+            },
+            home: home.map(Into::into),
+            node: None,
+            policy: Policy::offline(),
+            desktop: None,
+            max_duration: Some(LIFETIME),
+        })
+        .await?;
+    script(&sandboxes.get(SECOND).await?, NO_NODE, "").await?;
+    backend.stop(SECOND).await?;
+    backend.remove(SECOND).await?;
+    backend.remove_capture(&kept).await?;
     Ok(())
 }
 
@@ -508,6 +547,7 @@ fn private_node_disks_retrofit_without_replacing_the_root(image: &str) -> Result
         );
         vm.stop().await?;
         NodeDevices::configure_stopped(sandboxes, home, FIRST, id, false, false).await?;
+        copy_without_node(&backend, sandboxes, None).await?;
         let vm = sandboxes.start_detached(FIRST).await?;
         let record = sandboxes.get_for_control(FIRST).await?;
         let active = record

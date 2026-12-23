@@ -12,7 +12,7 @@ use microsandbox::{
     SnapshotStateKind,
 };
 
-use super::node::NodeDevices;
+use super::node::{NodeDevices, is_node_mount};
 use super::policy::{compile_policy, with_policy};
 use super::{MIB_PER_GIB, MicrosandboxBackend, backend_error, headroom, size_of};
 use crate::backend::{
@@ -251,11 +251,15 @@ impl MicrosandboxBackend {
             FreshSource::Capture(capture) => {
                 let checkpoint = self.checked_capture(capture).await?;
                 let manifest = checkpoint.manifest().await.map_err(|_| unverified())?;
-                let mounts = manifest.external_mounts().map_err(|_| unverified())?;
+                // A capture lists the mounts of the computer's last run, so its node disks stay
+                // listed after they are detached. The new computer starts without them.
+                let recorded = manifest.external_mounts().map_err(|_| unverified())?;
+                let (node, mounts): (Vec<_>, Vec<_>) =
+                    recorded.into_iter().partition(|guest| is_node_mount(guest));
                 let builder = builder
                     .override_snapshot_member(&checkpoint)
                     .snapshot_launch_options(false, false)
-                    .snapshot_resource_options(false, false, None);
+                    .snapshot_resource_options(!node.is_empty(), false, None);
                 match (mounts.as_slice(), home) {
                     ([], None) => Ok(builder),
                     ([guest], Some(path)) if guest == HOME => {

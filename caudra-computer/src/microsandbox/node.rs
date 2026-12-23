@@ -274,6 +274,10 @@ impl NodeDevices {
     }
 }
 
+pub(super) fn is_node_mount(guest: &str) -> bool {
+    [INSTALL, STATE].contains(&guest)
+}
+
 fn node_options(target: &str) -> MountOptions {
     MountOptions {
         nodev: true,
