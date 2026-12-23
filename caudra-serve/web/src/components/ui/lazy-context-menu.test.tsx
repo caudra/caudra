@@ -66,6 +66,19 @@ test("a right-click asks for no browser menu and reaches ancestors once", async 
   expect(seen).toEqual([true])
 })
 
+const rightClick = async (target: Element) => {
+  const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true })
+  await act(async () => void target.dispatchEvent(event))
+  return event
+}
+
+test("a right-click inside the menu asks for no browser menu and keeps it open", async () => {
+  await rightClick(render())
+
+  expect((await rightClick(menu()!)).defaultPrevented).toBe(true)
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1)
+})
+
 test("a long press opens the menu", async () => {
   jest.useFakeTimers()
   const row = render()

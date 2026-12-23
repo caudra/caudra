@@ -63,6 +63,11 @@ const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
 /** Keeps a press in a row's dropdown from reaching the row, whose own menu opens on a right click or a held finger. */
 const stop = (event: SyntheticEvent) => event.stopPropagation()
 
+const noMenu = (event: SyntheticEvent) => {
+  event.stopPropagation()
+  event.preventDefault()
+}
+
 /** Runs `change`, then `settle`, whether `change` went through or not. Outside
  * the component, as the React Compiler leaves one with a `finally` as written. */
 async function settling(change: () => Promise<void>, settle: () => Promise<void>) {
@@ -440,7 +445,7 @@ function RowMenu({ label, open, setOpen, children }: { label: string; open: bool
     onKeyDown={event => { if (OPENING_KEYS.has(event.key)) { event.preventDefault(); setOpen(true) } }}>{icon}</Action>
   return <DropdownMenu open={open} onOpenChange={setOpen}>
     <DropdownMenuTrigger asChild><Action label={label} tabIndex={-1}>{icon}</Action></DropdownMenuTrigger>
-    <DropdownMenuContent align="end" className="w-52" onContextMenu={stop} onPointerDown={stop}>{children}</DropdownMenuContent>
+    <DropdownMenuContent align="end" className="w-52" onContextMenu={noMenu} onPointerDown={stop}>{children}</DropdownMenuContent>
   </DropdownMenu>
 }
 
