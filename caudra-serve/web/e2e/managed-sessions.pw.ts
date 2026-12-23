@@ -10,7 +10,8 @@ import { startSession } from "./actions"
 import { runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
 import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT } from "./model"
-import { expectStreamingReply } from "./timeline"
+import { expectDelayTold, expectStreamingReply, REQUEST_DELAYS } from "./timeline"
+import { watchLinkStatuses } from "./tui"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
@@ -38,6 +39,19 @@ test("a session holder's reply grows before the turn ends", async ({ page }) => 
     await expect.poll(() => hostOf(page, sessionId)).toMatchObject({ state: "running", busy: true })
   })
 })
+
+for (const delay of REQUEST_DELAYS) {
+  test(`a session holder tells the server its request is ${delay.kind}`, async ({ page }, info) => {
+    test.skip(info.project.name === "phone", "the status stream is the same on every screen")
+    test.setTimeout(120_000)
+    const hub = await runtime()
+    await watchLinkStatuses(page)
+    await signIn(page, hub)
+    const sessionId = (await startSession(page, hub.project, delay.prompt)).split("/").at(-1)!
+    await expect.poll(() => hostOf(page, sessionId)).toMatchObject({ state: "running" })
+    await expectDelayTold(page, sessionId, delay)
+  })
+}
 
 /** Started with `bun e2e/run.ts e2e/managed-sessions.pw.ts`, which turns session hosts on for this server alone. */
 test("stopped hosts leave Manage and reopen with the chat and its draft", async ({ page }, info) => {

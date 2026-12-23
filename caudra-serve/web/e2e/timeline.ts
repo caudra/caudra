@@ -7,7 +7,8 @@ import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
 import { MS_PER_SECOND, percentOf, rateLabel } from "../client/src/chat/prefill"
 import { PROCESSING_PROMPT, prefillText } from "../client/src/status/prefill-words"
-import { PREFILL_REPLY, PREFILL_REQUESTS, STREAM_PARTS, STREAM_THOUGHT, WAIT_REPLY } from "./model"
+import { OVERLOADED_PROMPT, PREFILL_REPLY, PREFILL_REQUESTS, STREAM_PARTS, STREAM_THOUGHT, WAIT_PROMPT, WAIT_REPLY } from "./model"
+import { RETRY_NOW_LABEL } from "../client/src/controls/model"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
@@ -25,6 +26,8 @@ export const CALL_STEP = '[data-testid="delegation-step"]:not([data-phase])'
 /** The jump button, whatever count of new rows it adds. */
 export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
 
+/** Past the 30 seconds a request without any history to compare with takes to be called slow. */
+const DELAY_TOLD_MS = 45_000
 /** Between two progress frames, long enough for the second to measure a rate. */
 const PREFILL_SAMPLE_MS = 500
 /** Past what any scripted model takes to be called slow. */
@@ -91,6 +94,21 @@ export async function expectWait(status: Locator, ask: () => Promise<void>, seen
   await releaseModel(page)
   await expect(page.getByText(WAIT_REPLY, { exact: true }).first()).toBeVisible()
   await expect(status).toHaveCount(0)
+}
+
+/** The requests that take long, what the server's status stream says of each, and what ends it. */
+export const REQUEST_DELAYS = [
+  { prompt: WAIT_PROMPT, kind: "slow", end: async (page: Page) => { await releaseModel(page); await releaseModel(page) } },
+  { prompt: OVERLOADED_PROMPT, kind: "retrying", end: (page: Page) => page.getByRole("button", { name: RETRY_NOW_LABEL }).click() },
+]
+
+/** The server's status stream says why the request of `session` takes long, which the phone's
+ * notification shows, until it `end`s. `watchLinkStatuses` must be watching `page`. */
+export async function expectDelayTold(page: Page, session: string, { kind, end }: (typeof REQUEST_DELAYS)[number]) {
+  const told = () => page.evaluate((id) => (window.linkStatuses[id] as { request?: { kind: string } } | undefined)?.request?.kind, session)
+  await expect.poll(told, { timeout: DELAY_TOLD_MS }).toBe(kind)
+  await end(page)
+  await expect.poll(told).toBeUndefined()
 }
 
 export async function expectStreamingReply(chat: Locator, whileRunning?: () => Promise<void>) {

@@ -28,6 +28,7 @@ import {
   STEER_REPLY,
 } from "./model"
 import { trayRows } from "./queue"
+import { expectDelayTold, REQUEST_DELAYS } from "./timeline"
 import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
 import { ARTIFACTS_AUTO_OPEN_KEY } from "../src/media/auto-open-setting"
 import { asideText, DEFERRED_QUESTION, EDIT_NOTE, MORE_ASK_ACTIONS, NEXT, PUT_ASIDE, SHOW_ASIDE } from "../client/src/chat/ask-words"
@@ -115,6 +116,20 @@ async function holderOverflow(page: Page): Promise<{ text: number; box: number }
     const text = Math.max(...[...box.querySelectorAll("*")].map((inner) => inner.getBoundingClientRect().right))
     const next = box.nextElementSibling?.getBoundingClientRect().left ?? right
     return { text: text - right, box: right - next }
+  })
+}
+
+for (const delay of REQUEST_DELAYS) {
+  test(`a TUI tab tells the server its request is ${delay.kind}`, async ({ page }, info) => {
+    test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+    test.skip(info.project.name === "phone", "the status stream is the same on every screen")
+    test.setTimeout(120_000)
+    const tui = await openHeld(page, info, `delay-${delay.kind}`, delay.prompt)
+    try {
+      await expectDelayTold(page, new URL(page.url()).pathname.split("/").at(-1)!, delay)
+    } finally {
+      await tui.stop()
+    }
   })
 }
 

@@ -495,12 +495,15 @@ mod tests {
             pid: TERMINAL_PID,
             tenure: 0,
         };
-        SessionStatus::held(session, held_by, Some(PaneState::Working), offline)
-            .running(Vec::new(), 0, SHELLS, Vec::new(), None, None)
-            .in_local_terminal()
+        SessionStatus {
+            request: Some(RequestDelay::Retrying),
+            ..SessionStatus::held(session, held_by, Some(PaneState::Working), offline)
+                .running(Vec::new(), 0, SHELLS, Vec::new(), None, None)
+                .in_local_terminal()
+        }
     }
 
-    #[test_case(false, Observed::Seen(Snapshot { state: PaneState::Working, todos: None, subagents: 0, shells: SHELLS, request: None }) ; "held")]
+    #[test_case(false, Observed::Seen(Snapshot { state: PaneState::Working, todos: None, subagents: 0, shells: SHELLS, request: Some(RequestDelay::Retrying) }) ; "held")]
     #[test_case(true, Observed::Closed ; "after_its_terminal_went")]
     fn a_terminal_session_of_the_own_node_is_followed_through_its_link(
         offline: bool,
