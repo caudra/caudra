@@ -104,6 +104,12 @@ pub enum CaptureRole {
     Receiver,
     /// The type a definition is a member of: the self type of a Rust `impl`, or the trait it sits in.
     Owner,
+    /// The name an import or re-export binds in its file.
+    LinkLocal,
+    /// The name an import or re-export gives what it binds, in the module it comes from.
+    LinkOriginal,
+    /// The module an import or re-export names, as written.
+    LinkModule,
     /// A type name the file mentions, recorded as evidence and never as a use site of its own.
     Mention,
     /// A capture the extractor ignores. Queries may name intermediate nodes for readability.
@@ -150,6 +156,9 @@ impl CaptureRole {
             "receiver" => Self::Receiver,
             "owner" => Self::Owner,
             "mention" => Self::Mention,
+            "link.local" => Self::LinkLocal,
+            "link.original" => Self::LinkOriginal,
+            "link.module" => Self::LinkModule,
             _ => Self::Ignored,
         }
     }
@@ -188,6 +197,15 @@ mod tests {
         assert_eq!(CaptureRole::classify("receiver"), CaptureRole::Receiver);
         assert_eq!(CaptureRole::classify("owner"), CaptureRole::Owner);
         assert_eq!(CaptureRole::classify("mention"), CaptureRole::Mention);
+        assert_eq!(CaptureRole::classify("link.local"), CaptureRole::LinkLocal);
+        assert_eq!(
+            CaptureRole::classify("link.original"),
+            CaptureRole::LinkOriginal
+        );
+        assert_eq!(
+            CaptureRole::classify("link.module"),
+            CaptureRole::LinkModule
+        );
     }
 
     #[test]

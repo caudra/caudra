@@ -176,6 +176,15 @@
                     alias: (identifier) @name)
             ]))) @reference.import
 
+; Renamed imports: `use a::b as c`, alone or in a brace group. The extractor reads the module off the
+; path and the groups around the name.
+(use_as_clause
+    path: [
+        (identifier) @link.original
+        (scoped_identifier name: (identifier) @link.original)
+    ]
+    alias: (identifier) @link.local)
+
 ; Every type the file spells. Evidence only: a member call named like a std method binds an in-tree
 ; method only when its file mentions the type that owns it.
 (type_identifier) @mention

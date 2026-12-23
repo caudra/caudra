@@ -404,7 +404,7 @@ pub fn references(
         if include_declaration {
             found.push((target.file, target.name_span, target_exactness));
         }
-        for (_, reference) in snapshot.references_named(&target.name) {
+        for reference in snapshot.references_spelling(target) {
             let exactness = match snapshot.resolver().resolve_reference(facts, reference) {
                 Resolution::Bound {
                     tier,
@@ -413,7 +413,10 @@ pub fn references(
                 } if targets.binary_search(&node).is_ok() => {
                     bound_exactness(tier, targets.len(), name_only)
                 }
-                Resolution::Unresolved if snapshot.compatible(reference.file, target.file) => {
+                Resolution::Unresolved
+                    if reference.name == target.name
+                        && snapshot.compatible(reference.file, target.file) =>
+                {
                     Exactness::NameOnly
                 }
                 _ => continue,
@@ -498,7 +501,7 @@ pub fn call_hierarchy(
     };
     match direction {
         CallDirection::Incoming => {
-            for (_, reference) in snapshot.references_named(&item.name) {
+            for reference in snapshot.references_spelling(item) {
                 let Some(caller) = reference.enclosing else {
                     continue;
                 };
@@ -1253,5 +1256,81 @@ mod tests {
             ),
             [("helper", UTIL)]
         );
+    }
+
+    const WEB_MAIN: &str = "web/main.ts";
+    const BARREL: &str = "web/lib/index.ts";
+    const HELPERS: &str = "web/lib/helpers.ts";
+    const HELPERS_SOURCE: &str = "export function helper() {}\n";
+    const RENAMING_BARREL: &str = "export { helper as shared } from './helpers';\n";
+    const RENAMING_MAIN: &str =
+        "import { shared as h } from './lib';\nfunction run() {\n  h();\n}\n";
+
+    #[test_case(None ; "on disk")]
+    #[test_case(Some((HELPERS, HELPERS_SOURCE)) ; "with a draft of the definition")]
+    #[test_case(Some((BARREL, RENAMING_BARREL)) ; "with a draft of the barrel")]
+    #[test_case(Some((WEB_MAIN, RENAMING_MAIN)) ; "with a draft of the caller")]
+    fn a_renamed_function_is_found_from_both_ends(draft: Option<(&str, &str)>) {
+        let on_disk = |path: &'static str, text: &'static str| match draft {
+            Some((drafted, _)) if drafted == path => (path, ""),
+            _ => (path, text),
+        };
+        let mut index = index(&[
+            on_disk(HELPERS, HELPERS_SOURCE),
+            on_disk(BARREL, RENAMING_BARREL),
+            on_disk(WEB_MAIN, RENAMING_MAIN),
+            ("web/other.ts", HELPERS_SOURCE),
+        ]);
+        let owner = OverlayOwner("author".to_owned());
+        if let Some((path, text)) = draft {
+            index.open(&owner, path, text, 1).unwrap();
+        }
+        let view = index.view(Some(&owner));
+        let call = at(RENAMING_MAIN, "h()", 0, 0);
+        let declaration = at(HELPERS_SOURCE, "helper", 0, 0);
+
+        let defined = definition_in(&view, WEB_MAIN, call);
+        assert_eq!(names_and_paths(&defined), [("helper", HELPERS)]);
+        assert_eq!(defined[0].exactness, Exactness::Exact);
+
+        for (path, position) in [(HELPERS, declaration), (WEB_MAIN, call)] {
+            let request = Request {
+                context: QueryContext {
+                    owner: Some(owner.clone()),
+                    encoding: UTF16,
+                },
+                query: Query::References {
+                    path: path.to_owned(),
+                    position,
+                    include_declaration: false,
+                },
+            };
+            let Ok(Response::References(found)) = answer(&view, &request) else {
+                panic!("expected references");
+            };
+            assert!(
+                found
+                    .iter()
+                    .any(|location| location.path == WEB_MAIN && location.range.start == call),
+                "{path}: {found:?}"
+            );
+        }
+
+        let offset = LineIndex::new(HELPERS_SOURCE).offset(declaration, UTF16);
+        let focused = view.focus(HELPERS, offset, Reach::Calls).unwrap();
+        let incoming = call_hierarchy(
+            &focused,
+            HELPERS,
+            declaration,
+            CallDirection::Incoming,
+            UTF16,
+        )
+        .unwrap();
+        let callers: Vec<&str> = incoming
+            .calls
+            .iter()
+            .map(|call| call.symbol.name.as_str())
+            .collect();
+        assert_eq!(callers, ["run"]);
     }
 }

@@ -255,6 +255,7 @@ fn weigh(facts: &FileFacts) -> usize {
     const DEFINITION_OVERHEAD: usize = 128;
     const REFERENCE_OVERHEAD: usize = 64;
     const MENTION_OVERHEAD: usize = 24;
+    const LINK_OVERHEAD: usize = 72;
     const SYNTAX_ERROR_OVERHEAD: usize = 48;
 
     let definitions: usize = facts
@@ -283,7 +284,19 @@ fn weigh(facts: &FileFacts) -> usize {
         .iter()
         .map(|mention| MENTION_OVERHEAD + mention.len())
         .sum();
-    definitions + references + mentions + facts.syntax_errors.len() * SYNTAX_ERROR_OVERHEAD
+    let links: usize = facts
+        .links
+        .iter()
+        .map(|link| {
+            LINK_OVERHEAD
+                + [&link.local, &link.original, &link.module]
+                    .into_iter()
+                    .flatten()
+                    .map(String::len)
+                    .sum::<usize>()
+        })
+        .sum();
+    definitions + references + mentions + links + facts.syntax_errors.len() * SYNTAX_ERROR_OVERHEAD
 }
 
 #[cfg(test)]

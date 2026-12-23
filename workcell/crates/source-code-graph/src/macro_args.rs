@@ -310,7 +310,7 @@ impl Reader<'_, '_> {
         };
         let mut nested = Vec::new();
         for matched in parsed.matches() {
-            let Some(captured) = Captured::read(&matched, query.capture_names(), |_| {}) else {
+            let Some(captured) = Captured::read(&matched, query.capture_names(), |_, _| {}) else {
                 continue;
             };
             if captured.role != CaptureRole::Reference(ReferenceKind::Call) {

@@ -252,6 +252,7 @@ fn assemble(
             bytes: input.bytes,
             lines: input.lines,
             mentions: file_facts.mentions.clone(),
+            links: file_facts.links.clone(),
         });
         per_file.push((id, file_facts));
     }

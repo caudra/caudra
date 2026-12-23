@@ -80,6 +80,12 @@
   (qualified_identifier
     (identifier) @name .)) @reference.import
 
+; `import a.b.C as D`: the module is the whole path, whose last segment is the name itself.
+(import
+  (qualified_identifier
+    (identifier) @link.original .) @link.module
+  (identifier) @link.local)
+
 ; `foo(..)`, `Item(..)`, `foo { .. }` — the callee is the first child of the call
 (call_expression
   . (identifier) @name) @reference.call

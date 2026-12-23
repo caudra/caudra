@@ -98,6 +98,22 @@ pub struct SourceFile {
     /// Evidence for the resolver, never a use site: a member call that could equally be a standard
     /// library method binds an in-tree method only when its file names the type that owns it.
     pub mentions: Vec<String>,
+    /// What the file's imports and re-exports bind.
+    pub links: Vec<Link>,
+}
+
+/// One name an import or re-export binds, and where it comes from.
+///
+/// `import { a as b } from './m'` binds `b` to `a` of `./m`. Recorded only where the resolver can
+/// follow it: for Rust and Kotlin, only a rename.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Link {
+    /// The name bound in this file, or `None` for `export * from`, which binds every name.
+    pub local: Option<String>,
+    /// The name in the module, or `None` when `local` binds the module itself.
+    pub original: Option<String>,
+    /// The module as written, or `None` for this file, as in `export { a as b }`.
+    pub module: Option<String>,
 }
 
 impl SourceFile {
@@ -359,6 +375,7 @@ mod tests {
             bytes: 0,
             lines: 0,
             mentions: Vec::new(),
+            links: Vec::new(),
         };
         assert_eq!(file("src/index/mod.rs").directory(), "src/index");
         assert_eq!(file("main.rs").directory(), "");

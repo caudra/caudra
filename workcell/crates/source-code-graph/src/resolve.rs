@@ -18,7 +18,8 @@ use workcell_source_languages::{Language, ReferenceKind, SymbolKind};
 
 use crate::{
     extract::STANDARD_CRATE_ROOTS,
-    model::{CallForm, Definition, Facts, FileId, NodeId, Reference, SourceFile},
+    imports::{Imports, Origin},
+    model::{CallForm, Definition, Facts, FileId, Link, NodeId, Reference, SourceFile},
 };
 
 /// How a reference was matched to its target, in descending confidence.
@@ -242,6 +243,7 @@ pub(crate) const SELF_VALUE: &str = "self";
 /// Path roots that name a module of this crate rather than a type.
 const RUST_MODULE_ROOTS: &[&str] = &["crate", "self", "super"];
 const RUST_EXTENSION: &str = ".rs";
+const RUST_SOURCE_DIRECTORY: &str = "src";
 /// Python methods of `str`, `list`, `dict`, `set` and file objects. Sorted by byte.
 const PYTHON_BUILTIN_METHODS: &[&str] = &[
     "add",
@@ -437,7 +439,7 @@ const MIN_RECEIVER_PART_LENGTH: usize = 6;
 /// The prefix an interface name carries in TypeScript code: `IArrangement`.
 const INTERFACE_PREFIX: char = 'I';
 /// File stems that stand for their directory: a module named by its folder.
-const DIRECTORY_MODULE_STEMS: &[&str] = &["index", "__init__", "mod"];
+pub(crate) const DIRECTORY_MODULE_STEMS: &[&str] = &["index", "__init__", "mod"];
 
 /// Member-call rules for a dynamically typed language, where the receiver's type is never in the
 /// syntax and the evidence for a binding has to come from what the calling file spells.
@@ -871,6 +873,7 @@ pub struct Resolver {
     names: NameIndex,
     rust: RustScope,
     subtypes: Subtypes,
+    imports: Imports,
 }
 
 impl Resolver {
@@ -880,19 +883,21 @@ impl Resolver {
             names: NameIndex::build(facts),
             rust: RustScope::build(facts, None),
             subtypes: Subtypes::build(facts),
+            imports: Imports::build(facts, None),
         }
     }
 
     /// A resolver for `facts` drawn from part of the tree `tree` resolves: names bind only to
-    /// definitions in `facts`, while Rust types and modules count from the whole tree, so a
-    /// reference resolves as it would there whenever `facts` hold every definition of its name and
-    /// of its qualifier.
+    /// definitions in `facts`, while Rust types and modules and every file's imports count from
+    /// the whole tree, so a reference resolves as it would there whenever `facts` hold every
+    /// definition of its name, of its qualifier, and of the [`Self::originals`] of both.
     #[must_use]
     pub fn within(facts: &Facts, tree: &Self) -> Self {
         Self {
             names: NameIndex::build(facts),
             rust: RustScope::build(facts, Some(&tree.rust)),
             subtypes: Subtypes::build(facts),
+            imports: Imports::build(facts, Some(&tree.imports)),
         }
     }
 
@@ -905,20 +910,34 @@ impl Resolver {
         select(facts, self, reference)
     }
 
+    /// `name` and every name some file imports or re-exports it under, sorted. Each may name
+    /// other things too, so a caller resolves the references it finds by them.
+    #[must_use]
+    pub fn spellings(&self, name: &str) -> Vec<String> {
+        self.imports.spellings(name)
+    }
+
+    /// `name` and every name it renames in some file's imports or re-exports, sorted.
+    #[must_use]
+    pub fn originals(&self, name: &str) -> Vec<String> {
+        self.imports.originals(name)
+    }
+
     /// Every reference that resolves to `target`, of any kind, in [`Facts::references`] order.
     ///
-    /// Scans the references that spell the target's name, so it costs one string comparison per
-    /// reference in the table.
+    /// Scans the references that spell the target's name or a rename of it, so it costs a few
+    /// string comparisons per reference in the table.
     #[must_use]
     pub fn references_to(&self, facts: &Facts, target: NodeId) -> Vec<ReferenceMatch> {
         let Some(definition) = facts.definition(target) else {
             return Vec::new();
         };
+        let spellings = self.spellings(&definition.name);
         facts
             .references
             .iter()
             .enumerate()
-            .filter(|(_, reference)| reference.name == definition.name)
+            .filter(|(_, reference)| spellings.binary_search(&reference.name).is_ok())
             .filter_map(
                 |(index, reference)| match self.resolve_reference(facts, reference) {
                     Resolution::Bound {
@@ -1059,19 +1078,245 @@ const fn bare_call_never_reaches_a_method(language: Language) -> bool {
     )
 }
 
-/// Applies the scope rules and then the resolution ladder to one reference.
+/// Resolves a reference through the import that binds the called name, its receiver or its
+/// qualifier in the file, or `None` when no import decides it.
 ///
-/// If nothing matches at any tier the edge is dropped: no phantom node is ever invented for a name
-/// the tree does not define.
-fn select(facts: &Facts, resolver: &Resolver, reference: &Reference) -> Resolution {
-    let Some(referring_file) = facts.file(reference.file) else {
-        return Resolution::Unresolved;
+/// A chain of imports and re-exports that ends at one definition proves the target. A rename whose
+/// module is in the tree, but whose chain does not end at one, still says which name to look up.
+fn select_imported(
+    facts: &Facts,
+    resolver: &Resolver,
+    reference: &Reference,
+    referring_file: &SourceFile,
+) -> Option<Resolution> {
+    let (local, member) = match reference.call_form {
+        CallForm::Bare | CallForm::Macro => (reference.name.as_str(), None),
+        CallForm::Member => (
+            reference.receiver.as_deref()?,
+            Some(reference.name.as_str()),
+        ),
+        CallForm::Qualified => (reference.qualifier.as_deref()?, None),
     };
+    let link = referring_file
+        .links
+        .iter()
+        .find(|link| link.local.as_deref() == Some(local))?;
+    if facts
+        .definitions_in(reference.file)
+        .iter()
+        .any(|definition| definition.name == local)
+    {
+        return None;
+    }
+    if referring_file.language == Language::Rust {
+        return select_rust_renamed(facts, resolver, reference, referring_file, link);
+    }
+    let original = match resolver
+        .imports
+        .origin(facts, referring_file, local, member)?
+    {
+        Origin::Definition(node) => {
+            return Some(Resolution::Bound {
+                tier: ResolutionTier::Precise,
+                targets: vec![node],
+                name_only: false,
+            });
+        }
+        Origin::Renamed(original) => original,
+    };
+    if member.is_some() {
+        let renamed = Reference {
+            receiver: Some(original.to_owned()),
+            ..reference.clone()
+        };
+        return Some(select_by_name(facts, resolver, &renamed, referring_file));
+    }
+    let elsewhere: Vec<&Definition> =
+        free_functions(&compatible(facts, resolver, original, referring_file))
+            .into_iter()
+            .filter(|definition| definition.file != reference.file)
+            .collect();
+    Some(select_original(
+        facts,
+        reference,
+        referring_file,
+        &elsewhere,
+    ))
+}
+
+/// A Rust call by a name `use a::b as c` binds, looked up as `b` among what `a` can hold. A crate
+/// outside the tree stays external, and so does a variant, `use Enum::Variant as c`.
+fn select_rust_renamed(
+    facts: &Facts,
+    resolver: &Resolver,
+    reference: &Reference,
+    referring_file: &SourceFile,
+    link: &Link,
+) -> Option<Resolution> {
+    let original = link.original.as_deref()?;
+    let module = link.module.as_deref()?;
+    let root = module.split(RUST_PATH_SEPARATOR).next()?;
+    let scope = module.rsplit(RUST_PATH_SEPARATOR).next()?;
+    if reference.kind == ReferenceKind::Import || !resolver.rust.reaches_this_tree(root) {
+        return None;
+    }
+    if resolver.rust.types.contains(scope) && !resolver.rust.modules.contains(scope) {
+        return Some(Resolution::Declined);
+    }
+    let within_root = |name: &str| -> Vec<&Definition> {
+        compatible(facts, resolver, name, referring_file)
+            .into_iter()
+            .filter(|definition| {
+                RUST_MODULE_ROOTS.contains(&root)
+                    || facts
+                        .file(definition.file)
+                        .is_some_and(|file| rust_root_holds(root, &file.path))
+            })
+            .collect()
+    };
+    let named = if reference.call_form == CallForm::Qualified {
+        let members = within_root(&reference.name);
+        let owned = owned_by(&members, original);
+        if owned.is_empty() && resolver.rust.modules.contains(original) {
+            free_functions(&members)
+        } else {
+            owned
+        }
+    } else {
+        free_functions(&within_root(original))
+            .into_iter()
+            .filter(|definition| {
+                (definition.kind == SymbolKind::Macro) == (reference.call_form == CallForm::Macro)
+            })
+            .collect()
+    };
+    if named.is_empty() {
+        return Some(Resolution::Declined);
+    }
+    let candidates = nearest_to_rust_module(facts, reference.file, module, original, named);
+    Some(select_original(
+        facts,
+        reference,
+        referring_file,
+        &candidates,
+    ))
+}
+
+/// Binds a renamed call to one of the definitions its original name can mean, or to none when
+/// several are equally near.
+fn select_original(
+    facts: &Facts,
+    reference: &Reference,
+    referring_file: &SourceFile,
+    candidates: &[&Definition],
+) -> Resolution {
+    match ladder(facts, reference, referring_file, candidates, true) {
+        Resolution::Bound { targets, .. } if targets.len() > 1 => Resolution::Unresolved,
+        resolution => resolution,
+    }
+}
+
+/// Of the definitions `original` can mean, those in the file `module::original` or `module` names,
+/// else those below `module`, else all of them outside `from`, where a `pub use` may lead.
+fn nearest_to_rust_module<'facts>(
+    facts: &Facts,
+    from: FileId,
+    module: &str,
+    original: &str,
+    named: Vec<&'facts Definition>,
+) -> Vec<&'facts Definition> {
+    let module: Vec<&str> = module
+        .split(RUST_PATH_SEPARATOR)
+        .skip(1)
+        .filter(|segment| !RUST_MODULE_ROOTS.contains(segment))
+        .collect();
+    let item = [module.as_slice(), &[original]].concat();
+    let holding = |holds: &dyn Fn(&[&str]) -> bool| -> Vec<&'facts Definition> {
+        named
+            .iter()
+            .copied()
+            .filter(|definition| {
+                facts
+                    .file(definition.file)
+                    .is_some_and(|file| holds(&rust_module_path(&file.path)))
+            })
+            .collect()
+    };
+    let nearest = [
+        holding(&|path| path.ends_with(&item)),
+        holding(&|path| path.ends_with(&module)),
+        holding(&|path| {
+            !module.is_empty() && path.windows(module.len()).any(|part| part == module)
+        }),
+    ]
+    .into_iter()
+    .find(|held| !held.is_empty());
+    let is_inline = module.last().is_some_and(|last| {
+        facts
+            .definitions_in(from)
+            .iter()
+            .any(|definition| definition.kind == SymbolKind::Module && definition.name == *last)
+    });
+    nearest.unwrap_or_else(|| {
+        named
+            .into_iter()
+            .filter(|definition| is_inline || definition.file != from)
+            .collect()
+    })
+}
+
+/// The directories and file stem of a Rust file, without a stem that stands for its directory.
+fn rust_module_path(path: &str) -> Vec<&str> {
+    let mut segments: Vec<&str> = path
+        .strip_suffix(RUST_EXTENSION)
+        .unwrap_or(path)
+        .split('/')
+        .collect();
+    if segments
+        .last()
+        .is_some_and(|stem| DIRECTORY_MODULE_STEMS.contains(stem))
+    {
+        segments.pop();
+    }
+    segments
+}
+
+/// Whether the file at `path` is part of the crate or module `root` names. A crate's directory can
+/// leave out a prefix of its name that a directory above it states: `workcell_files` lives in
+/// `workcell/crates/files/src`.
+fn rust_root_holds(root: &str, path: &str) -> bool {
+    let segments: Vec<String> = path
+        .strip_suffix(RUST_EXTENSION)
+        .unwrap_or(path)
+        .split('/')
+        .map(|segment| segment.replace('-', "_"))
+        .collect();
+    segments.iter().enumerate().any(|(index, segment)| {
+        let unprefixed = || {
+            root.strip_suffix(segment.as_str())
+                .and_then(|prefix| prefix.strip_suffix('_'))
+                .is_some_and(|prefix| segments[..index].iter().any(|above| above == prefix))
+        };
+        root == segment
+            || segments
+                .get(index + 1)
+                .is_some_and(|next| next == RUST_SOURCE_DIRECTORY)
+                && unprefixed()
+    })
+}
+
+/// The definitions of `name` in a language `referring_file` can call into.
+fn compatible<'facts>(
+    facts: &'facts Facts,
+    resolver: &Resolver,
+    name: &str,
+    referring_file: &SourceFile,
+) -> Vec<&'facts Definition> {
     // Same-language only. A YAML key and a Go function that share a spelling are not the same
     // symbol, and joining them manufactures an edge out of a coincidence.
-    let compatible: Vec<&Definition> = resolver
+    resolver
         .names
-        .candidates(&reference.name)
+        .candidates(name)
         .iter()
         .filter_map(|&node| facts.definition(node))
         .filter(|definition| {
@@ -1079,7 +1324,29 @@ fn select(facts: &Facts, resolver: &Resolver, reference: &Reference) -> Resoluti
                 .file(definition.file)
                 .is_some_and(|file| referring_file.language.compatible_with(file.language))
         })
-        .collect();
+        .collect()
+}
+
+/// Resolves one reference: through its file's imports, else by the name it spells.
+fn select(facts: &Facts, resolver: &Resolver, reference: &Reference) -> Resolution {
+    let Some(referring_file) = facts.file(reference.file) else {
+        return Resolution::Unresolved;
+    };
+    select_imported(facts, resolver, reference, referring_file)
+        .unwrap_or_else(|| select_by_name(facts, resolver, reference, referring_file))
+}
+
+/// Applies the scope rules and then the resolution ladder to one reference.
+///
+/// If nothing matches at any tier the edge is dropped: no phantom node is ever invented for a name
+/// the tree does not define.
+fn select_by_name(
+    facts: &Facts,
+    resolver: &Resolver,
+    reference: &Reference,
+    referring_file: &SourceFile,
+) -> Resolution {
+    let compatible = compatible(facts, resolver, &reference.name, referring_file);
     if compatible.is_empty() {
         return Resolution::Unresolved;
     }
@@ -2391,6 +2658,236 @@ mod tests {
                 binding(&graph, run, node(&facts, "trace"))
             ],
             [format_binding, trace_binding]
+        );
+    }
+
+    #[test_case(&[
+        ("pkg/__init__.py", "from .impl import helper\n"),
+        ("pkg/impl.py", "def helper(): pass\n"),
+        ("app/main.py", "import pkg\ndef run():\n    pkg.helper()\n"),
+        ("other/unrelated.py", "def helper(): pass\n"),
+    ], "pkg/impl.py" ; "a member of a python package")]
+    #[test_case(&[
+        ("pkg/__init__.py", "from .impl import helper\n"),
+        ("pkg/impl.py", "def helper(): pass\n"),
+        ("app/main.py", "from pkg import helper\ndef run():\n    helper()\n"),
+        ("other/unrelated.py", "def helper(): pass\n"),
+    ], "pkg/impl.py" ; "a name imported from a python package")]
+    #[test_case(&[
+        ("web/lib/index.ts", "export { helper } from './a';\n"),
+        ("web/lib/a.ts", "export function helper() {}\n"),
+        ("web/main.ts", "import { helper } from './lib';\nfunction run() { helper(); }\n"),
+        ("other/unrelated.ts", "export function helper() {}\n"),
+    ], "web/lib/a.ts" ; "a name a typescript barrel exports")]
+    #[test_case(&[
+        ("web/lib/index.ts", "export * from './a';\n"),
+        ("web/lib/a.ts", "export function helper() {}\n"),
+        ("web/main.ts", "import { helper } from './lib';\nfunction run() { helper(); }\n"),
+        ("other/unrelated.ts", "export function helper() {}\n"),
+    ], "web/lib/a.ts" ; "a name a typescript barrel exports among all")]
+    fn a_call_through_a_re_export_binds_the_definition(files: &[(&str, &str)], target: &str) {
+        let (facts, graph) = graph_of(files);
+        let run = node(&facts, "run");
+        for definition in facts.definitions.iter().filter(|it| it.name == "helper") {
+            let path = facts.path_of(definition.node).expect("a path");
+            let expected = if path == target {
+                Binding::Proven
+            } else {
+                Binding::Absent
+            };
+            assert_eq!(binding(&graph, run, definition.node), expected, "{path}");
+        }
+    }
+
+    #[test_case(&[
+        ("src/a.rs", "pub fn helper() {}"),
+        ("src/b.rs", "pub fn helper() {}"),
+        ("src/main.rs", "use crate::a::helper as h;\nfn run() { h(); }"),
+    ], &[("src/a.rs", Binding::Proven), ("src/b.rs", Binding::Absent)] ; "a rust function")]
+    #[test_case(&[
+        ("src/a.rs", "pub fn helper() {}"),
+        ("src/b.rs", "pub fn helper() {}"),
+        ("src/main.rs", "use crate::a::{other, helper as h};\nfn run() { h(); }"),
+    ], &[("src/a.rs", Binding::Proven), ("src/b.rs", Binding::Absent)] ; "a rust function in a brace group")]
+    #[test_case(&[
+        ("src/a.rs", "pub fn helper() {}"),
+        ("src/main.rs", "use crate::a::helper as h;\nfn helper() {}\nfn run() { h(); }"),
+    ], &[("src/a.rs", Binding::Proven), ("src/main.rs", Binding::Absent)] ; "a rust function the file defines too")]
+    #[test_case(&[
+        ("src/a.rs", "pub struct Widget;\nimpl Widget { pub fn helper() {} }"),
+        ("src/b.rs", "pub struct Other;\nimpl Other { pub fn helper() {} }"),
+        ("src/main.rs", "use crate::a::Widget as W;\nfn run() { W::helper(); }"),
+    ], &[("src/a.rs", Binding::Proven), ("src/b.rs", Binding::Absent)] ; "a rust type")]
+    #[test_case(&[
+        ("src/graph/a.rs", "pub fn helper() {}"),
+        ("src/session/a.rs", "pub fn helper() {}"),
+        ("app/main.rs", "use crate::session::a::helper as h;\nfn run() { h(); }"),
+    ], &[("src/graph/a.rs", Binding::Absent), ("src/session/a.rs", Binding::Proven)] ; "a rust function in one of two modules of a name")]
+    #[test_case(&[
+        ("src/a.rs", "mod tests { pub fn helper() {} }"),
+        ("src/b.rs", "mod tests { pub fn helper() {} }"),
+        ("src/main.rs", "use crate::a::{other, tests as t};\nfn run() { t::helper(); }"),
+    ], &[("src/a.rs", Binding::Proven), ("src/b.rs", Binding::Absent)] ; "a rust module inside a file")]
+    #[test_case(&[
+        ("src/a/one.rs", "pub fn helper() {}"),
+        ("src/b.rs", "pub fn helper() {}"),
+        ("src/main.rs", "use crate::a::helper as h;\nfn run() { h(); }"),
+    ], &[("src/a/one.rs", Binding::Proven), ("src/b.rs", Binding::Absent)] ; "a rust function below the module that re exports it")]
+    #[test_case(&[
+        ("src/a/one.rs", "pub fn helper() {}"),
+        ("src/a/two.rs", "pub fn helper() {}"),
+        ("src/main.rs", "use crate::a::helper as h;\nfn run() { h(); }"),
+    ], &[("src/a/one.rs", Binding::Absent), ("src/a/two.rs", Binding::Absent)] ; "two rust functions equally near")]
+    #[test_case(&[
+        ("web/a.ts", "export function helper() {}"),
+        ("web/b.ts", "export function helper() {}"),
+        ("web/main.ts", "import { helper as h } from './a';\nfunction run() { h(); }"),
+    ], &[("web/a.ts", Binding::Proven), ("web/b.ts", Binding::Absent)] ; "a typescript function")]
+    #[test_case(&[
+        ("web/a.ts", "export function helper() {}"),
+        ("web/b.ts", "export function helper() {}"),
+        ("web/main.ts", "import * as a from './a';\nfunction run() { a.helper(); }"),
+    ], &[("web/a.ts", Binding::Proven), ("web/b.ts", Binding::Absent)] ; "a typescript namespace")]
+    #[test_case(&[
+        ("web/a.ts", "function inner() {}\nfunction helper() {}\nexport { helper as shared };"),
+        ("web/b.ts", "export function helper() {}"),
+        ("web/main.ts", "import { shared } from './a';\nfunction run() { shared(); }"),
+    ], &[("web/a.ts", Binding::Proven), ("web/b.ts", Binding::Absent)] ; "a typescript export")]
+    #[test_case(&[
+        ("pkg/a.py", "def helper(): pass\n"),
+        ("pkg/b.py", "def helper(): pass\n"),
+        ("pkg/main.py", "from pkg.a import helper as h\ndef run():\n    h()\n"),
+    ], &[("pkg/a.py", Binding::Proven), ("pkg/b.py", Binding::Absent)] ; "a python function")]
+    #[test_case(&[
+        ("pkg/a.py", "def helper(): pass\n"),
+        ("pkg/b.py", "def helper(): pass\n"),
+        ("pkg/main.py", "import pkg.a as m\ndef run():\n    m.helper()\n"),
+    ], &[("pkg/a.py", Binding::Proven), ("pkg/b.py", Binding::Absent)] ; "a python module")]
+    #[test_case(&[
+        ("app/x/A.kt", "package app.x\nfun helper() {}\n"),
+        ("app/y/B.kt", "package app.y\nfun helper() {}\n"),
+        ("app/Main.kt", "package app\nimport app.x.helper as h\nfun run() { h() }\n"),
+    ], &[("app/x/A.kt", Binding::Proven), ("app/y/B.kt", Binding::Absent)] ; "a kotlin function")]
+    #[test_case(&[
+        ("src/a.rs", "pub fn helper() {}"),
+        ("src/main.rs", "use serde::helper as h;\nfn run() { h(); }"),
+    ], &[("src/a.rs", Binding::Absent)] ; "a rust crate outside the tree")]
+    #[test_case(&[
+        ("lua/src/base64.rs", ""),
+        ("serve/src/push.rs", "pub fn helper() {}"),
+        ("serve/src/main.rs", "use base64::engine::helper as h;\nfn run() { h(); }"),
+    ], &[("serve/src/push.rs", Binding::Absent)] ; "a rust crate named like a file of the tree")]
+    #[test_case(&[
+        ("src/a.rs", "pub fn helper() {}"),
+        ("src/main.rs", "enum Lit { helper(u8) }\nuse Lit::helper as h;\nfn run() { h(1); }"),
+    ], &[("src/a.rs", Binding::Absent)] ; "a rust enum variant")]
+    #[test_case(&[
+        ("src/a.rs", "pub fn helper() {}"),
+        ("src/main.rs", "use outside::{a::helper as h};\nfn run() { h(); }"),
+    ], &[("src/a.rs", Binding::Absent)] ; "a rust crate outside the tree with a module named like one inside")]
+    #[test_case(&[
+        ("work/crates/files/src/lib.rs", "pub fn helper() {}"),
+        ("work/crates/other/src/lib.rs", "pub fn helper() {}"),
+        ("app/src/main.rs", "use work_files::helper as h;\nfn run() { h(); }"),
+    ], &[("work/crates/files/src/lib.rs", Binding::Proven), ("work/crates/other/src/lib.rs", Binding::Absent)] ; "a rust crate in a directory without its prefix")]
+    #[test_case(&[
+        ("crates/terminal/src/lib.rs", "pub fn helper() {}"),
+        ("app/src/main.rs", "use alacritty_terminal::helper as h;\nfn run() { h(); }"),
+    ], &[("crates/terminal/src/lib.rs", Binding::Absent)] ; "a rust crate outside the tree that ends like one inside")]
+    #[test_case(&[
+        ("web/a.ts", "export function helper() {}"),
+        ("web/main.ts", "import { helper as h } from 'outside';\nfunction run() { h(); }"),
+    ], &[("web/a.ts", Binding::Absent)] ; "a typescript package outside the tree")]
+    #[test_case(&[
+        ("pkg/a.py", "def helper(): pass\n"),
+        ("pkg/main.py", "from outside import helper as h\ndef run():\n    h()\n"),
+    ], &[("pkg/a.py", Binding::Absent)] ; "a python package outside the tree")]
+    #[test_case(&[
+        ("app/x/A.kt", "package app.x\nfun helper() {}\n"),
+        ("app/Main.kt", "package app\nimport org.outside.helper as h\nfun run() { h() }\n"),
+    ], &[("app/x/A.kt", Binding::Absent)] ; "a kotlin package outside the tree")]
+    fn a_call_through_a_renamed_import_binds_the_original(
+        files: &[(&str, &str)],
+        expected: &[(&str, Binding)],
+    ) {
+        let (facts, graph) = graph_of(files);
+        assert_eq!(bindings_by_path(&facts, &graph, "run", "helper"), expected);
+    }
+
+    #[test]
+    fn a_file_that_defines_the_name_it_imports_calls_its_own() {
+        let (facts, graph) = graph_of(&[
+            ("web/a.ts", "export function helper() {}"),
+            (
+                "web/main.ts",
+                "import { helper as h } from './a';\nfunction h() {}\nfunction run() { h(); }",
+            ),
+        ]);
+        let run = node(&facts, "run");
+        assert_eq!(binding(&graph, run, node(&facts, "h")), Binding::Proven);
+        assert_eq!(
+            binding(&graph, run, node(&facts, "helper")),
+            Binding::Absent
+        );
+    }
+
+    #[test_case(&[
+        ("web/a/index.ts", "export * from '../b';"),
+        ("web/b/index.ts", "export * from '../a';"),
+    ] ; "barrels that export each other")]
+    #[test_case(&[
+        ("web/a/index.ts", "export * from './one';\nexport * from './two';"),
+        ("web/a/one.ts", "export function helper() {}"),
+        ("web/a/two.ts", "export function helper() {}"),
+    ] ; "a barrel with two of the name")]
+    fn an_import_that_ends_at_no_one_definition_resolves_as_the_plain_name(
+        modules: &[(&str, &str)],
+    ) {
+        const ELSEWHERE: (&str, &str) = ("other/c.ts", "export function helper() {}");
+        let bindings = |import: &str| {
+            let main = format!("{import}\nfunction run() {{ helper(); }}");
+            let mut files = modules.to_vec();
+            files.extend([ELSEWHERE, ("web/main.ts", main.as_str())]);
+            let (facts, graph) = graph_of(&files);
+            bindings_by_path(&facts, &graph, "run", "helper")
+                .into_iter()
+                .map(|(path, binding)| (path.to_owned(), binding))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bindings("import { helper } from './a';"),
+            bindings("import { helper } from 'outside';")
+        );
+    }
+
+    #[test]
+    fn a_resolver_within_a_tree_follows_the_trees_re_exports() {
+        let caller = (
+            "app/main.py",
+            "from pkg import helper\ndef run():\n    helper()\n",
+        );
+        let target = ("pkg/impl.py", "def helper(): pass\n");
+        let unrelated = ("other/unrelated.py", "def helper(): pass\n");
+        let barrel = ("pkg/__init__.py", "from .impl import helper\n");
+        let (tree, _) = graph_of(&[caller, target, unrelated, barrel]);
+        let (part, _) = graph_of(&[caller, target, unrelated]);
+        let reference = part
+            .references
+            .iter()
+            .find(|reference| reference.kind == ReferenceKind::Call)
+            .expect("a call");
+        let defined = part
+            .definitions
+            .iter()
+            .find(|definition| part.path_of(definition.node) == Some(target.0))
+            .expect("a definition");
+        assert_eq!(
+            Resolver::within(&part, &Resolver::new(&tree)).resolve_reference(&part, reference),
+            Resolution::Bound {
+                tier: ResolutionTier::Precise,
+                targets: vec![defined.node],
+                name_only: false,
+            }
         );
     }
 

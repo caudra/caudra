@@ -150,3 +150,33 @@
 (namespace_import (identifier) @mention)
 (new_expression constructor: (identifier) @mention)
 (type_identifier) @mention
+
+; ---- links ----
+; What each import and re-export binds, and the module it comes from, so a call can be followed
+; through a rename or a barrel to the definition.
+
+(import_statement
+  (import_clause (named_imports (import_specifier
+    name: (identifier) @link.original
+    alias: (identifier)? @link.local)))
+  source: (string (string_fragment) @link.module))
+
+(import_statement
+  (import_clause (namespace_import (identifier) @link.local))
+  source: (string (string_fragment) @link.module))
+
+(export_statement
+  (export_clause (export_specifier
+    name: (identifier) @link.original
+    alias: (identifier)? @link.local))
+  source: (string (string_fragment) @link.module))
+
+(export_statement
+  (export_clause (export_specifier
+    name: (identifier) @link.original
+    alias: (identifier) @link.local))
+  !source)
+
+(export_statement
+  "*"
+  source: (string (string_fragment) @link.module))

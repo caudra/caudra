@@ -21,6 +21,7 @@
 
 pub mod cache;
 pub mod extract;
+mod imports;
 pub mod ingest;
 mod macro_args;
 pub mod model;
@@ -35,7 +36,7 @@ pub use ingest::{
     ingest_facts,
 };
 pub use model::{
-    ByteSpan, CallForm, Definition, Facts, FileId, LineSpan, Metrics, NodeId, Reference,
+    ByteSpan, CallForm, Definition, Facts, FileId, LineSpan, Link, Metrics, NodeId, Reference,
     SkipReason, SkippedFile, SourceFile, SyntaxError, SyntaxErrorKind,
 };
 pub use rank::{

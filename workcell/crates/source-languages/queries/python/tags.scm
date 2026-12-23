@@ -86,3 +86,26 @@
 (import_from_statement name: (aliased_import alias: (identifier) @mention))
 (call function: (identifier) @mention)
 (type (identifier) @mention)
+
+; ---- links ----
+; What each import binds, and the module it comes from, so a call can be followed through a rename
+; or a package's `__init__.py` to the definition. `import a.b` binds `a`, which no call on `a.b`
+; names as its receiver, so only a one-word module is captured without an alias.
+
+(import_statement
+  name: (dotted_name . (identifier) @link.local @link.module .))
+
+(import_statement
+  name: (aliased_import
+    name: (dotted_name) @link.module
+    alias: (identifier) @link.local))
+
+(import_from_statement
+  module_name: (_) @link.module
+  name: (dotted_name (identifier) @link.original))
+
+(import_from_statement
+  module_name: (_) @link.module
+  name: (aliased_import
+    name: (dotted_name (identifier) @link.original)
+    alias: (identifier) @link.local))

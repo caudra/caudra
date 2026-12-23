@@ -247,6 +247,19 @@ impl Snapshot {
             .filter(move |(_, reference)| reference.name == name)
     }
 
+    /// The references spelling the name of `definition`, or a name some file imports or re-exports
+    /// it under.
+    pub fn references_spelling(&self, definition: &Definition) -> Vec<&Reference> {
+        let mut found = Vec::new();
+        for spelling in self.resolver.spellings(&definition.name) {
+            found.extend(
+                self.references_named(&spelling)
+                    .map(|(index, _)| &self.facts.references[index]),
+            );
+        }
+        found
+    }
+
     /// Whether two files' symbols can refer to each other.
     #[must_use]
     pub fn compatible(&self, left: FileId, right: FileId) -> bool {

@@ -23,7 +23,7 @@ use workcell_syntax_runtime::{
 
 use crate::macro_args;
 use crate::model::{
-    ByteSpan, CallForm, LineSpan, Metrics, SkipReason, SyntaxError, SyntaxErrorKind,
+    ByteSpan, CallForm, LineSpan, Link, Metrics, SkipReason, SyntaxError, SyntaxErrorKind,
 };
 
 /// Path roots that are never this tree: the standard library's three crates.
@@ -38,8 +38,20 @@ pub(crate) const MACRO_DEFINITION_KIND: &str = "macro_definition";
 pub(crate) const FILE_KIND: &str = "source_file";
 const PARAMETERS_FIELD: &str = "parameters";
 const PARAMETER_LIST_FIELD: &str = "parameter_list";
+/// The field the Rust grammar puts the path in front of a name in.
+const RUST_PATH_FIELD: &str = "path";
 /// Every field extraction looks up, the only ones the guest checks against native tree-sitter.
-const LOOKED_UP_FIELDS: &[&str] = &[BODY_FIELD, PARAMETERS_FIELD, PARAMETER_LIST_FIELD];
+const LOOKED_UP_FIELDS: &[&str] = &[
+    BODY_FIELD,
+    PARAMETERS_FIELD,
+    PARAMETER_LIST_FIELD,
+    RUST_PATH_FIELD,
+];
+const RUST_USE_KIND: &str = "use_declaration";
+/// The nodes that put a path in front of an imported name.
+const RUST_PATH_KINDS: &[&str] = &["scoped_identifier", "scoped_use_list"];
+/// What JavaScript calls the one export a module gives no name.
+const DEFAULT_EXPORT: &str = "default";
 const TRUNCATION_MARK: char = '…';
 /// Most lines of documentation retained per definition. The opening lines carry the summary.
 const MAX_DOCUMENTATION_LINES: usize = 40;
@@ -117,6 +129,8 @@ pub struct FileFacts {
     pub references: Vec<RawReference>,
     /// Type names, qualifiers and imported names the file spells, sorted and deduplicated.
     pub mentions: Vec<String>,
+    /// What the file's imports and re-exports bind.
+    pub links: Vec<Link>,
     /// Whether the tree holds an error node anywhere, even past the syntax error ceiling.
     pub parse_error: bool,
     /// The outermost `ERROR` and `MISSING` nodes in document order.
@@ -442,14 +456,29 @@ impl<'a> Extraction<'a> {
         let mut comment_run = Vec::new();
         let mut macros = Vec::new();
         for matched in matches {
-            let captured = Captured::read(&matched, self.query.capture_names(), |node| {
-                if let Ok(text) = node.utf8_text(fragment.source.as_bytes())
-                    && text.len() <= self.limits.max_name_bytes
-                {
-                    self.mention(text);
+            let mut link = Link::default();
+            let captured = Captured::read(&matched, self.query.capture_names(), |role, node| {
+                let Ok(text) = node.utf8_text(fragment.source.as_bytes()) else {
+                    return;
+                };
+                if text.len() > self.limits.max_name_bytes {
+                    return;
+                }
+                match role {
+                    CaptureRole::Mention => self.mention(text),
+                    CaptureRole::LinkLocal => link.local = Some(text.to_owned()),
+                    CaptureRole::LinkOriginal => {
+                        link.original = Some(text.to_owned());
+                        if self.language == Language::Rust {
+                            link.module = rust_use_path(node, fragment.source);
+                        }
+                    }
+                    CaptureRole::LinkModule => link.module = Some(text.to_owned()),
+                    _ => {}
                 }
             });
             let Some(captured) = captured else {
+                self.link(link);
                 continue;
             };
             if self.language == Language::Rust
@@ -505,6 +534,24 @@ impl<'a> Extraction<'a> {
         {
             self.mentions.insert(text.to_owned());
         }
+    }
+
+    fn link(&mut self, mut link: Link) {
+        if link == Link::default()
+            || link.original.as_deref() == Some(DEFAULT_EXPORT)
+            || self.facts.links.len() >= self.limits.max_references_per_file
+        {
+            return;
+        }
+        if self.language == Language::Kotlin {
+            link.module = link
+                .module
+                .and_then(|path| Some(path.rsplit_once('.')?.0.to_owned()));
+        }
+        if link.local.is_none() {
+            link.local.clone_from(&link.original);
+        }
+        self.facts.links.push(link);
     }
 
     fn define<'tree>(
@@ -585,12 +632,12 @@ pub(crate) struct Captured<'tree> {
 }
 
 impl<'tree> Captured<'tree> {
-    /// Reads one match, handing every mention it captures to `mention`. `None` when it names no
-    /// definition or reference.
+    /// Reads one match, handing every mention and part of a link it captures to `other`. `None`
+    /// when it names no definition or reference.
     pub(crate) fn read(
         matched: &QueryMatch<'tree>,
         capture_names: &[String],
-        mut mention: impl FnMut(Node<'tree>),
+        mut other: impl FnMut(CaptureRole, Node<'tree>),
     ) -> Option<Self> {
         let mut anchor = None;
         let mut name = None;
@@ -607,7 +654,10 @@ impl<'tree> Captured<'tree> {
                 CaptureRole::Qualifier => qualifier = Some(capture.node),
                 CaptureRole::Receiver => receiver = Some(capture.node),
                 CaptureRole::Owner => owner = Some(capture.node),
-                CaptureRole::Mention => mention(capture.node),
+                role @ (CaptureRole::Mention
+                | CaptureRole::LinkLocal
+                | CaptureRole::LinkOriginal
+                | CaptureRole::LinkModule) => other(role, capture.node),
                 CaptureRole::Doc => doc = Some(capture.node),
                 CaptureRole::Ignored => {}
             }
@@ -1474,6 +1524,19 @@ pub(crate) fn in_test_scope(node: Node<'_>, bytes: &[u8]) -> bool {
     false
 }
 
+/// The path in front of `name` in its `use` declaration, through every brace group around it:
+/// `a::b` for `c` in `use a::{b::c as d}`. `None` when nothing is in front.
+fn rust_use_path(name: Node<'_>, source: &str) -> Option<String> {
+    let mut path: Vec<&str> = successors(name.parent(), Node::parent)
+        .take_while(|node| node.kind() != RUST_USE_KIND)
+        .filter(|node| RUST_PATH_KINDS.contains(&node.kind()))
+        .filter_map(|node| node.child_by_field_name(RUST_PATH_FIELD))
+        .filter_map(|prefix| prefix.utf8_text(source.as_bytes()).ok())
+        .collect();
+    path.reverse();
+    (!path.is_empty()).then(|| path.join(PATH_SEPARATOR))
+}
+
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
@@ -1910,6 +1973,40 @@ fn branchy(value: u32) -> u32 {
         assert_eq!(calls.len(), 1, "one reference per call: {calls:?}");
         assert_eq!(calls[0].call_form, form);
         assert_eq!(calls[0].qualifier.as_deref(), qualifier);
+    }
+
+    #[test_case(Language::Rust, "use a::b::c as d;", &[(Some("d"), Some("c"), Some("a::b"))] ; "a rust rename")]
+    #[test_case(Language::Rust, "use a::b::{c as d, e};", &[(Some("d"), Some("c"), Some("a::b"))] ; "a rust rename in a brace group")]
+    #[test_case(Language::Rust, "use a::{b::{c as d}, e::f as g};", &[(Some("d"), Some("c"), Some("a::b")), (Some("g"), Some("f"), Some("a::e"))] ; "rust renames in nested groups")]
+    #[test_case(Language::Rust, "use a as b;", &[(Some("b"), Some("a"), None)] ; "a renamed rust crate")]
+    #[test_case(Language::Rust, "use a::b::c;", &[] ; "a plain rust import")]
+    #[test_case(Language::TypeScript, "import { a, b as c } from './m';", &[(Some("a"), Some("a"), Some("./m")), (Some("c"), Some("b"), Some("./m"))] ; "typescript imports")]
+    #[test_case(Language::TypeScript, "import * as m from './m';", &[(Some("m"), None, Some("./m"))] ; "a typescript namespace")]
+    #[test_case(Language::TypeScript, "import { default as m } from './m';", &[] ; "a typescript default export")]
+    #[test_case(Language::TypeScript, "export { a, b as c } from './m';", &[(Some("a"), Some("a"), Some("./m")), (Some("c"), Some("b"), Some("./m"))] ; "typescript re exports")]
+    #[test_case(Language::TypeScript, "export * from './m';", &[(None, None, Some("./m"))] ; "a typescript re export of all")]
+    #[test_case(Language::TypeScript, "export { a as b };", &[(Some("b"), Some("a"), None)] ; "a renamed typescript export")]
+    #[test_case(Language::Python, "import m\nimport a.b\nimport c.d as e\n", &[(Some("m"), None, Some("m")), (Some("e"), None, Some("c.d"))] ; "python modules")]
+    #[test_case(Language::Python, "from .m import a, b as c\n", &[(Some("a"), Some("a"), Some(".m")), (Some("c"), Some("b"), Some(".m"))] ; "python names")]
+    #[test_case(Language::Kotlin, "import a.b.C as D\nimport a.b.E\n", &[(Some("D"), Some("C"), Some("a.b"))] ; "a kotlin rename")]
+    fn a_file_links_the_names_it_imports_and_exports(
+        language: Language,
+        source: &str,
+        expected: &[(Option<&str>, Option<&str>, Option<&str>)],
+    ) {
+        let facts = facts(source, language);
+        let links: Vec<_> = facts
+            .links
+            .iter()
+            .map(|link| {
+                (
+                    link.local.as_deref(),
+                    link.original.as_deref(),
+                    link.module.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(links, expected);
     }
 
     #[test_case("impl<T> Foo<T> { fn a(&self) {} }", Some("Foo") ; "a generic impl")]
