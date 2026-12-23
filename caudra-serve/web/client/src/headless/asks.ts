@@ -346,6 +346,39 @@ function scopeParts(scope: string): { command: string; workdir: string | null } 
   return { command: scope, workdir: null }
 }
 
+/** A call given as its input's JSON and its raw scopes, as a card shows it. */
+export interface CallText {
+  command: string | null
+  workdir: string | null
+  /** The input `command` and `workdir` leave out, or all of it as sent where there is no command to show. */
+  input: string | null
+  /** The scopes that say more than `command` and `workdir` do. */
+  scopes: string[]
+}
+
+export function callText(input: string, scopes: string[]): CallText {
+  const raw = { command: null, workdir: null, input, scopes }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(input)
+  } catch {
+    return raw
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return raw
+  const { command, workdir, ...rest } = parsed as Record<string, unknown>
+  const parts = scopes.map(scopeParts)
+  const named = [workdir, ...parts.map((part) => part.workdir)].filter((dir) => dir != null)
+  if (typeof command !== "string" || !safeBlock(command) || !readable(command) || !named.every((dir) => typeof dir === "string" && safePreview(dir)) || !safePreview(rest)) return raw
+  const shared = (named[0] as string | undefined) ?? null
+  const elsewhere = (dir: string | null) => dir !== null && dir !== shared
+  return {
+    command,
+    workdir: shared,
+    input: Object.keys(rest).length > 0 ? JSON.stringify(rest, null, 2) : null,
+    scopes: parts.filter((part) => part.command !== command || elsewhere(part.workdir)).map((part) => (elsewhere(part.workdir) ? `${part.command}\n${workdirLine(part.workdir!)}` : part.command)),
+  }
+}
+
 /** What a sheet that cut a block short says about the rest. */
 export function cutNote(hidden: number, uncounted: boolean): string {
   if (uncounted) return hidden > 0 ? `And more than ${hidden} lines.` : "And more lines."

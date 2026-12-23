@@ -477,6 +477,9 @@ microsandbox-runtime = { git = "https://github.com/superradcompany/microsandbox"
 microsandbox-filesystem = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3", default-features = false, features = ["embed-binaries"] }
 microsandbox-image = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3" }
 microsandbox-utils = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3" }
+# The VMM under microsandbox-runtime, named only to turn on `static-krunfw` for static executables.
+msb_krun = "0.1.47"
+object = { version = "0.40", default-features = false, features = ["read_core", "elf"] }
 oci-client = "0.18"
 
 [workspace.lints.rust]

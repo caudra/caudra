@@ -1803,6 +1803,8 @@ dependencies = [
  "microsandbox-image",
  "microsandbox-runtime",
  "microsandbox-utils",
+ "msb_krun",
+ "object 0.40.0",
  "oci-client",
  "reqwest",
  "rusqlite",

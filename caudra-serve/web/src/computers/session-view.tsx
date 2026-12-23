@@ -8,6 +8,7 @@ import {
   DELETE_COPY_TITLE, DENY, INCOMPLETE, INCOMPLETE_DETAIL, joinTurn, MODEL, MORE_MESSAGES, PARTIAL_DETAIL, PROMPT, READ_ONLY, READ_ONLY_COPY, READ_ONLY_DETAIL, REASONING, STOP_TURN, SUMMARY,
   TOOL_FAILED, TOOLS, transcriptBlocks, turnEndText, YOU, type LiveBlock, type TranscriptBlock,
 } from "@/computers/sessions"
+import { callText, WORKDIR } from "@/headless/asks"
 import { useTranscript, type TurnControl } from "@/headless/use-computer-node"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
@@ -181,6 +182,7 @@ function Approval({ ask, answer }: { ask: TurnAsk; answer: (reply: ApprovalAnswe
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ComputerRefusal | null>(null)
   const id = useId()
+  const call = callText(ask.input, ask.scopes)
   const reply = async (chosen: ApprovalAnswer) => {
     setBusy(true)
     const refused = await answer(chosen)
@@ -190,8 +192,10 @@ function Approval({ ask, answer }: { ask: TurnAsk; answer: (reply: ApprovalAnswe
   return (
     <section aria-labelledby={id} className="flex flex-col gap-2 rounded-lg border border-primary/40 p-3 text-sm" data-testid="computer-approval" data-tool={ask.tool}>
       <h4 id={id} className="font-medium">{APPROVAL}: <code>{ask.tool}</code></h4>
-      {ask.scopes.length > 0 && <ul className="flex flex-col gap-1">{ask.scopes.map((scope) => <li key={scope}><code className="text-xs break-all">{scope}</code></li>)}</ul>}
-      <pre className="max-h-60 overflow-auto rounded-md bg-muted/40 p-2 text-xs whitespace-pre-wrap wrap-anywhere">{ask.input}</pre>
+      {call.command !== null && <CallBlock text={call.command} />}
+      {call.workdir !== null && <p className="text-xs text-muted-foreground">{WORKDIR}: <code className="break-all">{call.workdir}</code></p>}
+      {call.scopes.length > 0 && <ul className="flex flex-col gap-1">{call.scopes.map((scope) => <li key={scope}><code className="text-xs whitespace-pre-wrap break-all">{scope}</code></li>)}</ul>}
+      {call.input !== null && <CallBlock text={call.input} />}
       {ask.cut && <Notice tone="warning">{APPROVAL_CUT}</Notice>}
       <Refusal refusal={refusal} />
       <div className="flex flex-wrap gap-2">
@@ -201,6 +205,10 @@ function Approval({ ask, answer }: { ask: TurnAsk; answer: (reply: ApprovalAnswe
       </div>
     </section>
   )
+}
+
+function CallBlock({ text }: { text: string }) {
+  return <pre className="max-h-60 overflow-auto rounded-md bg-muted/40 p-2 text-xs whitespace-pre-wrap wrap-anywhere">{text}</pre>
 }
 
 /** The model and what tools may do, which each turn chooses anew. */

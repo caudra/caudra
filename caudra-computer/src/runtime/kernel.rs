@@ -30,6 +30,8 @@ const HTTPS_SCHEME: &str = "https";
 const MAX_REDIRECTS: usize = 5;
 /// The pinned builds are about 22 MB; anything far larger is not one of them.
 const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
+/// `static_kernel` holds the load and entry addresses of the Linux builds: check them when a
+/// digest changes.
 const KERNEL_SHA256: [((&str, &str), &str); 3] = [
     (
         ("linux", "x86_64"),

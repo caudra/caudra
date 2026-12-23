@@ -2,6 +2,8 @@ package ai.caudra.android.computers
 
 import ai.caudra.android.ActionLabel
 import ai.caudra.android.chat.Markdown
+import ai.caudra.android.chat.WORKDIR
+import ai.caudra.android.chat.callText
 import ai.caudra.android.review.Loading
 import ai.caudra.android.review.Notice
 import ai.caudra.android.review.Tone
@@ -249,8 +251,11 @@ private fun Output(text: String) {
 @Composable
 private fun ApprovalCard(ask: Ask, reply: Reply?, answer: (Approval) -> Unit) = Card("$APPROVAL: ${ask.tool}") {
     val enabled = reply == null || reply.refusal != null
-    for (scope in ask.scopes) Text(scope, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-    Output(ask.input)
+    val call = remember(ask) { callText(ask.input, ask.scopes) }
+    call.command?.let { Output(it) }
+    call.workdir?.let { Muted("$WORKDIR: $it") }
+    for (scope in call.scopes) Text(scope, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+    call.input?.let { Output(it) }
     if (ask.cut) Notice(APPROVAL_CUT, tone = Tone.Warning)
     RefusalNotice(reply?.refusal)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

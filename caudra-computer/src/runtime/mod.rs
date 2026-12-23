@@ -5,6 +5,8 @@ pub mod home;
 pub mod kernel;
 #[allow(unsafe_code, clippy::undocumented_unsafe_blocks)]
 mod machine_cmd;
+#[cfg(all(target_os = "linux", any(test, target_env = "musl")))]
+mod static_kernel;
 
 use std::env;
 use std::path::PathBuf;
@@ -67,6 +69,8 @@ enum RuntimeCommand {
 /// shells and terminals that Caudra starts never inherit it. A `MSB_PATH` the user set still wins.
 pub fn dispatch_runtime() -> Option<ExitCode> {
     std::hint::black_box(&MSB_VERSION_SECTION);
+    #[cfg(target_env = "musl")]
+    std::hint::black_box(static_kernel::krunfw_get_kernel as *const ());
     if let Ok(executable) = env::current_exe() {
         set_sdk_msb_path(executable);
     }

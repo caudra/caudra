@@ -42,7 +42,7 @@ export const STARTING = "Starting…"
 export const OPEN_IT = "Open"
 const ENDS_WITH_TASK = "Ends when the command exits"
 
-const TASK_RUNNING = "Running"
+export const TASK_RUNNING = "Running"
 export const TASK_GONE = "This task ended a while ago or the server restarted, so its output is gone."
 export const TASK_TRUNCATED = "Only the end of the output is kept."
 export const NO_TASK_OUTPUT = "No output yet."

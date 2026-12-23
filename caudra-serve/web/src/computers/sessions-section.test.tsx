@@ -7,6 +7,7 @@ import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { computerPath, computersPath, type Computer } from "@/computers/api"
 import { computerNodePath, NODE_PROTOCOL } from "@/computers/node-api"
 import { forwardCommand, INCOMPLETE_DETAIL, READ_ONLY_COPY } from "@/computers/sessions"
+import { WORKDIR } from "@/headless/asks"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -22,6 +23,8 @@ const PROMPT = "List the files"
 const ANSWER = "There are two files."
 const AGAIN = "Now there are three."
 const ASK = "ask_1"
+const COMMAND = "cat notes.txt"
+const SHELL_SCOPE = `${COMMAND} # caudra-workdir[5]=/work # caudra-frame[5]`
 const REFUSED = "This hub may not reach the computer"
 const CHOICE = { model: "local/small", account: "work", max_output: 8192, output_cap: 4096, maximum: { tokens: 1000, cost_micros: 1000 } }
 const QUOTA = { maximum: { tokens: 1000, cost_micros: 1_000_000 }, attempts: 5, concurrent: 1 }
@@ -181,7 +184,7 @@ test("a new session streams its answer and sends the owner's reply to what it as
     if (action.startsWith("funding")) return { state: "funding", view: { review: {}, access: ACCESS, default_initiation: "guest", default_retention: "hub" } }
     if (action === "session/start") return { state: "session", view: TURN }
     if (action === "session/watch") {
-      if (body.request!.seen === 1) return { state: "session", view: { ...TURN, revision: 2, asks: [{ id: ASK, tool: "shell", scopes: ["ls"], input: "{}", cut: false }] } }
+      if (body.request!.seen === 1) return { state: "session", view: { ...TURN, revision: 2, asks: [{ id: ASK, tool: "shell", scopes: [SHELL_SCOPE], input: JSON.stringify({ command: COMMAND }), cut: false }] } }
       return undefined
     }
     if (action === "session/answer") {
@@ -197,6 +200,10 @@ test("a new session streams its answer and sends the owner's reply to what it as
   const start = sent.find((body) => body.request?.action === "start")!.request!
   expect(start).toMatchObject({ target: { host: HUB, id: ID, enrollment: 4, boot: 7 }, directory: ".", retention: "hub", access: "read_only", prompt: PROMPT })
   expect(testId("computer-session-messages")!.textContent).toContain(PROMPT)
+  const approval = testId("computer-approval")!.textContent!
+  expect(approval.split(COMMAND)).toHaveLength(2)
+  expect(approval).toContain(`${WORKDIR}: /work`)
+  expect(approval).not.toContain("caudra-")
   await press("computer-approval-allow")
   expect(sent.find((body) => body.request?.action === "answer")!.request).toMatchObject({ approval: { id: ASK, answer: "allow" } })
   expect(allowed).toBe(true)

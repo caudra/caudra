@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 
 import { SHOWN_LINES } from "@/chat/budget"
 import {
+  callText,
   cutNote,
   EDIT_QUESTION,
   KEYS_HEADING,
@@ -380,4 +381,23 @@ test.each([
   [2, "2 lines"],
 ])("a block of %i lines is counted as %p", (lineCount, note) => {
   expect(linesNote(lineCount)).toBe(note)
+})
+
+test.each([
+  ["a command that names no directory", { command: "ls" }, [shellScope("ls", "/repo")], { command: "ls", workdir: "/repo", input: null, scopes: [] }],
+  ["more input", { command: "ls", timeoutSec: 5 }, ["ls"], { command: "ls", workdir: null, input: '{\n  "timeoutSec": 5\n}', scopes: [] }],
+  ["a scope in another directory", { command: "ls", workdir: "/repo" }, [shellScope("ls", OTHER_WORKDIR)], { command: "ls", workdir: "/repo", input: null, scopes: [`ls\n${WORKDIR}: ${OTHER_WORKDIR}`] }],
+  ["the parts of a command", { command: "ls && pwd" }, [shellScope("ls", "/repo"), shellScope("pwd", "/repo")], { command: "ls && pwd", workdir: "/repo", input: null, scopes: ["ls", "pwd"] }],
+])("a call's text shows %s once and in plain words", (_, input, scopes, shown) => {
+  expect(callText(JSON.stringify(input), scopes)).toEqual(shown)
+})
+
+test.each([
+  ["cut short", '{"command":"ls'],
+  ["for another tool", '{"path":"a.txt"}'],
+  ["with invisible text", JSON.stringify({ command: "ls\u202e" })],
+  ["with a gap that hides its end", JSON.stringify({ command: `ls${"\n".repeat(9)}pwd` })],
+])("a call's text %s stays as it was sent", (_, input) => {
+  const scopes = [shellScope("ls", "/repo")]
+  expect(callText(input, scopes)).toEqual({ command: null, workdir: null, input, scopes })
 })

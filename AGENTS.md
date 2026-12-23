@@ -128,10 +128,11 @@ rustup target and a clang with the WebAssembly backend. Caudra's unsafe code liv
 the JavaScript guest's `src/abi.rs` and the syntax guest's `src/exports.rs` and `src/allocator.rs`
 (a global allocator that hands out zeroed memory), each guarded by its own
 `[lints]` and the wasm32 Clippy run in `make lint`; one `#[allow(unsafe_code)]` function in
-`workcell-wasm-host`'s `src/lib.rs` that calls `Module::deserialize` for both runtimes; and two
-`#[allow(unsafe_code)]` items in `caudra-computer/src/runtime/`: the `.msbver` static in `mod.rs`
-and the `machine_cmd` module vendored from microsandbox's CLI, which adopts the descriptors the SDK
-hands the VMM. Both crates' `[lints]` lower `unsafe_code` from forbid to deny.
+`workcell-wasm-host`'s `src/lib.rs` that calls `Module::deserialize` for both runtimes; and three
+`#[allow(unsafe_code)]` items in `caudra-computer/src/runtime/`: the `.msbver` static in `mod.rs`,
+the `machine_cmd` module vendored from microsandbox's CLI, which adopts the descriptors the SDK
+hands the VMM, and the `loader` in `static_kernel.rs`, which maps the guest kernel for the VMM in
+musl builds, where a static executable has no `dlopen`. Both crates' `[lints]` lower `unsafe_code` from forbid to deny.
 `workcell-js-runtime` embeds the guest and the gzipped `typescript.js`. Its `build.rs` compiles the
 guest with wasmtime for the build's `TARGET` into `OUT_DIR`, and the crate embeds that too. Each
 process loads the precompiled guest once and keeps it in memory, never on disk. If the engine refuses

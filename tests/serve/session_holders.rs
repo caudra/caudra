@@ -486,10 +486,12 @@ fn manual_stop_survives_recovery_but_opening_the_chat_starts_one_host() {
     first.send(OPEN, "session/load", params.clone());
     second.send(OPEN, "session/load", params);
     first.result(OPEN);
+    // The host is busy while it replays to the second viewer.
+    let started = entry(&chats.hosts()["hosts"], &session)["generation"].clone();
+    second.result(OPEN);
     let replacement = chats.running(&session, false);
     assert_ne!(replacement.1, original.1);
-    second.result(OPEN);
-    assert_eq!(chats.running(&session, false), replacement);
+    assert_eq!(started, replacement.1);
     let results = chats.control(STOP, None);
     assert!(entry(&results, &session)["error"].is_null(), "{results}");
     chats.unhosted(&session);

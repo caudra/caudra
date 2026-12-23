@@ -271,6 +271,31 @@ private fun scopeParts(scope: String): Pair<String, String?> {
     return scope to null
 }
 
+/**
+ * A call given as its input's JSON and its raw scopes, as a card shows it. [input] is what [command] and [workdir]
+ * leave out, or all of it as sent where there is no command to show, and [scopes] those that say more than they do.
+ */
+internal data class CallText(val command: String?, val workdir: String?, val input: String?, val scopes: List<String>)
+
+internal fun callText(input: String, scopes: List<String>): CallText {
+    val raw = CallText(null, null, input, scopes)
+    val parsed = if (strictJson(input)) runCatching { JSONObject(input) }.getOrNull() ?: return raw else return raw
+    val command = parsed.remove("command") as? String ?: return raw
+    val workdir = parsed.remove(WORKDIR_ATTRIBUTE).takeUnless { it == JSONObject.NULL }
+    val parts = scopes.map(::scopeParts)
+    val named = (listOf(workdir) + parts.map { it.second }).filterNotNull()
+    if (!safeBlock(command) || !readable(command) || !named.all { it is String && safePreview(it) } || !safePreview(parsed)) return raw
+    val shared = named.firstOrNull() as String?
+    val shown = parts.mapNotNull { (scope, dir) ->
+        when {
+            dir != null && dir != shared -> "$scope\n${workdirLine(dir)}"
+            scope != command -> scope
+            else -> null
+        }
+    }
+    return CallText(command, shared, if (parsed.length() > 0) jsStringify(parsed) else null, shown)
+}
+
 private fun titleOf(tool: String?, serverTitle: String?, asked: String?): String = when {
     tool == null -> serverTitle ?: UNTITLED_ASK
     tool in OWN_TOOLS -> asked ?: "Allow ${toolName(tool)}?"
