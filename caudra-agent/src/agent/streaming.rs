@@ -1554,9 +1554,12 @@ mod tests {
         });
     }
 
+    /// What the provider streams for one request, and how the request ends.
+    type ScriptedAnswer = (Vec<ProviderEvent>, Result<(), AgentError>);
+
     /// Answers a request with what it holds of its script, oldest first, and leaves any later
     /// request without output.
-    struct ScriptedProvider(Mutex<VecDeque<(Vec<ProviderEvent>, Result<(), AgentError>)>>);
+    struct ScriptedProvider(Mutex<VecDeque<ScriptedAnswer>>);
 
     impl Provider for ScriptedProvider {
         fn stream_message<'a>(
