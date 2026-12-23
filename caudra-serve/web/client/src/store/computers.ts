@@ -40,6 +40,9 @@ export interface ComputersState {
   computersApi: (node: NodeId) => ComputersApi
   /** The hub's route for Caudra inside computers, on any machine. */
   computerNodeApi: ComputerNodeApi
+  /** By session, the MCP servers picked for it in this page, so a follow-up finds the same ones running. */
+  computerServerPicks: Record<string, string[]>
+  pickComputerServers: (session: string, servers: string[]) => void
   /** Lets `computer` run Caudra from build `archive`, and starts it so the build is installed. A running computer is
    * stopped first, and started again when the hub refuses. */
   turnOnCaudra: (node: NodeId, computer: Computer, archive: number[]) => Promise<ComputerRefusal | null>
@@ -270,6 +273,8 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
       computers: {},
       computersApi: api,
       computerNodeApi: nodes,
+      computerServerPicks: {},
+      pickComputerServers: (session, servers) => set((state) => ({ computerServerPicks: { ...state.computerServerPicks, [session]: servers } })),
       turnOnCaudra: async (node, computer, archive) => {
         const running = isUp(computer)
         if (running) {

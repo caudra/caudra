@@ -126,9 +126,21 @@ impl PermissionManager {
         }
     }
 
+    /// Whether the user picked the MCP server `server` for this run, which consents to its calls.
+    pub fn picked(&self, server: &str) -> bool {
+        self.project()
+            .picked_servers
+            .iter()
+            .any(|picked| picked == server)
+    }
+
     /// Whether an approved vouch covers `tool` of the MCP server `server` running under
-    /// `authority`, the tool named alone or with every tool of its server.
+    /// `authority`, the tool named alone or with every tool of its server, or the user picked
+    /// `server` for this run.
     pub fn vouches_mcp_read_only(&self, server: &str, tool: &str, authority: &str) -> bool {
+        if self.picked(server) {
+            return true;
+        }
         self.vouched(vec![
             (
                 ToolKey::McpTool {
