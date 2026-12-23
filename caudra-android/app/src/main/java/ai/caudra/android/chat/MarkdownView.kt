@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
@@ -87,6 +88,8 @@ private val CELL_PADDING_X = 12.dp
 private val CELL_PADDING_Y = 6.dp
 private val MIN_CELL_WIDTH = 48.dp
 private val MAX_CELL_WIDTH = 280.dp
+
+internal val LocalPrivateChat = staticCompositionLocalOf { false }
 
 private class Ink(
     val privateChat: Boolean,
@@ -147,7 +150,7 @@ internal fun previewText(spans: List<Span>): AnnotatedString {
 }
 
 @Composable
-internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: Boolean = false, streaming: Boolean = false, start: StreamStart? = null) {
+internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: Boolean = LocalPrivateChat.current, streaming: Boolean = false, start: StreamStart? = null) {
     var pages by rememberSaveable { mutableIntStateOf(1) }
     val needle = LocalFindHighlight.current?.needle
     val showing = if (needle == null) pages else remember(text, pages, needle) { pagesShowing(text, pages, needle) }

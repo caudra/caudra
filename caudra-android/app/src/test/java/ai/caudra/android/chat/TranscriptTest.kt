@@ -43,6 +43,16 @@ class TranscriptTest {
         assertEquals(entries.last().key, findInConversation(entries, "after", null)?.key)
     }
 
+    @Test fun oldInlineToolImagesGiveUpTheirDataAndKeepTheirCaption() {
+        fun image(id: String) = transcript.apply(JSONObject().put("sessionUpdate", "tool_call_update").put("toolCallId", id).put("status", "completed")
+            .put("_meta", JSONObject().put("caudra", JSONObject().put("output", JSONObject().put("Image", JSONObject().put("text", id).put("source",
+                JSONObject().put("type", "base64").put("media_type", "image/png").put("data", "A".repeat(6 * 1024 * 1024))))))))
+        listOf("a", "b", "c").forEach(::image)
+        val shown = transcript.snapshot().map { (it as ToolCall).body as ToolBody.Media }
+        assertEquals(listOf("a", "b", "c"), shown.map { it.caption })
+        assertEquals(listOf(false, true, true), shown.map { it.image != null })
+    }
+
     @Test fun chunksOfOneMessageJoinAndRolesSplit() {
         transcript.apply(chunk("agent_message_chunk", "Hel", "m1"))
         transcript.apply(chunk("agent_thought_chunk", "hmm", "m1"))
