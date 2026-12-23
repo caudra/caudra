@@ -73,6 +73,7 @@ const AUTOPILOT_SHORT_BELOW_WIDTH: u16 = 80;
 /// Replaces the countdown under the pointer: the control has to say what a
 /// click does, and the seconds left stop mattering once you mean to skip them.
 const RETRY_NOW_LABEL: &str = " · retry now";
+const SEND_AGAIN_LABEL: &str = " · send again";
 const FAST_LABEL: &str = " [fast]";
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_SHORT_LABEL: &str = " [!]";
@@ -159,6 +160,7 @@ const CLICK_BROWSE: &str = "Click to browse them";
 const CLICK_CONTEXT: &str = "Click for the breakdown";
 const CLICK_USAGE: &str = "Click for usage and limits";
 const CLICK_RETRY: &str = "Click to retry now";
+const CLICK_SEND_AGAIN: &str = "Click to send the request again. The provider may bill both";
 const CLICK_ASK: &str = "Click to go back to Ask";
 const CLICK_FAST: &str = "Click to turn it off";
 const CLICK_DETAILS: &str = "Click for details";
@@ -331,6 +333,8 @@ pub enum StatusBarHitTarget {
     Usage,
     /// A request without output yet, whose model its tooltip names.
     RequestWait,
+    /// The wait of a request that got slow, whose click sends it once more.
+    SendAgain,
     Retry,
     ChatName,
     Cwd,
@@ -392,6 +396,7 @@ impl StatusBarHitTarget {
             | Self::Model
             | Self::Thinking
             | Self::RequestWait
+            | Self::SendAgain
             | Self::Retry => ChatScope::Any,
             Self::Mode
             | Self::Goal
@@ -2048,7 +2053,7 @@ fn chip_body(
             let retry = ctx.retry_info?;
             format!("{TIP_RETRY}{}: {}", retry.attempt, retry.message)
         }
-        StatusBarHitTarget::RequestWait => {
+        StatusBarHitTarget::RequestWait | StatusBarHitTarget::SendAgain => {
             format!("{TIP_REQUEST_WAIT}{}", ctx.request_wait?.model())
         }
         StatusBarHitTarget::ChatName => ctx.chat_name?.to_owned(),
@@ -2090,6 +2095,7 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Context => CLICK_CONTEXT,
         StatusBarHitTarget::Usage => CLICK_USAGE,
         StatusBarHitTarget::Retry => CLICK_RETRY,
+        StatusBarHitTarget::SendAgain => CLICK_SEND_AGAIN,
         StatusBarHitTarget::Yolo | StatusBarHitTarget::Auto => CLICK_ASK,
         StatusBarHitTarget::Fast => CLICK_FAST,
         StatusBarHitTarget::Decisions | StatusBarHitTarget::ConfigProblems => CLICK_DETAILS,
@@ -2358,7 +2364,7 @@ fn notices<'a>(ctx: &StatusBarContext<'a>, flash: Option<String>, now: Instant) 
     }
     notices.extend(
         ctx.request_wait
-            .and_then(|waiting| request_wait_notice(waiting, now)),
+            .and_then(|waiting| request_wait_notice(ctx, waiting, now)),
     );
     if let Some(flash) = flash {
         notices.push(Notice::new(
@@ -2417,20 +2423,25 @@ fn retry_notice<'a>(ctx: &StatusBarContext<'_>, retry: &'a RetryInfo, now: Insta
     }
 }
 
-/// Where a request without output stands. A cut takes the words and leaves the clock.
-fn request_wait_notice(waiting: &RequestWaiting, now: Instant) -> Option<Notice<'static>> {
-    let style = match waiting.is_slow(now) {
-        true => theme::current().tool_warning,
-        false => theme::current().status_dim,
+/// Where a request without output stands. A cut takes the words and leaves the clock, which says
+/// what a click does under the pointer once the request is slow.
+fn request_wait_notice(
+    ctx: &StatusBarContext<'_>,
+    waiting: &RequestWaiting,
+    now: Instant,
+) -> Option<Notice<'static>> {
+    let (target, style) = match waiting.is_slow(now) {
+        true => (StatusBarHitTarget::SendAgain, theme::current().tool_warning),
+        false => (StatusBarHitTarget::RequestWait, theme::current().status_dim),
+    };
+    let tail = if target == StatusBarHitTarget::SendAgain && ctx.hovered == Some(target) {
+        SEND_AGAIN_LABEL.to_owned()
+    } else {
+        waiting.clock(now)
     };
     Some(Notice {
-        tail: Some(Span::styled(waiting.clock(now), style)),
-        ..Notice::new(
-            Some(StatusBarHitTarget::RequestWait),
-            waiting.words(now)?,
-            style,
-            Give::Cut(StatusBarHitTarget::RequestWait),
-        )
+        tail: Some(Span::styled(tail, style)),
+        ..Notice::new(Some(target), waiting.words(now)?, style, Give::Cut(target))
     })
 }
 
@@ -2865,7 +2876,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::components::request_wait::tests::{WAITING, wait};
+    use crate::components::request_wait::tests::{SLOW_WAITED, SLOW_WAITING, WAITING, wait};
     use crate::repaint::expect::QUIET;
     use crate::{HubPhase, LinkCondition, LinkedHub, NodeLink};
     use caudra_storage::thinking::EFFORT_LEVELS;
@@ -5615,6 +5626,32 @@ mod tests {
             hits.iter()
                 .any(|hit| hit.target == StatusBarHitTarget::RequestWait)
         );
+    }
+
+    #[test_case(None, &[SLOW_WAITING], &[SEND_AGAIN_LABEL] ; "resting")]
+    #[test_case(Some(StatusBarHitTarget::SendAgain), &[SEND_AGAIN_LABEL], &[SLOW_WAITING] ; "hovered")]
+    fn a_slow_request_offers_to_send_it_again(
+        hovered: Option<StatusBarHitTarget>,
+        shown: &[&str],
+        hidden: &[&str],
+    ) {
+        let waiting = RequestWaiting::new(wait(SLOW_WAITED, true), Instant::now());
+        let (text, hits, _) = render_at(Fixture {
+            hovered,
+            request_wait: Some(&waiting),
+            ..Default::default()
+        });
+        assert!(
+            shown.iter().all(|part| text.contains(part.trim())),
+            "{text}"
+        );
+        assert!(
+            !hidden.iter().any(|part| text.contains(part.trim())),
+            "{text}"
+        );
+        assert!(hits.iter().any(|hit| {
+            hit.target == StatusBarHitTarget::SendAgain && hit.target.accepts_click()
+        }));
     }
 
     #[test_case(RETRY_REMAINING ; "short_wait")]

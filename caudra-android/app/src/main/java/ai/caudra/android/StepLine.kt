@@ -4,6 +4,8 @@ import ai.caudra.android.chat.Prefill
 import ai.caudra.android.chat.PrefillBar
 import ai.caudra.android.chat.READING_PROMPT
 import ai.caudra.android.chat.RequestWait
+import ai.caudra.android.chat.WaitActions
+import ai.caudra.android.chat.WaitDetails
 import ai.caudra.android.chat.TodoState
 import ai.caudra.android.chat.previewText
 import ai.caudra.android.chat.waitWords
@@ -59,7 +61,7 @@ private const val MAX_MARKS = 12
 private const val STEP_HEIGHT = 64
 
 @Composable
-internal fun StepLine(progress: TodoProgress, prefill: Prefill? = null, wait: RequestWait? = null) {
+internal fun StepLine(progress: TodoProgress, prefill: Prefill? = null, wait: RequestWait? = null, actions: WaitActions? = null) {
     val current = progress.current ?: return
     val label = previewText(if (current.state == TodoState.Active) current.text else "Next: ${current.text}")
     val count = "${progress.done} of ${progress.total} done"
@@ -83,7 +85,7 @@ internal fun StepLine(progress: TodoProgress, prefill: Prefill? = null, wait: Re
         }
         Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp))
     }
-    if (expanded) Steps(progress, prefill) { expanded = false }
+    if (expanded) Steps(progress, prefill, { close -> if (prefill == null && waiting != null) WaitDetails(waiting, wait?.model, actions, close) }) { expanded = false }
 }
 
 @Composable
@@ -132,7 +134,7 @@ private fun Marks(progress: TodoProgress, modifier: Modifier) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Steps(progress: TodoProgress, prefill: Prefill?, close: () -> Unit) {
+private fun Steps(progress: TodoProgress, prefill: Prefill?, waiting: @Composable (() -> Unit) -> Unit, close: () -> Unit) {
     val position = (progress.focus ?: progress.first) - progress.first
     val state = rememberLazyListState(position)
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -147,6 +149,7 @@ private fun Steps(progress: TodoProgress, prefill: Prefill?, close: () -> Unit) 
             style = MaterialTheme.typography.titleLarge)
         if (prefill != null) Text("$READING_PROMPT: ${prefill.facts.joinToString(" · ")}", Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall)
+        waiting(close)
         if (progress.items.size < progress.total) {
             val last = progress.first + progress.items.size
             val omitted = listOfNotNull(progress.first.takeIf { it > 0 }?.let { "$it earlier" },

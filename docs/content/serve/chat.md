@@ -195,7 +195,7 @@ A side question asks the model about the conversation without adding to it. To a
 
 - The model answers from the conversation so far, with read-only tools, and the answer never joins the conversation.
 - The answer's text, reasoning, and tool calls stream into the panel of every tab on the session. The panel shows the thread as one conversation, with each question as a prompt and tool calls as cards. Its row menus offer only copy, review, and cite actions.
-- If the provider reports how much of the prompt it has read, the panel shows the same `Processing prompt` bar and read rate as [the status line](#tool-output) until each response starts.
+- If the provider reports how much of the prompt it has read, the panel shows the same `Processing prompt` bar and read rate as [the status line](#while-the-provider-has-not-answered) until each response starts. Otherwise, it says what the request waits for.
 - A question asked in another tab, on another device, or with `/btw` in the TUI that holds the session shows there too, under `Asked from` and who asked it. The TUI shows the questions a browser asks the same way.
 - A follow-up continues the side conversation. Select `New thread` beside Close to start without the earlier questions.
 - While the model answers, `Stop` replaces `Ask` in the message box. You can draft a follow-up, but you need to send it yourself once the answer ends. Stopping the side answer keeps your draft and leaves the main chat running.
@@ -320,7 +320,7 @@ The status line below the message box sums up the session in these parts:
 
 | Part | Shows |
 |---|---|
-| Activity | What the turn is doing and how long it has run, or `Processing prompt` while the provider reads a long prompt, as [Tool output](#tool-output) describes |
+| Activity | What the turn is doing and how long it has run, or [what a request waits for](#while-the-provider-has-not-answered) before its answer starts |
 | [Activity chips](#activity) | Running subagents and shell commands, `Waiting for you`, and hooks |
 | [Todo count](#todo-list) | How many items of the todo list are done |
 | Context and spend | How full the context window is, as a bar and a share, the tokens used out of the window, and what the session spent. Select it for the session's input, output, cache read, and cache write tokens, its cost, and its number of turns |
@@ -433,8 +433,29 @@ Other tool output details:
 - `Review passages` in a row menu lets you select source lines, collect notes across rows, and insert them into the composer as one collapsed paste. See [Review in the web UI](/docs/review/#in-the-web-ui).
 - What the decision engine decided shows as `◆` chips on tool cards, batch rows, and the message or notice that a turn's decision belongs to, as [Decision rows in the transcript](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) describes. Click or tap them for the details.
 - A filtered shell result says how much smaller its output got. Point at or tap that line to see the printed and read sizes in bytes and the filters that ran.
-- While the provider reads a long prompt, the status line shows `Processing prompt` with a bar, the tokens read so far out of the total, and the read rate. The bar marks the share read from cache apart from the rest. Point at the bar or focus it for the exact counts.
 - Guiding or replacing a subagent is not available from timeline controls.
+
+## While the provider has not answered
+
+A slow or overloaded provider can take a while to start its answer. After two seconds without output, the status line says where the request stands and for how long:
+
+| Status line | Meaning |
+|---|---|
+| `Waiting for Anthropic · 6s` | Caudra sent the request, and the provider has not responded |
+| `Anthropic accepted the request · 14s` | The provider responded, but its answer has not started |
+| `Anthropic is slow to respond · 48s` | The wait is longer than usual for this model on this machine. Without earlier requests to compare with, that is 30 seconds |
+| `Provider is overloaded · retrying in 12s` | The request failed, and Caudra tries again when the time runs out |
+| `Processing prompt` with a bar | The provider reports how much of the prompt it has read. The bar marks the share read from cache apart from the rest. Point at the bar or focus it for the exact counts |
+
+Point at the line to see the model. A subagent's card and conversation show the same for its own requests, and so do side questions and incognito chats.
+
+When a request is slow or waits to be retried, these buttons appear above the message box:
+
+- `Send again` stops the slow request and sends it once more. The new request may lose its place in the provider's queue, and the provider may bill both. Caudra never does this on its own.
+- `Retry now` ends the wait after a failed request.
+- `Switch model` opens the model picker. The model you pick takes over the request.
+
+`Send again` works only until the answer starts. Side questions and incognito chats show the status without the buttons.
 
 ## Connection
 

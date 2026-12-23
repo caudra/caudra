@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
 
 import type { RequestWait } from "@/chat/request-wait"
-import { waitText } from "@/status/wait-words"
+import { waitOffer, waitText } from "@/status/wait-words"
 
 const SENT: RequestWait = { kind: "provider", provider: "Anthropic", model: "claude-opus-5-6", accepted: false, sentAt: 0, slowAfterMs: 30_000 }
 const ACCEPTED: RequestWait = { ...SENT, accepted: true }
-const RETRY: RequestWait = { kind: "retry", message: "Anthropic is overloaded", retryAt: 12_000 }
+const RETRY: RequestWait = { kind: "retry", message: "Anthropic is overloaded", delayMs: 12_000, retryAt: 12_000 }
 
 test.each<[string, RequestWait, number, string | null]>([
   ["says nothing at first", SENT, 1_999, null],
@@ -18,4 +18,14 @@ test.each<[string, RequestWait, number, string | null]>([
   ["tries again", RETRY, 12_000, "Anthropic is overloaded · retrying now"],
 ])("a wait %s", (_name, wait, now, text) => {
   expect(waitText(wait, now)).toBe(text)
+})
+
+test.each<[string, RequestWait, number, ReturnType<typeof waitOffer>]>([
+  ["nothing while it is not slow", ACCEPTED, 29_999, null],
+  ["to send a slow request again", ACCEPTED, 30_000, "resend"],
+  ["to end the wait before the next try", RETRY, 0, "retry"],
+  ["nothing once the next try is due", RETRY, 12_000, null],
+  ["nothing about a short wait before the next try", { ...RETRY, delayMs: 2_000, retryAt: 2_000 }, 0, null],
+])("a wait offers %s", (_name, wait, now, offer) => {
+  expect(waitOffer(wait, now)).toBe(offer)
 })

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use caudra_providers::provider::Provider;
@@ -14,6 +15,7 @@ use caudra_providers::{
 use caudra_storage::log::target;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::Value;
+use smol::Timer;
 use tracing::{info, warn};
 
 use super::call_ids::CallIds;
@@ -42,6 +44,7 @@ const UNREPRESENTABLE_RETRY_DELAY: &str = "unrepresentable_delay";
 const OUTCOME_OK: &str = "ok";
 const OUTCOME_ERROR: &str = "error";
 const OUTCOME_CANCELLED: &str = "cancelled";
+const OUTCOME_GIVEN_UP: &str = "given_up";
 
 /// GPT models sometimes emit `functions.<name>`, a Codex training habit.
 /// Stripped here at the provider boundary so no raw name enters the agent;
@@ -329,6 +332,7 @@ fn prefill_ended() -> AgentEvent {
 struct SilentRequest {
     wait: RequestWait,
     sent_at: Instant,
+    answered: Arc<AtomicBool>,
 }
 
 impl SilentRequest {
@@ -349,16 +353,61 @@ impl SilentRequest {
                 slow_after_ms: millis(slow_after),
             },
             sent_at: Instant::now(),
+            answered: Arc::default(),
         }
     }
 
     fn sent(&self) -> Self {
         Self {
             sent_at: Instant::now(),
+            answered: Arc::default(),
             ..self.clone()
         }
     }
 
+    /// Resolves once the user gives up on the request: they send it again, which counts only
+    /// after it got slow, so a second click on a retry cannot repeat the request it started, or
+    /// they pick another model. Never once output came.
+    async fn given_up(&self, retry_now: &Nudge, live: Option<&LiveSwitch>) {
+        loop {
+            let nudged = retry_now.listen();
+            let changed = live.map(LiveSwitch::listen);
+            if self.is_silent() && live.is_some_and(|live| live.pending_model().is_some()) {
+                return;
+            }
+            let resend = futures_lite::future::race(
+                async {
+                    nudged.await;
+                    true
+                },
+                async {
+                    match changed {
+                        Some(changed) => changed.await,
+                        None => std::future::pending().await,
+                    }
+                    false
+                },
+            )
+            .await;
+            if resend && self.is_silent() && self.is_slow() {
+                return;
+            }
+        }
+    }
+
+    fn is_silent(&self) -> bool {
+        !self.answered.load(Ordering::Acquire)
+    }
+
+    fn is_slow(&self) -> bool {
+        millis(self.sent_at.elapsed()) >= self.wait.slow_after_ms
+    }
+
+    fn slow_timer(&self) -> Timer {
+        Timer::at(self.sent_at + Duration::from_millis(self.wait.slow_after_ms))
+    }
+
+    /// Told as the request is sent, once the provider accepts it, and once it got slow.
     fn event(&self) -> AgentEvent {
         AgentEvent::RequestWait {
             wait: Some(Box::new(RequestWait {
@@ -395,7 +444,30 @@ async fn forward_provider_events(
     let mut run_started: Option<Instant> = None;
     let mut pending_inputs: HashMap<String, PendingInput> = HashMap::new();
     let mut aliases = None;
-    while let Ok(mut pe) = prx.recv_async().await {
+    let mut slow = silent.as_ref().map(SilentRequest::slow_timer);
+    loop {
+        let received = futures_lite::future::race(async { Some(prx.recv_async().await) }, async {
+            match slow.as_mut() {
+                Some(timer) => timer.await,
+                None => std::future::pending().await,
+            };
+            None
+        })
+        .await;
+        let mut pe = match received {
+            Some(Ok(event)) => event,
+            Some(Err(_)) => break,
+            None => {
+                slow = None;
+                if !prefilling
+                    && let (Some(silent), Some(tx)) = (&silent, event_tx)
+                    && tx.send(silent.event()).is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
         if matches!(pe, ProviderEvent::ResponseHead) {
             if let Some(silent) = silent.as_mut().filter(|silent| !silent.wait.accepted) {
                 silent.wait.accepted = true;
@@ -452,11 +524,14 @@ async fn forward_provider_events(
             }
         }
         if prefill.is_none()
-            && silent.take().is_some()
-            && let Some(tx) = event_tx
-            && tx.send(AgentEvent::RequestWait { wait: None }).is_err()
+            && let Some(silent) = silent.take()
         {
-            break;
+            silent.answered.store(true, Ordering::Release);
+            if let Some(tx) = event_tx
+                && tx.send(AgentEvent::RequestWait { wait: None }).is_err()
+            {
+                break;
+            }
         }
         if let ProviderEvent::ThinkingDelta { text } = &pe {
             run_started.get_or_insert_with(Instant::now);
@@ -867,7 +942,7 @@ impl StreamRetry {
         let waited = async {
             futures_lite::future::race(
                 async {
-                    smol::Timer::at(deadline).await;
+                    Timer::at(deadline).await;
                 },
                 futures_lite::future::race(
                     async {
@@ -937,7 +1012,7 @@ pub(crate) async fn stream_with_retry(
         Some(event_tx),
         false,
         cancel,
-        retry_now,
+        Some(retry_now),
         opts,
         cache_key,
         speculative,
@@ -958,6 +1033,7 @@ pub(crate) async fn stream_silent_with_retry(
     tools: &Value,
     progress_tx: Option<&EventSender>,
     cancel: &CancelToken,
+    retry_now: Option<&Nudge>,
     opts: RequestOptions,
     cache_key: Option<&CacheKey>,
 ) -> Result<StreamResponse, StreamError> {
@@ -970,7 +1046,7 @@ pub(crate) async fn stream_silent_with_retry(
         progress_tx,
         true,
         cancel,
-        &Nudge::default(),
+        retry_now,
         opts,
         cache_key,
         None,
@@ -992,7 +1068,7 @@ async fn stream_with_retry_inner(
     event_tx: Option<&EventSender>,
     progress_only: bool,
     cancel: &CancelToken,
-    retry_now: &Nudge,
+    retry_now: Option<&Nudge>,
     opts: RequestOptions,
     cache_key: Option<&CacheKey>,
     speculative: Option<&Arc<SpeculativeRuns>>,
@@ -1006,10 +1082,13 @@ async fn stream_with_retry_inner(
     let messages = caudra_providers::adapt_attachments_for_model(model, messages);
     let messages = &*messages;
     retry.first_attempt_at.get_or_insert_with(Instant::now);
-    let request = match event_tx {
+    // Only a request the user can send again says that it waits.
+    let request = match event_tx.and(retry_now) {
         Some(_) => Some(SilentRequest::new(model).await),
         None => None,
     };
+    let unheard = Nudge::default();
+    let retry_now = retry_now.unwrap_or(&unheard);
     loop {
         if let Some(runs) = speculative {
             runs.begin_attempt();
@@ -1025,6 +1104,7 @@ async fn stream_with_retry_inner(
             let event_tx = event_tx.cloned();
             let speculative = speculative.cloned();
             let root = root.clone();
+            let silent = silent.clone();
             async move {
                 forward_provider_events(
                     prx,
@@ -1038,7 +1118,7 @@ async fn stream_with_retry_inner(
                 .await
             }
         });
-        let result = futures_lite::future::race(
+        let answer = futures_lite::future::race(
             provider.stream_message(
                 model,
                 messages,
@@ -1052,7 +1132,14 @@ async fn stream_with_retry_inner(
                 cancel.cancelled().await;
                 Err(AgentError::Cancelled)
             },
-        )
+        );
+        let result = futures_lite::future::race(async { Some(answer.await) }, async {
+            match &silent {
+                Some(silent) => silent.given_up(retry_now, live).await,
+                None => std::future::pending().await,
+            }
+            None
+        })
         .await;
         drop(ptx);
         let ForwardedStream {
@@ -1062,6 +1149,28 @@ async fn stream_with_retry_inner(
             call_ids: streamed_ids,
         } = forwarder.await;
         call_ids = streamed_ids;
+        let Some(result) = result else {
+            info!(
+                target: target::PROVIDER,
+                event = EVENT_REQUEST_FINISHED,
+                provider = %model.provider,
+                model = %model.id,
+                attempt = retry.state.attempts() + 1,
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = OUTCOME_GIVEN_UP,
+                "the user gave up on a request without output"
+            );
+            if let Some(runs) = speculative {
+                runs.abandon_unfinished();
+            }
+            if live.is_some_and(LiveSwitch::is_pending) {
+                return Err(StreamError::SettingsChanged { forwarded });
+            }
+            if forwarded && let Some(event_tx) = event_tx {
+                event_tx.send(AgentEvent::StreamReset)?;
+            }
+            continue;
+        };
         match result {
             Ok(mut r) => {
                 call_ids.rename(&mut r);
@@ -1272,17 +1381,20 @@ fn error_description(error: &AgentError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::agent::live_switch::SettingsChange;
     use crate::agent::tool_dispatch::{ResponseObservations, ToolOutcome};
     use crate::tools::{ToolLive, ToolSource};
     use crate::types::TodoStatus;
     use caudra_providers::Role;
     use caudra_providers::provider::BoxFuture;
-    use caudra_providers::{InvalidToolInput, ModelInfo, invalid_tool_input};
+    use caudra_providers::{InvalidToolInput, ModelInfo, ThinkingConfig, invalid_tool_input};
+    use futures_lite::future::poll_once;
     use serde_json::json;
     use std::collections::VecDeque;
     use std::future::pending;
+    use std::pin::pin;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use test_case::test_case;
 
     use super::*;
@@ -1442,7 +1554,8 @@ mod tests {
         });
     }
 
-    /// Answers a request with what it holds of `script`, oldest first.
+    /// Answers a request with what it holds of its script, oldest first, and leaves any later
+    /// request without output.
     struct ScriptedProvider(Mutex<VecDeque<(Vec<ProviderEvent>, Result<(), AgentError>)>>);
 
     impl Provider for ScriptedProvider {
@@ -1457,7 +1570,10 @@ mod tests {
             _: Option<&'a CacheKey>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
-                let (script, result) = self.0.lock().unwrap().pop_front().unwrap();
+                let next = self.0.lock().unwrap().pop_front();
+                let Some((script, result)) = next else {
+                    return std::future::pending().await;
+                };
                 for event in script {
                     events.send(event).unwrap();
                 }
@@ -1560,6 +1676,124 @@ mod tests {
         assert_eq!(told, expected);
     }
 
+    const AT_ONCE: Duration = Duration::ZERO;
+
+    fn silent_request(slow_after: Duration, answered: bool) -> SilentRequest {
+        SilentRequest {
+            wait: RequestWait {
+                provider: String::new(),
+                model: String::new(),
+                accepted: true,
+                elapsed_ms: 0,
+                slow_after_ms: millis(slow_after),
+            },
+            sent_at: Instant::now(),
+            answered: Arc::new(AtomicBool::new(answered)),
+        }
+    }
+
+    fn other_model() -> SettingsChange {
+        SettingsChange::model(
+            Arc::new(ScriptedProvider(Mutex::default())),
+            Model::from_spec(RETRY_MODEL).unwrap(),
+        )
+    }
+
+    #[test_case(AT_ONCE, false, |nudge, _| nudge.notify() => true ; "sent_again_once_slow")]
+    #[test_case(SLOW_WITHOUT_HISTORY, false, |nudge, _| nudge.notify() => false ; "sent_again_too_soon")]
+    #[test_case(AT_ONCE, true, |nudge, _| nudge.notify() => false ; "sent_again_after_output")]
+    #[test_case(SLOW_WITHOUT_HISTORY, false, |_, live| live.request(other_model()) => true ; "another_model")]
+    #[test_case(SLOW_WITHOUT_HISTORY, true, |_, live| live.request(other_model()) => false ; "another_model_after_output")]
+    #[test_case(AT_ONCE, false, |_, live| live.request(SettingsChange::thinking(ThinkingConfig::Off)) => false ; "another_level")]
+    fn the_user_gives_up_on_a_request(
+        slow_after: Duration,
+        answered: bool,
+        act: fn(&Nudge, &LiveSwitch),
+    ) -> bool {
+        let request = silent_request(slow_after, answered);
+        let (nudge, live) = (Nudge::default(), LiveSwitch::default());
+        smol::block_on(async {
+            let mut given_up = pin!(request.given_up(&nudge, Some(&live)));
+            assert!(poll_once(&mut given_up).await.is_none());
+            act(&nudge, &live);
+            poll_once(&mut given_up).await.is_some()
+        })
+    }
+
+    #[test]
+    fn a_request_is_told_again_once_it_got_slow() {
+        let (events, rx) = flume::unbounded();
+        let sender = EventSender::new(events, 0);
+        let (provider_events, prx) = flume::unbounded();
+        let forwarding = forward_provider_events(
+            prx,
+            Some(&sender),
+            false,
+            None,
+            CallIds::default(),
+            None,
+            Some(silent_request(AT_ONCE, false)),
+        );
+        smol::block_on(futures_lite::future::zip(forwarding, async {
+            let told = rx.recv_async().await.unwrap().event;
+            assert!(matches!(
+                told,
+                AgentEvent::RequestWait { wait: Some(wait) } if wait.elapsed_ms >= wait.slow_after_ms
+            ));
+            drop(provider_events);
+        }));
+        assert!(matches!(
+            rx.drain()
+                .map(|envelope| envelope.event)
+                .collect::<Vec<_>>()[..],
+            [AgentEvent::RequestWait { wait: None }]
+        ));
+    }
+
+    #[test]
+    fn a_model_pick_ends_a_request_without_output() {
+        let (events, rx) = flume::unbounded();
+        let sender = EventSender::new(events, 0);
+        let live = LiveSwitch::default();
+        let (nudge, cancel) = (Nudge::default(), CancelToken::none());
+        let provider = ScriptedProvider(Mutex::default());
+        let model = Model::from_spec(RETRY_MODEL).unwrap();
+        let mut retry = StreamRetry::default();
+        let tools = json!([]);
+        let request = stream_with_retry(
+            &provider,
+            &model,
+            &[],
+            "",
+            &tools,
+            &sender,
+            &cancel,
+            &nudge,
+            RequestOptions::default(),
+            None,
+            None,
+            CallIds::default(),
+            &mut retry,
+            Some(&live),
+            None,
+        );
+        let (result, ()) = smol::block_on(futures_lite::future::zip(request, async {
+            let sent = rx.recv_async().await.unwrap().event;
+            assert!(matches!(sent, AgentEvent::RequestWait { wait: Some(_) }));
+            live.request(other_model());
+        }));
+
+        assert!(matches!(
+            result,
+            Err(StreamError::SettingsChanged { forwarded: false })
+        ));
+        assert!(live.is_pending());
+        assert!(matches!(
+            rx.recv().unwrap().event,
+            AgentEvent::RequestWait { wait: None }
+        ));
+    }
+
     #[test_case(false ; "nudge")]
     #[test_case(true ; "cancellation")]
     fn shared_retry_wait_preserves_hint_and_can_be_interrupted(cancelled: bool) {
@@ -1626,6 +1860,7 @@ mod tests {
             &json!([]),
             None,
             &CancelToken::none(),
+            None,
             RequestOptions::for_purpose(LedgerPurpose::Incognito.storage_name()),
             None,
         ));

@@ -3726,6 +3726,7 @@ impl<'h> Agent<'h> {
             evaluation,
             event_tx: &self.event_tx,
             cancel: &self.cancel,
+            retry_now: &self.retry_now,
         }
         .run()
         .await;
@@ -3767,6 +3768,7 @@ impl<'h> Agent<'h> {
                     evaluation,
                     event_tx: &self.event_tx,
                     cancel: &self.cancel,
+                    retry_now: &self.retry_now,
                 }
                 .run()
                 .await

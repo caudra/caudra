@@ -84,6 +84,7 @@ pub async fn compose(
         &tools,
         None,
         cancel,
+        None,
         RequestOptions::for_purpose(LedgerPurpose::ChangeRequest.storage_name()).clamped(&model),
         None,
     );

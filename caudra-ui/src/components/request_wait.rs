@@ -71,6 +71,8 @@ pub(crate) mod tests {
     pub(crate) const PROVIDER: &str = "Anthropic";
     pub(crate) const MODEL: &str = "claude-opus-5-6";
     pub(crate) const WAITING: &str = "Waiting for Anthropic · 6s";
+    pub(crate) const SLOW_WAITED: Duration = Duration::from_secs(48);
+    pub(crate) const SLOW_WAITING: &str = "Anthropic is slow to respond · 48s";
     const SLOW_AFTER_MS: u64 = 30_000;
 
     pub(crate) fn wait(elapsed: Duration, accepted: bool) -> RequestWait {
@@ -87,7 +89,7 @@ pub(crate) mod tests {
     #[test_case(0, 6, false => Some(WAITING.to_owned()) ; "sent")]
     #[test_case(4, 2, false => Some(WAITING.to_owned()) ; "joined_later")]
     #[test_case(0, 14, true => Some("Anthropic accepted the request · 14s".to_owned()) ; "accepted")]
-    #[test_case(0, 48, true => Some("Anthropic is slow to respond · 48s".to_owned()) ; "slow_after_accepting")]
+    #[test_case(0, 48, true => Some(SLOW_WAITING.to_owned()) ; "slow_after_accepting")]
     #[test_case(0, 74, false => Some("Anthropic is slow to respond · 1m14s".to_owned()) ; "slow_to_accept")]
     fn a_wait_says_where_the_request_stands(
         already: u64,

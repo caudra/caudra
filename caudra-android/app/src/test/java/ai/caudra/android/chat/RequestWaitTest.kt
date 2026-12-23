@@ -35,6 +35,15 @@ class RequestWaitTest {
         assertNull(shown(now))
     }
 
+    @Test fun aSlowOrFailedRequestCanBeSentAgain() {
+        sent()
+        assertNull(transcript.wait?.words(now + 29_999)?.offer)
+        assertEquals(WaitOffer.SendAgain, transcript.wait?.words(now + 30_000)?.offer)
+        hear("""{"type":"retry","attempt":1,"message":"Anthropic is overloaded","delay_ms":12000}""")
+        assertEquals(WaitOffer.RetryNow, transcript.wait?.words(now)?.offer)
+        assertNull(transcript.wait?.words(now + 12_000)?.offer)
+    }
+
     @Test fun outputAndTheServerEndIt() {
         for (kind in listOf("agent_message_chunk", "agent_thought_chunk", "tool_call")) {
             sent()

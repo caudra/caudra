@@ -888,6 +888,10 @@ export function scriptedModel(record: (entry: unknown) => void) {
       if (!body.tools?.length && body.messages.some(message => message.role === "system" && text(message).startsWith("You write the title and description of a change request"))) {
         turn = { text: JSON.stringify(CHANGE_REQUEST_COMPOSED) }
       }
+      // The background learner quotes what it reads, and would take a release meant for the chat.
+      if (turn.silent && body.messages.some(message => text(message).startsWith("You are Caudra's learner"))) {
+        turn = { text: UNSCRIPTED_REPLY }
+      }
       if (body.stream && body.tools?.length && scenario?.prompt === RETRY_PROMPT) {
         const prompt = text(body.messages[promptIndex])
         turn = { text: retried.has(prompt) ? RETRY_NEXT_REPLY : RETRY_FIRST_REPLY }

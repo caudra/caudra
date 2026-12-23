@@ -89,6 +89,7 @@ async fn generate(
         &tools,
         None,
         cancel,
+        None,
         RequestOptions::for_purpose(LedgerPurpose::Title.storage_name()),
         None,
     );

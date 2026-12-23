@@ -19,6 +19,7 @@ import { pastRunOf, taskOfKey } from "@/orchestration/target"
 import { useTaskList } from "@/orchestration/use-task-list"
 import { ActivityTrigger } from "#web/status/activity-chips"
 import { PrefillActivity } from "#web/status/prefill-activity"
+import { WaitActions } from "#web/status/wait-actions"
 import { chatOpenFor, sessionFeatures, sessionWritable, useApp } from "@/store"
 
 import { ChildHeadMenu } from "./child-head-menu"
@@ -96,6 +97,13 @@ function ChildStrip({ subagentId, todos }: { subagentId: string; todos: ReactNod
       </div>
     </div>
   )
+}
+
+/** What the reader can do about the child's request while it waits. */
+function ChildWaitActions({ sessionId, subagentId, taskId, ready }: { sessionId: string; subagentId: string; taskId: string; ready: boolean }) {
+  const prefill = useParent((session) => session?.childPrefill[subagentId])
+  const model = useParent((session) => session?.subagents.find((row) => row.id === subagentId)?.model ?? "")
+  return <WaitActions sessionId={sessionId} taskId={taskId} model={model} prefill={prefill} ready={ready} />
 }
 
 /** Reads the child's earlier pages, one at a time, while none it holds has
@@ -259,6 +267,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions, g
       <TodoPanel id={todoPanel} items={todos} task={label} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}
       <UnreadGuidance sessionId={sessionId} taskId={actionTaskId} />
+      <div className="child-bar"><ChildWaitActions sessionId={sessionId} subagentId={subagentId} taskId={actionTaskId} ready={ready} /></div>
       {(working || todos.length > 0) && <ChildStrip subagentId={subagentId} todos={<TodoChip panel={todoPanel} source={todoSource(sessionId, subagentId)} items={todos} task={label} />} />}
       <Guide sessionId={sessionId} taskId={actionTaskId} reason={block === null ? null : DOCK_REASONS[block]} draft={guidance} />
     </SideView>

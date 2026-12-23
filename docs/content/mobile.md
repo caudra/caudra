@@ -146,7 +146,24 @@ While a provider reads a long prompt, the chat replaces `Working…` with `Readi
 - Tap the line for token counts and an estimate of the time left.
 - In a session with a task list, the bar takes the place of the step dots. Tap the line to see the counts above the steps.
 
-The line stays on `Working…` when the prompt takes less than about a second or the provider does not report progress. llama.cpp reports it. Update the hub and its nodes to see progress in side and incognito chats.
+llama.cpp reports this progress. Update the hub and its nodes to see it in side and incognito chats.
+
+### Slow and failed requests
+
+When a provider reports no progress and sends no answer within two seconds, `Working…` changes to say what the request waits for:
+
+- `Waiting for Anthropic` until the provider responds.
+- `Anthropic accepted the request` until its answer starts.
+- `Anthropic is slow to respond` when the wait is longer than usual for this model.
+- The reason and `retrying in 12s` after a failed request.
+
+The time waited shows beside it. Tap the line for the model and these actions:
+
+- `Send again` stops a slow request and sends it once more. The new request may lose its place in the provider's queue, and the provider may bill both.
+- `Retry now` ends the wait after a failed request.
+- `Switch model` lets another model take over the request.
+
+Side and incognito chats show the status without the actions.
 
 ### Tool output
 

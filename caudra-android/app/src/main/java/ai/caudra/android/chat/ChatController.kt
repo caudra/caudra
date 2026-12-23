@@ -61,6 +61,7 @@ private const val PROMPT_RETRY = "promptRetry"
 private const val SESSION_IN_USE = -32001
 private const val PAGE_TIMEOUT_MS = 30_000L
 private const val CONFIG_TIMEOUT_MS = 30_000L
+private const val STEER_TIMEOUT = "The server didn’t answer. The request may still be waiting."
 internal const val CONFIG_TIMEOUT = "The hub didn't confirm the change. Reconnect to check the session settings."
 private const val CHECK_PERMISSIONS = "Check this session’s permissions before sending."
 private const val HOLDER_TIMEOUT_MS = 2_000L
@@ -291,6 +292,27 @@ internal class ChatController(
                     drain()
                 }
             }
+        }
+    }
+
+    /** Sends the request of [taskId], or of the chat itself, once more, or ends the wait before its next try. */
+    fun sendAgain(taskId: String?) = steer(RETRY_NOW, JSONObject(), taskId)
+
+    /** Moves the running work of [taskId], or of the chat itself, to [model]. */
+    fun switchModel(model: String, taskId: String?) = steer(LIVE_SWITCH, JSONObject().put("model", model), taskId)
+
+    private fun steer(method: String, params: JSONObject, taskId: String?) {
+        val connection = current ?: return
+        params.put("sessionId", sessionId ?: return).putOpt("taskId", taskId)
+        scope.launch {
+            val problem = try {
+                if (withTimeoutOrNull(CONFIG_TIMEOUT_MS) { connection.peer.request(method, params) } == null) STEER_TIMEOUT else null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                reason(failure)
+            }
+            if (connection === current && problem != null) mutableState.update { it.copy(notice = problem) }
         }
     }
 

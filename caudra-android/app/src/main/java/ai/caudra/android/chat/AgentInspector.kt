@@ -294,6 +294,7 @@ private fun AgentConversation(
     val entries = agent.entries
     val newest = entries.lastOrNull()
     val running = agent.state == ChildState.Working
+    val actions = waitActions(state, controller, agent.ref.taskId)
     val start = rememberStreamStart(newest?.key, entries.size, running)
     var nested by remember { mutableStateOf<AgentInspection?>(null) }
     nested?.let { opened -> AgentInspector(opened, children, state, controller) { opened.restore(list, entries); nested = null } }
@@ -305,7 +306,7 @@ private fun AgentConversation(
                 val activity = agent.activity
                 val prefill = lastingPrefill(agent.prefill)
                 val waiting = waitWords(agent.wait) != null
-                if (activity.isNullOrBlank() || agent.stopping || prefill != null || waiting) Working(agent.stopping, prefill, agent.wait)
+                if (activity.isNullOrBlank() || agent.stopping || prefill != null || waiting) Working(agent.stopping, prefill, agent.wait, actions)
                 else Text(activity.replaceFirstChar(Char::uppercase), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }) {
                 agent.error?.let { item("failure") { Text(it, color = MaterialTheme.colorScheme.error) } }

@@ -406,6 +406,7 @@ impl Delegate<'_> {
                 AUTOPILOT_PROMPT,
                 self.event_tx,
                 self.cancel,
+                None,
             )
             .await
             {

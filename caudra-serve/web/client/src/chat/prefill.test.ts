@@ -112,7 +112,7 @@ describe("what a request without output waits for", () => {
   })
 
   test("a failed request waits to be tried again until it is sent", () => {
-    expect(shownWait(after(sent(false), retry))).toEqual({ kind: "retry", message: "overloaded", retryAt: AT + DELAY })
+    expect(shownWait(after(sent(false), retry))).toEqual({ kind: "retry", message: "overloaded", delayMs: DELAY, retryAt: AT + DELAY })
     expect(shownWait(after(retry, sent(false)))).toMatchObject({ kind: "provider" })
   })
 
