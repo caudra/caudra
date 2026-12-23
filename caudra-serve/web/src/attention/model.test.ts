@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { issues, sessionIssues } from "@/attention/issues"
-import type { QuotaRisk } from "@/attention/quota"
+import type { LoginRisk, QuotaRisk } from "@/attention/quota"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { attentionIndex } from "#web/attention/model"
@@ -17,7 +17,7 @@ const blocked = { session: "a", holder: "server", state: { blocked: "permission"
 test("the sidebar counts issues rather than groups, pages, approvals or borrowers", () => {
   const sessions = sessionIssues({ statuses: { a: { ...blocked, subagents: [] }, b: { ...blocked, session: "b", node: remote, subagents: [] } },
     info: null, sessions: {}, known: {}, unseenSessions: {}, inboxSummary: summary })
-  const { groups, marks, total } = attentionIndex(issues(sessions, summary, null, [risk, risk]))
+  const { groups, marks, total } = attentionIndex(issues(sessions, summary, null, [risk, risk], []))
   expect(total).toBe(5)
   expect(groups.map(group => group.label)).toEqual(["2 sessions waiting", "2 messages held", "Anthropic · 8% left"])
   for (const path of ["settings", "manage"]) expect(marks.get(path)?.total).toBe(4)
@@ -28,11 +28,23 @@ test("the sidebar counts issues rather than groups, pages, approvals or borrower
 
 test("as held reviews clear, only quota paths remain until the final reset", () => {
   for (const held of [2, 1, 0]) {
-    const index = attentionIndex(issues([], { ...summary, held, approvals: [] }, null, [risk]))
+    const index = attentionIndex(issues([], { ...summary, held, approvals: [] }, null, [risk], []))
     expect(index.total).toBe(held + 1)
     expect(index.marks.get("manage")?.total).toBe(held + 1)
     expect(index.marks.get("inbox")?.total ?? 0).toBe(held)
     expect(index.marks.get("nodes")?.total).toBe(1)
   }
-  expect(attentionIndex(issues([], null, [], []))).toEqual({ groups: [], marks: new Map(), total: 0 })
+  expect(attentionIndex(issues([], null, [], [], []))).toEqual({ groups: [], marks: new Map(), total: 0 })
+})
+
+test("an ended login needs fixing, one that ends soon is at risk, and both mark the machine's account", () => {
+  const login = (account: string, ended: boolean): LoginRisk => ({ key: account, provider: "anthropic", providerName: "Anthropic", account, node: remote,
+    machineLabel: "Worker", endsAt: ended ? 0 : Date.now() + 2.5 * 24 * 60 * 60_000, ended })
+  const { groups, marks } = attentionIndex(issues([], null, null, [risk], [login("home", false), login("work", true)]))
+  expect(groups.map(({ priority, label }) => [priority, label])).toEqual([
+    ["failure", "Anthropic · Login ended"], ["risk", "Anthropic · 8% left"], ["risk", "Anthropic · Login ends in 2 d"],
+  ])
+  expect(marks.get(`account:${remote}:anthropic:work`)?.label).toBe("Login ended")
+  expect(marks.get(`account:${remote}:anthropic:home`)?.label).toBe("Login ends in 2 d")
+  expect(marks.get(`node:${remote}`)).toMatchObject({ total: 3, priority: "failure", label: "3 · Login ended" })
 })

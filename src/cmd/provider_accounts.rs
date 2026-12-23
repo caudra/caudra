@@ -13,9 +13,9 @@ use caudra_providers::provider_accounts::login_flow::{
     LoginInput, LoginOptions, LoginRequest, begin,
 };
 use caudra_providers::provider_accounts::{
-    LoginCredential, LoginTarget, PoolStatus, ProviderAccountKind, ProviderAccountStatus,
-    ProviderAccountTier, SavedLogin, fetch_provider_account_usage, login_target, pool_status,
-    rename_provider_account, save_login, select_provider_account, sign_out,
+    LoginCredential, LoginEnd, LoginTarget, PoolStatus, ProviderAccountKind, ProviderAccountStatus,
+    ProviderAccountTier, SavedLogin, fetch_provider_account_usage, listed_providers, login_target,
+    pool_status, rename_provider_account, save_login, select_provider_account, sign_out,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
@@ -31,6 +31,7 @@ const PINNED_MARKER: &str = "●";
 const UNPINNED_MARKER: &str = " ";
 const DETAIL_SEPARATOR: &str = " · ";
 const LEND_ONLY: &str = "lend only";
+const LOGIN_SLASH_COMMAND: &str = "/login";
 const MILLIS_PER_MINUTE: u64 = 60_000;
 const MINUTES_PER_HOUR: u64 = 60;
 const FULL_PERCENT: f32 = 100.0;
@@ -55,6 +56,30 @@ pub(super) fn provider_status(slug: &str, display: &str, refresh: bool) -> Resul
         provider_account.kind != ProviderAccountKind::Keyless || provider_account.configured
     });
     Ok(listed.then(|| render_pool(slug, display, &pool, now_millis())))
+}
+
+/// A line for each login that ended or ends soon, for the terminal UI to show
+/// as it starts.
+pub(super) fn login_end_notices() -> Vec<String> {
+    let now_ms = now_millis();
+    listed_providers()
+        .iter()
+        .filter_map(|slug| pool_status(slug, None).ok())
+        .flat_map(|pool| login_ends(&pool, now_ms))
+        .collect()
+}
+
+fn login_ends(pool: &PoolStatus, now_ms: u64) -> Vec<String> {
+    pool.provider_accounts
+        .iter()
+        .filter_map(|provider_account| {
+            let end = provider_account.login_end(now_ms)?;
+            Some(format!(
+                "{} account {}: {end} ({LOGIN_SLASH_COMMAND})",
+                pool.provider, provider_account.name
+            ))
+        })
+        .collect()
 }
 
 /// Asks every subscription of the slug for its quota, so the listing shows
@@ -82,10 +107,10 @@ fn refresh_quotas(slug: &str) -> Result<()> {
 }
 
 fn render_pool(slug: &str, display: &str, pool: &PoolStatus, now_ms: u64) -> String {
-    let signed_in = pool
-        .provider_accounts
-        .iter()
-        .any(|provider_account| provider_account.kind != ProviderAccountKind::SignedOut);
+    let signed_in = pool.provider_accounts.iter().any(|provider_account| {
+        provider_account.kind != ProviderAccountKind::SignedOut
+            && provider_account.login_end(now_ms) != Some(LoginEnd::Ended)
+    });
     let badge = if signed_in {
         STATUS_SIGNED_IN
     } else {
@@ -167,6 +192,13 @@ fn provider_account_detail(
     } = &provider_account.identity;
     details.extend(email.as_ref().or(organization.as_ref()).cloned());
     details.extend(plan.clone());
+    let login_end = provider_account.login_end(now_ms);
+    details.extend(login_end.map(|end| {
+        format!(
+            "{end} (run: caudra auth login {slug} --name {})",
+            provider_account.name
+        )
+    }));
     if provider_account.fallback {
         details.push("fallback".to_owned());
     }
@@ -185,6 +217,7 @@ fn provider_account_detail(
             format_wait(until_ms.saturating_sub(now_ms))
         )),
         None if provider_account.tier == ProviderAccountTier::Spent
+            && login_end != Some(LoginEnd::Ended)
             && provider_account.kind != ProviderAccountKind::SignedOut =>
         {
             details.push("spent".to_owned());
@@ -217,7 +250,10 @@ pub(super) fn use_provider_account(
             .find(|provider_account| provider_account.name == name.as_str())
         {
             None => bail!("{slug} has no account named `{name}`; see caudra auth status"),
-            Some(provider_account) if provider_account.kind == ProviderAccountKind::SignedOut => {
+            Some(provider_account)
+                if provider_account.kind == ProviderAccountKind::SignedOut
+                    || provider_account.login_ended() =>
+            {
                 bail!(
                     "{slug} account `{name}` is signed out; run: caudra auth login {slug} --name {name}"
                 )
@@ -525,6 +561,7 @@ mod tests {
             lend_only: false,
             configured: false,
             identity: AccountIdentity::default(),
+            login_ends_at: None,
             masked_key: None,
             env_var: None,
             windows: Vec::new(),
@@ -646,6 +683,30 @@ mod tests {
         }
     }
 
+    fn login_ending(at: u64) -> ProviderAccountStatus {
+        ProviderAccountStatus {
+            login_ends_at: Some(at),
+            tier: ProviderAccountTier::Healthy,
+            ..provider_account(WORK, ProviderAccountKind::Subscription)
+        }
+    }
+
+    #[test]
+    fn startup_names_only_the_logins_that_need_a_sign_in() {
+        let pool = pool(
+            ProviderAccountSelection::Auto,
+            vec![
+                provider_account(PERSONAL, ProviderAccountKind::Subscription),
+                login_ending(NOW_MS + 5 * HOUR_MS),
+            ],
+        );
+
+        assert_eq!(
+            login_ends(&pool, NOW_MS),
+            ["anthropic account work: sign in again within 5h (/login)"]
+        );
+    }
+
     fn env_key() -> ProviderAccountStatus {
         ProviderAccountStatus {
             env_var: Some(ENV_VAR.into()),
@@ -658,6 +719,9 @@ mod tests {
     #[test_case(blocked_key(), "key sk-…a1b2 · fallback · blocked for 2h01m" ; "a_blocked_key_says_for_how_long")]
     #[test_case(env_key(), "via ANTHROPIC_API_KEY · spent" ; "a_spent_env_key")]
     #[test_case(ProviderAccountStatus { lend_only: true, ..provider_account(WORK, ProviderAccountKind::Subscription) }, "subscription · lend only" ; "a_lend_only_provider_account_says_so")]
+    #[test_case(login_ending(NOW_MS + 50 * HOUR_MS), "subscription · sign in again within 2d (run: caudra auth login anthropic --name work)" ; "a_login_that_ends_soon")]
+    #[test_case(login_ending(NOW_MS), "subscription · login ended (run: caudra auth login anthropic --name work)" ; "a_login_that_ended")]
+    #[test_case(login_ending(NOW_MS + 73 * HOUR_MS), "subscription" ; "a_login_that_ends_later")]
     #[test_case(provider_account(WORK, ProviderAccountKind::SignedOut), "signed out (run: caudra auth login anthropic --name work)" ; "a_signed_out_entry_says_how_to_sign_in")]
     fn each_provider_account_says_where_it_stands(
         provider_account: ProviderAccountStatus,

@@ -70,8 +70,8 @@ export function AttentionProvider({ show, close, review, children }: {
   }, [active, follow])
   const sessions = useApp(useMemo(sessionSelector, []))
   const { listing, error } = useAppsListing(active)
-  const { risks, state: quotaState } = useQuotaRisks(active)
-  const index = useMemo(() => attentionIndex(signedIn ? issues(sessions, inbox, listing, risks) : []), [signedIn, sessions, inbox, listing, risks])
+  const { risks, logins, state: quotaState } = useQuotaRisks(active)
+  const index = useMemo(() => attentionIndex(signedIn ? issues(sessions, inbox, listing, risks, logins) : []), [signedIn, sessions, inbox, listing, risks, logins])
   const states = [inboxState, quotaState]
   const status = !online ? "Offline. Showing last known issues."
     : error || states.includes("unavailable") || states.includes("stale") ? "Some sources are unavailable. This list may be incomplete."
@@ -86,9 +86,10 @@ export function AttentionProvider({ show, close, review, children }: {
     close()
     if (issue.kind === "session") return session(issue.id)
     if (issue.kind === "app") return void router.navigate({ to: "/hub/apps/$name", params: { name: issue.name } })
-    requestQuotaFocus(issue.risk)
-    if (issue.risk.node === null) void router.navigate({ to: "/hub/providers" })
-    else void router.navigate({ to: "/nodes/$node/providers", params: { node: issue.risk.node } })
+    const account = issue.kind === "login" ? issue.login : issue.risk
+    requestQuotaFocus(account)
+    if (account.node === null) void router.navigate({ to: "/hub/providers" })
+    else void router.navigate({ to: "/nodes/$node/providers", params: { node: account.node } })
   }
   return (
     <AttentionContext.Provider value={{ ...index, risks, overview, visit, status, connected: true }}>

@@ -326,7 +326,7 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
   const sessionRows = (rows: ListedSession[]) => rows.map((session) => <SessionItem key={session.id} session={session} />)
   const cards = overview?.cards ?? null
   const attention = useAttention()
-  const hubIssues = attention.groups.filter(group => group.items[0]?.kind === "review" || group.items[0]?.kind === "quota")
+  const hubIssues = attention.groups.filter(({ items: [first] }) => first?.kind === "review" || first?.kind === "quota" || first?.kind === "login")
   const needs = [
     ...(attention.total ? [<Row key="global" title={`See all (${attention.total})`} details={["Across all projects"]} onOpen={() => attention.overview()} testId="home-all-issues" />] : []),
     ...sessionRows(sessions.needs),

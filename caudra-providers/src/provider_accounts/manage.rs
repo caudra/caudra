@@ -1016,13 +1016,15 @@ fn list_saved_provider_accounts(
     Ok(())
 }
 
-/// What a pin may name: a provider account signed in here, or a hub's that its hub
-/// lends now. `/providers` signs in to any other instead.
+/// What a pin may name: a provider account signed in here whose login has not
+/// ended, or a hub's that its hub lends now. `/providers` signs in to any
+/// other instead.
 pub fn pinnable(provider_account: &ProviderAccountStatus) -> bool {
-    !matches!(
-        provider_account.kind,
-        ProviderAccountKind::SignedOut | ProviderAccountKind::HubUnreachable
-    )
+    !provider_account.login_ended()
+        && !matches!(
+            provider_account.kind,
+            ProviderAccountKind::SignedOut | ProviderAccountKind::HubUnreachable
+        )
 }
 
 /// What `providers.toml` can list: its own entries and the credentials
@@ -1104,6 +1106,7 @@ mod tests {
             lend_only: false,
             configured: false,
             identity: AccountIdentity::default(),
+            login_ends_at: None,
             masked_key: None,
             env_var: None,
             windows: Vec::new(),

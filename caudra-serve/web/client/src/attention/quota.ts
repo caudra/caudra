@@ -1,11 +1,11 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
 
-import { quotaRisks, STALE_MS, type QuotaMachine, type QuotaRisk } from "@/attention/quota-model"
+import { loginRisks, quotaRisks, STALE_MS, type LoginRisk, type QuotaMachine, type QuotaRisk } from "@/attention/quota-model"
 import { QUOTA_POLL_MS } from "@/attention/quota-store"
 import { NODE_OFFLINE, providerAccountsSources } from "@/provider-accounts/fleet"
 import { hubName, listedNodes, StoreContext, useApp, type AppState } from "@/store"
 
-export type { QuotaRisk } from "@/attention/quota-model"
+export type { LoginRisk, QuotaRisk } from "@/attention/quota-model"
 
 const JITTER_MS = 5_000
 const MAX_DELAY_MS = 2_147_483_647
@@ -50,7 +50,7 @@ function useQuotaPoll(active: boolean) {
 
 type Coverage = "checking" | "ready" | "stale" | "unavailable"
 
-export function useQuotaRisks(active: boolean): { risks: QuotaRisk[]; state: Coverage } {
+export function useQuotaRisks(active: boolean): { risks: QuotaRisk[]; logins: LoginRisk[]; state: Coverage } {
   useQuotaPoll(active)
   const connection = useApp(state => state.connection)
   const hubId = useApp(state => state.info?.node_id)
@@ -77,7 +77,7 @@ export function useQuotaRisks(active: boolean): { risks: QuotaRisk[]; state: Cov
     const risks = quotaRisks(machines, hub?.value?.provider_accounts, label, !running || !!hub?.failures, now, hubId)
     const state: Coverage = checking && running ? "checking" : !hub?.value && !machines.length ? "unavailable"
       : incomplete || risks.some(risk => risk.stale) ? "stale" : "ready"
-    return { risks, state }
+    return { risks, logins: loginRisks(machines, now), state }
   }, [hub, nodes, listing, label, hubId, failed, running, tick])
   useEffect(() => {
     if (!running) return

@@ -1,5 +1,6 @@
 import type { Issue, Priority, ReviewKind } from "@/attention/issues"
 import type { QuotaRisk } from "@/attention/quota"
+import { loginEndText } from "@/provider-accounts/usage"
 import { FLEET, HUB, WORKSPACE, type FLEET_PAGES } from "#web/fleet/navigation"
 
 export const PRIORITIES: Priority[] = ["waiting", "failure", "risk"]
@@ -15,24 +16,28 @@ export type Summary = { total: number; priority: Priority; label: string }
 export type Group = Summary & { id: string; items: Issue[] }
 export const countText = (n: number) => n > 99 ? "99+" : String(n)
 export const remaining = (risk: QuotaRisk) => `${risk.left > 0 && risk.left < 1 ? "<1" : Math.floor(risk.left)}% left`
+const quotaText = (risk: QuotaRisk) => `${risk.stale ? "Last known: " : ""}${remaining(risk)}`
+
+function machinePaths(node: string, provider: string, account: string): Destination[] {
+  return [`group:${FLEET}`, "nodes", "provider-accounts", `node:${node}`, `node:${node}:providers`, `pool:${node}:${provider}`, `account:${node}:${provider}:${account}`]
+}
 
 function paths(issue: Issue): Destination[] {
   if (issue.kind === "session" && !issue.inbox) return []
   const paths: Destination[] = ["settings", "manage"]
   if (issue.kind === "app") return [...paths, `group:${WORKSPACE}`, "apps"]
+  if (issue.kind === "login") return [...paths, ...machinePaths(issue.login.node, issue.login.provider, issue.login.account)]
   if (issue.kind !== "quota") return [...paths, `group:${WORKSPACE}`, "inbox", "messaging"]
   const { provider, node, account, machines } = issue.risk
   if (node === null) paths.push(`group:${HUB}`, "providers", `pool:hub-page:${provider}`, `account:hub-page:${provider}:${account}`)
-  for (const machine of machines) {
-    paths.push(`group:${FLEET}`, "nodes", "provider-accounts", `node:${machine.node}`, `node:${machine.node}:providers`,
-      `pool:${machine.node}:${provider}`, `account:${machine.node}:${provider}:${machine.account}`)
-  }
+  for (const machine of machines) paths.push(...machinePaths(machine.node, provider, machine.account))
   return paths
 }
 
 function groupId(issue: Issue) {
   switch (issue.kind) {
     case "quota": return `quota:${issue.risk.provider}`
+    case "login": return `login:${issue.login.provider}:${issue.priority}`
     case "review": return issue.review
     default: return `${issue.kind}:${issue.priority}`
   }
@@ -41,7 +46,8 @@ function groupId(issue: Issue) {
 export function groupLabel(issue: Issue, count: number): string {
   const plural = count !== 1
   switch (issue.kind) {
-    case "quota": return `${issue.risk.providerName}${plural ? ` (${count})` : ""} · ${issue.risk.stale ? "Last known: " : ""}${remaining(issue.risk)}`
+    case "quota": return `${issue.risk.providerName}${plural ? ` (${count})` : ""} · ${quotaText(issue.risk)}`
+    case "login": return `${issue.login.providerName}${plural ? ` (${count})` : ""} · ${loginEndText(issue.login)}`
     case "review": return `${count} ${REVIEWS[issue.review][plural ? 1 : 0]}`
     case "session": return `${count} session${plural ? "s" : ""} ${issue.reason === "failed" ? "failed" : "waiting"}`
     case "app": return plural ? `${count} apps need attention` : `${issue.name} needs attention`
@@ -51,8 +57,8 @@ export function groupLabel(issue: Issue, count: number): string {
 function summary(items: Issue[]): Summary {
   const first = items[0]!
   const total = items.reduce((sum, item) => sum + item.count, 0)
-  const quota = items.find(item => item.kind === "quota")
-  const text = quota ? `${quota.risk.stale ? "Last known: " : ""}${remaining(quota.risk)}` : null
+  const account = items.find(item => item.kind === "quota" || item.kind === "login")
+  const text = account && (account.kind === "quota" ? quotaText(account.risk) : loginEndText(account.login))
   const onlyHeld = first.kind === "review" && first.review === "held" && items.length === 1
   const label = text ? (total > 1 ? `${countText(total)} · ${text}` : text) : onlyHeld ? `${countText(total)} held` : countText(total)
   return { total, priority: first.priority, label }

@@ -7,6 +7,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -54,6 +55,10 @@ use crate::types::ProviderUsage;
 /// How often a cold decision re-reads config, stored credentials, and the
 /// selection, so changes another process made reach this one.
 const SNAPSHOT_REFRESH: Duration = Duration::from_secs(5);
+/// How long before a login ends every screen asks for a new sign-in.
+pub const LOGIN_ENDS_SOON: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const MILLIS_PER_HOUR: u64 = 60 * 60 * 1_000;
+const HOURS_PER_DAY: u64 = 24;
 const CONFIG_PROVIDER_ACCOUNT: &str = "config";
 const ENV_PROVIDER_ACCOUNT: &str = "env";
 pub(crate) const KEYLESS_PROVIDER_ACCOUNT: &str = "default";
@@ -1555,6 +1560,9 @@ pub struct ProviderAccountStatus {
     pub lend_only: bool,
     pub configured: bool,
     pub identity: AccountIdentity,
+    /// Epoch milliseconds at which a login saved here stops working, when the
+    /// provider said so or refused to renew it.
+    pub login_ends_at: Option<u64>,
     pub masked_key: Option<String>,
     pub env_var: Option<String>,
     pub windows: Vec<QuotaWindow>,
@@ -1569,12 +1577,56 @@ pub struct ProviderAccountStatus {
     pub tightest_window: Option<WindowKind>,
 }
 
+/// How near a login is to the end only a new sign-in moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginEnd {
+    Soon { left_ms: u64 },
+    Ended,
+}
+
+impl LoginEnd {
+    /// `None` while `ends_at` is more than [`LOGIN_ENDS_SOON`] away.
+    pub fn of(ends_at: u64, now_ms: u64) -> Option<Self> {
+        match ends_at.saturating_sub(now_ms) {
+            0 => Some(Self::Ended),
+            left_ms if u128::from(left_ms) <= LOGIN_ENDS_SOON.as_millis() => {
+                Some(Self::Soon { left_ms })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for LoginEnd {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Soon { left_ms } = self else {
+            return formatter.write_str("login ended");
+        };
+        let hours = left_ms / MILLIS_PER_HOUR;
+        formatter.write_str("sign in again within ")?;
+        match (hours / HOURS_PER_DAY, hours) {
+            (0, 0) => formatter.write_str("the hour"),
+            (0, hours) => write!(formatter, "{hours}h"),
+            (days, _) => write!(formatter, "{days}d"),
+        }
+    }
+}
+
 impl ProviderAccountStatus {
+    pub fn login_end(&self, now_ms: u64) -> Option<LoginEnd> {
+        LoginEnd::of(self.login_ends_at?, now_ms)
+    }
+
+    pub fn login_ended(&self) -> bool {
+        self.login_end(now_millis()) == Some(LoginEnd::Ended)
+    }
+
     /// Whether this process asks the provider for its quota: a subscription
     /// signed in here, which a Copilot token is as much as a login. A hub
     /// reads the provider accounts it lends.
     pub fn reads_own_quota(&self) -> bool {
         self.billing == Billing::Subscription
+            && !self.login_ended()
             && !matches!(
                 self.kind,
                 ProviderAccountKind::HubSubscription
@@ -1646,7 +1698,10 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
             name: slot.name.as_str(),
             billing: slot.billing(),
             fallback: slot.fallback,
-            unusable: state.unusable(slot, model_id),
+            unusable: match login_ends_at(slot) {
+                Some(end) if end <= now_ms => Some(Unusable::SignedOut),
+                _ => state.unusable(slot, model_id),
+            },
             windows: &health.windows,
             blocked_until: health.blocked_until,
         })
@@ -1695,6 +1750,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                     .as_ref()
                     .map(|provider_account| provider_account.identity.clone())
                     .unwrap_or_default(),
+                login_ends_at: login_ends_at(slot),
                 masked_key: slot
                     .provider_account
                     .as_ref()
@@ -1733,6 +1789,13 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
         provider_accounts,
         next,
     })
+}
+
+fn login_ends_at(slot: &ProviderAccountSlot) -> Option<u64> {
+    slot.provider_account
+        .as_ref()?
+        .oauth_tokens()?
+        .login_ends_at()
 }
 
 fn provider_account_kind(slot: &ProviderAccountSlot) -> ProviderAccountKind {

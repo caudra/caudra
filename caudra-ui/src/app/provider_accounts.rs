@@ -565,6 +565,7 @@ mod tests {
             lend_only: false,
             configured: false,
             identity: Default::default(),
+            login_ends_at: None,
             masked_key: None,
             env_var: None,
             windows: Vec::new(),
