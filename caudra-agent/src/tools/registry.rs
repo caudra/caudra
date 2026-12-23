@@ -890,6 +890,18 @@ impl ToolRegistry {
         }
     }
 
+    /// These tools and `added`, which takes the place of one with its name, in a registry of
+    /// their own.
+    pub fn with_tool(&self, added: RegisteredTool) -> Self {
+        let mut tools = Vec::clone(&self.tools.load());
+        tools.retain(|tool| tool.name() != added.name());
+        tools.push(added);
+        Self {
+            tools: ArcSwap::from_pointee(tools),
+            ..Self::new()
+        }
+    }
+
     pub fn authority_snapshot(&self) -> RegistryAuthoritySnapshot<'_> {
         let guard = self
             .authority_gate

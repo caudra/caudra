@@ -1,14 +1,18 @@
 //! One agent turn inside a computer's guest, on the provider and tools the host hands in.
 //!
-//! The turn reaches nothing the host did not name: no model resolution, accounts, plugins, MCP,
-//! memory, hooks, peers, background work or side requests. A conversation that no longer fits is
+//! The turn reaches nothing the host did not name: no model resolution, accounts, plugins,
+//! memory, hooks, peers, background work or side requests, and only the MCP servers the user
+//! picked. A conversation that no longer fits is
 //! summarized by the same model, through the same provider. Every provider failure ends the turn
 //! without a retry, except that a summary too long for the model is asked for again on less. Under
 //! [`Access::ReadOnly`] only calls whose effect only reads run and a permission prompt is denied.
-//! Under [`Access::Ask`] each prompt waits for the owner, and every change prompts.
+//! Under [`Access::Ask`] each prompt waits for the owner, and every change prompts. Picking a
+//! server is the consent to its tools: they run without a prompt whatever the access.
 //! The session row is created or matched to its enrollment before the model is asked. The history
 //! is saved before every model request, which is refused when the save fails, and again before
 //! [`run_turn`] returns.
+
+pub mod servers;
 
 use std::fs;
 use std::iter;
@@ -41,10 +45,12 @@ use crate::agent::{
     SharedHistory, build_system_prompt, environment_block,
 };
 use crate::cancel::{CancelMap, CancelToken};
+use crate::mcp::{McpHandle, McpSession};
 use crate::permissions::{PermissionAnswer, PermissionManager, PermissionRequest};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use crate::session::persist::SessionRecord;
+use crate::tools::native::mcp_code;
 use crate::tools::{
     DescriptionContext, FileReadTracker, PathLocks, SHELL_TOOL_NAME, ToolAudience, ToolFilter,
     ToolRegistry,
@@ -81,7 +87,7 @@ pub enum Start {
     Resume,
 }
 
-/// What a turn's tools may do.
+/// What a turn's own tools may do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
@@ -147,6 +153,13 @@ pub struct Approval {
     pub answer: Answer,
 }
 
+/// Running MCP servers and the names the user picked them by.
+#[derive(Clone)]
+pub struct PickedServers {
+    pub names: Vec<String>,
+    pub handle: McpHandle,
+}
+
 pub struct GuestTurn {
     pub model: Model,
     /// The only provider the turn sends requests to.
@@ -154,6 +167,9 @@ pub struct GuestTurn {
     /// The tools the model may call, as far as `access` lets it.
     pub registry: Arc<ToolRegistry>,
     pub access: Access,
+    /// The MCP servers the user picked, whose tools the model calls through `code`. Without them
+    /// it has no `code`.
+    pub mcp: Option<PickedServers>,
     /// The owner's answers under [`Access::Ask`].
     pub approvals: Receiver<Approval>,
     /// An absolute, canonical directory the turn works in, which a resumed session must match.
@@ -276,6 +292,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         provider,
         registry,
         access,
+        mcp,
         approvals,
         cwd,
         state_dir,
@@ -344,11 +361,22 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         committed,
         record: Arc::clone(&record),
     });
+    let (picked, mcp) = match mcp {
+        Some(PickedServers { names, handle }) => (names, Some(McpSession::new(handle))),
+        None => (Vec::new(), None),
+    };
+    let registry = match &mcp {
+        Some(mcp) => {
+            let _ = cancel.race(mcp.ready()).await;
+            Arc::new(registry.with_tool(mcp_code()))
+        }
+        None => registry,
+    };
     let filter = match access {
         Access::ReadOnly => ToolFilter::All.excluding(ASKS_FIRST).reads_only(),
         Access::Ask => ToolFilter::All,
     };
-    let permissions = Arc::new(PermissionManager::asking_for_changes(cwd.clone()));
+    let permissions = Arc::new(PermissionManager::asking_for_changes(cwd.clone(), &picked));
     let vars = template::env_vars_at(&cwd);
     let tools = registry.definitions(
         &vars,
@@ -416,6 +444,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
             recall_collections: Vec::new(),
         },
     )
+    .with_mcp(mcp)
     .with_cancel(cancel)
     .with_auto_compact(true);
     let mode = match access {
@@ -877,6 +906,7 @@ mod tests {
                 provider: Arc::clone(&script) as Arc<dyn Provider>,
                 registry: Arc::new(ToolRegistry::new()),
                 access: Access::ReadOnly,
+                mcp: None,
                 approvals: flume::bounded(0).1,
                 cwd: self.cwd.clone(),
                 state_dir: self.state_dir.clone(),

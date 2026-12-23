@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::registry::{RegistryError, Tool, ToolEffect, ToolRegistry, ToolSource};
+use super::registry::{RegisteredTool, RegistryError, Tool, ToolEffect, ToolRegistry, ToolSource};
 use super::{DescriptionContext, ToolAudience, ToolFilter};
 use crate::permissions::canonical_json_sha256;
 
@@ -71,6 +71,16 @@ pub fn register_in(registry: &ToolRegistry, project: &Path) -> Result<(), Regist
 /// [`register_in`] with no project, for a registry that only names the tools.
 pub fn register(registry: &ToolRegistry) -> Result<(), RegistryError> {
     registry.register_many_audited(entries(skill::SkillTool::global()))
+}
+
+/// The [`code::McpCodeTool`] a session inside a computer calls its MCP servers with.
+pub(crate) fn mcp_code() -> RegisteredTool {
+    let (tool, source, effect) = entry(code::McpCodeTool, ToolEffect::Orchestrator);
+    RegisteredTool {
+        tool,
+        source,
+        effect,
+    }
 }
 
 fn entries(skill: skill::SkillTool) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {

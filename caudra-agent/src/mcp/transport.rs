@@ -79,6 +79,10 @@ pub trait McpTransport: Send + Sync {
     fn child_pids(&self) -> Vec<u32> {
         Vec::new()
     }
+    /// Whether requests can still reach the server.
+    fn is_alive(&self) -> bool {
+        true
+    }
     /// What the server sends unasked, for a transport that reads any.
     fn inbound(&self) -> Option<&Inbound> {
         None

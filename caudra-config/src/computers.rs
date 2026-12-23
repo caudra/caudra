@@ -69,7 +69,7 @@ pub struct ComputersConfig {
     #[config(
         default = DEFAULT_MEMORY_MIB,
         min = MIN_MEMORY_MIB,
-        desc = "Memory in MiB a new computer gets when its request names none"
+        desc = "Memory in MiB a new computer gets when its request names none and its image recommends no more"
     )]
     pub memory_mib: u32,
     #[config(

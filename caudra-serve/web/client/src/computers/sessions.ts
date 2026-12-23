@@ -92,6 +92,8 @@ export const READ_ONLY = "Read only"
 export const READ_ONLY_DETAIL = "Caudra can read and search files, but not change them or run commands."
 export const ASK_FIRST = "Ask first"
 export const ASK_FIRST_DETAIL = "Caudra asks you here before it changes a file or runs a command."
+export const MCP_SERVERS = "MCP servers"
+export const MCP_SERVERS_DETAIL = "Caudra can use these without asking. They can change files and run programs in the computer, even in a Read only session."
 export const NO_SESSIONS = "No sessions in this computer yet."
 export const KEPT_INSIDE_NOTE = "Sessions kept only inside the computer are not listed."
 export const ANSWERING = "Answering"
@@ -318,6 +320,7 @@ const REFUSED: Record<string, string> = {
   exists: "The computer already has a session with this ID.",
   mismatch: "The session in the computer doesn't match this one, so it can't continue.",
   prompt: "The computer didn't accept the prompt.",
+  servers: "The computer no longer offers an MCP server you picked, so your prompt did not run. Change MCP servers, or start again if the session is new.",
   cancelled: "The turn was stopped before it started.",
   unavailable: "Caudra in the computer couldn't start the turn. Try again.",
 }

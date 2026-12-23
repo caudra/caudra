@@ -56,6 +56,7 @@ private val refused = mapOf(
     "workspace" to "Caudra can't use that folder. It must be inside the workspace, and no part of its path may be a symbolic link.",
     "exists" to "The computer already has a session with this ID.",
     "mismatch" to "The session in the computer doesn't match this one, so it can't continue.",
+    "servers" to "The computer no longer offers an MCP server you picked, so your prompt did not run. Change MCP servers, or start again if the session is new.",
     "prompt" to "The computer didn't accept the prompt.",
     "cancelled" to "The turn was stopped before it started.",
     "unavailable" to "Caudra in the computer couldn't start the turn. Try again.",

@@ -1,4 +1,4 @@
-import type { Computer, ComputerImage, ComputerKind, Fence, Lifecycle, Template, TemplateCatalog, TemplateSystem } from "@/computers/api"
+import type { Computer, ComputerImage, ComputerKind, Fence, Lifecycle, Template, TemplateCatalog, TemplateSize, TemplateSystem } from "@/computers/api"
 import { listed } from "@/computers/size"
 import type { PillTone } from "@/lib/state-tone"
 
@@ -9,7 +9,13 @@ const MINUTES_PER_HOUR = 60
 const SOON_MS = 5 * MINUTE_MS
 /** The sizes a new template starts with: the defaults of `[computers]` in `caudra-config/src/computers.rs`, and a
  * `/home` disk. */
-export const TEMPLATE_DEFAULTS = { cpus: 2, memory_gib: 4, disk_gib: 16, home_gib: 8 } as const
+const DEFAULT_SIZE = { cpus: 2, memory_mib: 4096, disk_gib: 16 } as const
+export const DEFAULT_HOME_GIB = 8
+
+/** The size a computer from an image starts with unless the person types another: at least the memory it recommends. */
+export function startingSize(recommendedMemoryMib = 0): TemplateSize {
+  return { size: { ...DEFAULT_SIZE, memory_mib: Math.max(DEFAULT_SIZE.memory_mib, recommendedMemoryMib) }, home_gib: DEFAULT_HOME_GIB }
+}
 
 export const TEMPLATES = "Templates"
 export const COMPUTERS_TAB = "Computers"

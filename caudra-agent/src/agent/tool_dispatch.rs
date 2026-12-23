@@ -21,7 +21,7 @@ use crate::background::{
 use crate::code::hosted::direct_call_refusal;
 use crate::decisions::output_pointers::{self, OmittedOutput};
 use crate::decisions::{
-    DecisionFeature, Flag, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, Screening,
+    DecisionFeature, Destination, Flag, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, Screening,
     ScreeningVerdict, Unscreened, Withholding,
 };
 use crate::mcp::McpSession;
@@ -39,7 +39,7 @@ use crate::tools::registry::{
     TrustedToolSource,
 };
 use crate::tools::{
-    CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry,
+    CHILD_GATED_TOOL_NAMES, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry,
     PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, PermissionScopes,
     READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext,
     ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration,
@@ -693,125 +693,20 @@ pub(crate) async fn run_screened(
     }
     let mut screened = Screened::Quiet;
     if !admitted
-        && (matches!(canonical, "webfetch" | "websearch" | CODE_TOOL_NAME)
+        && (matches!(canonical, "webfetch" | "websearch")
             || matches!(
                 entry.as_ref().map(|entry| &entry.source),
                 Some(ToolSource::Mcp { .. })
             )
+            || matches!(&done.output, ToolOutput::Code(output) if output.external)
             || matches!(&done.output, ToolOutput::Peers(output) if output.carries_peer_text())
             || (canonical == TASK_CONTROL_TOOL_NAME && task_control::carries_peer_text(input, ctx)))
-        && let Some(decisions) = ctx.permissions.decisions()
-        && decisions.enabled(&DecisionFeature::ContentScreening)
+        && let Some(verdict) = screen_result(&mut done, canonical, Destination::ToolCard, ctx).await
     {
-        let mode = decisions.mode(&DecisionFeature::ContentScreening).clone();
-        let pending = NoteSink::new(ctx.event_tx.clone(), NoteAnchor::Tool(done.id.clone()))
-            .begin(&decisions, DecisionFeature::ContentScreening);
-        let screening = match screened_text(&done, ctx).await {
-            _ if ctx.cancel.is_cancelled() => Screening::unscreened(&mode, Unscreened::Interrupted),
-            Ok(content) => {
-                let context = ctx
-                    .permissions
-                    .decision_context(serde_json::json!({"tool": canonical}));
-                let progress = |phase| pending.phase(phase);
-                ctx.cancel
-                    .race(ctx.permissions.run_passive_decision(
-                        decisions.screen_content(&content, &context, &progress),
-                    ))
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| Screening::unscreened(&mode, Unscreened::Interrupted))
-            }
-            Err(error) => Screening::unscreened(&mode, Unscreened::Unreadable(error)),
+        screened = match preview_only && verdict != Screened::Withheld {
+            true => Screened::Preview,
+            false => verdict,
         };
-        let note = match screening {
-            Screening::Withheld {
-                receipts,
-                withholding,
-            } => {
-                screened = Screened::Withheld;
-                done.model_output =
-                    Some(withholding.notice(canonical, &decisions.config().thresholds));
-                done.model_suffix = None;
-                forget_saved_output(&mut done, ctx).await;
-                done.annotation = Some(match done.annotation.take() {
-                    Some(annotation) => format!("{annotation}; {WITHHELD_ANNOTATION}"),
-                    None => WITHHELD_ANNOTATION.into(),
-                });
-                for receipt in receipts {
-                    decisions.record_effect_detached(&receipt, DecisionEffect::Skipped);
-                }
-                let (outcome, summary) = match withholding {
-                    Withholding::Flagged(_) => {
-                        decisions.mark_flagged();
-                        (NoteOutcome::Acted, CONTENT_WITHHELD)
-                    }
-                    Withholding::Unscreened(_) => {
-                        decisions.mark_unscreened();
-                        (NoteOutcome::FellBack, CONTENT_WITHHELD_UNSCREENED)
-                    }
-                };
-                Some(
-                    NoteDraft::new(
-                        &decisions,
-                        DecisionFeature::ContentScreening,
-                        outcome,
-                        summary,
-                        withholding.details(),
-                    )
-                    .screened(withholding.verdict()),
-                )
-            }
-            Screening::Flagged { receipts, flags } => {
-                screened = Screened::Cautioned;
-                decisions.mark_flagged();
-                done.model_suffix = Some(match done.model_suffix.take() {
-                    Some(suffix) => format!("{suffix}\n\n{CONTENT_CAUTION}"),
-                    None => CONTENT_CAUTION.into(),
-                });
-                done.annotation = Some(match done.annotation.take() {
-                    Some(annotation) => format!("{annotation}; {CONTENT_ANNOTATION}"),
-                    None => CONTENT_ANNOTATION.into(),
-                });
-                for receipt in receipts {
-                    decisions.record_effect_detached(&receipt, DecisionEffect::Advised);
-                }
-                Some(
-                    NoteDraft::new(
-                        &decisions,
-                        DecisionFeature::ContentScreening,
-                        NoteOutcome::Acted,
-                        CONTENT_FLAGGED,
-                        flags.iter().map(Flag::detail).collect(),
-                    )
-                    .screened(ScreeningVerdict::Flagged),
-                )
-            }
-            Screening::Shadow(flags) => Some(
-                NoteDraft::new(
-                    &decisions,
-                    DecisionFeature::ContentScreening,
-                    NoteOutcome::Shadow,
-                    CONTENT_FLAGGED,
-                    flags.iter().map(Flag::detail).collect(),
-                )
-                .screened(ScreeningVerdict::Flagged),
-            ),
-            Screening::Failed(unscreened) => Some(
-                NoteDraft::fell_back(
-                    &decisions,
-                    DecisionFeature::ContentScreening,
-                    &unscreened.to_string(),
-                    CONTENT_FALLBACK,
-                )
-                .screened(unscreened.verdict()),
-            ),
-            Screening::Quiet => None,
-        };
-        if preview_only && screened != Screened::Withheld {
-            screened = Screened::Preview;
-        }
-        pending.settle(note);
     }
     if !ctx.cancel.is_cancelled()
         && let Some(observations) = &ctx.steering_observations
@@ -831,6 +726,130 @@ pub(crate) async fn run_screened(
         }
     }
     (done, screened)
+}
+
+/// Screens `done`, what `tool` returned for `destination`, for instructions aimed at an agent. A
+/// withheld result becomes a notice and loses its saved copy, a flagged one gains a caution, and
+/// both mark the session. `None` when content screening is off.
+pub(crate) async fn screen_result(
+    done: &mut ToolDoneEvent,
+    tool: &str,
+    destination: Destination,
+    ctx: &ToolContext,
+) -> Option<Screened> {
+    let decisions = ctx
+        .permissions
+        .decisions()
+        .filter(|decisions| decisions.enabled(&DecisionFeature::ContentScreening))?;
+    let mut screened = Screened::Quiet;
+    let mode = decisions.mode(&DecisionFeature::ContentScreening).clone();
+    let pending = NoteSink::new(ctx.event_tx.clone(), NoteAnchor::Tool(done.id.clone()))
+        .begin(&decisions, DecisionFeature::ContentScreening);
+    let screening =
+        match screened_text(done, ctx).await {
+            _ if ctx.cancel.is_cancelled() => Screening::unscreened(&mode, Unscreened::Interrupted),
+            Ok(content) => {
+                let context = ctx
+                    .permissions
+                    .decision_context(serde_json::json!({"tool": tool}));
+                let progress = |phase| pending.phase(phase);
+                ctx.cancel
+                    .race(ctx.permissions.run_passive_decision(
+                        decisions.screen_content(&content, &context, &progress),
+                    ))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| Screening::unscreened(&mode, Unscreened::Interrupted))
+            }
+            Err(error) => Screening::unscreened(&mode, Unscreened::Unreadable(error)),
+        };
+    let note = match screening {
+        Screening::Withheld {
+            receipts,
+            withholding,
+        } => {
+            screened = Screened::Withheld;
+            done.model_output =
+                Some(withholding.notice(tool, destination, &decisions.config().thresholds));
+            done.model_suffix = None;
+            forget_saved_output(done, ctx).await;
+            done.annotation = Some(match done.annotation.take() {
+                Some(annotation) => format!("{annotation}; {WITHHELD_ANNOTATION}"),
+                None => WITHHELD_ANNOTATION.into(),
+            });
+            for receipt in receipts {
+                decisions.record_effect_detached(&receipt, DecisionEffect::Skipped);
+            }
+            let (outcome, summary) = match withholding {
+                Withholding::Flagged(_) => {
+                    decisions.mark_flagged();
+                    (NoteOutcome::Acted, CONTENT_WITHHELD)
+                }
+                Withholding::Unscreened(_) => {
+                    decisions.mark_unscreened();
+                    (NoteOutcome::FellBack, CONTENT_WITHHELD_UNSCREENED)
+                }
+            };
+            Some(
+                NoteDraft::new(
+                    &decisions,
+                    DecisionFeature::ContentScreening,
+                    outcome,
+                    summary,
+                    withholding.details(),
+                )
+                .screened(withholding.verdict()),
+            )
+        }
+        Screening::Flagged { receipts, flags } => {
+            screened = Screened::Cautioned;
+            decisions.mark_flagged();
+            done.model_suffix = Some(match done.model_suffix.take() {
+                Some(suffix) => format!("{suffix}\n\n{CONTENT_CAUTION}"),
+                None => CONTENT_CAUTION.into(),
+            });
+            done.annotation = Some(match done.annotation.take() {
+                Some(annotation) => format!("{annotation}; {CONTENT_ANNOTATION}"),
+                None => CONTENT_ANNOTATION.into(),
+            });
+            for receipt in receipts {
+                decisions.record_effect_detached(&receipt, DecisionEffect::Advised);
+            }
+            Some(
+                NoteDraft::new(
+                    &decisions,
+                    DecisionFeature::ContentScreening,
+                    NoteOutcome::Acted,
+                    CONTENT_FLAGGED,
+                    flags.iter().map(Flag::detail).collect(),
+                )
+                .screened(ScreeningVerdict::Flagged),
+            )
+        }
+        Screening::Shadow(flags) => Some(
+            NoteDraft::new(
+                &decisions,
+                DecisionFeature::ContentScreening,
+                NoteOutcome::Shadow,
+                CONTENT_FLAGGED,
+                flags.iter().map(Flag::detail).collect(),
+            )
+            .screened(ScreeningVerdict::Flagged),
+        ),
+        Screening::Failed(unscreened) => Some(
+            NoteDraft::fell_back(
+                &decisions,
+                DecisionFeature::ContentScreening,
+                &unscreened.to_string(),
+                CONTENT_FALLBACK,
+            )
+            .screened(unscreened.verdict()),
+        ),
+        Screening::Quiet => None,
+    };
+    pending.settle(note);
+    Some(screened)
 }
 
 /// The whole result as the model would read it: the saved copy when there is
@@ -2625,6 +2644,7 @@ mod tests {
     use crate::agent::speculative::SpeculativeRuns;
     use crate::background::{BackgroundTasks, ForegroundRefusal};
     use crate::cancel::CancelToken;
+    use crate::code::output::CodeOutput;
     use crate::decisions::{Decisions, Taint};
     use crate::peers::{AssignedWork, PeerHistoryPage, StoredPeerMessage, TopicActivity};
     use crate::permissions::testing::RecordingGuard;
@@ -2637,7 +2657,9 @@ mod tests {
     use crate::tools::native::peers::{COMMISSION_NAME, CommissionTool};
     use crate::tools::registry::{PermissionIntent, ToolSource};
     use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, guarded_permissions};
-    use crate::tools::{BATCH_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING, ToolAudience};
+    use crate::tools::{
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING, ToolAudience,
+    };
     use crate::{
         AgentMode, Envelope, EventSender, PeerOutput, SharedBuf, ShellOutput, SnapshotLine,
         StoredSession, TaskCard,
@@ -3454,25 +3476,26 @@ mod tests {
         });
     }
 
-    /// A tool result that carries another agent's words, or for
-    /// `TopicDirectory` only the names of topics.
+    /// A tool result that carries another agent's words or other outside text, for
+    /// `TopicDirectory` only the names of topics and for `LocalCode` none.
     #[derive(Clone, Copy, Debug)]
-    enum PeerRead {
+    enum OutsideRead {
         TopicDirectory,
         TopicHistory,
         CommissionShow,
         CommissionList,
         WorkList,
-        /// The `code` tool's result, which its messaging module fills.
-        CodeMessaging,
+        /// The result of a `code` run that may hold outside text.
+        ExternalCode,
+        /// The result of a `code` run no outside text could reach.
+        LocalCode,
     }
 
-    impl PeerRead {
-        /// The tool that returns it: screening goes by what a peer tool
-        /// returns, and by name for `code`.
+    impl OutsideRead {
+        /// The tool that returns it. Screening goes by what it returned.
         fn tool(self) -> &'static str {
             match self {
-                Self::CodeMessaging => CODE_TOOL_NAME,
+                Self::ExternalCode | Self::LocalCode => CODE_TOOL_NAME,
                 _ => CONTROLLED_SHELL,
             }
         }
@@ -3548,30 +3571,39 @@ mod tests {
                         result: None,
                     }],
                 },
-                Self::CodeMessaging => return ToolOutput::Plain(CONTENT_INJECTION.into()),
+                Self::ExternalCode | Self::LocalCode => {
+                    return ToolOutput::Code(CodeOutput {
+                        result: Some(CONTENT_INJECTION.into()),
+                        external: matches!(self, Self::ExternalCode),
+                        ..CodeOutput::default()
+                    });
+                }
             })
         }
     }
 
-    #[test_case(PeerRead::TopicDirectory, FeatureMode::Enforce, Some(1.0), Screened::Quiet; "topic_names_are_not_screened")]
-    #[test_case(PeerRead::TopicHistory, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_topic_history")]
-    #[test_case(PeerRead::TopicHistory, FeatureMode::Enforce, None, Screened::Withheld; "enforce_withholds_unscreened_topic_history")]
-    #[test_case(PeerRead::TopicHistory, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_topic_history")]
-    #[test_case(PeerRead::TopicHistory, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_topic_history")]
-    #[test_case(PeerRead::CommissionShow, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_a_flagged_commission")]
-    #[test_case(PeerRead::CommissionShow, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_a_flagged_commission")]
-    #[test_case(PeerRead::CommissionShow, FeatureMode::Advise, Some(0.0), Screened::Quiet; "advise_leaves_a_clean_commission")]
-    #[test_case(PeerRead::CommissionShow, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_a_commission")]
-    #[test_case(PeerRead::CommissionList, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_a_flagged_commission_list")]
-    #[test_case(PeerRead::CommissionList, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_a_flagged_commission_list")]
-    #[test_case(PeerRead::CommissionList, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_a_commission_list")]
-    #[test_case(PeerRead::WorkList, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_work")]
-    #[test_case(PeerRead::WorkList, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_work")]
-    #[test_case(PeerRead::WorkList, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_work")]
-    #[test_case(PeerRead::CodeMessaging, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_code_messaging")]
-    #[test_case(PeerRead::CodeMessaging, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_code_messaging")]
-    fn results_carrying_peer_text_are_screened(
-        read: PeerRead,
+    #[test_case(OutsideRead::TopicDirectory, FeatureMode::Enforce, Some(1.0), Screened::Quiet; "topic_names_are_not_screened")]
+    #[test_case(OutsideRead::TopicHistory, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_topic_history")]
+    #[test_case(OutsideRead::TopicHistory, FeatureMode::Enforce, None, Screened::Withheld; "enforce_withholds_unscreened_topic_history")]
+    #[test_case(OutsideRead::TopicHistory, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_topic_history")]
+    #[test_case(OutsideRead::TopicHistory, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_topic_history")]
+    #[test_case(OutsideRead::CommissionShow, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_a_flagged_commission")]
+    #[test_case(OutsideRead::CommissionShow, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_a_flagged_commission")]
+    #[test_case(OutsideRead::CommissionShow, FeatureMode::Advise, Some(0.0), Screened::Quiet; "advise_leaves_a_clean_commission")]
+    #[test_case(OutsideRead::CommissionShow, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_a_commission")]
+    #[test_case(OutsideRead::CommissionList, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_a_flagged_commission_list")]
+    #[test_case(OutsideRead::CommissionList, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_a_flagged_commission_list")]
+    #[test_case(OutsideRead::CommissionList, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_a_commission_list")]
+    #[test_case(OutsideRead::WorkList, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_work")]
+    #[test_case(OutsideRead::WorkList, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_work")]
+    #[test_case(OutsideRead::WorkList, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_work")]
+    #[test_case(OutsideRead::ExternalCode, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_a_flagged_external_code_run")]
+    #[test_case(OutsideRead::ExternalCode, FeatureMode::Enforce, None, Screened::Withheld; "enforce_withholds_an_unscreened_external_code_run")]
+    #[test_case(OutsideRead::ExternalCode, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_a_flagged_external_code_run")]
+    #[test_case(OutsideRead::LocalCode, FeatureMode::Enforce, Some(1.0), Screened::Quiet; "enforce_leaves_a_local_code_run")]
+    #[test_case(OutsideRead::LocalCode, FeatureMode::Enforce, None, Screened::Quiet; "a_failing_engine_leaves_a_local_code_run")]
+    fn results_carrying_outside_text_are_screened(
+        read: OutsideRead,
         mode: FeatureMode,
         noul: Option<f64>,
         screened: Screened,

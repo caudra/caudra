@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use super::history::{scope, sync_session};
 use super::turn::hub::{Ended, Payer, Turn};
 use super::turn::{MAX_ANSWERING, Open, Refused, TurnStart};
-use super::{ComputerTarget, denied, valid};
+use super::{ComputerTarget, valid, valid_servers};
 use crate::computers::ComputerService;
 use crate::link::registry::computers::ComputerPermit;
 use crate::link::registry::computers::funding::Initiation;
@@ -50,6 +50,9 @@ pub(crate) enum SessionAction {
         retention: Option<Retention>,
         #[serde(default)]
         access: Access,
+        /// The computer's own MCP servers the session may use in this turn.
+        #[serde(default)]
+        servers: Vec<String>,
         prompt: String,
     },
     Continue {
@@ -59,6 +62,9 @@ pub(crate) enum SessionAction {
         account: String,
         #[serde(default)]
         access: Access,
+        /// The computer's own MCP servers the session may use in this turn.
+        #[serde(default)]
+        servers: Vec<String>,
         prompt: String,
     },
     /// The turn once it changed past revision `seen` or ended, with the events past `after`. Once another turn runs
@@ -397,6 +403,7 @@ pub(super) struct Asked {
     pub choice: Choice,
     pub retention: Option<Retention>,
     pub access: Access,
+    pub servers: Vec<String>,
     pub prompt: String,
 }
 
@@ -457,6 +464,7 @@ impl LinkHub {
                 account,
                 retention,
                 access,
+                servers,
                 prompt,
             } => {
                 let key = TurnKey {
@@ -470,6 +478,7 @@ impl LinkHub {
                     choice: Choice::Owner { model, account },
                     retention,
                     access,
+                    servers,
                     prompt,
                 };
                 (target, asked)
@@ -480,6 +489,7 @@ impl LinkHub {
                 model,
                 account,
                 access,
+                servers,
                 prompt,
             } => {
                 let key = TurnKey {
@@ -493,25 +503,13 @@ impl LinkHub {
                     choice: Choice::Owner { model, account },
                     retention: None,
                     access,
+                    servers,
                     prompt,
                 };
                 (target, asked)
             }
         };
-        let permit = self
-            .pairing
-            .registry
-            .connected_computer(
-                self.own_id(),
-                target.host,
-                target.id,
-                target.enrollment,
-                now_ms(),
-            )
-            .ok_or_else(denied)?;
-        if permit.check(now_ms())?.boot != target.boot {
-            return Err(denied().into());
-        }
+        let permit = self.computer_permit(&target)?;
         let turn = asked.key;
         let live = self.start_turn(service, &permit, asked).await?;
         Ok(live.view(turn, 0))
@@ -526,6 +524,7 @@ impl LinkHub {
         if asked.prompt.trim().is_empty()
             || asked.prompt.len() > MAX_PROMPT_BYTES
             || asked.directory.as_deref().is_some_and(|path| !valid(path))
+            || !valid_servers(&asked.servers)
         {
             return Err(SessionRefusal::Invalid);
         }
@@ -613,6 +612,7 @@ impl LinkHub {
             open,
             retention,
             access: asked.access,
+            servers: asked.servers,
             model: route.selected(),
         };
         Ok(Turn {

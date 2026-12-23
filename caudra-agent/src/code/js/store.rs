@@ -22,11 +22,29 @@ pub(super) const MAX_STORE_KEYS: usize = 256;
 /// Bytes of keys and JSON values one conversation's store may hold.
 pub(super) const MAX_STORE_BYTES: usize = 1024 * 1024;
 
-/// Keys and the JSON text of their values. The text is kept as written, so nothing is lost or
-/// reordered between runs.
+/// A stored value's JSON text, kept as written, so nothing is lost or reordered between runs. One
+/// stored before runs told the two apart reads as external.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredValue {
+    /// Stored once text strangers wrote may have reached its run, so it may hold some.
+    External(String),
+    Local {
+        local: String,
+    },
+}
+
+impl StoredValue {
+    fn json(&self) -> &str {
+        match self {
+            Self::External(json) | Self::Local { local: json } => json,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct Store(BTreeMap<String, String>);
+pub(super) struct Store(BTreeMap<String, StoredValue>);
 
 impl Store {
     pub(super) fn parse(text: &str) -> Result<Self, serde_json::Error> {
@@ -40,7 +58,7 @@ impl Store {
     fn bytes(&self) -> usize {
         self.0
             .iter()
-            .map(|(key, value)| key.len() + value.len())
+            .map(|(key, value)| key.len() + value.json().len())
             .sum()
     }
 }
@@ -72,22 +90,28 @@ pub(super) struct Shared {
     pending: Store,
     pub(super) stdout: Capture,
     pub(super) stderr: Capture,
+    /// Whether text strangers wrote may have reached the run. Never unset within a run.
+    pub(super) external: bool,
 }
 
 pub(super) type SharedState = Arc<Mutex<Shared>>;
 
 impl Shared {
-    pub(super) fn new(start: Store) -> SharedState {
+    pub(super) fn new(start: Store, external: bool) -> SharedState {
         Arc::new(Mutex::new(Self {
             pending: start.clone(),
             start,
             stdout: Capture::default(),
             stderr: Capture::default(),
+            external,
         }))
     }
 
-    pub(super) fn load(&self, key: &str) -> Option<&str> {
-        self.pending.0.get(key).map(String::as_str)
+    /// The JSON stored under `key`. An external one makes the run external.
+    pub(super) fn load(&mut self, key: &str) -> Option<&str> {
+        let value = self.pending.0.get(key)?;
+        self.external |= matches!(value, StoredValue::External(_));
+        Some(value.json())
     }
 
     /// Sets `key` to the JSON `value`, or removes it for `None`, within the store's bounds.
@@ -102,7 +126,7 @@ impl Shared {
                 "store() holds at most {MAX_STORE_KEYS} keys; remove one first by storing undefined"
             ));
         }
-        let bytes = self.pending.bytes() - replaced.map_or(0, |old| key.len() + old.len())
+        let bytes = self.pending.bytes() - replaced.map_or(0, |old| key.len() + old.json().len())
             + key.len()
             + value.len();
         if bytes > MAX_STORE_BYTES {
@@ -110,6 +134,10 @@ impl Shared {
                 "store() holds at most {MAX_STORE_BYTES} bytes and \"{key}\" would make it {bytes}; store less"
             ));
         }
+        let value = match self.external {
+            true => StoredValue::External(value),
+            false => StoredValue::Local { local: value },
+        };
         self.pending.0.insert(key.to_owned(), value);
         Ok(())
     }
@@ -222,8 +250,13 @@ mod tests {
     const OTHER_VALUE: &str = "\"other\"";
 
     fn started() -> Shared {
-        let start = Store(BTreeMap::from([(KEY.to_owned(), VALUE.to_owned())]));
-        Arc::into_inner(Shared::new(start))
+        let start = Store(BTreeMap::from([(
+            KEY.to_owned(),
+            StoredValue::Local {
+                local: VALUE.to_owned(),
+            },
+        )]));
+        Arc::into_inner(Shared::new(start, false))
             .unwrap()
             .into_inner()
             .unwrap()
@@ -239,7 +272,7 @@ mod tests {
         assert_eq!(shared.load(KEY), Some(VALUE));
         shared.store(KEY, Some(OTHER_VALUE.to_owned())).unwrap();
         assert_eq!(shared.load(KEY), Some(OTHER_VALUE));
-        assert_eq!(shared.end(returned).0[KEY], expected);
+        assert_eq!(shared.end(returned).0[KEY].json(), expected);
     }
 
     #[test]
@@ -264,12 +297,34 @@ mod tests {
         let large = "x".repeat(MAX_STORE_BYTES);
         let refused = shared.store(KEY, Some(large)).unwrap_err();
         assert!(refused.contains(&MAX_STORE_BYTES.to_string()), "{refused}");
-        assert_eq!(shared.end(true).0[KEY], VALUE);
+        assert_eq!(shared.end(true).0[KEY].json(), VALUE);
+    }
+
+    #[test_case(false ; "local")]
+    #[test_case(true ; "external")]
+    fn a_store_survives_its_json_text_with_what_may_hold_outside_text(external: bool) {
+        let mut shared = started();
+        shared.external = external;
+        shared.store(KEY, Some(OTHER_VALUE.to_owned())).unwrap();
+        let store = shared.end(true);
+        let parsed = Store::parse(&store.to_json()).unwrap();
+        assert_eq!(&parsed, store);
+        let mut next = Arc::into_inner(Shared::new(parsed, false))
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        assert_eq!(next.load(KEY), Some(OTHER_VALUE));
+        assert_eq!(next.external, external);
     }
 
     #[test]
-    fn a_store_survives_its_json_text() {
-        let store = started().end(true).clone();
-        assert_eq!(Store::parse(&store.to_json()).unwrap(), store);
+    fn a_value_an_older_build_stored_reads_as_external() {
+        let older = serde_json::to_string(&BTreeMap::from([(KEY, VALUE)])).unwrap();
+        let mut shared = Arc::into_inner(Shared::new(Store::parse(&older).unwrap(), false))
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        assert_eq!(shared.load(KEY), Some(VALUE));
+        assert!(shared.external);
     }
 }

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+umask 022
+rea=/usr/local/bin/rea
+test -x "$rea" || exit 4
+npm_config_prefix=/usr/local
+npm_config_cache=$(mktemp -d)
+export npm_config_prefix npm_config_cache
+trap 'rm -rf "$npm_config_cache"' EXIT
+trap 'exit 1' TERM
+before=$("$rea" --version || true)
+"$rea" update
+after=$("$rea" --version)
+test "$after" != "$before" || exit 4
