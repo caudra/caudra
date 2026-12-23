@@ -271,7 +271,7 @@ Limits and edge cases:
 **Update all** on a machine's list, or **Update** in the bar that appears once you tick computers, upgrades the system packages of each computer as root. From a shell, run `caudra computer update NAME...` or `caudra computer update --all`.
 
 1. The dialog lists the computers to update and the ones it skips, each with the reason. Check the list and confirm.
-2. Each computer shows its current step and the last line the upgrade printed, then its result. **Cancel update** stops the upgrades that still run. **Close** keeps the update running behind a banner.
+2. Each computer shows its current step and the last line the upgrade printed, then its result. **Show log** opens everything the update printed and follows new lines. **Cancel update** stops the upgrades that still run. **Close** keeps the update running behind a banner.
 3. When a template published a new version, the dialog lists the computers linked to it and which of them run. Tick the ones to restart onto the new version and choose **Restart selected**. Nothing restarts unless you choose it.
 
 How an update treats each computer:
@@ -283,6 +283,7 @@ How an update treats each computer:
 - If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
+- Each machine keeps the log of a computer's latest update, up to 1 MiB. A longer log loses its first lines. A linked machine with an older Caudra shows only the last line.
 - In a computer that [runs sessions](/docs/computers/sessions/#update-caudra-in-a-computer), Caudra itself is updated after the packages and reported on its own. A failed package upgrade does not stop it.
 
 A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.

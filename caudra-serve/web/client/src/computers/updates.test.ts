@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import {
-  isUpdating, jobBanner, planStarts, planSummary, restartable, restartTargets, resultText, runningJob, RUNNING_DRAFT_NOTE, STOPPED_NOTE, targetNotes, type UpdateFollower, type UpdateItem, type UpdateJob,
+  appendLog, EMPTY_LOG, isUpdating, jobBanner, planStarts, planSummary, restartable, restartTargets, resultText, runningJob, RUNNING_DRAFT_NOTE, STOPPED_NOTE, targetNotes, type UpdateFollower, type UpdateItem, type UpdateJob,
   type UpdateResult, type UpdateTarget, UPDATE_PROTOCOL,
 } from "@/computers/updates"
 
@@ -14,7 +14,7 @@ function item(of: UpdateTarget, result: UpdateResult | null, followers: UpdateFo
 }
 
 function job(id: number, finished: boolean, items: UpdateItem[]): UpdateJob {
-  return { protocol: UPDATE_PROTOCOL, job: id, finished, items, skipped: [], nodes: [] }
+  return { protocol: UPDATE_PROTOCOL, job: id, finished, logs: true, items, skipped: [], nodes: [] }
 }
 
 const FOLLOWERS: UpdateFollower[] = [
@@ -109,4 +109,13 @@ test("a computer shows as updating while the running job has no result for it", 
   expect(isUpdating(running, "cmp_other")).toBe(false)
   expect(isUpdating({ ...running, finished: true }, dev.id)).toBe(false)
   expect(isUpdating(null, dev.id)).toBe(false)
+})
+
+test("a log grows by what each read answers, and starts over where its node dropped lines", () => {
+  const first = appendLog(EMPTY_LOG, { from: 0, next: 4, end: 8, text: "one\n" }, 0)
+  const second = appendLog({ ...first, failed: true }, { from: 4, next: 8, end: 8, text: "two\n" }, 4)
+  expect(second).toEqual({ text: "one\ntwo\n", cut: false, failed: false })
+  const trimmed = appendLog(second, { from: 20, next: 26, end: 26, text: "seven\n" }, 8)
+  expect(trimmed).toEqual({ text: "seven\n", cut: true, failed: false })
+  expect(appendLog(trimmed, { from: 26, next: 32, end: 32, text: "eight\n" }, 26)).toEqual({ text: "seven\neight\n", cut: true, failed: false })
 })

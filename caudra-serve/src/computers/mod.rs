@@ -20,6 +20,7 @@ mod templates;
 mod transfer;
 pub(crate) mod transfers;
 mod unavailable;
+mod update_log;
 mod updates;
 mod viewer;
 mod windows;
@@ -2029,6 +2030,12 @@ mod tests {
         assert_eq!(plan["targets"][0]["name"], NAME);
         assert_eq!(plan["targets"][0]["running"], true);
 
+        let backend = rig.server.server.computers().fake_backend().unwrap();
+        let upgrade = CannedExec {
+            stdout: UPGRADE_LINE.as_bytes().to_vec(),
+            ..CannedExec::default()
+        };
+        backend.on_exec(update_command(UPDATE_DIRECT), upgrade);
         let started = update_request(&rig, json!({"action": "start"}));
         assert_eq!(started.status, StatusCode::OK, "{}", started.body);
         let job = &json_of(&started)["job"];
@@ -2038,6 +2045,15 @@ mod tests {
         assert_eq!(ended["items"][0]["target"]["name"], NAME);
         let listed = json_of(&update_request(&rig, json!({"action": "list"})));
         assert_eq!(listed["jobs"][0]["job"], *job);
+        assert_eq!(ended["logs"], true);
+        let log = |after: &Value| {
+            let read =
+                json!({"action": "log", "id": ended["items"][0]["target"]["id"], "after": after});
+            json_of(&update_request(&rig, read))
+        };
+        let whole = log(&json!(0));
+        assert_eq!(whole["text"], format!("{UPGRADE_LINE}\n"));
+        assert_eq!(log(&whole["next"])["text"], "");
         assert_eq!(rig.settled(NAME)["state"], RUNNING);
         let unknown = json!({"action": "status", "job": job.as_u64().unwrap() + 1});
         assert_eq!(update_request(&rig, unknown).status, StatusCode::NOT_FOUND);

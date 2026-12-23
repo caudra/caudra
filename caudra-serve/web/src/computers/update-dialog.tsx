@@ -1,12 +1,14 @@
-import { useEffect, useId, useState, type ReactNode } from "react"
-import { LoaderCircleIcon, RotateCcwIcon } from "lucide-react"
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { ChevronRightIcon, LoaderCircleIcon, RotateCcwIcon } from "lucide-react"
+import { cn } from "cn"
 
 import type { ComputerRefusal } from "@/computers/api"
 import {
-  CANCEL_UPDATE, DISMISS, DONE, HIDE, jobBanner, nodeNote, nodeResultText, NODES, NODES_DETAIL, NOTHING_TO_UPDATE, PHASE_LABELS, planStarts, planSummary, READING_PLAN, RESTART_DETAIL, RESTART_SELECTED, restartable,
-  RESTARTED, restartLabel, restartTargets, resultText, RUNNING, SHOW, startLabel, STOPPED, STOPPED_FOLLOWER, targetNotes, TEMPLATE, UPDATE_DETAIL, updateTitle,
+  CANCEL_UPDATE, DISMISS, DONE, HIDE, HIDE_LOG, jobBanner, LOG_CUT, LOG_EMPTY, LOG_FAILED, logLabel, nodeNote, nodeResultText, NODES, NODES_DETAIL, NOTHING_TO_UPDATE, PHASE_LABELS, planStarts, planSummary, READING_PLAN, RESTART_DETAIL, RESTART_SELECTED, restartable,
+  RESTARTED, restartLabel, restartTargets, resultText, RUNNING, SHOW, SHOW_LOG, startLabel, STOPPED, STOPPED_FOLLOWER, targetNotes, TEMPLATE, UPDATE_DETAIL, updateTitle,
   WAITING, WILL_SKIP, WILL_UPDATE, followersTitle, type RestartResult, type UpdateItem, type UpdateJob, type UpdatePlan, type UpdateSkip,
 } from "@/computers/updates"
+import { useUpdateLog } from "@/headless/use-update-log"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, nodeUpdate, useApp, type NodeUpdate } from "@/store"
 import { Notice } from "#web/components/surfaces/notice"
@@ -18,6 +20,8 @@ import { Label } from "#web/components/ui/label"
 
 const TALL = "pointer-coarse:min-h-11"
 const CANCEL = "Cancel"
+/** How far above its end a log may be scrolled and still follow new lines. */
+const FOLLOW_PX = 24
 const EVERY_COMPUTER: UpdateRequest = { names: null }
 
 /** The computers an update asks for: those named, or every computer when `names` is null. */
@@ -186,7 +190,7 @@ function JobView({ node, update, finish }: { node: NodeId; update: NodeUpdate; f
         {error && <Notice tone="warning" role="alert">{error.error}</Notice>}
         {refusal && <Notice tone="danger" role="alert">{refusal.error}</Notice>}
         <ul className="flex flex-col divide-y" aria-label={WILL_UPDATE}>
-          {job.items.map((item) => <ItemRow key={item.target.id} item={item} />)}
+          {job.items.map((item) => <ItemRow key={`${job.job}:${item.target.id}`} node={node} item={item} logs={job.logs} />)}
         </ul>
         <Nodes nodes={job.nodes} planned={false} />
         <Skipped skipped={job.skipped} />
@@ -206,8 +210,10 @@ function JobView({ node, update, finish }: { node: NodeId; update: NodeUpdate; f
   )
 }
 
-function ItemRow({ item }: { item: UpdateItem }) {
+function ItemRow({ node, item, logs }: { node: NodeId; item: UpdateItem; logs: boolean }) {
   const { target, progress, result } = item
+  const [open, setOpen] = useState(false)
+  const logId = useId()
   const outcome = result && resultText(result)
   return (
     <li className="flex min-w-0 flex-col gap-1 py-2" data-testid="computer-update-item" data-computer={target.name} data-result={result?.result ?? progress?.phase ?? "waiting"}>
@@ -224,13 +230,54 @@ function ItemRow({ item }: { item: UpdateItem }) {
       </span>
       {outcome?.detail && <p className={outcome.tone === "error" ? "text-xs break-words whitespace-pre-wrap text-destructive" : "text-xs text-muted-foreground"}>{outcome.detail}</p>}
       {item.warning && <p className="text-xs break-words text-amber-700 dark:text-amber-400" data-testid="computer-update-warning">{item.warning}</p>}
-      {!result && progress?.line && <p className="truncate font-mono text-xs text-muted-foreground" title={progress.line}>{progress.line}</p>}
+      {!result && !open && progress?.line && <p className="truncate font-mono text-xs text-muted-foreground" title={progress.line}>{progress.line}</p>}
       {item.restarted.map((restart) => (
         <p key={restart.name} className={restart.error ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
           {restart.error ? `${restart.name}: ${restart.error}` : `${RESTARTED}: ${restart.name}`}
         </p>
       ))}
+      {logs && progress && (
+        <div>
+          <Button size="xs" variant="ghost" className={cn("-ml-2", TALL)} aria-expanded={open} aria-controls={logId} onClick={() => setOpen(!open)} data-testid="computer-update-log-toggle">
+            <ChevronRightIcon aria-hidden className={cn("transition-transform motion-reduce:transition-none", open && "rotate-90")} />
+            {open ? HIDE_LOG : SHOW_LOG}
+            <span className="sr-only">{target.name}</span>
+          </Button>
+        </div>
+      )}
+      {open && <UpdateLogView id={logId} node={node} item={item} />}
     </li>
+  )
+}
+
+/** Everything the update of `item` printed. It follows new lines while scrolled to its end. */
+function UpdateLogView({ id, node, item }: { id: string; node: NodeId; item: UpdateItem }) {
+  const { text, cut, failed } = useUpdateLog(node, item.target.id, item.result === null)
+  const box = useRef<HTMLPreElement>(null)
+  const following = useRef(true)
+  useLayoutEffect(() => {
+    if (box.current && following.current) box.current.scrollTop = box.current.scrollHeight
+  }, [text])
+  return (
+    <div id={id} className="flex min-w-0 flex-col gap-1" data-testid="computer-update-log">
+      {cut && <p className="text-xs text-muted-foreground">{LOG_CUT}</p>}
+      {failed && <p role="status" className="text-xs text-muted-foreground">{LOG_FAILED}</p>}
+      {text ? (
+        <pre
+          ref={box}
+          tabIndex={0}
+          role="region"
+          aria-label={logLabel(item.target.name)}
+          onScroll={({ currentTarget: { scrollHeight, scrollTop, clientHeight } }) => {
+            following.current = scrollHeight - scrollTop - clientHeight <= FOLLOW_PX
+          }}
+          className="max-h-64 overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs break-words whitespace-pre-wrap"
+          data-testid="computer-update-log-text"
+        >
+          {text}
+        </pre>
+      ) : !failed && <p className="text-xs text-muted-foreground">{LOG_EMPTY}</p>}
+    </div>
   )
 }
 

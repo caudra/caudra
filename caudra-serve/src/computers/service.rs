@@ -58,6 +58,7 @@ use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::launches::Jobs;
 use super::streams::Streams;
+use super::update_log::UpdateLogs;
 use super::updates::Updates;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
@@ -312,6 +313,7 @@ pub(crate) struct ComputerService {
     codrives: CoDrives,
     pub(super) jobs: Jobs,
     pub(super) updates: Updates,
+    pub(super) update_logs: UpdateLogs,
     pub(crate) hub: OnceLock<Weak<AppState>>,
     names: Mutex<SessionNames>,
 }
@@ -348,6 +350,7 @@ impl ComputerService {
         #[cfg(not(debug_assertions))]
         let desktops = Desktops::rfb();
         Self {
+            update_logs: UpdateLogs::new(state_dir.clone()),
             state_dir,
             config,
             changes,
