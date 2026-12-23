@@ -55,6 +55,8 @@ internal class ComputerControl(
 
     val computer get() = computers.computer(node, id)
     val build get() = builds?.let { readyBuild(it, hubBuilds) }
+    /** Whether the linked machine that holds the computer does not let this hub reach it. */
+    val unreached get() = node != SELF_NODE && buildsRefusal != null && status?.phase != NodePhase.Connected
 
     /** The ID the hub's session calls name the machine by, which for its own computers is the hub's. */
     private val host get() = if (node == SELF_NODE) status?.hub ?: computers.hubId else node

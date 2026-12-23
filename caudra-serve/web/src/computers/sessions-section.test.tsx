@@ -266,8 +266,38 @@ test("the hub's copy stays readable while the computer is stopped, and says what
 })
 
 test("a linked machine that does not forward the computer shows the command that does", async () => {
-  const { actions } = await mount("running", (action) => (action === "archive/list" ? NO_SESSIONS : REFUSED), LINKED)
-  expect(actions()).toContain("remote/status")
+  await mount("running", (action) => (action === "remote/status" ? { state: "disabled" } : action === "archive/list" ? NO_SESSIONS : REFUSED), LINKED)
   expect(testId("computer-node-failed")!.textContent).toContain(REFUSED)
   expect(testId("computer-forward-command")!.textContent).toBe(forwardCommand(HUB, ID))
+  expect(testId("computer-node-turn-on")!.hasAttribute("disabled")).toBe(true)
+})
+
+test("a hub that cannot tell the status of a linked machine's computer shows the command too", async () => {
+  await mount("running", (action) => (action === "archive/list" ? NO_SESSIONS : REFUSED), LINKED)
+  expect(testId("computer-node-failed")!.textContent).toContain(REFUSED)
+  expect(testId("computer-forward-command")!.textContent).toBe(forwardCommand(HUB, ID))
+})
+
+test("a linked machine that forwards only other computers refuses the enrollment, and the command shows below", async () => {
+  const { lifecycle } = await mount("running", (action) => {
+    if (action === "remote/status") return { state: "disabled" }
+    if (action === "builds") return { state: "builds", view: BUILDS }
+    return action === "remote/review" ? REFUSED : NO_SESSIONS
+  }, LINKED)
+  expect(testId("computer-forward-command")).toBeNull()
+  await press("computer-node-turn-on")
+  await settled()
+  expect(lifecycle).toEqual(["stop", "start"])
+  expect(testId("computer-node-refused")!.textContent).toContain(REFUSED)
+  expect(testId("computer-forward-command")!.textContent).toBe(forwardCommand(HUB, ID))
+})
+
+test("a linked machine that no longer forwards a registered computer shows the command and no restart", async () => {
+  await mount("running", (action) => {
+    if (action === "remote/status") return { state: "disconnected", enrollment: 4, archive_sha256: ARCHIVE }
+    return action === "archive/list" ? NO_SESSIONS : REFUSED
+  }, LINKED)
+  expect(testId("computer-forward-command")!.textContent).toBe(forwardCommand(HUB, ID))
+  expect(testId("computer-node")!.textContent).not.toContain("starting")
+  expect(testId("computer-node-restart")).toBeNull()
 })

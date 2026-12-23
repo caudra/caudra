@@ -164,6 +164,31 @@ class ComputersModelTest {
         assertEquals("seen", changes()[1].second.body!!.getJSONObject("request").getJSONObject("review").getString("mark"))
     }
 
+    @Test fun aLinkedMachineThatDoesNotForwardIsUnreached() = runTest {
+        hub.answers["/api/nodes"] = { """[{"id":"$LINKED","kind":"remote","online":true,"revoked_at":null}]""" }
+        hub.answers["/api/n/$LINKED/computers"] = { "[${hub.computer()}]" }
+        hub.answers["builds"] = { throw ServerError(503, """{"error":"not confirmed","reason":"failed"}""") }
+        val model = model()
+        runCurrent()
+        model.open(LINKED, model.listing(LINKED).computers!!.single())
+        runCurrent()
+        val control = model.control!!
+        assertEquals(NodePhase.Disabled, control.status?.phase)
+        assertTrue(control.unreached)
+        hub.answers.remove("builds")
+        control.refresh()
+        runCurrent()
+        assertFalse(control.unreached)
+        assertNotNull(control.build)
+    }
+
+    @Test fun theHubsOwnComputerIsNeverUnreached() = runTest {
+        hub.answers["builds"] = { throw ServerError(503, "") }
+        val control = opened()
+        assertNotNull(control.buildsRefusal)
+        assertFalse(control.unreached)
+    }
+
     @Test fun aHubWithoutComputersSaysSoAndIsNotAskedAgain() = runTest {
         hub.answers["/api/n/self/computers"] = { throw ServerError(404, NO_COMPUTERS_HERE) }
         hub.answers["/api/nodes"] = { throw ServerError(404, "") }
