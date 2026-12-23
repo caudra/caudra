@@ -278,6 +278,17 @@ test("a hub that cannot tell the status of a linked machine's computer shows the
   expect(testId("computer-forward-command")!.textContent).toBe(forwardCommand(HUB, ID))
 })
 
+test("a hub that cannot tell its own build does not blame the linked machine", async () => {
+  await mount("running", (action, body) => {
+    if (action === "remote/status") return { state: "disabled" }
+    if (action === "builds") return body.host === null ? REFUSED : { state: "builds", view: BUILDS }
+    return NO_SESSIONS
+  }, LINKED)
+  expect(testId("computer-builds-failed")!.textContent).toContain(REFUSED)
+  expect(testId("computer-forward-command")).toBeNull()
+  expect(testId("computer-node-turn-on")!.hasAttribute("disabled")).toBe(true)
+})
+
 test("a linked machine that forwards only other computers refuses the enrollment, and the command shows below", async () => {
   const { lifecycle } = await mount("running", (action) => {
     if (action === "remote/status") return { state: "disabled" }

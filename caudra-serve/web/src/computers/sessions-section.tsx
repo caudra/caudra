@@ -152,7 +152,7 @@ function TurnOn({ node, computer, view }: { node: NodeId; computer: Computer; vi
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ComputerRefusal | null>(null)
   const archive = view.builds && readyBuild(view.builds, view.hubBuilds)
-  const unreached = node === SELF_NODE ? null : view.buildsError
+  const { unreached } = view
   const run = async () => {
     if (!archive) return
     setBusy(true)
@@ -190,7 +190,7 @@ function NodeCard({ node, computer, view, status }: { node: NodeId; computer: Co
   const up = isUp(computer)
   const disposable = kindOf(computer) === "disposable"
   const { label, tone, detail } = nodeStateText(status, up, disposable)
-  const unreached = node === SELF_NODE || status.state === "connected" ? null : view.buildsError
+  const unreached = status.state === "connected" ? null : view.unreached
   const outdated = nodeOutdated(status, view.builds)
   const archive = view.builds && readyBuild(view.builds, view.hubBuilds)
   const run = async (call: () => Promise<ComputerRefusal | null>) => {
