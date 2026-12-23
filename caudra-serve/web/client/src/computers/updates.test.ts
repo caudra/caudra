@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import {
-  appendLog, EMPTY_LOG, isUpdating, jobBanner, planStarts, planSummary, restartable, restartTargets, resultText, runningJob, RUNNING_DRAFT_NOTE, STOPPED_NOTE, targetNotes, type UpdateFollower, type UpdateItem, type UpdateJob,
+  appendLog, EMPTY_LOG, isUpdating, jobBanner, MAX_LOG_CHARS, planStarts, planSummary, restartable, restartTargets, resultText, runningJob, RUNNING_DRAFT_NOTE, STOPPED_NOTE, targetNotes, type UpdateFollower, type UpdateItem, type UpdateJob,
   type UpdateResult, type UpdateTarget, UPDATE_PROTOCOL,
 } from "@/computers/updates"
 
@@ -118,4 +118,14 @@ test("a log grows by what each read answers, and starts over where its node drop
   const trimmed = appendLog(second, { from: 20, next: 26, end: 26, text: "seven\n" }, 8)
   expect(trimmed).toEqual({ text: "seven\n", cut: true, failed: false })
   expect(appendLog(trimmed, { from: 26, next: 32, end: 32, text: "eight\n" }, 26)).toEqual({ text: "seven\neight\n", cut: true, failed: false })
+})
+
+test("a page drops the oldest lines of a log that grows past its limit", () => {
+  const line = `${"x".repeat(1023)}\n`
+  const full = { text: line.repeat(MAX_LOG_CHARS / line.length), cut: false, failed: false }
+  const log = appendLog(full, { from: 0, next: 5, end: 5, text: "last\n" }, 0)
+  expect(log.cut).toBe(true)
+  expect(log.text.length).toBeLessThanOrEqual(MAX_LOG_CHARS / 2)
+  expect(log.text.startsWith(line)).toBe(true)
+  expect(log.text.endsWith("\nlast\n")).toBe(true)
 })

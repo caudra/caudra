@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::future::pending;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_link::control::ComputerBinding;
@@ -13,7 +14,7 @@ use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use super::guest::root_script;
 use super::network::FIREWALL;
@@ -33,9 +34,14 @@ pub(super) const ARGV0: &str = "caudra-update";
 pub const CHECK: &str = "check";
 pub const DIRECT: &str = "direct";
 pub(super) const MIRRORS: &str = "mirrors";
+/// Ends the upgrade script that an update cut short left running.
+pub(super) const STOP: &str = "stop";
 pub(super) const UNSUPPORTED_EXIT: i32 = 3;
 pub(super) const UNCHANGED_EXIT: i32 = 4;
-const UPGRADE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much longer than a command may run its output may stay open, as a process it left does.
+const OUTPUT_GRACE: Duration = Duration::from_secs(30);
 const NODE_RECHECK: Duration = Duration::from_secs(1);
 const NODE: &str = "computer node";
 const LOCAL_ENROLLMENT: &str = "Choose a computer enrolled with this machine's hub.";
@@ -43,6 +49,7 @@ const STOPPED: &str = "To stage a node update for the next boot, choose a stoppe
 const NODE_DISKS: &str = "The private node disks aren't available. Stop the computer and start it normally before restarting the node.";
 const MAX_LINE: usize = 4096;
 const KEPT_LINES: usize = 3;
+pub(super) const MAX_WARNINGS: usize = 16;
 /// Starts a line of the update script that is kept beside the result.
 pub(super) const WARNING_PREFIX: &str = "caudra-warning: ";
 const PUBLISH_NOTES: &str = "Package updates";
@@ -53,6 +60,8 @@ pub(super) const FOLLOWER_CHANGED: &str =
     "it started again since you agreed, so it was left as it is";
 const FOLLOWER_STOPPED: &str =
     "it stopped since you agreed; it gets the new version when it next starts";
+pub(super) const NEVER_ENDED: &str =
+    "The package upgrade took too long or left a program running, so it was stopped.";
 const VERSION_CHANGED: &str = "its template no longer uses the version you agreed to";
 pub(super) const UNSUPPORTED: &str =
     "it has none of apt, dnf, apk and pacman, and no upgrade scripts";
@@ -140,7 +149,7 @@ pub struct UpdateProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateReport {
     Progress(UpdateProgress),
-    /// Something the update left undone, whatever its result.
+    /// What the update left undone so far, a line each, whatever its result.
     Warning(String),
     Finished(UpdateResult),
 }
@@ -800,18 +809,31 @@ impl Computers {
         } else {
             DIRECT
         };
+        let warnings = Mutex::new(Vec::new());
         let lines = |line: String| {
-            report(match line.strip_prefix(WARNING_PREFIX) {
-                Some(warning) => UpdateReport::Warning(warning.to_owned()),
-                None => UpdateReport::Progress(UpdateProgress {
-                    phase: UpdatePhase::Upgrading,
-                    line: Some(line),
-                }),
-            });
+            let warning = line.strip_prefix(WARNING_PREFIX).map(str::to_owned);
+            report(UpdateReport::Progress(UpdateProgress {
+                phase: UpdatePhase::Upgrading,
+                line: Some(warning.clone().unwrap_or(line)),
+            }));
+            let mut warnings = warnings.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(warning) = warning
+                && warnings.len() < MAX_WARNINGS
+            {
+                warnings.push(warning);
+                report(UpdateReport::Warning(warnings.join("\n")));
+            }
         };
         let run = self.run_update(target, boot, access, cancel, &lines).await;
         if let Some(revision) = mirror_revision {
             self.restore_firewall(target.id, boot, revision).await?;
+        }
+        if run.is_err()
+            && let Err(error) = self
+                .run_update(target, boot, STOP, &Cancel::never(), &|_| {})
+                .await
+        {
+            tracing::warn!(computer = %target.id, %error, "could not end what an update left running");
         }
         let run = run?;
         match run.code {
@@ -830,25 +852,36 @@ impl Computers {
         report: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Output, RegistryError> {
         let mut spec = root_script(SCRIPT, &[ARGV0, mode]);
-        spec.timeout = Some(UPGRADE_TIMEOUT);
+        let limit = match mode {
+            CHECK | STOP => STEP_TIMEOUT,
+            _ => UPGRADE_TIMEOUT,
+        };
+        spec.timeout = Some(limit);
         let mut run = self
             .exec_root(&target.name, &target.id, boot, &spec)
             .await?;
         let mut output = Output::default();
-        let drained = until_cancelled(cancel, async {
-            while let Some(event) = run.next().await? {
-                match event {
-                    ExecEvent::Stdout(chunk) | ExecEvent::Stderr(chunk) => {
-                        output.push(&chunk, report);
+        let drained = until_cancelled(
+            cancel,
+            timeout(limit + OUTPUT_GRACE, async {
+                while let Some(event) = run.next().await? {
+                    match event {
+                        ExecEvent::Stdout(chunk) | ExecEvent::Stderr(chunk) => {
+                            output.push(&chunk, report);
+                        }
+                        ExecEvent::Exited(code) => output.code = Some(code),
                     }
-                    ExecEvent::Exited(code) => output.code = Some(code),
                 }
-            }
-            Ok::<_, BackendError>(())
-        })
+                Ok::<_, BackendError>(())
+            }),
+        )
         .await;
         match drained {
-            Some(drained) => drained.map_err(gone(&target.name))?,
+            Some(Ok(drained)) => drained.map_err(gone(&target.name))?,
+            Some(Err(_)) => {
+                run.kill().await.map_err(gone(&target.name))?;
+                return Err(RegistryError::Invalid(NEVER_ENDED.to_owned()));
+            }
             None => {
                 run.kill().await.map_err(gone(&target.name))?;
                 return Err(RegistryError::Cancelled(target.name.clone()));

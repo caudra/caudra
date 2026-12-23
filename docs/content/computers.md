@@ -63,7 +63,7 @@ An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memo
 
 ### Memory an image recommends
 
-An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` recommends 2 GiB, because Chromium may fail to open pages with less, showing error code 11. `desktop-kali` recommends 8 GiB, so REA has room to analyze programs in Ghidra.
+An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` recommends 2 GiB, because Chromium may fail to open pages with less, showing error code 11. `desktop-kali` recommends 8 GiB, so REA has room to analyze programs in Ghidra. Caudra reads the label of your own image once it is downloaded, so the first computer from it gets the default.
 
 When you choose no size, a new computer gets the recommended memory or your `[computers]` default, whichever is larger. `New template` and `Start disposable` fill in the recommended size when it is over 4 GiB. Existing computers keep their size. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
 
@@ -279,11 +279,11 @@ How an update treats each computer:
 - A stopped computer starts for its update and stops again afterwards. A running computer keeps running. Caudra updates as many computers at once as `max_running` in [`[computers]`](/docs/configuration/#computers) leaves room for.
 - Caudra runs the upgrade from the machine as root, so it works while [administrator access](#administrator-access) is restricted. The computer's user still cannot become root.
 - Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. Then it runs the computer's [upgrade scripts](#update-tools-with-scripts). It skips a computer that has neither. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
-- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips other systems behind these firewalls.
+- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips systems with other package mirrors behind these firewalls.
 - If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
-- Each machine keeps the log of a computer's latest update, up to 1 MiB. A longer log loses its first lines. A linked machine with an older Caudra shows only the last line.
+- Each machine keeps the log of the latest update that the page or the agent started on a computer, up to 1 MiB. `caudra computer update` keeps no log. A longer log loses its first lines. A linked machine with an older Caudra shows only the last line.
 - In a computer that [runs sessions](/docs/computers/sessions/#update-caudra-in-a-computer), Caudra itself is updated after the packages and reported on its own. A failed package upgrade does not stop it.
 
 A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.
@@ -313,8 +313,8 @@ The exit code tells Caudra what happened:
 | Any other | The update shows a warning and keeps every other change |
 
 - Make the script executable. Only root may own and change it, its directory, `/etc/caudra`, and `/etc`. Caudra warns about a script that breaks this rule and does not run it.
-- Each script may take 10 minutes.
-- Behind an `Offline` or `Restricted` [firewall](#change-a-firewall), scripts reach only the hosts in the image's label `ai.caudra.computer.update-hosts`, such as `ai.caudra.computer.update-hosts="registry.npmjs.org"`. Caudra opens TCP port 443 to them during the update. A script cannot add hosts, because malware in the computer could then add its own.
+- Each script may take 10 minutes, and the whole update 2 hours. A program a script leaves running is stopped when the script ends.
+- Behind an `Offline` or `Restricted` [firewall](#change-a-firewall), scripts also need the hosts they download from. Name them in the image's label `ai.caudra.computer.update-hosts`, such as `ai.caudra.computer.update-hosts="registry.npmjs.org"`. During the update, Caudra opens TCP port 443 to them for the whole computer. A script cannot add hosts, because malware in the computer could then add its own.
 - The label takes up to 16 full host names, separated by spaces. Caudra ignores a label with an address or a wildcard.
 
 When the ticked computers are on several machines, **Update** updates them together. The dialog groups the plan by machine, lists the linked computers on every machine that could restart onto the new versions, and names any machine it could not reach.

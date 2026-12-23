@@ -5,13 +5,19 @@ parts=${CAUDRA_UPDATE_PARTS:-/run/caudra-update}
 owner=${CAUDRA_UPDATE_OWNER:-0}
 scripts=$etc/caudra/upgrade.d
 script_minutes=10
+running=$parts.script
+if test "$mode" = stop; then
+    test ! -f "$running" || kill -KILL "-$(cat "$running")" 2>/dev/null || true
+    rm -f "$running"
+    exit 0
+fi
 ID=
 ID_LIKE=
 test ! -f "$etc/os-release" || . "$etc/os-release"
 manager=
 for id in $ID $ID_LIKE; do
     case $id in
-        debian | ubuntu) manager=apt ;;
+        debian | ubuntu) manager=apt-get ;;
         fedora | rhel | centos) manager=dnf ;;
         alpine) manager=apk ;;
         arch) manager=pacman ;;
@@ -19,6 +25,7 @@ for id in $ID $ID_LIKE; do
     esac
     break
 done
+command -v "$manager" >/dev/null || manager=
 if test -z "$manager"; then
     ID=
     test -n "$(ls "$scripts" 2>/dev/null)" || exit 3
@@ -30,7 +37,7 @@ fi
 
 packages() {
     case $manager in
-        apt) dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' ;;
+        apt-get) dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' ;;
         dnf) rpm -qa ;;
         apk) apk info -v ;;
         pacman) pacman -Q ;;
@@ -62,11 +69,16 @@ run_scripts() {
         echo "Running the upgrade script $name"
         code=0
         HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            timeout -k 10 "$((script_minutes * 60))" "$script" </dev/null || code=$?
+            timeout -k 10 "$((script_minutes * 60))" "$script" </dev/null &
+        group=$!
+        echo "$group" >"$running"
+        wait "$group" || code=$?
+        kill -KILL "-$group" 2>/dev/null || true
+        rm -f "$running"
         case $code in
             0) changed=1 ;;
             4) ;;
-            124 | 137) warn "The upgrade script $name was stopped after $script_minutes minutes." ;;
+            124 | 137 | 143) warn "The upgrade script $name was stopped after $script_minutes minutes." ;;
             *) warn "The upgrade script $name failed (exit code $code)." ;;
         esac
     done
@@ -74,7 +86,7 @@ run_scripts() {
 
 before=$(packages)
 case $manager in
-    apt)
+    apt-get)
         export DEBIAN_FRONTEND=noninteractive
         sources=
         if test "$mode" = mirrors && test "$ID" = kali; then

@@ -229,7 +229,7 @@ function ItemRow({ node, item, logs }: { node: NodeId; item: UpdateItem; logs: b
         )}
       </span>
       {outcome?.detail && <p className={outcome.tone === "error" ? "text-xs break-words whitespace-pre-wrap text-destructive" : "text-xs text-muted-foreground"}>{outcome.detail}</p>}
-      {item.warning && <p className="text-xs break-words text-amber-700 dark:text-amber-400" data-testid="computer-update-warning">{item.warning}</p>}
+      {item.warning && <p className="text-xs break-words whitespace-pre-line text-amber-700 dark:text-amber-400" data-testid="computer-update-warning">{item.warning}</p>}
       {!result && !open && progress?.line && <p className="truncate font-mono text-xs text-muted-foreground" title={progress.line}>{progress.line}</p>}
       {item.restarted.map((restart) => (
         <p key={restart.name} className={restart.error ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>

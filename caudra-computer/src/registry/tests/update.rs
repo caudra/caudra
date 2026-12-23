@@ -10,7 +10,7 @@ use caudra_storage::computers::{
 };
 use caudra_storage::id::NodeId;
 use test_case::test_case;
-use tokio::time::timeout;
+use tokio::time::{pause, timeout};
 
 use super::{
     CAPACITY_LOCK, FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked,
@@ -22,8 +22,9 @@ use crate::fake::{CannedExec, FakeBackend};
 use crate::firewall::{Policy, update_access};
 use crate::microsandbox::node::NodeTransport;
 use crate::registry::update::{
-    CHECK, DIRECT, FOLLOWER_CHANGED, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY,
-    UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT, WARNING_PREFIX, update_command,
+    CHECK, DIRECT, FOLLOWER_CHANGED, MAX_WARNINGS, MIRRORS, MIRRORS_BLOCKED, NEVER_ENDED,
+    NO_NETWORK, STOP, TEMPORARY, UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT, WARNING_PREFIX,
+    update_command,
 };
 use crate::registry::{
     Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, LinkedRequest, NodeBuild,
@@ -828,9 +829,10 @@ fn an_update_reaches_the_hosts_its_image_names(
 
 #[test_case(0, UpdateResult::Updated; "changed")]
 #[test_case(UNCHANGED_EXIT, UpdateResult::UpToDate; "unchanged")]
-fn a_warning_is_reported_beside_the_result(code: i32, expected: UpdateResult) {
+fn warnings_are_kept_beside_the_result_up_to_a_limit(code: i32, expected: UpdateResult) {
     let fixture = Fixture::new();
-    let output = format!("{PROGRESS_LINE}\n{WARNING_PREFIX}{SCRIPT_FAILED}\n");
+    let warning = format!("{WARNING_PREFIX}{SCRIPT_FAILED}\n");
+    let output = format!("{warning}{PROGRESS_LINE}\n{}", warning.repeat(MAX_WARNINGS));
     answer(&fixture, CHECK, UBUNTU, 0);
     answer(&fixture, DIRECT, output.as_bytes(), code);
     block_on(async {
@@ -853,7 +855,9 @@ fn a_warning_is_reported_beside_the_result(code: i32, expected: UpdateResult) {
             .update_all(&plan.targets, &report, &Cancel::never())
             .await;
         assert_eq!(results, [expected]);
-        assert_eq!(warnings.into_inner().unwrap(), [SCRIPT_FAILED]);
+        let warnings = warnings.into_inner().unwrap();
+        assert_eq!(warnings.len(), MAX_WARNINGS);
+        assert_eq!(warnings[1], [SCRIPT_FAILED; 2].join("\n"));
     });
 }
 
@@ -1138,5 +1142,55 @@ fn a_cancelled_upgrade_is_killed_and_the_computer_restored() {
             .update_all(&plan.targets, &|_, _| {}, &cancel)
             .await;
         assert_eq!(item, [UpdateResult::Cancelled]);
+    });
+}
+
+#[test]
+fn an_upgrade_whose_output_never_ends_loses_its_access() {
+    let fixture = Fixture::new();
+    answer(&fixture, CHECK, KALI, 0);
+    fixture.backend.on_exec(
+        update_command(MIRRORS),
+        CannedExec {
+            stdout: format!("{PROGRESS_LINE}\n").into_bytes(),
+            hangs: true,
+            ..CannedExec::default()
+        },
+    );
+    block_on(async {
+        let computers = fixture.open().await;
+        computers
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let plan = computers
+            .plan_update(Some(&[NAME.to_owned()]))
+            .await
+            .unwrap();
+        let execs = fixture.backend.execs();
+        let report = |_, report| {
+            if let UpdateReport::Progress(UpdateProgress { line: Some(_), .. }) = report {
+                assert_ne!(
+                    fixture.backend.enforced_policy(NAME),
+                    Some(Policy::offline())
+                );
+                pause();
+            }
+        };
+        let results = computers
+            .update_all(&plan.targets, &report, &Cancel::never())
+            .await;
+        let error = RegistryError::Invalid(NEVER_ENDED.to_owned()).to_string();
+        assert_eq!(results, [UpdateResult::Failed { error }]);
+        assert_eq!(fixture.backend.kills(), 1);
+        assert_eq!(
+            fixture.backend.execs() - execs,
+            [CHECK, MIRRORS, STOP].len()
+        );
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
+        assert!(running(&computers, NAME).await);
     });
 }

@@ -149,9 +149,8 @@ impl Updates {
                 moved
             }
             UpdateReport::Warning(warning) => {
-                let changed = item.warning.as_ref() != Some(&warning);
                 item.warning = Some(warning);
-                changed
+                false
             }
             UpdateReport::Finished(result) => {
                 item.result = Some(result);
@@ -349,8 +348,7 @@ async fn run(
     let report = |index: usize, report| {
         if let UpdateReport::Progress(UpdateProgress {
             line: Some(line), ..
-        })
-        | UpdateReport::Warning(line) = &report
+        }) = &report
         {
             service.update_logs.append(plan.targets[index].id, line);
         }

@@ -64,7 +64,13 @@ impl UpdateLogs {
         for entry in fs::read_dir(&directory)? {
             let path = entry?.path();
             let id = path.file_stem().and_then(|stem| stem.to_str());
-            if !id.is_some_and(|id| known.iter().any(|known| known.to_string() == id)) {
+            let kept = |id: &&ComputerId| !updated.contains(id);
+            if !id.is_some_and(|id| {
+                known
+                    .iter()
+                    .filter(kept)
+                    .any(|known| known.to_string() == id)
+            }) {
                 fs::remove_file(path)?;
             }
         }
@@ -72,8 +78,7 @@ impl UpdateLogs {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(false)
+                .create_new(true)
                 .open(self.path(id))?;
             let mut log = Log {
                 file,

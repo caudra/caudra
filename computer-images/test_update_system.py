@@ -1,6 +1,9 @@
 import os
+import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -49,7 +52,7 @@ class UpdateSystem(unittest.TestCase):
             tool.chmod(0o755)
         self.path = f"{tools}:{os.environ['PATH']}"
 
-    def run_script(self, mode, os_release, newer="", fail="", script=SCRIPT, **changed):
+    def start(self, mode, os_release, newer="", fail="", script=SCRIPT, **changed):
         (self.etc / "os-release").write_text(os_release)
         env = {
             "PATH": self.path,
@@ -62,8 +65,14 @@ class UpdateSystem(unittest.TestCase):
             "FAIL": fail,
             **changed,
         }
-        return subprocess.run(["sh", "-ec", script, "caudra-update", mode], env=env,
-                              capture_output=True, text=True)
+        return subprocess.Popen(["/bin/sh", "-ec", script, "caudra-update", mode], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+
+    def run_script(self, *args, **changed):
+        update = self.start(*args, **changed)
+        output = update.communicate(timeout=60)
+        return subprocess.CompletedProcess(update.args, update.returncode, *output)
 
     def install(self, name, body, mode=0o755):
         script = self.scripts / name
@@ -151,6 +160,25 @@ class UpdateSystem(unittest.TestCase):
         [warning] = self.warnings(result)
         self.assertIn("rea was stopped", warning)
 
+    def test_nothing_a_script_starts_outlives_it(self):
+        self.install("rea", "sleep 60 &")
+        started = time.monotonic()
+        self.assertEqual(self.run_script("direct", KALI).returncode, 0)
+        self.install("rea", "sleep 60; true")
+        script = SCRIPT.replace("script_minutes * 60", "script_minutes / 10")
+        self.assertEqual(len(self.warnings(self.run_script("direct", KALI, script=script))), 1)
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_stop_ends_the_script_a_killed_update_left(self):
+        os.mkfifo(self.base / "started")
+        self.install("rea", f"echo >'{self.base}/started'; sleep 60; true")
+        update = self.start("direct", KALI)
+        (self.base / "started").read_text()
+        os.killpg(update.pid, signal.SIGKILL)
+        self.assertEqual(self.run_script("stop", KALI).returncode, 0)
+        update.communicate(timeout=30)
+        self.assertEqual(self.run_script("stop", KALI).returncode, 0)
+
     def test_scripts_someone_else_could_change_do_not_run(self):
         self.install("group", "exit 0", mode=0o775)
         self.install("world", "exit 0", mode=0o757)
@@ -186,6 +214,17 @@ class UpdateSystem(unittest.TestCase):
         self.assertEqual((checked.returncode, checked.stdout.strip()), (0, ""))
         result = self.run_script("direct", "ID=nixos\n")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), ["tool"])
+
+    def test_scripts_update_a_system_stripped_of_its_package_manager(self):
+        self.install("tool", "exit 0")
+        tools = self.base / "few"
+        tools.mkdir()
+        for name in ("cksum", "find", "ls", "rm", "sort", "timeout"):
+            (tools / name).symlink_to(shutil.which(name))
+        for mode in ("check", "direct"):
+            result = self.run_script(mode, "ID=debian\n", PATH=str(tools))
+            self.assertEqual((result.returncode, self.warnings(result)), (0, []), result.stderr)
         self.assertEqual(self.commands(), ["tool"])
 
     def test_image_scripts_run_in_the_images_that_install_their_tools(self):

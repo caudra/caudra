@@ -14,6 +14,8 @@ const NOT_FOUND = 404
 const NO_UPDATE_ROUTE = new Set([NOT_FOUND, 405])
 /** What a node answers a start while another update runs: `RUNNING` in `caudra-serve/src/computers/updates.rs`. */
 const CONFLICT = 409
+/** How much of a log a page keeps, as much as its node does: `MAX_BYTES` in `caudra-serve/src/computers/update_log.rs`. */
+export const MAX_LOG_CHARS = 1024 * 1024
 /** The update protocol this page speaks: `PROTOCOL` in `caudra-serve/src/computers/updates.rs`. */
 export const UPDATE_PROTOCOL = 1
 
@@ -193,7 +195,10 @@ export const PHASE_LABELS: Record<UpdatePhase, string> = {
  * dropped what came before. */
 export function appendLog(log: UpdateLog, part: UpdateLogPart, after: number): UpdateLog {
   const follows = part.from === after
-  return { text: follows ? log.text + part.text : part.text, cut: follows ? log.cut : part.from > 0, failed: false }
+  const text = follows ? log.text + part.text : part.text
+  const cut = follows ? log.cut : part.from > 0
+  if (text.length <= MAX_LOG_CHARS) return { text, cut, failed: false }
+  return { text: text.slice(text.indexOf("\n", text.length - MAX_LOG_CHARS / 2) + 1), cut: true, failed: false }
 }
 
 export function logLabel(name: string): string {
