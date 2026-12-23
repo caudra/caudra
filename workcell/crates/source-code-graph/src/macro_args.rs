@@ -13,6 +13,9 @@
 //! 5. A word a `macro_rules!` in the same file matches literally is syntax there, not a call.
 //! 6. A method named like one of the standard library's is read only on `self`. Assertions call
 //!    `len`, `contains` and `is_empty` mostly on standard values, and nothing here types them.
+//! 7. The braces of a macro that stands where an item can, `cfg_rt! { fn spawn() {} }`, are tried
+//!    as items first, and so are the groups in them, except arm bodies and function bodies. Items
+//!    are read like the rest of the file: definitions, imports and every call.
 //!
 //! Parsing each token tree alone costs less than parsing one copy of the file with everything else
 //! blanked out, and one tree that is not an expression cannot spoil its neighbours.
@@ -20,17 +23,20 @@
 use std::collections::HashMap;
 
 use workcell_source_languages::{CaptureRole, ReferenceKind};
-use workcell_syntax_runtime::{Node, Query, QueryOptions, SyntaxRuntime};
+use workcell_syntax_runtime::{Node, QueryOptions};
 
 use crate::extract::{
-    Captured, ExtractLimits, MACRO_DEFINITION_KIND, MACRO_INVOCATION_KIND, PATH_SEPARATOR,
-    RawReference, parse_options,
+    Captured, ExtractLimits, Extraction, FILE_KIND, Fragment, ItemScope, MACRO_DEFINITION_KIND,
+    MACRO_INVOCATION_KIND, PATH_SEPARATOR, in_test_scope, owner_name, parse_options,
 };
-use crate::model::CallForm;
+use crate::model::{ByteSpan, CallForm};
 use crate::resolve::{RUST_BUILTIN_METHODS, SELF_VALUE};
 
 /// Deepest nesting followed through macros in macro arguments and groups in rejected token trees.
 const MAX_NESTING: usize = 16;
+/// Largest macro body tried as items. One that nearly is parses to its end before it fails, and is
+/// then parsed again as an expression.
+const MAX_ITEMS_BYTES: usize = 256 * 1024;
 /// Macros whose arguments are code to paste or print, or a configuration predicate.
 const DATA_MACROS: &[&str] = &[
     "cfg",
@@ -58,56 +64,56 @@ const IDENTIFIER_KIND: &str = "identifier";
 const STATEMENT_KIND: &str = "expression_statement";
 const EMPTY_STATEMENT_KIND: &str = "empty_statement";
 const COMMENT_KIND_SUFFIX: &str = "_comment";
+const ITEM_LIST_KIND: &str = "declaration_list";
+const IMPL_KIND: &str = "impl_item";
+const TRAIT_KIND: &str = "trait_item";
+const MODULE_KIND: &str = "mod_item";
+const WHERE_KIND: &str = "where_clause";
+const TYPE_NAME_KIND: &str = "type_identifier";
+const ITEM_KIND_SUFFIX: &str = "_item";
+/// Items whose node kind does not end in [`ITEM_KIND_SUFFIX`].
+const OTHER_ITEM_KINDS: &[&str] = &[
+    "associated_type",
+    "empty_statement",
+    "extern_crate_declaration",
+    MACRO_DEFINITION_KIND,
+    MACRO_INVOCATION_KIND,
+    "use_declaration",
+];
+const FN: &str = "fn";
 const ARROW: &str = "=>";
 const COMMA: &str = ",";
 const SEMICOLON: &str = ";";
 
-/// Appends to `references` the calls in the arguments of the macro invocations among `macros`, the
-/// invocation and definition nodes of `source`'s own tree. Returns whether the per-file reference
-/// limit cut them short.
-pub(crate) fn read(
-    runtime: &SyntaxRuntime,
-    query: &Query,
-    limits: ExtractLimits,
-    source: &str,
-    macros: &[Node<'_>],
-    references: &mut Vec<RawReference>,
-) -> bool {
+/// Reads into `extraction` the arguments of the macro invocations among `macros`, the invocation
+/// and definition nodes of the tree of `file`.
+pub(crate) fn read(extraction: &mut Extraction<'_>, file: Fragment<'_>, macros: &[Node<'_>]) {
     let matchers: HashMap<&str, Vec<&str>> = macros
         .iter()
         .filter(|node| node.kind() == MACRO_DEFINITION_KIND)
-        .filter_map(|node| matcher_words(*node, source))
+        .filter_map(|node| matcher_words(*node, file.source))
         .collect();
     let mut reader = Reader {
-        runtime,
-        query,
-        limits,
+        extraction,
         matchers: &matchers,
-        references,
-        truncated: false,
     };
-    let place = Place {
-        source,
-        byte: 0,
-        row: 0,
-        matcher_words: &[],
-        depth: 0,
-    };
-    for node in macros {
-        if node.kind() == MACRO_INVOCATION_KIND {
-            reader.invocation(*node, place);
-        }
-    }
-    reader.truncated
+    reader.invocations(
+        macros,
+        Place {
+            fragment: file,
+            items: Some(ItemScope::default()),
+            matcher_words: &[],
+            depth: 0,
+        },
+    );
 }
 
-/// The text a token tree is read from, and what applies to the calls in it.
+/// The text a token tree is read from, and what applies to it.
 #[derive(Clone, Copy)]
 struct Place<'a> {
-    source: &'a str,
-    /// Where `source` starts in the file.
-    byte: usize,
-    row: usize,
+    fragment: Fragment<'a>,
+    /// What surrounds the items here, where items can stand.
+    items: Option<ItemScope<'a>>,
     /// Words the invoked macro matches literally.
     matcher_words: &'a [&'a str],
     depth: usize,
@@ -130,19 +136,27 @@ enum Shape {
     Expression,
 }
 
-struct Reader<'a> {
-    runtime: &'a SyntaxRuntime,
-    query: &'a Query,
-    limits: ExtractLimits,
+struct Reader<'a, 'b> {
+    extraction: &'a mut Extraction<'b>,
     matchers: &'a HashMap<&'a str, Vec<&'a str>>,
-    references: &'a mut Vec<RawReference>,
-    truncated: bool,
 }
 
-impl Reader<'_> {
+impl Reader<'_, '_> {
+    fn invocations(&mut self, macros: &[Node<'_>], place: Place<'_>) {
+        for node in macros {
+            if node.kind() == MACRO_INVOCATION_KIND {
+                self.invocation(*node, place);
+            }
+        }
+    }
+
     fn invocation(&mut self, node: Node<'_>, place: Place<'_>) {
+        let source = place.fragment.source;
         let children = children(node);
-        let Some(name) = children.first().and_then(|path| last_segment(*path, place)) else {
+        let Some(name) = children
+            .first()
+            .and_then(|path| last_segment(&source[path.byte_range()]))
+        else {
             return;
         };
         let Some(tree) = children
@@ -155,6 +169,9 @@ impl Reader<'_> {
             return;
         }
         let place = Place {
+            items: place
+                .items
+                .and_then(|outer| item_scope(node, source, outer, self.extraction.limits)),
             matcher_words: self.matchers.get(name).map_or(&[], Vec::as_slice),
             ..place
         };
@@ -169,11 +186,16 @@ impl Reader<'_> {
     }
 
     fn group(&mut self, tree: Node<'_>, place: Place<'_>) {
-        let text = &place.source[tree.byte_range()];
-        if !holds_a_call(text) || self.parse(tree, tree.end_byte(), Shape::Group, place) {
+        if let Some(scope) = place.items
+            && self.items(tree, scope, place)
+        {
             return;
         }
-        if place.depth < MAX_NESTING {
+        let holds_a_call = holds_a_call(&place.fragment.source[tree.byte_range()]);
+        if holds_a_call && self.parse(tree, tree.end_byte(), Shape::Group, place) {
+            return;
+        }
+        if (holds_a_call || place.items.is_some()) && place.depth < MAX_NESTING {
             self.rejected_group(tree, place.deeper());
         }
     }
@@ -182,6 +204,7 @@ impl Reader<'_> {
     /// tokens are the macro's own syntax. Without a separator between two arms, where the first
     /// one's body ends is unknown, so only its groups are tried.
     fn rejected_group(&mut self, tree: Node<'_>, place: Place<'_>) {
+        let source = place.fragment.source;
         let tokens = tokens(tree);
         let mut first = 0;
         let mut after_arrow = false;
@@ -194,17 +217,64 @@ impl Reader<'_> {
             }
             let piece = &tokens[first..index];
             if !(after_arrow && ends && self.expression(piece, *token, place)) {
-                for group in piece {
-                    if group.kind() == TOKEN_TREE_KIND
-                        && place.source[group.byte_range()].starts_with('{')
-                    {
-                        self.group(*group, place);
+                for (position, group) in piece.iter().enumerate() {
+                    if !is_block(*group, source) {
+                        continue;
                     }
+                    let runs = (after_arrow && (ends || position == 0))
+                        || follows_fn(&piece[..position], source);
+                    let items = place.items.filter(|_| !runs);
+                    self.group(*group, Place { items, ..place });
                 }
             }
             first = index + 1;
             after_arrow = arrow;
         }
+    }
+
+    /// Reads a `{ … }` group's body as items, and returns whether it is only items.
+    fn items(&mut self, tree: Node<'_>, scope: ItemScope<'_>, place: Place<'_>) -> bool {
+        let outer = place.fragment;
+        if !is_block(tree, outer.source) {
+            return false;
+        }
+        let body = tree.start_byte() + 1..tree.end_byte() - 1;
+        if body.len() > MAX_ITEMS_BYTES {
+            return false;
+        }
+        let fragment = Fragment {
+            source: &outer.source[body.clone()],
+            byte: outer.byte + body.start,
+            row: outer.row + tree.start_position().row,
+        };
+        let Ok(parsed) = self.extraction.runtime.parse_with_matches(
+            fragment.source.as_bytes(),
+            &parse_options(),
+            self.extraction.query,
+            &QueryOptions::default(),
+        ) else {
+            return false;
+        };
+        if !is_items(parsed.tree().root_node()) {
+            return false;
+        }
+
+        self.extraction.item_bodies.push(ByteSpan {
+            start: outer.byte + body.start,
+            end: outer.byte + body.end,
+        });
+        let macros = self.extraction.read(parsed.matches(), fragment, scope);
+        if place.depth < MAX_NESTING {
+            self.invocations(
+                &macros,
+                Place {
+                    fragment,
+                    items: Some(scope),
+                    ..place.deeper()
+                },
+            );
+        }
+        true
     }
 
     /// Reads the tokens up to `stop` as one expression, and returns whether they are one.
@@ -217,12 +287,14 @@ impl Reader<'_> {
     /// Parses the text from `first` to `end` as an expression statement, and when it is one, keeps
     /// its calls and reads the macros among them.
     fn parse(&mut self, first: Node<'_>, end: usize, shape: Shape, place: Place<'_>) -> bool {
+        let outer = place.fragment;
         let start = first.start_byte();
-        let source = format!("{}{SEMICOLON}", &place.source[start..end]);
-        let Ok(parsed) = self.runtime.parse_with_matches(
+        let source = format!("{}{SEMICOLON}", &outer.source[start..end]);
+        let Extraction { runtime, query, .. } = *self.extraction;
+        let Ok(parsed) = runtime.parse_with_matches(
             source.as_bytes(),
             &parse_options(),
-            self.query,
+            query,
             &QueryOptions::default(),
         ) else {
             return false;
@@ -231,23 +303,21 @@ impl Reader<'_> {
             return false;
         }
 
-        let inner = Place {
+        let fragment = Fragment {
             source: &source,
-            byte: place.byte + start,
-            row: place.row + first.start_position().row,
-            ..place
+            byte: outer.byte + start,
+            row: outer.row + first.start_position().row,
         };
         let mut nested = Vec::new();
         for matched in parsed.matches() {
-            let Some(captured) = Captured::read(&matched, self.query.capture_names(), |_| {})
-            else {
+            let Some(captured) = Captured::read(&matched, query.capture_names(), |_| {}) else {
                 continue;
             };
             if captured.role != CaptureRole::Reference(ReferenceKind::Call) {
                 continue;
             }
-            let Some(mut reference) =
-                captured.reference(ReferenceKind::Call, source.as_bytes(), self.limits)
+            let Some(reference) =
+                captured.reference(ReferenceKind::Call, fragment, self.extraction.limits)
             else {
                 continue;
             };
@@ -263,26 +333,90 @@ impl Reader<'_> {
             if skipped {
                 continue;
             }
+            if !self.extraction.has_room_for_a_reference() {
+                return true;
+            }
+            self.extraction.facts.references.push(reference);
             if captured.node.kind() == MACRO_INVOCATION_KIND {
                 nested.push(captured.node);
             }
-            if self.references.len() >= self.limits.max_references_per_file {
-                self.truncated = true;
-                return true;
-            }
-            reference.byte += inner.byte;
-            reference.line += inner.row;
-            reference.name_span.start += inner.byte;
-            reference.name_span.end += inner.byte;
-            self.references.push(reference);
         }
         if place.depth < MAX_NESTING {
-            for invocation in nested {
-                self.invocation(invocation, inner.deeper());
-            }
+            self.invocations(
+                &nested,
+                Place {
+                    fragment,
+                    items: None,
+                    ..place.deeper()
+                },
+            );
         }
         true
     }
+}
+
+/// What surrounds the items an invocation stands for, or `None` where no item can stand. `outer`
+/// surrounds the text the invocation is in.
+fn item_scope<'a>(
+    invocation: Node<'_>,
+    source: &'a str,
+    outer: ItemScope<'a>,
+    limits: ExtractLimits,
+) -> Option<ItemScope<'a>> {
+    let parent = invocation.parent()?;
+    let owner = match parent.kind() {
+        FILE_KIND => outer.owner,
+        ITEM_LIST_KIND => {
+            let holder = parent.parent()?;
+            let parts = children(holder);
+            let named = match holder.kind() {
+                IMPL_KIND => parts
+                    .iter()
+                    .rfind(|part| ![ITEM_LIST_KIND, WHERE_KIND].contains(&part.kind())),
+                TRAIT_KIND => parts.iter().find(|part| part.kind() == TYPE_NAME_KIND),
+                MODULE_KIND => None,
+                _ => return None,
+            };
+            named.and_then(|name| owner_name(&source[name.byte_range()], limits))
+        }
+        _ => return None,
+    };
+    Some(ItemScope {
+        owner,
+        test: outer.test || in_test_scope(invocation, source.as_bytes()),
+    })
+}
+
+/// Whether the parsed file holds items only, a macro invoked as a statement among them.
+fn is_items(root: Node<'_>) -> bool {
+    if root.has_error() || root.named_child_count() == 0 {
+        return false;
+    }
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor).all(|child| {
+        let kind = child.kind();
+        kind.ends_with(ITEM_KIND_SUFFIX)
+            || kind.ends_with(COMMENT_KIND_SUFFIX)
+            || OTHER_ITEM_KINDS.contains(&kind)
+            || (kind == STATEMENT_KIND
+                && child
+                    .named_child(0)
+                    .is_some_and(|statement| statement.kind() == MACRO_INVOCATION_KIND))
+    })
+}
+
+fn is_block(token: Node<'_>, source: &str) -> bool {
+    token.kind() == TOKEN_TREE_KIND && source[token.byte_range()].starts_with('{')
+}
+
+/// Whether the block after `before` is a function's body: a `fn` stands between it and the block
+/// before it.
+fn follows_fn(before: &[Node<'_>], source: &str) -> bool {
+    before
+        .iter()
+        .rev()
+        .take_while(|token| !is_block(**token, source))
+        .any(|token| &source[token.byte_range()] == FN)
 }
 
 /// Whether the parsed file is one expression statement over its first `length` bytes.
@@ -343,11 +477,8 @@ fn tokens(tree: Node<'_>) -> Vec<Node<'_>> {
     tokens
 }
 
-fn last_segment<'a>(path: Node<'_>, place: Place<'a>) -> Option<&'a str> {
-    place.source[path.byte_range()]
-        .rsplit(PATH_SEPARATOR)
-        .next()
-        .map(str::trim)
+fn last_segment(path: &str) -> Option<&str> {
+    path.rsplit(PATH_SEPARATOR).next().map(str::trim)
 }
 
 /// A `macro_rules!` definition's name and the words its matchers spell right before a `( … )`.
@@ -382,7 +513,7 @@ fn matcher_words<'a>(definition: Node<'_>, source: &'a str) -> Option<(&'a str, 
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
-    use workcell_source_languages::Language;
+    use workcell_source_languages::{Language, SymbolKind};
 
     use super::*;
     use crate::extract::{FileFacts, extract};
@@ -521,5 +652,129 @@ fn run() {
         .expect("parses");
         assert_eq!(facts.references.len(), 2);
         assert!(facts.references_truncated);
+    }
+
+    /// The definitions of `source` as `owner::name`, in source order.
+    fn defined(source: &str) -> Vec<String> {
+        facts(source)
+            .definitions
+            .into_iter()
+            .map(|definition| match definition.owner {
+                Some(owner) => format!("{owner}::{}", definition.name),
+                None => definition.name,
+            })
+            .collect()
+    }
+
+    #[test_case("cfg_rt! { pub struct Rt; pub fn spawn() {} }", &["Rt", "spawn"] ; "at the top of a file")]
+    #[test_case("mod rt { cfg_rt! { fn spawn() {} } }", &["rt", "spawn"] ; "in a module")]
+    #[test_case("impl<T> Clone for Rt<T> where T: Copy { cfg_rt! { fn clone(&self) {} } }", &["Rt::clone"] ; "in an impl")]
+    #[test_case("trait Spawn: Sized { cfg_rt! { fn spawn() {} } }", &["Spawn", "Spawn::spawn"] ; "in a trait")]
+    #[test_case("cfg_rt! { impl Rt { fn spawn() { fn inner() {} } } fn free() {} }", &["Rt::spawn", "inner", "free"] ; "an impl in a macro")]
+    #[test_case("impl Rt { cfg_rt! { cfg_io! { fn spawn() {} } } }", &["Rt::spawn"] ; "a macro in a macro")]
+    #[test_case("cfg_if! { if #[cfg(unix)] { fn a() {} } else { struct B; } }", &["a", "B"] ; "blocks between other tokens")]
+    #[test_case("cfg_if! { if #[cfg(unix)] { impl Rt { fn a(&self) { b() } } } else { compile_error!(\"no\"); } }", &["Rt::a"] ; "a macro statement as an item")]
+    #[test_case("variants! { stable: { struct OnlyType; }, unstable: { const N: u8 = 1; } }", &["OnlyType", "N"] ; "labelled blocks without a call")]
+    #[test_case("thread_local! { static CURRENT: Cell<u8> = Cell::new(1); }", &["CURRENT"] ; "a static")]
+    #[test_case("dsl! { fn get() -> u32 { fn ghost() {} } where }", &[] ; "a function body in other syntax")]
+    #[test_case("router! { GET \"/u\" => { fn ghost() {} } }", &[] ; "an arm body")]
+    #[test_case("router! { { fn ghost() {} } }", &[] ; "a bare block")]
+    #[test_case("lazy_static! { static ref CURRENT: u8 = first(); }", &["CURRENT"] ; "a lazy static")]
+    #[test_case("bitflags! { struct Flags: u8 { const ONE = first(); } }", &[] ; "almost an item")]
+    #[test_case("run! { let a = first(); }", &[] ; "statements")]
+    #[test_case("quote! { fn ghost() {} }", &[] ; "quoted items")]
+    #[test_case("fn run() { cfg_rt! { fn ghost() {} } }", &["run"] ; "in a function body")]
+    #[test_case("fn run() { wrap!({ impl Rt { cfg_rt! { fn ghost() {} } } }); }", &["run"] ; "in macro arguments")]
+    fn a_macro_where_an_item_stands_defines_its_items(source: &str, expected: &[&str]) {
+        assert_eq!(defined(source), expected);
+    }
+
+    #[test]
+    fn an_item_in_a_macro_keeps_its_place_and_calls() {
+        const SOURCE: &str = "
+impl Rt {
+    cfg_rt! {
+        /// Starts größer work.
+        pub fn spawn(
+            &self,
+        ) { self.queue(first().len()); assert!(second()) }
+    }
+}
+";
+        let facts = facts(SOURCE);
+        let [spawn] = facts.definitions.as_slice() else {
+            panic!("one definition: {:?}", facts.definitions);
+        };
+        assert_eq!(spawn.kind, SymbolKind::Method);
+        assert_eq!((spawn.lines.start, spawn.lines.end), (5, 7));
+        assert_eq!(spawn.signature.as_deref(), Some("pub fn spawn( &self, )"));
+        assert_eq!(spawn.documentation.as_deref(), Some("Starts größer work."));
+        assert_eq!(&SOURCE[spawn.name_span.start..spawn.name_span.end], "spawn");
+        assert!(SOURCE[spawn.span.start..spawn.span.end].ends_with("assert!(second()) }"));
+        let mut calls: Vec<_> = facts
+            .references
+            .iter()
+            .filter(|reference| reference.enclosing == Some(0))
+            .map(|reference| (reference.name.as_str(), reference.line))
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                ("assert", 7),
+                ("first", 7),
+                ("len", 7),
+                ("queue", 7),
+                ("second", 7)
+            ]
+        );
+    }
+
+    #[test_case("#[cfg(test)]\nmod checks { cfg_rt! { fn helper() {} } }" ; "around the macro")]
+    #[test_case("#[cfg(test)]\ncfg_rt! { fn helper() {} }" ; "on the macro")]
+    #[test_case("cfg_rt! { #[test]\nfn helper() {} }" ; "in the macro")]
+    #[test_case("#[cfg(test)]\nmod checks { cfg_rt! { cfg_io! { fn helper() {} } } }" ; "around nested macros")]
+    fn an_item_in_a_macro_takes_the_surrounding_test_scope(source: &str) {
+        assert!(
+            facts(source)
+                .definitions
+                .iter()
+                .any(|definition| definition.name == "helper" && definition.test_scope)
+        );
+    }
+
+    #[test_case("cfg_rt! { fn a() { x() } } cfg_not_rt! { fn a() { y() } }", &["a"] ; "two macros")]
+    #[test_case("#[cfg(rt)] fn a() { x() } cfg_not_rt! { fn a() { y() } }", &["a"] ; "a plain item and a macro")]
+    #[test_case("cfg_not_rt! { fn a() { x() } } #[cfg(rt)] fn a() { y() }", &["a"] ; "a macro and a plain item")]
+    #[test_case("cfg_if! { if #[cfg(unix)] { fn a() { x() } } else { fn a() { y() } } }", &["a"] ; "two blocks of one macro")]
+    #[test_case("cfg_rt! { mod m { fn a() { x() } } } cfg_not_rt! { mod m { fn a() { y() } } }", &["m", "a"] ; "in repeated modules")]
+    #[test_case("cfg_rt! { impl D for T { fn a() { x() } } impl E for T { fn a() { y() } } }", &["T::a", "T::a"] ; "two impls in one macro")]
+    #[test_case("impl D for T { fn a() { x() } } impl E for T { fn a() { y() } } cfg_rt! { struct S; }", &["T::a", "T::a", "S"] ; "two impls outside macros")]
+    #[test_case("mod m { cfg_rt! { fn a() { x() } } } mod n { cfg_rt! { fn a() { y() } } }", &["m", "a", "n", "a"] ; "in different modules")]
+    #[test_case("cfg_rt! { impl T { fn a() { x() } } } cfg_not_rt! { impl U { fn a() { y() } } }", &["T::a", "U::a"] ; "on different types")]
+    #[test_case("cfg_rt! { fn a() { x() } } cfg_not_rt! { struct a { b: u8 } fn c() { y() } }", &["a", "a", "c"] ; "of different kinds")]
+    fn items_repeated_under_exclusive_conditions_are_one(source: &str, expected: &[&str]) {
+        assert_eq!(defined(source), expected);
+        let facts = facts(source);
+        for name in ["x", "y"] {
+            let call = facts
+                .references
+                .iter()
+                .find(|reference| reference.name == name)
+                .expect("call");
+            let caller = &facts.definitions[call.enclosing.expect("a caller")].name;
+            assert!(["a", "c"].contains(&caller.as_str()), "{caller}");
+        }
+    }
+
+    #[test_case(MAX_ITEMS_BYTES, 1 ; "at the limit")]
+    #[test_case(MAX_ITEMS_BYTES + 1, 0 ; "past the limit")]
+    fn a_macro_body_is_read_as_items_up_to_a_size(length: usize, expected: usize) {
+        const ITEM: &str = "fn a() {}";
+        let padding = " ".repeat(length - ITEM.len());
+        assert_eq!(
+            defined(&format!("cfg_rt! {{{ITEM}{padding}}}")).len(),
+            expected
+        );
     }
 }

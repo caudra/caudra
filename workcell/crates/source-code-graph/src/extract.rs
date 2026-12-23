@@ -11,7 +11,7 @@
 //! The tree is dropped as soon as facts are extracted. A whole-repository parse that retained trees
 //! would not fit any bound worth committing to.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::iter::successors;
 
 use workcell_source_languages::{CaptureRole, Language, LanguageFamily, ReferenceKind, SymbolKind};
@@ -34,6 +34,8 @@ const BODY_FIELD: &str = "body";
 /// Rust's `name!(..)`, the one call form only a macro definition answers.
 pub(crate) const MACRO_INVOCATION_KIND: &str = "macro_invocation";
 pub(crate) const MACRO_DEFINITION_KIND: &str = "macro_definition";
+/// The root of a parsed Rust file.
+pub(crate) const FILE_KIND: &str = "source_file";
 const PARAMETERS_FIELD: &str = "parameters";
 const PARAMETER_LIST_FIELD: &str = "parameter_list";
 /// Every field extraction looks up, the only ones the guest checks against native tree-sitter.
@@ -325,10 +327,9 @@ pub fn extract_from_tree<'tree>(
     language: Language,
     limits: ExtractLimits,
 ) -> FileFacts {
-    let mut facts = FileFacts {
-        parse_error: tree.root_node().has_error(),
-        ..FileFacts::default()
-    };
+    let mut extraction = Extraction::new(runtime, query, language, limits);
+    let facts = &mut extraction.facts;
+    facts.parse_error = tree.root_node().has_error();
     if facts.parse_error {
         facts.syntax_errors_truncated = collect_syntax_errors(
             tree.root_node(),
@@ -336,141 +337,240 @@ pub fn extract_from_tree<'tree>(
             &mut facts.syntax_errors,
         );
     }
-    let bytes = source.as_bytes();
-    let capture_names = query.capture_names();
-    let emits_calls = language.family() == LanguageFamily::Code;
-    let doc_comments = DocComments::of(language);
-    let docstrings = has_docstrings(language);
-    let mut comment_run: Vec<Node<'_>> = Vec::new();
-
-    // Collected first, sorted second. A query yields matches in tree order per pattern, not in
-    // document order across patterns, so nothing downstream may assume ordering here.
-    let mut definitions: Vec<(RawDefinition, ByteSpan)> = Vec::new();
-    let mut references: Vec<RawReference> = Vec::new();
-    // Bounded by the reference ceiling: evidence, like references, is a floor once truncated.
-    let mut mentions: BTreeSet<String> = BTreeSet::new();
-    let mut mention = |text: &str| {
-        if mentions.len() < limits.max_references_per_file && !mentions.contains(text) {
-            mentions.insert(text.to_owned());
-        }
+    let file = Fragment {
+        source,
+        byte: 0,
+        row: 0,
     };
-
-    let mut macros = Vec::new();
-    for matched in matches {
-        let captured = Captured::read(&matched, capture_names, |node| {
-            if let Ok(text) = node.utf8_text(bytes)
-                && text.len() <= limits.max_name_bytes
-            {
-                mention(text);
-            }
-        });
-        let Some(captured) = captured else {
-            continue;
-        };
-        if language == Language::Rust
-            && matches!(
-                captured.node.kind(),
-                MACRO_INVOCATION_KIND | MACRO_DEFINITION_KIND
-            )
-        {
-            macros.push(captured.node);
-        }
-
-        match captured.role {
-            CaptureRole::Definition(kind) => {
-                let Some(name) = text_of(captured.name, bytes, limits.max_name_bytes) else {
-                    continue;
-                };
-                if definitions.len() >= limits.max_definitions_per_file {
-                    facts.definitions_truncated = true;
-                    continue;
-                }
-                let node = captured.node;
-                let span = span_of(node);
-                let metrics = measure(node, source, limits);
-                definitions.push((
-                    RawDefinition {
-                        name,
-                        kind,
-                        name_span: span_of(captured.name),
-                        span,
-                        signature: signature(node, source, limits.max_signature_bytes),
-                        lines: LineSpan {
-                            start: node.start_position().row + 1,
-                            end: node.end_position().row + 1,
-                        },
-                        metrics,
-                        test_scope: in_test_scope(node, bytes),
-                        documentation: captured
-                            .doc
-                            .and_then(|doc| {
-                                let mut text = DocText::default();
-                                text.comment(doc.utf8_text(bytes).ok()?);
-                                text.render(limits.max_documentation_bytes)
-                            })
-                            .or_else(|| {
-                                documentation(
-                                    node,
-                                    bytes,
-                                    &doc_comments,
-                                    docstrings,
-                                    limits.max_documentation_bytes,
-                                    &mut comment_run,
-                                )
-                            }),
-                        owner: captured
-                            .owner
-                            .and_then(|node| node.utf8_text(bytes).ok())
-                            .and_then(path_ends)
-                            .map(|(_, last)| last)
-                            .filter(|owner| owner.len() <= limits.max_name_bytes)
-                            .map(str::to_owned),
-                    },
-                    span,
-                ));
-            }
-            CaptureRole::Reference(kind) => {
-                // A config or prose lane never contributes a call edge. The query files are written
-                // not to emit one, and this is the second gate: a future query edit cannot
-                // manufacture control flow through a YAML key by accident.
-                if kind == ReferenceKind::Call && !emits_calls {
-                    continue;
-                }
-                let Some(reference) = captured.reference(kind, bytes, limits) else {
-                    continue;
-                };
-                if references.len() >= limits.max_references_per_file {
-                    facts.references_truncated = true;
-                    continue;
-                }
-                if let Some(qualifier) = &reference.qualifier {
-                    mention(qualifier);
-                }
-                if kind == ReferenceKind::Import {
-                    mention(&reference.name);
-                }
-                references.push(reference);
-            }
-            _ => {}
-        }
-    }
+    let macros = extraction.read(matches, file, ItemScope::default());
     if !macros.is_empty() {
-        facts.references_truncated |=
-            macro_args::read(runtime, query, limits, source, &macros, &mut references);
+        macro_args::read(&mut extraction, file, &macros);
     }
 
-    let mut definitions = dedup(definitions);
-    if language != Language::Rust {
-        adopt_enclosing_owners(&mut definitions);
-    }
-    attribute(&definitions, &mut references);
-    facts.definitions = definitions
-        .into_iter()
-        .map(|(definition, _)| definition)
-        .collect();
-    facts.references = references;
+    let Extraction {
+        mut facts,
+        mentions,
+        item_bodies,
+        ..
+    } = extraction;
     facts.mentions = mentions.into_iter().collect();
+    facts.definitions = dedup(facts.definitions);
+    if language != Language::Rust {
+        adopt_enclosing_owners(&mut facts.definitions);
+    }
+    attribute(&facts.definitions, &mut facts.references);
+    if !item_bodies.is_empty() {
+        collapse_twins(&mut facts, item_bodies);
+    }
     facts
+}
+
+/// A parsed text and where it starts in its file.
+#[derive(Clone, Copy)]
+pub(crate) struct Fragment<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) byte: usize,
+    pub(crate) row: usize,
+}
+
+impl Fragment<'_> {
+    fn span_of(&self, node: Node<'_>) -> ByteSpan {
+        ByteSpan {
+            start: self.byte + node.start_byte(),
+            end: self.byte + node.end_byte(),
+        }
+    }
+
+    fn line(&self, row: usize) -> usize {
+        self.row + row + 1
+    }
+}
+
+/// What surrounds the items at a fragment's top level.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ItemScope<'a> {
+    /// The type whose `impl` or `trait` body holds them.
+    pub(crate) owner: Option<&'a str>,
+    pub(crate) test: bool,
+}
+
+/// The facts of one file while its tree, and the fragments parsed out of it, are read.
+pub(crate) struct Extraction<'a> {
+    pub(crate) runtime: &'a SyntaxRuntime,
+    pub(crate) query: &'a Query,
+    pub(crate) limits: ExtractLimits,
+    language: Language,
+    doc_comments: DocComments,
+    pub(crate) facts: FileFacts,
+    /// Bounded by the reference ceiling: evidence, like references, is a floor once truncated.
+    mentions: BTreeSet<String>,
+    /// The macro bodies read as items.
+    pub(crate) item_bodies: Vec<ByteSpan>,
+}
+
+impl<'a> Extraction<'a> {
+    fn new(
+        runtime: &'a SyntaxRuntime,
+        query: &'a Query,
+        language: Language,
+        limits: ExtractLimits,
+    ) -> Self {
+        Self {
+            runtime,
+            query,
+            limits,
+            language,
+            doc_comments: DocComments::of(language),
+            facts: FileFacts::default(),
+            mentions: BTreeSet::new(),
+            item_bodies: Vec::new(),
+        }
+    }
+
+    /// Reads every definition, reference and mention `matches` found in `fragment`, and returns
+    /// its Rust macro invocations and definitions.
+    ///
+    /// Nothing here may assume an order: a query yields matches in tree order per pattern, not in
+    /// document order across patterns.
+    pub(crate) fn read<'tree>(
+        &mut self,
+        matches: impl IntoIterator<Item = QueryMatch<'tree>>,
+        fragment: Fragment<'_>,
+        scope: ItemScope<'_>,
+    ) -> Vec<Node<'tree>> {
+        let emits_calls = self.language.family() == LanguageFamily::Code;
+        let mut comment_run = Vec::new();
+        let mut macros = Vec::new();
+        for matched in matches {
+            let captured = Captured::read(&matched, self.query.capture_names(), |node| {
+                if let Ok(text) = node.utf8_text(fragment.source.as_bytes())
+                    && text.len() <= self.limits.max_name_bytes
+                {
+                    self.mention(text);
+                }
+            });
+            let Some(captured) = captured else {
+                continue;
+            };
+            if self.language == Language::Rust
+                && matches!(
+                    captured.node.kind(),
+                    MACRO_INVOCATION_KIND | MACRO_DEFINITION_KIND
+                )
+            {
+                macros.push(captured.node);
+            }
+
+            match captured.role {
+                CaptureRole::Definition(kind) => {
+                    self.define(&captured, kind, fragment, scope, &mut comment_run);
+                }
+                CaptureRole::Reference(kind) => {
+                    // A config or prose lane never contributes a call edge. The query files are
+                    // written not to emit one, and this is the second gate: a future query edit
+                    // cannot manufacture control flow through a YAML key by accident.
+                    if kind == ReferenceKind::Call && !emits_calls {
+                        continue;
+                    }
+                    let Some(reference) = captured.reference(kind, fragment, self.limits) else {
+                        continue;
+                    };
+                    if !self.has_room_for_a_reference() {
+                        continue;
+                    }
+                    if let Some(qualifier) = &reference.qualifier {
+                        self.mention(qualifier);
+                    }
+                    if kind == ReferenceKind::Import {
+                        self.mention(&reference.name);
+                    }
+                    self.facts.references.push(reference);
+                }
+                _ => {}
+            }
+        }
+        macros
+    }
+
+    /// Whether the file may keep one more reference. When not, its references count as truncated.
+    pub(crate) fn has_room_for_a_reference(&mut self) -> bool {
+        let room = self.facts.references.len() < self.limits.max_references_per_file;
+        self.facts.references_truncated |= !room;
+        room
+    }
+
+    fn mention(&mut self, text: &str) {
+        if self.mentions.len() < self.limits.max_references_per_file
+            && !self.mentions.contains(text)
+        {
+            self.mentions.insert(text.to_owned());
+        }
+    }
+
+    fn define<'tree>(
+        &mut self,
+        captured: &Captured<'tree>,
+        kind: SymbolKind,
+        fragment: Fragment<'_>,
+        scope: ItemScope<'_>,
+        comment_run: &mut Vec<Node<'tree>>,
+    ) {
+        let limits = self.limits;
+        let bytes = fragment.source.as_bytes();
+        let node = captured.node;
+        let Some(name) = text_of(captured.name, bytes, limits.max_name_bytes) else {
+            return;
+        };
+        if self.facts.definitions.len() >= limits.max_definitions_per_file {
+            self.facts.definitions_truncated = true;
+            return;
+        }
+        let owner = captured
+            .owner
+            .and_then(|node| node.utf8_text(bytes).ok())
+            .and_then(|path| owner_name(path, limits));
+        let scope_owner = scope.owner.filter(|_| {
+            kind == SymbolKind::Function
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == FILE_KIND)
+        });
+        self.facts.definitions.push(RawDefinition {
+            name,
+            kind: if scope_owner.is_some() {
+                SymbolKind::Method
+            } else {
+                kind
+            },
+            name_span: fragment.span_of(captured.name),
+            span: fragment.span_of(node),
+            signature: signature(node, fragment.source, limits.max_signature_bytes),
+            lines: LineSpan {
+                start: fragment.line(node.start_position().row),
+                end: fragment.line(node.end_position().row),
+            },
+            metrics: measure(node, limits),
+            test_scope: scope.test || in_test_scope(node, bytes),
+            documentation: captured
+                .doc
+                .and_then(|doc| {
+                    let mut text = DocText::default();
+                    text.comment(doc.utf8_text(bytes).ok()?);
+                    text.render(limits.max_documentation_bytes)
+                })
+                .or_else(|| {
+                    documentation(
+                        node,
+                        bytes,
+                        &self.doc_comments,
+                        has_docstrings(self.language),
+                        limits.max_documentation_bytes,
+                        comment_run,
+                    )
+                }),
+            owner: owner.or(scope_owner).map(str::to_owned),
+        });
+    }
 }
 
 /// The nodes one match of a tags query captured.
@@ -524,13 +624,14 @@ impl<'tree> Captured<'tree> {
         })
     }
 
-    /// The reference this match describes, positioned within `bytes` and enclosed by nothing yet.
+    /// The reference this match describes, enclosed by nothing yet.
     pub(crate) fn reference(
         &self,
         kind: ReferenceKind,
-        bytes: &[u8],
+        fragment: Fragment<'_>,
         limits: ExtractLimits,
     ) -> Option<RawReference> {
+        let bytes = fragment.source.as_bytes();
         let call_form = if self.node.kind() == MACRO_INVOCATION_KIND {
             CallForm::Macro
         } else if self.receiver.is_some() {
@@ -555,9 +656,9 @@ impl<'tree> Captured<'tree> {
                 .and_then(|node| node.utf8_text(bytes).ok())
                 .filter(|text| text.len() <= limits.max_name_bytes && is_identifier(text))
                 .map(str::to_owned),
-            byte: self.node.start_byte(),
-            line: self.node.start_position().row + 1,
-            name_span: span_of(self.name),
+            byte: fragment.byte + self.node.start_byte(),
+            line: fragment.line(self.node.start_position().row),
+            name_span: fragment.span_of(self.name),
             enclosing: None,
         })
     }
@@ -574,6 +675,13 @@ fn reference_qualifier(path: &str, kind: ReferenceKind) -> Option<&str> {
             last
         },
     )
+}
+
+/// The type a method's `impl` or `trait` names.
+pub(crate) fn owner_name(path: &str, limits: ExtractLimits) -> Option<&str> {
+    path_ends(path)
+        .map(|(_, last)| last)
+        .filter(|owner| owner.len() <= limits.max_name_bytes)
 }
 
 /// The first and last segments of a `::` path, with generic arguments, references and pointer
@@ -638,19 +746,19 @@ fn is_identifier(text: &str) -> bool {
 /// parameter list its body capture cannot see, so the parameter count is the larger of the two.
 ///
 /// The result is sorted by `(span.start, name_span.start)`, which is the order node ids are assigned in.
-fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, ByteSpan)> {
+fn dedup(mut captured: Vec<RawDefinition>) -> Vec<RawDefinition> {
     captured.sort_by(|left, right| {
-        (left.0.name_span.start, left.0.span.start, &left.0.name).cmp(&(
-            right.0.name_span.start,
-            right.0.span.start,
-            &right.0.name,
+        (left.name_span.start, left.span.start, &left.name).cmp(&(
+            right.name_span.start,
+            right.span.start,
+            &right.name,
         ))
     });
 
-    let mut merged: Vec<(RawDefinition, ByteSpan)> = Vec::with_capacity(captured.len());
-    for (definition, span) in captured {
+    let mut merged: Vec<RawDefinition> = Vec::with_capacity(captured.len());
+    for definition in captured {
         match merged.last_mut() {
-            Some((previous, previous_span))
+            Some(previous)
                 if previous.name_span.start == definition.name_span.start
                     && previous.name == definition.name =>
             {
@@ -661,9 +769,8 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
                     .metrics
                     .parameters
                     .max(definition.metrics.parameters);
-                if span.len() > previous_span.len() {
-                    *previous_span = span;
-                    previous.span = span;
+                if definition.span.len() > previous.span.len() {
+                    previous.span = definition.span;
                     previous.lines = definition.lines;
                     previous.metrics = definition.metrics;
                     if definition.signature.is_some() {
@@ -681,11 +788,11 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
                     previous.owner = definition.owner;
                 }
             }
-            _ => merged.push((definition, span)),
+            _ => merged.push(definition),
         }
     }
 
-    merged.sort_by_key(|(definition, _)| (definition.span.start, definition.name_span.start));
+    merged.sort_by_key(|definition| (definition.span.start, definition.name_span.start));
     merged
 }
 
@@ -694,22 +801,22 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
 /// Rust's query captures the `impl` type, which no span can recover. Elsewhere a member sits inside
 /// its type's span, so the innermost enclosing definition names the owner when it is a type. One
 /// nested in a function belongs to the function, not to the type around it, and gets none.
-fn adopt_enclosing_owners(definitions: &mut [(RawDefinition, ByteSpan)]) {
+fn adopt_enclosing_owners(definitions: &mut [RawDefinition]) {
     let mut open: Vec<usize> = Vec::new();
     for index in 0..definitions.len() {
-        let span = definitions[index].0.span;
+        let span = definitions[index].span;
         open.retain(|&outer| {
-            let outer = definitions[outer].0.span;
+            let outer = definitions[outer].span;
             outer.start <= span.start && span.end <= outer.end && outer != span
         });
-        if definitions[index].0.owner.is_none()
+        if definitions[index].owner.is_none()
             && let Some(&outer) = open.last()
             && matches!(
-                definitions[outer].0.kind,
+                definitions[outer].kind,
                 SymbolKind::Class | SymbolKind::Interface
             )
         {
-            definitions[index].0.owner = Some(definitions[outer].0.name.clone());
+            definitions[index].owner = Some(definitions[outer].name.clone());
         }
         open.push(index);
     }
@@ -721,7 +828,7 @@ fn adopt_enclosing_owners(definitions: &mut [(RawDefinition, ByteSpan)]) {
 /// offset. This is the step ripwire's span bug corrupted: when every method in a block shares the
 /// block's span, the stack cannot distinguish them and every call in the block is attributed to
 /// whichever one happens to sit on top.
-fn attribute(definitions: &[(RawDefinition, ByteSpan)], references: &mut [RawReference]) {
+fn attribute(definitions: &[RawDefinition], references: &mut [RawReference]) {
     if definitions.is_empty() {
         return;
     }
@@ -732,23 +839,80 @@ fn attribute(definitions: &[(RawDefinition, ByteSpan)], references: &mut [RawRef
     let mut next = 0usize;
     for index in order {
         let offset = references[index].byte;
-        while next < definitions.len() && definitions[next].1.start <= offset {
+        while next < definitions.len() && definitions[next].span.start <= offset {
             stack.push(next);
             next += 1;
         }
         // Drop definitions that closed before this offset. Retain order so the innermost still-open
         // definition is the last entry.
-        stack.retain(|&candidate| definitions[candidate].1.end > offset);
+        stack.retain(|&candidate| definitions[candidate].span.end > offset);
         references[index].enclosing = stack
             .iter()
             .rev()
             .find(|&&candidate| {
-                definitions[candidate].1.contains(ByteSpan {
+                definitions[candidate].span.contains(ByteSpan {
                     start: offset,
                     end: offset,
                 })
             })
             .copied();
+    }
+}
+
+/// Makes one definition of the items macro bodies repeat under exclusive conditions, such as a
+/// `cfg_x! { fn f() {} }` beside a `cfg_not_x! { fn f() {} }` or a plain `#[cfg(x)] fn f() {}`.
+///
+/// Rust refuses two items of one name in one scope, so the n-th of a name, kind, owner and
+/// surrounding definition in one body stands for the n-th in every other. The first in the file
+/// stays, and the calls in the rest become its calls.
+fn collapse_twins(facts: &mut FileFacts, mut bodies: Vec<ByteSpan>) {
+    bodies.sort_unstable_by_key(|body| body.start);
+    let mut next_body = 0;
+    let mut open_bodies: Vec<usize> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut occurrences = HashMap::new();
+    let mut survivors = HashMap::new();
+    let mut kept: Vec<usize> = Vec::with_capacity(facts.definitions.len());
+    for (index, definition) in facts.definitions.iter().enumerate() {
+        let start = definition.span.start;
+        while next_body < bodies.len() && bodies[next_body].start <= start {
+            open_bodies.push(next_body);
+            next_body += 1;
+        }
+        open_bodies.retain(|&body| bodies[body].end > start);
+        open.retain(|&outer| facts.definitions[outer].span.end > start);
+        let item = (
+            open.last().map(|&outer| kept[outer]),
+            match definition.kind {
+                SymbolKind::Function => SymbolKind::Method,
+                kind => kind,
+            },
+            definition.owner.as_deref(),
+            definition.name.as_str(),
+        );
+        let occurrence: &mut usize = occurrences
+            .entry((open_bodies.last().copied(), item))
+            .or_default();
+        kept.push(*survivors.entry((*occurrence, item)).or_insert(index));
+        *occurrence += 1;
+        open.push(index);
+    }
+
+    let mut positions = Vec::with_capacity(kept.len());
+    let mut position = 0;
+    for (index, &survivor) in kept.iter().enumerate() {
+        positions.push(position);
+        position += usize::from(survivor == index);
+    }
+    let mut index = 0;
+    facts.definitions.retain(|_| {
+        index += 1;
+        kept[index - 1] == index - 1
+    });
+    for reference in &mut facts.references {
+        reference.enclosing = reference
+            .enclosing
+            .map(|definition| positions[kept[definition]]);
     }
 }
 
@@ -766,13 +930,6 @@ fn text_of(node: Node<'_>, bytes: &[u8], maximum: usize) -> Option<String> {
         boundary -= 1;
     }
     Some(trimmed[..boundary].to_owned())
-}
-
-fn span_of(node: Node<'_>) -> ByteSpan {
-    ByteSpan {
-        start: node.start_byte(),
-        end: node.end_byte(),
-    }
 }
 
 /// The definition's head: up to its `body` field, or its first line when it has none.
@@ -835,7 +992,10 @@ fn collect_syntax_errors(root: Node<'_>, maximum: usize, errors: &mut Vec<Syntax
                 }
                 errors.push(SyntaxError {
                     kind,
-                    span: span_of(node),
+                    span: ByteSpan {
+                        start: node.start_byte(),
+                        end: node.end_byte(),
+                    },
                     line: node.start_position().row + 1,
                 });
             }
@@ -1211,7 +1371,7 @@ fn is_nesting(kind: &str) -> bool {
 ///
 /// Bounded by `max_depth`. A tree deeper than that stops contributing rather than recursing, and
 /// the metric is a floor for that definition like every other count in this crate.
-fn measure(node: Node<'_>, source: &str, limits: ExtractLimits) -> Metrics {
+fn measure(node: Node<'_>, limits: ExtractLimits) -> Metrics {
     let mut metrics = Metrics {
         complexity: 1,
         lines: u32::try_from(
@@ -1232,7 +1392,6 @@ fn measure(node: Node<'_>, source: &str, limits: ExtractLimits) -> Metrics {
         metrics.parameters = u32::try_from(parameters.named_child_count()).unwrap_or(u32::MAX);
     }
 
-    let _ = source;
     let mut stack = vec![(node, 0usize, 0u32)];
     while let Some((current, depth, nesting)) = stack.pop() {
         if depth >= limits.max_depth {
@@ -1262,7 +1421,7 @@ fn measure(node: Node<'_>, source: &str, limits: ExtractLimits) -> Metrics {
 /// Path rules alone miss a `#[cfg(test)] mod tests` inside a production file and misclassify a
 /// production helper that happens to live under `tests/`. Walking the ancestors costs one pass and
 /// answers the question the caller actually has: will excluding tests remove this symbol.
-fn in_test_scope(node: Node<'_>, bytes: &[u8]) -> bool {
+pub(crate) fn in_test_scope(node: Node<'_>, bytes: &[u8]) -> bool {
     const MARKERS: &[&str] = &[
         "#[cfg(test)]",
         "#[test]",

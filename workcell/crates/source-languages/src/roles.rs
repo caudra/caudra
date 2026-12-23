@@ -9,7 +9,7 @@
 /// The ordering is a specificity ranking, not an arbitrary enum order: when two captures land on
 /// the same name token, the higher-specificity kind wins. A method captured both as
 /// `@definition.method` and `@definition.function` must record as a method.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SymbolKind {
     /// A key in a config lane or a heading in a prose lane. Never emits a call edge.
     Section,
