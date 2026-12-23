@@ -10,7 +10,7 @@ Caudra checks syntax and finds symbols without a language server. Code intellige
 Code intelligence reads syntax without type information. It supports the languages the [code tools](/docs/tools/#code-intelligence) read. Other files, including plain text, show `Unsupported`.
 
 - `Syntax` marks missing or unexpected tokens, such as ``missing `;` `` or ``unexpected `}` ``. Run builds, tests, and linters separately for type errors, build failures, and warnings.
-- Caudra matches definitions and references by name. Typed receivers, dynamic dispatch, and macros can cause missing or wrong matches. Treat reference counts as lower bounds.
+- Caudra matches definitions and references by name. It follows renamed imports, and re-exports in Python, JavaScript, and TypeScript. Typed receivers, dynamic dispatch, and calls that a macro generates can cause missing or wrong matches. Treat reference counts as lower bounds.
 - Hover and `code_intel` read signatures and doc comments from the definition's source.
 
 | Match label | Basis |

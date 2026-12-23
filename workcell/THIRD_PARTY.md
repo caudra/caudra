@@ -67,6 +67,11 @@ lexical lane, and their reciprocal-rank fusion) is a reimplementation of the cor
 vendored in this pipeline: it is C++, this is Rust, and the data structures, bounds, cache, and honesty
 vocabulary are our own. The debt is to the design, recorded here to explain the connection.
 
+The rules for reading Rust macros in `src/macro_args.rs` follow ripwire 0.7.3 at
+`b9ee0580714e0645477d9a9c389dfd5e1c6c5d76`, `src/ingest_rustmacroargs.h`: which macros are never
+read, which are read only in their first argument, when a token tree is accepted, and which pieces of
+a rejected one are tried. The code is written here.
+
 Ripwire's on-disk cache blob, its write verbs, its own transport, and its remaining verb families are
 deliberately not ported. `crates/source-code-tools/README.md` records the benchmark comparison against
 the upstream binary.

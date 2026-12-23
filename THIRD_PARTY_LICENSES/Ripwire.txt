@@ -33,6 +33,13 @@ revision above, and v0.6.8 has no root NOTICE. Its THIRD_PARTY.md adds Clojure,
 which is not incorporated here; the seventeen recorded grammar-origin pins
 are unchanged.
 
+The rules for reading calls and items inside Rust macros, in
+workcell/crates/source-code-graph/src/macro_args.rs, follow
+src/ingest_rustmacroargs.h of ripwire v0.7.3, released on 2026-12-22, at
+b9ee0580714e0645477d9a9c389dfd5e1c6c5d76. The implementation is Workcell's
+own. LICENSE is unchanged from the inspected revision above, and v0.7.3 has
+no root NOTICE.
+
 The original ripwire import revision was not recorded. The inspected revision
 is a reproducible source for license and grammar-pin verification, not a claim
 that it was the imported revision. That import provenance remains unresolved.

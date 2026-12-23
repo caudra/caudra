@@ -190,7 +190,7 @@ Code tools and `file_index` read 39 languages and formats.
 
 Rust, Python, TypeScript, JavaScript, Gleam, Go, HTML, Java, C, C++, CUDA, Objective-C, C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, Lua, Elixir, Markdown, Typst, Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make, CMake, Protobuf, XML, and TLA+.
 
-Counts and reach are lower bounds. A call through dynamic dispatch, a callback, or a macro adds no edge, so zero means none was found. A symbol name that matches nothing is refused with up to five close matches. A name that files use but the tree never defines, such as a library function, is refused as external, with a few of the files that use it.
+Counts and reach are lower bounds. A call through dynamic dispatch or a callback, or one a macro generates, adds no edge, so zero means none was found. A symbol name that matches nothing is refused with up to five close matches. A name that files use but the tree never defines, such as a library function, is refused as external, with a few of the files that use it.
 
 ### `source_code_context` {#source_code_context}
 
