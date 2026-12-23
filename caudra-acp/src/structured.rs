@@ -23,6 +23,7 @@ use caudra_storage::id::{CallId, SessionRef};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::{StateDir, StorageError};
+use caudra_terminal_host::status::RequestDelay;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::warn;
@@ -128,6 +129,8 @@ const NAMESPACE_POINTER: &str = "/params/update/_meta/caudra";
 const PLAIN_ONLY_POINTER: &str = "/params/update/_meta/caudra/plainOnly";
 pub(crate) const REQUIRED: &str =
     "Initialize with caudra/structuredOutput: 1 to read structured output";
+/// The shortest wait for a retry worth telling beyond the chat.
+const RETRY_TOLD_FROM_MS: u64 = 5_000;
 const INVALID_PAGE: &str =
     "offset must be a UTF-8 byte boundary and limit must be between 4 and 65536";
 const OUTPUT_UNAVAILABLE: &str =
@@ -883,6 +886,22 @@ pub(crate) fn request_wait_later(mut params: Value, later: Duration) -> Value {
     params
 }
 
+/// Why the request `event` tells of takes unusually long, if it does. A wait too short to read
+/// about is no delay.
+fn request_delay(event: &AgentEvent) -> Option<RequestDelay> {
+    match event {
+        AgentEvent::RequestWait { wait: Some(wait) } if wait.elapsed_ms >= wait.slow_after_ms => {
+            Some(RequestDelay::Slow {
+                provider: wait.provider.clone(),
+            })
+        }
+        AgentEvent::Retry { delay_ms, .. } if *delay_ms >= RETRY_TOLD_FROM_MS => {
+            Some(RequestDelay::Retrying)
+        }
+        _ => None,
+    }
+}
+
 /// A decision event as the agent serializes it, with the config key its
 /// title names and, when it draws one, its chip's words and tone.
 fn decision(
@@ -1039,10 +1058,10 @@ impl Stream {
                     outbound.call_tail(id, run, params);
                 }
                 (AgentEvent::RequestWait { wait: None }, None, _) => {
-                    outbound.request_wait(params, false);
+                    outbound.request_wait(params, false, None);
                 }
                 (AgentEvent::RequestWait { .. } | AgentEvent::Retry { .. }, None, _) => {
-                    outbound.request_wait(params, true);
+                    outbound.request_wait(params, true, request_delay(event));
                 }
                 _ => send(params, run_scoped(event)),
             }

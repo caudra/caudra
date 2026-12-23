@@ -1515,14 +1515,17 @@ impl LinkHub {
                         )
                     };
                     let status = match announced.activity.as_ref().filter(|_| !announced.offline) {
-                        Some(activity) => status.running(
-                            activity.subagents.iter().map(pane_subagent).collect(),
-                            activity.more,
-                            activity.shells,
-                            activity.running_shells.iter().map(pane_shell).collect(),
-                            activity.todos.clone(),
-                            activity.mode,
-                        ),
+                        Some(activity) => SessionStatus {
+                            request: activity.request.clone(),
+                            ..status.running(
+                                activity.subagents.iter().map(pane_subagent).collect(),
+                                activity.more,
+                                activity.shells,
+                                activity.running_shells.iter().map(pane_shell).collect(),
+                                activity.todos.clone(),
+                                activity.mode,
+                            )
+                        },
                         None => status,
                     };
                     if node.controls_only(&announced.holder.instance) {

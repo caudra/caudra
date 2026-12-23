@@ -167,6 +167,19 @@ class LiveCardTest {
   }
 
   @Test
+  fun a_request_that_takes_long_replaces_working() {
+    fun card(request: String, state: String = "working", todos: String? = null) =
+      cardText(snapshot(payload(state = state, reason = "question", todos = todos).put("request", JSONObject(request))), countsOnly = false)
+    val slow = """{"kind":"slow","provider":"Anthropic"}"""
+    assertEquals("Anthropic is slow to respond", card(slow).text)
+    assertEquals("Trying the request again", card("""{"kind":"retrying"}""").text)
+    assertEquals("Working", card("""{"kind":"later"}""").text)
+    assertEquals("Has a question for you", card(slow, state = "blocked").text)
+    val listed = """{"items":[{"text":"Read","status":"in_progress"}],"first":0,"done":0,"total":1,"cancelled":0,"focus":0}"""
+    assertEquals("Anthropic is slow to respond · 2 subagents · 1 shell", card(slow, todos = listed).subText)
+  }
+
+  @Test
   fun blocked_card_asks_for_review() {
     val text = cardText(snapshot(payload(state = "blocked", reason = "permission", todos = null)), countsOnly = false)
     assertEquals("Review", text.chip)

@@ -32,14 +32,16 @@ use caudra_storage::id::MessageId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
 use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_terminal_host::status::RequestDelay;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
-    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, RENDERS, TAIL_LINES, bounded,
-    bounded_output, handle, page, preview, request_wait_later, stored_output,
+    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, RENDERS, RETRY_TOLD_FROM_MS, TAIL_LINES,
+    bounded, bounded_output, handle, page, preview, request_delay, request_wait_later,
+    stored_output,
 };
 use crate::asks::ClientProfile;
 use crate::laid_out::LAID_OUT;
@@ -50,6 +52,8 @@ use crate::{restore, translate};
 
 const CALL: &str = "structured-call";
 const MODEL: &str = "openai/gpt-5";
+const PROVIDER: &str = "OpenAI";
+const SLOW_AFTER_MS: u64 = 20_000;
 const CWD: &str = "/project";
 const BODY: &str = "hello\n";
 const UNICODE: &str = "λ";
@@ -405,6 +409,35 @@ fn structured_preview_contract(_: ()) {
 #[test_case(json!({"delay_ms": 500}) => json!({"delay_ms": 0}) ; "about_to_retry")]
 fn a_request_wait_told_later_moved_on(event: Value) -> Value {
     request_wait_later(json!({ "event": event }), Duration::from_secs(2))["event"].take()
+}
+
+#[test_case(request_waiting(SLOW_AFTER_MS - 1) => None ; "waiting")]
+#[test_case(request_waiting(SLOW_AFTER_MS) => Some(RequestDelay::Slow { provider: PROVIDER.into() }) ; "slow")]
+#[test_case(retrying(RETRY_TOLD_FROM_MS - 1) => None ; "retrying_soon")]
+#[test_case(retrying(RETRY_TOLD_FROM_MS) => Some(RequestDelay::Retrying) ; "retrying")]
+#[test_case(AgentEvent::RequestWait { wait: None } => None ; "output_came")]
+fn a_request_is_delayed_once_its_wait_is_long(event: AgentEvent) -> Option<RequestDelay> {
+    request_delay(&event)
+}
+
+fn request_waiting(elapsed_ms: u64) -> AgentEvent {
+    AgentEvent::RequestWait {
+        wait: Some(Box::new(RequestWait {
+            provider: PROVIDER.into(),
+            model: MODEL.into(),
+            accepted: false,
+            elapsed_ms,
+            slow_after_ms: SLOW_AFTER_MS,
+        })),
+    }
+}
+
+fn retrying(delay_ms: u64) -> AgentEvent {
+    AgentEvent::Retry {
+        attempt: 1,
+        message: String::new(),
+        delay_ms,
+    }
 }
 
 #[test_case((); "event_contract_and_connection_gate")]

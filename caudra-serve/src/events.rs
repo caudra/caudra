@@ -32,7 +32,7 @@ use caudra_link::todos::TodoSummary;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
 use caudra_storage::{StateDir, StorageError};
-use caudra_terminal_host::status::{PaneMode, PaneShell, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{PaneMode, PaneShell, PaneState, PaneSubagent, RequestDelay};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
@@ -133,6 +133,9 @@ pub struct Activity {
     pub todos: Option<TodoSummary>,
     #[serde(default)]
     pub mode: PaneMode,
+    /// Why the main agent's request takes unusually long, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestDelay>,
 }
 
 /// The first [`MAX_LISTED_SUBAGENTS`] of `subagents` under names cut to
@@ -165,6 +168,7 @@ impl Activity {
             running_shells: listed_shells(shells),
             todos: None,
             mode: PaneMode::Build,
+            request: None,
         }
     }
 }
@@ -376,6 +380,10 @@ pub(crate) struct SessionStatus {
     /// not say, as a terminal or a node too old to tell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PaneMode>,
+    /// Why the main agent's request takes unusually long, where the holder
+    /// says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestDelay>,
     /// `None` once the session is open nowhere.
     pub holder: Option<Holder>,
     /// The server closed the session, which has not stopped yet.
@@ -549,20 +557,22 @@ struct Listed {
 
 impl SessionStatus {
     fn new(session: SessionId, holder: Holder, activity: Option<Activity>) -> Self {
-        let (state, subagents, more, shells, running_shells, todos, mode) = activity.map_or(
-            (None, Vec::new(), 0, None, Vec::new(), None, None),
-            |activity| {
-                (
-                    Some(activity.state),
-                    activity.subagents,
-                    activity.more,
-                    Some(activity.shells),
-                    activity.running_shells,
-                    activity.todos,
-                    Some(activity.mode),
-                )
-            },
-        );
+        let (state, subagents, more, shells, running_shells, todos, mode, request) = activity
+            .map_or(
+                (None, Vec::new(), 0, None, Vec::new(), None, None, None),
+                |activity| {
+                    (
+                        Some(activity.state),
+                        activity.subagents,
+                        activity.more,
+                        Some(activity.shells),
+                        activity.running_shells,
+                        activity.todos,
+                        Some(activity.mode),
+                        activity.request,
+                    )
+                },
+            );
         Self {
             session,
             node: SELF_NODE.to_owned(),
@@ -573,6 +583,7 @@ impl SessionStatus {
             running_shells,
             todos,
             mode,
+            request,
             holder: Some(holder),
             stopping: false,
             held_by: None,
@@ -603,6 +614,7 @@ impl SessionStatus {
             running_shells: Vec::new(),
             todos: None,
             mode: None,
+            request: None,
             holder: Some(holder),
             stopping: false,
             held_by: Some(held_by),
@@ -659,6 +671,7 @@ impl SessionStatus {
             running_shells: Vec::new(),
             todos: None,
             mode: None,
+            request: None,
             holder: None,
             stopping: false,
             held_by: None,
