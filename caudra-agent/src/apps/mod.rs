@@ -14,6 +14,7 @@
 
 pub mod decisions;
 pub mod health;
+pub mod held;
 pub mod host;
 pub mod mcp;
 pub mod skill;

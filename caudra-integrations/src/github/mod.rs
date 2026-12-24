@@ -43,6 +43,7 @@ use crate::model::{Account, MergeMethod, ReferenceKind, UpdateMethod};
 use crate::references::References;
 use crate::repositories::Repositories;
 use api::Api;
+use pulls::REPOS;
 use wire::User;
 
 const TOKEN_FIELD: &str = "token";
@@ -236,6 +237,13 @@ impl Integration for GitHub {
 
     fn references(&self) -> Option<&dyn References> {
         Some(self)
+    }
+
+    fn repository_of(&self, path: &[&str]) -> Option<String> {
+        let [REPOS, owner, name, ..] = path else {
+            return None;
+        };
+        Some(format!("{owner}/{name}"))
     }
 
     fn media(&self) -> Option<&dyn Media> {

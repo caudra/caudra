@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use globset::GlobSet;
+use globset::{GlobBuilder, GlobSet};
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -17,7 +17,7 @@ use caudra_storage::spaces::ALL_SPACES;
 use caudra_storage::spaces::limits::{BlockedCall, Budget, ItemSet, Limits, LimitsError};
 use caudra_storage::thinking::effort_rank;
 
-use crate::{Effect, PermissionRule, ToolKey, ToolKeyParseError, model_glob};
+use crate::{Effect, PermissionRule, ToolKey, ToolKeyParseError};
 
 /// Tools that only carry other calls or show what a call already returned.
 /// Each carried call is checked on its own, so blocking the carrier would
@@ -53,10 +53,12 @@ pub enum LimitPart {
     Skill,
     McpServer,
     Connection,
+    /// A repository or project of any connection.
+    Repository,
 }
 
 impl LimitPart {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Tool,
         Self::Website,
         Self::Model(ModelUse::Chat),
@@ -68,6 +70,7 @@ impl LimitPart {
         Self::Skill,
         Self::McpServer,
         Self::Connection,
+        Self::Repository,
     ];
 
     fn set(self, limits: &Limits) -> Option<&ItemSet> {
@@ -83,6 +86,7 @@ impl LimitPart {
             Self::Skill => &limits.skills,
             Self::McpServer => &limits.mcp_servers,
             Self::Connection => &limits.connections,
+            Self::Repository => &limits.repositories,
         }
         .as_ref()
     }
@@ -97,6 +101,7 @@ impl LimitPart {
             Self::Skill => "skill",
             Self::McpServer => "MCP server",
             Self::Connection => "connection",
+            Self::Repository => "repository",
         }
     }
 }
@@ -140,6 +145,8 @@ pub struct Blocked {
 pub enum Refusal {
     #[error(transparent)]
     Blocked(#[from] Blocked),
+    #[error("{by} does not allow every {}, and this call does not say which one it uses", .part.noun())]
+    Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
     Paused { by: LevelOwner },
     #[error("{by} has spent its budget of {budget}{}", starts_over(*.next))]
@@ -205,12 +212,17 @@ impl Matcher {
             });
             return Ok(Self::Hosts(hosts.collect::<Result<_, _>>()?));
         }
+        let glob = |name: &str| {
+            GlobBuilder::new(name)
+                .case_insensitive(part == LimitPart::Repository)
+                .build()
+        };
         let mut names = GlobSet::builder();
         for item in items {
-            names.add(model_glob(item)?);
+            names.add(glob(item)?);
             if part == LimitPart::Tool {
                 for below in BELOW_A_TOOL {
-                    names.add(model_glob(&format!("{item}{below}"))?);
+                    names.add(glob(&format!("{item}{below}"))?);
                 }
             }
         }
@@ -299,11 +311,13 @@ impl Level {
         &self.limits
     }
 
+    fn set(&self, part: LimitPart) -> Option<&PartSet> {
+        self.sets.iter().find(|set| set.part == part)
+    }
+
     fn allows(&self, part: LimitPart, item: &str) -> bool {
-        self.sets
-            .iter()
-            .filter(|set| set.part == part)
-            .all(|set| set.items.matches(item) == set.only)
+        self.set(part)
+            .is_none_or(|set| set.items.matches(item) == set.only)
     }
 }
 
@@ -325,9 +339,7 @@ impl EffectiveLimits {
     /// Whether any level limits `part`, so a caller with nothing to filter
     /// can skip the work.
     pub fn limits_part(&self, part: LimitPart) -> bool {
-        self.levels
-            .iter()
-            .any(|level| level.sets.iter().any(|set| set.part == part))
+        self.levels.iter().any(|level| level.set(part).is_some())
     }
 
     /// Whether every level allows `item`. An MCP server's tool also needs its
@@ -347,6 +359,18 @@ impl EffectiveLimits {
             Some(level) => Err(Blocked {
                 part,
                 item: item.to_owned(),
+                by: level.owner.clone(),
+            }),
+        }
+    }
+
+    /// Refuses a call that may use any item of `part`, once a level limits
+    /// them.
+    pub fn check_unnamed(&self, part: LimitPart) -> Result<(), Refusal> {
+        match self.levels.iter().find(|level| level.set(part).is_some()) {
+            None => Ok(()),
+            Some(level) => Err(Refusal::Unnamed {
+                part,
                 by: level.owner.clone(),
             }),
         }
@@ -438,6 +462,30 @@ mod tests {
     fn a_website_covers_its_subdomains(host: &str, allowed: bool) {
         let limits = chain(r#"{"websites":{"only":["github.com"]}}"#, "{}");
         assert_eq!(limits.allows(LimitPart::Website, host), allowed);
+    }
+
+    #[test_case("caudra/caudra", true; "one_of_its_owner")]
+    #[test_case("Caudra/Secret", false; "a_blocked_one_in_any_spelling")]
+    #[test_case("caudra-labs/caudra", false; "one_of_another_owner")]
+    fn a_repository_needs_every_level(repository: &str, allowed: bool) {
+        let limits = chain(
+            r#"{"repositories":{"only":["caudra/*"]}}"#,
+            r#"{"repositories":{"except":["caudra/secret"]}}"#,
+        );
+        assert_eq!(limits.allows(LimitPart::Repository, repository), allowed);
+    }
+
+    #[test]
+    fn a_call_names_what_it_uses_only_where_that_is_limited() {
+        let limits = chain("{}", r#"{"repositories":{"except":["caudra/secret"]}}"#);
+        limits.check_unnamed(LimitPart::Connection).unwrap();
+        assert_eq!(
+            limits.check_unnamed(LimitPart::Repository),
+            Err(Refusal::Unnamed {
+                part: LimitPart::Repository,
+                by: LevelOwner::Task(INNER.into()),
+            })
+        );
     }
 
     #[test_case("mcp:github.list_issues", false; "its_tool")]

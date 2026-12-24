@@ -203,6 +203,8 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connections: Option<ItemSet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
 }
 
@@ -258,6 +260,7 @@ impl Limits {
             ("skills", &self.skills),
             ("mcp_servers", &self.mcp_servers),
             ("connections", &self.connections),
+            ("repositories", &self.repositories),
         ]
         .into_iter()
         .filter_map(|(part, set)| Some((part, set.as_ref()?)))
