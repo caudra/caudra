@@ -128,6 +128,7 @@ async fn compact(
             options: RequestOptions {
                 purpose: Some(LedgerPurpose::Compaction.storage_name()),
                 cross: None,
+                space: Some(base.space.clone()),
                 ..last.opts.clone()
             },
             cache_key: last.cache_key.as_ref(),
@@ -140,6 +141,7 @@ async fn compact(
         history,
         event_tx,
         &base.config,
+        &base.space,
         extractor.as_ref(),
         retention,
         cache,

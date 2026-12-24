@@ -8,7 +8,7 @@ use color_eyre::eyre::{Context, eyre};
 use caudra_config::settings::env_whole_number;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::{Model, ModelPurpose};
-use caudra_providers::provider::{PROVIDER_PRIORITY, custom_default, signed_in_defaults};
+use caudra_providers::provider::{PROVIDER_PRIORITY, available_default};
 use caudra_providers::{HistoryItem, active_history_items, resolve_history_head};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ItemId, SessionId};
@@ -105,7 +105,7 @@ pub fn resolve_model(
         }
         return Model::from_spec(spec).context("invalid default_model in config");
     }
-    auto_detect_model(policy).ok_or_else(|| {
+    available_default(policy).ok_or_else(|| {
         let policy_note = if policy.is_restrictive() {
             "\nnote: an allowed_models/excluded_models policy is active and may exclude every candidate"
         } else {
@@ -124,13 +124,6 @@ pub fn signed_out_model(policy: &caudra_config::ModelPolicy) -> Option<Model> {
         .iter()
         .filter_map(|slug| Model::curated_default(slug, ModelPurpose::Best))
         .find(|model| policy.allows(&model.spec()))
-}
-
-fn auto_detect_model(policy: &caudra_config::ModelPolicy) -> Option<Model> {
-    [ModelPurpose::Best, ModelPurpose::Fast]
-        .into_iter()
-        .find_map(|purpose| signed_in_defaults(purpose, policy).next())
-        .or_else(|| custom_default(policy))
 }
 
 /// Built-in slugs keep their compiled protocol, model catalog and auth wiring,

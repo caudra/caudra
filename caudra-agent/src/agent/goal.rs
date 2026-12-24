@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::provider::{Provider, from_model_async};
 use caudra_providers::{
@@ -1235,6 +1236,7 @@ fn assume_progress() -> bool {
 pub(crate) struct Evaluator<'a> {
     pub provider: &'a dyn Provider,
     pub model: &'a Model,
+    pub space: &'a SpaceContext,
     pub history: &'a [Message],
     pub condition: &'a str,
     pub evaluation: u32,
@@ -1265,6 +1267,7 @@ impl Evaluator<'_> {
             let response = match evaluator_request(
                 self.provider,
                 model,
+                self.space,
                 &messages,
                 crate::prompt::GOAL_EVALUATOR,
                 self.event_tx,
@@ -1333,9 +1336,11 @@ impl Evaluator<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluator_request(
     provider: &dyn Provider,
     model: &Model,
+    space: &SpaceContext,
     messages: &[Message],
     system: &str,
     event_tx: &EventSender,
@@ -1352,7 +1357,7 @@ pub(crate) async fn evaluator_request(
         Some(event_tx),
         cancel,
         retry_now,
-        RequestOptions::for_purpose(LedgerPurpose::Goal.storage_name()),
+        RequestOptions::for_purpose(LedgerPurpose::Goal.storage_name(), space),
         None,
     )
     .await
@@ -1831,6 +1836,7 @@ mod tests {
             evaluator_request(
                 &provider,
                 &model,
+                &SpaceContext::detached(),
                 &[],
                 "system",
                 &event_tx,

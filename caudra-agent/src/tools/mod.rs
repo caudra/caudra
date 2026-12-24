@@ -63,6 +63,7 @@ use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{CODE_INTEL_TOOL_NAME, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::RequestOptions;
 use caudra_providers::calibration;
@@ -575,6 +576,9 @@ pub struct ToolContext {
     /// so a tool can always tell which conversation it is serving. `None`
     /// when there is no session at all, like the `caudra index` one-shot.
     pub session_id: Option<SessionRef>,
+    /// The space this run works in. A subagent inherits its parent's, with
+    /// the limits given to it alone added.
+    pub space: SpaceContext,
     /// The session tree's secrets, which its local shell commands receive. Shared with
     /// subagents. `None` without a session.
     pub secrets: Option<SessionSecrets>,
@@ -947,6 +951,7 @@ pub fn standalone_tool_ctx(
         mode: mode.clone(),
         plan: None,
         session_id: None,
+        space: SpaceContext::detached(),
         secrets: None,
         task_environment: crate::template::env_vars(),
         context_publisher: None,

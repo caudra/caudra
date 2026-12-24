@@ -1,0 +1,308 @@
+//! Which space a session works in. A stored session keeps the space it is
+//! stored under. A new one works where the user asked for, else in the space
+//! its folder's project belongs to, else in General.
+
+use std::path::Path;
+
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::SpaceContext;
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::project_identity::{ProjectId, ProjectMatch};
+use caudra_storage::project_registry::ProjectRegistryError;
+use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError, SpaceTree};
+use caudra_storage::{StateClass, StateDir};
+use thiserror::Error;
+
+use crate::projects;
+
+/// Why a session cannot start in the space it was to work in.
+#[derive(Debug, Error)]
+pub enum EnterError {
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
+    #[error(transparent)]
+    Project(#[from] ProjectRegistryError),
+    #[error("this session works in {stored:?}; start a new session to work in {asked:?}")]
+    Elsewhere { stored: String, asked: String },
+    #[error(
+        "the project {project:?} belongs to {home:?}; share it with {asked:?} to work on it there"
+    )]
+    NotShared {
+        project: String,
+        home: String,
+        asked: String,
+    },
+    #[error(
+        "this folder looks like the project {project:?} in {home:?}; pass `--space {home:?}` to work there, or run `caudra project unbind` if it is another project"
+    )]
+    Unconfirmed { project: String, home: String },
+}
+
+impl From<SessionError> for EnterError {
+    fn from(error: SessionError) -> Self {
+        Self::Space(error.into())
+    }
+}
+
+/// Enters the space `session` works in, `asked` being the one the user chose
+/// for it. Blocks on storage and on git.
+pub fn enter(
+    state: &StateDir,
+    session: Option<SessionId>,
+    asked: Option<SpaceId>,
+    cwd: &Path,
+) -> Result<SpaceContext, EnterError> {
+    if asked == Some(ALL_SPACES) {
+        return Err(SpaceError::Baseline.into());
+    }
+    let database = open(state)?;
+    let tree = database.spaces().tree()?;
+    let stored = match session {
+        Some(session) => database.spaces().session_space(session)?,
+        None => None,
+    };
+    let space = match (stored, asked) {
+        (Some(stored), Some(asked)) if stored != asked => {
+            return Err(EnterError::Elsewhere {
+                stored: name(&tree, stored),
+                asked: name(&tree, asked),
+            });
+        }
+        (Some(stored), _) => stored,
+        (None, asked) => space_for(state, &database, &tree, asked, cwd)?,
+    };
+    Ok(SpaceContext::enter(state, session, space)?)
+}
+
+/// The space `session` is stored under now, else the one it was `given`, for
+/// a copy that is to work where its source does.
+pub fn of_session(
+    state: &StateDir,
+    session: SessionId,
+    given: Option<SpaceId>,
+) -> Result<Option<SpaceId>, SpaceError> {
+    Ok(open(state)?.spaces().session_space(session)?.or(given))
+}
+
+fn space_for(
+    state: &StateDir,
+    database: &SessionDatabase,
+    tree: &SpaceTree,
+    asked: Option<SpaceId>,
+    cwd: &Path,
+) -> Result<SpaceId, EnterError> {
+    if !tree.is_used() {
+        return Ok(asked.unwrap_or(GENERAL));
+    }
+    let Some(ProjectMatch {
+        project, confirmed, ..
+    }) = projects::shared(state).project_for(cwd)
+    else {
+        return Ok(asked.unwrap_or(GENERAL));
+    };
+    let item = project.to_string();
+    let home = tree.home(ItemKind::Project, &item);
+    match asked {
+        Some(asked) if tree.access(asked, ItemKind::Project, &item).is_none() => {
+            Err(EnterError::NotShared {
+                project: project_name(database, project)?,
+                home: name(tree, home),
+                asked: name(tree, asked),
+            })
+        }
+        Some(asked) => Ok(asked),
+        None if confirmed || home == GENERAL => Ok(home),
+        None => Err(EnterError::Unconfirmed {
+            project: project_name(database, project)?,
+            home: name(tree, home),
+        }),
+    }
+}
+
+fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
+    SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
+}
+
+fn name(tree: &SpaceTree, space: SpaceId) -> String {
+    tree.get(space)
+        .map_or_else(|| space.to_string(), |space| space.name.clone())
+}
+
+fn project_name(
+    database: &SessionDatabase,
+    project: ProjectId,
+) -> Result<String, ProjectRegistryError> {
+    Ok(database
+        .project_registry()
+        .get(project)?
+        .map_or_else(|| project.to_string(), |record| record.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{Access, NewSpace};
+    use tempfile::{TempDir, tempdir};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::StoredSession;
+
+    const ACTOR: &str = "test";
+    const OUTER: &str = "Caudra";
+    const OTHER: &str = "Client";
+    const PROJECT: &str = "api";
+    const MODEL: &str = "test/model";
+
+    struct Fixture {
+        _directory: TempDir,
+        state: StateDir,
+        cwd: PathBuf,
+        project: ProjectId,
+        home: SpaceId,
+        other: SpaceId,
+    }
+
+    impl Fixture {
+        /// Two spaces, one of them home to the project `decided_by` bound the
+        /// working folder to.
+        fn new(decided_by: DecidedBy) -> Self {
+            crate::engine::run_in_process();
+            let directory = tempdir().unwrap();
+            let state = StateDir::from_path(directory.path().join("state"));
+            let cwd = directory.path().join("api");
+            fs::create_dir_all(&cwd).unwrap();
+            let database = open(&state).unwrap();
+            let project = database
+                .project_registry()
+                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+                .unwrap()
+                .id;
+            projects::bind(&state, &cwd, project, decided_by).unwrap();
+            let [home, other] = [OUTER, OTHER].map(|name| {
+                let space = NewSpace {
+                    name: name.to_owned(),
+                    parent: ALL_SPACES,
+                    limits: Limits::default(),
+                    default_mode: None,
+                };
+                database.spaces().create(space, ACTOR).unwrap().id
+            });
+            database
+                .spaces()
+                .set_home(ItemKind::Project, &project.to_string(), home, ACTOR)
+                .unwrap();
+            Self {
+                _directory: directory,
+                state,
+                cwd,
+                project,
+                home,
+                other,
+            }
+        }
+
+        fn enter(&self, asked: Option<SpaceId>) -> Result<SpaceId, EnterError> {
+            self.resume(None, asked)
+        }
+
+        fn resume(
+            &self,
+            session: Option<SessionId>,
+            asked: Option<SpaceId>,
+        ) -> Result<SpaceId, EnterError> {
+            enter(&self.state, session, asked, &self.cwd).map(|context| context.held().space())
+        }
+
+        fn store(&self, space: SpaceId) -> SessionId {
+            let mut session = StoredSession::new(MODEL, self.cwd.to_str().unwrap());
+            session.set_space(Some(space));
+            open(&self.state).unwrap().save(&session, None).unwrap();
+            session.id
+        }
+    }
+
+    #[test]
+    fn a_folder_opens_in_the_space_of_its_project() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        assert_eq!(fixture.enter(None).unwrap(), fixture.home);
+        assert_eq!(fixture.enter(Some(fixture.home)).unwrap(), fixture.home);
+    }
+
+    #[test]
+    fn a_folder_nobody_confirmed_asks_before_it_opens_in_another_space() {
+        let fixture = Fixture::new(DecidedBy::Auto);
+        assert!(matches!(
+            fixture.enter(None),
+            Err(EnterError::Unconfirmed { project, home }) if project == PROJECT && home == OUTER
+        ));
+        assert_eq!(fixture.enter(Some(fixture.home)).unwrap(), fixture.home);
+        open(&fixture.state)
+            .unwrap()
+            .spaces()
+            .set_home(
+                ItemKind::Project,
+                &fixture.project.to_string(),
+                GENERAL,
+                ACTOR,
+            )
+            .unwrap();
+        assert_eq!(fixture.enter(None).unwrap(), GENERAL);
+    }
+
+    #[test]
+    fn another_space_opens_a_folder_only_once_its_project_is_shared() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        assert!(matches!(
+            fixture.enter(Some(fixture.other)),
+            Err(EnterError::NotShared { home, asked, .. }) if home == OUTER && asked == OTHER
+        ));
+        open(&fixture.state)
+            .unwrap()
+            .spaces()
+            .share(
+                ItemKind::Project,
+                &fixture.project.to_string(),
+                fixture.other,
+                Some(Access::Use),
+                ACTOR,
+            )
+            .unwrap();
+        assert_eq!(fixture.enter(Some(fixture.other)).unwrap(), fixture.other);
+    }
+
+    #[test]
+    fn a_stored_session_keeps_its_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let session = Some(fixture.store(fixture.other));
+        assert_eq!(fixture.resume(session, None).unwrap(), fixture.other);
+        assert!(matches!(
+            fixture.resume(session, Some(fixture.home)),
+            Err(EnterError::Elsewhere { stored, asked }) if stored == OTHER && asked == OUTER
+        ));
+    }
+
+    #[test_case(ALL_SPACES; "the_baseline")]
+    #[test_case(SpaceId::from_bytes([7; 16]); "a_space_that_is_gone")]
+    fn no_session_starts_where_no_work_happens(asked: SpaceId) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        assert!(fixture.enter(Some(asked)).is_err());
+    }
+
+    #[test]
+    fn nobody_looks_for_a_project_before_spaces_are_used() {
+        crate::engine::run_in_process();
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().join("state"));
+        let context = enter(&state, None, None, directory.path()).unwrap();
+        assert_eq!(context.held().space(), GENERAL);
+        assert_eq!(projects::status(&state, directory.path()).unwrap(), None);
+    }
+}

@@ -30,6 +30,7 @@ use caudra_agent::{
     QueueItemId, SteeringQueue, SteeringQueueReceiver, SubagentInfo, steering_queue,
 };
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -923,6 +924,7 @@ impl TestServer {
             outbound: self.server.outbound.session(),
             cwd: PathBuf::new(),
             runtime: Default::default(),
+            space: SpaceContext::detached(),
             model_policy: Arc::new(ModelPolicy::default()),
             btw: Btw::default(),
             composing: Composing::default(),

@@ -15,6 +15,7 @@ use async_lock::{Mutex, MutexGuard as AsyncMutexGuard};
 use caudra_config::ToolKey;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     AutopilotConfig, HooksConfig, MessagingConfig, ModelPolicy, PermissionRule, ResumeInterrupted,
     SnapshotsConfig,
@@ -644,6 +645,7 @@ impl TestSession {
             seed(&mut store);
         }
         let mut params = InteractiveParams {
+            space: SpaceContext::detached(),
             model: self.model.clone(),
             config: self.config(),
             permissions_config: PermissionsConfig {

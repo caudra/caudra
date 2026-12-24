@@ -50,6 +50,7 @@ use caudra_agent::{
     goal_kickoff_message,
 };
 use caudra_config::decisions::DecisionsConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AutopilotConfig, HooksConfig, ModelPolicy, SnapshotsConfig};
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_hooks::snapshot::{ArmOrigin, FiringSummary, HookEvent, PauseSource};
@@ -70,7 +71,7 @@ use caudra_storage::autopilot::{
 use caudra_storage::goal_log::{
     GoalEnd, GoalEvaluationOutcome, StoredGoalEvaluation, StoredGoalRecord,
 };
-use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
     PermissionMode as StoredPermissionMode, SessionDatabase, SessionLease, StoredMode,
@@ -1432,6 +1433,8 @@ impl SdkWriter {
 
 pub struct SdkParams {
     pub cli: Cli,
+    /// The space the session works in, unless it is stored under another.
+    pub space: SpaceId,
     pub model: Model,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
@@ -1514,6 +1517,7 @@ impl PromptContext<'_> {
 pub fn run(params: SdkParams) -> Result<()> {
     let SdkParams {
         cli,
+        space,
         model,
         mut config,
         permissions_config,
@@ -1560,6 +1564,9 @@ pub fn run(params: SdkParams) -> Result<()> {
         config.system_prompt_profile.as_deref(),
         system_prompt_override.is_some(),
     )?;
+    let storage = StateDir::resolve().context("resolve state dir")?;
+    let space = SpaceContext::enter(&storage, Some(session_id.id()), space)?;
+    let model_policy = Arc::new(model_policy.within(&space));
     let session_permission_mode =
         startup_permission_mode(&cli, requested_permission_mode, session_permission_mode);
     let requested_permission_mode =
@@ -1641,6 +1648,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         move || shared.lock().unwrap().mode.clone()
     });
     let mut handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
+        space,
         model,
         config: config.clone(),
         permissions_config,

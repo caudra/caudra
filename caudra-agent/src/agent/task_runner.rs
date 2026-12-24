@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use async_lock::Semaphore;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::Provider;
@@ -641,6 +642,7 @@ pub struct TaskHostContext {
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     pub default_task_prompt_profile_name: Arc<str>,
     pub model_policy: Arc<ModelPolicy>,
+    pub space: SpaceContext,
     pub timeouts: Timeouts,
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
     pub tool_output_lines: ToolOutputLines,
@@ -707,6 +709,7 @@ impl TaskHostContext {
             prompt_profiles: Arc::clone(&params.prompt_profiles),
             default_task_prompt_profile_name: Arc::clone(&params.default_task_prompt_profile_name),
             model_policy: Arc::clone(&params.model_policy),
+            space: params.space.clone(),
             timeouts: params.timeouts,
             tool_output_store: params.tool_output_store.clone(),
             tool_output_lines: params.tool_output_lines,
@@ -750,6 +753,7 @@ impl TaskHostContext {
             prompt_profiles: Arc::clone(&ctx.prompt_profiles),
             default_task_prompt_profile_name: Arc::clone(&ctx.default_task_prompt_profile_name),
             model_policy: Arc::clone(&ctx.model_policy),
+            space: ctx.space.clone(),
             timeouts: ctx.timeouts,
             tool_output_store: ctx.tool_output_store.clone(),
             tool_output_lines: ctx.tool_output_lines,
@@ -823,6 +827,7 @@ impl TaskHostContext {
             mode,
             plan: self.plan.clone(),
             session_id: self.session_id.clone(),
+            space: self.space.clone(),
             secrets: self.secrets.clone(),
             task_environment: self.task_environment.clone(),
             context_publisher: self.context_publisher.clone(),

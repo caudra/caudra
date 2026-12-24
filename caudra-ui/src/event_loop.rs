@@ -122,6 +122,7 @@ use caudra_agent::{
 use caudra_config::decision_features_file::set_decision_feature_mode;
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     AutopilotConfig, FeatureMode, HooksConfig, ModelPolicy, PermissionsConfig, SnapshotsConfig,
     UiConfig, fail_closed_permissions, try_load_permissions,
@@ -151,6 +152,7 @@ use caudra_storage::sessions::{
     SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation,
     SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::state::WorkspaceTabs;
 use caudra_storage::worktrees;
 use caudra_workcell::WebsearchControl;
@@ -4096,18 +4098,26 @@ impl<'t> EventLoop<'t> {
         // on drop, so a trigger left behind here would kill the request before
         // it left the ground. The request's own timeout bounds it.
         let cancel = CancelToken::none();
-        smol::spawn(async move {
-            let result = caudra_agent::agent::title::for_prompt(
+        let storage = self.ctx.storage.clone();
+        let titled = async move {
+            let space = smol::unblock(move || SpaceContext::enter(&storage, Some(id), GENERAL))
+                .await
+                .map_err(|refused| refused.to_string())?;
+            let (_, outcome) = caudra_agent::agent::title::for_prompt(
                 &slot.provider,
                 &slot.model,
                 timeouts,
-                &model_policy,
+                &model_policy.within(&space),
+                &space,
                 &prompt,
                 &cancel,
             )
             .await
-            .map_err(|error| error.user_message())
-            .and_then(|(_, outcome)| outcome.title.ok_or_else(|| NO_TITLE_ERR.to_owned()));
+            .map_err(|error| error.user_message())?;
+            outcome.title.ok_or_else(|| NO_TITLE_ERR.to_owned())
+        };
+        smol::spawn(async move {
+            let result = titled.await;
             let _ = title_tx.send(GeneratedTitle { id, result });
         })
         .detach();

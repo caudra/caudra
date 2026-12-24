@@ -12,6 +12,7 @@ use std::fmt;
 use std::iter;
 use std::sync::Arc;
 
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::id::SessionRef;
 use caudra_storage::media::{MediaError, MediaStore, StoredImage, StoredMedia};
 use caudra_storage::sessions::TitleSource;
@@ -1880,6 +1881,27 @@ impl ThinkingConfig {
         }
     }
 
+    /// This setting, going no deeper than the effort `most`. A `model` that
+    /// cannot go that low reasons at its lowest level.
+    pub fn at_most(&self, most: &str, model: &Model) -> Self {
+        let options = model.reasoning_options();
+        let takes_budget = options.budget_bounds().is_some();
+        let takes_effort = !options.efforts().is_empty();
+        match self {
+            Self::Off => Self::Off,
+            Self::Effort(level)
+                if effort_rank(level).is_some_and(|rank| Some(rank) <= effort_rank(most)) =>
+            {
+                self.clone()
+            }
+            Self::Budget(tokens) if takes_budget || !takes_effort => Self::Budget(
+                (*tokens).min(options.budget_for_effort(most, model.max_output_tokens)),
+            ),
+            Self::Adaptive if !takes_budget && !takes_effort => Self::Adaptive,
+            _ => Self::Effort(most.into()),
+        }
+    }
+
     /// The reasoning modes a picker offers on `model`, in order: `off` unless
     /// the model cannot stop reasoning, then its effort ladder. Every frontend
     /// lists these, so a level means the same thing wherever it is chosen.
@@ -2092,12 +2114,17 @@ pub struct RequestOptions {
     /// What the request is for, such as `chat` or `title`, so timings and
     /// usage can tell a conversation turn from side work.
     pub purpose: Option<&'static str>,
+    /// The space the request is sent for, whose limits it is held to and
+    /// whose budget pays for it. Nothing is sent without one.
+    pub space: Option<SpaceContext>,
 }
 
 impl RequestOptions {
-    pub fn for_purpose(purpose: &'static str) -> Self {
+    /// What a request beside the conversation goes out with, sent for `space`.
+    pub fn for_purpose(purpose: &'static str, space: &SpaceContext) -> Self {
         Self {
             purpose: Some(purpose),
+            space: Some(space.clone()),
             ..Self::default()
         }
     }
@@ -2116,6 +2143,7 @@ impl RequestOptions {
             fast: self.fast && model.supports_fast(),
             cross: self.cross.clone(),
             purpose: self.purpose,
+            space: self.space.clone(),
         }
     }
 }
@@ -3038,6 +3066,19 @@ mod tests {
     ) {
         let model = budget_model(Some(1024), Some(4096));
         assert_eq!(config.resolve(&model), expected);
+    }
+
+    #[test_case(effort("high"), effort_model(LEVELS_WITHOUT_NONE), ResolvedThinking::Effort("medium".into()); "a_deeper_level_is_lowered")]
+    #[test_case(effort("low"), effort_model(LEVELS_WITHOUT_NONE), ResolvedThinking::Effort("low".into()); "a_lower_level_stays")]
+    #[test_case(effort("beyond"), effort_model(LEVELS_WITHOUT_NONE), ResolvedThinking::Effort("medium".into()); "a_level_nobody_can_rank_is_lowered")]
+    #[test_case(ThinkingConfig::Adaptive, effort_model(LEVELS_WITHOUT_NONE), ResolvedThinking::Effort("medium".into()); "the_models_own_choice_is_named")]
+    #[test_case(ThinkingConfig::Off, effort_model(LEVELS_WITH_NONE), ResolvedThinking::Effort("none".into()); "off_stays_off")]
+    #[test_case(effort("low"), effort_model(HIGH_ONLY), ResolvedThinking::Effort("high".into()); "a_model_keeps_its_lowest_level")]
+    #[test_case(ThinkingConfig::Budget(4096), budget_model(Some(1024), Some(4096)), ResolvedThinking::Budget(2048); "a_larger_budget_is_lowered")]
+    #[test_case(ThinkingConfig::Budget(1024), budget_model(Some(1024), Some(4096)), ResolvedThinking::Budget(1024); "a_smaller_budget_stays")]
+    #[test_case(ThinkingConfig::Adaptive, thinking_model("toggle"), ResolvedThinking::On; "a_model_without_depths_stays_on")]
+    fn a_maximum_only_lowers(config: ThinkingConfig, model: Model, expected: ResolvedThinking) {
+        assert_eq!(config.at_most("medium", &model).resolve(&model), expected);
     }
 
     #[test_case(ReasoningOptions::default() ; "nothing_declared")]

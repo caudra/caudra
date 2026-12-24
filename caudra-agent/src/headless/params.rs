@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use caudra_config::decisions::DecisionsConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
-use caudra_storage::id::ControllerId;
+use caudra_storage::id::{ControllerId, SessionId};
 use caudra_storage::sessions::{PermissionMode, StoredMode};
 
 #[cfg(test)]
@@ -34,6 +35,9 @@ use crate::tools::PathLocks;
 use crate::{AgentConfig, GoalHandle, ImageSource, McpHandle, PermissionsConfig, ToolOutputLines};
 
 pub struct HeadlessParams {
+    pub session_id: SessionId,
+    /// The space the run works in.
+    pub space: SpaceContext,
     pub model: Model,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,

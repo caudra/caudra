@@ -13,7 +13,9 @@ use crate::asks::ClientProfile;
 use crate::claims::resolved_holder;
 use crate::errors::{being_removed, internal, invalid_params, invalid_request, not_served};
 use crate::holder::Holder;
-use crate::lifecycle::{StartContext, requested_mode, requested_model, require_credentials};
+use crate::lifecycle::{
+    StartContext, entered, requested_mode, requested_model, requested_space, require_credentials,
+};
 use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only, listed_title};
 use crate::methods;
 use crate::policy::{NEW_SESSIONS_OFF, capped_mode};
@@ -165,7 +167,11 @@ pub(crate) async fn admit_new(
     .await?;
     let owner_model = model.ok_or_else(|| invalid_request(NEW_SESSIONS_OFF))?;
     ctx.default_model = owner_model().await.map_err(|error| internal(&error))?;
-    let model = requested_model(&ctx, request.meta.as_ref())?;
+    let (state, id, cwd) = (ctx.storage.clone(), session.id(), request.cwd.clone());
+    let asked = requested_space(request.meta.as_ref())?;
+    let space = smol::unblock(move || entered(&state, id, asked, &cwd)).await?;
+    let policy = ctx.params.model_policy.within(&space);
+    let model = requested_model(&policy, &ctx.default_model, request.meta.as_ref())?;
     let mode = requested_mode(request.meta.as_ref())?;
     require_credentials(&ctx, &model).await?;
     Ok(NewSession {

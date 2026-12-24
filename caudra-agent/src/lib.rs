@@ -92,6 +92,7 @@ pub mod shell_environment;
 pub mod shell_eta;
 mod shell_slots;
 pub mod skill_pack;
+pub mod spaces;
 pub mod speed;
 mod stored_session;
 mod subagent_history;

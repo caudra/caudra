@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::thinking::effort_rank;
 
 const MAX_LIMITS_BYTES: usize = 256 * 1024;
-const MICROS_PER_USD: f64 = 1_000_000.0;
+pub(super) const MICROS_PER_USD: f64 = 1_000_000.0;
 const EPOCH: Date = Date::constant(1970, 1, 1);
 const DAYS_PER_WEEK: u64 = 7;
 /// How many days after a Monday the epoch was.

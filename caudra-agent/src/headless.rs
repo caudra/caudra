@@ -13,6 +13,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     AutopilotConfig, CODE_TOOL_NAME, HooksConfig, ModelPolicy, ResumeInterrupted, SnapshotsConfig,
 };
@@ -33,7 +34,7 @@ use caudra_providers::{
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef};
+use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef, SpaceId};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
@@ -1041,6 +1042,12 @@ impl SessionStore {
         }
     }
 
+    /// Stores the session under the space it works in, unless it is stored
+    /// under one already.
+    fn enter(&mut self, space: &SpaceContext) {
+        self.session.set_space(Some(space.held().space()));
+    }
+
     fn set_system_prompt_profile(&mut self, name: Option<&str>) {
         if let Some(name) = name {
             self.session.meta.system_prompt_profile = Some(name.to_owned());
@@ -1964,6 +1971,7 @@ fn session_vars(working_dir: &Path) -> template::Vars {
 }
 
 pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveStartError> {
+    params.model_policy = Arc::new(params.model_policy.within(&params.space));
     let registry = ToolRegistry::global_arc();
     let profile_tool_policy = Arc::new(
         params
@@ -2024,12 +2032,12 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
     let (run_tx, run_rx) = flume::unbounded::<Envelope>();
     let (answer_tx, answer) = flume::bounded(1);
 
-    let session_id = SessionId::generate();
+    let session_id = params.session_id;
     let hooks = params.session_hooks.take().map(|hooks| {
         let dir = params.initial_wd.clone();
         HookRelay::new(hooks, session_id, move || Some(dir.clone()))
     });
-    let mut store = open_print_store(&params, state_dir, session_id, &working_dir)?;
+    let mut store = open_print_store(&params, state_dir, &working_dir)?;
     let secrets = SecretVaults::for_session(&store.dir, session_id);
     let session_ref = SessionRef::from(session_id);
     let session_ref_clone = session_ref.clone();
@@ -2160,6 +2168,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 tool_ceiling,
                 profile_tool_policy,
                 model_policy: Arc::clone(&params.model_policy),
+                space: params.space,
                 background: None,
                 jobs: None,
                 task_id: None,
@@ -2354,9 +2363,9 @@ fn forward_print_failure(store: &mut SessionStore, message: String, events: &Eve
 fn open_print_store(
     params: &HeadlessParams,
     state_dir: StateDir,
-    session_id: SessionId,
     working_dir: &str,
 ) -> Result<SessionStore, InteractiveStartError> {
+    let session_id = params.session_id;
     let unavailable =
         |error: String| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}"));
     let lease = SessionLease::acquire(&state_dir, session_id)
@@ -2369,6 +2378,7 @@ fn open_print_store(
         Arc::new(lease),
     )
     .map_err(|error| unavailable(error.to_string()))?;
+    store.enter(&params.space);
     store.set_system_prompt_profile(
         params
             .system_prompt_profile
@@ -2381,6 +2391,8 @@ fn open_print_store(
 }
 
 pub struct InteractiveParams {
+    /// The space the session works in.
+    pub space: SpaceContext,
     pub model: Model,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
@@ -2452,6 +2464,16 @@ pub enum HandedSession {
     /// The session as the front end read it from storage for this start, under the lease the
     /// params hold. The start reads it again only where the record was written since.
     Read(Box<OpenedSession>),
+}
+
+impl HandedSession {
+    /// The space the session was opened in, as its front end holds it.
+    pub fn space(&self) -> Option<SpaceId> {
+        match self {
+            Self::Prepared { session, .. } => session.space(),
+            Self::Read(opened) => opened.session.space(),
+        }
+    }
 }
 
 /// A session read from storage as a start reads it.
@@ -5334,6 +5356,7 @@ fn messaging_eligible(params: &InteractiveParams) -> bool {
 pub async fn prepare_interactive(
     mut params: InteractiveParams,
 ) -> Result<PreparedInteractive, InteractiveStartError> {
+    params.model_policy = Arc::new(params.model_policy.within(&params.space));
     params
         .prompt_profiles
         .resolve(params.system_prompt_profile_name.as_deref())
@@ -5387,6 +5410,7 @@ pub async fn prepare_interactive(
         .map_err(|error| {
             InteractiveStartError(format!("Session changed before startup: {error}"))
         })?;
+    store.enter(&params.space);
     store.set_system_prompt_profile(params.system_prompt_profile_name.as_deref());
     let changes =
         SessionChanges::open(&mut store.session, &params.change_stores, &params.snapshots);
@@ -5935,6 +5959,8 @@ mod tests {
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let session = session_id();
         let params = HeadlessParams {
+            session_id: session,
+            space: SpaceContext::detached(),
             model: Model::from_spec(MODEL_SPEC).unwrap(),
             config: AgentConfig::default(),
             permissions_config: PermissionsConfig::default(),
@@ -5961,7 +5987,7 @@ mod tests {
             peer_host: None,
         };
 
-        let _store = open_print_store(&params, state_dir.clone(), session, CWD).unwrap();
+        let _store = open_print_store(&params, state_dir.clone(), CWD).unwrap();
 
         assert_eq!(StoredSession::load(session, &state_dir).unwrap().cwd, CWD);
         let outputs = ToolOutputStore::new(state_dir);

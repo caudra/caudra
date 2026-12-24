@@ -5,8 +5,10 @@ use caudra_agent::agent::requirements::{self, REQUIREMENTS_OUTPUT_TOKENS, Requir
 use caudra_agent::agent::side_model::{self, SideModel};
 use caudra_agent::session::control::ClientSpend;
 use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, DoneReason};
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::{AgentError, ModelPurpose, ProviderEvent, Timeouts};
 use caudra_storage::id::MessageId;
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use crossterm::event::{KeyEvent, MouseEvent};
 use flume::{Receiver, Sender};
@@ -159,17 +161,30 @@ impl App {
         let provider = Arc::clone(&chat.provider);
         let model = chat.model.clone();
         let model_policy = Arc::clone(&self.model_policy);
+        let storage = self.storage.clone();
+        let session = self.state.session.id;
+        let space = self.state.session.space().unwrap_or(GENERAL);
         smol::spawn(async move {
+            let entered =
+                smol::unblock(move || SpaceContext::enter(&storage, Some(session), space)).await;
+            let space = match entered {
+                Ok(space) => space,
+                Err(refused) => {
+                    let message = refused.to_string();
+                    let _ = tx.send_async(AgentEvent::Error { message }).await;
+                    return;
+                }
+            };
             let side = side_model::resolve(
                 ModelPurpose::Extract,
                 &provider,
                 &model,
                 timeouts,
-                &model_policy,
+                &model_policy.within(&space),
                 REQUIREMENTS_OUTPUT_TOKENS,
             )
             .await;
-            run_extract(side, input, tx, cancel).await;
+            run_extract(side, &space, input, tx, cancel).await;
         })
         .detach();
     }
@@ -318,6 +333,7 @@ impl App {
 /// receiver, which is what cancelled the request, so nothing is sent then.
 async fn run_extract(
     side: SideModel,
+    space: &SpaceContext,
     input: RequirementsInput,
     tx: Sender<AgentEvent>,
     cancel: CancelToken,
@@ -357,6 +373,7 @@ async fn run_extract(
     let result = requirements::extract(
         side.provider.as_ref(),
         &side.model,
+        space,
         &input,
         Some(&event_tx),
         &cancel,
@@ -443,7 +460,8 @@ mod tests {
             provider,
             model: test_model(),
         };
-        smol::block_on(run_extract(side, input(), tx, cancel));
+        let space = SpaceContext::detached();
+        smol::block_on(run_extract(side, &space, input(), tx, cancel));
         events.drain().collect()
     }
 

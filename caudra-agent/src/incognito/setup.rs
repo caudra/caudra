@@ -2,9 +2,9 @@ use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::AgentConfig;
-use caudra_providers::model::{Model, ModelPurpose};
-use caudra_providers::provider::{Provider, custom_default, from_model_async, signed_in_defaults};
+use caudra_config::{AgentConfig, ModelPolicy};
+use caudra_providers::model::Model;
+use caudra_providers::provider::{Provider, available_default, from_model_async};
 use caudra_providers::{CacheKey, RequestOptions, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::model::read_model;
@@ -20,6 +20,7 @@ use crate::memory::baseline::MemoryBaseline;
 use crate::memory::collections::Collections;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
+use crate::spaces;
 use crate::template::env_vars_at;
 use crate::tools::execution::{configure_declared, execution_slots};
 use crate::tools::native::memory::folder_rules;
@@ -49,7 +50,16 @@ pub(super) async fn prepare(
     events: EventSender,
     cancel: CancelToken,
 ) -> Result<(ToolContext, RequestPrefix), String> {
-    let mut model = chosen_model(&host)?;
+    let space = cancel
+        .race(smol::unblock({
+            let (state, cwd) = (host.state.clone(), cwd.to_path_buf());
+            move || spaces::enter(&state, None, None, &cwd)
+        }))
+        .await
+        .map_err(|_| SETUP_STOPPED.to_owned())?
+        .map_err(|error| error.to_string())?;
+    let model_policy = Arc::new(host.model_policy.within(&space));
+    let mut model = chosen_model(&host, &model_policy)?;
     let provider: Arc<dyn Provider> = Arc::from(
         cancel
             .race(from_model_async(&mut model, host.timeouts))
@@ -96,11 +106,12 @@ pub(super) async fn prepare(
         .mcp
         .map(|handle| McpSession::new(handle).with_config_tools(&config));
     ctx.timeouts = host.timeouts;
-    ctx.model_policy = host.model_policy;
+    ctx.model_policy = model_policy;
     ctx.opts = RequestOptions {
         thinking,
-        ..RequestOptions::for_purpose(PURPOSE)
+        ..RequestOptions::for_purpose(PURPOSE, &space)
     };
+    ctx.space = space;
     ctx.tool_ceiling = ToolFilter::ceiling_from_config(&config, &[]);
     ctx.config = config;
     ctx.tool_filter = super::filter(&ctx);
@@ -140,8 +151,7 @@ pub(super) async fn prepare(
     Ok((ctx, prefix))
 }
 
-fn chosen_model(host: &Host) -> Result<Model, String> {
-    let policy = &host.model_policy;
+fn chosen_model(host: &Host, policy: &ModelPolicy) -> Result<Model, String> {
     let spec = host
         .model
         .clone()
@@ -150,11 +160,7 @@ fn chosen_model(host: &Host) -> Result<Model, String> {
     match spec {
         Some(spec) if !policy.allows(&spec) => Err(format!("{MODEL_NOT_ALLOWED} {spec}.")),
         Some(spec) => Model::from_spec(&spec).map_err(|error| format!("{INVALID_MODEL}: {error}")),
-        None => [ModelPurpose::Best, ModelPurpose::Fast]
-            .into_iter()
-            .find_map(|purpose| signed_in_defaults(purpose, policy).next())
-            .or_else(|| custom_default(policy))
-            .ok_or_else(|| NO_MODEL.to_owned()),
+        None => available_default(policy).ok_or_else(|| NO_MODEL.to_owned()),
     }
 }
 

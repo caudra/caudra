@@ -1,5 +1,6 @@
 //! How long each streamed response took, measured where every provider looks
-//! the same. [`timed`] wraps the provider `provider_for_slug` builds and, once
+//! the same. [`timed`] wraps the provider `provider_for_slug` builds. It sends
+//! a request only when its space lets it, charges the space for it, and, once
 //! [`install_timing_sink`] named a sink, reports one [`ResponseTiming`] per
 //! `stream_message`, however it ended.
 
@@ -14,6 +15,7 @@ use caudra_config::providers::{ProvidersConfig, base_url_env_var};
 use flume::Sender;
 use futures_lite::future;
 use serde_json::Value;
+use smol::Task;
 use url::Url;
 
 use crate::model::{Model, ModelInfo, TokenUsage};
@@ -22,6 +24,7 @@ use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, WireRequest}
 use crate::provider_accounts::{Failover, RefusedProviderAccount};
 use crate::providers::aperture;
 use crate::providers::local::{LLAMACPP, OLLAMA};
+use crate::spending::{Bill, ChargedWarm, as_sent};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport,
     RequestOptions, StreamResponse,
@@ -51,12 +54,12 @@ pub enum TimingOutcome {
     Cancelled,
 }
 
-/// One streamed response. Every offset counts from the moment
-/// `stream_message` was entered, on the monotonic clock, so it includes
-/// whatever the provider does before sending, such as refreshing an expired
-/// OAuth token and sending again after the server refused it. No event tells
-/// those apart from the request itself: they land in the fitted overhead,
-/// and the rare response they slow down weighs little in a robust fit.
+/// One streamed response. Every offset counts from the moment the request was
+/// let out, on the monotonic clock, so it includes whatever the provider does
+/// before sending, such as refreshing an expired OAuth token and sending again
+/// after the server refused it. No event tells those apart from the request
+/// itself: they land in the fitted overhead, and the rare response they slow
+/// down weighs little in a robust fit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseTiming {
     pub endpoint: TimedEndpoint,
@@ -93,7 +96,8 @@ pub fn install_timing_sink(sender: Sender<ResponseTiming>) {
     let _ = SINK.set(sender);
 }
 
-/// `inner`, reporting a timing for every response once a sink is installed.
+/// `inner`, holding every request to its space and reporting a timing for
+/// every response once a sink is installed.
 pub(crate) fn timed(slug: &str, inner: Box<dyn Provider>) -> Box<dyn Provider> {
     Box::new(Timed {
         inner,
@@ -118,42 +122,46 @@ struct Timed {
 
 impl Timed {
     #[allow(clippy::too_many_arguments)]
-    fn stream_timed<'a>(
+    async fn stream_timed<'a>(
         &'a self,
-        sink: &'a Sender<ResponseTiming>,
+        sink: Option<&'a Sender<ResponseTiming>>,
         model: &'a Model,
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
         event_tx: &'a Sender<ProviderEvent>,
-        opts: RequestOptions,
+        mut opts: RequestOptions,
         cache_key: Option<&'a CacheKey>,
-    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(async move {
-            let mut probe = Probe::new(sink, self, model, &opts);
-            let started = probe.started;
-            let (relay_tx, relay_rx) = flume::unbounded();
-            let send = async {
-                let result = self
-                    .inner
-                    .stream_message(model, messages, system, tools, &relay_tx, opts, cache_key)
-                    .await;
-                drop(relay_tx);
-                result
-            };
-            let marks = &mut probe.marks;
-            let forward = async move {
-                while let Ok(event) = relay_rx.recv_async().await {
-                    marks.observe(&event, started.elapsed());
-                    if event_tx.send_async(event).await.is_err() {
-                        break;
-                    }
-                }
-            };
-            let (result, ()) = future::zip(send, forward).await;
-            probe.finish(&result);
+    ) -> Result<StreamResponse, AgentError> {
+        let bill = Bill::open(model, messages, system, tools, &mut opts).await?;
+        let mut probe = Probe {
+            report: sink.map(|sink| Report::new(sink, self, model, &opts)),
+            bill: Some(bill),
+            started: Instant::now(),
+            marks: Marks::default(),
+        };
+        let started = probe.started;
+        let (relay_tx, relay_rx) = flume::unbounded();
+        let send = async {
+            let result = self
+                .inner
+                .stream_message(model, messages, system, tools, &relay_tx, opts, cache_key)
+                .await;
+            drop(relay_tx);
             result
-        })
+        };
+        let marks = &mut probe.marks;
+        let forward = async move {
+            while let Ok(event) = relay_rx.recv_async().await {
+                marks.observe(&event, started.elapsed());
+                if event_tx.send_async(event).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let (result, ()) = future::zip(send, forward).await;
+        probe.finish(&result).await;
+        result
     }
 }
 
@@ -185,25 +193,73 @@ impl Drop for InFlight {
 }
 
 /// Armed while a response streams: dropping it before [`Probe::finish`]
-/// reports the response as cancelled.
+/// reports the response as cancelled and charges what had arrived of it.
 struct Probe<'a> {
-    sink: Option<&'a Sender<ResponseTiming>>,
-    endpoint: TimedEndpoint,
-    in_flight: InFlight,
-    effort: Option<String>,
-    purpose: Option<&'static str>,
+    report: Option<Report<'a>>,
+    bill: Option<Bill<'a>>,
     started: Instant,
     marks: Marks,
 }
 
-impl<'a> Probe<'a> {
+impl Probe<'_> {
+    async fn finish(&mut self, result: &Result<StreamResponse, AgentError>) {
+        let (outcome, usage) = match result {
+            Ok(response) => (TimingOutcome::Completed, Some(response.usage)),
+            Err(AgentError::Cancelled) => (TimingOutcome::Cancelled, None),
+            Err(_) => (TimingOutcome::Errored, None),
+        };
+        self.report(outcome, usage);
+        if let Some(charged) = self.charge(usage) {
+            charged.await;
+        }
+    }
+
+    fn report(&mut self, outcome: TimingOutcome, usage: Option<TokenUsage>) {
+        if let Some(report) = self.report.take() {
+            report.send(self.started.elapsed(), &self.marks, outcome, usage);
+        }
+    }
+
+    /// Charges the response what it was billed, or an estimate when nobody
+    /// said and the provider had begun to answer.
+    fn charge(&mut self, usage: Option<TokenUsage>) -> Option<Task<()>> {
+        let bill = self.bill.take()?;
+        match usage {
+            Some(usage) => Some(bill.charge(&usage)),
+            None if self.marks.answered() => {
+                let streamed = self.marks.thinking_bytes + self.marks.visible_bytes;
+                Some(bill.charge_unfinished(streamed))
+            }
+            None => None,
+        }
+    }
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        self.report(TimingOutcome::Cancelled, None);
+        if let Some(charged) = self.charge(None) {
+            charged.detach();
+        }
+    }
+}
+
+/// What a response's timing says beside its offsets.
+struct Report<'a> {
+    sink: &'a Sender<ResponseTiming>,
+    endpoint: TimedEndpoint,
+    in_flight: InFlight,
+    effort: Option<String>,
+    purpose: Option<&'static str>,
+}
+
+impl<'a> Report<'a> {
     fn new(
         sink: &'a Sender<ResponseTiming>,
         timed: &'a Timed,
         model: &'a Model,
         opts: &RequestOptions,
     ) -> Self {
-        let started = Instant::now();
         let sent = opts.clamped(model);
         let endpoint = TimedEndpoint {
             provider: timed.slug.clone(),
@@ -215,7 +271,7 @@ impl<'a> Probe<'a> {
             fast: sent.fast,
         };
         Self {
-            sink: Some(sink),
+            sink,
             in_flight: InFlight::enter(&endpoint),
             endpoint,
             effort: sent
@@ -223,28 +279,19 @@ impl<'a> Probe<'a> {
                 .is_enabled()
                 .then(|| sent.thinking.to_string()),
             purpose: sent.purpose,
-            started,
-            marks: Marks::default(),
         }
     }
 
-    fn finish(&mut self, result: &Result<StreamResponse, AgentError>) {
-        match result {
-            Ok(response) => self.emit(TimingOutcome::Completed, Some(response)),
-            Err(AgentError::Cancelled) => self.emit(TimingOutcome::Cancelled, None),
-            Err(_) => self.emit(TimingOutcome::Errored, None),
-        }
-    }
-
-    fn emit(&mut self, outcome: TimingOutcome, response: Option<&StreamResponse>) {
-        let Some(sink) = self.sink.take() else {
-            return;
-        };
-        let done = self.started.elapsed();
-        let marks = &self.marks;
-        let timing = ResponseTiming {
-            endpoint: self.endpoint.clone(),
-            effort: self.effort.take(),
+    fn send(
+        self,
+        done: Duration,
+        marks: &Marks,
+        outcome: TimingOutcome,
+        usage: Option<TokenUsage>,
+    ) {
+        let _ = self.sink.try_send(ResponseTiming {
+            endpoint: self.endpoint,
+            effort: self.effort,
             purpose: self.purpose,
             outcome,
             head: marks.head,
@@ -259,15 +306,8 @@ impl<'a> Probe<'a> {
             heads: marks.heads,
             prompt_progress: marks.prompt_progress,
             in_flight: self.in_flight.at_start,
-            usage: response.map(|response| response.usage),
-        };
-        let _ = sink.try_send(timing);
-    }
-}
-
-impl Drop for Probe<'_> {
-    fn drop(&mut self) {
-        self.emit(TimingOutcome::Cancelled, None);
+            usage,
+        });
     }
 }
 
@@ -286,6 +326,11 @@ struct Marks {
 }
 
 impl Marks {
+    /// Whether the provider took the request, so it bills for it.
+    fn answered(&self) -> bool {
+        self.head.is_some() || self.first_event.is_some()
+    }
+
     fn observe(&mut self, event: &ProviderEvent, at: Duration) {
         match event {
             ProviderEvent::ResponseHead => {
@@ -377,14 +422,16 @@ impl Provider for Timed {
         opts: RequestOptions,
         cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        match SINK.get() {
-            Some(sink) => self.stream_timed(
-                sink, model, messages, system, tools, event_tx, opts, cache_key,
-            ),
-            None => self
-                .inner
-                .stream_message(model, messages, system, tools, event_tx, opts, cache_key),
-        }
+        Box::pin(self.stream_timed(
+            SINK.get(),
+            model,
+            messages,
+            system,
+            tools,
+            event_tx,
+            opts,
+            cache_key,
+        ))
     }
 
     fn wire_request(
@@ -396,8 +443,9 @@ impl Provider for Timed {
         opts: &RequestOptions,
         cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
+        let opts = as_sent(model, opts);
         self.inner
-            .wire_request(model, messages, system, tools, opts, cache_key)
+            .wire_request(model, messages, system, tools, &opts, cache_key)
     }
 
     fn cache_warmer(
@@ -409,8 +457,11 @@ impl Provider for Timed {
         opts: &RequestOptions,
         cache_key: Option<&CacheKey>,
     ) -> Option<Box<dyn CacheWarm>> {
-        self.inner
-            .cache_warmer(model, messages, system, tools, opts, cache_key)
+        let opts = as_sent(model, opts);
+        let inner = self
+            .inner
+            .cache_warmer(model, messages, system, tools, &opts, cache_key)?;
+        Some(Box::new(ChargedWarm::new(inner, model, opts)))
     }
 
     fn cache_warm_ttl(
@@ -419,7 +470,8 @@ impl Provider for Timed {
         opts: &RequestOptions,
         cache_key: Option<&CacheKey>,
     ) -> Option<Duration> {
-        self.inner.cache_warm_ttl(model, opts, cache_key)
+        self.inner
+            .cache_warm_ttl(model, &as_sent(model, opts), cache_key)
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
@@ -480,6 +532,7 @@ impl Provider for Timed {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::spaces::SpaceContext;
     use flume::Receiver;
     use test_case::test_case;
 
@@ -590,16 +643,33 @@ mod tests {
             &self,
             opts: RequestOptions,
         ) -> BoxFuture<'_, Result<StreamResponse, AgentError>> {
-            self.timed.stream_timed(
-                &self.sink,
+            Box::pin(self.timed.stream_timed(
+                Some(&self.sink),
                 &self.model,
                 &[],
                 "",
                 &Value::Null,
                 &self.caller,
-                opts,
+                RequestOptions {
+                    space: Some(SpaceContext::detached()),
+                    ..opts
+                },
                 None,
-            )
+            ))
+        }
+
+        /// Streams a response that hangs until what it says first arrived.
+        fn begin(&self) -> BoxFuture<'_, Result<StreamResponse, AgentError>> {
+            let mut stream = self.stream(RequestOptions::default());
+            smol::block_on(future::or(
+                async {
+                    self.forwarded.recv_async().await.unwrap();
+                },
+                async {
+                    let _ = (&mut stream).await;
+                },
+            ));
+            stream
         }
 
         fn finish(&self) -> ResponseTiming {
@@ -784,9 +854,8 @@ mod tests {
             vec![ProviderEvent::ResponseHead, text(ANSWER)],
             Ending::Hang,
         );
-        let mut stream = run.stream(RequestOptions::default());
+        let stream = run.begin();
 
-        assert!(smol::block_on(future::poll_once(&mut stream)).is_none());
         assert!(run.samples.is_empty());
         drop(stream);
 
@@ -836,8 +905,7 @@ mod tests {
     fn overlapping_responses_count_each_other_in_flight() {
         let hanging = Run::at(OVERLAPPING_ORIGIN, vec![text(ANSWER)], Ending::Hang);
         let answering = Run::at(OVERLAPPING_ORIGIN, vec![text(ANSWER)], Ending::Answer);
-        let mut first = hanging.stream(RequestOptions::default());
-        assert!(smol::block_on(future::poll_once(&mut first)).is_none());
+        let first = hanging.begin();
 
         assert_eq!(answering.finish().in_flight, 2);
         drop(first);

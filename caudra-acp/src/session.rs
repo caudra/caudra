@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::ops::Range;
@@ -50,6 +51,7 @@ use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
 };
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_hooks::request::SessionSignal;
 use caudra_hooks::snapshot::{HookEvent, PauseSource};
 use caudra_providers::model::Model;
@@ -208,7 +210,8 @@ pub(crate) struct SessionState {
     /// Resolves the relative paths an `@` mention names in a prompt.
     pub(crate) cwd: PathBuf,
     pub(crate) runtime: SessionView,
-    /// What the builtin skills this session loads tailor their text to.
+    pub(crate) space: SpaceContext,
+    /// What the session may run on, within its space.
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) btw: Btw,
     pub(crate) composing: Composing,
@@ -336,9 +339,20 @@ impl SessionState {
     }
 
     pub(crate) fn config_options(&self, model_specs: &[String]) -> Vec<SessionConfigOption> {
+        let model_specs = if self.model_policy.is_restrictive() {
+            Cow::Owned(
+                model_specs
+                    .iter()
+                    .filter(|spec| self.model_policy.allows(spec))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(model_specs)
+        };
         methods::config_options(&SessionSettings {
             model: &self.model,
-            model_specs,
+            model_specs: &model_specs,
             thinking: &self.thinking,
             fast: self.fast,
             mode_id: self.mode_id(),

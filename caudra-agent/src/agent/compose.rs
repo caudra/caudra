@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::Provider;
 use caudra_providers::{AgentError, Message, Model, RequestOptions};
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -63,6 +64,7 @@ pub struct ComposeOutcome {
 pub async fn compose(
     provider: &dyn Provider,
     model: &Model,
+    space: &SpaceContext,
     input: &ComposeInput,
     cancel: &CancelToken,
 ) -> Result<ComposeOutcome, AgentError> {
@@ -85,7 +87,8 @@ pub async fn compose(
         None,
         cancel,
         None,
-        RequestOptions::for_purpose(LedgerPurpose::ChangeRequest.storage_name()).clamped(&model),
+        RequestOptions::for_purpose(LedgerPurpose::ChangeRequest.storage_name(), space)
+            .clamped(&model),
         None,
     );
     let response = futures_lite::future::race(request, async {
@@ -341,6 +344,7 @@ mod tests {
         let outcome = smol::block_on(compose(
             &provider,
             &model,
+            &SpaceContext::detached(),
             &input(None),
             &CancelToken::none(),
         ))

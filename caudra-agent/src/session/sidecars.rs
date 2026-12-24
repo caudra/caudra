@@ -348,6 +348,7 @@ impl SessionSidecars {
                         Arc::clone(store),
                         Arc::clone(&self.chat),
                         Arc::clone(&base.model_policy),
+                        base.space.clone(),
                         base.timeouts,
                         EventSender::new(self.events.clone(), MEMORY_EVENT_RUN_ID),
                         ledger(assembler),

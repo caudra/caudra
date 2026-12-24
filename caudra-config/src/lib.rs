@@ -31,8 +31,10 @@ use crate::config_file::SOURCE_CODE_WHY;
 use crate::config_version::ConfigVersion;
 use crate::images::ImagesConfig;
 use crate::interpolation::Lookup;
+use crate::limits::{LimitPart, ModelUse};
 use crate::migration::{ConfigFormat, MigrationError, Step, Upgrade};
 use crate::shell_env::{ShellEnvConfig, ShellEnvError, ShellEnvFileConfig};
+use crate::spaces::SpaceContext;
 use crate::websearch::WebsearchConfig;
 
 pub const PROJECT_DIR: &str = ".caudra";
@@ -81,6 +83,7 @@ const REQUIRED_DEFAULT: &str = "required";
 const MCP_WHOLE_SERVER: &str = "*";
 /// The permissions key that vouches a plugin or MCP tool changes nothing.
 const READ_ONLY_KEY: &str = "read_only";
+const CHAT_MODEL: LimitPart = LimitPart::Model(ModelUse::Chat);
 /// Tools whose card never opens on its own. A truncated prefix of one of
 /// these bodies carries nothing: a read and a fetch are windows into a
 /// document, and a glob, a grep and an index are ordered by path or by source
@@ -144,8 +147,8 @@ pub mod files;
 pub mod global_file;
 pub mod images;
 pub mod interpolation;
-pub mod link;
 pub mod limits;
+pub mod link;
 pub mod link_limits;
 pub mod mcp;
 pub mod memory;
@@ -3948,6 +3951,7 @@ pub struct ModelPolicy {
     allowed: GlobSet,
     excluded: GlobSet,
     has_allowed_models: bool,
+    space: Option<SpaceContext>,
 }
 
 impl Default for ModelPolicy {
@@ -3966,7 +3970,17 @@ impl ModelPolicy {
             allowed: Self::compile("allowed_models", allowed_models)?,
             excluded: Self::compile("excluded_models", excluded_models)?,
             has_allowed_models: !allowed_models.is_empty(),
+            space: None,
         })
+    }
+
+    /// This policy for work in `space`, which adds the space's limits on chat
+    /// models as last read. Sending a request checks them again.
+    pub fn within(&self, space: &SpaceContext) -> Self {
+        Self {
+            space: Some(space.clone()),
+            ..self.clone()
+        }
     }
 
     fn compile(field: &'static str, patterns: &[String]) -> Result<GlobSet, ConfigError> {
@@ -3989,11 +4003,21 @@ impl ModelPolicy {
     }
 
     pub fn is_restrictive(&self) -> bool {
-        self.has_allowed_models || !self.excluded.is_empty()
+        self.has_allowed_models
+            || !self.excluded.is_empty()
+            || self
+                .space
+                .as_ref()
+                .is_some_and(|space| space.held().limits().limits_part(CHAT_MODEL))
     }
 
     pub fn allows(&self, spec: &str) -> bool {
-        (!self.has_allowed_models || self.allowed.is_match(spec)) && !self.excluded.is_match(spec)
+        (!self.has_allowed_models || self.allowed.is_match(spec))
+            && !self.excluded.is_match(spec)
+            && self
+                .space
+                .as_ref()
+                .is_none_or(|space| space.held().limits().allows(CHAT_MODEL, spec))
     }
 }
 

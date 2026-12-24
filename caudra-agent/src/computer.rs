@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{CacheWarmingMode, ModelPolicy, ProfileToolPolicy, ResumeInterrupted};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -32,6 +34,7 @@ use caudra_storage::computer_history::{self, Binding, HistoryError, Retention};
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::now_epoch;
 use caudra_storage::sessions::{SessionCursor, SessionDatabase, SessionError, SessionLease};
+use caudra_storage::spaces::GENERAL;
 use flume::{Receiver, Sender, TrySendError};
 use futures_lite::future;
 use http::StatusCode;
@@ -262,6 +265,8 @@ pub enum TurnError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Projection(#[from] HistoryProjectionError),
+    #[error(transparent)]
+    Space(#[from] Refusal),
 }
 
 /// The session as the guest stores it, saved from what the agent last committed.
@@ -317,6 +322,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
     }
     let _lease = SessionLease::acquire_within(&state_dir, session_id, LEASE_WAIT)?;
     let mut db = SessionDatabase::open(&state_dir)?;
+    let space = SpaceContext::enter(&state_dir, Some(session_id), GENERAL)?;
     let (mut session, cursor) = match start {
         Start::New => {
             if db.session_title(session_id)?.is_some() {
@@ -425,6 +431,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         tool_filter: filter,
         profile_tool_policy: Arc::new(ProfileToolPolicy::default()),
         model_policy: Arc::new(ModelPolicy::default()),
+        space,
     };
     let (agent_tx, agent_rx) = flume::unbounded();
     let mut agent = Agent::new(

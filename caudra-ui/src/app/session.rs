@@ -51,6 +51,7 @@ use caudra_agent::session_fork::{
     BeforePrompt, ForkTarget, before_prompt, fork_title, forked_task_runs, history_output_ids,
     last_prompt,
 };
+use caudra_agent::spaces;
 use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
 use caudra_providers::{
@@ -2169,6 +2170,10 @@ impl App {
                 .collect(),
         );
         let source = self.state.session.id;
+        child.set_space(
+            spaces::of_session(&self.storage, source, self.state.session.space())
+                .map_err(|error| format!("Failed to read the session's space: {error}"))?,
+        );
         child.copy_background_tasks_from(
             source,
             forked_task_runs(&self.storage, source, &reachable, &stored_tool_ids)

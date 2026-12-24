@@ -7,6 +7,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::Provider;
 use caudra_providers::{
     ContentBlock, HistoryItem, Message, MessageKind, Model, Role, Timeouts, tag_safe_literal,
@@ -110,6 +111,7 @@ pub struct ChatSession {
     pub model: Arc<Model>,
     pub timeouts: Timeouts,
     pub model_policy: Arc<ModelPolicy>,
+    pub space: SpaceContext,
 }
 
 /// What one decision asks the delegate.
@@ -565,6 +567,7 @@ pub(super) mod tests {
             model: Arc::new(Model::from_spec(CHAT_SPEC).unwrap()),
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
+            space: SpaceContext::detached(),
         }
     }
 

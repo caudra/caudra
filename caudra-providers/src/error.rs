@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use caudra_config::client::{Body, Response, TransportError};
+use caudra_config::limits::Refusal;
 use futures_lite::io::AsyncReadExt;
 use http::HeaderMap;
 use serde_json::Value;
@@ -118,6 +119,15 @@ pub enum AgentError {
     /// which the agent switches to before sending the request again.
     #[error("moving from {} to {}", .0.from, .0.to)]
     Rerouted(Box<Reroute>),
+    /// Nothing was sent: the space the request was for does not allow it now.
+    #[error(transparent)]
+    Refused(Box<Refusal>),
+}
+
+impl From<Refusal> for AgentError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(Box::new(refusal))
+    }
 }
 
 impl AgentError {
@@ -155,6 +165,7 @@ impl AgentError {
             Self::EmptySummary => "empty_summary",
             Self::SteeringExhausted { .. } => "steering_exhausted",
             Self::Rerouted(_) => "rerouted",
+            Self::Refused(_) => "refused",
         }
     }
 
@@ -188,6 +199,7 @@ impl AgentError {
             | Self::EmptySummary
             | Self::SteeringExhausted { .. }
             | Self::Rerouted(_)
+            | Self::Refused(_)
             | Self::HttpRequest(_) => false,
         }
     }
@@ -354,6 +366,7 @@ impl AgentError {
                 "the conversation moved from {} to {}, send it again",
                 reroute.from, reroute.to
             ),
+            Self::Refused(refusal) => refusal.to_string(),
         }
     }
 

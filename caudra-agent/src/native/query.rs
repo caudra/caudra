@@ -373,6 +373,7 @@ impl WirePrefix {
                 thinking: thinking(&setting),
                 fast,
                 cross: None,
+                space: None,
                 purpose: None,
             },
             cache_key: None,

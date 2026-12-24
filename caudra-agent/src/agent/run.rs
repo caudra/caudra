@@ -120,6 +120,7 @@ use crate::{
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
 use caudra_config::decisions::{DecisionThresholds, FeatureMode};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
 use caudra_hooks::request::HookError;
@@ -519,6 +520,8 @@ pub struct AgentParams {
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
     pub permissions: Arc<PermissionManager>,
     pub session_id: Option<SessionRef>,
+    /// The space the run works in, whose limits hold for everything it does.
+    pub space: SpaceContext,
     /// The session tree's secrets: the root session's vault, which subagents share.
     pub secrets: Option<SessionSecrets>,
     /// What the provider routes this conversation's prompt cache by. The
@@ -571,6 +574,7 @@ impl AgentParams {
             tool_output_store: ctx.tool_output_store.clone(),
             permissions: Arc::clone(&ctx.permissions),
             session_id: ctx.session_id.clone(),
+            space: ctx.space.clone(),
             secrets: ctx.secrets.clone(),
             cache_key: None,
             task_environment: ctx.task_environment.clone(),
@@ -734,6 +738,7 @@ pub struct Agent<'h> {
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
+    space: SpaceContext,
     secrets: Option<SessionSecrets>,
     cache_key: Option<CacheKey>,
     task_environment: Vars,
@@ -910,8 +915,12 @@ impl<'h> Agent<'h> {
             reauth_attempts: 0,
             reroutes: 0,
             home_model: None,
-            opts: RequestOptions::default(),
+            opts: RequestOptions {
+                space: Some(params.space.clone()),
+                ..RequestOptions::default()
+            },
             session_id: params.session_id,
+            space: params.space,
             secrets: params.secrets,
             tool_output_store: params.tool_output_store,
             cache_key: params.cache_key,
@@ -1524,6 +1533,7 @@ impl<'h> Agent<'h> {
         let model = Arc::clone(&self.model);
         let timeouts = self.timeouts;
         let model_policy = Arc::clone(&self.model_policy);
+        let space = self.space.clone();
         let cancel = CancelToken::none();
         let events = self.event_tx.downgrade();
         let ledger = self.tool_output_store.as_ref().map(|store| {
@@ -1533,9 +1543,16 @@ impl<'h> Agent<'h> {
             )
         });
         smol::spawn(async move {
-            let Ok((resolved, outcome)) =
-                title::for_prompt(&provider, &model, timeouts, &model_policy, &prompt, &cancel)
-                    .await
+            let Ok((resolved, outcome)) = title::for_prompt(
+                &provider,
+                &model,
+                timeouts,
+                &model_policy,
+                &space,
+                &prompt,
+                &cancel,
+            )
+            .await
             else {
                 return;
             };
@@ -1637,6 +1654,7 @@ impl<'h> Agent<'h> {
             )
             .map(Arc::new),
             purpose: self.opts.purpose,
+            space: Some(self.space.clone()),
         };
 
         // One budget for every attachment the turn carries, spent in the order
@@ -2273,6 +2291,7 @@ impl<'h> Agent<'h> {
                 model: Arc::clone(&self.model),
                 timeouts: self.timeouts,
                 model_policy: Arc::clone(&self.model_policy),
+                space: self.space.clone(),
             },
         ));
         self.autopilot_observed = Some(observed);
@@ -3721,6 +3740,7 @@ impl<'h> Agent<'h> {
         let mut result = Evaluator {
             provider: &*evaluator.provider,
             model: &evaluator.model,
+            space: &self.space,
             history: self.history.as_slice(),
             condition: &goal.condition,
             evaluation,
@@ -3763,6 +3783,7 @@ impl<'h> Agent<'h> {
                 Evaluator {
                     provider: &*evaluator.provider,
                     model: &evaluator.model,
+                    space: &self.space,
                     history: self.history.as_slice(),
                     condition: &goal.condition,
                     evaluation,
@@ -5138,6 +5159,7 @@ impl<'h> Agent<'h> {
             mode: self.mode.clone(),
             plan: self.plan.clone(),
             session_id: self.session_id.clone(),
+            space: self.space.clone(),
             secrets: self.secrets.clone(),
             task_environment: self.task_environment.clone(),
             context_publisher: self.context_publisher.clone(),
@@ -5369,6 +5391,7 @@ impl<'h> Agent<'h> {
             self.history,
             &self.event_tx,
             &self.config,
+            &self.space,
             extractor.as_ref(),
             retention,
             cache,
@@ -10542,6 +10565,7 @@ mod tests {
             tool_ceiling: ToolFilter::All,
             profile_tool_policy: Arc::default(),
             model_policy: Arc::new(ModelPolicy::default()),
+            space: SpaceContext::detached(),
             background: None,
             jobs: None,
             task_id: None,

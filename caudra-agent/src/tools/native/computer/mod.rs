@@ -2128,6 +2128,7 @@ async fn drive(
             model: Arc::clone(&ctx.chat_model),
             timeouts: ctx.timeouts,
             model_policy: Arc::clone(&ctx.model_policy),
+            space: ctx.space.clone(),
             cancel: ctx.cancel.clone(),
             events: ctx.event_tx.clone(),
         }),

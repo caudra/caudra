@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::time::Duration;
 
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::Provider;
 use caudra_providers::tokens::{cut_middle, estimate_tokens_cached};
 use caudra_providers::{
@@ -396,6 +397,7 @@ pub struct RequirementsOutcome {
 pub async fn extract(
     provider: &dyn Provider,
     model: &Model,
+    space: &SpaceContext,
     input: &RequirementsInput,
     events: Option<&Sender<ProviderEvent>>,
     cancel: &CancelToken,
@@ -404,7 +406,8 @@ pub async fn extract(
         .replace(crate::prompt::TRANSCRIPT_SLOT, &input.transcript(model));
     let messages = [Message::user(prompt)];
     let tools = json!([]);
-    let opts = RequestOptions::for_purpose(LedgerPurpose::Extract.storage_name()).clamped(model);
+    let opts =
+        RequestOptions::for_purpose(LedgerPurpose::Extract.storage_name(), space).clamped(model);
     let (event_tx, event_rx) = flume::unbounded();
     let forwarder = smol::spawn({
         let events = events.cloned();
@@ -681,6 +684,7 @@ mod tests {
         smol::block_on(extract(
             &StreamingProvider,
             &model_with_window(WIDE),
+            &SpaceContext::detached(),
             &RequirementsInput::from_items(&[turn(FIRST)]),
             events,
             &CancelToken::none(),

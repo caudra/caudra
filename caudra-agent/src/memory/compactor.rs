@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{Provider, from_model_async};
 use caudra_providers::{
@@ -259,12 +260,13 @@ pub struct Pump {
 impl Pump {
     /// Builds every node the view needs, each with the summarizer for the
     /// chat model `chat` names when the node starts. Waits, logged, while
-    /// that chat model has no summarizer. `ledger` is for a runtime that
-    /// records no spend from `events`.
+    /// that chat model has no summarizer. `space` pays for the lines.
+    /// `ledger` is for a runtime that records no spend from `events`.
     pub fn start(
         store: Arc<MemoryStore>,
         chat: ModelResolver,
         policy: Arc<ModelPolicy>,
+        space: SpaceContext,
         timeouts: Timeouts,
         events: EventSender,
         ledger: Option<Ledger>,
@@ -274,6 +276,7 @@ impl Pump {
             Arc::clone(&store),
             chat,
             resolver(policy, timeouts),
+            space,
             SpendFiler { events, ledger },
             Arc::new(SystemTimer),
         );
@@ -386,6 +389,7 @@ struct Shared {
     store: Arc<MemoryStore>,
     chat: ModelResolver,
     resolve: Resolve,
+    space: SpaceContext,
     spend: SpendFiler,
     timer: Arc<dyn Timer>,
     /// Unique to this pump, so two pumps never build one node, even in one
@@ -399,6 +403,7 @@ impl Shared {
         store: Arc<MemoryStore>,
         chat: ModelResolver,
         resolve: Resolve,
+        space: SpaceContext,
         spend: SpendFiler,
         timer: Arc<dyn Timer>,
     ) -> Self {
@@ -408,6 +413,7 @@ impl Shared {
             store,
             chat,
             resolve,
+            space,
             spend,
             timer,
         }
@@ -701,7 +707,8 @@ impl Shared {
             SYSTEM,
             &tools,
             &events,
-            RequestOptions::for_purpose(LedgerPurpose::Memory.storage_name()).clamped(model),
+            RequestOptions::for_purpose(LedgerPurpose::Memory.storage_name(), &self.space)
+                .clamped(model),
             Some(&self.key),
         );
         let timeout = self.timer.after(CALL_TIMEOUT);
@@ -1212,7 +1219,14 @@ mod tests {
             events: EventSender::new(events, MEMORY_EVENT_RUN_ID),
             ledger,
         };
-        let shared = Shared::new(store, chat, resolve, spend, timer.clone());
+        let shared = Shared::new(
+            store,
+            chat,
+            resolve,
+            SpaceContext::detached(),
+            spend,
+            timer.clone(),
+        );
         let nudge = Nudge::default();
         (nudge.clone(), smol::spawn(Arc::new(shared).run(nudge)))
     }

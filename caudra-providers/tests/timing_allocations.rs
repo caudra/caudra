@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::timing::timed_for_tests;
 use caudra_providers::{
@@ -102,7 +103,10 @@ impl Relay {
             "",
             &Value::Null,
             &caller,
-            RequestOptions::default(),
+            RequestOptions {
+                space: Some(SpaceContext::detached()),
+                ..RequestOptions::default()
+            },
             None,
         ))
         .unwrap();

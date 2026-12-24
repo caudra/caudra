@@ -670,6 +670,7 @@ pub(super) async fn spawn_prepared_session(
                 .unwrap_or_default(),
         ),
         model_policy: Arc::clone(&params.model_policy),
+        space: params.space.clone(),
         background: background.clone(),
         jobs: None,
         task_id: None,

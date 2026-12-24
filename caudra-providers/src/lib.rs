@@ -26,6 +26,7 @@ pub mod auth_events {
 }
 
 pub mod retry;
+pub mod spending;
 pub mod timing;
 pub mod tokens;
 pub mod transcript_pages;

@@ -31,12 +31,13 @@ use caudra_agent::session_fork::{
 };
 use caudra_agent::tools::LocalTools;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::{History, StoredSession, open_stored_session};
-use caudra_config::ResumeInterrupted;
+use caudra_agent::{History, StoredSession, open_stored_session, spaces};
+use caudra_config::spaces::SpaceContext;
+use caudra_config::{ModelPolicy, ResumeInterrupted};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
-use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
+use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef, SpaceId};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
@@ -44,6 +45,7 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::{StateDir, StorageError};
 use flume::{SendError, Sender, WeakSender};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use smol::{Task, Timer, future};
 use tracing::error;
@@ -66,8 +68,9 @@ use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
 use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
-    Restored, StartRead, open_for_start, replay, restored, restored_cost, restored_mode,
-    restored_plan, restored_usage, stored_bytes, stored_logs, stored_model, stored_spans, walked,
+    Restored, StartRead, allowed_default, open_for_start, replay, restored, restored_cost,
+    restored_mode, restored_plan, restored_usage, stored_bytes, stored_logs, stored_model,
+    stored_spans, walked,
 };
 use crate::server::{Incoming, SharedMcp, TabMcp, TabParams};
 use crate::session::{LiveMode, SessionState, selected_mode_id};
@@ -103,6 +106,9 @@ pub(crate) const META_MODEL: &str = "model";
 /// The directory a loaded session works in, under `_meta.caudra`.
 pub(crate) const META_CWD: &str = "cwd";
 pub(crate) const MODEL_NOT_A_SPEC: &str = "_meta.caudra.model must be a model spec string";
+/// `_meta.caudra.space` on a `session/new`: the id of the space it works in.
+pub(crate) const META_SPACE: &str = "space";
+pub(crate) const SPACE_NOT_AN_ID: &str = "_meta.caudra.space must be the id of a space";
 /// `_meta.caudra.mode` on a `session/new`: the mode it opens in.
 pub(crate) const META_MODE: &str = "mode";
 pub(crate) const MODE_NOT_KNOWN: &str = "_meta.caudra.mode must be \"plan\" or \"build\"";
@@ -855,6 +861,7 @@ struct Starter<'a> {
 
 struct Launch {
     session: SessionRef,
+    space: SpaceContext,
     lease: Arc<SessionLease>,
     cwd: PathBuf,
     mcp_servers: Vec<McpServer>,
@@ -874,6 +881,7 @@ struct Launch {
 struct SessionStart {
     cwd: PathBuf,
     session: SessionRef,
+    space: SpaceContext,
     lease: Arc<SessionLease>,
     model: Model,
     thinking: ThinkingConfig,
@@ -888,6 +896,7 @@ struct SessionStart {
 
 /// A stored session read back, or one a tab holds, and its runtime resolved, ready to launch.
 struct Restore {
+    space: SpaceContext,
     lease: Arc<SessionLease>,
     model: Model,
     restored: Restored,
@@ -1007,7 +1016,13 @@ impl Starter<'_> {
         profile: Option<String>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
-        let model = requested_model(ctx, request.meta.as_ref())?;
+        #[cfg(test)]
+        reached(ctx, session, StartStep::Opening);
+        let meta = request.meta.as_ref();
+        let asked = requested_space(meta)?;
+        let space = entered(&ctx.storage, session.id(), asked, &request.cwd)?;
+        let policy = ctx.params.model_policy.within(&space);
+        let model = requested_model(&policy, &ctx.default_model, meta)?;
         let mode = match requested_mode(request.meta.as_ref())? {
             Some(mode) => mode,
             None if ctx.agent.is_some() => StoredMode::Build,
@@ -1018,14 +1033,13 @@ impl Starter<'_> {
             None => ModeModel::Remembered,
         };
         require_credentials(ctx, &model).await?;
-        #[cfg(test)]
-        reached(ctx, session, StartStep::Opening);
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
         let runtime =
             resolve_runtime(ctx.runtime_resolver(), request.cwd.clone(), self.resolved).await?;
         let mut state = self
             .launch(Launch {
                 session: session.clone(),
+                space,
                 lease,
                 cwd: request.cwd,
                 mcp_servers: request.mcp_servers,
@@ -1143,16 +1157,16 @@ impl Starter<'_> {
             }
             other => other,
         };
-        let model = stored_model(
-            &ctx.params.model_policy,
-            &restored.model,
-            &ctx.default_model,
-        );
+        let held = handed.as_ref().and_then(HandedSession::space);
+        let space = reentered(&ctx.storage, session.id(), held, &cwd)?;
+        let policy = ctx.params.model_policy.within(&space);
+        let model = stored_model(&policy, &restored.model, &ctx.default_model);
         require_credentials(ctx, &model).await?;
         let history =
             History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
         let runtime = resolve_runtime(ctx.runtime_resolver(), cwd.clone(), self.resolved).await?;
         let restore = Restore {
+            space,
             lease,
             model,
             restored,
@@ -1192,7 +1206,10 @@ impl Starter<'_> {
         #[cfg(test)]
         reached(ctx, session, StartStep::Opening);
         let stored = open_source(&ctx.storage, source)?;
-        let model = stored_model(&ctx.params.model_policy, &stored.model, &ctx.default_model);
+        let cwd = Path::new(&stored.cwd);
+        let space = reentered(&ctx.storage, stored.id, stored.space(), cwd)?;
+        let policy = ctx.params.model_policy.within(&space);
+        let model = stored_model(&policy, &stored.model, &ctx.default_model);
         require_credentials(ctx, &model).await?;
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
         let source = ForkSource::Stored(Box::new(stored));
@@ -1286,14 +1303,13 @@ impl Starter<'_> {
             handed,
             ..
         } = open_for_start(&ctx.storage, session.id(), false)?;
-        let model = stored_model(
-            &ctx.params.model_policy,
-            &restored.model,
-            &ctx.default_model,
-        );
+        let space = reentered(&ctx.storage, session.id(), None, &request.cwd)?;
+        let policy = ctx.params.model_policy.within(&space);
+        let model = stored_model(&policy, &restored.model, &ctx.default_model);
         let history =
             History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
         let restore = Restore {
+            space,
             lease,
             model,
             restored,
@@ -1317,6 +1333,7 @@ impl Starter<'_> {
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let Restore {
+            space,
             lease,
             model,
             mut restored,
@@ -1381,6 +1398,7 @@ impl Starter<'_> {
         let mut state = self
             .launch(Launch {
                 session: session.clone(),
+                space,
                 lease,
                 cwd,
                 mcp_servers,
@@ -1451,6 +1469,8 @@ impl Starter<'_> {
         let pending = PendingState::default();
         let outbound = self.ctx.connection.session();
         let model = launch.model.clone();
+        let space = launch.space;
+        let model_policy = Arc::new(params.model_policy.within(&space));
         let mode = LiveMode::default();
         let interactive = interactive_params(
             self.ctx,
@@ -1460,6 +1480,7 @@ impl Starter<'_> {
             SessionStart {
                 cwd: cwd.clone(),
                 session: launch.session,
+                space: space.clone(),
                 lease: launch.lease,
                 model: launch.model,
                 thinking: launch.thinking.clone(),
@@ -1522,7 +1543,8 @@ impl Starter<'_> {
                     .or_else(|| runtime.host_lua.clone()),
                 ..SessionView::from(&runtime)
             },
-            model_policy: Arc::clone(&self.ctx.params.model_policy),
+            space,
+            model_policy,
             btw: Btw::default(),
             composing: Composing::default(),
         };
@@ -1748,6 +1770,7 @@ fn interactive_params(
     let mode = start.mode.resolver();
     let tab = ctx.tab.as_ref();
     InteractiveParams {
+        space: start.space,
         model: start.model,
         config: runtime.config.clone(),
         permissions_config: runtime.permissions_config.clone(),
@@ -1844,16 +1867,51 @@ fn resolve_prompt_profile(
     ))
 }
 
-/// `_meta.caudra.model` on a `session/new`, so a session opens on the model
-/// its client chose rather than on the default, which may have no provider account.
-pub(crate) fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result<Model, AcpError> {
+/// The space a new session works in, `asked` for or its folder's.
+pub(crate) fn entered(
+    storage: &StateDir,
+    session: CaudraSessionId,
+    asked: Option<SpaceId>,
+    cwd: &Path,
+) -> Result<SpaceContext, AcpError> {
+    spaces::enter(storage, Some(session), asked, cwd).map_err(|error| invalid_params(&error))
+}
+
+/// The space a session that exists works in: the one it is stored under, else
+/// the one whoever holds it opened it in, which is `held`, else its folder's.
+fn reentered(
+    storage: &StateDir,
+    session: CaudraSessionId,
+    held: Option<SpaceId>,
+    cwd: &Path,
+) -> Result<SpaceContext, AcpError> {
+    let space = spaces::of_session(storage, session, held).map_err(|error| internal(&error))?;
+    entered(storage, session, space, cwd)
+}
+
+/// `_meta.caudra.space` on a `session/new`, the space its client chose, if it chose one.
+pub(crate) fn requested_space(meta: Option<&Meta>) -> Result<Option<SpaceId>, AcpError> {
+    caudra_meta(meta, META_SPACE)
+        .map(|requested| {
+            SpaceId::deserialize(requested).map_err(|_| invalid_params(SPACE_NOT_AN_ID))
+        })
+        .transpose()
+}
+
+/// `_meta.caudra.model` on a `session/new`, so a session opens on the model its client chose
+/// rather than on the `default`, which `policy` may refuse or no provider account serve.
+pub(crate) fn requested_model(
+    policy: &ModelPolicy,
+    default: &Model,
+    meta: Option<&Meta>,
+) -> Result<Model, AcpError> {
     let Some(requested) = caudra_meta(meta, META_MODEL) else {
-        return Ok(ctx.default_model.clone());
+        return Ok(allowed_default(policy, default));
     };
     let spec = requested
         .as_str()
         .ok_or_else(|| invalid_params(MODEL_NOT_A_SPEC))?;
-    if !ctx.params.model_policy.allows(spec) {
+    if !policy.allows(spec) {
         return Err(invalid_params(MODEL_NOT_ALLOWED));
     }
     Model::from_spec(spec).map_err(|error| invalid_params(&error))

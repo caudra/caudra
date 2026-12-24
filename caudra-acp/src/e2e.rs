@@ -64,6 +64,7 @@ mod plans;
 mod questions;
 pub(crate) mod remote;
 mod reverts;
+mod spaces;
 mod start_modes;
 mod start_stack;
 mod tab_inputs;

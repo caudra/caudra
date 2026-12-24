@@ -26,10 +26,12 @@ use caudra_agent::permissions::pattern_recognition::{PatternCandidate, Recogniti
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::turn::SlotContext;
+use caudra_agent::spaces;
 use caudra_agent::tools::native::skill;
 use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::worktree::Backend;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{Config, SkillPacks, StorageConfig};
 use caudra_lua::PluginHost;
 use caudra_providers::Timeouts;
@@ -814,6 +816,25 @@ fn build_stack(
     ))
 }
 
+/// The space a one-shot run or an SDK session works in. It runs on another
+/// model than the stack's where the space allows no such one.
+fn enter_space(
+    cli: &Cli,
+    stack: &mut Stack,
+    storage: &StateDir,
+    session: Option<SessionId>,
+    cwd: &Path,
+) -> Result<SpaceContext> {
+    let space = spaces::enter(storage, session, None, cwd)?;
+    let Config { provider, ui, .. } = &mut stack.config;
+    provider.model_policy = provider.model_policy.within(&space);
+    if !provider.model_policy.allows(&stack.model.spec()) {
+        let explicit = cli.model.as_deref();
+        stack.model = setup::resolve_model(explicit, provider, storage, ui.default_mode)?;
+    }
+    Ok(space)
+}
+
 fn resolve_session(
     continue_session: bool,
     session_id: Option<&str>,
@@ -1516,6 +1537,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         .unwrap_or_else(|| super::permission_mode_seed(&stack.config));
 
     if cli.is_sdk_mode() {
+        let resumed = cli.session.as_deref().and_then(|id| id.parse().ok());
+        let space = enter_space(&cli, &mut stack, &storage, resumed, &cwd)?;
         let fast = stack.config.always_fast && stack.model.supports_fast();
         let thinking = stack
             .config
@@ -1531,6 +1554,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         let (peer_host, _mail_link) = linked_messaging(&stack.config, &storage);
         let ran = crate::sdk_mode::run(crate::sdk_mode::SdkParams {
             cli,
+            space: space.held().space(),
             model: stack.model,
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
@@ -1563,6 +1587,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         for notice in &config_notices {
             eprintln!("note: {notice}");
         }
+        let session = SessionId::generate();
+        let space = enter_space(&cli, &mut stack, &storage, Some(session), &cwd)?;
         let fast = stack.config.always_fast && stack.model.supports_fast();
         let thinking = stack
             .config
@@ -1573,6 +1599,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         let timeouts = stack.timeouts();
         let (peer_host, _mail_link) = linked_messaging(&stack.config, &storage);
         let ran = crate::print::run(
+            session,
+            space,
             &stack.model,
             initial_prompt,
             cli.images,

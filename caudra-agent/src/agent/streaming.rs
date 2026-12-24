@@ -1385,6 +1385,7 @@ mod tests {
     use crate::agent::tool_dispatch::{ResponseObservations, ToolOutcome};
     use crate::tools::{ToolLive, ToolSource};
     use crate::types::TodoStatus;
+    use caudra_config::spaces::SpaceContext;
     use caudra_providers::Role;
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{InvalidToolInput, ModelInfo, ThinkingConfig, invalid_tool_input};
@@ -1864,7 +1865,10 @@ mod tests {
             None,
             &CancelToken::none(),
             None,
-            RequestOptions::for_purpose(LedgerPurpose::Incognito.storage_name()),
+            RequestOptions::for_purpose(
+                LedgerPurpose::Incognito.storage_name(),
+                &SpaceContext::detached(),
+            ),
             None,
         ));
         assert!(result.is_err());

@@ -27,12 +27,13 @@ use caudra_agent::{
     PermissionsConfig,
 };
 use caudra_config::decisions::DecisionsConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AutopilotConfig, ModelPolicy, SnapshotsConfig};
 use caudra_lua::EventHandle;
 use caudra_providers::model::Model;
 use caudra_providers::{Billing, TokenUsage, add_cost, with_inline_images};
 use caudra_storage::autopilot::{AutopilotBudget, AutopilotEnd};
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use clap::ValueEnum;
@@ -329,6 +330,8 @@ impl VerboseOutput {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
+    session_id: SessionId,
+    space: SpaceContext,
     model: &Model,
     prompt_arg: Option<String>,
     image_paths: Vec<PathBuf>,
@@ -391,6 +394,8 @@ pub fn run(
 
     let _library = follow_skills(&LibraryRoots::discover());
     let handle = caudra_agent::headless::spawn(HeadlessParams {
+        session_id,
+        space,
         model: model.clone(),
         config,
         permissions_config,

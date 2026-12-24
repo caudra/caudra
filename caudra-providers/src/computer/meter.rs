@@ -3,10 +3,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_config::config_file::load_global_config;
+use caudra_config::limits::ModelUse;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, global_config_path};
 use caudra_storage::StateDir;
 use caudra_storage::id::{CallId, NodeId, RequestId};
+use caudra_storage::spaces::ItemKind;
 use caudra_storage::usage_ledger::inference::{
     Admission, Amounts, Attempt, InferenceError, Limits, Machine, Outcome, Reservation, Usage,
 };
@@ -28,6 +31,8 @@ use crate::providers::anthropic::{Anthropic, bedrock};
 use crate::providers::openai::responses::RESPONSES_PATH;
 use crate::providers::openai_compat::CHAT_COMPLETIONS_PATH;
 use crate::providers::{Timeouts, custom};
+use crate::spending::price;
+use crate::timing::timed;
 use crate::{
     AgentError, Billing, Message, Model, ModelPricing, ProviderEvent, RequestOptions,
     StreamResponse, ThinkingConfig,
@@ -181,15 +186,13 @@ impl Route {
         if pin.is_oauth() || backend == Backend::Local && pin.optional_api_key().is_some() {
             return Err(DENIED);
         }
-        let provider: Arc<dyn Provider> = if slug == ProviderKind::Anthropic.to_string() {
+        let provider: Box<dyn Provider> = if slug == ProviderKind::Anthropic.to_string() {
             if model.entry.is_none() || pin.optional_api_key().is_none() {
                 return Err(UNSUPPORTED);
             }
-            Arc::new(Anthropic::new(&pin, Timeouts::default()).map_err(|_| DENIED)?)
+            Box::new(Anthropic::new(&pin, Timeouts::default()).map_err(|_| DENIED)?)
         } else {
-            custom::create(slug, &pin, Timeouts::default())
-                .map_err(|_| DENIED)?
-                .into()
+            custom::create(slug, &pin, Timeouts::default()).map_err(|_| DENIED)?
         };
         model.billing = pin.billing();
         let options = RequestOptions {
@@ -197,7 +200,7 @@ impl Route {
             ..RequestOptions::default()
         };
         let mut route = Self {
-            provider,
+            provider: timed(slug, provider).into(),
             model,
             slug: slug.to_owned(),
             account: account.to_owned(),
@@ -377,6 +380,12 @@ impl Route {
         scope: &Scope,
         request: Request,
     ) -> Result<(Call, Attempt, u64), Failure> {
+        let computer = scope.machine.computer.to_string();
+        let space = SpaceContext::enter_home(&scope.state, ItemKind::Computer, &computer)
+            .map_err(|_| DENIED)?;
+        space
+            .check_request(ModelUse::Chat, &self.model.spec(), price(&self.model))
+            .map_err(|_| DENIED)?;
         self.maximum()?;
         let images = request.image_count() as u64;
         self.model.max_output_tokens = Some(self.output_cap);
@@ -386,6 +395,7 @@ impl Route {
             .map_err(|e| Failure::from(&e))?;
         call.options = self.options.clamped(&self.model);
         call.options.purpose = Some(purpose);
+        call.options.space = Some(space);
         let input = self.input_bound(self.check_wire(&call)?, images);
         let reservation = Reservation {
             id: Attempt {
@@ -598,6 +608,8 @@ mod tests {
 
     use caudra_storage::StateDir;
     use caudra_storage::id::{CallId, ComputerId, NodeId, RequestId};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::inference::{
         Amounts, Attempt, Limits, Machine, Outcome, Quota, Receipt,
     };
@@ -921,6 +933,19 @@ mod tests {
         assert_eq!(usage.cost_micros, 144);
         assert_eq!(smol::block_on(fixture.run()).0, Err(DENIED));
         assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_computer_in_a_paused_space_sends_nothing() {
+        let fixture = Fixture::new(Reply::Success);
+        SessionDatabase::open_state(&fixture.scope.state)
+            .unwrap()
+            .spaces()
+            .update(GENERAL, None, ACCOUNT, |space| space.paused = true)
+            .unwrap();
+        assert_eq!(smol::block_on(fixture.run()).0, Err(DENIED));
+        assert!(fixture.receipt().is_none());
+        assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test_case(true ; "explicit_cancel_holds_unknown_cost")]

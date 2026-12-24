@@ -19,7 +19,7 @@ use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{SessionId, SpaceId};
 use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
-use limits::{Limits, LimitsError};
+use limits::{Limits, LimitsError, MICROS_PER_USD};
 
 /// The baseline above every space. No work happens in it, and nothing lives
 /// in it.
@@ -140,7 +140,7 @@ pub enum SpaceError {
     Cycle,
     #[error("spaces nest at most {MAX_DEPTH} deep")]
     TooDeep,
-    #[error("nothing can live in the baseline above every space")]
+    #[error("{ALL_SPACES_NAME} only holds limits; pick a space inside it")]
     Baseline,
 }
 
@@ -226,6 +226,16 @@ pub struct Revision {
 pub struct SpaceSpend {
     pub micros: u64,
     pub tokens: u64,
+}
+
+impl SpaceSpend {
+    /// What a request that cost `usd` and used `tokens` adds, rounded up.
+    pub fn new(usd: f64, tokens: u64) -> Self {
+        Self {
+            micros: (usd * MICROS_PER_USD).ceil() as u64,
+            tokens,
+        }
+    }
 }
 
 /// The whole tree as of one revision. The default is the one every machine

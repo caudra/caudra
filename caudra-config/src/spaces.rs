@@ -19,18 +19,17 @@ use caudra_storage::spaces::limits::{Budget, Limits, date_of};
 use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree};
 use caudra_storage::{StateClass, StateDir};
 
-use crate::limits::{EffectiveLimits, Level, LevelOwner, LimitPart, Refusal};
+use crate::limits::{EffectiveLimits, Level, LevelOwner, LimitPart, ModelUse, Refusal};
 
 static TREES: LazyLock<Mutex<HashMap<PathBuf, Weak<LiveTree>>>> = LazyLock::new(Mutex::default);
 
-/// What a request to a model will cost.
+/// Whether anyone knows what a request to a model costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Price<'a> {
-    /// Nothing, as a model on the user's own hardware.
+pub enum Price {
+    /// It costs nothing, as on the user's own hardware.
     Free,
     Known,
-    /// Nobody knows for the model this spec names.
-    Unknown(&'a str),
+    Unknown,
 }
 
 /// The tree, and the space a session is stored under.
@@ -224,6 +223,14 @@ impl SpaceContext {
         Ok(Self::holding(Some(live), session, Vec::new(), view))
     }
 
+    /// Enters the space `item` belongs to.
+    pub fn enter_home(state: &StateDir, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
+        let live = LiveTree::of(state)?;
+        let (tree, _) = live.read(None, None)?.ok_or(Refusal::Gone)?;
+        let view = SpaceView::new(tree.home(kind, item), tree, &[])?;
+        Ok(Self::holding(Some(live), None, Vec::new(), view))
+    }
+
     /// A context in General that nothing limits, now or later, for calls the
     /// user makes by hand and for tests. An agent's work enters a space.
     pub fn detached() -> Self {
@@ -293,29 +300,38 @@ impl SpaceContext {
         Ok(self.current()?.limits.check(part, item)?)
     }
 
-    /// Whether the agent may send a request that costs `price` now: neither
-    /// is its space paused nor any budget above it spent. Several requests
-    /// may pass at once and overshoot a budget together.
-    pub fn check_spending(&self, price: Price<'_>) -> Result<(), Refusal> {
+    /// Whether the agent may send `model` a request now, as a model of `kind`
+    /// that costs `price`: its space runs, every level allows the model, and
+    /// no budget is spent. Several requests may pass at once and overshoot a
+    /// budget together.
+    pub fn check_request(
+        &self,
+        kind: ModelUse,
+        model: &str,
+        price: Price,
+    ) -> Result<Arc<SpaceView>, Refusal> {
         let view = self.current()?;
         view.check_running()?;
+        view.limits.check(LimitPart::Model(kind), model)?;
         for OwnLevel { level, spent } in &self.own {
             if let Some(budget) = &level.limits().budget {
-                check_budget(level.owner(), budget, *held(spent), price, None)?;
+                let spent = *held(spent);
+                check_budget(level.owner(), budget, spent, model, price, None)?;
             }
         }
         let Some(live) = &self.live else {
-            return Ok(());
+            return Ok(view);
         };
         let today = day_of(now_millis());
         for (owner, budget) in view.limits.budgets() {
             if let LevelOwner::Space { id, .. } = owner {
                 let period = budget.per.around(today);
                 let spent = live.spent(&view.tree.within(*id), period.start)?;
-                check_budget(owner, budget, spent, price, Some(date_of(period.end)))?;
+                let next = Some(date_of(period.end));
+                check_budget(owner, budget, spent, model, price, next)?;
             }
         }
-        Ok(())
+        Ok(view)
     }
 
     /// Charges what a request spent to the space and to every agent on the
@@ -346,12 +362,13 @@ fn check_budget(
     by: &LevelOwner,
     budget: &Budget,
     spent: SpaceSpend,
-    price: Price<'_>,
+    model: &str,
+    price: Price,
     next: Option<Date>,
 ) -> Result<(), Refusal> {
     let dollars_spent = match (budget.micros(), price) {
         (None, _) | (_, Price::Free) => false,
-        (Some(_), Price::Unknown(model)) => {
+        (Some(_), Price::Unknown) => {
             return Err(Refusal::Unpriced {
                 by: by.clone(),
                 model: model.to_owned(),
@@ -380,6 +397,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::ModelPolicy;
 
     const ACTOR: &str = "test";
     const SHELL: &str = "shell";
@@ -390,7 +408,7 @@ mod tests {
         micros: 500_000,
         tokens: 10,
     };
-    const UNPRICED: &str = "lab/unlisted";
+    const MODEL: &str = "lab/large";
     const TOPIC: &str = "ship";
 
     #[derive(Clone, Serialize, Deserialize)]
@@ -439,6 +457,12 @@ mod tests {
             .spaces()
             .update(id, None, ACTOR, edit)
             .unwrap();
+    }
+
+    fn ask(context: &SpaceContext, price: Price) -> Result<(), Refusal> {
+        context
+            .check_request(ModelUse::Chat, MODEL, price)
+            .map(|_| ())
     }
 
     fn may_shell(context: &SpaceContext) -> bool {
@@ -547,7 +571,7 @@ mod tests {
 
     #[test_case(Price::Known, true; "priced")]
     #[test_case(Price::Free, false; "free")]
-    fn a_spent_budget_stops_what_costs_money(price: Price<'static>, stopped: bool) {
+    fn a_spent_budget_stops_what_costs_money(price: Price, stopped: bool) {
         let (_directory, state) = state();
         let outer = create(&state, "Caudra", ALL_SPACES);
         let inner = create(&state, "Release", outer);
@@ -555,15 +579,45 @@ mod tests {
         let inside = SpaceContext::enter(&state, None, inner).unwrap();
         let beside = SpaceContext::enter(&state, None, GENERAL).unwrap();
         inside.charge(HALF_DOLLAR).unwrap();
-        inside.check_spending(price).unwrap();
+        ask(&inside, price).unwrap();
         inside.charge(HALF_DOLLAR).unwrap();
 
-        let refused = inside.check_spending(price);
+        let refused = ask(&inside, price);
         assert_eq!(matches!(refused, Err(Refusal::Spent { .. })), stopped);
-        beside.check_spending(Price::Known).unwrap();
+        ask(&beside, Price::Known).unwrap();
 
         edit(&state, outer, |space| space.limits = Limits::default());
-        inside.check_spending(price).unwrap();
+        ask(&inside, price).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_model_is_refused_by_name() {
+        let (_directory, state) = state();
+        let space = create(&state, "Caudra", ALL_SPACES);
+        let session = SpaceContext::enter(&state, None, space).unwrap();
+        ask(&session, Price::Known).unwrap();
+        edit(&state, space, |space| {
+            space.limits = limits(r#"{"models":{"chat":{"except":["lab/*"]}}}"#);
+        });
+        assert!(matches!(
+            ask(&session, Price::Known),
+            Err(Refusal::Blocked(blocked)) if blocked.item == MODEL
+        ));
+    }
+
+    #[test]
+    fn a_model_policy_offers_only_what_the_space_allows() {
+        let (_directory, state) = state();
+        edit(&state, GENERAL, |space| {
+            space.limits = limits(r#"{"models":{"chat":{"only":["lab/*"]}}}"#);
+        });
+        let session = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let policy = ModelPolicy::new(&[], &[MODEL.to_owned()]).unwrap();
+        assert!(policy.allows("other/small"));
+        let within = policy.within(&session);
+        assert!(within.is_restrictive());
+        assert!(within.allows("lab/small"));
+        assert!(!within.allows("other/small") && !within.allows(MODEL));
     }
 
     #[test]
@@ -573,14 +627,14 @@ mod tests {
         edit(&state, space, |space| space.limits = limits(ONE_DOLLAR));
         let session = SpaceContext::enter(&state, None, space).unwrap();
         assert!(matches!(
-            session.check_spending(Price::Unknown(UNPRICED)),
-            Err(Refusal::Unpriced { model, .. }) if model == UNPRICED
+            ask(&session, Price::Unknown),
+            Err(Refusal::Unpriced { model, .. }) if model == MODEL
         ));
         edit(&state, space, |space| space.limits = limits(TEN_TOKENS));
-        session.check_spending(Price::Unknown(UNPRICED)).unwrap();
+        ask(&session, Price::Unknown).unwrap();
         session.charge(HALF_DOLLAR).unwrap();
         assert!(matches!(
-            session.check_spending(Price::Unknown(UNPRICED)),
+            ask(&session, Price::Unknown),
             Err(Refusal::Spent { .. })
         ));
     }
@@ -594,10 +648,10 @@ mod tests {
             .with_limits("reader", limits(r#"{"effort":"low"}"#))
             .unwrap();
         session.charge(HALF_DOLLAR).unwrap();
-        child.check_spending(Price::Known).unwrap();
+        ask(&child, Price::Known).unwrap();
         grandchild.charge(HALF_DOLLAR).unwrap();
-        assert!(child.check_spending(Price::Known).is_err());
-        session.check_spending(Price::Known).unwrap();
+        assert!(ask(&child, Price::Known).is_err());
+        ask(&session, Price::Known).unwrap();
     }
 
     #[test]

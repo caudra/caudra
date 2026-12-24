@@ -32,6 +32,7 @@ use caudra_agent::{
     SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_config::config_file::CONFIG_FILE;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{DefaultEffect, ModelPolicy, TelemetryConfig};
 use caudra_otel::emit::{self, ToolResult};
 use caudra_providers::model::Model;
@@ -327,6 +328,7 @@ fn agent_params(
         tool_ceiling: ToolFilter::All,
         profile_tool_policy: Arc::default(),
         model_policy: Arc::new(ModelPolicy::default()),
+        space: SpaceContext::detached(),
         background: None,
         jobs: None,
         task_id: None,
