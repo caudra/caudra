@@ -523,7 +523,7 @@ mod tests {
         let root = server.state_dir.persistent_path().canonicalize().unwrap();
         HubTrust::open(&root)
             .unwrap()
-            .save(&HubPin {
+            .pair(&HubPin {
                 id: HUB.to_owned(),
                 url: HUB_ADDRESS.to_owned(),
                 url_kind: AddressKind::Direct,

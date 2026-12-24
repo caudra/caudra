@@ -805,7 +805,7 @@ mod tests {
             let state = private_dir();
             let root = state.path().canonicalize().unwrap();
             let trust = Arc::new(HubTrust::open(&root).unwrap());
-            trust.save(&pin(MANAGING)).unwrap();
+            trust.pair(&pin(MANAGING)).unwrap();
             trust
                 .set_management(MANAGING, Management::Managing)
                 .unwrap();

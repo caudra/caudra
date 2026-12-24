@@ -258,7 +258,7 @@ impl Lending {
         let identity = NodeIdentity::generate().unwrap().public().clone();
         let id = identity.node_id().to_string();
         trust
-            .save(&HubPin {
+            .pair(&HubPin {
                 id: id.clone(),
                 url: PIN_URL.to_owned(),
                 url_kind: AddressKind::Direct,

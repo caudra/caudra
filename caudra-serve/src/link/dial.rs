@@ -423,7 +423,7 @@ impl LinkStore {
 }
 
 /// The pins a pairing reads and saves, where a hub new to this node asks
-/// to enroll as `management`, which [`HubTrust::save`] settles in the
+/// to enroll as `management`, which [`HubTrust::pair`] settles in the
 /// write that adds it.
 struct Enrolling<'a> {
     store: &'a LinkStore,
@@ -2577,7 +2577,7 @@ mod tests {
         let directory = private_dir();
         let trust = HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap();
         for id in [SEEN_HUB, OTHER_HUB] {
-            trust.save(&pin(id)).unwrap();
+            trust.pair(&pin(id)).unwrap();
         }
         if let Some(id) = managing {
             trust.set_management(id, Management::Managing).unwrap();
@@ -2604,7 +2604,7 @@ mod tests {
         let store = Arc::new(LinkStore::open(state.path()).unwrap());
         let trust = HubTrust::open(&state.path().canonicalize().unwrap()).unwrap();
         let first = pin(SEEN_HUB);
-        trust.save(&first).unwrap();
+        trust.pair(&first).unwrap();
         trust
             .pair(&HubPin {
                 created_at: PAIRED_AGAIN_AT,

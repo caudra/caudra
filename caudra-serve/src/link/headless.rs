@@ -1355,7 +1355,7 @@ mod tests {
         let trust = HubTrust::open(temp.path()).unwrap();
         let first = pin(FIRST_HUB);
         for pin in [&first, &pin(SECOND_HUB), &pin(REVOKED_HUB)] {
-            trust.save(pin).unwrap();
+            trust.pair(pin).unwrap();
         }
         let store = LinkStore::open(temp.path()).unwrap();
         let names = if explicit {

@@ -665,7 +665,7 @@ mod tests {
         let temp = private_dir();
         let trust = HubTrust::open(temp.path()).unwrap();
         for label in labels {
-            trust.save(&pin(label)).unwrap();
+            trust.pair(&pin(label)).unwrap();
         }
         temp
     }

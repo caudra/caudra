@@ -2213,7 +2213,7 @@ fn a_paired_node_serves_through_the_process_that_linked_last_alone() {
     );
     second
         .trust
-        .save(&first.trust.list().unwrap().pop().unwrap())
+        .pair(&first.trust.list().unwrap().pop().unwrap())
         .unwrap();
 
     let _second_open = second.reconnect(&rig.hub).unwrap();
@@ -2233,7 +2233,7 @@ fn a_key_the_hub_never_paired_is_dropped_without_a_word() {
     let Linked { rig, node, .. } = Linked::start(Arc::default());
     let stranger = TestNode::local(Arc::default());
     let pin = node.trust.list().unwrap().pop().unwrap();
-    stranger.trust.save(&pin).unwrap();
+    stranger.trust.pair(&pin).unwrap();
 
     let dropped = stranger
         .reconnect(&rig.hub)

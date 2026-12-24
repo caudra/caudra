@@ -121,7 +121,7 @@ impl MemoryLink {
             .unwrap();
         let trust = HubTrust::open(directory.path()).unwrap();
         trust
-            .save(&HubPin {
+            .pair(&HubPin {
                 id: HUB.into(),
                 url: HUB_URL.into(),
                 url_kind: Default::default(),

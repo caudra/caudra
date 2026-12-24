@@ -2136,7 +2136,7 @@ fn old_hub_pin_loads_one_direct_address_and_keeps_url(empty: bool, kind: Address
     pin.url_kind = kind.clone();
     pin.addresses[0].kind = kind;
     let trust = HubTrust::open(directory.path()).unwrap();
-    trust.save(&pin).unwrap();
+    trust.pair(&pin).unwrap();
     let mut encoded = serde_json::to_value(&pin).unwrap();
     if empty {
         encoded["addresses"] = json!([]);
@@ -2194,7 +2194,7 @@ fn removing_a_hub_never_pinned_keeps_the_others() {
     let directory = private_tempdir().unwrap();
     let trust = HubTrust::open(directory.path()).unwrap();
     let kept = hub_pin(KEPT_HUB);
-    trust.save(&kept).unwrap();
+    trust.pair(&kept).unwrap();
 
     assert!(!trust.remove(REMOVED_HUB).unwrap());
     assert_eq!(trust.list().unwrap(), vec![kept]);
@@ -2248,13 +2248,13 @@ fn removing_a_hub_while_another_writer_saves_keeps_every_other_pin() {
         scope.spawn(|| {
             barrier.wait();
             for pin in &kept {
-                when_unlocked(|| saver.save(pin));
+                when_unlocked(|| saver.pair(pin));
             }
         });
         scope.spawn(|| {
             barrier.wait();
             for _ in 0..CONCURRENT_WRITES {
-                when_unlocked(|| remover.save(&removed));
+                when_unlocked(|| remover.pair(&removed));
                 assert!(when_unlocked(|| remover.remove(&removed.id)));
             }
         });
@@ -2305,7 +2305,7 @@ fn persisted_identity_and_hubs_are_private_and_versioned() {
         removed_at: None,
         management: Default::default(),
     };
-    trust.save(&pin).unwrap();
+    trust.pair(&pin).unwrap();
     assert_eq!(trust.list().unwrap(), vec![pin.clone()]);
     assert_eq!(
         fs::metadata(directory.path().join("link/hubs.json"))

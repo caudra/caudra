@@ -697,8 +697,8 @@ mod tests {
     fn guarded(managing: &HubPin, other: &HubPin) -> (TempDir, Arc<HubTrust>, ManageGuard) {
         let directory = private_dir();
         let trust = Arc::new(HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap());
-        trust.save(managing).unwrap();
-        trust.save(other).unwrap();
+        trust.pair(managing).unwrap();
+        trust.pair(other).unwrap();
         let hub = managing.identity.node_id().to_string();
         let enrollment = Enrollments::enrollment(trust.as_ref(), &hub)
             .unwrap()

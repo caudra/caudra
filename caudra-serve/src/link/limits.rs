@@ -706,7 +706,7 @@ mod tests {
     fn pairing_the_managing_hub_again_never_brings_back_its_limits() {
         let followed = Followed::new();
         let pin = managing_pin();
-        followed.trust.save(&pin).unwrap();
+        followed.trust.pair(&pin).unwrap();
         let (hub, enrollment) = followed.trust.managing_hub(now_ms()).unwrap().unwrap();
         let store = followed.store();
         store
@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(followed.services(), [LinkService::Workbench].into());
 
         followed.trust.remove(HUB).unwrap();
-        followed.trust.save(&pin).unwrap();
+        followed.trust.pair(&pin).unwrap();
         followed.limits.apply().unwrap();
 
         let managing = followed.trust.managing_hub(now_ms()).unwrap();
