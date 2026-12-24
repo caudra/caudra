@@ -70,6 +70,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
@@ -391,21 +393,37 @@ private fun copyText(): (String, String) -> Unit {
 
 @Composable
 internal fun Thought(text: String, streaming: Boolean) {
-    val colors = MaterialTheme.colorScheme
     var open by rememberSaveable { mutableStateOf(true) }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    QuietTheme { Column {
+        val ink = LocalContentColor.current
         Row(
             Modifier.clip(RoundedCornerShape(12.dp)).semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
                 .clickable { open = !open }.heightIn(min = 48.dp).padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Rounded.Psychology, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-            Text(THINKING, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
-            Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            Icon(Icons.Rounded.Psychology, null, Modifier.size(16.dp), tint = ink)
+            Text(THINKING, style = MaterialTheme.typography.labelMedium)
+            Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = ink)
         }
-        if (open) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-            Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
-        }
+        if (open) Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
+    } }
+}
+
+/** Small type in one dim ink, as dim as small text stays readable. */
+@Composable
+private fun QuietTheme(content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val quiet = remember(colors) {
+        val ink = lerp(colors.onSurfaceVariant, colors.background, if (colors.background.luminance() < 0.5f) 0.35f else 0.15f)
+        colors.copy(onSurface = ink, onSurfaceVariant = ink)
+    }
+    val small = remember(type) {
+        type.copy(headlineSmall = type.bodySmall, titleLarge = type.bodySmall, titleMedium = type.bodySmall,
+            bodyLarge = type.bodySmall, bodyMedium = type.bodySmall, bodySmall = type.labelSmall)
+    }
+    MaterialTheme(quiet, typography = small) {
+        CompositionLocalProvider(LocalContentColor provides quiet.onSurface, content = content)
     }
 }

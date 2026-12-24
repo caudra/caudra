@@ -1,8 +1,12 @@
 /* A thought shares the tool row's icon column and title inset. */
 .thought {
+  --thought-ink: color-mix(in oklab, var(--muted-foreground) 90%, var(--background));
   min-width: 0;
   font-size: 0.75rem;
-  color: var(--muted-foreground);
+  color: var(--thought-ink);
+}
+.dark .thought {
+  --thought-ink: color-mix(in oklab, var(--muted-foreground) 78%, var(--background));
 }
 .thought-header {
   display: flex;
@@ -51,7 +55,7 @@ button.thought-line:hover {
   --md-gap: 0.25em;
 }
 .thought-body :is(.thought-preview, [role="group"]:not([data-captured])) > .markdown-frame {
-  color: color-mix(in oklab, var(--muted-foreground) 92%, var(--background));
+  color: var(--thought-ink);
 }
 .thought-preview[data-clipped] {
   mask-image: linear-gradient(transparent, black 1.5lh);
@@ -80,7 +84,7 @@ button.thought-line:hover {
   text-decoration: underline;
 }
 .thought-body {
-  font-size: 0.75rem;
+  font-size: 0.6875rem;
   line-height: 1.5;
   padding: 0.125rem var(--row-inset) 0.5rem calc(var(--row-inset) + var(--row-column) + var(--row-gap));
 }
