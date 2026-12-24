@@ -38,8 +38,10 @@ use caudra_config::decisions::{
     DecisionFeature as FeatureSetting, DecisionFeatures, DecisionPreset, DecisionProtocol,
     DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
+use caudra_config::limits::{LimitPart, ModelUse};
 use caudra_config::named_endpoint::KeySource;
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
+use caudra_config::spaces::{Price, SpaceContext};
 use caudra_decision::wire::{TEXT_ONLY, validate_images};
 use caudra_decision::{
     Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError,
@@ -49,6 +51,7 @@ use caudra_decision::{
 use caudra_providers::TokenUsage;
 use caudra_providers::copilot_decisions::{decision_headers, enterprise_decision_base_url};
 use caudra_providers::decision_pricing::decision_cost;
+use caudra_providers::spending;
 use caudra_storage::decision_log::{
     DecisionEffect, DecisionLabel, DecisionLog, DecisionLogError, DecisionRecord, EndpointKind,
     StatsThresholds,
@@ -56,6 +59,7 @@ use caudra_storage::decision_log::{
 use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionError;
+use caudra_storage::spaces::SpaceSpend;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use caudra_storage::{StateDir, StorageError, now_epoch};
 use futures_lite::future;
@@ -64,8 +68,9 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use url::Host;
+use url::{Host, Url};
 
+use crate::mcp::config::risky_ip;
 use crate::named_endpoints::EndpointsError;
 
 pub use active::{
@@ -105,7 +110,18 @@ pub(crate) use state::{push_fitting, redact_decision_text, redacted_excerpt, red
 const CACHE_ENTRIES: usize = 128;
 const STATE_REJECTED: &str = "state exceeds the bounded redacted context";
 const DEADLINE_REJECTED: &str = "timeout exceeds the supported clock range";
+const NO_SPACE: &str = "a decision request needs a space to be sent for";
 const UNKNOWN_USAGE_PROVIDER: &str = "decision";
+/// How names that only the user's own network answers for end.
+const OWN_NETWORK_SUFFIXES: [&str; 3] = [".internal", ".local", ".localhost"];
+/// What a price is asked for to see whether a model costs anything.
+const ONE_TOKEN_EACH: TokenUsage = TokenUsage {
+    input: 1,
+    output: 1,
+    cache_creation: 0,
+    cache_read: 0,
+    reasoning: 0,
+};
 const EFFECT_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL_META: &str = "protocol";
 const IMAGES_META: &str = "images";
@@ -467,6 +483,22 @@ pub fn endpoint_kind(config: &DecisionsConfig) -> EndpointKind {
     }
 }
 
+/// Whether `url` leads to the user's own network, where nobody bills for a
+/// model.
+fn on_own_network(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => {
+            !name.contains('.')
+                || OWN_NETWORK_SUFFIXES
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        Some(Host::Ipv4(address)) => risky_ip(address.into()),
+        Some(Host::Ipv6(address)) => risky_ip(address.into()),
+        None => false,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum DecisionsError {
     #[error(transparent)]
@@ -556,8 +588,10 @@ impl DecisionOutcome {
     }
 }
 
+/// A decision service, and the space its calls are made in. A call without a
+/// space is never sent.
 #[derive(Clone)]
-pub struct Decisions(Arc<Inner>);
+pub struct Decisions(Arc<Inner>, Option<SpaceContext>);
 
 struct Inner {
     config: DecisionsConfig,
@@ -686,9 +720,12 @@ impl Decisions {
             LedgerPurpose::Decision,
             questions,
             EngineLimits::default(),
+            None,
         ))
     }
 
+    /// A service on `engine` whose calls nothing limits until it is taken
+    /// [`Self::in_space`].
     pub fn with_engine<E: DecisionEngine + 'static>(
         config: DecisionsConfig,
         state_dir: &StateDir,
@@ -707,6 +744,7 @@ impl Decisions {
             LedgerPurpose::Decision,
             Self::permission_questions()?,
             EngineLimits::default(),
+            Some(SpaceContext::detached()),
         ))
     }
 
@@ -720,8 +758,9 @@ impl Decisions {
         purpose: LedgerPurpose,
         permission_questions: QuestionSet,
         limits: EngineLimits,
+        space: Option<SpaceContext>,
     ) -> Self {
-        Self(Arc::new(Inner {
+        let inner = Arc::new(Inner {
             config,
             engine,
             key_source,
@@ -738,7 +777,15 @@ impl Decisions {
             unscreened: AtomicBool::new(false),
             status: Mutex::new(DecisionStatus::default()),
             failing: Mutex::new(HashSet::new()),
-        }))
+        });
+        Self(inner, space)
+    }
+
+    /// The same service for calls made in `space`, whose limits they are held
+    /// to and which pays for them.
+    pub fn in_space(mut self, space: &SpaceContext) -> Self {
+        self.1 = Some(space.clone());
+        self
     }
 
     pub fn config(&self) -> &DecisionsConfig {
@@ -786,6 +833,7 @@ impl Decisions {
             self.0.purpose,
             self.0.permission_questions.clone(),
             self.0.limits.clone(),
+            self.1.clone(),
         )
     }
 
@@ -802,6 +850,7 @@ impl Decisions {
             self.0.purpose,
             self.0.permission_questions.clone(),
             self.0.limits.clone(),
+            self.1.clone(),
         )
     }
 
@@ -817,6 +866,7 @@ impl Decisions {
             LedgerPurpose::App,
             self.0.permission_questions.clone(),
             self.0.limits.clone(),
+            self.1.clone(),
         )
     }
 
@@ -854,8 +904,40 @@ impl Decisions {
         feature.mode(&self.0.config.features)
     }
 
+    /// Whether `feature` runs: it is on, and the space allows the model.
     pub fn enabled(&self, feature: &DecisionFeature) -> bool {
+        self.configured(feature)
+            && self.1.as_ref().is_none_or(|space| {
+                space.held().limits().allows(
+                    LimitPart::Model(ModelUse::Decision),
+                    &self.spec(self.model()),
+                )
+            })
+    }
+
+    fn configured(&self, feature: &DecisionFeature) -> bool {
         self.0.engine.is_some() && *self.mode(feature) != FeatureMode::Off
+    }
+
+    /// How limits name `model` of this endpoint.
+    fn spec(&self, model: &str) -> String {
+        let endpoint = self.endpoint().map_or("", |endpoint| &endpoint.name);
+        format!("{endpoint}/{model}")
+    }
+
+    /// Whether anyone knows what `model` of this endpoint costs. Blocks on
+    /// the model catalog.
+    fn price(&self, model: &str) -> Price {
+        let Some(endpoint) = self.endpoint() else {
+            return Price::Unknown;
+        };
+        let now = Timestamp::now();
+        match decision_cost(&endpoint.protocol, &[model], &ONE_TOKEN_EACH, now) {
+            Some(cost) if cost > 0.0 => Price::Known,
+            Some(_) => Price::Free,
+            None if on_own_network(&endpoint.base_url) => Price::Free,
+            None => Price::Unknown,
+        }
     }
 
     pub fn status(&self) -> DecisionStatus {
@@ -1137,6 +1219,9 @@ impl Decisions {
             Ok(ready) => ready,
             Err(error) => return (Err(error), None),
         };
+        if let Err(error) = self.let_out(&request.model).await {
+            return (Err(error), None);
+        }
         let deadlines = Deadlines::new(
             deadline,
             deadline.checked_add(DECISION_LINGER).unwrap_or(deadline),
@@ -1163,6 +1248,20 @@ impl Decisions {
         };
         call.book().await;
         (result, Some(settled))
+    }
+
+    /// Asks the space these calls are made in whether `model` may be sent a
+    /// request now.
+    async fn let_out(&self, model: &str) -> Result<(), DecisionError> {
+        let space = self.1.clone().ok_or(DecisionError::Rejected(NO_SPACE))?;
+        let (service, model) = (self.clone(), model.to_owned());
+        smol::unblock(move || {
+            let (spec, price) = (service.spec(&model), service.price(&model));
+            space.check_request(ModelUse::Decision, &spec, price)
+        })
+        .await
+        .map(drop)
+        .map_err(|refusal| DecisionError::Blocked(refusal.to_string()))
     }
 
     /// The answer deadline and the engine, unless the request cannot be sent.
@@ -1429,6 +1528,10 @@ impl Decisions {
             tracing::warn!(model, "decision usage could not be recorded");
         }
         for (usage, cost) in spent {
+            if let Some(space) = &self.1 {
+                let spend = SpaceSpend::new(cost.unwrap_or_default(), usage.context_tokens());
+                spending::charge(space, spend).await;
+            }
             self.spend().add(&provider, model, usage, cost);
         }
     }
@@ -1556,7 +1659,7 @@ fn reached(result: &Result<DecisionResponse, DecisionError>) -> Option<bool> {
             Some(true)
         }
         Err(DecisionError::Unreachable | DecisionError::Timeout) => Some(false),
-        Err(DecisionError::Rejected(_)) => None,
+        Err(DecisionError::Rejected(_) | DecisionError::Blocked(_)) => None,
     }
 }
 
@@ -1567,6 +1670,7 @@ fn error_kind(error: &DecisionError) -> &'static str {
         DecisionError::Http { .. } => "http",
         DecisionError::Invalid(_) => "invalid",
         DecisionError::Rejected(_) => "rejected",
+        DecisionError::Blocked(_) => "blocked",
         DecisionError::Refused => "refused",
     }
 }
@@ -1578,6 +1682,7 @@ fn failure_phrase(error: &DecisionError, latency_ms: u64) -> String {
         DecisionError::Http { status, .. } => format!("{ENGINE_HTTP} {status}"),
         DecisionError::Invalid(_) => ENGINE_INVALID.into(),
         DecisionError::Rejected(_) => REQUEST_REJECTED.into(),
+        DecisionError::Blocked(reason) => reason.clone(),
         DecisionError::Refused => ENGINE_REFUSED.into(),
     }
 }
@@ -1599,6 +1704,7 @@ mod tests {
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionThresholds, DecisionsConfig,
         FeatureMode, RawDecisionsConfig,
     };
+    use caudra_config::spaces::{Price, SpaceContext};
     use caudra_decision::wire::{
         MAX_IMAGE_BYTES, MAX_IMAGE_ID_CHARS, MAX_IMAGES, MAX_REQUEST_BYTES, MAX_STATE_CHARS,
         TEXT_ONLY,
@@ -1611,11 +1717,14 @@ mod tests {
     use caudra_providers::decision_pricing::EntryPricePeriod;
     use caudra_providers::pricing::{Period, price_at};
     use caudra_providers::{ModelPricing, TokenUsage};
+    use caudra_storage::chains::day_of;
     use caudra_storage::decision_log::{
         DecisionEffect, DecisionFilter, DecisionLabel, DecisionLog, DecisionRecord, StatsThresholds,
     };
     use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::id::SessionId;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
     use caudra_storage::{StateDir, now_epoch};
     use futures_lite::future;
@@ -1634,7 +1743,7 @@ mod tests {
     use super::{
         DecisionContext, DecisionFeature, DecisionState, Decisions, DecisionsError, ENDPOINT_META,
         ENGINE_HTTP, ENGINE_INVALID, ENGINE_REFUSED, ENGINE_TIMED_OUT, ENGINE_UNREACHABLE,
-        IMAGES_META, PROTOCOL_META, PendingPhase, PermissionAction, PermissionPurpose,
+        IMAGES_META, NO_SPACE, PROTOCOL_META, PendingPhase, PermissionAction, PermissionPurpose,
         REQUEST_REJECTED, STATE_REJECTED, Screening, ScreeningVerdict, Spent,
         UNKNOWN_USAGE_PROVIDER, Withholding, ledger_cwd, priced, questions, record_meta,
         stats_thresholds,
@@ -1981,7 +2090,8 @@ mod tests {
                 let session = SessionId::generate();
                 let service = Decisions::new(config, &state_dir)
                     .unwrap()
-                    .for_session(session);
+                    .for_session(session)
+                    .in_space(&SpaceContext::detached());
                 let context = DecisionContext {
                     project: Some("/test/project".into()),
                     meta: json!({"api_key": SECRET}),
@@ -3004,7 +3114,9 @@ mod tests {
                         .unwrap(),
                 ));
                 config.features.browser = FeatureMode::Enforce;
-                let service = Decisions::new(config, &state_dir).unwrap();
+                let service = Decisions::new(config, &state_dir)
+                    .unwrap()
+                    .in_space(&SpaceContext::detached());
                 assert!(service.capabilities().images);
                 let secret = format!("TOKEN={SECRET}");
                 let questions = QuestionSet::new(
@@ -3565,6 +3677,92 @@ mod tests {
             assert_eq!(buckets.len(), 1);
             assert_eq!(buckets[0].purpose, LedgerPurpose::App.storage_name());
         });
+    }
+
+    fn answering(root: &Path) -> (Decisions, Arc<Mutex<Vec<DecisionRequest>>>) {
+        let requests = Arc::<Mutex<Vec<_>>>::default();
+        let engine = FakeEngine {
+            requests: Arc::clone(&requests),
+            behavior: Behavior::Answer(0.0),
+        };
+        let service =
+            Decisions::with_engine(config(false), &StateDir::from_path(root.into()), engine);
+        (service.unwrap(), requests)
+    }
+
+    async fn ask_advice(service: &Decisions) -> Option<Result<DecisionResponse, DecisionError>> {
+        let state = json!({ COMMAND_KEY: SCREENED_TEXT });
+        service
+            .permission(
+                PermissionPurpose::Advice,
+                &state,
+                &DecisionContext::default(),
+            )
+            .await
+            .map(|decision| decision.evaluation.result)
+    }
+
+    #[test]
+    fn a_call_without_a_space_is_never_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut service, requests) = answering(root.path());
+        service.1 = None;
+        assert_eq!(
+            smol::block_on(ask_advice(&service)),
+            Some(Err(DecisionError::Rejected(NO_SPACE)))
+        );
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_blocked_model_turns_its_features_off() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, requests) = answering(root.path());
+        let limits = json!({"models": {"decisions": {"only": []}}});
+        let space = SpaceContext::detached()
+            .with_limits(ENDPOINT_NAME, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        assert!(smol::block_on(ask_advice(&service.in_space(&space))).is_none());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_answer_is_charged_to_the_space_it_was_asked_in() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::from_path(root.path().into());
+        let space = SpaceContext::enter(&state_dir, None, GENERAL).unwrap();
+        let (service, _) = answering(root.path());
+        let answer = smol::block_on(ask_advice(&service.in_space(&space)))
+            .unwrap()
+            .unwrap();
+        let spent = SessionDatabase::open_state(&state_dir)
+            .unwrap()
+            .spaces()
+            .spend(&[GENERAL].into(), day_of(0))
+            .unwrap();
+        assert_eq!(
+            spent.tokens,
+            answer.usage.input_tokens + answer.usage.output_tokens
+        );
+    }
+
+    #[test_case("https://api.typesafe.ai", PRICED_MODEL, Price::Known; "a_listed_model")]
+    #[test_case("https://decide.example.com", ENDPOINT_NAME, Price::Unknown; "a_model_nobody_lists")]
+    #[test_case("http://100.64.0.2:8080", ENDPOINT_NAME, Price::Free; "a_private_address")]
+    #[test_case("http://workstation:8080", ENDPOINT_NAME, Price::Free; "a_name_of_the_own_network")]
+    fn a_decision_model_has_a_price_or_runs_at_home(base_url: &str, model: &str, expected: Price) {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = DecisionEndpoint {
+            allow_http: true,
+            ..DecisionEndpoint::new(
+                ENDPOINT_NAME,
+                DecisionProtocol::TypeSafe,
+                base_url.parse().unwrap(),
+            )
+        };
+        let config = config(false).with_endpoint(Some(endpoint));
+        let service = Decisions::new(config, &StateDir::from_path(root.path().into())).unwrap();
+        assert_eq!(service.price(model), expected);
     }
 
     #[test]

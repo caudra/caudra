@@ -281,6 +281,7 @@ fn failure(error: DecisionError) -> CallError {
         DecisionError::Timeout => TIMED_OUT.to_owned(),
         DecisionError::Invalid(_) => INVALID_ANSWER.to_owned(),
         DecisionError::Rejected(reason) => format!("{REJECTED}: {reason}"),
+        DecisionError::Blocked(reason) => reason.clone(),
         DecisionError::Refused => REFUSED.to_owned(),
     };
     CallError::Failed {

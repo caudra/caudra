@@ -44,6 +44,7 @@ use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, SessionOpenRetry,
     SessionRelocation, SessionRelocationResult,
 };
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::state::{WorkspaceTabs, read_workspace_tabs};
 use caudra_storage::version::{self, UpdateChannel};
 use caudra_storage::{StateClass, StateDir, hold_instance};
@@ -1752,6 +1753,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 .clone()
                 .unwrap_or_else(|| super::permission_mode_seed(&stack.config)),
         );
+        permissions.enter(&SpaceContext::enter(&storage, None, GENERAL)?);
         permissions.set_decisions(Some(
             resolve_active_decisions(&stack.config.decisions, &storage, ProvidersConfig::load)
                 .and_then(|config| Decisions::new(config, &storage))
@@ -1772,6 +1774,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     filter: &tool_filter,
                     audience: ToolAudience::MAIN,
                     permissions: None,
+                    space: None,
                 };
                 let tool_filter = registry.profile_filter(
                     &description,

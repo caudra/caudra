@@ -144,6 +144,7 @@ pub fn static_description(tool: &dyn Tool) -> String {
         filter: &filter,
         audience: ToolAudience::MAIN,
         permissions: None,
+        space: None,
     })
     .into_owned()
 }
@@ -265,6 +266,7 @@ pub(crate) mod tests {
                         filter: &ToolFilter::All,
                         audience: ToolAudience::MAIN,
                         permissions: None,
+                        space: None,
                     },
                     false,
                     &ProfileToolPolicy {

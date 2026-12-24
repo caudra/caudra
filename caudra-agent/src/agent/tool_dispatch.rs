@@ -49,6 +49,7 @@ use crate::{
     AgentError, AgentEvent, CancelToken, LuaToolProvenance, ToolAccounting, ToolDoneEvent,
     ToolOutput, ToolStartEvent,
 };
+use caudra_config::limits::LimitPart;
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
@@ -529,7 +530,18 @@ pub(crate) async fn run_screened(
     let started = Instant::now();
     let entry = registry.get(canonical);
     let local = ctx.local_tools.get(canonical);
-    let available = available_for_dispatch(registry, canonical, ctx);
+    let hosted = ctx
+        .hosted
+        .as_ref()
+        .is_some_and(|hosted| hosted.is_for(canonical));
+    let space_refusal = match (local, &entry) {
+        // The gateway held the module call to the space under the call's own name.
+        _ if hosted => None,
+        (Some(local), _) if local.is_required() => ctx.space.check_running().err(),
+        (None, None) => ctx.space.check_running().err(),
+        _ => ctx.space.check(LimitPart::Tool, canonical).err(),
+    };
+    let available = space_refusal.is_none() && available_for_dispatch(registry, canonical, ctx);
     let eligible = ctx.config.tool_json_repair
         && available
         && (entry
@@ -566,16 +578,17 @@ pub(crate) async fn run_screened(
     } else {
         None
     };
-    let direct_refusal = ctx
-        .hosted
-        .as_ref()
-        .is_none_or(|hosted| !hosted.is_for(canonical))
-        .then(|| direct_call_refusal(canonical))
-        .flatten();
+    let direct_refusal = (!hosted).then(|| direct_call_refusal(canonical)).flatten();
     let dispatched = match refusal {
         _ if let Some(message) = direct_refusal => {
             let mut done =
                 ToolDoneEvent::error(id, message).with_failure(ToolFailure::InvalidInput);
+            done.tool = Arc::from(canonical);
+            done.into()
+        }
+        _ if let Some(refusal) = space_refusal => {
+            let mut done =
+                ToolDoneEvent::error(id, refusal.to_string()).with_failure(ToolFailure::Denied);
             done.tool = Arc::from(canonical);
             done.into()
         }

@@ -941,8 +941,12 @@ mod tests {
             let cancel = CancelToken::none();
             let mut enforcement =
                 Box::pin(controlled_enforcement(&manager, &scopes, &sender, &cancel));
-            assert!(future::poll_once(&mut enforcement).await.is_none());
-            service.started.recv_async().await.unwrap();
+            let started = async { service.started.recv_async().await.is_ok() };
+            let settled = async {
+                drop((&mut enforcement).await);
+                false
+            };
+            assert!(future::or(started, settled).await);
             assert_eq!(service.calls.load(Ordering::Relaxed), 1);
             assert!(shown_events(&events).is_empty());
             manager.set_session_mode(Some(mode));

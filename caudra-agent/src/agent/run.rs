@@ -2846,6 +2846,7 @@ impl<'h> Agent<'h> {
                 model: &self.model,
                 session_plan: self.mode.has_session_plan(self.plan.as_ref()),
                 audience: self.audience,
+                space: &self.space,
             }),
             self.mcp.as_ref(),
         );

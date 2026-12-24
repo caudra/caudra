@@ -15,6 +15,7 @@ use std::{
 };
 
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
+use caudra_config::limits::Refusal;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Map, Value};
@@ -176,6 +177,12 @@ pub struct ScriptError {
     pub code: Option<ErrorCode>,
     /// Names the snippet may have meant.
     pub suggestions: Vec<String>,
+}
+
+impl From<Refusal> for ScriptError {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(ScriptErrorKind::Permission, refusal.to_string())
+    }
 }
 
 impl ScriptError {

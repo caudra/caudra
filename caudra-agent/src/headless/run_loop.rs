@@ -15650,6 +15650,7 @@ mod tests {
                     filter: &ToolFilter::All,
                     audience: ToolAudience::MAIN,
                     permissions: None,
+                    space: None,
                 },
                 false,
             );

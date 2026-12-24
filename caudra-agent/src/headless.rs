@@ -2015,6 +2015,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             profile: &profile_tool_policy,
             background_available: false,
             permissions: None,
+            space: &params.space,
         };
         tool_names(
             &surface
@@ -2075,6 +2076,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 working_dir_path,
                 params.plugin_rules,
             ));
+            permissions.enter(&params.space);
             if let Some(mode) = params.seed_permission_mode {
                 permissions.set_seed_mode(mode);
             }
@@ -5272,6 +5274,7 @@ fn session_permissions(
     autopilot: Option<&AutopilotHandle>,
 ) -> Result<(Arc<PermissionManager>, Option<DecisionsFollow>), InteractiveStartError> {
     if let Some(permissions) = &params.tab.permissions {
+        permissions.enter(&params.space);
         return Ok((Arc::clone(permissions), None));
     }
     let (decisions, follows) = match params.tab.decisions.clone() {
@@ -5287,6 +5290,7 @@ fn session_permissions(
         Arc::clone(&params.plugin_rules),
         store.dir.clone(),
     ));
+    permissions.enter(&params.space);
     if let Some(mode) = params.seed_permission_mode.take() {
         permissions.set_seed_mode(mode);
     }

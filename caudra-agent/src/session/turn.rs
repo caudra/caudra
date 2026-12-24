@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{
@@ -261,6 +262,7 @@ pub struct ToolSurface<'a> {
     pub background_available: bool,
     /// Whose approved `read_only` vouches admit a plugin tool in read-only mode.
     pub permissions: Option<&'a PermissionManager>,
+    pub space: &'a SpaceContext,
 }
 
 impl ToolSurface<'_> {
@@ -283,6 +285,7 @@ impl ToolSurface<'_> {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 permissions: self.permissions,
+                space: Some(&self.space.shown()),
             },
             model.supports_tool_examples(),
             self.profile,
@@ -498,6 +501,7 @@ impl TurnAssembler {
             profile,
             background_available: self.base.background.is_some(),
             permissions: Some(&self.base.permissions),
+            space: &self.base.space,
         }
     }
 
@@ -992,6 +996,7 @@ impl TurnAssembler {
                 model: &slot.model,
                 session_plan: self.has_session_plan(),
                 audience: ToolAudience::MAIN,
+                space: &self.base.space,
             }),
             self.mcp.as_ref(),
         );

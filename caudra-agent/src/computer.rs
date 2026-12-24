@@ -390,6 +390,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: Some(&space.shown()),
         },
         model.supports_tool_examples(),
     );

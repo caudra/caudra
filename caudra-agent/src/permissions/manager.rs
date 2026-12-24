@@ -17,6 +17,7 @@ use super::{
 };
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::{DecisionContext, Decisions};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 use caudra_storage::id::SessionId;
 use caudra_storage::permission_patterns::PatternDefinition;
@@ -244,6 +245,8 @@ pub struct PermissionManager {
     pub(super) broker: Arc<PermissionBroker>,
     pub(super) configured: RwLock<ConfiguredPolicy>,
     permission_mode: Mutex<PermissionModeState>,
+    /// The space the session works in, once it entered one.
+    space: RwLock<Option<SpaceContext>>,
     decisions: Arc<RwLock<Option<Decisions>>>,
     pub(super) project: Mutex<ProjectContext>,
     pub(super) policy: Option<Arc<SharedPermissionState>>,
@@ -463,6 +466,7 @@ impl PermissionManager {
             broker,
             configured: RwLock::new(configured),
             permission_mode: Mutex::new(PermissionModeState { seed, stored: None }),
+            space: RwLock::default(),
             decisions: Arc::default(),
             project: Mutex::new(project),
             policy,
@@ -579,6 +583,7 @@ impl PermissionManager {
             broker: Arc::clone(&self.broker),
             configured: RwLock::new(configured),
             permission_mode: Mutex::new(self.permission_mode().clone()),
+            space: RwLock::new(self.space()),
             decisions: Arc::clone(&self.decisions),
             project: Mutex::new(project),
             policy: self.policy.clone(),
@@ -673,11 +678,32 @@ impl PermissionManager {
         self.permission_mode().mode()
     }
 
-    pub fn decisions(&self) -> Option<Decisions> {
-        self.decisions
+    /// Has what this manager answers for work in `space` from now on.
+    pub fn enter(&self, space: &SpaceContext) {
+        *self
+            .space
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(space.clone());
+    }
+
+    fn space(&self) -> Option<SpaceContext> {
+        self.space
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// The decision service, whose calls are made in the space entered.
+    pub fn decisions(&self) -> Option<Decisions> {
+        let decisions = self
+            .decisions
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        Some(match self.space() {
+            Some(space) => decisions.in_space(&space),
+            None => decisions,
+        })
     }
 
     pub fn set_decisions(&self, decisions: Option<Decisions>) {

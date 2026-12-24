@@ -4013,6 +4013,7 @@ mod tests {
                     filter: &ToolFilter::Only(vec![SHELL_TOOL_NAME.into()]),
                     audience: ToolAudience::MAIN,
                     permissions: None,
+                    space: None,
                 },
                 false,
             );
@@ -7559,6 +7560,7 @@ mod tests {
                     filter: &caudra_agent::tools::ToolFilter::All,
                     audience,
                     permissions: None,
+                    space: None,
                 },
                 false,
             );

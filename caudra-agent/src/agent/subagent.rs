@@ -1377,11 +1377,13 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             .map(|entry| entry.name())
             .chain(opts.local_tools.keys().map(String::as_str)),
     )?;
+    let space = ctx.space.shown();
     let prompt_filter = ctx.registry.profile_filter(
         &DescriptionContext {
             filter: &base_filter,
             audience,
             permissions: Some(&ctx.permissions),
+            space: Some(&space),
         },
         &profile_tool_policy,
         ctx.has_session_plan(),
@@ -1415,6 +1417,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             filter: &base_filter,
             audience,
             permissions: Some(&ctx.permissions),
+            space: Some(&space),
         },
         model.supports_tool_examples(),
         &profile_tool_policy,
@@ -1432,6 +1435,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         &opts.local_tools,
         &base_filter,
         &profile_tool_policy,
+        Some(&space),
     );
     let profile_name: Arc<str> = Arc::from(spec.profile_name.as_str());
     // The child's own model, which a profile's `subagent_model` can move away

@@ -86,6 +86,7 @@ pub(super) async fn prepare(
         cwd.to_path_buf(),
         host.plugin_rules,
     );
+    permissions.enter(&space);
     let mut ctx = standalone_tool_ctx(
         &AgentMode::ReadOnly,
         &events,
@@ -124,6 +125,7 @@ pub(super) async fn prepare(
                 filter: &ctx.tool_filter,
                 audience: ToolAudience::MAIN,
                 permissions: Some(&ctx.permissions),
+                space: Some(&ctx.space.shown()),
             },
             model.supports_tool_examples(),
             &ctx.profile_tool_policy,

@@ -63,7 +63,7 @@ use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
 use caudra_config::providers::ProvidersConfig;
-use caudra_config::spaces::SpaceContext;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{CODE_INTEL_TOOL_NAME, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::RequestOptions;
 use caudra_providers::calibration;
@@ -82,6 +82,9 @@ pub struct DescriptionContext<'a> {
     /// Whose approved `read_only` vouches admit a plugin tool to a read-only
     /// agent, or `None` to admit none.
     pub permissions: Option<&'a PermissionManager>,
+    /// What the agent's space allows, or `None` when the tools are described
+    /// to no agent in particular.
+    pub space: Option<&'a SpaceView>,
 }
 
 impl DescriptionContext<'_> {

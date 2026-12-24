@@ -222,10 +222,12 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
         .intersect(&agent.tool_filter);
 
     let vars = caudra_agent::template::env_vars();
+    let space = agent.space.shown();
     let ctx_desc = DescriptionContext {
         filter: &filter,
         audience,
         permissions: None,
+        space: Some(&space),
     };
     // MCP servers reach the model through the `code` tool and its reminder,
     // never as definitions of their own.
@@ -1001,6 +1003,7 @@ mod tests {
             &ctx.local_tools,
             &ctx.tool_filter,
             &ctx.profile_tool_policy,
+            None,
         );
         assert_eq!(
             definitions.declared.as_array().unwrap().len(),

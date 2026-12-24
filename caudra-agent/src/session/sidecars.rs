@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AgentConfig, ModelPolicy, ProfileToolPolicy};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::Provider;
@@ -566,6 +567,7 @@ pub struct ToolsPreviewSource {
     profiles: Arc<PromptProfileCatalog>,
     model_policy: Arc<ModelPolicy>,
     background_available: bool,
+    space: SpaceContext,
     pub mcp: Option<McpSession>,
     /// The preview it answered last, which it answers again until what it read moves.
     previewed: Mutex<Option<Previewed>>,
@@ -583,10 +585,15 @@ struct PreviewKey {
     thinking: ThinkingConfig,
     cwd: String,
     registry_revision: u64,
+    space_revision: u64,
 }
 
 impl PreviewKey {
-    fn of(selection: &ToolsPreviewSelection, registry: &ToolRegistry) -> Self {
+    fn of(
+        selection: &ToolsPreviewSelection,
+        registry: &ToolRegistry,
+        space: &SpaceContext,
+    ) -> Self {
         Self {
             mode: selection.mode.clone(),
             session_plan: selection.session_plan,
@@ -597,6 +604,7 @@ impl PreviewKey {
             thinking: selection.thinking.clone(),
             cwd: selection.cwd.clone(),
             registry_revision: registry.authority_snapshot().revision(),
+            space_revision: space.shown().tree().revision(),
         }
     }
 }
@@ -618,6 +626,7 @@ impl ToolsPreviewSource {
             profiles: Arc::clone(&base.prompt_profiles),
             model_policy: Arc::clone(&base.model_policy),
             background_available: base.background.is_some(),
+            space: base.space.clone(),
             mcp: assembler.mcp().cloned(),
             previewed: Mutex::default(),
         }
@@ -637,6 +646,7 @@ impl ToolsPreviewSource {
             profiles: Arc::default(),
             model_policy: Arc::default(),
             background_available: false,
+            space: SpaceContext::detached(),
             mcp: None,
             previewed: Mutex::default(),
         }
@@ -647,8 +657,8 @@ impl ToolsPreviewSource {
     }
 
     /// What the next user message would carry under `selection`, read again only once the
-    /// selection, the registry, the model bindings or MCP moved. Nothing under a profile this
-    /// source is not bound to.
+    /// selection, the registry, the model bindings, the space or MCP moved. Nothing under a
+    /// profile this source is not bound to.
     pub fn preview(
         &self,
         selection: &ToolsPreviewSelection,
@@ -659,7 +669,7 @@ impl ToolsPreviewSource {
                 value: None,
             };
         }
-        let key = PreviewKey::of(selection, &self.registry);
+        let key = PreviewKey::of(selection, &self.registry, &self.space);
         let mcp = self.mcp.as_ref().map(|mcp| mcp.reader().load_full());
         let mut previewed = self
             .previewed
@@ -709,6 +719,7 @@ impl ToolsPreviewSource {
             profile: &self.profile,
             background_available: self.background_available,
             permissions: None,
+            space: &self.space,
         }
         .definitions(model, vars, mode, session_plan, bindings)
     }
@@ -750,6 +761,7 @@ impl ToolsPreviewSource {
                 model,
                 session_plan,
                 audience: ToolAudience::MAIN,
+                space: &self.space,
             }
             .inventory(&self.profile),
             mcp: mcp

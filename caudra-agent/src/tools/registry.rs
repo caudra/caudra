@@ -1460,6 +1460,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         };
         let vars = Vars::new();
         let defs = reg.definitions(&vars, &ctx, false);
@@ -1630,6 +1631,7 @@ mod tests {
                 filter: &filter,
                 audience,
                 permissions: None,
+                space: None,
             };
             reg.definitions(&vars, &ctx, false)
                 .as_array()
@@ -1725,6 +1727,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         };
         let names: Vec<_> = reg
             .definitions(&Vars::new(), &ctx, false)
@@ -1768,6 +1771,7 @@ mod tests {
             filter: &crate::tools::ToolFilter::All,
             audience: ToolAudience::RESEARCH_SUB,
             permissions: None,
+            space: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);
@@ -1794,6 +1798,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);

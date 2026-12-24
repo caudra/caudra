@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use arc_swap::ArcSwapOption;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::calibration;
 use caudra_providers::provider::Provider;
@@ -524,10 +525,12 @@ pub struct BuiltinToolsInput<'a> {
     pub model: &'a Model,
     pub session_plan: bool,
     pub audience: ToolAudience,
+    pub space: &'a SpaceContext,
 }
 
 impl BuiltinToolsInput<'_> {
     pub fn inventory(&self, profile: &ProfileToolPolicy) -> ContextBuiltinInventory {
+        let space = self.space.shown();
         let tools = self
             .registry
             .iter()
@@ -543,6 +546,7 @@ impl BuiltinToolsInput<'_> {
                         filter: self.filter,
                         audience: self.audience,
                         permissions: None,
+                        space: Some(&space),
                     },
                     self.session_plan,
                 );
@@ -1488,6 +1492,7 @@ mod tests {
             model: &model,
             session_plan: false,
             audience: ToolAudience::MAIN,
+            space: &SpaceContext::detached(),
         }
         .inventory(&ProfileToolPolicy::default());
 

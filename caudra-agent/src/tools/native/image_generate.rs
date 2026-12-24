@@ -16,19 +16,23 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use caudra_config::images::ImageSpec;
+use caudra_config::limits::ModelUse;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::{Price, SpaceContext};
 use caudra_providers::images::{
-    GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImageRequest, ImageSize, ImageUsage,
-    generate, image_cost, image_entry, resolve_backend, select,
+    GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImagePricing, ImageRequest, ImageSize,
+    ImageUsage, generate, image_cost, image_entry, image_pricing, resolve_backend, select,
 };
-use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
+use caudra_providers::{Billing, ImageMediaType, ImageSource, TokenUsage, spending};
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::media::MediaStore;
+use caudra_storage::spaces::SpaceSpend;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use image::ImageFormat;
 use jiff::Timestamp;
 use serde_json::Value;
+use smol::Task;
 
 use crate::tools::image_bytes::prepare;
 use crate::tools::json_repair::ToolSpend;
@@ -299,9 +303,10 @@ impl ImageGenerateCall {
             Ok::<_, String>((selection.spec, endpoint))
         })
         .await?;
-        if let Some(entry) = image_entry(&spec.backend, &[&spec.model]) {
+        let entry = image_entry(&spec.backend, &[&spec.model]);
+        if let Some(entry) = &entry {
             check_request(
-                &entry,
+                entry,
                 &spec,
                 self.raw_references.len(),
                 self.quality.as_deref(),
@@ -320,11 +325,13 @@ impl ImageGenerateCall {
             references: &references,
             seed: self.seed,
         };
+        admit(&ctx.space, &spec, entry.as_ref()).await?;
         let mut booking = Booking::new(ctx, &endpoint, &request);
         let generated = generate(&endpoint, &request, &booking.accepted)
             .await
             .map_err(|error| error.to_string())?;
-        let cost = booking.book(&generated.model, &generated.usage);
+        let (cost, charged) = booking.book(&generated.model, &generated.usage);
+        charged.await;
         let provenance = ImageProvenance {
             model: ImageSpec::new(&endpoint.backend, &generated.model).to_string(),
             cost,
@@ -339,6 +346,24 @@ impl ImageGenerateCall {
             .await
             .map_err(ToolError::from)
     }
+}
+
+/// Asks `space` whether `spec` may be sent a request now, at the price its
+/// `entry` lists.
+async fn admit(
+    space: &SpaceContext,
+    spec: &ImageSpec,
+    entry: Option<&ImageModel>,
+) -> Result<(), ToolError> {
+    let price = match entry.map(|entry| image_pricing(entry, Timestamp::now())) {
+        None | Some(ImagePricing::Subscription | ImagePricing::Unknown) => Price::Unknown,
+        Some(_) => Price::Known,
+    };
+    let (space, spec) = (space.clone(), spec.to_string());
+    smol::unblock(move || space.check_request(ModelUse::Image, &spec, price))
+        .await
+        .map(drop)
+        .map_err(|refusal| ToolError::new(ToolFailure::Denied, refusal.to_string()))
 }
 
 /// Refuses what the model file says the model cannot take, before anything
@@ -403,22 +428,28 @@ impl<'a> Booking<'a> {
         }
     }
 
-    fn book(&mut self, answered: &str, usage: &ImageUsage) -> ImageCost {
+    /// What the generation cost the user, and the charge to the space, which
+    /// pays list prices for a subscription too.
+    fn book(&mut self, answered: &str, usage: &ImageUsage) -> (ImageCost, Task<()>) {
         self.booked = true;
-        let cost = image_cost(
-            &self.endpoint.backend,
-            &[answered, self.model],
-            self.quality,
-            usage,
-            self.endpoint.billing,
-            Timestamp::now(),
+        let ended = Timestamp::now();
+        let cost = |billing| {
+            let models = [answered, self.model];
+            let backend = &self.endpoint.backend;
+            image_cost(backend, &models, self.quality, usage, billing, ended)
+        };
+        let tokens = TokenUsage {
+            input: u64::from(usage.text_input_tokens) + u64::from(usage.image_input_tokens),
+            output: u64::from(usage.output_tokens),
+            ..TokenUsage::default()
+        };
+        let spend = SpaceSpend::new(
+            cost(Billing::Api).usd().unwrap_or_default(),
+            tokens.context_tokens(),
         );
+        let cost = cost(self.endpoint.billing);
         self.ctx.json_repair.record_spend(ToolSpend {
-            usage: TokenUsage {
-                input: u64::from(usage.text_input_tokens) + u64::from(usage.image_input_tokens),
-                output: u64::from(usage.output_tokens),
-                ..TokenUsage::default()
-            },
+            usage: tokens,
             cost: cost.usd(),
             billing: self.endpoint.billing,
             provider: UsageClass::Images.usage_provider(&self.endpoint.backend),
@@ -427,7 +458,7 @@ impl<'a> Booking<'a> {
             provider_account: (!self.endpoint.provider_account.is_empty())
                 .then(|| self.endpoint.provider_account.clone()),
         });
-        cost
+        (cost, spending::charge(&self.ctx.space, spend))
     }
 }
 
@@ -435,7 +466,7 @@ impl Drop for Booking<'_> {
     fn drop(&mut self) {
         if !self.booked && self.accepted.load(Ordering::Acquire) {
             let estimate = std::mem::take(&mut self.estimate);
-            self.book(self.model, &estimate);
+            self.book(self.model, &estimate).1.detach();
         }
     }
 }
@@ -542,7 +573,9 @@ fn non_overwriting_path(requested: &str) -> Result<String, String> {
 mod tests {
 
     use caudra_config::images::ImageWire;
-    use caudra_providers::Billing;
+    use caudra_storage::chains::day_of;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use test_case::test_case;
 
     use super::*;
@@ -827,7 +860,7 @@ mod tests {
             ..ImageUsage::default()
         };
         assert_eq!(
-            booking.book("flux-2-pro-2026", &usage),
+            booking.book("flux-2-pro-2026", &usage).0,
             ImageCost::Reported(0.05)
         );
         drop(booking);
@@ -840,6 +873,39 @@ mod tests {
             spent[0].provider,
             UsageClass::Images.usage_provider(&endpoint.backend)
         );
+    }
+
+    #[test]
+    fn a_space_pays_the_list_price_of_an_image_a_plan_covers() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let endpoint = endpoint(Billing::Subscription);
+        let request = request();
+        let mut booking = Booking::new(&ctx, &endpoint, &request);
+        let usage = std::mem::take(&mut booking.estimate);
+        let (cost, charged) = booking.book(request.model, &usage);
+        smol::block_on(charged);
+
+        let spent = SessionDatabase::open_state(&state)
+            .unwrap()
+            .spaces()
+            .spend(&[GENERAL].into(), day_of(0))
+            .unwrap();
+        assert_eq!(cost, ImageCost::Subscription);
+        assert!(spent.micros > 0);
+    }
+
+    #[test_case(serde_json::json!({"models": {"images": {"only": ["openai/*"]}}}), false; "a_model_the_space_blocks")]
+    #[test_case(serde_json::json!({"budget": {"usd": 1.0, "per": "day"}}), false; "a_model_nobody_can_price")]
+    #[test_case(serde_json::json!({"budget": {"tokens": 1, "per": "day"}}), true; "a_budget_in_tokens")]
+    fn a_space_decides_which_image_models_are_asked(limits: Value, sent: bool) {
+        let space = SpaceContext::detached()
+            .with_limits(PROMPT, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let spec = ImageSpec::new("bfl", "nobody-lists-this");
+        assert_eq!(smol::block_on(admit(&space, &spec, None)).is_ok(), sent);
     }
 
     #[test]
