@@ -4,10 +4,10 @@
 //! do *this*", because it does not read the task. This layer does, and it stays a separate stage:
 //! the ranking it consumes is unchanged, and a caller can ask for either.
 //!
-//! Nothing here is a semantic model. Matching is lexical over symbol names, their subtokens, paths,
-//! and doc comments. Ask a repository about a concept it does not contain and the best lexical
-//! matches still rank, confidently — which is why [`Confidence`] measures ranking separation and
-//! says so, rather than implying the head is what you meant.
+//! Nothing here is a semantic model. Matching is lexical over symbol names, their subtokens, the
+//! types that own them, paths, and doc comments. Ask a repository about a concept it does not contain
+//! and the best lexical matches still rank, confidently — which is why [`Confidence`] measures
+//! ranking separation and says so, rather than implying the head is what you meant.
 
 use std::{borrow::Cow, collections::HashMap};
 
@@ -360,6 +360,9 @@ impl LexicalIndex {
             name_lane.push(subtokens(&definition.name));
             let mut prose = subtokens(&definition.name);
             prose.extend(subtokens(path));
+            if let Some(owner) = &definition.owner {
+                prose.extend(subtokens(owner));
+            }
             if let Some(documentation) = &definition.documentation {
                 prose.extend(subtokens(documentation));
             }
@@ -1050,6 +1053,23 @@ mod tests {
         );
         assert!(QueryShape::NameExact.reason().contains("identifier"));
         assert!(QueryShape::Conceptual.reason().contains("prose"));
+    }
+
+    #[test]
+    fn a_method_matches_a_task_that_names_its_type() {
+        let (facts, ranking) = corpus(&[(
+            "src/lib.rs",
+            "struct Door;\nimpl Door { fn close(&self) {} }\nstruct Ledger;\nimpl Ledger { fn close(&self) {} }",
+        )]);
+        let retrieval = retrieve(&facts, &ranking, "how do we close the ledger", 5);
+        let closers: Vec<_> = retrieval
+            .results
+            .iter()
+            .filter_map(|scored| facts.definition(scored.node))
+            .filter(|definition| definition.name == "close")
+            .map(|definition| definition.owner.as_deref())
+            .collect();
+        assert_eq!(closers, [Some("Ledger"), Some("Door")]);
     }
 
     #[test]
