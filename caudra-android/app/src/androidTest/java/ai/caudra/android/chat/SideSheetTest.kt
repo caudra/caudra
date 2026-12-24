@@ -1,6 +1,7 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -52,6 +53,39 @@ class SideSheetTest {
         ui.runOnIdle { assertFalse(applied) }
         ui.onNodeWithText("Apply to form").performClick()
         ui.runOnIdle { assertTrue(applied) }
+    }
+
+    @Test fun aSideQuestionAboutAPlanEndsInARevisionForTheMessageBox() {
+        val side = SideConversation().apply {
+            features = listOf("btw", "btw/summarize")
+            show(plan = true)
+            val reply = JSONObject().put("asideId", "1")
+            accepted(SideQuestion("Why?"), reply)
+            receive(BTW_ENDED, reply.put("outcome", "answered").put("answer", "Because"))
+        }
+        val waits = mutableStateOf(true)
+        var inserted = ""
+        ui.setContent { CaudraTheme {
+            if (side.open) SideSheet(side, ChatState(phase = Phase.Ready), ask = {
+                val params = it.params("s", fresh = false, tasks = false)
+                assertEquals("plan", params.getJSONObject("summarize").getString("target"))
+                assertEquals("", params.getString("question"))
+                val reply = JSONObject().put("asideId", "2").put("outcome", "answered").put("answer", "Split step 2")
+                side.accepted(it, reply)
+                side.receive(BTW_ENDED, reply)
+                true
+            }, stop = {}, read = { error("No tool") }, reconnect = {}, insert = { inserted = it; true }, planWaits = waits.value)
+        } }
+        ui.onNodeWithText("Refine plan").assertIsDisplayed()
+        waits.value = false
+        ui.onNodeWithText("Summarize for chat").assertIsDisplayed()
+        waits.value = true
+        ui.onNodeWithText("Refine plan").performClick()
+        ui.onNodeWithText("Use in chat").performClick()
+        ui.runOnIdle {
+            assertEquals("Split step 2", inserted)
+            assertFalse(side.open)
+        }
     }
 
     @Test fun closingKeepsTheAnswerAndFollowUpWhileTheMainChatRuns() {

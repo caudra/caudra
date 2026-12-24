@@ -394,20 +394,23 @@ private fun copyText(): (String, String) -> Unit {
 @Composable
 internal fun Thought(text: String, streaming: Boolean) {
     var open by rememberSaveable { mutableStateOf(true) }
-    QuietTheme { Column {
+    val ground = MaterialTheme.colorScheme.background
+    QuietTheme { StickyCard(open, ground, Modifier.fillMaxWidth(), title = { fold ->
         val ink = LocalContentColor.current
-        Row(
+        Box(Modifier.fillMaxWidth()) { Row(
             Modifier.clip(RoundedCornerShape(12.dp)).semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
-                .clickable { open = !open }.heightIn(min = 48.dp).padding(horizontal = 2.dp),
+                .clickable {
+                    if (open) fold()
+                    open = !open
+                }.heightIn(min = 48.dp).padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(Icons.Rounded.Psychology, null, Modifier.size(16.dp), tint = ink)
             Text(THINKING, style = MaterialTheme.typography.labelMedium)
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = ink)
-        }
-        if (open) Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
-    } }
+        } }
+    }) { Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming) } }
 }
 
 /** Small type in one dim ink, as dim as small text stays readable. */

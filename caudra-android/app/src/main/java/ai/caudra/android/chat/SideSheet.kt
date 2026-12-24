@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -86,11 +87,13 @@ internal fun SideButton(side: SideConversation, form: SideForm? = null) {
 internal fun SideSheet(
     side: SideConversation, state: ChatState, ask: (SideQuestion) -> Boolean, stop: () -> Unit,
     read: suspend (OutputRef) -> List<OutputSection>, reconnect: () -> Unit, insert: ((String) -> Boolean)? = null, apply: (() -> Unit)? = null,
+    planWaits: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val ready = state.phase == Phase.Ready && side.supported
     val canAsk = ready && !side.busy
     val form = side.about
+    val plan = side.aboutPlan && planWaits
     val exchanges = side.visible
     val last = exchanges.lastOrNull()
     val field = remember { FocusRequester() }
@@ -108,8 +111,11 @@ internal fun SideSheet(
                     Column(Modifier.verticalScroll(rememberScrollState()).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(32.dp), tint = colors.primary)
-                        Text(if (form == null) "Ask about this chat without interrupting it. Side questions use read-only tools and stay out of chat history."
-                            else "Ask about the questions and choices on this form. Your draft answers stay on this phone, and nothing is sent to the agent until you send the form.",
+                        Text(when {
+                            plan -> "Ask about the finished plan. It keeps waiting for your choice. Side questions use read-only tools and stay out of chat history."
+                            form == null -> "Ask about this chat without interrupting it. Side questions use read-only tools and stay out of chat history."
+                            else -> "Ask about the questions and choices on this form. Your draft answers stay on this phone, and nothing is sent to the agent until you send the form."
+                        },
                             style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
                         if (side.canCatchUp) TextButton({ ask(SideQuestion("", SideAction.CatchUp)) }, enabled = canAsk) { Text(SIDE_CATCH_UP) }
                     }
@@ -132,6 +138,7 @@ internal fun SideSheet(
                             side.hide()
                         }
                     }, enabled = !state.sending) { Text("Use in chat") }
+                    side.canSummarize && canAsk && plan -> TextButton({ ask(SideQuestion("", SideAction.RefinePlan)) }) { ActionLabel(Icons.Rounded.Edit, REFINE_PLAN) }
                     side.canSummarize && canAsk -> TextButton({ ask(SideQuestion("", SideAction.Summarize)) }) { Text(SIDE_SUMMARY) }
                 }
                 side.error?.let { Notice(it) { side.error = null } }
@@ -140,6 +147,7 @@ internal fun SideSheet(
                         val hint = when {
                             last != null -> "Ask a follow-up"
                             form != null -> "Ask about this form"
+                            plan -> "Ask about the plan"
                             else -> "Ask a side question"
                         }
                         ComposerInput(side.draft, { side.draft = it }, hint, false, Modifier.weight(1f), SIDE_LINES, Modifier.focusRequester(field))
@@ -151,7 +159,12 @@ internal fun SideSheet(
                         } else FilledIconButton({
                             val text = side.draft.trim()
                             val parsed = sideCommand(text, inSheet = true) ?: SideQuestion(text)
-                            val action = if (form != null && parsed.action == SideAction.Summarize) SideAction.Suggest else parsed.action
+                            val action = when {
+                                parsed.action != SideAction.Summarize -> parsed.action
+                                form != null -> SideAction.Suggest
+                                plan -> SideAction.RefinePlan
+                                else -> parsed.action
+                            }
                             if (ask(parsed.copy(action = action, form = form))) side.draft = ""
                         }, enabled = canAsk && side.draft.isNotBlank()) { Icon(Icons.Rounded.ArrowUpward, "Send side question") }
                     }

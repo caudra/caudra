@@ -181,6 +181,7 @@ Tap a tool call to read its output in chat, in a subagent conversation, or in a 
 Replies show images, links, code, and cards that you can tap.
 
 - Tap a local image to see it full screen.
+- While you scroll through an open card, its title stays at the top of the chat. Tap the title to close the card from there.
 - File links open in the editor, and numbered footnotes open in a sheet.
 - `Copy code` copies a code block.
 - Tap a diagram to open it at a larger size. You can also view the source or export the diagram as a PNG.
@@ -227,7 +228,16 @@ The menu shows only the actions the session supports. You can fork before a prom
 
 ### Finished plans
 
-`Plan ready` means a plan is waiting for review. Open the chat to read it. To implement the plan, use the [web UI](/docs/serve/chat/) or the TUI.
+`Plan ready` means a plan is waiting for you. Open the chat to read the plan, then choose what to do above the message box. Tap `Plan complete` to hide or show the choices.
+
+| Choice | What it does |
+| --- | --- |
+| `Implement plan` | Switches the session to Build and runs the plan in it |
+| `Clear context and implement` | Runs the plan in a new session, opens that session, and switches this one to Build |
+| `Refine plan` | Hides the choices and moves to the message box, so you can say what to change |
+| `Ask about the plan` | Opens a [side question](#side-questions) and leaves the plan waiting |
+
+While the keyboard is open, only the title shows. The plan waits until you implement it, send a prompt, or switch the session out of Plan. The [web UI](/docs/serve/chat/#finished-plans) lists the other cases.
 
 ### Side questions
 
@@ -243,6 +253,7 @@ On servers that support [side question summaries](/docs/serve/chat/#summaries-fr
 | Opened from | How to use the answer |
 | --- | --- |
 | Chat | Choose `Summarize for chat`, then `Use in chat` to add the summary to your draft. |
+| `Ask about the plan` | Choose `Refine plan`, then `Use in chat` to add the requested changes to your draft. |
 | `Ask about this` or `Suggest an answer` on a question | Choose `Apply to form` to fill in the suggested answers. The reason for each answer goes into the form's note. Check or edit the answers and the note before you send them. |
 
 `Suggest an answer` works without asking anything first. Forms from MCP servers and requests for secrets do not offer it.
