@@ -7,6 +7,8 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("computer-node.py")
 SPEC = importlib.util.spec_from_file_location("computer_node", SCRIPT)
+if SPEC is None or SPEC.loader is None:
+    raise ImportError("Cannot load computer-node.py")
 computer_node = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(computer_node)
 
