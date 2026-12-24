@@ -65,6 +65,7 @@ use crate::tools::native::plan::PlanTarget;
 use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
+use caudra_config::limits::Refusal;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{CODE_INTEL_TOOL_NAME, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
@@ -76,6 +77,7 @@ use caudra_providers::{Model, TokenScale};
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 
@@ -697,6 +699,19 @@ impl ToolContext {
                 ) && !roots.admits(Path::new(&resource.value))
             })
             .then_some(refusal)
+    }
+
+    /// This context for a subagent called `name` that is also held to
+    /// `limits`.
+    pub(crate) fn held_to(&self, name: &str, limits: Limits) -> Result<Self, Refusal> {
+        let space = self.space.with_limits(name, limits)?;
+        Ok(Self {
+            model_policy: Arc::new(self.model_policy.within(&space)),
+            permissions: Arc::new(self.permissions.held_to(&space)),
+            mcp: self.mcp.clone().map(|mcp| mcp.within(&space)),
+            space,
+            ..self.clone()
+        })
     }
 
     /// Refuses the file a call names as `named` when the agent's space does

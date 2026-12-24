@@ -489,6 +489,7 @@ async fn open_lua_task(
             profile: opts.get("profile").map_err(lua_err)?,
             mode,
             model: Default::default(),
+            limits: None,
             routing_prompt: None,
             local_definitions,
             local_tools,

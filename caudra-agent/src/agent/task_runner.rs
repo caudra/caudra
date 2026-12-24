@@ -26,7 +26,7 @@ use caudra_providers::provider::Provider;
 use caudra_providers::{Message, RequestOptions, Timeouts, ToolNameAliases};
 use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::SessionRef;
-
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use jsonschema::Validator;
 use serde_json::Value;
@@ -101,6 +101,8 @@ pub struct TaskRequest {
     pub profile: Option<String>,
     /// What runs this task: a job, or the model and level the `task` tool names.
     pub model: TaskModel,
+    /// What a new task is held to beyond the limits of its caller.
+    pub limits: Option<Limits>,
     /// JSON Schema (object) the result must match. When set, `output` is the
     /// validated value the subagent reported through `structured_output`.
     pub output_schema: Option<Value>,
@@ -268,6 +270,7 @@ impl PreparedTask {
                 profile: request.profile,
                 mode,
                 model: request.model,
+                limits: request.limits,
                 routing_prompt: request.prompt.clone(),
                 local_definitions,
                 local_tools,
@@ -1745,6 +1748,7 @@ mod tests {
             mode,
             profile: None,
             model: Default::default(),
+            limits: None,
             output_schema: None,
             call_id: CALL_ID.into(),
         }
@@ -1785,6 +1789,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -1821,6 +1826,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -1861,6 +1867,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -1931,6 +1938,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: validating.then(answer_schema),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -1978,6 +1986,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: validating.then(answer_schema),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2030,6 +2039,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2080,6 +2090,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2131,6 +2142,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2169,6 +2181,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2220,6 +2233,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2262,6 +2276,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2304,6 +2319,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(json!({
                         "type": "object",
                         "required": [REQUIRED_FIELD],
@@ -2352,6 +2368,7 @@ mod tests {
                         profile: None,
                         mode: None,
                         model: Default::default(),
+                        limits: None,
                         routing_prompt: None,
                         local_definitions: Vec::new(),
                         local_tools: LocalTools::default(),
@@ -2497,6 +2514,7 @@ mod tests {
                         profile: None,
                         mode: None,
                         model: Default::default(),
+                        limits: None,
                         routing_prompt: None,
                         local_definitions: Vec::new(),
                         local_tools: LocalTools::default(),
@@ -2621,6 +2639,7 @@ mod tests {
                         profile: None,
                         mode: None,
                         model: Default::default(),
+                        limits: None,
                         routing_prompt: None,
                         local_definitions: Vec::new(),
                         local_tools: LocalTools::default(),
@@ -2942,6 +2961,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -2970,6 +2990,7 @@ mod tests {
                         profile: None,
                         mode: None,
                         model: Default::default(),
+                        limits: None,
                         routing_prompt: None,
                         local_definitions: Vec::new(),
                         local_tools: LocalTools::default(),
@@ -3031,6 +3052,7 @@ mod tests {
                         profile: None,
                         mode: None,
                         model: Default::default(),
+                        limits: None,
                         routing_prompt: None,
                         local_definitions: Vec::new(),
                         local_tools: LocalTools::default(),
@@ -3077,6 +3099,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(answer_schema()),
                     ..request(TaskIdentity::Derive, None)
                 },
@@ -3197,6 +3220,7 @@ mod tests {
             let outcome = run_task(
                 &ctx,
                 TaskRequest {
+                    limits: None,
                     output_schema: Some(json!({ "type": "array" })),
                     ..request(TaskIdentity::Derive, None)
                 },

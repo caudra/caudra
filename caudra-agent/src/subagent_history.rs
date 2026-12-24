@@ -11,6 +11,7 @@ use caudra_storage::sessions::SessionError;
 pub use caudra_storage::sessions::{
     StoredMode as SubagentTaskMode, StoredSubagentTaskSpec as SubagentTaskSpec,
 };
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::thinking::StoredThinking;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -63,6 +64,10 @@ pub enum SubagentHistoryError {
         stored: String,
         requested: String,
     },
+    #[error(
+        "subagent task `{task_id}` runs under other limits than the requested ones; omit limits to keep them"
+    )]
+    LimitsMismatch { task_id: String },
     #[error(
         "subagent task `{task_id}` has a locked task profile and mode; continue it with task = true"
     )]
@@ -133,6 +138,7 @@ pub struct SubagentTaskSpecCandidate {
     /// An exact `provider/model` spec, already resolved from what was asked.
     pub model: Option<String>,
     pub thinking: Option<StoredThinking>,
+    pub limits: Option<Limits>,
 }
 
 impl SubagentTaskSpecCandidate {
@@ -144,6 +150,7 @@ impl SubagentTaskSpecCandidate {
             mode: self.mode.unwrap_or(defaults.mode),
             model: self.model,
             thinking: self.thinking,
+            limits: self.limits,
             ..SubagentTaskSpec::default()
         }
     }
@@ -196,6 +203,11 @@ impl SubagentTaskSpecCandidate {
                     |thinking| format!("`{thinking}`"),
                 ),
                 requested: requested.to_string(),
+            });
+        }
+        if self.limits.is_some() && self.limits != stored.limits {
+            return Err(SubagentHistoryError::LimitsMismatch {
+                task_id: task_id.to_owned(),
             });
         }
         Ok(stored.clone())
@@ -1088,6 +1100,7 @@ mod tests {
     const OTHER_MODEL: &str = "openai/gpt-5.6-terra";
     const CHOSEN_LEVEL: &str = "high";
     const OTHER_LEVEL: &str = "low";
+    const LIMITS: &str = r#"{"tools":{"except":["shell"]}}"#;
     const PHRASE: &str = "happy-cute-tick";
     const LAUNCH: &str = "launch-call";
     const CONTINUATION: &str = "continuation-call";
@@ -1562,6 +1575,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(lease.spec(), Some(&chosen_spec()));
+    }
+
+    #[test_case(LIMITS, true; "the_same")]
+    #[test_case("{}", false; "others")]
+    fn continuation_keeps_the_limits(asked: &str, accepted: bool) {
+        let stored = SubagentTaskSpec {
+            limits: serde_json::from_str(LIMITS).unwrap(),
+            ..spec(PROFILE, SubagentTaskMode::Plan)
+        };
+        let store = SubagentHistoryStore::default();
+        store
+            .reserve_with_spec(TASK_ID, stored.clone())
+            .unwrap()
+            .complete(history(FIRST_PROMPT));
+        let candidate = SubagentTaskSpecCandidate {
+            limits: serde_json::from_str(asked).unwrap(),
+            ..SubagentTaskSpecCandidate::default()
+        };
+
+        let continued = store.continue_task_with(TASK_ID, candidate);
+
+        if accepted {
+            assert_eq!(continued.unwrap().spec(), Some(&stored));
+        } else {
+            assert_eq!(
+                continued.unwrap_err(),
+                SubagentHistoryError::LimitsMismatch {
+                    task_id: TASK_ID.into()
+                }
+            );
+        }
     }
 
     #[test]

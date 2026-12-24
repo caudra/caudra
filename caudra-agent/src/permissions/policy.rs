@@ -2692,6 +2692,33 @@ mod tests {
     }
 
     #[test]
+    fn a_held_manager_follows_its_session_and_adds_its_own_limits() {
+        smol::block_on(async {
+            let session = mgr_with(
+                make_config(vec![shell_policy_rule(ANY_SCOPE, Effect::Allow)]),
+                PathBuf::from(SHELL_WORKDIR),
+            );
+            let limits = json!({"blocked": [{"tool": "shell", "scope": "git push *"}]});
+            let space = SpaceContext::detached()
+                .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+                .unwrap();
+            let held = session.held_to(&space);
+            session.set_session_mode(Some(PermissionMode::Yolo));
+
+            assert_eq!(held.mode(), PermissionMode::Yolo);
+            let push = &["git push origin"];
+            enforce_shell_without_prompt(&session, push, false)
+                .await
+                .unwrap();
+            assert!(
+                enforce_shell_without_prompt(&held, push, false)
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
     fn file_tool_allows_never_cover_another_tool() {
         let manager = mgr_with(
             make_config(vec![file_rule("file_read", Effect::Allow)]),
