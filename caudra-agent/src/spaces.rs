@@ -67,8 +67,8 @@ pub fn enter(
     let space = match (stored, asked) {
         (Some(stored), Some(asked)) if stored != asked => {
             return Err(EnterError::Elsewhere {
-                stored: name(&tree, stored),
-                asked: name(&tree, asked),
+                stored: tree.path(stored),
+                asked: tree.path(asked),
             });
         }
         (Some(stored), _) => stored,
@@ -109,26 +109,21 @@ fn space_for(
         Some(asked) if tree.access(asked, ItemKind::Project, &item).is_none() => {
             Err(EnterError::NotShared {
                 project: project_name(database, project)?,
-                home: name(tree, home),
-                asked: name(tree, asked),
+                home: tree.path(home),
+                asked: tree.path(asked),
             })
         }
         Some(asked) => Ok(asked),
         None if confirmed || home == GENERAL => Ok(home),
         None => Err(EnterError::Unconfirmed {
             project: project_name(database, project)?,
-            home: name(tree, home),
+            home: tree.path(home),
         }),
     }
 }
 
 fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
     SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
-}
-
-fn name(tree: &SpaceTree, space: SpaceId) -> String {
-    tree.get(space)
-        .map_or_else(|| space.to_string(), |space| space.name.clone())
 }
 
 fn project_name(

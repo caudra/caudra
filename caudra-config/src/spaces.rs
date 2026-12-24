@@ -295,9 +295,22 @@ impl SpaceContext {
         Arc::clone(&self.view.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Whether the agent may use `item` now.
+    /// What holds now, or the view last read when that fails, for showing.
+    pub fn shown(&self) -> Arc<SpaceView> {
+        self.current().unwrap_or_else(|_| self.held())
+    }
+
+    /// Refuses while the space, or one above it, is paused.
+    pub fn check_running(&self) -> Result<(), Refusal> {
+        self.current()?.check_running()
+    }
+
+    /// Whether the agent may use `item` now: its space runs, and every level
+    /// allows the item.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
-        Ok(self.current()?.limits.check(part, item)?)
+        let view = self.current()?;
+        view.check_running()?;
+        Ok(view.limits.check(part, item)?)
     }
 
     /// Whether the agent may send `model` a request now, as a model of `kind`
@@ -550,10 +563,10 @@ mod tests {
         edit(&state, outer, |space| space.paused = true);
 
         assert!(matches!(
-            inside.current().unwrap().check_running(),
+            inside.check(LimitPart::Tool, SHELL),
             Err(Refusal::Paused { by: LevelOwner::Space { name, .. } }) if name == "Caudra"
         ));
-        beside.current().unwrap().check_running().unwrap();
+        beside.check(LimitPart::Tool, SHELL).unwrap();
     }
 
     #[test]
@@ -667,7 +680,7 @@ mod tests {
         assert_eq!(context.current().unwrap().space(), from);
         database
             .spaces()
-            .move_session(session.id, to, ACTOR)
+            .move_sessions(&[session.id], to, ACTOR)
             .unwrap();
         assert_eq!(context.current().unwrap().space(), to);
     }

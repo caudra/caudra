@@ -353,17 +353,26 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    use caudra_storage::id::{SessionId, SpaceId};
     use caudra_storage::project_registry::ProjectRecord;
+    use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace};
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::StoredSession;
 
+    const ACTOR: &str = "test";
+    const MODEL: &str = "test/model";
     const REMOTE_URL: &str = "https://github.com/owner/repo.git";
     const STATE: &str = "state";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const WORKTREE: &str = "worktree";
+    const REMOVED: &str = "removed";
     const PLAIN: &str = "plain";
     const NESTED: &str = "services/billing";
     const NESTED_SUBPATH: &str = "services/billing/";
@@ -431,6 +440,45 @@ mod tests {
 
         fn binding(&self, cwd: &Path) -> Binding {
             status(&self.state, cwd).unwrap().unwrap()
+        }
+
+        fn worktree_of(&self, main: &Path, name: &str) -> PathBuf {
+            let worktree = self.base.join(name);
+            let path = worktree.to_str().unwrap();
+            git(main, &["worktree", "add", "-q", "--detach", path]);
+            worktree
+        }
+
+        /// A session of General that worked in `cwd` and spent something.
+        fn session_in(&self, cwd: &Path) -> SessionId {
+            let cwd = cwd.to_str().unwrap();
+            let mut session = StoredSession::new(MODEL, cwd);
+            session.set_space(Some(GENERAL));
+            let mut database = open(&self.state).unwrap();
+            database.save(&session, None).unwrap();
+            database
+                .record_usage(&LedgerEntry {
+                    bucket_start: 0,
+                    provider: MODEL,
+                    provider_account: "",
+                    model: MODEL,
+                    cwd,
+                    purpose: LedgerPurpose::Chat,
+                    ephemeral: false,
+                    subscription: false,
+                    usage: StoredTokenUsage {
+                        input: 1,
+                        ..StoredTokenUsage::default()
+                    },
+                    cost: None,
+                })
+                .unwrap();
+            session.id
+        }
+
+        fn space_of(&self, session: SessionId) -> Option<SpaceId> {
+            let database = open(&self.state).unwrap();
+            database.spaces().session_space(session).unwrap()
         }
 
         fn projects(&self) -> Vec<ProjectRecord> {
@@ -538,17 +586,7 @@ mod tests {
     fn a_linked_worktree_shares_its_main_binding_with_its_own_subpath() {
         let fixture = Fixture::new();
         let main = fixture.repository(FIRST);
-        let worktree = fixture.base.join(WORKTREE);
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                worktree.to_str().unwrap(),
-            ],
-        );
+        let worktree = fixture.worktree_of(&main, WORKTREE);
         let nested = worktree.join(SOURCE);
         fs::create_dir_all(&nested).unwrap();
         let resolver = fixture.resolver(true);
@@ -560,6 +598,41 @@ mod tests {
         assert_eq!(from_worktree.project, from_main.project, "{SAME_PROJECT}");
         assert_eq!(from_worktree.subpath.as_str(), SOURCE_SUBPATH);
         assert_eq!(fixture.projects().len(), 1);
+    }
+
+    #[test]
+    fn a_project_moves_with_the_sessions_of_all_its_folders() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.worktree_of(&main, WORKTREE);
+        let removed = fixture.worktree_of(&main, REMOVED);
+        let plain = fixture.folder(PLAIN);
+        let resolver = shared(&fixture.state);
+        let found = resolver.project_for(&main).unwrap();
+        assert!(!found.confirmed, "{UNCONFIRMED}");
+        let moving = [&main, &worktree, &removed].map(|cwd| fixture.session_in(cwd));
+        let staying = fixture.session_in(&plain);
+        git(&main, &["worktree", "remove", removed.to_str().unwrap()]);
+
+        let space = NewSpace {
+            name: NAME.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = open(&fixture.state).unwrap();
+        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let moved = operator::move_to_space(&fixture.state, found.project, space, ACTOR).unwrap();
+
+        assert_eq!(moved, moving.len());
+        assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 3]);
+        assert_eq!(fixture.space_of(staying), Some(GENERAL));
+        assert!(resolver.project_for(&main).unwrap().confirmed);
+        let tree = database.spaces().tree().unwrap();
+        assert_eq!(
+            tree.home(ItemKind::Project, &found.project.to_string()),
+            space
+        );
     }
 
     #[test_case("", "" ; "root")]

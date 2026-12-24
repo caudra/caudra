@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::thinking::effort_rank;
 
 const MAX_LIMITS_BYTES: usize = 256 * 1024;
+const BLOCKED: &str = "blocked";
 pub(super) const MICROS_PER_USD: f64 = 1_000_000.0;
 const EPOCH: Date = Date::constant(1970, 1, 1);
 const DAYS_PER_WEEK: u64 = 7;
@@ -49,6 +50,24 @@ impl ItemSet {
     }
 }
 
+impl fmt::Display for ItemSet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (named, unnamed) = match self {
+            Self::Only(_) => ("only ", "none"),
+            Self::Except(_) => ("all except ", "all"),
+        };
+        if self.items().is_empty() {
+            return formatter.write_str(unnamed);
+        }
+        formatter.write_str(named)?;
+        for (index, item) in self.items().iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            write!(formatter, "{separator}{item}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Model specs, or patterns of them, for each kind of model.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +90,16 @@ pub struct BlockedCall {
     pub tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+}
+
+impl fmt::Display for BlockedCall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.tool)?;
+        match &self.scope {
+            Some(scope) => write!(formatter, " {scope}"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,15 +231,12 @@ impl Limits {
             }
         }
         for (part, set) in self.sets() {
-            if set
-                .iter()
-                .any(|set| set.items().iter().any(|item| item.trim().is_empty()))
-            {
+            if set.items().iter().any(|item| item.trim().is_empty()) {
                 return Err(LimitsError::EmptyItem(part));
             }
         }
         if self.blocked.iter().any(|call| call.tool.trim().is_empty()) {
-            return Err(LimitsError::EmptyItem("blocked"));
+            return Err(LimitsError::EmptyItem(BLOCKED));
         }
         if serde_json::to_string(self).is_ok_and(|text| text.len() > MAX_LIMITS_BYTES) {
             return Err(LimitsError::TooLarge);
@@ -218,7 +244,8 @@ impl Limits {
         Ok(())
     }
 
-    fn sets(&self) -> [(&'static str, &Option<ItemSet>); 11] {
+    /// Every part that limits which items may be used, by its name.
+    pub fn sets(&self) -> impl Iterator<Item = (&'static str, &ItemSet)> {
         [
             ("tools", &self.tools),
             ("websites", &self.websites),
@@ -232,6 +259,24 @@ impl Limits {
             ("mcp_servers", &self.mcp_servers),
             ("connections", &self.connections),
         ]
+        .into_iter()
+        .filter_map(|(part, set)| Some((part, set.as_ref()?)))
+    }
+
+    /// Every part that says something, by its name, in words.
+    pub fn parts(&self) -> Vec<(&'static str, String)> {
+        let mut parts: Vec<_> = self
+            .sets()
+            .map(|(part, set)| (part, set.to_string()))
+            .collect();
+        parts.extend(self.blocked.iter().map(|call| (BLOCKED, call.to_string())));
+        if let Some(effort) = &self.effort {
+            parts.push(("effort", format!("at most {effort}")));
+        }
+        if let Some(budget) = &self.budget {
+            parts.push(("budget", budget.to_string()));
+        }
+        parts
     }
 }
 
@@ -269,6 +314,14 @@ mod tests {
     fn a_budget_reads_as_a_phrase(text: &str, expected: &str) {
         let budget: Budget = serde_json::from_str(text).unwrap();
         assert_eq!(budget.to_string(), expected);
+    }
+
+    #[test_case(r#"{"only":["read","shell"]}"#, "only read, shell"; "some")]
+    #[test_case(r#"{"except":["shell"]}"#, "all except shell"; "all_but_one")]
+    #[test_case(r#"{"only":[]}"#, "none"; "none")]
+    fn a_set_reads_as_a_phrase(text: &str, expected: &str) {
+        let set: ItemSet = serde_json::from_str(text).unwrap();
+        assert_eq!(set.to_string(), expected);
     }
 
     #[test_case(r#"{"unknown":1}"#; "part")]

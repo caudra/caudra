@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,7 @@ use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{SessionId, SpaceId};
+use crate::scope::Scope;
 use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
 use limits::{Limits, LimitsError, MICROS_PER_USD};
 
@@ -29,6 +30,9 @@ pub const ALL_SPACES: SpaceId = SpaceId::from_bytes(1_u128.to_be_bytes());
 pub const GENERAL: SpaceId = SpaceId::from_bytes(2_u128.to_be_bytes());
 const ALL_SPACES_NAME: &str = "All spaces";
 const GENERAL_NAME: &str = "General";
+/// Between the names of a path such as `Caudra/Release`, so no name holds it.
+pub const PATH_SEPARATOR: char = '/';
+const AMONG_PATHS: &str = ", ";
 /// How many levels deep a space may sit below [`ALL_SPACES`].
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_NAME_CHARS: usize = 64;
@@ -128,9 +132,13 @@ pub enum SpaceError {
     Encode(#[from] serde_json::Error),
     #[error("no space {0}")]
     NotFound(SpaceId),
+    #[error("no space is named {0:?}")]
+    Unknown(String),
+    #[error("more than one space is named {name:?}; name one by its path: {paths}")]
+    Ambiguous { name: String, paths: String },
     #[error("the space changed since you read it; reload and try again")]
     Conflict,
-    #[error("a space name needs 1 to {MAX_NAME_CHARS} characters on one line")]
+    #[error("a space name needs 1 to {MAX_NAME_CHARS} characters on one line, without a slash")]
     Name,
     #[error("a space named {0:?} already exists there")]
     NameTaken(String),
@@ -205,9 +213,8 @@ pub enum Change {
         before: Vec<SpaceItem>,
         after: Vec<SpaceItem>,
     },
-    Session {
-        session: SessionId,
-        before: Option<SpaceId>,
+    Sessions {
+        sessions: Vec<SessionId>,
         after: SpaceId,
     },
 }
@@ -235,6 +242,13 @@ impl SpaceSpend {
             micros: (usd * MICROS_PER_USD).ceil() as u64,
             tokens,
         }
+    }
+}
+
+impl fmt::Display for SpaceSpend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let usd = self.micros as f64 / MICROS_PER_USD;
+        write!(formatter, "${usd:.2}, {} tokens", self.tokens)
     }
 }
 
@@ -365,6 +379,71 @@ impl SpaceTree {
         (chain.first()?.id == ALL_SPACES).then_some(chain)
     }
 
+    /// Every space with how deep it sits, each one below the space that holds
+    /// it and siblings by name, General first.
+    pub fn outline(&self) -> Vec<(usize, &Space)> {
+        let mut outline: Vec<_> = self
+            .spaces()
+            .filter_map(|space| {
+                let chain = self.chain(space.id)?;
+                let place: Vec<_> = chain
+                    .iter()
+                    .map(|level| (level.id != GENERAL, level.name.to_lowercase()))
+                    .collect();
+                Some((place, space))
+            })
+            .collect();
+        outline.sort_by(|(first, _), (second, _)| first.cmp(second));
+        outline
+            .into_iter()
+            .map(|(place, space)| (place.len() - 1, space))
+            .collect()
+    }
+
+    /// The names from the outermost space down to `id`, such as
+    /// `Caudra/Release`, or the id of a space that is gone.
+    pub fn path(&self, id: SpaceId) -> String {
+        let Some(chain) = self.chain(id) else {
+            return id.to_string();
+        };
+        let named = if chain.len() > 1 { &chain[1..] } else { &chain };
+        let names: Vec<&str> = named.iter().map(|space| space.name.as_str()).collect();
+        names.join(&PATH_SEPARATOR.to_string())
+    }
+
+    /// The space at `path`, in any case.
+    pub fn at(&self, path: &str) -> Option<SpaceId> {
+        self.spaces()
+            .find(|space| self.path(space.id).eq_ignore_ascii_case(path))
+            .map(|space| space.id)
+    }
+
+    /// The space an id, a path or a name that only one space has means.
+    pub fn find(&self, selector: &str) -> Result<SpaceId, SpaceError> {
+        if let Some(space) = selector.parse().ok().and_then(|id| self.get(id)) {
+            return Ok(space.id);
+        }
+        if let Some(space) = self.at(selector) {
+            return Ok(space);
+        }
+        let named: Vec<SpaceId> = self
+            .spaces()
+            .filter(|space| space.name.eq_ignore_ascii_case(selector))
+            .map(|space| space.id)
+            .collect();
+        match named.as_slice() {
+            [] => Err(SpaceError::Unknown(selector.to_owned())),
+            [space] => Ok(*space),
+            several => {
+                let paths: Vec<String> = several.iter().map(|id| self.path(*id)).collect();
+                Err(SpaceError::Ambiguous {
+                    name: selector.to_owned(),
+                    paths: paths.join(AMONG_PATHS),
+                })
+            }
+        }
+    }
+
     /// `id` and every space inside it.
     pub fn within(&self, id: SpaceId) -> BTreeSet<SpaceId> {
         self.spaces
@@ -401,7 +480,7 @@ impl SpaceTree {
     fn sibling_named(&self, space: &Space) -> bool {
         self.spaces.values().any(|other| {
             other.id != space.id
-                && other.parent == space.parent
+                && (other.parent == space.parent || other.id == ALL_SPACES)
                 && other.name.eq_ignore_ascii_case(&space.name)
         })
     }
@@ -413,7 +492,8 @@ impl SpaceTree {
         if name.trim() != name
             || name.is_empty()
             || name.chars().count() > MAX_NAME_CHARS
-            || name.contains(char::is_control)
+            || name
+                .contains(|character: char| character.is_control() || character == PATH_SEPARATOR)
         {
             return Err(SpaceError::Name);
         }
@@ -479,9 +559,21 @@ impl Spaces<'_> {
     }
 
     pub fn tree(&self) -> Result<SpaceTree, SpaceError> {
-        let transaction =
-            Transaction::new_unchecked(self.connection, TransactionBehavior::Deferred)?;
+        let transaction = Scope::open(self.connection, TransactionBehavior::Deferred)?;
         Ok(tree(&transaction)?)
+    }
+
+    /// Runs `work` in one transaction, which every edit in it joins. An error
+    /// from `work` takes all of them back.
+    pub fn atomically<T, E: From<SpaceError>>(
+        &self,
+        work: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let transaction = Scope::open(self.connection, TransactionBehavior::Immediate)
+            .map_err(SpaceError::from)?;
+        let value = work(self)?;
+        transaction.commit().map_err(SpaceError::from)?;
+        Ok(value)
     }
 
     pub fn create(&self, new: NewSpace, actor: &str) -> Result<Space, SpaceError> {
@@ -645,10 +737,7 @@ impl Spaces<'_> {
 
     /// Forgets `item`, which no longer exists.
     pub fn forget_item(&self, kind: ItemKind, item: &str, actor: &str) -> Result<(), SpaceError> {
-        self.write(|connection| {
-            let home = tree(connection)?.home(kind, item);
-            change_item(connection, kind, item, home, actor, BTreeMap::clear)
-        })
+        self.write(|connection| forget(connection, kind, item, actor))
     }
 
     /// The space `session` belongs to, `None` while none was decided or the
@@ -657,36 +746,33 @@ impl Spaces<'_> {
         Ok(session_space(self.connection, session)?)
     }
 
-    /// Moves a saved session to `space`.
-    pub fn move_session(
+    /// Moves saved sessions to `space` and returns how many were elsewhere.
+    pub fn move_sessions(
         &self,
-        session: SessionId,
+        sessions: &[SessionId],
         space: SpaceId,
         actor: &str,
-    ) -> Result<(), SpaceError> {
+    ) -> Result<usize, SpaceError> {
         self.write(|connection| {
             check_holder(connection, space)?;
-            let before = session_space(connection, session)?;
-            if before == Some(space) {
-                return Ok(());
-            }
-            let moved = connection.execute(
-                "UPDATE sessions SET space_id = ?2 WHERE id = ?1",
-                params![session.as_bytes().as_slice(), space.to_string()],
+            let mut place = connection.prepare_cached(
+                "UPDATE sessions SET space_id = ?2 WHERE id = ?1 AND space_id IS NOT ?2",
             )?;
-            if moved > 0 {
-                record(
-                    connection,
-                    space,
-                    actor,
-                    &Change::Session {
-                        session,
-                        before,
-                        after: space,
-                    },
-                )?;
+            let mut moved = Vec::new();
+            for session in sessions {
+                if place.execute(params![session.as_bytes().as_slice(), space.to_string()])? > 0 {
+                    moved.push(*session);
+                }
             }
-            Ok(())
+            let count = moved.len();
+            if count > 0 {
+                let change = Change::Sessions {
+                    sessions: moved,
+                    after: space,
+                };
+                record(connection, space, actor, &change)?;
+            }
+            Ok(count)
         })
     }
 
@@ -759,12 +845,13 @@ impl Spaces<'_> {
         Ok(())
     }
 
+    /// Runs `work` in one transaction, the open one when there is one, as in
+    /// [`ProjectRegistry::atomically`](crate::project_registry::ProjectRegistry::atomically).
     fn write<T>(
         &self,
         work: impl FnOnce(&Connection) -> Result<T, SpaceError>,
     ) -> Result<T, SpaceError> {
-        let transaction =
-            Transaction::new_unchecked(self.connection, TransactionBehavior::Immediate)?;
+        let transaction = Scope::open(self.connection, TransactionBehavior::Immediate)?;
         let value = work(&transaction)?;
         transaction.commit()?;
         Ok(value)
@@ -912,6 +999,46 @@ fn change_item(
             after,
         },
     )
+}
+
+/// Forgets `item`, which `actor` removed.
+pub(crate) fn forget(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    actor: &str,
+) -> Result<(), SpaceError> {
+    let home = tree(connection)?.home(kind, item);
+    change_item(connection, kind, item, home, actor, BTreeMap::clear)
+}
+
+/// Hands the home and the shares of `from`, which became `into`, to `into`,
+/// unless that has a home of its own.
+pub(crate) fn rename(
+    connection: &Connection,
+    kind: ItemKind,
+    from: &str,
+    into: &str,
+    actor: &str,
+) -> Result<(), SpaceError> {
+    let tree = tree(connection)?;
+    if let Some(rows) = tree.accesses(kind, from)
+        && tree.accesses(kind, into).is_none()
+    {
+        let rows = rows.clone();
+        let home = tree.home(kind, from);
+        change_item(connection, kind, into, home, actor, |into| *into = rows)?;
+    }
+    forget(connection, kind, from, actor)
+}
+
+/// The space `item` belongs to.
+pub(crate) fn home(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+) -> Result<SpaceId, SessionError> {
+    Ok(tree(connection)?.home(kind, item))
 }
 
 pub(crate) fn session_space(
@@ -1172,6 +1299,7 @@ mod tests {
     #[test_case("" ; "empty")]
     #[test_case(" Caudra" ; "padded")]
     #[test_case("two\nlines" ; "multiline")]
+    #[test_case("Caudra/Release" ; "a_path")]
     fn an_unreadable_name_is_refused(name: &str) {
         let (_directory, database) = database();
         assert!(matches!(
@@ -1180,6 +1308,75 @@ mod tests {
                 .update(GENERAL, None, ACTOR, |space| space.name = name.into()),
             Err(SpaceError::Name)
         ));
+    }
+
+    #[test_case("Client", Some("Client") ; "a_path_before_a_name")]
+    #[test_case("caudra/release", Some("Caudra/Release") ; "a_path_in_any_case")]
+    #[test_case("Nightly", Some("Client/Nightly") ; "a_name_only_one_has")]
+    #[test_case("All spaces", Some("All spaces") ; "the_baseline")]
+    #[test_case("Release", None ; "a_name_two_have")]
+    #[test_case("Caudra/Nightly", None ; "a_path_nobody_has")]
+    fn a_space_is_found_by_its_path_or_its_name(selector: &str, path: Option<&str>) {
+        let (_directory, database) = database();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&database, name, ALL_SPACES));
+        space(&database, "Release", caudra);
+        for name in ["Release", "Nightly", "Client"] {
+            space(&database, name, client);
+        }
+        let tree = database.spaces().tree().unwrap();
+        let found = tree.find(selector);
+        match path {
+            Some(path) => assert_eq!(tree.path(found.unwrap()), path),
+            None => assert!(matches!(
+                found,
+                Err(SpaceError::Ambiguous { .. } | SpaceError::Unknown(_))
+            )),
+        }
+    }
+
+    #[test]
+    fn an_outline_puts_each_space_below_the_one_that_holds_it() {
+        let (_directory, database) = database();
+        let caudra = space(&database, "caudra", ALL_SPACES);
+        space(&database, "Caudra 2", ALL_SPACES);
+        space(&database, "Release", caudra);
+        space(&database, "Beta", ALL_SPACES);
+        let tree = database.spaces().tree().unwrap();
+        let outline: Vec<(usize, &str)> = tree
+            .outline()
+            .into_iter()
+            .map(|(depth, space)| (depth, space.name.as_str()))
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                (0, ALL_SPACES_NAME),
+                (1, GENERAL_NAME),
+                (1, "Beta"),
+                (1, "caudra"),
+                (2, "Release"),
+                (1, "Caudra 2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn edits_made_together_fail_together() {
+        let (_directory, database) = database();
+        let spaces = database.spaces();
+        let new = |parent| NewSpace {
+            name: "Caudra".into(),
+            parent,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let refused: Result<(), SpaceError> = spaces.atomically(|spaces| {
+            let created = spaces.create(new(ALL_SPACES), ACTOR)?;
+            assert!(spaces.tree()?.get(created.id).is_some());
+            spaces.create(new(ALL_SPACES), ACTOR).map(|_| ())
+        });
+        assert!(matches!(refused, Err(SpaceError::NameTaken(_))));
+        assert_eq!(spaces.tree().unwrap(), SpaceTree::default());
     }
 
     #[test]
@@ -1215,7 +1412,9 @@ mod tests {
         let saved = database.save(&session, Some(&saved)).unwrap();
         assert_eq!(database.spaces().session_space(id).unwrap(), Some(first));
 
-        database.spaces().move_session(id, moved, ACTOR).unwrap();
+        let spaces = database.spaces();
+        assert_eq!(spaces.move_sessions(&[id], moved, ACTOR).unwrap(), 1);
+        assert_eq!(spaces.move_sessions(&[id], moved, ACTOR).unwrap(), 0);
         session.set_title("Renamed".into());
         database.save(&session, Some(&saved)).unwrap();
         assert_eq!(database.spaces().session_space(id).unwrap(), Some(moved));

@@ -85,6 +85,7 @@ pub mod provider_accounts;
 pub mod provider_rename;
 pub mod remote_content;
 pub mod retention;
+mod scope;
 #[path = "sessions/script_runs.rs"]
 pub mod script_runs;
 pub mod script_source;

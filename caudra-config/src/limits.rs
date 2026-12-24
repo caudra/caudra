@@ -23,6 +23,10 @@ use crate::model_glob;
 /// protect nothing and take away what the limits allow.
 pub const CARRIER_TOOLS: [&str; 3] = ["batch", "code", "tool_output"];
 
+/// What follows a tool's name in the names below it: `computer` is above
+/// `computer:exec`, and `mcp:github` above `mcp:github.list_issues`.
+const BELOW_A_TOOL: [&str; 2] = [":*", ".*"];
+
 /// Which kind of model a spec is asked for as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,7 +179,7 @@ pub enum LevelError {
 
 #[derive(Debug)]
 enum Matcher {
-    /// Names or patterns of them.
+    /// Names or patterns of them. A tool's name also covers those below it.
     Names(GlobSet),
     /// Hosts, each with everything below it.
     Hosts(BTreeSet<String>),
@@ -189,6 +193,11 @@ impl Matcher {
         let mut names = GlobSet::builder();
         for item in items {
             names.add(model_glob(item)?);
+            if part == LimitPart::Tool {
+                for below in BELOW_A_TOOL {
+                    names.add(model_glob(&format!("{item}{below}"))?);
+                }
+            }
         }
         Ok(Self::Names(names.build()?))
     }
@@ -358,6 +367,9 @@ mod tests {
     #[test_case(r#"{"tools":{"only":[]}}"#, "{}", "code", None; "a_carrier_stays")]
     #[test_case(r#"{"tools":{"only":["mcp:github.*"]}}"#, "{}", "mcp:github.list_issues", None; "a_pattern_covers_a_server")]
     #[test_case(r#"{"tools":{"only":["mcp:github.*"]}}"#, "{}", "mcp:jira.list_issues", Some(OUTER); "a_pattern_stops_at_its_server")]
+    #[test_case(r#"{"tools":{"except":["computer"]}}"#, "{}", "computer:exec", Some(OUTER); "a_module_covers_its_calls")]
+    #[test_case(r#"{"tools":{"except":["mcp:github"]}}"#, "{}", "mcp:github.list_issues", Some(OUTER); "a_server_covers_its_tools")]
+    #[test_case(r#"{"tools":{"except":["mcp:git"]}}"#, "{}", "mcp:github.list_issues", None; "a_name_is_no_prefix")]
     fn a_tool_needs_every_level(outer: &str, inner: &str, tool: &str, refused_by: Option<&str>) {
         let refused = chain(outer, inner).check(LimitPart::Tool, tool).err();
         assert_eq!(

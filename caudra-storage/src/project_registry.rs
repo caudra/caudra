@@ -9,20 +9,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Deref;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::now_millis;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::project_identity::ProjectId;
+use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 /// The node an issuer or reporter is when it is this machine.
 pub const LOCAL_NODE: &str = "self";
 const FIRST_REVISION: u64 = 1;
+/// Who the history of a space names when a project was deleted or became
+/// another one.
+const SPACE_ACTOR: &str = "projects";
 const PROJECT_ID_FIELD: &str = "projects.id";
 const PROJECT_KIND_FIELD: &str = "projects.kind";
 const CREATED_FIELD: &str = "projects.created_ms";
@@ -409,6 +413,12 @@ pub enum ProjectRegistryError {
         expected: u64,
         found: u64,
     },
+    #[error(
+        "projects {from} and {into} belong to different spaces; move one of them to the other's space first"
+    )]
+    Apart { from: ProjectId, into: ProjectId },
+    #[error(transparent)]
+    Space(#[from] SpaceError),
 }
 
 impl From<rusqlite::Error> for ProjectRegistryError {
@@ -553,6 +563,7 @@ impl ProjectRegistry<'_> {
                 .execute(params![id, None::<String>])?;
         }
         let deleted = transaction.prepare_cached(DELETE_PROJECT)?.execute([&id])?;
+        spaces::forget(&transaction, ItemKind::Project, &id, SPACE_ACTOR)?;
         transaction.commit()?;
         Ok(deleted > 0)
     }
@@ -591,6 +602,10 @@ impl ProjectRegistry<'_> {
             if !exists(&transaction, id)? {
                 return Err(ProjectRegistryError::NotFound(id));
             }
+        }
+        let home = |id: ProjectId| spaces::home(&transaction, ItemKind::Project, &id.to_string());
+        if home(from)? != home(into)? {
+            return Err(ProjectRegistryError::Apart { from, into });
         }
         fold(&transaction, from, into)?;
         transaction.commit()?;
@@ -884,37 +899,7 @@ impl ProjectRegistry<'_> {
     }
 
     fn transaction(&self) -> Result<Scope<'_>, rusqlite::Error> {
-        if !self.connection.is_autocommit() {
-            return Ok(Scope::Joined(self.connection));
-        }
-        Transaction::new_unchecked(self.connection, TransactionBehavior::Immediate).map(Scope::Own)
-    }
-}
-
-/// A transaction of its own, or a part of the one already open.
-enum Scope<'a> {
-    Own(Transaction<'a>),
-    Joined(&'a Connection),
-}
-
-impl Deref for Scope<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Connection {
-        match self {
-            Self::Own(transaction) => transaction,
-            Self::Joined(connection) => connection,
-        }
-    }
-}
-
-impl Scope<'_> {
-    /// Commits a transaction of its own; a joined one commits with its owner.
-    fn commit(self) -> Result<(), rusqlite::Error> {
-        match self {
-            Self::Own(transaction) => transaction.commit(),
-            Self::Joined(_) => Ok(()),
-        }
+        Scope::open(self.connection, TransactionBehavior::Immediate)
     }
 }
 
@@ -948,7 +933,11 @@ impl StoredDecision {
 }
 
 /// Moves everything naming `from` to `into` and leaves `from` an alias of it.
-fn fold(connection: &Connection, from: ProjectId, into: ProjectId) -> Result<(), SessionError> {
+fn fold(
+    connection: &Connection,
+    from: ProjectId,
+    into: ProjectId,
+) -> Result<(), ProjectRegistryError> {
     let from = from.to_string();
     let into = into.to_string();
     for statement in [
@@ -964,8 +953,16 @@ fn fold(connection: &Connection, from: ProjectId, into: ProjectId) -> Result<(),
             .prepare_cached(statement)?
             .execute(params![from, into])?;
     }
-    connection.prepare_cached(DELETE_PROJECT)?.execute([from])?;
-    Ok(())
+    connection
+        .prepare_cached(DELETE_PROJECT)?
+        .execute([&from])?;
+    Ok(spaces::rename(
+        connection,
+        ItemKind::Project,
+        &from,
+        &into,
+        SPACE_ACTOR,
+    )?)
 }
 
 fn canonical(connection: &Connection, id: ProjectId) -> Result<ProjectId, SessionError> {
@@ -1072,6 +1069,9 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::id::SpaceId;
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{ALL_SPACES, GENERAL, NewSpace};
 
     const NAME: &str = "caudra";
     const OTHER_NAME: &str = "workcell";
@@ -1425,6 +1425,77 @@ mod tests {
                 .collect::<Vec<_>>(),
             [hub]
         );
+    }
+
+    /// Two projects of this machine, the first of them in a space of its own.
+    fn apart(database: &SessionDatabase) -> ([ProjectId; 2], SpaceId) {
+        let projects = [NAME, OTHER_NAME].map(|name| {
+            database
+                .project_registry()
+                .create(name, ProjectKind::Git, LOCAL_NODE, false)
+                .unwrap()
+                .id
+        });
+        let spaces = database.spaces();
+        let space = NewSpace {
+            name: NAME.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let space = spaces.create(space, SPACE_ACTOR).unwrap().id;
+        spaces
+            .set_home(
+                ItemKind::Project,
+                &projects[0].to_string(),
+                space,
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        (projects, space)
+    }
+
+    fn home_of(database: &SessionDatabase, project: ProjectId) -> SpaceId {
+        let tree = database.spaces().tree().unwrap();
+        tree.home(ItemKind::Project, &project.to_string())
+    }
+
+    #[test]
+    fn projects_of_different_spaces_do_not_merge() {
+        let (_temp, database) = open();
+        let ([caudra, workcell], space) = apart(&database);
+        let registry = database.project_registry();
+        for (from, into) in [(caudra, workcell), (workcell, caudra)] {
+            assert!(matches!(
+                registry.merge(from, into),
+                Err(ProjectRegistryError::Apart { .. })
+            ));
+        }
+        assert_eq!(registry.list().unwrap().len(), 2);
+
+        database
+            .spaces()
+            .set_home(ItemKind::Project, &workcell.to_string(), space, SPACE_ACTOR)
+            .unwrap();
+        registry.merge(caudra, workcell).unwrap();
+        assert_eq!(home_of(&database, workcell), space);
+        assert_eq!(home_of(&database, caudra), GENERAL);
+    }
+
+    #[test]
+    fn a_project_keeps_its_space_under_the_id_it_adopts() {
+        let (_temp, database) = open();
+        let ([local, hub], space) = apart(&database);
+        database.project_registry().add_alias(local, hub).unwrap();
+        assert_eq!(home_of(&database, hub), space);
+    }
+
+    #[test]
+    fn a_deleted_project_leaves_its_space() {
+        let (_temp, database) = open();
+        let ([project, _], _) = apart(&database);
+        assert!(database.project_registry().delete(project).unwrap());
+        assert_eq!(database.spaces().tree().unwrap().items().count(), 0);
     }
 
     #[test]

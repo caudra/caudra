@@ -50,12 +50,15 @@ pub(crate) const UNKNOWN_PROJECT_KIND: &str = "unknown_project";
 pub(crate) const UNKNOWN_FOLDER_KIND: &str = "unknown_folder";
 pub(crate) const UNKNOWN_NODE_KIND: &str = "unknown_node";
 pub(crate) const NODE_OFFLINE_KIND: &str = "node_offline";
+const SPACES_APART_KIND: &str = "spaces_apart";
 const UNREADABLE_KIND: &str = "unreadable";
 const UNKNOWN_PROJECT: &str = "The hub knows no project by this id. Read the projects again";
 const UNKNOWN_FOLDER: &str = "The hub knows no such folder. Read the projects again";
 const UNKNOWN_NODE: &str = "No node with this id is paired with this server";
 const STALE: &str =
     "The project changed since it was read. Read it again and make the change again";
+const SPACES_APART: &str =
+    "The projects belong to different spaces. Move one of them to the other's space first";
 const NODE_OFFLINE: &str = "The node is not syncing its projects with the hub now, so nothing changed. Try again once it is online";
 const INVALID_BODY: &str = "Send the fields this route takes, as JSON";
 const NO_NAME: &str = "A project needs a name";
@@ -241,6 +244,9 @@ impl From<ProjectRegistryError> for Failure {
             ProjectRegistryError::NotFound(_) => unknown_project(),
             ProjectRegistryError::Conflict { .. } => {
                 Self::Refused(StatusCode::CONFLICT, REVISION_CONFLICT, STALE)
+            }
+            ProjectRegistryError::Apart { .. } => {
+                Self::Refused(StatusCode::CONFLICT, SPACES_APART_KIND, SPACES_APART)
             }
             error => Self::unreadable(error),
         }

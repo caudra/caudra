@@ -5992,6 +5992,12 @@ impl SessionDatabase {
             .flatten())
     }
 
+    /// Where the usage ledger last placed each directory it names, which it
+    /// still tells once the directory is gone.
+    pub fn recorded_places(&self) -> Result<HashMap<String, Place>, SessionError> {
+        Ok(SessionPlaces::read(&self.connection)?.0)
+    }
+
     /// Where a session works. `None` for no session.
     pub fn local_session_cwd(&self, id: SessionId) -> Result<Option<String>, SessionError> {
         Ok(self

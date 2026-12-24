@@ -3,21 +3,24 @@
 //! each node, and decisions about one folder by its local id, which is all
 //! the hub knows of a node's folder.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use caudra_files::scm::fingerprint::Fingerprint;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
-    Binding, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit, ProjectKind,
-    ProjectRecord, ProjectRegistry, ProjectRegistryError,
+    Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit,
+    ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
+use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::ItemKind;
 
 use super::matching::evidence;
 use super::sync::merge_candidates;
-use super::{ProjectsError, bound, open, project_kind, refused, sweep_registry};
+use super::{ProjectsError, binding_location, bound, open, project_kind, refused, sweep_registry};
 
 pub struct ProjectOverview {
     pub record: ProjectRecord,
@@ -146,6 +149,68 @@ pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(),
         registry.delete(record.id)?;
         Ok(())
     })
+}
+
+/// Moves `project` to `space`, with the sessions that worked in its folders on
+/// this machine, and returns how many moved. A folder that was matched to the
+/// project counts as confirmed from then on, so nothing asks about it again.
+/// Blocks on storage and on git.
+pub fn move_to_space(
+    state: &StateDir,
+    project: ProjectId,
+    space: SpaceId,
+    actor: &str,
+) -> Result<usize, ProjectsError> {
+    let database = open(state)?;
+    let registry = database.project_registry();
+    let project = existing(&registry, project)?.id;
+    let folders: Vec<Binding> = registry
+        .bindings()?
+        .into_iter()
+        .filter(|folder| folder.decision.project == Some(project))
+        .collect();
+    let sessions = sessions_in(&database, &folders)?;
+    registry.atomically(|registry| {
+        for folder in &folders {
+            if folder.decision.state == BindingState::Bound {
+                let confirmed = bound(project, DecidedBy::Operator);
+                registry.set_state(&folder.local_id, &confirmed, now_millis())?;
+            }
+        }
+        let spaces = database.spaces();
+        spaces
+            .set_home(ItemKind::Project, &project.to_string(), space, actor)
+            .and_then(|()| spaces.move_sessions(&sessions, space, actor))
+            .map_err(|error| ProjectRegistryError::from(error).into())
+    })
+}
+
+/// The sessions that worked in one of `folders`, or in a worktree of one.
+fn sessions_in(
+    database: &SessionDatabase,
+    folders: &[Binding],
+) -> Result<Vec<SessionId>, SessionError> {
+    let folders: BTreeSet<&str> = folders
+        .iter()
+        .map(|folder| folder.local_id.as_str())
+        .collect();
+    let places = database.recorded_places()?;
+    let mut inside = HashMap::<String, bool>::new();
+    let mut sessions = Vec::new();
+    for session in database.local_session_locations()? {
+        let belongs = *inside.entry(session.cwd).or_insert_with_key(|cwd| {
+            let folder = Path::new(cwd);
+            let folder = match places.get(cwd) {
+                Some(place) if !folder.is_dir() => Path::new(&place.project),
+                _ => folder,
+            };
+            folders.contains(binding_location(folder).0.as_str())
+        });
+        if belongs {
+            sessions.push(session.id);
+        }
+    }
+    Ok(sessions)
 }
 
 /// Binds this machine's folder `local_id` to `project` as the operator
