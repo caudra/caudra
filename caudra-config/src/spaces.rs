@@ -422,7 +422,7 @@ mod tests {
         tokens: 10,
     };
     const MODEL: &str = "lab/large";
-    const TOPIC: &str = "ship";
+    const APP: &str = "ship";
 
     #[derive(Clone, Serialize, Deserialize)]
     struct Text;
@@ -536,20 +536,18 @@ mod tests {
         let inner = create(&state, "Release", outer);
         let database = SessionDatabase::open_state(&state).unwrap();
         let spaces = database.spaces();
+        spaces.set_home(ItemKind::App, APP, outer, ACTOR).unwrap();
         spaces
-            .set_home(ItemKind::Topic, TOPIC, outer, ACTOR)
-            .unwrap();
-        spaces
-            .share(ItemKind::Topic, TOPIC, inner, Some(Access::Use), ACTOR)
+            .share(ItemKind::App, APP, inner, Some(Access::Use), ACTOR)
             .unwrap();
         let session = SpaceContext::enter(&state, None, inner).unwrap();
-        assert!(session.current().unwrap().sees(ItemKind::Topic, TOPIC));
+        assert!(session.current().unwrap().sees(ItemKind::App, APP));
 
         spaces
-            .share(ItemKind::Topic, TOPIC, inner, None, ACTOR)
+            .share(ItemKind::App, APP, inner, None, ACTOR)
             .unwrap();
 
-        assert!(!session.current().unwrap().sees(ItemKind::Topic, TOPIC));
+        assert!(!session.current().unwrap().sees(ItemKind::App, APP));
     }
 
     #[test]

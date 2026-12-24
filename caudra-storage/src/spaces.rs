@@ -100,6 +100,7 @@ INSERT INTO spaces (id, parent, name, created_ms) VALUES
 ALTER TABLE sessions ADD COLUMN space_id TEXT;
 UPDATE sessions SET space_id = 'spc_00000000000000000000000002';
 CREATE INDEX sessions_by_space ON sessions(space_id);
+ALTER TABLE messages ADD COLUMN space_id TEXT;
 "#;
 
 macro_rules! space_columns {
@@ -144,6 +145,8 @@ pub enum SpaceError {
     NameTaken(String),
     #[error("{0} cannot be moved, renamed or deleted")]
     Fixed(&'static str),
+    #[error("a {0} stays in the space that named it")]
+    Named(ItemKind),
     #[error("a space cannot be moved into itself")]
     Cycle,
     #[error("spaces nest at most {MAX_DEPTH} deep")]
@@ -183,6 +186,31 @@ text_enum!(ItemKind as "space item kind" {
     App = "app",
     Secret = "secret",
 });
+
+impl ItemKind {
+    /// Whether every space names its own things of this kind, so that two
+    /// spaces may use one name. The key of such a thing is [`scoped`].
+    pub fn is_named_per_space(self) -> bool {
+        matches!(self, Self::Topic | Self::Secret)
+    }
+}
+
+/// The key of what `space` named `name`: the bare name in General, and
+/// `spc_.../name` elsewhere.
+pub fn scoped(space: SpaceId, name: &str) -> String {
+    if space == GENERAL {
+        return name.to_owned();
+    }
+    format!("{space}{PATH_SEPARATOR}{name}")
+}
+
+/// The space and the name in a [`scoped`] key. A name an agent gives is one of
+/// its own space only when it comes back whole.
+pub fn split_scoped(key: &str) -> (SpaceId, &str) {
+    key.split_once(PATH_SEPARATOR)
+        .and_then(|(space, name)| Some((space.parse().ok()?, name)))
+        .unwrap_or((GENERAL, key))
+}
 
 text_enum!(Access as "space item access" {
     Home = "home",
@@ -355,11 +383,19 @@ impl SpaceTree {
     /// Whether anything but the untouched General space exists, which is when
     /// spaces are worth showing.
     pub fn is_used(&self) -> bool {
-        self.spaces.values().any(|space| {
-            (space.id != GENERAL && space.id != ALL_SPACES)
-                || !space.limits.is_empty()
-                || space.paused
-        })
+        self.is_divided()
+            || self
+                .spaces
+                .values()
+                .any(|space| !space.limits.is_empty() || space.paused)
+    }
+
+    /// Whether a space besides General exists, which is when one can hold
+    /// something the others must not see.
+    pub fn is_divided(&self) -> bool {
+        self.spaces
+            .keys()
+            .any(|id| ![GENERAL, ALL_SPACES].contains(id))
     }
 
     /// The levels above and including `id`, the baseline first. `None` when
@@ -456,8 +492,12 @@ impl SpaceTree {
             .collect()
     }
 
-    /// The space `item` belongs to: General unless another one claims it.
+    /// The space `item` belongs to: the one that named it, or for what no
+    /// space names, General unless another one claims it.
     pub fn home(&self, kind: ItemKind, item: &str) -> SpaceId {
+        if kind.is_named_per_space() {
+            return split_scoped(item).0;
+        }
         self.accesses(kind, item)
             .into_iter()
             .flatten()
@@ -660,12 +700,20 @@ impl Spaces<'_> {
                 kind, item, access, ..
             } in held
             {
-                change_item(connection, kind, &item, id, actor, |rows| {
-                    rows.remove(&id);
-                    if access == Access::Home {
-                        rows.insert(into, Access::Home);
-                    }
-                })?;
+                if access == Access::Home {
+                    place(connection, kind, &item, into, actor)?;
+                } else {
+                    change_item(connection, kind, &item, id, actor, |rows| {
+                        rows.remove(&id);
+                    })?;
+                }
+            }
+            let named = tree
+                .items
+                .keys()
+                .filter(|(kind, item)| kind.is_named_per_space() && tree.home(*kind, item) == id);
+            for (kind, item) in named {
+                forget(connection, *kind, item, actor)?;
             }
             let ids = params![id.to_string(), into.to_string()];
             connection.execute("UPDATE sessions SET space_id = ?2 WHERE space_id = ?1", ids)?;
@@ -702,13 +750,7 @@ impl Spaces<'_> {
         space: SpaceId,
         actor: &str,
     ) -> Result<(), SpaceError> {
-        self.write(|connection| {
-            check_holder(connection, space)?;
-            change_item(connection, kind, item, space, actor, |rows| {
-                rows.retain(|_, access| *access != Access::Home);
-                rows.insert(space, Access::Home);
-            })
-        })
+        self.write(|connection| place(connection, kind, item, space, actor))
     }
 
     /// Shares `item` with `space`, or stops sharing it when `access` is
@@ -1001,6 +1043,27 @@ fn change_item(
     )
 }
 
+/// Gives `item` its home in `space`, in the transaction that makes or moves
+/// it. What belongs to General has no row of its own.
+pub(crate) fn place(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    space: SpaceId,
+    actor: &str,
+) -> Result<(), SpaceError> {
+    if kind.is_named_per_space() {
+        return Err(SpaceError::Named(kind));
+    }
+    check_holder(connection, space)?;
+    change_item(connection, kind, item, space, actor, |rows| {
+        rows.retain(|holder, access| *holder != space && *access != Access::Home);
+        if space != GENERAL {
+            rows.insert(space, Access::Home);
+        }
+    })
+}
+
 /// Forgets `item`, which `actor` removed.
 pub(crate) fn forget(
     connection: &Connection,
@@ -1120,6 +1183,7 @@ mod tests {
 
     const ACTOR: &str = "test";
     const COMPUTER: &str = "pc_one";
+    const NAME: &str = "builds";
 
     fn database() -> (TempDir, SessionDatabase) {
         let directory = tempdir().unwrap();
@@ -1183,12 +1247,12 @@ mod tests {
             .set_home(ItemKind::Computer, COMPUTER, outer, ACTOR)
             .unwrap();
         spaces
-            .set_home(ItemKind::Topic, "ship", inner, ACTOR)
+            .set_home(ItemKind::App, "ship", inner, ACTOR)
             .unwrap();
         let tree = spaces.tree().unwrap();
         assert_eq!(tree.access(inner, ItemKind::Computer, COMPUTER), None);
         assert_eq!(tree.access(GENERAL, ItemKind::Computer, COMPUTER), None);
-        assert_eq!(tree.access(outer, ItemKind::Topic, "ship"), None);
+        assert_eq!(tree.access(outer, ItemKind::App, "ship"), None);
 
         spaces
             .share(
@@ -1219,6 +1283,71 @@ mod tests {
                 .access(inner, ItemKind::Computer, COMPUTER),
             None
         );
+    }
+
+    #[test]
+    fn what_moves_to_general_leaves_no_row() {
+        let (_directory, database) = database();
+        let caudra = space(&database, "Caudra", ALL_SPACES);
+        let spaces = database.spaces();
+        let before = spaces.revision().unwrap();
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, GENERAL, ACTOR)
+            .unwrap();
+        assert_eq!(spaces.revision().unwrap(), before);
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, caudra, ACTOR)
+            .unwrap();
+        spaces
+            .share(
+                ItemKind::Computer,
+                COMPUTER,
+                GENERAL,
+                Some(Access::Read),
+                ACTOR,
+            )
+            .unwrap();
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, GENERAL, ACTOR)
+            .unwrap();
+        assert_eq!(spaces.tree().unwrap().items().count(), 0);
+    }
+
+    #[test_case(ItemKind::Topic; "topic")]
+    #[test_case(ItemKind::Secret; "secret")]
+    fn two_spaces_may_use_one_name(kind: ItemKind) {
+        let (_directory, database) = database();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&database, name, ALL_SPACES));
+        let key = scoped(caudra, NAME);
+        let spaces = database.spaces();
+        assert!(matches!(
+            spaces.set_home(kind, &key, client, ACTOR),
+            Err(SpaceError::Named(_))
+        ));
+        spaces
+            .share(kind, &key, client, Some(Access::Read), ACTOR)
+            .unwrap();
+        let tree = spaces.tree().unwrap();
+        let accesses =
+            |item: &str| [caudra, client, GENERAL].map(|space| tree.access(space, kind, item));
+        assert_eq!(
+            accesses(&key),
+            [Some(Access::Home), Some(Access::Read), None]
+        );
+        assert_eq!(accesses(NAME), [None, None, Some(Access::Home)]);
+
+        spaces.delete(caudra, client, ACTOR).unwrap();
+        assert_eq!(spaces.tree().unwrap().items().count(), 0);
+    }
+
+    #[test_case("builds", true ; "a_word")]
+    #[test_case("builds/nightly", true ; "a_path")]
+    #[test_case("spc_short/builds", true ; "no_space_id")]
+    #[test_case("spc_00000000000000000000000002/builds", false ; "general_spelled_out")]
+    #[test_case("spc_00000000000000000000000003/builds", false ; "another_space")]
+    fn only_a_plain_name_comes_back_whole(name: &str, plain: bool) {
+        assert_eq!(split_scoped(name).1 == name, plain);
+        assert_eq!(split_scoped(&scoped(GENERAL, NAME)), (GENERAL, NAME));
     }
 
     #[test]

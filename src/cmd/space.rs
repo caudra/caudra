@@ -427,7 +427,7 @@ mod tests {
 
     const OUTER: &str = "Caudra";
     const INNER: &str = "Release";
-    const TOPIC: &str = "builds";
+    const APP: &str = "builds";
     const LIMITS: &str = "effort = \"high\"\n[tools]\nexcept = [\"shell\"]\n";
 
     /// The space `Caudra` with two limits and `Release` inside it with one.
@@ -491,9 +491,9 @@ mod tests {
     }
 
     #[test_case(&["pause", INNER], "paused\n" ; "pause")]
-    #[test_case(&["move", "topic", TOPIC, INNER], "topic builds (home)\n" ; "move_an_item")]
-    #[test_case(&["share", "topic", TOPIC, INNER], "topic builds (use)\n" ; "share")]
-    #[test_case(&["share", "topic", TOPIC, INNER, "--read"], "topic builds (read)\n" ; "share_to_read")]
+    #[test_case(&["move", "app", APP, INNER], "app builds (home)\n" ; "move_an_item")]
+    #[test_case(&["share", "app", APP, INNER], "app builds (use)\n" ; "share")]
+    #[test_case(&["share", "app", APP, INNER, "--read"], "app builds (read)\n" ; "share_to_read")]
     fn a_change_shows_the_space_it_changed(args: &[&str], expected: &str) {
         let (_directory, state) = nested();
         let before = ran(&state, &["show", INNER]).unwrap();
@@ -505,9 +505,9 @@ mod tests {
     #[test]
     fn a_deleted_space_leaves_what_it_held_to_another() {
         let (_directory, state) = nested();
-        ran(&state, &["move", "topic", TOPIC, INNER]).unwrap();
+        ran(&state, &["move", "app", APP, INNER]).unwrap();
         let taken = ran(&state, &["delete", INNER, "--into", OUTER, "--yes"]).unwrap();
-        assert!(taken.contains("topic builds (home)"));
+        assert!(taken.contains("app builds (home)"));
         assert!(ran(&state, &["show", INNER]).is_err());
         let history = ran(&state, &["history"]).unwrap();
         assert!(history.lines().next().unwrap().ends_with("Release deleted"));
