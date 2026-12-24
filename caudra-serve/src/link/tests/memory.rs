@@ -27,6 +27,7 @@ use caudra_storage::memory_sync::Queued;
 use caudra_storage::project_identity::Target;
 use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateClass, StateDir};
 use futures_lite::io::AsyncWriteExt;
 use http::header::IF_MATCH;
@@ -261,6 +262,7 @@ impl Node {
             &collection(name),
             &CollectionDraft::default(),
             CreatedBy::Agent,
+            GENERAL,
         )
         .unwrap();
     }
@@ -1363,7 +1365,7 @@ async fn a_create_the_hub_cannot_take_is_refused_with_why(taken: bool) {
                 &collection(FRESH),
                 &CollectionDraft::default(),
                 CreatedBy::Operator,
-                None,
+                GENERAL,
             )
             .unwrap();
             CreateRefusal::NameTaken
@@ -1375,7 +1377,7 @@ async fn a_create_the_hub_cannot_take_is_refused_with_why(taken: bool) {
                     &name,
                     &CollectionDraft::default(),
                     CreatedBy::Operator,
-                    None,
+                    GENERAL,
                 ) {
                     Ok(_) => {}
                     Err(CollectionStoreError::CapReached) => break,
@@ -1468,6 +1470,7 @@ fn an_unknown_project_create_retries_and_stores_the_canonical_target(relink: boo
             ..CollectionDraft::default()
         },
         CreatedBy::Agent,
+        GENERAL,
     )
     .unwrap();
     eventually(NEVER_REFUSED, || {
@@ -1532,7 +1535,7 @@ fn a_node_whose_create_the_hub_refuses_keeps_its_notes_and_never_asks_again() {
             &collection(FRESH),
             &CollectionDraft::default(),
             CreatedBy::Operator,
-            None,
+            GENERAL,
         )
         .unwrap();
 

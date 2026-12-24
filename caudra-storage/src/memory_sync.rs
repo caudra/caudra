@@ -2084,6 +2084,7 @@ mod tests {
         Collection, CollectionDraft, CollectionMeta, CreateRefusal, CreatedBy,
     };
     use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, Provenance, body_hash};
+    use crate::spaces::GENERAL;
 
     const COLLECTION: &str = "team";
     const SCOPE: &str = "global/team";
@@ -2249,6 +2250,7 @@ mod tests {
                 &Collection::new(COLLECTION).unwrap(),
                 &CollectionDraft::default(),
                 CreatedBy::Learner,
+                GENERAL,
             )
             .unwrap()
     }
@@ -2340,7 +2342,12 @@ mod tests {
         };
         let local = journal
             .collections()
-            .create(&Collection::new(COLLECTION).unwrap(), &draft, creator, None)
+            .create(
+                &Collection::new(COLLECTION).unwrap(),
+                &draft,
+                creator,
+                GENERAL,
+            )
             .unwrap();
         assert_eq!(
             journal

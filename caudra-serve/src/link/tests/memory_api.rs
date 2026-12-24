@@ -23,6 +23,7 @@ use caudra_storage::memory_placement::UNATTENDED_POLICY;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectEdit, ProjectKind};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
 use http::{Method, StatusCode};
@@ -993,7 +994,7 @@ fn a_collection_past_the_cap_is_refused() {
             &collection(&format!("{FULL}{made}")),
             &CollectionDraft::default(),
             CreatedBy::Operator,
-            None,
+            GENERAL,
         ) {
             Ok(_) => {}
             Err(CollectionStoreError::CapReached) => break,
@@ -1019,7 +1020,7 @@ fn the_operator_clears_what_an_agent_marked_sensitive() {
                 ..CollectionDraft::default()
             },
             CreatedBy::Agent,
-            None,
+            GENERAL,
         )
         .unwrap();
 

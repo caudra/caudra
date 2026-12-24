@@ -294,6 +294,7 @@ mod tests {
     };
     use caudra_storage::memory_index::IndexRow;
     use caudra_storage::memory_journal::MemoryJournal;
+    use caudra_storage::spaces::GENERAL;
 
     use super::*;
     use crate::memory::collections::tests::{
@@ -544,7 +545,7 @@ mod tests {
         };
         let row = journal
             .collections()
-            .create(&collection, &draft, CreatedBy::Operator, None)
+            .create(&collection, &draft, CreatedBy::Operator, GENERAL)
             .unwrap();
         fs::create_dir_all(collection_dir(&state, &collection)).unwrap();
         let team = MemoryStore::global(&state, &collection).unwrap();

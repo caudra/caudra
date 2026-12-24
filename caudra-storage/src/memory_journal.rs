@@ -22,6 +22,7 @@ use crate::memory_collections::{Collection, SCOPE_SEPARATOR};
 use crate::memory_sync::{Erasing, Erasure, Intent};
 use crate::project_registry::ProjectRegistry;
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
+use crate::spaces::Spaces;
 use crate::{StateClass, StateDir};
 use crate::{memory_index, memory_sync};
 
@@ -1142,6 +1143,10 @@ impl MemoryJournal {
 
     pub fn project_registry(&self) -> ProjectRegistry<'_> {
         self.database.project_registry()
+    }
+
+    pub fn spaces(&self) -> Spaces<'_> {
+        self.database.spaces()
     }
 
     /// Read a consistent view of the collection rows, membership and registry.

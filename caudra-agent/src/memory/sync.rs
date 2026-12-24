@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use caudra_storage::StateDir;
 use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionKind, CollectionMeta, CollectionStoreError,
     CreateRefusal, CreatedBy, GLOBAL_DIR, on_change,
@@ -458,33 +459,35 @@ pub fn request_create(
     collection: &Collection,
     draft: &CollectionDraft,
     created_by: CreatedBy,
+    space: SpaceId,
 ) -> Result<CollectionMeta, SyncError> {
     let created = MemoryJournal::open(state)?
         .collections()
-        .request(collection, draft, created_by)?;
+        .request(collection, draft, created_by, space)?;
     fs::create_dir_all(collection_dir(state, collection))?;
     tell_changed();
     Ok(created)
 }
 
-/// Creates `collection` as `draft` describes it, for a learner or dreamer:
-/// through [`request_create`] on a node, which mirrors collections from a
-/// hub that must create it too, and directly, with its folder, on a hub or
-/// a machine that syncs with none.
+/// Creates `collection` in `space` as `draft` describes it, for a learner or
+/// dreamer: through [`request_create`] on a node, which mirrors collections
+/// from a hub that must create it too, and directly, with its folder, on a
+/// hub or a machine that syncs with none.
 pub fn create_collection(
     state: &StateDir,
     collection: &Collection,
     draft: &CollectionDraft,
     created_by: CreatedBy,
+    space: SpaceId,
 ) -> Result<CollectionMeta, SyncError> {
     let journal = MemoryJournal::open(state)?;
     if journal.mirrors_any()? {
         drop(journal);
-        return request_create(state, collection, draft, created_by);
+        return request_create(state, collection, draft, created_by, space);
     }
     let created = journal
         .collections()
-        .create(collection, draft, created_by, None)?;
+        .create(collection, draft, created_by, space)?;
     fs::create_dir_all(collection_dir(state, collection))?;
     Ok(created)
 }
@@ -2131,6 +2134,7 @@ mod tests {
     use caudra_storage::memory_sync::{
         Answer, Mirrored, Queued, Settle, Sibling, SyncLedger, SyncedNote,
     };
+    use caudra_storage::spaces::GENERAL;
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::{TempDir, tempdir};
@@ -2784,6 +2788,7 @@ mod tests {
             &collection(),
             &CollectionDraft::default(),
             CreatedBy::Agent,
+            GENERAL,
         )
         .unwrap();
         store(&state)

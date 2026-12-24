@@ -1337,6 +1337,7 @@ mod tests {
         CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION,
     };
     use caudra_storage::memory_journal::MemoryJournal;
+    use caudra_storage::spaces::GENERAL;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2392,7 +2393,7 @@ mod tests {
             &Collection::new(name).unwrap(),
             &draft,
             CreatedBy::Operator,
-            None,
+            GENERAL,
         );
         match created {
             Ok(_) | Err(CollectionStoreError::NameTaken(_)) => {}
@@ -2705,7 +2706,7 @@ mod tests {
         MemoryJournal::open(&notes.state_dir())
             .unwrap()
             .collections()
-            .create(&work, &draft, CreatedBy::Operator, None)
+            .create(&work, &draft, CreatedBy::Operator, GENERAL)
             .unwrap();
         let reach = notes.shared_reach(Place::Shared(work));
         let state = tempdir();

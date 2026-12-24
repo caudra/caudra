@@ -700,6 +700,7 @@ pub(crate) mod tests {
         CollectionDraft, CreatedBy, DEFAULT_COLLECTION, DEFAULT_DESCRIPTION,
     };
     use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
+    use caudra_storage::spaces::GENERAL;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -735,7 +736,7 @@ pub(crate) mod tests {
                 &Collection::new(name).unwrap(),
                 &CollectionDraft::default(),
                 CreatedBy::Operator,
-                None,
+                GENERAL,
             )
             .unwrap();
     }

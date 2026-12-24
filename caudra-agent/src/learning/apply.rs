@@ -17,6 +17,7 @@ use caudra_storage::memory_collections::{
 use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
 use caudra_storage::memory_journal::{EntryOrigin, Provenance};
 use caudra_storage::project_identity::{ProjectMatch, Target};
+use caudra_storage::spaces::GENERAL;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -927,6 +928,7 @@ fn create(state: &StateDir, planned: &CollectionPlan) -> Result<Arc<MemoryStore>
         &planned.collection,
         &planned.draft,
         CreatedBy::Learner,
+        GENERAL,
     )
     .and_then(|_| Ok(MemoryStore::global(state, &planned.collection)?))
     .map_err(|error| {
@@ -1750,7 +1752,7 @@ mod tests {
                 &Collection::new(&name).unwrap(),
                 &draft,
                 CreatedBy::Operator,
-                None,
+                GENERAL,
             );
         }
 

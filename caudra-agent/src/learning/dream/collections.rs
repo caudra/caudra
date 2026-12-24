@@ -18,6 +18,7 @@ use caudra_storage::memory_groups::{BodyChange, RunLedger};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
 use caudra_storage::project_identity::ProjectMatch;
 use caudra_storage::sessions::SessionError;
+use caudra_storage::spaces::GENERAL;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
@@ -427,6 +428,7 @@ pub(super) fn apply(
                     &planned.collection,
                     &planned.draft,
                     CreatedBy::Dreamer,
+                    GENERAL,
                     request,
                     &run,
                 )
@@ -533,8 +535,8 @@ pub(super) fn undo(
         }
         (Some(before), None, None) => {
             match journal.mirrors_any()? {
-                true => rows.request(&collection, &before, CreatedBy::Dreamer)?,
-                false => rows.create(&collection, &before, CreatedBy::Dreamer, None)?,
+                true => rows.request(&collection, &before, CreatedBy::Dreamer, GENERAL)?,
+                false => rows.create(&collection, &before, CreatedBy::Dreamer, GENERAL)?,
             };
             drop(journal);
             if let Source::Anchored(dir) = store_for(&place)?.source() {
@@ -733,7 +735,7 @@ mod tests {
             self.memory
                 .journal()
                 .collections()
-                .create(&collection, &draft, CreatedBy::Operator, None)
+                .create(&collection, &draft, CreatedBy::Operator, GENERAL)
                 .unwrap();
             fs::create_dir_all(collection_dir(&self.state, &collection)).unwrap();
             MemoryStore::global(&self.state, &collection).unwrap()
@@ -1093,7 +1095,7 @@ mod tests {
                 &collection,
                 &draft,
                 CreatedBy::Operator,
-                None,
+                GENERAL,
             );
         }
 
