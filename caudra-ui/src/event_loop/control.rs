@@ -27,6 +27,7 @@ use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::transition::Swap;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
+use caudra_config::limits::LimitPart;
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::SessionId;
@@ -1462,6 +1463,10 @@ impl SessionRuntime {
         if ctx.prompt_profile_override.is_some() {
             return Err(ControlError::Failed(PROFILE_FIXED.into()));
         }
+        self.app
+            .permissions
+            .check_space(LimitPart::Profile, name)
+            .map_err(|refusal| ControlError::Failed(refusal.to_string()))?;
         if !self.quiescent() {
             return Err(ControlError::Failed(PROFILE_BUSY.into()));
         }
@@ -1555,7 +1560,7 @@ impl SessionRuntime {
                 }));
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
-                let mcp = ctx.mcp_for(&cwd);
+                let mcp = ctx.mcp_for(&cwd, &self.mcp.space);
                 self.handles.mcp_handle.clone_from(&mcp.handle);
                 self.handles.mcp_config_errors = mcp.errors();
                 self.app.adopt_mcp_reader(self.handles.mcp_reader());
@@ -5095,7 +5100,7 @@ mod tests {
         let destination = destination.path().canonicalize().unwrap();
         let previous = Arc::downgrade(&runtime.mcp);
         if process_moves {
-            ctx.mcp = ctx.mcp_for(&destination);
+            ctx.mcp = ctx.mcp_for(&destination, &runtime.mcp.space);
         }
 
         runtime
@@ -5111,7 +5116,9 @@ mod tests {
             )
             .unwrap();
 
-        let servers = ctx.root_mcps.acquire(&destination, |_| unreachable!());
+        let servers =
+            ctx.root_mcps
+                .acquire(&destination, &runtime.mcp.space, |_, _| unreachable!());
         assert!(Arc::ptr_eq(&runtime.mcp, &servers));
         assert_eq!(Arc::ptr_eq(&ctx.mcp, &servers), process_moves);
         assert_eq!(previous.upgrade().is_none(), process_moves);
@@ -5131,14 +5138,17 @@ mod tests {
                 environment: HashMap::new(),
             }),
         };
-        let mcp = start_with_config(McpConfig {
+        let config = McpConfig {
             mcp: HashMap::from([(MCP_SERVER.to_owned(), disabled)]),
             ..McpConfig::default()
-        })
-        .unwrap();
-        let _servers = ctx.root_mcps.acquire(&destination, |root| {
-            RootMcp::new(Some(mcp.clone()), McpConfigErrors::new(root.to_path_buf()))
-        });
+        };
+        let mcp = start_with_config(config, &runtime.mcp.space).unwrap();
+        let _servers = ctx
+            .root_mcps
+            .acquire(&destination, &runtime.mcp.space, |root, space| {
+                let errors = McpConfigErrors::new(root.to_path_buf());
+                RootMcp::new(Some(mcp.clone()), errors, space)
+            });
 
         runtime
             .control(

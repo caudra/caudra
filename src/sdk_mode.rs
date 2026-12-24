@@ -33,7 +33,7 @@ use caudra_agent::permissions::{
     PermissionAnswer, PermissionLifetime, PermissionManager, PluginRuleStore,
 };
 use caudra_agent::prompt::ResolvedSlots;
-use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
+use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::PlanPlace;
@@ -50,6 +50,7 @@ use caudra_agent::{
     goal_kickoff_message,
 };
 use caudra_config::decisions::DecisionsConfig;
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{AutopilotConfig, HooksConfig, ModelPolicy, SnapshotsConfig};
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
@@ -1580,7 +1581,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         Some(&session_id),
     );
 
-    let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start_connected(&cwd));
+    let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start_connected(&cwd, &space));
     if !mcp_config_errors.is_empty() {
         eprintln!("MCP config error: {mcp_config_errors}");
     }
@@ -1630,6 +1631,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         stored_system_prompt_profile.as_deref(),
         config.system_prompt_profile.as_deref(),
         system_prompt_override.is_some(),
+        space.shown().limits(),
     )?;
 
     let startup_model = model.clone();
@@ -1976,6 +1978,7 @@ fn resolve_session(
                 session.meta.system_prompt_profile.as_deref(),
                 configured_profile,
                 raw_prompt_override,
+                &EffectiveLimits::default(),
             )?;
             let (structured_permission_rules, session_permission_mode) =
                 session_permissions(&session, true);
@@ -2071,6 +2074,7 @@ fn resolve_prompt_profile(
     stored_name: Option<&str>,
     configured_name: Option<&str>,
     raw_prompt_override: bool,
+    limits: &EffectiveLimits,
 ) -> Result<(
     Option<String>,
     Option<Arc<caudra_agent::prompt::profile::SystemPromptProfile>>,
@@ -2078,14 +2082,11 @@ fn resolve_prompt_profile(
     if raw_prompt_override {
         return Ok((None, None));
     }
-    let requested_name = cli_name.or(stored_name).or(configured_name);
+    let name = catalog.starting(cli_name.or(stored_name), configured_name, limits);
     let profile = catalog
-        .resolve(requested_name)
+        .resolve(Some(name))
         .context("resolve system prompt profile")?;
-    Ok((
-        Some(requested_name.unwrap_or(BUILTIN_PROFILE_NAME).to_owned()),
-        profile,
-    ))
+    Ok((Some(name.to_owned()), profile))
 }
 
 /// The permission mode a session starts in: plan when it was resumed in plan, unless a flag
@@ -3574,6 +3575,7 @@ mod tests {
     use caudra_agent::hooks::manager::{HookRuntime, PAUSED_BY_SDK, RuntimeDeps};
     use caudra_agent::hooks::testing::HookFixture;
     use caudra_agent::permissions::PermissionRequest;
+    use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
     use caudra_agent::session::SessionEvents;
     use caudra_agent::session::control::QueueItem;
     use caudra_agent::session::queue::{QueueReceiver, queue};
@@ -4402,6 +4404,7 @@ mod tests {
             Some("missing-stored"),
             Some("missing-config"),
             false,
+            &EffectiveLimits::default(),
         )
         .unwrap();
         assert_eq!(name.as_deref(), Some(BUILTIN_PROFILE_NAME));
@@ -4413,6 +4416,7 @@ mod tests {
             Some("missing-stored"),
             Some("missing-config"),
             true,
+            &EffectiveLimits::default(),
         )
         .unwrap();
         assert!(name.is_none());

@@ -17,6 +17,7 @@ use super::{
 };
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::{DecisionContext, Decisions};
+use caudra_config::limits::{LimitPart, Refusal};
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 use caudra_storage::id::SessionId;
@@ -684,6 +685,11 @@ impl PermissionManager {
             .space
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(space.clone());
+    }
+
+    /// Whether the space the session works in allows `item` now.
+    pub fn check_space(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
+        self.space().map_or(Ok(()), |space| space.check(part, item))
     }
 
     pub(super) fn space(&self) -> Option<SpaceContext> {

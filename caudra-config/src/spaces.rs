@@ -296,6 +296,17 @@ impl SpaceContext {
         Ok(Self::holding(self.live.clone(), self.session, own, view))
     }
 
+    /// This context for what several agents of the space share. It stays in the
+    /// space when the session moves to another.
+    pub fn without_session(&self) -> Self {
+        Self {
+            live: self.live.clone(),
+            session: None,
+            own: self.own.clone(),
+            view: Arc::new(RwLock::new(self.held())),
+        }
+    }
+
     /// Where the space is stored, `None` for a context nothing limits.
     pub fn state_dir(&self) -> Option<&StateDir> {
         self.live.as_deref().map(|live| &live.state)

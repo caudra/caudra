@@ -527,7 +527,7 @@ impl TurnAssembler {
         self.base.task_environment = template::env_vars_at(cwd);
         if let Some(mcp) = mcp {
             self.mcp = mcp.map(|handle| {
-                McpSession::new(handle)
+                McpSession::new(handle, &self.base.space)
                     .with_elicitors(self.elicitors.clone())
                     .with_config_tools(&self.base.config)
                     .with_actor_policy(Arc::clone(&self.base.profile_tool_policy))
@@ -609,8 +609,9 @@ impl TurnAssembler {
         prompt_profiles.refresh(&mut self.profile);
         self.settings.adopt_profile(self.profile.as_ref());
         if self.mcp.is_none() {
-            self.mcp =
-                mcp.map(|handle| McpSession::new(handle).with_elicitors(self.elicitors.clone()));
+            self.mcp = mcp.map(|handle| {
+                McpSession::new(handle, &self.base.space).with_elicitors(self.elicitors.clone())
+            });
         }
         self.mcp = self.mcp.take().map(|mcp| mcp.with_config_tools(&config));
         self.base.config = config;
@@ -753,7 +754,7 @@ impl TurnAssembler {
         for input in inputs.iter_mut() {
             if let Some(prompt) = &input.prompt {
                 let messages = prompt_preamble(
-                    self.mcp.as_deref(),
+                    self.mcp.as_ref(),
                     prompt,
                     route.effective.model.supports_vision(),
                 )
@@ -933,13 +934,17 @@ impl TurnAssembler {
     /// the mode is judged per call, so the session keeps no mode ceiling.
     pub fn rebuild_tools(&mut self, model: &Model, chat_model: &Model, thinking: &ThinkingConfig) {
         let policy = self.profile_tool_policy();
-        let bindings = self.base.prompt_profiles.bind_for_tasks(
-            model,
-            chat_model,
-            thinking,
-            &self.base.model_policy,
-            self.base.timeouts,
-        );
+        let bindings = self
+            .base
+            .prompt_profiles
+            .bind_for_tasks(
+                model,
+                chat_model,
+                thinking,
+                &self.base.model_policy,
+                self.base.timeouts,
+            )
+            .within(self.base.space.shown().limits());
         let definitions = self.tool_surface(&policy).definitions(
             model,
             self.vars(),
@@ -978,13 +983,17 @@ impl TurnAssembler {
             slot.provider.reasoning_transport(&slot.model),
         );
         let options = self.context_options.clamped(&slot.model);
-        let task_profiles = self.base.prompt_profiles.bind_for_tasks(
-            &slot.model,
-            &self.model_slot.load().model,
-            &options.thinking,
-            &self.base.model_policy,
-            self.base.timeouts,
-        );
+        let task_profiles = self
+            .base
+            .prompt_profiles
+            .bind_for_tasks(
+                &slot.model,
+                &self.model_slot.load().model,
+                &options.thinking,
+                &self.base.model_policy,
+                self.base.timeouts,
+            )
+            .within(self.base.space.shown().limits());
         let filter = self.effective_tool_filter();
         let inventory = ContextInventory::configured(
             &self.base.registry,
@@ -1113,13 +1122,17 @@ impl ContextRefresh for TurnAssembler {
                     )
                 });
             let policy = self.profile_tool_policy();
-            let bindings = self.base.prompt_profiles.bind_for_tasks(
-                active.model,
-                &self.chat_model,
-                &active.options.thinking,
-                &self.base.model_policy,
-                self.base.timeouts,
-            );
+            let bindings = self
+                .base
+                .prompt_profiles
+                .bind_for_tasks(
+                    active.model,
+                    &self.chat_model,
+                    &active.options.thinking,
+                    &self.base.model_policy,
+                    self.base.timeouts,
+                )
+                .within(self.base.space.shown().limits());
             let definitions = self.tool_surface(&policy).definitions(
                 active.model,
                 &vars,

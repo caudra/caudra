@@ -18,6 +18,7 @@ use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
     ControlError, ForkDraft, HostFork, HostImplemented, PlanImplementation,
 };
+use caudra_config::limits::EffectiveLimits;
 use caudra_storage::id::{ItemId, Node, SessionId, canonical_id};
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
@@ -343,7 +344,7 @@ impl SpawnCtx {
         mcp: McpSnapshotReader,
     ) -> Result<Box<App>, String> {
         let (system_prompt_profile_name, system_prompt_profile) =
-            self.resolve_prompt_profile(&session)?;
+            self.resolve_prompt_profile(&session, &EffectiveLimits::default())?;
         let mut app = App::new(
             &model.load().model,
             session,
@@ -927,6 +928,8 @@ mod tests {
     use caudra_agent::{AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, SubagentInfo};
     #[cfg(unix)]
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+    #[cfg(unix)]
+    use caudra_config::spaces::SpaceContext;
     use caudra_lua::LuaCommandReader;
     #[cfg(unix)]
     use caudra_providers::provider::Provider;
@@ -1589,11 +1592,11 @@ mod tests {
                 environment: HashMap::new(),
             }),
         };
-        let servers = start_with_config(McpConfig {
+        let config = McpConfig {
             mcp: HashMap::from([(HOSTED_MCP_SERVER.to_owned(), idle)]),
             ..McpConfig::default()
-        })
-        .unwrap();
+        };
+        let servers = start_with_config(config, &SpaceContext::detached()).unwrap();
         let hosted = Hosted::serving(Some(McpHandle::clone(&servers)));
         let address = hosted.address();
         let remote_servers = |event_loop: &EventLoop<'_>| {

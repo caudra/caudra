@@ -120,6 +120,7 @@ use crate::{
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
 use caudra_config::decisions::{DecisionThresholds, FeatureMode};
+use caudra_config::limits::LimitPart;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
@@ -1232,6 +1233,11 @@ impl<'h> Agent<'h> {
         caudra_providers::tokens::loaded().await;
         self.goal_blocks = 0;
         if let Some(name) = self.active_prompt_profile_name.as_deref() {
+            self.space
+                .check(LimitPart::Profile, name)
+                .map_err(|refusal| AgentError::Config {
+                    message: refusal.to_string(),
+                })?;
             self.prompt_profiles
                 .resolve(Some(name))
                 .map_err(|error| AgentError::Config {
@@ -2825,13 +2831,16 @@ impl<'h> Agent<'h> {
             return;
         };
         let options = self.opts.clamped(&self.model);
-        let task_profiles = self.prompt_profiles.bind_for_tasks(
-            &self.model,
-            &self.chat_model,
-            &options.thinking,
-            &self.model_policy,
-            self.timeouts,
-        );
+        let task_profiles = self
+            .prompt_profiles
+            .bind_for_tasks(
+                &self.model,
+                &self.chat_model,
+                &options.thinking,
+                &self.model_policy,
+                self.timeouts,
+            )
+            .within(self.space.shown().limits());
         let cwd = self.permissions.project_cwd();
         let inventory = ContextInventory::collect(
             &cwd,
@@ -4441,7 +4450,7 @@ impl<'h> Agent<'h> {
             module_shortlist(task, docs, &used)
         } else {
             let loaded = loaded_skills(self.history.transcript());
-            let inventory = skill::inventory(&self.registry)
+            let inventory = skill::allowed(&self.registry, self.space.shown().limits())
                 .into_iter()
                 .flat_map(suggestion_candidates)
                 .collect();
@@ -6900,6 +6909,7 @@ mod tests {
     use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::goal_log::GoalLogWrite;
     use caudra_storage::sessions::SessionLease;
+    use caudra_storage::spaces::limits::{ItemSet, Limits};
     use caudra_storage::tool_ledger::ToolOutcome;
     use serde_json::Value;
     use smol::Timer;
@@ -6925,6 +6935,7 @@ mod tests {
         NoteEngine, RELEVANT, assert_effects, note_decisions, note_store,
     };
     use crate::permissions::{PermissionManager, PermissionMode};
+    use crate::prompt::profile::BUILTIN_PROFILE_NAME;
     use crate::restart::{StopCause, nudge};
     use crate::session_fork::before_prompt;
     use crate::tools::native::batch::BatchTool;
@@ -12518,6 +12529,30 @@ mod tests {
             let restated = announced(crate::prompt::PLAN_MODE_MARKER).expect(PLAN_RESTATED);
             let left = announced(crate::prompt::BUILD_MODE_MARKER).expect(EXPECTED_BUILD_NOTICE);
             assert!(restated < left, "{PLAN_RESTATED}");
+        });
+    }
+
+    #[test]
+    fn an_agent_on_a_blocked_prompt_profile_asks_no_model() {
+        smol::block_on(async {
+            let limits = Limits {
+                profiles: Some(ItemSet::Except([BUILTIN_PROFILE_NAME.to_owned()].into())),
+                ..Limits::default()
+            };
+            let mut history = History::new(Vec::new());
+            let (mut agent, _events) =
+                make_agent_configured(MockProvider::new(vec![]), &mut history, |params| {
+                    params.space = params.space.with_limits("scout", limits).unwrap();
+                });
+
+            let refused = agent.run(default_input()).await.unwrap_err();
+
+            assert!(
+                refused
+                    .to_string()
+                    .contains("blocks the prompt profile builtin"),
+                "{refused}"
+            );
         });
     }
 

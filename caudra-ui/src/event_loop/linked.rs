@@ -1123,7 +1123,7 @@ pub(super) mod tests {
         let moved_to = moved_to.path().canonicalize().unwrap();
         ctx.permissions
             .set_project_with_config(&moved_to, PermissionsConfig::default());
-        ctx.mcp = ctx.mcp_for(&moved_to);
+        ctx.mcp = ctx.mcp_for(&moved_to, &parent.mcp.space);
 
         let tab = ctx.spawn_linked_new(new).unwrap();
 

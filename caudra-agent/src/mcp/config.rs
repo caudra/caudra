@@ -220,7 +220,7 @@ pub struct McpServerInfo {
     pub discovery: Option<ServerDiscovery>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Default, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct McpConfig {
     #[serde(default)]

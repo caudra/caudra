@@ -847,8 +847,20 @@ fn asked_space(
     }
 }
 
+/// Enters the space an agent started in `cwd` works in, or `session` if it is
+/// stored under one.
+pub(super) fn working_space(
+    cli: &Cli,
+    storage: &StateDir,
+    session: Option<SessionId>,
+    cwd: &Path,
+) -> Result<SpaceContext> {
+    let asked = asked_space(cli.space.as_deref(), calling_session(), storage)?;
+    Ok(spaces::enter(storage, session, asked, cwd)?)
+}
+
 /// The space a one-shot run or an SDK session works in. It runs on another
-/// model than the stack's where the space allows no such one.
+/// model or prompt profile than the stack's where the space blocks that one.
 fn enter_space(
     cli: &Cli,
     stack: &mut Stack,
@@ -856,13 +868,24 @@ fn enter_space(
     session: Option<SessionId>,
     cwd: &Path,
 ) -> Result<SpaceContext> {
-    let asked = asked_space(cli.space.as_deref(), calling_session(), storage)?;
-    let space = spaces::enter(storage, session, asked, cwd)?;
+    let space = working_space(cli, storage, session, cwd)?;
     let Config { provider, ui, .. } = &mut stack.config;
     provider.model_policy = provider.model_policy.within(&space);
     if !provider.model_policy.allows(&stack.model.spec()) {
         let explicit = cli.model.as_deref();
         stack.model = setup::resolve_model(explicit, provider, storage, ui.default_mode)?;
+    }
+    if cli.system_prompt_profile.is_none() {
+        let configured = stack.default_prompt_profile.as_deref();
+        let configured = configured.map(SystemPromptProfile::name);
+        let shown = space.shown();
+        let name = stack
+            .prompt_profiles
+            .starting(None, configured, shown.limits());
+        stack.default_prompt_profile = stack
+            .prompt_profiles
+            .resolve(Some(name))
+            .context("resolve system prompt profile")?;
     }
     Ok(space)
 }

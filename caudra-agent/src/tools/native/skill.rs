@@ -16,6 +16,8 @@ use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ModelPolicy;
+use caudra_config::limits::{EffectiveLimits, LimitPart};
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::hub_managed::{self, HUB_SCOPE, HUB_SCOPE_PREFIX, hub_name};
 use caudra_terminal_host::skill::SkillSource;
 use serde_json::Value;
@@ -86,6 +88,8 @@ pub struct SkillServe {
     pub task_model_choice: bool,
     /// The session's directory, which a skill file's location is named from.
     pub root: PathBuf,
+    /// The space whose limits hold, `None` when the user looks at a skill.
+    pub space: Option<SpaceContext>,
 }
 
 impl SkillServe {
@@ -94,6 +98,7 @@ impl SkillServe {
             model_policy: Arc::clone(&ctx.model_policy),
             task_model_choice: ctx.config.task_model_choice,
             root: ctx.permissions.project_cwd(),
+            space: Some(ctx.space.clone()),
         }
     }
 
@@ -103,6 +108,7 @@ impl SkillServe {
             model_policy: Arc::new(ModelPolicy::default()),
             task_model_choice: true,
             root: PathBuf::new(),
+            space: None,
         }
     }
 }
@@ -261,14 +267,6 @@ impl SkillDirCandidate {
     }
 }
 
-#[derive(Clone)]
-struct Skill {
-    name: String,
-    description: String,
-    location: String,
-    scope: SkillScope,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillInventoryEntry {
     pub name: String,
@@ -278,17 +276,12 @@ pub struct SkillInventoryEntry {
     pub scope: SkillScope,
 }
 
-struct SkillCatalog {
-    description: String,
-    entries: Vec<SkillInventoryEntry>,
-}
-
 type Locate = Box<dyn Fn() -> Vec<SkillDirCandidate> + Send + Sync>;
 
 /// One scan: where it looked and what it found there.
 struct Scanned {
     dirs: Vec<SkillDirCandidate>,
-    catalog: SkillCatalog,
+    skills: Vec<SkillInventoryEntry>,
 }
 
 pub struct SkillTool {
@@ -332,28 +325,14 @@ impl SkillTool {
             return scanned;
         }
         let dirs = (self.locate)();
-        let catalog = self.catalog(&dirs);
-        let scanned = Arc::new(Scanned { dirs, catalog });
+        let skills = discover(&dirs, &installed_builtins())
+            .into_values()
+            .collect();
+        let scanned = Arc::new(Scanned { dirs, skills });
         let previous = self
             .scanned
             .compare_and_swap(&None::<Arc<Scanned>>, Some(Arc::clone(&scanned)));
         (*previous).clone().unwrap_or(scanned)
-    }
-
-    fn catalog(&self, dirs: &[SkillDirCandidate]) -> SkillCatalog {
-        let found = discover(dirs, &installed_builtins());
-        SkillCatalog {
-            description: format!("{DESCRIPTION}{}", skill_list(&found)),
-            entries: found
-                .values()
-                .map(|skill| SkillInventoryEntry {
-                    name: skill.name.clone(),
-                    description: skill.description.clone(),
-                    location: skill.location.clone(),
-                    scope: skill.scope,
-                })
-                .collect(),
-        }
     }
 
     fn dirs(&self) -> Vec<SkillDirCandidate> {
@@ -361,7 +340,7 @@ impl SkillTool {
     }
 
     pub fn inventory(&self) -> Vec<SkillInventoryEntry> {
-        self.scanned().catalog.entries.clone()
+        self.scanned().skills.clone()
     }
 
     /// Drops the scan, so the next use reads the disk again.
@@ -379,6 +358,13 @@ pub fn inventory(registry: &ToolRegistry) -> Vec<SkillInventoryEntry> {
                 .map(SkillTool::inventory)
         })
         .unwrap_or_default()
+}
+
+/// The skills an agent held to `limits` may load.
+pub fn allowed(registry: &ToolRegistry, limits: &EffectiveLimits) -> Vec<SkillInventoryEntry> {
+    let mut skills = inventory(registry);
+    skills.retain(|skill| limits.allows(LimitPart::Skill, &skill.name));
+    skills
 }
 
 /// Makes `registry`'s skill tool read the disk again on its next use. The
@@ -426,8 +412,13 @@ impl Tool for SkillTool {
         SKILL_TOOL_NAME
     }
 
-    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-        Cow::Owned(self.scanned().catalog.description.clone())
+    fn description(&self, ctx: &DescriptionContext) -> Cow<'_, str> {
+        let scanned = self.scanned();
+        let offered = scanned.skills.iter().filter(|skill| {
+            ctx.space
+                .is_none_or(|space| space.limits().allows(LimitPart::Skill, &skill.name))
+        });
+        Cow::Owned(format!("{DESCRIPTION}{}", skill_list(offered)))
     }
 
     fn schema(&self) -> Value {
@@ -500,7 +491,18 @@ fn load_from(
     builtins: &[Arc<BuiltinSkill>],
     serve: &SkillServe,
 ) -> Result<SkillOutput, ToolError> {
-    let discovered = discover(dirs, builtins);
+    let mut discovered = discover(dirs, builtins);
+    if let Some(space) = &serve.space {
+        let asked = match split_address(name) {
+            Some((parent, _)) if !discovered.contains_key(name) => parent,
+            _ => name,
+        };
+        if discovered.contains_key(asked) {
+            space.check(LimitPart::Skill, asked)?;
+        }
+        let shown = space.shown();
+        discovered.retain(|name, _| shown.limits().allows(LimitPart::Skill, name));
+    }
     if let Some(skill) = discovered.get(name) {
         let (body, location) = read_skill(skill, builtins, serve)?;
         return Ok(SkillOutput { location, body });
@@ -520,32 +522,35 @@ fn load_from(
     }
     Err(ToolError::new(
         ToolFailure::NotFound,
-        format!("{NOT_FOUND}{name}{}", skill_list(&discovered)),
+        format!("{NOT_FOUND}{name}{}", skill_list(discovered.values())),
     ))
 }
 
 /// The model reads this to decide whether to load anything at all, so it
 /// carries names and descriptions only.
-fn skill_list(skills: &BTreeMap<String, Skill>) -> String {
-    if skills.is_empty() {
-        return format!("\n\n<available_skills>\n{NO_SKILLS}\n</available_skills>");
-    }
+fn skill_list<'a>(skills: impl IntoIterator<Item = &'a SkillInventoryEntry>) -> String {
     let lines: Vec<String> = skills
-        .values()
+        .into_iter()
         .map(|s| format!("- {}: {}", s.name, s.description))
         .collect();
+    if lines.is_empty() {
+        return format!("\n\n<available_skills>\n{NO_SKILLS}\n</available_skills>");
+    }
     format!(
         "\n\n<available_skills>\n{}\n</available_skills>",
         lines.join("\n")
     )
 }
 
-fn discover(dirs: &[SkillDirCandidate], builtins: &[Arc<BuiltinSkill>]) -> BTreeMap<String, Skill> {
+fn discover(
+    dirs: &[SkillDirCandidate],
+    builtins: &[Arc<BuiltinSkill>],
+) -> BTreeMap<String, SkillInventoryEntry> {
     let mut skills = BTreeMap::new();
     for builtin in builtins {
         skills.insert(
             builtin.name.clone(),
-            Skill {
+            SkillInventoryEntry {
                 name: builtin.name.clone(),
                 description: builtin.description.clone(),
                 location: builtin_location(&builtin.name),
@@ -563,7 +568,7 @@ fn builtin_location(name: &str) -> String {
     format!("builtin:{name}")
 }
 
-fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, Skill>) {
+fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, SkillInventoryEntry>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -599,7 +604,7 @@ fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, Skill>) {
         let description = frontmatter.get("description").cloned().unwrap_or_default();
         skills.insert(
             name.clone(),
-            Skill {
+            SkillInventoryEntry {
                 name,
                 description,
                 location: path.to_string_lossy().into_owned(),
@@ -611,7 +616,10 @@ fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, Skill>) {
 
 /// `None` when a skill file took the name, since the catalog entry then
 /// points at the file.
-fn builtin_for<'a>(skill: &Skill, builtins: &'a [Arc<BuiltinSkill>]) -> Option<&'a BuiltinSkill> {
+fn builtin_for<'a>(
+    skill: &SkillInventoryEntry,
+    builtins: &'a [Arc<BuiltinSkill>],
+) -> Option<&'a BuiltinSkill> {
     builtins
         .iter()
         .find(|builtin| skill.location == builtin_location(&builtin.name))
@@ -619,7 +627,7 @@ fn builtin_for<'a>(skill: &Skill, builtins: &'a [Arc<BuiltinSkill>]) -> Option<&
 }
 
 fn read_skill(
-    skill: &Skill,
+    skill: &SkillInventoryEntry,
     builtins: &[Arc<BuiltinSkill>],
     serve: &SkillServe,
 ) -> Result<(String, String), String> {
@@ -764,7 +772,10 @@ fn project_ancestors(project: &Path) -> Vec<PathBuf> {
 mod tests {
     use std::fs;
 
+    use caudra_storage::spaces::limits::{ItemSet, Limits};
+
     use super::*;
+    use crate::tools::{ToolAudience, ToolFilter};
     use test_case::test_case;
 
     const BUILTIN_NAME: &str = "caudra-plugin-dev";
@@ -960,7 +971,7 @@ mod tests {
 
     #[test]
     fn no_skills_at_all_still_produces_a_usable_list() {
-        assert!(skill_list(&BTreeMap::new()).contains(NO_SKILLS));
+        assert!(skill_list([]).contains(NO_SKILLS));
     }
 
     #[test]
@@ -969,7 +980,7 @@ mod tests {
         skill_dir(&temp, "zulu", "---\ndescription: z\n---\nbody\n");
         skill_dir(&temp, "alpha", "---\ndescription: a\n---\nbody\n");
         let root = skill_dir(&temp, "mike", "---\ndescription: m\n---\nbody\n");
-        let listing = skill_list(&discover(&[root], &[]));
+        let listing = skill_list(discover(&[root], &[]).values());
         let alpha = listing.find("alpha").unwrap();
         let mike = listing.find("mike").unwrap();
         let zulu = listing.find("zulu").unwrap();
@@ -993,13 +1004,70 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].name, "deploy");
         assert_eq!(first[0].description, "ship safely");
+        let description = described(&tool, None);
         assert!(
-            tool.scanned()
-                .catalog
-                .description
-                .contains("- deploy: ship safely")
+            description.contains("- deploy: ship safely"),
+            "{description}"
         );
-        assert!(!tool.scanned().catalog.description.contains("later"));
+        assert!(!description.contains("later"), "{description}");
+    }
+
+    /// `tool` as an agent held to `limits` reads it, or as nobody in particular does.
+    fn described(tool: &SkillTool, limits: Option<&SpaceContext>) -> String {
+        tool.description(&DescriptionContext {
+            filter: &ToolFilter::All,
+            audience: ToolAudience::MAIN,
+            permissions: None,
+            space: limits.map(SpaceContext::shown).as_deref(),
+        })
+        .into_owned()
+    }
+
+    /// Limits that leave only the `deploy` skill.
+    fn only_deploy() -> SpaceContext {
+        SpaceContext::detached()
+            .with_limits(
+                "scout",
+                Limits {
+                    skills: Some(ItemSet::Only(["deploy".to_owned()].into())),
+                    ..Limits::default()
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_limited_agent_is_offered_only_the_skills_it_may_load() {
+        let temp = tempfile::tempdir().unwrap();
+        skill_dir(&temp, "audit", "---\ndescription: look around\n---\nbody\n");
+        let root = skill_dir(&temp, "deploy", "---\ndescription: ship it\n---\nbody\n");
+        let tool = SkillTool::new(move || vec![root.clone()]);
+
+        let offered = described(&tool, Some(&only_deploy()));
+
+        assert!(offered.contains("- deploy: ship it"), "{offered}");
+        assert!(!offered.contains("audit"), "{offered}");
+        assert!(described(&tool, None).contains("audit"));
+    }
+
+    #[test_case(BUILTIN_NAME, &format!("blocks the skill {BUILTIN_NAME}"), ToolFailure::Denied ; "a_blocked_skill")]
+    #[test_case(&format!("{BUILTIN_NAME}{PAGE_ADDRESS}"), &format!("blocks the skill {BUILTIN_NAME}"), ToolFailure::Denied ; "a_page_of_a_blocked_skill")]
+    #[test_case("nope", NOT_FOUND, ToolFailure::NotFound ; "a_skill_that_does_not_exist")]
+    fn a_limited_agent_loads_no_blocked_skill(name: &str, message: &str, failure: ToolFailure) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = skill_dir(&temp, "deploy", "---\ndescription: ship it\n---\nbody\n");
+        let builtins = [Arc::new(paged_skill())];
+        let serve = SkillServe {
+            space: Some(only_deploy()),
+            ..SkillServe::unrestricted()
+        };
+
+        let error = load_from(name, &[root.clone()], &builtins, &serve).unwrap_err();
+
+        assert_eq!(error.failure, failure);
+        assert!(error.message.contains(message), "{}", error.message);
+        assert!(!error.message.contains(BUILTIN_DESC), "{}", error.message);
+        load_from("deploy", &[root], &builtins, &serve).unwrap();
     }
 
     /// One process serves sessions in many directories, so a session's

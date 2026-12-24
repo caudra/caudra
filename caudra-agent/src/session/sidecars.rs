@@ -734,12 +734,10 @@ impl ToolsPreviewSource {
         session_plan: bool,
         cwd: &str,
     ) -> ContextSnapshot {
-        let bindings = self.profiles.bind_for_tasks_for_inspection(
-            model,
-            chat_model,
-            thinking,
-            &self.model_policy,
-        );
+        let bindings = self
+            .profiles
+            .bind_for_tasks_for_inspection(model, chat_model, thinking, &self.model_policy)
+            .within(self.space.shown().limits());
         let definitions = self.definitions(
             model,
             &template::env_vars_at(Path::new(cwd)),

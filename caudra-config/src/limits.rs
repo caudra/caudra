@@ -28,6 +28,9 @@ pub const CARRIER_TOOLS: [&str; 3] = ["batch", "code", "tool_output"];
 /// `computer:exec`, and `mcp:github` above `mcp:github.list_issues`.
 const BELOW_A_TOOL: [&str; 2] = [":*", ".*"];
 
+/// Starts the name of an MCP server's tool, `mcp:github.list_issues`.
+pub const MCP_TOOL_PREFIX: &str = "mcp:";
+
 /// Which kind of model a spec is asked for as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -327,9 +330,17 @@ impl EffectiveLimits {
             .any(|level| level.sets.iter().any(|set| set.part == part))
     }
 
+    /// Whether every level allows `item`. An MCP server's tool also needs its
+    /// server.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Blocked> {
-        if part == LimitPart::Tool && CARRIER_TOOLS.contains(&item) {
-            return Ok(());
+        if part == LimitPart::Tool {
+            if CARRIER_TOOLS.contains(&item) {
+                return Ok(());
+            }
+            let mcp_tool = item.strip_prefix(MCP_TOOL_PREFIX);
+            if let Some((server, _)) = mcp_tool.and_then(|tool| tool.split_once('.')) {
+                self.check(LimitPart::McpServer, server)?;
+            }
         }
         match self.levels.iter().find(|level| !level.allows(part, item)) {
             None => Ok(()),
@@ -427,6 +438,15 @@ mod tests {
     fn a_website_covers_its_subdomains(host: &str, allowed: bool) {
         let limits = chain(r#"{"websites":{"only":["github.com"]}}"#, "{}");
         assert_eq!(limits.allows(LimitPart::Website, host), allowed);
+    }
+
+    #[test_case("mcp:github.list_issues", false; "its_tool")]
+    #[test_case("mcp:jira.list_issues", true; "a_tool_of_another_server")]
+    #[test_case("mcp:read_resource", true; "a_helper")]
+    fn a_blocked_server_takes_its_tools_with_it(tool: &str, allowed: bool) {
+        let limits = chain("{}", r#"{"mcp_servers":{"except":["github"]}}"#);
+        assert_eq!(limits.allows(LimitPart::Tool, tool), allowed);
+        assert!(!limits.allows(LimitPart::McpServer, "github"));
     }
 
     #[test_case("https://bücher.example/buy", "bücher.example"; "in_its_own_script")]

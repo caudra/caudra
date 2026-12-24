@@ -97,9 +97,7 @@ use caudra_agent::decisions::{DecisionFeature, Decisions};
 use caudra_agent::incognito::Host as IncognitoHost;
 use caudra_agent::native::QueueNotice;
 use caudra_agent::permissions::{PermissionManager, PluginRuleStore};
-use caudra_agent::prompt::profile::{
-    BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
-};
+use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, HostImplemented, PlanImplementation, QueueControl,
     QueueOutcome, QueuePrompt, QueueRequest, SessionCommand as ControlRequest, Transition,
@@ -107,6 +105,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
+use caudra_agent::spaces;
 use caudra_agent::task_guidance::TaskGuidanceChange;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
@@ -120,6 +119,7 @@ use caudra_agent::{
     McpSnapshotReader, SettingsChange,
 };
 use caudra_config::decision_features_file::set_decision_feature_mode;
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::SpaceContext;
@@ -1324,6 +1324,19 @@ fn canonical_cwd(path: &Path) -> Result<PathBuf, String> {
     })
 }
 
+/// Enters the space `session` works in, which it keeps from then on.
+fn enter_space(storage: &StateDir, session: &mut AppSession) -> Result<SpaceContext, String> {
+    let space = spaces::reenter(
+        storage,
+        session.id,
+        session.space(),
+        Path::new(&session.cwd),
+    )
+    .map_err(|error| error.to_string())?;
+    session.set_space(Some(space.held().space()));
+    Ok(space)
+}
+
 fn matching_workspace_quiescent<'a>(
     target: &Path,
     sessions: impl IntoIterator<Item = (&'a Path, bool)>,
@@ -1464,7 +1477,7 @@ struct SpawnCtx {
     mcp: Arc<RootMcp>,
     root_mcps: Arc<RootMcps>,
     /// Starts the servers of a directory a tab opens in, where none run yet.
-    start_mcp: fn(&Path) -> RootMcp,
+    start_mcp: fn(&Path, &SpaceContext) -> RootMcp,
     /// The model a new tab starts on.
     model_slot: Arc<ArcSwap<ModelSlot>>,
     available_models: Arc<ArcSwapOption<Vec<String>>>,
@@ -1541,7 +1554,8 @@ impl SpawnCtx {
         Ok((model, Arc::from(provider)))
     }
 
-    /// A new session where `current` works, reserved for a tab of its own.
+    /// A new session where `current` works and in its space, reserved for a
+    /// tab of its own.
     fn fresh_tab(
         &self,
         current: &AppSession,
@@ -1551,6 +1565,10 @@ impl SpawnCtx {
         session.meta.mode = mode;
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| format!("Failed to reserve new session: {error}"))?;
+        session.set_space(
+            spaces::of_session(&self.storage, current.id, current.space())
+                .map_err(|error| error.to_string())?,
+        );
         Ok(SessionTab {
             session,
             lease: Arc::new(lease),
@@ -1585,30 +1603,27 @@ impl SpawnCtx {
     fn resolve_prompt_profile(
         &self,
         session: &AppSession,
+        limits: &EffectiveLimits,
     ) -> Result<(String, Option<Arc<SystemPromptProfile>>), String> {
-        let requested_name = self
-            .prompt_profile_override
-            .as_deref()
-            .or(session.meta.system_prompt_profile.as_deref())
-            .or_else(|| {
-                self.default_prompt_profile
-                    .as_deref()
-                    .map(SystemPromptProfile::name)
-            });
-        let profile = self.resolve_bound_profile(requested_name)?;
-        Ok((
-            requested_name.unwrap_or(BUILTIN_PROFILE_NAME).to_owned(),
-            profile,
-        ))
+        let name = self.prompt_profiles.starting(
+            self.prompt_profile_override
+                .as_deref()
+                .or(session.meta.system_prompt_profile.as_deref()),
+            self.default_prompt_profile
+                .as_deref()
+                .map(SystemPromptProfile::name),
+            limits,
+        );
+        Ok((name.to_owned(), self.resolve_bound_profile(name)?))
     }
 
     fn resolve_bound_profile(
         &self,
-        name: Option<&str>,
+        name: &str,
     ) -> Result<Option<Arc<SystemPromptProfile>>, String> {
         let profile = self
             .prompt_profiles
-            .resolve(name)
+            .resolve(Some(name))
             .map_err(|error| error.to_string())?;
         if let Some(profile) = &profile {
             profile
@@ -1651,13 +1666,12 @@ impl SpawnCtx {
             .then_some(root)
     }
 
-    /// The MCP servers a local tab working in `cwd` runs, started unless a
-    /// tab there or the process already runs them.
-    fn mcp_for(&self, cwd: &Path) -> Arc<RootMcp> {
-        match canonical_cwd(cwd) {
-            Ok(root) => self.root_mcps.acquire(&root, self.start_mcp),
-            Err(_) => Arc::clone(&self.mcp),
-        }
+    /// The MCP servers a local tab of `space` working in `cwd` runs, started
+    /// unless a tab of that space there or the process already runs them. A
+    /// tab whose directory is gone gets the ones of the process's directory.
+    fn mcp_for(&self, cwd: &Path, space: &SpaceContext) -> Arc<RootMcp> {
+        let root = canonical_cwd(cwd).unwrap_or_else(|_| self.permissions.project_cwd());
+        self.root_mcps.acquire(&root, space, self.start_mcp)
     }
 
     /// Opens `app`'s session on the host as the tab holds it, under `lease`, on the profile the
@@ -1722,7 +1736,7 @@ impl SpawnCtx {
                     handle: mcp.handle.clone(),
                     hold: Arc::new(()),
                 },
-                start: self.mcp_start(),
+                start: self.mcp_start(&mcp.space),
             }),
             hook_frontend: Some(Frontend::Tui),
             resolver: Some(self.resolver(
@@ -1734,12 +1748,14 @@ impl SpawnCtx {
         }
     }
 
-    /// Hands over the servers of the root a local cd moves the tab's session to.
-    fn mcp_start(&self) -> SharedMcpStart {
+    /// Hands over the servers of the root a local cd moves the tab's session to, which works
+    /// in `space`.
+    fn mcp_start(&self, space: &SpaceContext) -> SharedMcpStart {
         let root_mcps = Arc::clone(&self.root_mcps);
         let start = self.start_mcp;
+        let space = space.clone();
         Arc::new(move |cwd: PathBuf| {
-            let servers = root_mcps.acquire(&cwd, start);
+            let servers = root_mcps.acquire(&cwd, &space, start);
             Box::pin(future::ready(SharedMcp {
                 handle: servers.handle.clone(),
                 hold: servers,
@@ -1842,6 +1858,7 @@ impl SpawnCtx {
         };
         let session_id = session.id;
         let mut session = prepare_session_for_runtime(session, self.allow_workspace_recovery)?;
+        let space = enter_space(&self.storage, &mut session)?;
         let changes = SessionChanges::attach(&mut session, &self.change_stores, &self.snapshots);
         let change_recorder =
             RecorderSlot::new(ArcSwapOption::from(changes.recorder.clone().map(Arc::new)));
@@ -1852,7 +1869,7 @@ impl SpawnCtx {
             || session_has_content(&session, self.ui_config.default_mode);
         let history_ms = lap();
         let (system_prompt_profile_name, system_prompt_profile) =
-            self.resolve_prompt_profile(&session)?;
+            self.resolve_prompt_profile(&session, space.shown().limits())?;
         progress.phase(LoadPhase::Permissions);
         let permissions = Arc::new(self.session_permissions(&session));
         // Publishing writes the session out so a conversation grant has a row
@@ -1872,7 +1889,7 @@ impl SpawnCtx {
         };
         permissions.set_session_mode(session.meta.permission_mode.clone());
         let permissions_ms = lap();
-        let mcp = self.mcp_for(Path::new(&session.cwd));
+        let mcp = self.mcp_for(Path::new(&session.cwd), &space);
         let model_slot = Arc::new(ArcSwap::new(model));
         let commands = if self.no_commands {
             Arc::from([])
@@ -2481,7 +2498,7 @@ impl<'t> EventLoop<'t> {
             needs_login,
             commands,
             no_commands,
-            sessions,
+            mut sessions,
             focused,
             mut startup_warnings,
             untrusted_init_lua,
@@ -2543,8 +2560,14 @@ impl<'t> EventLoop<'t> {
         let cwd =
             canonical_cwd(&std::env::current_dir().context("read current working directory")?)
                 .map_err(|error| eyre!(error))?;
+        if sessions.is_empty() {
+            return Err(eyre!("event loop needs at least one session"));
+        }
+        let focused = focused.min(sessions.len() - 1);
+        let space =
+            enter_space(&storage, &mut sessions[focused].session).map_err(|error| eyre!(error))?;
         let root_mcps = RootMcps::default();
-        let process_mcp = root_mcps.acquire(&cwd, RootMcp::start);
+        let process_mcp = root_mcps.acquire(&cwd, &space, RootMcp::start);
         let mcp_ms = lap();
 
         let (provider, login) = startup_provider(
@@ -2669,10 +2692,6 @@ impl<'t> EventLoop<'t> {
             total_ms = started.elapsed().as_millis() as u64,
             "event loop startup phases"
         );
-        if runtimes.is_empty() {
-            return Err(eyre!("event loop needs at least one session"));
-        }
-        let focused = focused.min(runtimes.len() - 1);
         let app = &mut runtimes[focused].app;
         if launch_autopilot {
             app.engage_autopilot_alone();
@@ -4415,7 +4434,7 @@ impl<'t> EventLoop<'t> {
                 .map_err(|error| format!("Failed to open session: {error}"))?,
         );
         let lease_ms = lap();
-        let (session, cursor) =
+        let (mut session, cursor) =
             open_app_session_with_cursor_reporting(id, &self.ctx.storage, progress)
                 .map_err(|e| format!("Failed to load session: {e:#}"))?;
         let read_ms = lap();
@@ -4423,10 +4442,12 @@ impl<'t> EventLoop<'t> {
         // Both branches below end with this session in a tab the writer saves.
         self.ctx.storage_writer.adopt_cursor(cursor);
         validate_session_cwd(&session)?;
-        let (profile_name, profile) = self.ctx.resolve_prompt_profile(&session)?;
+        let space = enter_space(&self.ctx.storage, &mut session)?.shown();
+        let (profile_name, profile) = self.ctx.resolve_prompt_profile(&session, space.limits())?;
         let focused = &mut self.sessions[self.focused];
         let reuses_tab = focused.quiescent()
             && !focused.app.has_content()
+            && focused.mcp.space.held().space() == space.space()
             && same_directory(
                 Path::new(&focused.app.state.session.cwd),
                 Path::new(&session.cwd),
@@ -5242,7 +5263,7 @@ impl<'t> EventLoop<'t> {
             self.sessions[idx].app.flash(format!("cd: {error}"));
             return false;
         }
-        self.ctx.mcp = self.ctx.mcp_for(&cwd);
+        self.ctx.mcp = self.ctx.mcp_for(&cwd, &self.sessions[idx].mcp.space);
         let permissions = self
             .checked_permissions(&cwd)
             .unwrap_or_else(|_| fail_closed_permissions());
@@ -5652,7 +5673,7 @@ impl<'t> EventLoop<'t> {
                         }
                         let profile = self
                             .ctx
-                            .resolve_bound_profile(Some(&name))
+                            .resolve_bound_profile(&name)
                             .map_err(ControlError::Failed)?;
                         self.apply_own(idx, |reply| ControlRequest::Transition {
                             transition: Transition::Profile { name, profile },
@@ -6656,8 +6677,8 @@ mod tests {
 
     /// A directory's MCP servers as a test starts them: none, whatever the
     /// user's own config holds.
-    pub(super) fn idle_mcp(root: &Path) -> RootMcp {
-        RootMcp::new(None, McpConfigErrors::new(root.to_path_buf()))
+    pub(super) fn idle_mcp(root: &Path, space: &SpaceContext) -> RootMcp {
+        RootMcp::new(None, McpConfigErrors::new(root.to_path_buf()), space)
     }
 
     pub(super) fn plan_spawn_context(source: &mut App) -> SpawnCtx {
@@ -6701,7 +6722,11 @@ mod tests {
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),
             lua_event_handle: EventHandle::disconnected_for_test(),
-            mcp: root_mcps.acquire(&source.permissions.project_cwd(), idle_mcp),
+            mcp: root_mcps.acquire(
+                &source.permissions.project_cwd(),
+                &SpaceContext::detached(),
+                idle_mcp,
+            ),
             root_mcps,
             start_mcp: idle_mcp,
             model_slot: Arc::new(ArcSwap::from_pointee(ModelSlot {

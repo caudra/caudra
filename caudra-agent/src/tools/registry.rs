@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bitflags::bitflags;
+use caudra_config::limits::Refusal;
 use caudra_config::{CODE_HOSTED_TOOLS, ProfileToolPolicy};
 use caudra_providers::DocumentSource;
 use caudra_storage::local_documents::LocalDocumentError;
@@ -282,6 +283,12 @@ impl From<String> for ToolError {
 impl From<&str> for ToolError {
     fn from(message: &str) -> Self {
         Self::new(ToolFailure::Other, message)
+    }
+}
+
+impl From<Refusal> for ToolError {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(ToolFailure::Denied, refusal.to_string())
     }
 }
 

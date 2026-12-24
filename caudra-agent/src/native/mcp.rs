@@ -460,6 +460,7 @@ mod tests {
     use std::collections::HashMap;
     use std::iter;
 
+    use caudra_config::spaces::SpaceContext;
     use test_case::test_case;
 
     use super::*;
@@ -499,11 +500,11 @@ mod tests {
                 environment: HashMap::new(),
             }),
         };
-        start_with_config(McpConfig {
+        let config = McpConfig {
             mcp: HashMap::from([(SERVER.to_owned(), server)]),
             ..McpConfig::default()
-        })
-        .unwrap()
+        };
+        start_with_config(config, &SpaceContext::detached()).unwrap()
     }
 
     fn statuses(snapshot: &McpSnapshot) -> Vec<(String, McpServerStatus)> {

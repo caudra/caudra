@@ -368,7 +368,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         record: Arc::clone(&record),
     });
     let (picked, mcp) = match mcp {
-        Some(PickedServers { names, handle }) => (names, Some(McpSession::new(handle))),
+        Some(PickedServers { names, handle }) => (names, Some(McpSession::new(handle, &space))),
         None => (Vec::new(), None),
     };
     let registry = match &mcp {

@@ -26,12 +26,14 @@ use caudra_config::api_key::env_key;
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol,
 };
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::providers::{
     EndpointTable, Protocol, ProviderDef, ProvidersConfig, ProvidersFile, all_builtins,
     builtin_provider, custom_api_key_env, custom_provider_def, custom_provider_slug,
     provider_key_env, resolve_base_url, resolve_default_model, resolve_display_name,
     resolve_login_url, save_custom_provider, slugify,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     AgentConfig, Config, DefaultEffect, ModelPolicy, PermissionsConfig, ProfileToolPolicy, ToolKey,
 };
@@ -59,6 +61,7 @@ use caudra_storage::sessions::StoredMode;
 use super::decisions::{self, DecisionRow};
 use super::endpoints::{self, ACTIVE_MARKER, StatusLine};
 use super::provider_accounts;
+use super::tui::working_space;
 use crate::cli::{AuthMethod, Cli, normalize_tool_name};
 use crate::setup::resolve_model;
 
@@ -1390,26 +1393,20 @@ fn permission_default(permissions: &PermissionsConfig, keys: &[ToolKey]) -> Opti
 
 fn builtin_rows(
     registry: &ToolRegistry,
-    filter: &ToolFilter,
+    ctx: &DescriptionContext,
     config: &Config,
     cli_disallowed: &[String],
     model: &Model,
     definitions: &ToolDefinitions,
     policy: &ProfileToolPolicy,
 ) -> Vec<ToolRow> {
-    let ctx = DescriptionContext {
-        filter,
-        audience: ToolAudience::MAIN,
-        permissions: None,
-        space: None,
-    };
     let mut rows: Vec<ToolRow> = registry
         .iter()
         .iter()
         .map(|entry| {
             let name = entry.name();
-            let mut report = builtin_report(name, filter, cli_disallowed, &config.agent, model);
-            let decision = registered_decision(entry, &ctx, policy, false);
+            let mut report = builtin_report(name, ctx.filter, cli_disallowed, &config.agent, model);
+            let decision = registered_decision(entry, ctx, policy, false);
             if !matches!(decision.reason, CEILING_DISABLED | LEGACY_LOADING) {
                 report.reason = Some(decision.reason);
             }
@@ -1503,19 +1500,22 @@ fn inspection_vars(
     profiles: &PromptProfileCatalog,
     config: &Config,
     model: &Model,
+    limits: &EffectiveLimits,
 ) -> Vars {
     let thinking = config
         .always_thinking
         .clone()
         .map(ThinkingConfig::from)
         .unwrap_or_default();
-    let bindings = profiles.bind_for_tasks(
-        model,
-        model,
-        &thinking,
-        &config.provider.model_policy,
-        Timeouts::default(),
-    );
+    let bindings = profiles
+        .bind_for_tasks(
+            model,
+            model,
+            &thinking,
+            &config.provider.model_policy,
+            Timeouts::default(),
+        )
+        .within(limits);
     vars.set(
         "{task_system_prompt_profiles}",
         bindings.task_tool_summary("Caudra's built-in task prompt"),
@@ -1536,11 +1536,12 @@ fn inspection_tool_state(definitions: &ToolDefinitions, name: &str) -> ToolState
 
 fn inspection_mcp(
     cwd: &Path,
+    space: &SpaceContext,
     config: &AgentConfig,
     policy: Arc<ProfileToolPolicy>,
     mode: &AgentMode,
 ) -> Option<McpSession> {
-    let (handle, errors) = smol::block_on(caudra_agent::mcp::start_connected(cwd));
+    let (handle, errors) = smol::block_on(caudra_agent::mcp::start_connected(cwd, space));
     if !errors.is_empty() {
         eprintln!("warning: {errors}");
     }
@@ -1550,7 +1551,7 @@ fn inspection_mcp(
         mode
     });
     handle.map(|handle| {
-        McpSession::new(handle)
+        McpSession::new(handle, space)
             .with_config_tools(config)
             .with_profile_policy(policy, ceiling)
     })
@@ -1594,7 +1595,10 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
 
     let reg = ToolRegistry::global_arc();
     let host = super::cli_plugin_host(cli, Arc::clone(reg))?;
-    let config = super::load_config(&host, cli, &cwd)?;
+    let mut config = super::load_config(&host, cli, &cwd)?;
+    let space = working_space(cli, &storage, None, &cwd)?;
+    let shown = space.shown();
+    config.provider.model_policy = config.provider.model_policy.within(&space);
     for warning in runtime
         .host()
         .websearch()
@@ -1615,11 +1619,11 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
     caudra_providers::provider::adjust_model(&mut model, Timeouts::default())?;
     let profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
     let profile = profiles
-        .resolve(
-            cli.system_prompt_profile
-                .as_deref()
-                .or(config.agent.system_prompt_profile.as_deref()),
-        )
+        .resolve(Some(profiles.starting(
+            cli.system_prompt_profile.as_deref(),
+            config.agent.system_prompt_profile.as_deref(),
+            shown.limits(),
+        )))
         .context("resolve system prompt profile")?;
     let policy = Arc::new(
         profile
@@ -1633,16 +1637,28 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         filter: &filter,
         audience: ToolAudience::MAIN,
         permissions: None,
-        space: None,
+        space: Some(&shown),
     };
-    let vars = inspection_vars(template::env_vars(), &profiles, &config, &model);
+    let vars = inspection_vars(
+        template::env_vars(),
+        &profiles,
+        &config,
+        &model,
+        shown.limits(),
+    );
     let definitions =
         inspection_definitions(reg, &vars, &ctx, &config.agent, &model, &policy, false)?;
     if schemas {
         println!("{}", serde_json::to_string_pretty(&definitions.declared)?);
         return Ok(());
     }
-    let mcp = inspection_mcp(&cwd, &config.agent, Arc::clone(&policy), &AgentMode::Build);
+    let mcp = inspection_mcp(
+        &cwd,
+        &space,
+        &config.agent,
+        Arc::clone(&policy),
+        &AgentMode::Build,
+    );
 
     let plugin_tools = host.tool_names();
     let cli_disallowed = cli
@@ -1652,7 +1668,7 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         .collect::<Result<Vec<_>>>()?;
     let mut builtin = builtin_rows(
         reg,
-        &filter,
+        &ctx,
         &config,
         &cli_disallowed,
         &model,
@@ -1703,6 +1719,7 @@ pub fn skills(cli: &Cli, name: Option<&str>, names: bool, json: bool, dirs: bool
             model_policy: Arc::new(config.provider.model_policy.clone()),
             task_model_choice: config.agent.task_model_choice,
             root: cwd,
+            space: None,
         };
         match skill::load(reg, name, &serve) {
             Ok(body) => println!("{body}"),
@@ -1811,10 +1828,13 @@ pub fn prompt(
     let runtime =
         super::workcell_runtime::WorkcellRuntime::initialize(&cwd, ToolRegistry::global())?;
 
-    let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();
     let host = super::cli_plugin_host(cli, Arc::clone(reg))?;
-    let config = super::load_config(&host, cli, &cwd)?;
+    let mut config = super::load_config(&host, cli, &cwd)?;
+    let space = working_space(cli, &storage, None, &cwd)?;
+    let shown = space.shown();
+    config.provider.model_policy = config.provider.model_policy.within(&space);
+    let vars = template::env_vars().within(shown.space());
     runtime.host().websearch().apply(&config.websearch);
     super::configure_native_tools(&config);
     super::install_native_permission_rules(&host.plugin_rules(), &cwd);
@@ -1822,12 +1842,13 @@ pub fn prompt(
     let cwd_str = cwd.to_string_lossy();
     let instructions = load_instruction_text(&cwd_str);
     let prompt_profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
-    let profile_name = cli
-        .system_prompt_profile
-        .as_deref()
-        .or(config.agent.system_prompt_profile.as_deref());
+    let profile_name = prompt_profiles.starting(
+        cli.system_prompt_profile.as_deref(),
+        config.agent.system_prompt_profile.as_deref(),
+        shown.limits(),
+    );
     let system_prompt_profile = prompt_profiles
-        .resolve(profile_name)
+        .resolve(Some(profile_name))
         .context("resolve system prompt profile")?;
     let mut model = crate::setup::resolve_model(
         cli.model.as_deref(),
@@ -1852,12 +1873,12 @@ pub fn prompt(
         PromptVariant::General => (ToolAudience::GENERAL_SUB, AgentMode::Build),
     };
     let filter = ToolFilter::from_config(&config.agent, &model, &[]).for_mode(&mode);
-    let vars = inspection_vars(vars, &prompt_profiles, &config, &model);
+    let vars = inspection_vars(vars, &prompt_profiles, &config, &model, shown.limits());
     let ctx = DescriptionContext {
         filter: &filter,
         audience,
         permissions: None,
-        space: None,
+        space: Some(&shown),
     };
     let definitions = inspection_definitions(
         reg,
@@ -2378,30 +2399,23 @@ Title     default       provider/title\n"
             "default": "disabled", "overrides": {INSPECTION_TODO: exposure}
         }))
         .unwrap();
+        let ctx = DescriptionContext {
+            filter: &filter,
+            audience: ToolAudience::MAIN,
+            permissions: None,
+            space: None,
+        };
         let definitions = inspection_definitions(
             &registry,
             &Vars::new(),
-            &DescriptionContext {
-                filter: &filter,
-                audience: ToolAudience::MAIN,
-                permissions: None,
-                space: None,
-            },
+            &ctx,
             &config.agent,
             &model,
             &policy,
             false,
         )
         .unwrap();
-        let rows = builtin_rows(
-            &registry,
-            &filter,
-            &config,
-            &[],
-            &model,
-            &definitions,
-            &policy,
-        );
+        let rows = builtin_rows(&registry, &ctx, &config, &[], &model, &definitions, &policy);
         let row = rows.iter().find(|row| row.name == INSPECTION_TODO).unwrap();
         assert_eq!(row.state, expected);
         assert_eq!(
@@ -2437,30 +2451,23 @@ Title     default       provider/title\n"
             "default": "disabled", "overrides": {PLAN_TOOL_NAME: exposure}
         }))
         .unwrap();
+        let ctx = DescriptionContext {
+            filter: &filter,
+            audience: ToolAudience::MAIN,
+            permissions: None,
+            space: None,
+        };
         let definitions = inspection_definitions(
             &registry,
             &Vars::new(),
-            &DescriptionContext {
-                filter: &filter,
-                audience: ToolAudience::MAIN,
-                permissions: None,
-                space: None,
-            },
+            &ctx,
             &config.agent,
             &model,
             &policy,
             false,
         )
         .unwrap();
-        let rows = builtin_rows(
-            &registry,
-            &filter,
-            &config,
-            &[],
-            &model,
-            &definitions,
-            &policy,
-        );
+        let rows = builtin_rows(&registry, &ctx, &config, &[], &model, &definitions, &policy);
         let plan = rows.iter().find(|row| row.name == PLAN_TOOL_NAME).unwrap();
         assert_eq!(plan.state, ToolState::Off);
         assert_eq!(plan.note, Some(PLAN_REQUIRED));
@@ -2589,30 +2596,23 @@ Title     default       provider/title\n"
         let model = Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap();
         let filter = ToolFilter::from_config(&config.agent, &model, &[]);
         let policy = ProfileToolPolicy::default();
+        let ctx = DescriptionContext {
+            filter: &filter,
+            audience: ToolAudience::MAIN,
+            permissions: None,
+            space: None,
+        };
         let definitions = inspection_definitions(
             &registry,
             &Vars::new(),
-            &DescriptionContext {
-                filter: &filter,
-                audience: ToolAudience::MAIN,
-                permissions: None,
-                space: None,
-            },
+            &ctx,
             &config.agent,
             &model,
             &policy,
             false,
         )
         .unwrap();
-        let rows = builtin_rows(
-            &registry,
-            &filter,
-            &config,
-            &[],
-            &model,
-            &definitions,
-            &policy,
-        );
+        let rows = builtin_rows(&registry, &ctx, &config, &[], &model, &definitions, &policy);
         let row = rows.iter().find(|row| row.name == GRAPH_TOOL_NAME).unwrap();
 
         assert_eq!(

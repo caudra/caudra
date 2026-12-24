@@ -444,6 +444,7 @@ impl SessionState {
     fn catalog(&self) -> CommandCatalog {
         CommandCatalog::of(
             &self.runtime.registry,
+            self.space.shown().limits(),
             self.mcp.current().as_ref(),
             Arc::clone(&self.runtime.custom_commands),
         )
@@ -517,6 +518,7 @@ impl SessionState {
                     model_policy: Arc::clone(&self.model_policy),
                     task_model_choice: self.runtime.config.task_model_choice,
                     root: self.cwd.clone(),
+                    space: Some(self.space.clone()),
                 };
                 let body = skill::load(&self.runtime.registry, name, &serve)
                     .map_err(|error| invalid_params(&error))?;

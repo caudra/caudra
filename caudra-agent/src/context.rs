@@ -620,8 +620,8 @@ impl ContextInventory {
             description: None,
             source: ContextProfileSource::Builtin,
             active: active_profile == Some(BUILTIN_PROFILE_NAME),
-            available_for_tasks: true,
-            task_unavailable_reason: None,
+            available_for_tasks: !disabled.contains_key(BUILTIN_PROFILE_NAME),
+            task_unavailable_reason: disabled.get(BUILTIN_PROFILE_NAME).cloned(),
         }];
         profile_entries.extend(profiles.profiles().map(|profile| ContextProfile {
             name: profile.name().to_owned(),
@@ -632,7 +632,11 @@ impl ContextInventory {
             task_unavailable_reason: disabled.get(profile.name()).cloned(),
         }));
 
-        let skills = skill::inventory(registry)
+        let offered = match builtins {
+            Some(builtins) => skill::allowed(registry, builtins.space.shown().limits()),
+            None => skill::inventory(registry),
+        };
+        let skills = offered
             .into_iter()
             .map(|entry| ContextSkill {
                 name: entry.name,

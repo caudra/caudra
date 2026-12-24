@@ -13,6 +13,7 @@ use caudra_agent::session::cd::{CD_DESCRIPTION, CD_HINT};
 use caudra_agent::session::control::CONTINUE_DESCRIPTION;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill::{self, SkillInventoryEntry};
+use caudra_config::limits::EffectiveLimits;
 use serde_json::json;
 
 use crate::translate::META_NAMESPACE;
@@ -114,11 +115,12 @@ impl Command<'_> {
 impl CommandCatalog {
     pub(crate) fn of(
         registry: &ToolRegistry,
+        limits: &EffectiveLimits,
         mcp: Option<&McpHandle>,
         custom: Arc<[CustomCommand]>,
     ) -> Self {
         Self {
-            skills: skill::inventory(registry),
+            skills: skill::allowed(registry, limits),
             prompts: mcp
                 .map(|mcp| mcp.reader().load().prompts.clone())
                 .unwrap_or_default(),

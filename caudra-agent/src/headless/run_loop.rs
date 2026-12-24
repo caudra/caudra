@@ -394,7 +394,7 @@ pub(super) async fn spawn_prepared_session(
 
     let code = CodeSession::new(history.as_slice()).with_seen(store.seen.clone());
     let mcp = params.mcp_handle.clone().map(|h| {
-        McpSession::new(h)
+        McpSession::new(h, &params.space)
             .with_config_tools(&params.config)
             .with_elicitors(params.mcp_elicitors.clone())
             .with_actor_policy(Arc::new(
@@ -3825,6 +3825,7 @@ mod tests {
     use caudra_browser::hold::{HandBack, HandBackState};
     #[cfg(unix)]
     use caudra_config::MessagingConfig;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         CODE_TOOL_NAME, Effect, HooksConfig, PermissionRule, ResumeInterrupted, ToolKey,
     };
@@ -4277,7 +4278,11 @@ mod tests {
         let control: &dyn SessionControl = &handle;
         assert!(control.capabilities().supports(&UnsupportedControl::Mcp));
         assert!(mcp_command(control, enable(MCP_SERVER)).is_ok());
-        let mcp = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+        let mcp = start_with_config(
+            server_config(Path::new(MCP_SERVER)),
+            &SpaceContext::detached(),
+        )
+        .unwrap();
         handle.mcp.replace(Some(mcp.clone()));
 
         assert!(mcp_command(control, enable(MCP_SERVER)).is_ok());
@@ -4294,7 +4299,11 @@ mod tests {
     #[test]
     fn two_controllers_toggling_one_mcp_server_both_reach_it() {
         let (_temp, handle, _cancel) = control_handle();
-        let mcp = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+        let mcp = start_with_config(
+            server_config(Path::new(MCP_SERVER)),
+            &SpaceContext::detached(),
+        )
+        .unwrap();
         handle.mcp.replace(Some(mcp.clone()));
         let before = mcp.reader().load().generation;
         let start = ThreadBarrier::new(2);
@@ -4335,8 +4344,16 @@ mod tests {
             prompt_profiles: Arc::default(),
             mcp: Some(mcp.clone()),
         };
-        let first = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
-        let later = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+        let first = start_with_config(
+            server_config(Path::new(MCP_SERVER)),
+            &SpaceContext::detached(),
+        )
+        .unwrap();
+        let later = start_with_config(
+            server_config(Path::new(MCP_SERVER)),
+            &SpaceContext::detached(),
+        )
+        .unwrap();
         hand_settings(&handle, SettingsPath::Request, settings(&first));
         hand_settings(&handle, SettingsPath::Request, settings(&later));
 
@@ -4364,7 +4381,11 @@ mod tests {
             let other = session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();
             let handle = session.spawn().await;
-            let mcp = start_with_config(server_config(Path::new(MCP_SERVER))).unwrap();
+            let mcp = start_with_config(
+                server_config(Path::new(MCP_SERVER)),
+                &SpaceContext::detached(),
+            )
+            .unwrap();
 
             hand_over(
                 &handle,
@@ -8428,7 +8449,9 @@ mod tests {
             let session = TestSession {
                 mcp_start: Some(Arc::new(move |cwd: PathBuf| {
                     started_tx.send(cwd.clone()).unwrap();
-                    Box::pin(async move { start_with_config(server_config(&cwd)) })
+                    Box::pin(async move {
+                        start_with_config(server_config(&cwd), &SpaceContext::detached())
+                    })
                 })),
                 ..TestSession::new(false)
             };

@@ -24,6 +24,7 @@ use caudra_agent::tools::ToolContext;
 use caudra_agent::tools::test_support::stub_ctx_asking;
 use caudra_agent::{AgentEvent, AgentMode, Envelope, EventSender};
 use caudra_config::PermissionsConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_proxy::client;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -123,9 +124,10 @@ impl Servers {
                 .collect(),
             ..McpConfig::default()
         };
-        let handle = start_with_config(config).expect("servers are configured");
+        let space = SpaceContext::detached();
+        let handle = start_with_config(config, &space).expect("servers are configured");
         smol::block_on(handle.ready());
-        let session = McpSession::new(handle);
+        let session = McpSession::new(handle, &space);
         for server in session.servers() {
             assert_eq!(
                 server.state,

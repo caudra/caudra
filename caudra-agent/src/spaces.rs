@@ -77,6 +77,19 @@ pub fn enter(
     Ok(SpaceContext::enter(state, session, space)?)
 }
 
+/// Enters the space a session that exists works in: the one it is stored under,
+/// else the one whoever holds it opened it in, which is `held`, else its
+/// folder's. Blocks as [`enter`] does.
+pub fn reenter(
+    state: &StateDir,
+    session: SessionId,
+    held: Option<SpaceId>,
+    cwd: &Path,
+) -> Result<SpaceContext, EnterError> {
+    let space = of_session(state, session, held)?;
+    enter(state, Some(session), space, cwd)
+}
+
 /// The space `session` is stored under now, else the one it was `given`, for
 /// a copy that is to work where its source does.
 pub fn of_session(

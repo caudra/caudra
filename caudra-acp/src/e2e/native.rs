@@ -25,6 +25,7 @@ use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
 use caudra_config::InboundPolicy;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+use caudra_config::spaces::SpaceContext;
 use caudra_link::Channel;
 use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
@@ -558,7 +559,7 @@ fn a_tab_session_runs_on_shared_mcp_servers_it_never_stops() {
         let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let mcp = start_with_config(shared_servers()).unwrap();
+        let mcp = start_with_config(shared_servers(), &SpaceContext::detached()).unwrap();
         let hold = Arc::new(());
         let held = Arc::downgrade(&hold);
         let elsewhere: SharedMcpStart = Arc::new(|_: PathBuf| {

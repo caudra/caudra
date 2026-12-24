@@ -2024,7 +2024,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
         )
     };
     let mcp = params.mcp_handle.clone().map(|h| {
-        McpSession::new(h)
+        McpSession::new(h, &params.space)
             .with_config_tools(&params.config)
             .with_actor_policy(Arc::clone(&profile_tool_policy))
     });

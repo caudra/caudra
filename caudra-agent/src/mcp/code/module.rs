@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::future;
 
 use caudra_config::ToolKey;
+use caudra_config::limits::LimitPart;
 use serde_json::{Map, Value, json};
 
 use super::catalog::unavailable;
@@ -291,6 +292,7 @@ impl McpModule {
         let requested = required_text(&arguments, READ_RESOURCE_CALL, SERVER_PARAM)?;
         let uri = required_text(&arguments, READ_RESOURCE_CALL, URI_PARAM)?;
         let server = self.server_named(&requested)?;
+        ctx.space.check(LimitPart::McpServer, &server)?;
         let input = json!({ URI_PARAM: uri });
         let row = CodeCall {
             server: server.clone(),

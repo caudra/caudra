@@ -22,7 +22,7 @@ use caudra_agent::hooks::clock::SystemClock;
 use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
 use caudra_agent::prompt::ResolvedSlots;
-use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
+use caudra_agent::prompt::profile::SystemPromptProfile;
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{ForkInto, ForkPlace, ModeModel, SessionCommand};
 use caudra_agent::session::restore_guard::{RestoreGuard, SiblingHold};
@@ -1459,11 +1459,16 @@ impl Starter<'_> {
         reached(self.ctx, &launch.session, StartStep::Launching);
         let params = &self.ctx.params;
         let runtime = launch.runtime;
-        let profile = resolve_prompt_profile(params, &runtime, launch.stored_profile.as_deref())?;
+        let profile = resolve_prompt_profile(
+            params,
+            &runtime,
+            launch.stored_profile.as_deref(),
+            &launch.space,
+        )?;
         let shared = self.ctx.tab.as_ref().and_then(|tab| tab.mcp.clone());
         // A tab that hands over its MCP servers settled their trust itself.
         if shared.is_none() {
-            preflight_mcp(&launch.cwd, &launch.mcp_servers).await?;
+            preflight_mcp(&launch.cwd, &launch.mcp_servers, &launch.space).await?;
         }
         let cwd = launch.cwd.clone();
         let pending = PendingState::default();
@@ -1504,7 +1509,7 @@ impl Starter<'_> {
             prepared
         });
         let shares_mcp = shared.is_some();
-        let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, shared).await?;
+        let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, &space, shared).await?;
         let mcp = handle.mcp.clone();
         let show_decisions = structured::ui_config(&cwd).show_decisions;
         let mut state = SessionState {
@@ -1664,6 +1669,7 @@ async fn spawn_agent(
     mut prepared: PreparedInteractive,
     cwd: &Path,
     mcp_servers: Vec<McpServer>,
+    space: &SpaceContext,
     shared: Option<TabMcp>,
 ) -> Result<InteractiveHandle, AcpError> {
     match shared {
@@ -1686,13 +1692,14 @@ async fn spawn_agent(
             );
         }
         None => {
-            let mcp = start_mcp(cwd, &mcp_servers).await;
+            let mcp = start_mcp(cwd, &mcp_servers, space).await;
             let mcp_servers = Arc::new(mcp_servers);
+            let space = space.clone();
             prepared.set_mcp(
                 mcp,
                 Arc::new(move |cwd| {
-                    let mcp_servers = Arc::clone(&mcp_servers);
-                    Box::pin(async move { start_mcp(&cwd, &mcp_servers).await })
+                    let (mcp_servers, space) = (Arc::clone(&mcp_servers), space.clone());
+                    Box::pin(async move { start_mcp(&cwd, &mcp_servers, &space).await })
                 }),
             );
         }
@@ -1851,20 +1858,22 @@ fn resolve_prompt_profile(
     params: &AcpParams,
     runtime: &AcpRuntime,
     stored_name: Option<&str>,
+    space: &SpaceContext,
 ) -> Result<(String, Option<Arc<SystemPromptProfile>>), AcpError> {
-    let requested_name = params
+    let chosen = params
         .system_prompt_profile_override
         .as_deref()
-        .or(stored_name)
-        .or(runtime.config.system_prompt_profile.as_deref());
+        .or(stored_name);
+    let name = runtime.prompt_profiles.starting(
+        chosen,
+        runtime.config.system_prompt_profile.as_deref(),
+        space.shown().limits(),
+    );
     let profile = runtime
         .prompt_profiles
-        .resolve(requested_name)
+        .resolve(Some(name))
         .map_err(|e| internal(&e))?;
-    Ok((
-        requested_name.unwrap_or(BUILTIN_PROFILE_NAME).to_owned(),
-        profile,
-    ))
+    Ok((name.to_owned(), profile))
 }
 
 /// The space a new session works in, `asked` for or its folder's.
@@ -1877,16 +1886,14 @@ pub(crate) fn entered(
     spaces::enter(storage, Some(session), asked, cwd).map_err(|error| invalid_params(&error))
 }
 
-/// The space a session that exists works in: the one it is stored under, else
-/// the one whoever holds it opened it in, which is `held`, else its folder's.
+/// [`spaces::reenter`] for a request.
 fn reentered(
     storage: &StateDir,
     session: CaudraSessionId,
     held: Option<SpaceId>,
     cwd: &Path,
 ) -> Result<SpaceContext, AcpError> {
-    let space = spaces::of_session(storage, session, held).map_err(|error| internal(&error))?;
-    entered(storage, session, space, cwd)
+    spaces::reenter(storage, session, held, cwd).map_err(|error| invalid_params(&error))
 }
 
 /// `_meta.caudra.space` on a `session/new`, the space its client chose, if it chose one.

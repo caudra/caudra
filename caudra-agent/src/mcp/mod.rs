@@ -49,6 +49,8 @@ use std::time::Duration;
 use crate::tools::{ToolContext, ToolFilter};
 use crate::{AgentError, McpPromptRef, Message};
 use arc_swap::{ArcSwap, Guard};
+use caudra_config::limits::{LimitPart, MCP_TOOL_PREFIX};
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{
     AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
     proxy_route,
@@ -89,7 +91,7 @@ use self::stdio::StdioTransport;
 use self::transport::McpTransport;
 use crate::permissions::{PermissionManager, PermissionSubject, canonical_json_sha256};
 use crate::tools::profile_policy::{
-    CEILING_DISABLED, MODE_DISABLED, PROFILE_DISABLED, PROFILE_LOADING,
+    CEILING_DISABLED, MODE_DISABLED, PROFILE_DISABLED, PROFILE_LOADING, SPACE_BLOCKED,
 };
 use crate::tools::report::{REASON_CONFIG, REASON_NOT_ALLOWED};
 
@@ -515,11 +517,35 @@ fn apply_relisted(inner: &mut McpManagerInner, relisted: Relisted) -> bool {
 struct McpManagerInner {
     entries: Vec<ServerEntry>,
     state_dir: Option<StateDir>,
+    /// Decides which servers may start.
+    space: SpaceContext,
     generation: u64,
     /// Where [`McpCommand::Reread`] reads the files from: the project the
     /// servers started for, and the global config directory.
     project_root: Option<PathBuf>,
     global_dir: Option<PathBuf>,
+}
+
+impl McpManagerInner {
+    /// Holds the servers to `space`, so none it blocks starts.
+    fn within(mut self, space: &SpaceContext) -> Self {
+        for entry in &mut self.entries {
+            if entry.status != McpServerStatus::Disabled
+                && let Some(reason) = blocked_server(space, &entry.name)
+            {
+                entry.status = McpServerStatus::Failed(reason);
+            }
+        }
+        self.space = space.clone();
+        self
+    }
+}
+
+/// Why the limits of `space` keep `server` from starting, if they do.
+fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
+    let space = space.shown();
+    let refused = space.limits().check(LimitPart::McpServer, server);
+    refused.err().map(|blocked| blocked.to_string())
 }
 
 #[derive(Default)]
@@ -706,7 +732,7 @@ impl McpPromptInfo {
 
 /// What `prompt` expands to: the messages its turn carries ahead of its own.
 pub async fn prompt_preamble(
-    mcp: Option<&McpHandle>,
+    mcp: Option<&McpSession>,
     prompt: &McpPromptRef,
     vision: bool,
 ) -> Result<Vec<Message>, AgentError> {
@@ -957,6 +983,8 @@ pub struct McpHandle {
 #[derive(Clone)]
 pub struct McpSession {
     handle: McpHandle,
+    /// Decides which servers and tools this agent reaches now.
+    space: SpaceContext,
     /// The MCP-qualified entries of config's `disabled_tools`. Held here rather
     /// than in `ToolFilter` because MCP tools never pass through the registry.
     disabled: Arc<[String]>,
@@ -982,9 +1010,10 @@ impl std::ops::Deref for McpSession {
 }
 
 impl McpSession {
-    pub fn new(handle: McpHandle) -> Self {
+    pub fn new(handle: McpHandle, space: &SpaceContext) -> Self {
         Self {
             handle,
+            space: space.clone(),
             disabled: Arc::from([]),
             allowed: None,
             profile: Arc::default(),
@@ -1092,14 +1121,42 @@ impl McpSession {
         self
     }
 
+    /// [`McpHandle::read_resource`] on a server the agent's space allows.
+    pub async fn read_resource(
+        &self,
+        server: &str,
+        uri: &str,
+        scope: &CallScope,
+    ) -> Result<Vec<ResourceContents>, McpError> {
+        self.space.check(LimitPart::McpServer, server)?;
+        self.handle.read_resource(server, uri, scope).await
+    }
+
+    /// [`McpHandle::get_prompt`] on a server the agent's space allows.
+    pub async fn get_prompt(
+        &self,
+        qualified_name: &str,
+        arguments: &HashMap<String, String>,
+        scope: &CallScope,
+    ) -> Result<Vec<protocol::PromptMessage>, McpError> {
+        if let Some((server, _)) = qualified_name.split_once(SEPARATOR) {
+            self.space.check(LimitPart::McpServer, server)?;
+        }
+        self.handle
+            .get_prompt(qualified_name, arguments, scope)
+            .await
+    }
+
     /// Every enabled server and the tools this agent may call on it, as code mode presents
-    /// them, in configuration order.
+    /// them, in configuration order. What the agent's space blocks is left out.
     pub fn servers(&self) -> Vec<ServerView> {
         let index = self.handle.index.load();
         let snapshot = self.handle.snapshot.load();
+        let space = self.space.shown();
         snapshot
             .infos
             .iter()
+            .filter(|info| space.limits().allows(LimitPart::McpServer, &info.name))
             .filter_map(|info| {
                 let state = match &info.status {
                     McpServerStatus::Disabled => return None,
@@ -1125,8 +1182,10 @@ impl McpSession {
                         .descriptors
                         .iter()
                         .filter(|descriptor| {
+                            let name = &descriptor.qualified_name;
                             descriptor.server == info.name
-                                && !self.is_disabled(&descriptor.qualified_name)
+                                && allowed_in(&space, name)
+                                && !self.is_disabled(name)
                         })
                         .map(|descriptor| descriptor.view.clone())
                         .collect(),
@@ -1141,13 +1200,17 @@ impl McpSession {
     /// Every published MCP tool and how it reaches this agent.
     pub fn tool_inventory(&self) -> Vec<McpToolStatus> {
         let index = self.handle.index.load();
+        let space = self.space.shown();
         index
             .descriptors
             .iter()
             .map(|descriptor| {
                 let name = &descriptor.qualified_name;
-                let disabled = self.is_disabled(name);
-                let reason = if disabled {
+                let blocked = !allowed_in(&space, name);
+                let disabled = blocked || self.is_disabled(name);
+                let reason = if blocked {
+                    Some(SPACE_BLOCKED)
+                } else if disabled {
                     Some(if matches_any(&self.disabled, name) {
                         REASON_CONFIG
                     } else if self.outside_allowed(name) {
@@ -1174,6 +1237,12 @@ impl McpSession {
             })
             .collect()
     }
+}
+
+/// Whether the limits of `space` allow the tool `qualified_name` and its server.
+fn allowed_in(space: &SpaceView, qualified_name: &str) -> bool {
+    let tool = format!("{MCP_TOOL_PREFIX}{qualified_name}");
+    space.limits().allows(LimitPart::Tool, &tool)
 }
 
 /// A read-only ceiling keeps only tools a recognised server annotated
@@ -1413,18 +1482,22 @@ impl McpHandle {
     }
 }
 
-/// Returns as soon as the config is read, so nothing with a screen waits on a
-/// slow `initialize`. Await `McpHandle::ready` before touching the tool index.
-pub async fn start(cwd: &Path) -> (Option<McpHandle>, McpConfigErrors) {
+/// Starts the servers `space` allows. Returns as soon as the config is read, so
+/// nothing with a screen waits on a slow `initialize`. Await `McpHandle::ready`
+/// before touching the tool index.
+pub async fn start(cwd: &Path, space: &SpaceContext) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_config(&cwd)).await;
-    (start_with_config(config), config_errors)
+    (start_with_config(config, space), config_errors)
 }
 
 /// `start` for callers with no frame to protect, who want the tools up front.
-pub async fn start_connected(cwd: &Path) -> (Option<McpHandle>, McpConfigErrors) {
-    let (handle, config_errors) = start(cwd).await;
+pub async fn start_connected(
+    cwd: &Path,
+    space: &SpaceContext,
+) -> (Option<McpHandle>, McpConfigErrors) {
+    let (handle, config_errors) = start(cwd, space).await;
     if let Some(handle) = &handle {
         handle.ready().await;
     }
@@ -1438,21 +1511,26 @@ pub async fn start_connected(cwd: &Path) -> (Option<McpHandle>, McpConfigErrors)
 pub async fn start_with_extra(
     cwd: &Path,
     extra: Vec<(String, RawTransport)>,
+    space: &SpaceContext,
 ) -> (McpHandle, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) = smol::unblock(move || load_config(&owned_cwd)).await;
     merge_runtime_servers(&mut config, extra);
-    (start_rereadable(config), config_errors)
+    (
+        start_manager(config, StateDir::resolve().ok(), space),
+        config_errors,
+    )
 }
 
 pub async fn pending_startup_trust(
     cwd: &Path,
     extra: Vec<(String, RawTransport)>,
+    space: &SpaceContext,
 ) -> (Vec<String>, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) = smol::unblock(move || load_config(&owned_cwd)).await;
     merge_runtime_servers(&mut config, extra);
-    let inner = parse_entries(config, StateDir::resolve().ok());
+    let inner = parse_entries(config, StateDir::resolve().ok()).within(space);
     let pending = inner
         .entries
         .into_iter()
@@ -1479,33 +1557,26 @@ fn merge_runtime_servers(config: &mut McpConfig, extra: Vec<(String, RawTranspor
     }
 }
 
-pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
-    start_with_config_and_state(config, StateDir::resolve().ok())
-}
-
-/// [`start_with_config`] that starts the manager even with no servers.
-pub fn start_rereadable(config: McpConfig) -> McpHandle {
-    start_manager(config, StateDir::resolve().ok())
-}
-
-/// [`start_rereadable`] on `state_dir` rather than the one this process resolves.
-pub fn start_in(config: McpConfig, state_dir: StateDir) -> McpHandle {
-    start_manager(config, Some(state_dir))
-}
-
-fn start_with_config_and_state(
-    config: McpConfig,
-    state_dir: Option<StateDir>,
-) -> Option<McpHandle> {
+pub fn start_with_config(config: McpConfig, space: &SpaceContext) -> Option<McpHandle> {
     if config.is_empty() {
         tracing::info!("no MCP servers configured, skipping");
         return None;
     }
-    Some(start_manager(config, state_dir))
+    Some(start_manager(config, StateDir::resolve().ok(), space))
 }
 
-fn start_manager(config: McpConfig, state_dir: Option<StateDir>) -> McpHandle {
-    let inner = parse_entries(config, state_dir);
+/// Starts the servers someone picked for one use, which no space limits, on
+/// `state_dir` rather than the one this process resolves.
+pub fn start_in(config: McpConfig, state_dir: StateDir) -> McpHandle {
+    start_manager(config, Some(state_dir), &SpaceContext::detached())
+}
+
+fn start_manager(
+    config: McpConfig,
+    state_dir: Option<StateDir>,
+    space: &SpaceContext,
+) -> McpHandle {
+    let inner = parse_entries(config, state_dir).within(space);
 
     let snapshot = Arc::<Published>::default();
     let index: Arc<ArcSwap<ToolIndex>> = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
@@ -1964,8 +2035,12 @@ async fn reconcile(
     kept: fn(McpConfigSource) -> bool,
 ) {
     let epoch = inner.generation + 1;
-    let state_dir = inner.state_dir.clone();
-    let fresh = smol::unblock(move || parse_entries(config, state_dir).entries).await;
+    let (state_dir, space) = (inner.state_dir.clone(), inner.space.clone());
+    let fresh = smol::unblock(move || {
+        let fresh = parse_entries(config, state_dir).within(&space);
+        fresh.entries
+    })
+    .await;
     let mut current: HashMap<String, ServerEntry> = inner
         .entries
         .drain(..)
@@ -2081,6 +2156,13 @@ async fn refresh_server(inner: &mut McpManagerInner, server_name: &str) -> Resul
     let Some(idx) = inner.entries.iter().position(|e| e.name == server_name) else {
         return Err(McpError::Config(format!("unknown server '{server_name}'")));
     };
+
+    if let Some(reason) = blocked_server(&inner.space, server_name) {
+        let entry = &mut inner.entries[idx];
+        entry.clear_connection().await;
+        entry.status = McpServerStatus::Failed(reason.clone());
+        return Err(McpError::Config(reason));
+    }
 
     if !entry_has_startup_trust(&inner.entries[idx], inner.state_dir.as_ref()) {
         let entry = &mut inner.entries[idx];
@@ -2399,6 +2481,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
     McpManagerInner {
         entries,
         state_dir,
+        space: SpaceContext::detached(),
         generation: 0,
         project_root,
         global_dir: global_config_dir(),
@@ -2808,14 +2891,8 @@ fn stub_session_from(
     resources: Option<(ResourceLists, Value)>,
     prompts: Vec<McpPromptDef>,
 ) -> McpSession {
-    McpSession::new(stub_handle_from(
-        STUB_SERVER,
-        discovery,
-        tools,
-        result,
-        resources,
-        prompts,
-    ))
+    let handle = stub_handle_from(STUB_SERVER, discovery, tools, result, resources, prompts);
+    McpSession::new(handle, &SpaceContext::detached())
 }
 
 #[cfg(debug_assertions)]
@@ -2862,6 +2939,7 @@ fn stub_handle_from(
     let inner = McpManagerInner {
         entries: vec![entry],
         state_dir: None,
+        space: SpaceContext::detached(),
         generation: 0,
         project_root: None,
         global_dir: None,
@@ -3061,6 +3139,7 @@ mod tests {
     const PLAIN_URL: &str = "http://8.8.8.8/mcp";
     const URL_MARK: &str = "first-mark";
     const OTHER_URL_MARK: &str = "second-mark";
+    const LIMITED: &str = "scout";
 
     fn stdio_raw(cmd: &[&str]) -> RawServerConfig {
         RawServerConfig {
@@ -3237,12 +3316,13 @@ mod tests {
         let inner = McpManagerInner {
             entries,
             state_dir: None,
+            space: SpaceContext::detached(),
             generation: 0,
             project_root: None,
             global_dir: None,
         };
         let handle = published(&inner);
-        (inner, McpSession::new(handle))
+        (inner, McpSession::new(handle, &SpaceContext::detached()))
     }
 
     /// A handle over what `inner` publishes, so tests read the same index and
@@ -3469,7 +3549,7 @@ mod tests {
             let config =
                 make_project_config(&project, vec![("project", stdio_raw(&[MISSING_PROGRAM]))]);
             let state_dir = StateDir::from_path(tmp.path().join("state"));
-            let handle = start_with_config_and_state(config, Some(state_dir)).unwrap();
+            let handle = start_in(config, state_dir);
 
             handle.ready().await;
 
@@ -3602,6 +3682,72 @@ mod tests {
         assert_eq!(listed(&session.with_allowed_tools(&allowed)), expected);
     }
 
+    fn held_to(limits: Value) -> SpaceContext {
+        let limits = serde_json::from_value(limits).unwrap();
+        SpaceContext::detached()
+            .with_limits(LIMITED, limits)
+            .unwrap()
+    }
+
+    #[test_case(json!({"mcp_servers": {"except": ["srv"]}}), &["other.tool"] ; "a_blocked_server")]
+    #[test_case(json!({"mcp_servers": {"only": ["srv"]}}), &["srv.tool", "srv.added"] ; "the_only_server")]
+    #[test_case(json!({"tools": {"except": ["mcp:srv"]}}), &["other.tool"] ; "every_tool_of_a_server")]
+    #[test_case(json!({"tools": {"except": ["mcp:srv.tool"]}}), &["srv.added", "other.tool"] ; "one_tool")]
+    fn an_agent_sees_what_its_space_allows(limits: Value, expected: &[&str]) {
+        let mut server = fake_entry("srv", FakeTransport::new());
+        server
+            .tools
+            .push(tool_def("srv", ADDED_TOOL, "", json!({})));
+        let (_inner, mut session) =
+            setup(vec![server, fake_entry(OTHER_SERVER, FakeTransport::new())]);
+        session.space = held_to(limits);
+
+        assert_eq!(listed(&session), expected);
+        for tool in session.tool_inventory() {
+            let allowed = expected.contains(&tool.qualified_name.as_str());
+            assert_eq!(tool.disabled, !allowed);
+            assert_eq!(tool.reason, (!allowed).then_some(SPACE_BLOCKED));
+        }
+    }
+
+    #[test]
+    fn a_server_the_space_blocks_neither_starts_nor_asks_for_trust() {
+        smol::block_on(async {
+            let project = tempfile::tempdir().unwrap();
+            let config = make_project_config(
+                project.path(),
+                vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))],
+            );
+            let space = held_to(json!({"mcp_servers": {"except": [RELOAD_SERVER]}}));
+            let blocked = McpServerStatus::Failed(blocked_server(&space, RELOAD_SERVER).unwrap());
+
+            let mut inner = parse_entries(config, None).within(&space);
+            assert_eq!(inner.entries[0].status, blocked);
+            handle_trust(&mut inner, RELOAD_SERVER, false).await;
+            assert_eq!(inner.entries[0].status, blocked);
+            handle_reconnect(&mut inner, RELOAD_SERVER).await;
+            assert_eq!(inner.entries[0].status, blocked);
+            handle_toggle(&mut inner, RELOAD_SERVER, true).await;
+            assert_eq!(inner.entries[0].status, blocked);
+        });
+    }
+
+    #[test]
+    fn a_blocked_server_hands_out_no_resource_or_prompt() {
+        let mut session = resource_stub_session(ResourceLists::default(), json!({"contents": []}));
+        let scope = CallScope::none();
+        let read = |session: &McpSession| {
+            smol::block_on(session.read_resource(STUB_SERVER, RESOURCE_URI, &scope)).map(|_| ())
+        };
+        assert!(read(&session).is_ok());
+
+        session.space = held_to(json!({"mcp_servers": {"except": [STUB_SERVER]}}));
+        assert!(matches!(read(&session), Err(McpError::Limited(_))));
+        let prompt = format!("{STUB_SERVER}{SEPARATOR}{FAKE_TOOL}");
+        let prompt = smol::block_on(session.get_prompt(&prompt, &HashMap::new(), &scope));
+        assert!(matches!(prompt, Err(McpError::Limited(_))));
+    }
+
     fn tool_def(server: &str, raw: &str, description: &str, schema: Value) -> McpToolDef {
         McpToolDef {
             qualified_name: intern(format!("{server}{SEPARATOR}{raw}")),
@@ -3668,7 +3814,7 @@ mod tests {
     #[test]
     fn ready_settles_every_server_status() {
         smol::block_on(async {
-            assert!(start_with_config(McpConfig::default()).is_none());
+            assert!(start_with_config(McpConfig::default(), &SpaceContext::detached()).is_none());
 
             let mut disabled = stdio_raw(&["unused-disabled-cmd"]);
             disabled.enabled = false;
@@ -3680,7 +3826,7 @@ mod tests {
                 ("unparseable-srv", stdio_raw(&[])),
                 ("unspawnable-srv", stdio_raw(&[MISSING_PROGRAM])),
             ]);
-            let handle = start_with_config(config).unwrap();
+            let handle = start_with_config(config, &SpaceContext::detached()).unwrap();
             handle.ready().await;
 
             let infos = handle.reader().load().infos.clone();
@@ -3727,7 +3873,7 @@ mod tests {
         const BLOCKED: &str = "shutdown must not wait for an in-flight connect";
         smol::block_on(async {
             let config = make_config(vec![("slow-srv", stdio_raw(&["sleep", "60"]))]);
-            let handle = start_with_config(config).unwrap();
+            let handle = start_with_config(config, &SpaceContext::detached()).unwrap();
             let started = Instant::now();
             handle.shutdown().await;
             assert!(started.elapsed() < MCP_SHUTDOWN_TIMEOUT, "{BLOCKED}");
@@ -3819,6 +3965,7 @@ mod tests {
                     fake_entry("b", Arc::clone(&t2) as _),
                 ],
                 state_dir: None,
+                space: SpaceContext::detached(),
                 generation: 0,
                 project_root: None,
                 global_dir: None,

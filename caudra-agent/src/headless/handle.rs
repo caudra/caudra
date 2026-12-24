@@ -11,6 +11,7 @@ use std::sync::{Arc, Weak};
 use arc_swap::ArcSwap;
 use arc_swap::ArcSwapOption;
 use async_lock::Mutex;
+use caudra_config::limits::LimitPart;
 use caudra_hooks::request::{HookError, HookRequest, SessionSignal};
 use caudra_hooks::snapshot::PauseSource;
 #[cfg(debug_assertions)]
@@ -286,6 +287,9 @@ impl InteractiveHandle {
         name: String,
         profile: Option<Arc<SystemPromptProfile>>,
     ) -> Result<TransitionReceipt, ControlError> {
+        self.permissions
+            .check_space(LimitPart::Profile, &name)
+            .map_err(|refusal| ControlError::Failed(refusal.to_string()))?;
         self.queue.move_past_running();
         let boundary = self.cancels.open_boundary();
         self.transition_tx
@@ -2455,6 +2459,7 @@ mod tests {
 
     #[cfg(unix)]
     use caudra_config::MessagingConfig;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         CODE_TOOL_NAME, CacheWarmingMode, Effect, HooksConfig, PermissionRule, ToolKey,
     };
@@ -3587,7 +3592,9 @@ mod tests {
         smol::block_on(async {
             let session = TestSession {
                 mcp_start: Some(Arc::new(|cwd: PathBuf| {
-                    Box::pin(async move { start_with_config(server_config(&cwd)) })
+                    Box::pin(async move {
+                        start_with_config(server_config(&cwd), &SpaceContext::detached())
+                    })
                 })),
                 ..TestSession::new(false)
             };

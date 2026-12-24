@@ -105,7 +105,7 @@ pub(super) async fn prepare(
     ctx.loaded_instructions = project.instructions.loaded;
     ctx.mcp = host
         .mcp
-        .map(|handle| McpSession::new(handle).with_config_tools(&config));
+        .map(|handle| McpSession::new(handle, &space).with_config_tools(&config));
     ctx.timeouts = host.timeouts;
     ctx.model_policy = model_policy;
     ctx.opts = RequestOptions {

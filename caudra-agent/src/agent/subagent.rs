@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use caudra_config::decisions::FeatureMode;
+use caudra_config::limits::LimitPart;
 use caudra_config::{CODE_TOOL_NAME, ModelPolicy, ProfileToolPolicy};
 use caudra_decision::{Answer, DecisionResponse, ScoreAnswer};
 use serde_json::{Value as JsonValue, json};
@@ -1249,13 +1250,19 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         return Err(BUILD_FROM_READ_ONLY.into());
     }
 
-    let bindings = ctx.prompt_profiles.bind_for_tasks(
-        &ctx.model,
-        &ctx.chat_model,
-        &ctx.opts.thinking,
-        &ctx.model_policy,
-        ctx.timeouts,
-    );
+    ctx.space
+        .check(LimitPart::Profile, &spec.profile_name)
+        .map_err(|refusal| refusal.to_string())?;
+    let bindings = ctx
+        .prompt_profiles
+        .bind_for_tasks(
+            &ctx.model,
+            &ctx.chat_model,
+            &ctx.opts.thinking,
+            &ctx.model_policy,
+            ctx.timeouts,
+        )
+        .within(ctx.space.shown().limits());
     let catalog_profile = ctx
         .prompt_profiles
         .resolve(Some(&spec.profile_name))

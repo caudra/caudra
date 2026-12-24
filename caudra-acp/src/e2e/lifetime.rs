@@ -12,6 +12,7 @@ use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawT
 use caudra_agent::mcp::{McpHandle, start_with_config};
 use caudra_agent::native::WireMcp;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+use caudra_config::spaces::SpaceContext;
 use caudra_link::Channel;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -61,11 +62,11 @@ fn served_mcp() -> (TabParams, Weak<dyn Any + Send + Sync>, McpHandle) {
             environment: HashMap::new(),
         }),
     };
-    let servers = start_with_config(McpConfig {
+    let config = McpConfig {
         mcp: HashMap::from([(MCP_SERVER.to_owned(), server)]),
         ..McpConfig::default()
-    })
-    .expect(NO_SERVERS);
+    };
+    let servers = start_with_config(config, &SpaceContext::detached()).expect(NO_SERVERS);
     let hold: Arc<dyn Any + Send + Sync> = Arc::new(());
     let held = Arc::downgrade(&hold);
     let elsewhere: SharedMcpStart = Arc::new(|_: PathBuf| {
