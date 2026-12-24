@@ -1,8 +1,10 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.ActionLabel
+import ai.caudra.android.review.plural
 import android.graphics.BitmapFactory
 import android.util.Base64
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -29,6 +31,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Help
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
@@ -66,6 +70,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -379,6 +384,7 @@ private fun ColumnScope.QuestionCard(ask: QuestionAsk, scroll: ScrollState, head
     var noting by remember { mutableStateOf(false) }
     val reply = ask.reply(drafts, note)
     val form = controller.formFor(ask)
+    val context = LocalContext.current
     if (form != null) {
         val side = controller.side
         if (side.about === form) {
@@ -386,6 +392,8 @@ private fun ColumnScope.QuestionCard(ask: QuestionAsk, scroll: ScrollState, head
             SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect,
                 apply = {
                     controller.applySuggestion(ask, drafts, note)?.let {
+                        val filled = it.drafts.indices.count { index -> it.drafts[index] != drafts[index] }
+                        Toast.makeText(context, if (filled == 0) "Reasons added to the note" else "${plural(filled, "answer")} filled in, not sent", Toast.LENGTH_SHORT).show()
                         drafts = it.drafts
                         note = it.note
                         reviewAgain()
@@ -395,7 +403,6 @@ private fun ColumnScope.QuestionCard(ask: QuestionAsk, scroll: ScrollState, head
     }
     ReviewBody(scroll) {
         if (ask.deferred) Muted("This question can wait. Dismissing it only hides it here.")
-        if (form != null) TextButton({ controller.side.show(form) }) { Text("Ask about this") }
         ask.sender?.let { Muted("Requested by $it") }
         if (!ask.takesNote) Text(ask.title, style = MaterialTheme.typography.titleMedium)
         ask.questions.forEachIndexed { index, question ->
@@ -448,6 +455,7 @@ private fun ColumnScope.QuestionCard(ask: QuestionAsk, scroll: ScrollState, head
         }
         if (ask.takesNote && note.isNotBlank()) Text(note, style = MaterialTheme.typography.bodyMedium)
     }
+    if (form != null) FormHelp(form, controller)
     if (ask.canEnterSecret) return SecretEntry(ask, scroll, seen, controller)
     if (!ask.answerable) return
     val skips = drafts.any { it.picked.isEmpty() && it.typed.isBlank() }
@@ -487,6 +495,20 @@ private fun ColumnScope.QuestionCard(ask: QuestionAsk, scroll: ScrollState, head
         },
         confirmButton = { Button({ controller.submit(ask, drafts, seen, note) }, enabled = seen) { Text(send) } },
         dismissButton = { TextButton({ reviewing = false }) { Text("Keep editing") } })
+}
+
+/** Asks about [form] in a side conversation, which can also fill it in. The agent sees neither. */
+@Composable
+private fun FormHelp(form: SideForm, controller: ChatController) {
+    val side = controller.side
+    val suggested = side.suggested(form)
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        TextButton({ side.show(form) }, contentPadding = ACTION_PADDING) { ActionLabel(Icons.Rounded.ChatBubbleOutline, "Ask about this") }
+        if (side.suggests(form)) TextButton({
+            side.show(form)
+            if (!suggested && !side.busy) controller.askSide(SideQuestion("", SideAction.Suggest, form))
+        }, contentPadding = ACTION_PADDING) { ActionLabel(Icons.Rounded.AutoAwesome, if (suggested) "View suggestion" else SUGGEST) }
+    }
 }
 
 @Composable

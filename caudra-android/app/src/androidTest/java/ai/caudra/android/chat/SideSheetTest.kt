@@ -48,9 +48,9 @@ class SideSheetTest {
         ui.onNodeWithText("Raw reply").assertDoesNotExist()
         ui.onNodeWithText("eu").assertIsDisplayed()
         ui.onNodeWithText("Closest to users").assertIsDisplayed()
-        ui.onNodeWithText("Apply to form").assertIsDisplayed()
+        ui.onNodeWithText("Fill in the form").assertIsDisplayed()
         ui.runOnIdle { assertFalse(applied) }
-        ui.onNodeWithText("Apply to form").performClick()
+        ui.onNodeWithText("Fill in the form").performClick()
         ui.runOnIdle { assertTrue(applied) }
     }
 

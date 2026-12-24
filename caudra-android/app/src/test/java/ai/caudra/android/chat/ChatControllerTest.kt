@@ -407,6 +407,21 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun aSuggestionNeedsNoQuestionBeforeIt() = runTest {
+        val chat = formChat()
+        val ask = question(chat, """[{"question":"Which?","options":[{"label":"eu"}]}]""")
+        val form = chat.formFor(ask)!!
+        assertTrue(chat.side.suggests(form))
+        chat.side.show(form)
+        assertTrue(chat.askSide(SideQuestion("", SideAction.Suggest, form)))
+        assertFalse(chat.side.suggested(form))
+        finishSide(1, """[{"question":1,"pick":["eu"]}]""")
+        assertTrue(chat.side.suggested(form))
+        assertEquals(listOf("eu"), chat.applySuggestion(ask, ask.questions.map { it.initialDraft() })!!.drafts.single().picked)
+        assertFalse(chat.side.suggested(form))
+        chat.close()
+    }
+
     @Test fun repeatedQuestionIdCannotInheritPendingOrCompletedSuggestions() = runTest {
         val chat = formChat()
         val fields = """[{"question":"Which?","options":[{"label":"eu"}]}]"""
@@ -422,7 +437,7 @@ class ChatControllerTest {
         chat.side.show(form)
         finishSide(2, """[{"question":1,"pick":["eu"]}]""")
         val drafts = ask.questions.map { it.initialDraft() }
-        assertFalse(chat.side.canSuggest)
+        assertFalse(chat.side.suggested(form))
         assertTrue(chat.side.visible.isEmpty())
         assertNull(chat.applySuggestion(next, drafts))
         assertNull(chat.applySuggestion(ask, drafts))

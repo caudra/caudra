@@ -449,7 +449,7 @@ internal fun Chat(
             }
             val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
             if (!searching && (controls != null || next != null || showSide || work.count > 0)) {
-                ChatActions(controls, (if (state.sessionId == null) controls?.startSummary else controls?.summary).orEmpty(), { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide })
+                ChatActions(controls, (if (state.sessionId == null) controls?.startSummary else controls?.summary).orEmpty(), { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide }, (ask as? QuestionAsk)?.let(controller::formFor))
                 if (controls != null && settings) ControlsSheet(controls, state, { settings = false }, controller::configure, session)
             }
             if (ask != null) {
@@ -465,7 +465,7 @@ internal fun Chat(
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text("Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> CompositionLocalProvider(LocalDelegations provides agents) {
-                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output, waitActions(state, controller), changes)
+                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, waitActions(state, controller), changes, controller::output)
                     }
                 }
             }
@@ -511,7 +511,7 @@ internal fun Chat(
 }
 
 @Composable
-private fun ChatActions(controls: ChatControls?, summary: String, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?) {
+private fun ChatActions(controls: ChatControls?, summary: String, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?, form: SideForm?) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         val width = maxWidth / LocalDensity.current.fontScale
         val compact = count > 0 && width < (if (next == null) 420.dp else 520.dp)
@@ -524,7 +524,7 @@ private fun ChatActions(controls: ChatControls?, summary: String, configure: () 
                 if (compact) IconButton(next) { Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next waiting") }
                 else TextButton(next) { Text("Next waiting") }
             }
-            if (side != null) SideButton(side)
+            if (side != null) SideButton(side, form)
         }
     }
 }
@@ -602,8 +602,8 @@ private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onRevie
 internal fun Conversation(
     state: ChatState, list: LazyListState, searching: Boolean, earlier: () -> Unit,
     cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
-    find: ConversationFind? = null, marker: ReadingStart? = null,
-    read: suspend (OutputRef) -> List<OutputSection>, actions: WaitActions? = null, changes: RowChanges? = null,
+    find: ConversationFind? = null, marker: ReadingStart? = null, actions: WaitActions? = null, changes: RowChanges? = null,
+    read: suspend (OutputRef) -> List<OutputSection>,
 ) {
     val newest = state.entries.lastOrNull()?.key
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
