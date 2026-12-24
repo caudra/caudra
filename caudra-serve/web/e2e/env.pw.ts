@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page, type Response } from "@playwright/test"
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import { once } from "node:events"
 import { appendFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
@@ -107,12 +107,13 @@ async function signIn(page: Page, hub: Runtime) {
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
 }
 
-/** Keeps every `/api` answer body from now on, to check no secret came back. */
+/** Keeps every `/api` answer body from now on, to check no secret came back. It reads each once the request finished:
+ * reading one that a navigation cut off never settles. */
 function answers(page: Page): () => Promise<string[]> {
   const kept: Promise<string>[] = []
-  page.on("response", (response) => {
-    const json = response.headers()["content-type"]?.startsWith("application/json") ?? false
-    if (json && new URL(response.url()).pathname.startsWith("/api/")) kept.push(response.text().catch(() => ""))
+  const body = async (response: Response | null) => response?.headers()["content-type"]?.startsWith("application/json") ? response.text() : ""
+  page.on("requestfinished", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/")) kept.push(request.response().then(body).catch(() => ""))
   })
   return () => Promise.all(kept)
 }

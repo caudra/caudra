@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page, type Response } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -48,9 +48,9 @@ test("an API key login from the browser lands in the hub's vault, and the key ne
   page.on("request", (request) => {
     if (request.method() === "POST" && new URL(request.url()).pathname === FLEET_REFRESH) refreshes++
   })
-  page.on("response", (response) => {
-    const json = response.headers()["content-type"]?.startsWith("application/json") ?? false
-    if (json && new URL(response.url()).pathname.startsWith("/api/")) answers.push(response.text().catch(() => ""))
+  const body = async (response: Response | null) => response?.headers()["content-type"]?.startsWith("application/json") ? response.text() : ""
+  page.on("requestfinished", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/")) answers.push(request.response().then(body).catch(() => ""))
   })
   await signIn(page)
   const main = await openServerPage(page, "nodes")
