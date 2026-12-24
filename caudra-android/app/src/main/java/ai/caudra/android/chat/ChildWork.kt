@@ -123,7 +123,7 @@ private class Tracked(val id: String, val sessionId: String, var parentSessionId
     }
 }
 
-internal class ChildWork(private val scope: CoroutineScope) {
+internal class ChildWork(private val scope: CoroutineScope, private val unread: (Child) -> Unit = {}) {
     private val published = MutableStateFlow(emptyList<Child>())
     val state: StateFlow<List<Child>> = published.asStateFlow()
     private val children = LinkedHashMap<String, Tracked>()
@@ -381,6 +381,7 @@ internal class ChildWork(private val scope: CoroutineScope) {
             child.activity = params.childActivity() ?: child.activity
         } else {
             val finished = ChildFinished.parse(params)
+            if (child.queued.isNotEmpty()) unread(snapshot(child))
             child.state = finished.state
             child.error = finished.error
             child.result = finished.output ?: child.result

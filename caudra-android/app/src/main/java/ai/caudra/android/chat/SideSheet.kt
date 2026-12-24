@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.ActionLabel
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,13 +18,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
@@ -59,7 +64,7 @@ private const val SIDE_HEIGHT = 0.9f
 private const val SIDE_LINES = 4
 
 @Composable
-internal fun SideButton(side: SideConversation) {
+internal fun SideButton(side: SideConversation, form: SideForm? = null) {
     val colors = MaterialTheme.colorScheme
     val status = when {
         side.busy -> "Answering"
@@ -67,7 +72,7 @@ internal fun SideButton(side: SideConversation) {
         side.draft.isNotEmpty() -> "Draft"
         else -> null
     }
-    IconButton({ side.show() }, Modifier.semantics { if (status != null) stateDescription = status }) {
+    IconButton({ side.show(form) }, Modifier.semantics { if (status != null) stateDescription = status }) {
         BadgedBox(badge = { if (side.unread && !side.busy) Badge(containerColor = colors.primary) }) {
             Box(contentAlignment = Alignment.Center) {
                 if (side.busy) CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
@@ -82,11 +87,13 @@ internal fun SideButton(side: SideConversation) {
 internal fun SideSheet(
     side: SideConversation, state: ChatState, ask: (SideQuestion) -> Boolean, stop: () -> Unit,
     read: suspend (OutputRef) -> List<OutputSection>, reconnect: () -> Unit, insert: ((String) -> Boolean)? = null, apply: (() -> Unit)? = null,
+    planWaits: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val ready = state.phase == Phase.Ready && side.supported
     val canAsk = ready && !side.busy
     val form = side.about
+    val plan = side.aboutPlan && planWaits
     val exchanges = side.visible
     val last = exchanges.lastOrNull()
     val field = remember { FocusRequester() }
@@ -104,8 +111,11 @@ internal fun SideSheet(
                     Column(Modifier.verticalScroll(rememberScrollState()).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(32.dp), tint = colors.primary)
-                        Text(if (form == null) "Ask about this chat without interrupting it. Side questions use read-only tools and stay out of chat history."
-                            else "Ask about the questions and choices on this form. Your draft answers stay on this phone.",
+                        Text(when {
+                            plan -> "Ask about the finished plan. It keeps waiting for your choice. Side questions use read-only tools and stay out of chat history."
+                            form == null -> "Ask about this chat without interrupting it. Side questions use read-only tools and stay out of chat history."
+                            else -> "Ask about the questions and choices on this form. Your draft answers stay on this phone, and nothing is sent to the agent until you send the form."
+                        },
                             style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
                         if (side.canCatchUp) TextButton({ ask(SideQuestion("", SideAction.CatchUp)) }, enabled = canAsk) { Text(SIDE_CATCH_UP) }
                     }
@@ -118,9 +128,8 @@ internal fun SideSheet(
                     state.phase == Phase.Connecting -> Text("Connecting…", style = MaterialTheme.typography.bodySmall)
                     !side.supported -> Text(SIDE_UNSUPPORTED, style = MaterialTheme.typography.bodySmall)
                     form != null -> if (side.canSuggest && canAsk) {
-                        if (last?.suggestion != null && apply != null && last === side.exchanges.lastOrNull()) {
-                            TextButton(apply) { Text("Apply to form") }
-                        } else TextButton({ ask(SideQuestion("", SideAction.Suggest, form)) }) { Text(SUGGEST) }
+                        if (apply != null && side.suggested(form)) Button(apply) { ActionLabel(Icons.Rounded.Check, "Apply to form") }
+                        else TextButton({ ask(SideQuestion("", SideAction.Suggest, form)) }) { ActionLabel(Icons.Rounded.AutoAwesome, SUGGEST) }
                     }
                     state.asks.isNotEmpty() -> TextButton(side::hide) { Text("Review request in chat") }
                     last?.result != null && insert != null -> TextButton({
@@ -129,12 +138,18 @@ internal fun SideSheet(
                             side.hide()
                         }
                     }, enabled = !state.sending) { Text("Use in chat") }
+                    side.canSummarize && canAsk && plan -> TextButton({ ask(SideQuestion("", SideAction.RefinePlan)) }) { ActionLabel(Icons.Rounded.Edit, REFINE_PLAN) }
                     side.canSummarize && canAsk -> TextButton({ ask(SideQuestion("", SideAction.Summarize)) }) { Text(SIDE_SUMMARY) }
                 }
                 side.error?.let { Notice(it) { side.error = null } }
                 Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
                     Row(Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
-                        val hint = if (last == null) "Ask a side question" else "Ask a follow-up"
+                        val hint = when {
+                            last != null -> "Ask a follow-up"
+                            form != null -> "Ask about this form"
+                            plan -> "Ask about the plan"
+                            else -> "Ask a side question"
+                        }
                         ComposerInput(side.draft, { side.draft = it }, hint, false, Modifier.weight(1f), SIDE_LINES, Modifier.focusRequester(field))
                         val active = side.active
                         if (active != null) {
@@ -144,7 +159,12 @@ internal fun SideSheet(
                         } else FilledIconButton({
                             val text = side.draft.trim()
                             val parsed = sideCommand(text, inSheet = true) ?: SideQuestion(text)
-                            val action = if (form != null && parsed.action == SideAction.Summarize) SideAction.Suggest else parsed.action
+                            val action = when {
+                                parsed.action != SideAction.Summarize -> parsed.action
+                                form != null -> SideAction.Suggest
+                                plan -> SideAction.RefinePlan
+                                else -> parsed.action
+                            }
                             if (ask(parsed.copy(action = action, form = form))) side.draft = ""
                         }, enabled = canAsk && side.draft.isNotBlank()) { Icon(Icons.Rounded.ArrowUpward, "Send side question") }
                     }

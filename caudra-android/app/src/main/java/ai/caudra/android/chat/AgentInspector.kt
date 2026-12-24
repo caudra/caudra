@@ -88,6 +88,7 @@ internal fun Child.siblings(children: List<Child>, entries: List<Entry>): List<C
         when (entry) {
             is Message -> if (entry.role == Role.User) turn = entry.key
             is Compaction -> turn = null
+            is Notices -> Unit
             is ToolCall -> turn?.let {
                 val call = entry.key.removePrefix(TOOL_KEY_PREFIX)
                 order[call] = index
@@ -293,13 +294,14 @@ private fun AgentConversation(
     val work = controller.children
     val entries = agent.entries
     val newest = entries.lastOrNull()
+    val reply = entries.lastOrNull { it !is Notices } as? Message
     val running = agent.state == ChildState.Working
     val actions = waitActions(state, controller, agent.ref.taskId)
     val start = rememberStreamStart(newest?.key, entries.size, running)
     var nested by remember { mutableStateOf<AgentInspection?>(null) }
     nested?.let { opened -> AgentInspector(opened, children, state, controller) { opened.restore(list, entries); nested = null } }
     val links = remember(children, agent.ref) { Delegations(children, agent.sessionId) { nested = AgentInspection(it, list) } }
-    val answer = agent.result?.takeUnless { it == agent.error || newest is Message && newest.role == Role.Agent && newest.text.trim().startsWith(it.trim()) }
+    val answer = agent.result?.takeUnless { it == agent.error || reply?.role == Role.Agent && reply.text.trim().startsWith(it.trim()) }
     Box(Modifier.widthIn(max = MAX_CONTENT_WIDTH).fillMaxSize()) {
         CompositionLocalProvider(LocalDelegations provides links) {
             ConversationList(list, running, working = {

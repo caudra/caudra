@@ -175,10 +175,12 @@ internal fun ToolCard(call: ToolCall, read: suspend (OutputRef) -> List<OutputSe
     val summary = remember(call) { call.summary() }
     var choice by rememberSaveable(call.key) { mutableStateOf<Boolean?>(null) }
     val open = call.expandable && (choice ?: call.opensByDefault())
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        CardHeader(call, summary, open, if (call.expandable) ({ choice = !open }) else null)
-        if (open) CompositionLocalProvider(LocalCallPath provides path) { CardBody(call, read) }
-    }
+    StickyCard(open, MaterialTheme.colorScheme.background, Modifier.fillMaxWidth(), 4.dp, { fold ->
+        CardHeader(call, summary, open, if (call.expandable) ({
+            if (open) fold()
+            choice = !open
+        }) else null)
+    }) { CompositionLocalProvider(LocalCallPath provides path) { CardBody(call, read) } }
 }
 
 @Composable
@@ -388,8 +390,12 @@ private fun SectionsView(sections: List<ProseSection>) {
     sections.forEachIndexed { index, section ->
         key(index) {
             var open by rememberSaveable { mutableStateOf(sections.size == 1) }
-            Toggle(section.title, open) { open = !open }
-            if (open) Prose(section.text)
+            StickyCard(open, MaterialTheme.colorScheme.surfaceContainerLow, title = { fold ->
+                Toggle(section.title, open) {
+                    if (open) fold()
+                    open = !open
+                }
+            }) { Prose(section.text) }
         }
     }
 }
@@ -457,11 +463,12 @@ private fun ChangesView(body: ToolBody.Changes) {
 private fun FileDiff(file: FileChange) {
     val palette = diffPalette()
     val plain = MaterialTheme.colorScheme.onSurface
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    StickyCard(true, MaterialTheme.colorScheme.surfaceContainerLow, title = {
+        Row(Modifier.padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.weight(1f)) { PathRow(file.path, Icons.Rounded.Description, null) }
             DiffCount(file.added, file.removed)
         }
+    }) { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (file.partial) Muted(PARTIAL)
         if (file.lines.isNotEmpty()) Peek(file.lines.size, file.hidden) { from, to ->
             LinesSurface {
@@ -476,7 +483,7 @@ private fun FileDiff(file: FileChange) {
                 }
             }
         }
-    }
+    } }
 }
 
 @Composable
@@ -607,14 +614,17 @@ private fun NestedRow(call: NestedCall) {
     val artifact = call.body.hasArtifact()
     val open = choice ?: call.inlinePreview()
     val shown = expandable && open
-    val tap = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) { choice = !open } else Modifier
+    fun tap(fold: () -> Unit) = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) {
+        if (shown) fold()
+        choice = !open
+    } else Modifier
     val label = call.state
     val state = if (expandable) "$label, ${if (shown) EXPANDED else COLLAPSED}" else label
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    StickyCard(shown, colors.surfaceContainerLow, gap = 4.dp, title = { fold ->
         DisableSelection {
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).semantics(mergeDescendants = true) { stateDescription = state }
-                    .then(tap).heightIn(min = 48.dp),
+                    .then(tap(fold)).heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -630,7 +640,8 @@ private fun NestedRow(call: NestedCall) {
                 if (expandable) Icon(if (shown) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
         }
-        if (shown) Column(Modifier.padding(start = if (artifact) 0.dp else GUTTER), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    }) {
+        Column(Modifier.padding(start = if (artifact) 0.dp else GUTTER), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             call.script?.takeUnless { artifact && call.body is ToolBody.Snippet }?.let {
                 if (call.name == "shell" || call.body is ToolBody.Shell) ShellCommand(it, call.scriptPreview) else MonoBlock(it)
             }

@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.ActionLabel
 import ai.caudra.android.Filter
 import ai.caudra.android.SessionSwitcher
 import ai.caudra.android.StepLine
@@ -97,7 +98,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -155,9 +159,11 @@ private class ServerLink(private val client: ServerClient, private val server: S
 internal class ChatDrafts(val messages: DraftStore) {
     val notes = mutableStateMapOf<String, List<PassageNote>>()
     val sides = mutableMapOf<String, SideConversation>()
+    val warnings = mutableMapOf<String, String>()
 
     fun clear() {
         notes.clear()
+        warnings.clear()
         sides.clear()
     }
 }
@@ -165,7 +171,7 @@ internal class ChatDrafts(val messages: DraftStore) {
 @Composable
 internal fun ChatScreen(
     client: ServerClient, server: Server, session: Session?, live: List<Session>, drafts: ChatDrafts,
-    outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
+    outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit, openFork: (Session) -> Unit,
     destination: String?, last: String?, queue: (Place) -> Unit, push: PushManager, handoff: Launch? = null,
     presented: (suspend (Session) -> Unit)? = null,
     startPrivate: ((PrivateStart) -> Unit)? = null,
@@ -227,6 +233,7 @@ internal fun ChatScreen(
     val route = current?.key ?: draftKey
     LaunchedEffect(controller, route) {
         if (current != null) drafts.sides[route] = controller.side
+        drafts.warnings.remove(route)?.let(controller::warn)
     }
     var draft by remember { mutableStateOf(drafts.messages[route] ?: Draft()) }
     val activeRoute by rememberUpdatedState(route)
@@ -293,6 +300,14 @@ internal fun ChatScreen(
             startPrivate = supported?.let { access -> startPrivate?.let { start -> { place -> start(PrivateStart(place, access, controller.models)) } } },
             onReview = current?.let { { reviewing = true } },
             onNext = next?.let { { open(it) } },
+            onFork = { fork ->
+                latest?.let { from ->
+                    val row = Session(fork.id, from.node, fork.title, from.project, "", "idle", 0, from.machine, from.cwd, host = from.host)
+                    fork.draft?.let { drafts.messages[row.key] = it }
+                    fork.warning?.let { drafts.warnings[row.key] = it }
+                    openFork(row)
+                }
+            },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
             session = latest,
             positions = positions,
@@ -344,6 +359,7 @@ internal fun Chat(
     presented: (suspend (Session) -> Unit)?,
     positions: ReadPositions? = null,
     files: ComposerFiles? = null,
+    onFork: (Fork) -> Unit = {},
     follow: @Composable () -> Unit,
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -399,6 +415,24 @@ internal fun Chat(
                     }
                 }, close = { passages = null })
             }
+            var changing by remember(state.sessionId) { mutableStateOf<Pair<Entry, RowChange>?>(null) }
+            fun said(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+            val shown by rememberUpdatedState(state)
+            val choose by rememberUpdatedState { entry: Entry, change: RowChange ->
+                when (change) {
+                    RowChange.Edit, RowChange.Revert -> changing = entry to change
+                    RowChange.Retry -> controller.retryPrompt(entry)
+                    RowChange.ForkBefore, RowChange.Fork -> controller.fork(entry, onFork)
+                    RowChange.Undo -> controller.undoRevert(::said)
+                }
+            }
+            val changes = remember(controller) { RowChanges({ shown.rowChanges(it) }) { entry, change -> choose(entry, change) } }
+            changing?.let { (entry, change) ->
+                val enabled = change in state.rowChanges(entry)
+                val close = { changing = null }
+                if (change == RowChange.Edit) EditPromptDialog(enabled, { controller.editPrompt(entry, draft, onDraft) }, close)
+                else RevertDialog(entry, UNREVERT_FEATURE in state.features, enabled, { controller.revert(entry, it, ::said) }, close)
+            }
             val subtitle = if (session?.status == "failed" && !state.running) "Turn failed" else project ?: state.place?.context
             Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview,
                 if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
@@ -414,12 +448,15 @@ internal fun Chat(
                     presented(row)
                 }
             }
+            val planWaits = session?.blocker == PLAN_BLOCKER && !state.running
+            var chosen by rememberSaveable { mutableStateOf<String?>(null) }
+            val composer = remember { FocusRequester() }
             if (side.open && side.about == null) {
-                SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
+                SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert, planWaits = planWaits)
             }
             val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
             if (!searching && (controls != null || next != null || showSide || work.count > 0)) {
-                ChatActions(controls, (if (state.sessionId == null) controls?.startSummary else controls?.summary).orEmpty(), { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide })
+                ChatActions(controls, (if (state.sessionId == null) controls?.startSummary else controls?.summary).orEmpty(), { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide }, (ask as? QuestionAsk)?.let(controller::formFor))
                 if (controls != null && settings) ControlsSheet(controls, state, { settings = false }, controller::configure, session)
             }
             if (ask != null) {
@@ -435,7 +472,7 @@ internal fun Chat(
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text("Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> CompositionLocalProvider(LocalDelegations provides agents) {
-                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output, waitActions(state, controller))
+                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, waitActions(state, controller), changes, controller::output)
                     }
                 }
             }
@@ -458,11 +495,28 @@ internal fun Chat(
                 if (state.held.isNotEmpty()) PendingMessages(state, controller)
                 if (!searching) FlowRow {
                     state.owner?.let { PromptQueue(it, state.controls?.option(MODE_OPTION)?.current, controller) }
+                    if (state.canUndoRevert && state.entries.none { it.anchor() != null }) TextButton({ controller.undoRevert(::said) }) {
+                        ActionLabel(RowChange.Undo.icon, RowChange.Undo.label)
+                    }
                     if (notes.isNotEmpty()) TextButton({ passages = emptyList() }, enabled = !state.sending) {
                         Text(noteCount(notes.size))
                     }
                 }
                 state.notice?.let { Notice(it, controller::dismissNotice) }
+                if (planWaits && chosen != state.planTurn && !searching && state.phase == Phase.Ready && state.implementsPlans) {
+                    PlanReady(
+                        state.canImplementPlan,
+                        implement = { clear ->
+                            val turn = state.planTurn
+                            controller.implementPlan(clear) { fresh -> if (fresh == null) chosen = turn else onFork(fresh) }
+                        },
+                        refine = {
+                            chosen = state.planTurn
+                            composer.requestFocus()
+                        },
+                        ask = if (side.supported) ({ side.show(plan = true) }) else null,
+                    )
+                }
                 if (state.source == null && !searching && held == null) key(state.sessionId ?: state.place?.key) {
                     Composer(
                         draft = draft,
@@ -473,6 +527,7 @@ internal fun Chat(
                         onSend = { controller.send(draft.text, draft.files) { onDraft(Draft()) } },
                         onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
                         onStop = controller::stop,
+                        focus = composer,
                     )
                 }
             }
@@ -481,7 +536,7 @@ internal fun Chat(
 }
 
 @Composable
-private fun ChatActions(controls: ChatControls?, summary: String, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?) {
+private fun ChatActions(controls: ChatControls?, summary: String, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?, form: SideForm?) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         val width = maxWidth / LocalDensity.current.fontScale
         val compact = count > 0 && width < (if (next == null) 420.dp else 520.dp)
@@ -494,7 +549,7 @@ private fun ChatActions(controls: ChatControls?, summary: String, configure: () 
                 if (compact) IconButton(next) { Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next waiting") }
                 else TextButton(next) { Text("Next waiting") }
             }
-            if (side != null) SideButton(side)
+            if (side != null) SideButton(side, form)
         }
     }
 }
@@ -572,8 +627,8 @@ private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onRevie
 internal fun Conversation(
     state: ChatState, list: LazyListState, searching: Boolean, earlier: () -> Unit,
     cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
-    find: ConversationFind? = null, marker: ReadingStart? = null,
-    read: suspend (OutputRef) -> List<OutputSection>, actions: WaitActions? = null,
+    find: ConversationFind? = null, marker: ReadingStart? = null, actions: WaitActions? = null, changes: RowChanges? = null,
+    read: suspend (OutputRef) -> List<OutputSection>,
 ) {
     val newest = state.entries.lastOrNull()?.key
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
@@ -587,7 +642,7 @@ internal fun Conversation(
             Column {
                 if (marker?.key == it.key) ReadingDivider(marker.label)
                 EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null,
-                    find = find?.highlight(it.key))
+                    find = find?.highlight(it.key), changes = changes)
             }
         }
         val history = state.history
@@ -617,18 +672,21 @@ internal fun ConversationList(list: LazyListState, running: Boolean, working: @C
         }
     }
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(
-            Modifier.fillMaxSize(),
-            state = list,
-            reverseLayout = true,
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            item(key = WORKING_KEY) {
-                if (running) Box(Modifier.padding(bottom = 16.dp)) { working() }
-                else Spacer(Modifier.height(2.dp))
+        val sticky = remember(list) { StickyPlace(StickyViewport(list)) }
+        CompositionLocalProvider(LocalStickyPlace provides sticky) {
+            LazyColumn(
+                Modifier.fillMaxSize().onPlaced { sticky.viewport.coordinates = it },
+                state = list,
+                reverseLayout = true,
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                item(key = WORKING_KEY) {
+                    if (running) Box(Modifier.padding(bottom = 16.dp)) { working() }
+                    else Spacer(Modifier.height(2.dp))
+                }
+                content()
             }
-            content()
         }
         if (list.canScrollBackward) {
             val latest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
@@ -748,7 +806,7 @@ private fun ComposerInput(
 @Composable
 internal fun Composer(
     draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, files: ComposerFiles?, side: SideConversation,
-    onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit,
+    onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit, focus: FocusRequester = remember { FocusRequester() },
 ) {
     val colors = MaterialTheme.colorScheme
     var loading by remember { mutableStateOf(false) }
@@ -762,7 +820,7 @@ internal fun Composer(
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
-            ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier)
+            ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier.focusRequester(focus))
             when {
                 sideCommand(draft.text) != null && !state.sending -> {
                     FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }
