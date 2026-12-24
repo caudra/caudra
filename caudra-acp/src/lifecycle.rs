@@ -56,7 +56,7 @@ use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::{ClaimedRoot, resolved_holder};
 use crate::compose::Composing;
-use crate::dispatch::{MODEL_NOT_ALLOWED, ext_response};
+use crate::dispatch::ext_response;
 use crate::errors::{
     SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, control_error,
     internal, invalid_params, json_str, request_cancelled, still_replaying, still_stopping,
@@ -1918,9 +1918,9 @@ pub(crate) fn requested_model(
     let spec = requested
         .as_str()
         .ok_or_else(|| invalid_params(MODEL_NOT_A_SPEC))?;
-    if !policy.allows(spec) {
-        return Err(invalid_params(MODEL_NOT_ALLOWED));
-    }
+    policy
+        .check(spec)
+        .map_err(|refusal| invalid_params(&refusal))?;
     Model::from_spec(spec).map_err(|error| invalid_params(&error))
 }
 

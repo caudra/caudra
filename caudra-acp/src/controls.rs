@@ -249,12 +249,10 @@ fn operation(
             if switch.model.is_none() && switch.thinking.is_none() {
                 return Err(invalid_params(EMPTY_SWITCH));
             }
-            if switch
-                .model
-                .as_ref()
-                .is_some_and(|model| !policy.allows(model))
-            {
-                return Err(invalid_params(crate::dispatch::MODEL_NOT_ALLOWED));
+            if let Some(model) = &switch.model {
+                policy
+                    .check(model)
+                    .map_err(|refusal| invalid_params(&refusal))?;
             }
             project(
                 tell(control, |reply| SessionCommand::SwitchConversation {
@@ -328,7 +326,7 @@ mod tests {
     use caudra_agent::session::control::{
         AutopilotReceipt, ControlCapabilities, SessionController,
     };
-    use caudra_config::ModelPolicy;
+    use caudra_config::{ModelPolicy, ModelRefusal};
     use caudra_hooks::request::{HookError, HookResponse};
     use caudra_storage::id::ItemId;
     use flume::Receiver;
@@ -343,7 +341,6 @@ mod tests {
         LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal, Restored,
         SessionCommand, SessionRequest, Value, json,
     };
-    use crate::dispatch::MODEL_NOT_ALLOWED;
     use crate::errors::INITIALIZE_FIRST;
     use crate::outbound::ConnectionId;
     use crate::owner::OwnerFuture;
@@ -596,9 +593,10 @@ mod tests {
         Arc::get_mut(&mut test.server.params).unwrap().model_policy = Arc::new(policy);
         send(&mut test, LIVE_SWITCH, switch);
 
-        assert_eq!(refusal(operation.err().unwrap()), MODEL_NOT_ALLOWED);
+        let reason = ModelRefusal::Settings(SELECTED_SPEC.into()).to_string();
+        assert_eq!(refusal(operation.err().unwrap()), reason);
         assert!(requests.is_empty());
-        assert_eq!(test.next_message()["error"]["data"], MODEL_NOT_ALLOWED);
+        assert_eq!(test.next_message()["error"]["data"], reason);
     }
 
     #[test]

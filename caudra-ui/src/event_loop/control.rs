@@ -1793,7 +1793,7 @@ mod tests {
         SubagentInfo, steering_queue,
     };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-    use caudra_config::{ModelPolicy, PermissionsConfig};
+    use caudra_config::{ModelPolicy, ModelRefusal, PermissionsConfig};
     use caudra_hooks::request::{HookRequest, SessionSignal};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
@@ -2304,10 +2304,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             error,
-            ControlError::Failed(reason) if reason == format!(
-                "{}: {CONTROLLED_MODEL}",
-                crate::event_loop::MODEL_POLICY_ERR
-            )
+            ControlError::Failed(reason)
+                if reason == ModelRefusal::Settings(CONTROLLED_MODEL.into()).to_string()
         ));
         assert_eq!(runtime.app.model_state(), before);
         assert!(Arc::ptr_eq(&ctx.model_slot.load_full(), &slot));

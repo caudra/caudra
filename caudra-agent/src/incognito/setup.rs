@@ -31,7 +31,6 @@ use crate::{AgentMode, CancelToken, EventSender, McpSession, PermissionsConfig};
 
 const PURPOSE: &str = LedgerPurpose::Incognito.storage_name();
 const NO_MODEL: &str = "No model is available. Sign in to a provider or choose a model.";
-const MODEL_NOT_ALLOWED: &str = "Your model policy does not allow";
 const INVALID_MODEL: &str = "Not a valid model";
 const PERMISSIONS_UNREADABLE: &str = "Cannot read the permission settings";
 const SETUP_STOPPED: &str = "The chat stopped before it started.";
@@ -160,8 +159,10 @@ fn chosen_model(host: &Host, policy: &ModelPolicy) -> Result<Model, String> {
         .or_else(|| read_model(&host.state, StoredMode::Build).filter(|spec| policy.allows(spec)))
         .or_else(|| host.default_model.clone());
     match spec {
-        Some(spec) if !policy.allows(&spec) => Err(format!("{MODEL_NOT_ALLOWED} {spec}.")),
-        Some(spec) => Model::from_spec(&spec).map_err(|error| format!("{INVALID_MODEL}: {error}")),
+        Some(spec) => {
+            policy.check(&spec).map_err(|refusal| refusal.to_string())?;
+            Model::from_spec(&spec).map_err(|error| format!("{INVALID_MODEL}: {error}"))
+        }
         None => available_default(policy).ok_or_else(|| NO_MODEL.to_owned()),
     }
 }

@@ -12,7 +12,6 @@ use test_case::test_case;
 
 use super::methods::SESSION_NEW;
 use super::{Client, Reply, isolated};
-use crate::dispatch::MODEL_NOT_ALLOWED;
 use crate::lifecycle::{META_MODEL, META_SPACE, SPACE_NOT_AN_ID};
 use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
@@ -23,6 +22,7 @@ const ACTOR: &str = "test";
 const MODEL_CATEGORY: &str = "model";
 const PROMPT: &str = "Say hello.";
 const REPLY: &str = "Hello.";
+const MODEL_BLOCKED: &str = "The space \"Release\" blocks the model openai/gpt-5.6-sol";
 
 /// A space whose agents may chat with `model` alone.
 fn space_with(model: &str) -> SpaceId {
@@ -120,7 +120,7 @@ fn a_session_offers_only_the_models_its_space_allows() {
 #[test_case(|_| json!({META_SPACE: "somewhere"}), SPACE_NOT_AN_ID; "not_an_id")]
 #[test_case(
     |space| json!({META_SPACE: space, META_MODEL: SELECTED_SPEC}),
-    MODEL_NOT_ALLOWED;
+    MODEL_BLOCKED;
     "a_model_the_space_blocks"
 )]
 fn a_start_its_space_cannot_take_is_refused(meta: fn(SpaceId) -> Value, reason: &str) {

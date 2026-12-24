@@ -238,7 +238,6 @@ const RELOCATION_STORAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITER_STILL_SHARED: &str = "storage writer still has active owners";
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const DELETE_BUSY_ERR: &str = "wait for the session to become idle before deleting it";
-const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
 const INVALID_MODEL_ERR: &str = "Invalid model";
 const PROVIDER_INIT_ERR: &str = "Failed to create provider";
 const NOT_LIVE_ERR: &str = "session not live";
@@ -1545,9 +1544,9 @@ impl SpawnCtx {
     }
 
     fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
-        if !self.model_policy.allows(spec) {
-            return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
-        }
+        self.model_policy
+            .check(spec)
+            .map_err(|refusal| refusal.to_string())?;
         let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
         let provider = from_model(&mut model, self.timeouts)
             .map_err(|e| format!("{PROVIDER_INIT_ERR}: {e}"))?;

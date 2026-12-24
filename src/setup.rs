@@ -79,11 +79,7 @@ pub fn resolve_model(
 ) -> Result<Model> {
     let policy = &provider_config.model_policy;
     if let Some(spec) = explicit {
-        if !policy.allows(spec) {
-            return Err(eyre!(
-                "model {spec:?} is not allowed by provider model policy"
-            ));
-        }
+        policy.check(spec)?;
         return Model::from_spec(spec).context("invalid --model spec");
     }
     if let Some(spec) = read_model(storage, mode) {
@@ -98,11 +94,9 @@ pub fn resolve_model(
         );
     }
     if let Some(spec) = provider_config.default_model.as_deref() {
-        if !policy.allows(spec) {
-            return Err(eyre!(
-                "default model {spec:?} is not allowed by provider model policy"
-            ));
-        }
+        policy
+            .check(spec)
+            .context("the configured default_model cannot be used")?;
         return Model::from_spec(spec).context("invalid default_model in config");
     }
     available_default(policy).ok_or_else(|| {
@@ -111,7 +105,7 @@ pub fn resolve_model(
         } else {
             ""
         };
-        color_eyre::eyre::eyre!(
+        eyre!(
             "no provider available - set an API key (e.g. ANTHROPIC_API_KEY), run `caudra auth login`, or use -m to specify a model{policy_note}\n\nSee https://caudra.ai/docs/providers/ for setup instructions"
         )
     })
