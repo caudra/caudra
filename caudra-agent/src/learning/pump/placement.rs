@@ -12,6 +12,7 @@ use crate::learning::dream::{
 use crate::learning::runner;
 use crate::memory::audience::Audience;
 use crate::memory::store::{MemoryError, MemoryStore, NoteFile, journal_body, now_ms};
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::{
     StateDir, learning::FinishedRun, memory_journal::MemoryJournal, memory_placement::Work,
 };
@@ -75,7 +76,13 @@ fn render_field(audience: &Audience, field: &str, value: &mut Value) {
 }
 
 impl Batch {
-    fn prepare(state: &StateDir, cwd: &Path, work: Work, run: i64) -> Result<Self, MemoryError> {
+    fn prepare(
+        state: &StateDir,
+        cwd: &Path,
+        space: &SpaceContext,
+        work: Work,
+        run: i64,
+    ) -> Result<Self, MemoryError> {
         let journal = MemoryJournal::open(state)?;
         let catalog = catalog(state, cwd)?;
         let scopes: Vec<_> = catalog.keys().cloned().collect();
@@ -156,7 +163,7 @@ impl Batch {
             stores,
             shown,
             ground,
-            audience: Audience::read(state, cwd),
+            audience: Audience::read(state, cwd, &space.held()),
         })
     }
 
@@ -370,8 +377,12 @@ impl Shared {
         work: Work,
         run: i64,
     ) -> Result<(RunCounts, String, u64), MemoryError> {
-        let (state, cwd) = (self.deps.state.clone(), self.deps.cwd.clone());
-        let batch = smol::unblock(move || Batch::prepare(&state, &cwd, work, run)).await?;
+        let (state, cwd, space) = (
+            self.deps.state.clone(),
+            self.deps.cwd.clone(),
+            self.host.space.clone(),
+        );
+        let batch = smol::unblock(move || Batch::prepare(&state, &cwd, &space, work, run)).await?;
         if batch.shown.is_empty() {
             return Ok((RunCounts::default(), String::new(), 0));
         }
@@ -402,10 +413,11 @@ impl Shared {
             || (None, String::new(), 0),
             |r| (r.report.ok(), r.model, r.tokens),
         );
-        let (owner, state, cwd) = (
+        let (owner, state, cwd, space) = (
             self.owner.clone(),
             self.deps.state.clone(),
             self.deps.cwd.clone(),
+            self.host.space.held().space(),
         );
         smol::unblock(move || {
             let current = catalog(&state, &cwd)?;
@@ -428,6 +440,7 @@ impl Shared {
                     owner: &owner,
                     model: &model,
                     state: &state,
+                    space,
                 },
             )?;
             Ok((counts, model, tokens))
@@ -438,9 +451,11 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, Choice, Choices, Dreamer, Place, catalog};
+    use super::{Batch, Choice, Choices, Dreamer, Place, SpaceContext, catalog};
     use crate::learning::dream::{accept_op, accept_op_edits, placement::may_inspect, revert_run};
+    use crate::memory::collections::tests::everywhere_in;
     use crate::memory::store::{MemoryStore, now_ms};
+    use crate::spaces::tests::Fixture;
     use caudra_storage::{
         StateDir,
         learning::LearningStore,
@@ -448,11 +463,16 @@ mod tests {
         memory_journal::{EntryOrigin, MemoryJournal},
         memory_placement::ReviewSpec,
         project_identity::ProjectId,
+        project_registry::DecidedBy,
+        sessions::SessionDatabase,
+        spaces::{GENERAL, ItemKind},
     };
     use serde_json::json;
     use std::path::Path;
     use tempfile::TempDir;
     use test_case::test_case;
+
+    const TEAM: &str = "team";
 
     #[test_case("node_private"; "preview_audiences")]
     fn placement_prompt_describes_changes_without_modifying_the_saved_spec(node: &str) {
@@ -521,6 +541,7 @@ mod tests {
         let batch = Batch::prepare(
             state,
             cwd,
+            &SpaceContext::detached(),
             journal.pending_placement(project).unwrap().unwrap(),
             run,
         )
@@ -564,6 +585,7 @@ mod tests {
                     owner: "worker",
                     model: "test",
                     state: &state,
+                    space: GENERAL,
                 },
             )
             .unwrap();
@@ -576,6 +598,58 @@ mod tests {
             local.file("nested.md").unwrap().as_deref(),
             Some("reviewed")
         );
+    }
+
+    #[test]
+    fn a_review_covers_only_collections_of_the_projects_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let team = everywhere_in(&fixture.state, TEAM, fixture.home);
+        let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).unwrap();
+
+        let covered = catalog(&fixture.state, &fixture.cwd).unwrap();
+
+        let scopes: Vec<&String> = covered.keys().collect();
+        assert_eq!(scopes, [team.scope(), local.scope()]);
+    }
+
+    #[test]
+    fn a_moved_project_keeps_its_reviews_open() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, cwd) = (&fixture.state, &fixture.cwd);
+        everywhere_in(state, TEAM, fixture.home);
+        let local = MemoryStore::for_cwd(state, cwd).unwrap();
+        local
+            .write("sample.md", "Sample note", &EntryOrigin::Learner(1))
+            .unwrap();
+        let (learning, run, batch) = review(state, cwd, local.scope(), true);
+        let choice = |item: &usize| Choice {
+            item: *item,
+            to: TEAM.into(),
+        };
+        let choices = Choices {
+            placements: batch.shown.keys().map(choice).collect(),
+        };
+        let dreamer = Dreamer {
+            run_id: run,
+            owner: "worker",
+            model: "test",
+            state,
+            space: fixture.home,
+        };
+        batch.apply(Some(&choices), &dreamer).unwrap();
+
+        SessionDatabase::open_state(state)
+            .unwrap()
+            .spaces()
+            .set_home(
+                ItemKind::Project,
+                &fixture.project.to_string(),
+                fixture.other,
+                "test",
+            )
+            .unwrap();
+
+        assert!(may_inspect(state, cwd, &learning, run));
     }
 
     enum Conflict {
@@ -645,6 +719,7 @@ mod tests {
                     owner: "worker",
                     model: "test",
                     state: &state,
+                    space: GENERAL,
                 },
             )
             .unwrap();
@@ -725,6 +800,7 @@ mod tests {
                     owner: "worker",
                     model: "test",
                     state: &state,
+                    space: GENERAL,
                 },
             )
             .unwrap();

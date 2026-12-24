@@ -1920,7 +1920,7 @@ pub fn prompt(
     let output = match variant {
         PromptVariant::System => {
             let memory = MemoryBaseline::adopt(
-                Collections::open(&storage, &cwd, open_memory_store(Some(&storage), &cwd)),
+                Collections::open(&storage, &cwd, open_memory_store(&storage, &cwd), &space),
                 None,
                 config.agent.memory.index,
             );

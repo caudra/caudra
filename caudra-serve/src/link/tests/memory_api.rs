@@ -12,6 +12,7 @@ use caudra_agent::learning::dream::placement::catalog as placement_catalog;
 use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
 use caudra_agent::memory::visibility;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::tokens::estimate_tokens;
 use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
@@ -1305,7 +1306,8 @@ fn the_hub_itself_holds_a_collection_as_self_until_it_stops_using_it() {
     let again = rig.assign(TEAM, SELF_NODE, false);
     let held_hidden = assigned_to(&rig, TEAM, SELF_NODE);
     let listed_hidden = listed_json(&rig, ID_FIELD, TEAM)[USED_HERE_FIELD].clone();
-    let seen = visibility::visible(&rig.hub_state(), Path::new(SESSION_CWD));
+    let every_space = SpaceContext::detached().held();
+    let seen = visibility::visible(&rig.hub_state(), Path::new(SESSION_CWD), &every_space);
     let added = rig.assign(TEAM, SELF_NODE, true);
 
     assert_eq!(

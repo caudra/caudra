@@ -17,7 +17,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::LearningTarget;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::learning::{LearningEdit, LearningStore, Proposal, StoredEdit};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_groups::{
@@ -164,7 +166,8 @@ pub struct Reach {
 
 /// The places a dream reaches: the project's own memory, and, when the
 /// session reads shared memory at all (`no_global_memory` is off), each
-/// shared collection the project at `cwd` sees whose folder is there:
+/// shared collection of `space` the project at `cwd` sees whose folder is
+/// there:
 /// - one mirrored from a hub only takes notes moved in from the project's
 ///   own memory, as the hub alone changes it otherwise,
 /// - one a dream took within a day, from any project, only takes notes,
@@ -173,6 +176,7 @@ pub fn reach(
     project: Arc<MemoryStore>,
     state: &StateDir,
     cwd: &Path,
+    space: &SpaceContext,
     no_global_memory: bool,
     now_ms: i64,
 ) -> Reach {
@@ -185,7 +189,7 @@ pub fn reach(
     if no_global_memory {
         return reach;
     }
-    let visible = Collections::open(state, cwd, Some(project));
+    let visible = Collections::open(state, cwd, Some(project), space).own();
     for (meta, shared) in visible.shared_rows() {
         let store = &shared.store;
         if !store.available() {
@@ -257,13 +261,14 @@ pub fn mark_dreamed(
 }
 
 /// The dream run that applies a plan: its id, the owner of the lease it runs
-/// under, the model that wrote the plan, and the state directory its
-/// collections live in.
+/// under, the model that wrote the plan, the state directory its
+/// collections live in, and the space those it creates belong to.
 pub struct Dreamer<'a> {
     pub run_id: i64,
     pub owner: &'a str,
     pub model: &'a str,
     pub state: &'a StateDir,
+    pub space: SpaceId,
 }
 
 /// Applies each planned operation as `dreamer`'s in the stores its places
@@ -866,6 +871,8 @@ mod tests {
     use caudra_storage::learning::{DREAM, FinishedRun};
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use caudra_storage::memory_index::IndexRow;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -879,6 +886,7 @@ mod tests {
     use crate::learning::problem;
     use crate::learning::pump::LEARNED;
     use crate::memory::store::Source;
+    use crate::spaces::tests::space;
 
     const PROJECT: &str = "/work/project";
     const OWNER: &str = "dreamer";
@@ -1070,6 +1078,7 @@ mod tests {
                 owner: OWNER,
                 model: MODEL,
                 state: &self.state,
+                space: GENERAL,
             }
         }
 
@@ -1798,6 +1807,7 @@ mod tests {
         DreamedToday,
         MirroredFromAHub,
         SharedFromThisHub,
+        InABorrowingSpace,
     }
 
     #[test_case(Session::Local => vec![TARGET.to_owned()] ; "only_the_write_target")]
@@ -1805,6 +1815,7 @@ mod tests {
     #[test_case(Session::DreamedToday => Vec::<String>::new() ; "a_collection_dreamed_today")]
     #[test_case(Session::MirroredFromAHub => Vec::<String>::new() ; "a_collection_mirrored_from_a_hub")]
     #[test_case(Session::SharedFromThisHub => vec![TARGET.to_owned()] ; "a_collection_this_hub_shares")]
+    #[test_case(Session::InABorrowingSpace => Vec::<String>::new() ; "a_collection_another_space_shares")]
     fn a_dream_reaches_a_collection_only_from_a_plain_local_session(
         session: Session,
     ) -> Vec<String> {
@@ -1830,11 +1841,23 @@ mod tests {
         drop(journal);
         let project = fixture.memory.clone();
         let no_global_memory = matches!(session, Session::NoGlobalMemory);
+        let space = if let Session::InABorrowingSpace = session {
+            let borrower = space(&fixture.state, OTHER_OWNER);
+            SessionDatabase::open_state(&fixture.state)
+                .unwrap()
+                .spaces()
+                .share(ItemKind::Memory, TARGET, borrower, Some(Access::Use), OWNER)
+                .unwrap();
+            SpaceContext::enter(&fixture.state, None, borrower).unwrap()
+        } else {
+            SpaceContext::detached()
+        };
 
         let reach = reach(
             project,
             &fixture.state,
             Path::new(PROJECT),
+            &space,
             no_global_memory,
             NOW_MS,
         );

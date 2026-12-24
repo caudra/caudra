@@ -47,7 +47,7 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile, TaskProf
 use crate::session::control::SessionSettings;
 use crate::template::{self, Vars};
 use crate::tools::execution::{configure_declared, execution_slots};
-use crate::tools::native::memory::{SHARED_RULE_OWNER, folder_rules};
+use crate::tools::native::memory::permission_rules;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{
     DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolDefinitions, ToolFilter,
@@ -74,6 +74,7 @@ pub struct PreparedContext<'a> {
     tools: Cow<'a, Value>,
     messages: Cow<'a, [Message]>,
     cwd: PathBuf,
+    space: SpaceContext,
     inventory: ContextInventory,
 }
 
@@ -88,6 +89,7 @@ impl PreparedContext<'_> {
             tools: Cow::Owned(self.tools.into_owned()),
             messages: Cow::Owned(self.messages.into_owned()),
             cwd: self.cwd,
+            space: self.space,
             inventory: self.inventory,
         }
     }
@@ -107,7 +109,7 @@ impl PreparedContext<'_> {
     /// Reads the project's memory and counts the request.
     fn counted(self) -> (ContextPublisher, ContextSnapshot) {
         let mut inventory = self.inventory;
-        inventory.memory = ContextMemoryInventory::at(&self.cwd);
+        inventory.memory = ContextMemoryInventory::at(&self.cwd, &self.space);
         let snapshot = ContextSnapshot::capture(ContextCapture {
             readiness: ContextReadiness::PreparedNextRequest,
             mode: &self.mode,
@@ -446,15 +448,12 @@ impl TurnAssembler {
         self.memory.collections()
     }
 
-    /// Lets the tools work without asking in the folders of the shared
-    /// collections the session sees now, once they are no longer `before`:
-    /// a collection it stopped seeing loses its grant.
-    fn regrant_memory_folders(&self, before: &[PathBuf]) {
-        let now = self.memory.collections().shared_dirs();
-        if now != before {
-            self.base
-                .permissions
-                .replace_plugin_rules(SHARED_RULE_OWNER, folder_rules(now));
+    /// Lets the tools work without asking in the folders of the memory the
+    /// session sees now, in place of what another session of this process,
+    /// or this one before, was granted.
+    fn grant_memory_folders(&self) {
+        for (owner, rules) in permission_rules(self.memory.collections()) {
+            self.base.permissions.replace_plugin_rules(owner, rules);
         }
     }
 
@@ -572,6 +571,7 @@ impl TurnAssembler {
         self.instructions = InstructionBaseline::adopt(instructions, history.epoch());
         self.resolve_project().await;
         self.memory = self.open_memory(history).await;
+        self.grant_memory_folders();
         if let Some(outputs) = &self.base.tool_output_store {
             history
                 .load_media(&MediaStore::new(outputs.state_dir()))
@@ -738,7 +738,6 @@ impl TurnAssembler {
             Instant::now(),
         );
         let origin = self.base.session_id.clone();
-        let shared_dirs = self.memory.collections().shared_dirs();
         let memory = self
             .memory
             .refresh(history, origin.as_ref().map(SessionRef::as_str), rebuild)
@@ -749,7 +748,7 @@ impl TurnAssembler {
         } else {
             self.instructions.drift(current, epoch)
         };
-        self.regrant_memory_folders(&shared_dirs);
+        self.grant_memory_folders();
         self.install(mode, plan, &thinking, &route);
         for input in inputs.iter_mut() {
             if let Some(prompt) = &input.prompt {
@@ -825,8 +824,7 @@ impl TurnAssembler {
         let params = self.agent_params(&effective, &selected, turn.slots, turn.tool_filter);
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();
-        let memory_store = self.memory.store().cloned();
-        let recall_collections = self.memory.collections().for_decisions().cloned().collect();
+        let collections = self.memory.collections().clone();
         let mcp = self.mcp.clone();
         let local_tools = Arc::clone(&self.local_tools);
         let main_prefix = self.main_prefix.clone();
@@ -845,8 +843,7 @@ impl TurnAssembler {
                 event_tx: wiring.event_tx,
                 tools,
                 tools_fixed: true,
-                memory_store,
-                recall_collections,
+                collections,
             },
         )
         .with_loaded_instructions(loaded)
@@ -1020,6 +1017,7 @@ impl TurnAssembler {
             tools: Cow::Borrowed(&self.tools),
             messages,
             cwd: PathBuf::from(self.cwd()),
+            space: self.base.space.clone(),
             inventory,
         })
     }
@@ -1051,6 +1049,7 @@ impl TurnAssembler {
             PathBuf::from(self.cwd()),
             &self.base.config.memory,
             history,
+            &self.base.space,
         )
         .await
     }
@@ -1103,7 +1102,6 @@ impl ContextRefresh for TurnAssembler {
                 crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
                 crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
             );
-            let shared_dirs = self.memory.collections().shared_dirs();
             let mut memory = self.memory.clone();
             let origin = self.base.session_id.clone();
             let memory_notice = memory
@@ -1194,13 +1192,12 @@ impl ContextRefresh for TurnAssembler {
                 tool_filter,
                 loaded_instructions: instructions.loaded().clone(),
                 task_environment: vars.clone(),
-                memory_store: memory.store().cloned(),
-                recall_collections: memory.collections().for_decisions().cloned().collect(),
+                collections: memory.collections().clone(),
             };
             self.base.task_environment = vars;
             self.instructions = instructions;
             self.memory = memory;
-            self.regrant_memory_folders(&shared_dirs);
+            self.grant_memory_folders();
             self.tools = tools;
             self.hosted = definitions.hosted;
             self.mcp = self
@@ -1392,20 +1389,36 @@ fn binds_thinking(history: &[Message]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
+pub(crate) mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
+    use arc_swap::ArcSwap;
+    use caudra_config::ToolKey;
+    use caudra_config::spaces::SpaceContext;
     use caudra_providers::{
         ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, Role,
     };
+    use caudra_storage::id::{SessionId, SessionRef, SpaceId};
+    use caudra_storage::memory_collections::{Collection, DEFAULT_COLLECTION};
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, ItemKind};
+    use caudra_storage::tool_outputs::ToolOutputStore;
     use serde_json::json;
     use test_case::test_case;
 
     use super::{
-        Duration, framed_system, model_purpose, rebuild_after, refreshed_environment,
-        restored_notice, tool_names,
+        AgentParams, Collections, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots,
+        TurnAssembler, TurnSession, framed_system, model_purpose, permission_rules, rebuild_after,
+        refreshed_environment, restored_notice, tool_names,
     };
+    use crate::memory::store::{MemoryStore, collection_dir};
+    use crate::spaces::tests::Fixture;
     use crate::template::{self, Vars};
+    use crate::tools::test_support::stub_ctx_in;
+    use crate::tools::{
+        FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_WRITE_TOOL_NAME, MEMORY_TOOL_NAME,
+    };
     use crate::{AgentMode, History, Message};
 
     const BUILT_PROMPT: &str = "built";
@@ -1419,6 +1432,88 @@ mod tests {
     const THOUGHT: &str = "thought";
     const SIGNATURE: &str = "signature";
     const REPLY: &str = "reply";
+    const ROOT_CALL: &str = "root";
+
+    /// A session of `space` in the fixture's folder that has read nothing
+    /// yet, on the parameters `configure` leaves.
+    pub(crate) fn assembler(
+        fixture: &Fixture,
+        space: SpaceId,
+        configure: impl FnOnce(&mut AgentParams),
+    ) -> TurnAssembler {
+        let mut ctx = stub_ctx_in(&fixture.cwd, Vec::new());
+        ctx.space = fixture.context(space);
+        ctx.session_id = Some(SessionRef::from_id(SessionId::generate()));
+        ctx.task_environment = template::env_vars_at(&fixture.cwd);
+        ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(fixture.state.clone())));
+        let slot = ModelSlot {
+            model: Model::clone(&ctx.model),
+            provider: Arc::clone(&ctx.provider),
+            home: None,
+        };
+        let (provider, model) = (Arc::clone(&slot.provider), slot.model.clone());
+        let mut base = AgentParams::from_context(&ctx, provider, model, ROOT_CALL.to_owned());
+        configure(&mut base);
+        let slot = Arc::new(ArcSwap::from_pointee(slot));
+        TurnAssembler::new(TurnSession {
+            base,
+            profile: None,
+            mcp: None,
+            elicitors: None,
+            slots: Arc::new(ResolvedSlots::default()),
+            settings: LiveSettings::default(),
+            model_slot: Arc::clone(&slot),
+            effective_model_slot: slot,
+            mode: Arc::new(ArcSwap::from_pointee(AgentMode::Build)),
+            excluded_tools: Vec::new(),
+            system_override: None,
+            append_system: None,
+            local_tools: LocalTools::default(),
+            main_prefix: None,
+            prefix_hook: None,
+        })
+    }
+
+    #[test_case(None, &[] ; "hidden_notes")]
+    #[test_case(Some(Access::Read), &[MEMORY_TOOL_NAME] ; "notes_it_reads")]
+    #[test_case(Some(Access::Use), &[MEMORY_TOOL_NAME, FILE_WRITE_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME] ; "notes_it_uses")]
+    fn opening_replaces_startup_grants(access: Option<Access>, granted: &[&str]) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
+        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, access);
+        let mut assembler = assembler(&fixture, fixture.other, |_| {});
+        let permissions = Arc::clone(&assembler.base().permissions);
+        let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).unwrap();
+        let folders = [
+            local.source().dir().to_owned(),
+            collection_dir(&fixture.state, &Collection::fallback()),
+        ];
+        let everything = Collections::open(
+            &fixture.state,
+            &fixture.cwd,
+            Some(local),
+            &SpaceContext::detached(),
+        );
+        for (owner, rules) in permission_rules(&everything) {
+            permissions.replace_plugin_rules(owner, rules);
+        }
+
+        smol::block_on(assembler.initialize(&mut History::default())).unwrap();
+
+        let rules = permissions.active_policy();
+        let unasked = |folder: &Path| -> Vec<ToolKey> {
+            let scope = format!("{}/**", folder.display());
+            rules
+                .iter()
+                .filter(|active| active.rule.scope.as_ref() == Some(&scope))
+                .map(|active| active.rule.tool.clone())
+                .collect()
+        };
+        let granted: Vec<ToolKey> = granted.iter().map(|tool| ToolKey::native(tool)).collect();
+        for folder in &folders {
+            assert_eq!(unasked(folder), granted, "{}", folder.display());
+        }
+    }
 
     fn reply(transport: ReasoningTransport, thought: bool) -> Message {
         let mut content = vec![ContentBlock::Text { text: REPLY.into() }];

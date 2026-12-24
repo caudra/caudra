@@ -633,9 +633,13 @@ impl PermissionManager {
     }
 
     /// Replaces the rules `owner` registered in the plugin rule store, which
-    /// every manager sharing that store sees.
+    /// every manager sharing that store sees. The rules it already holds
+    /// change nothing, so no pending request is looked at again.
     pub fn replace_plugin_rules(&self, owner: &str, rules: Vec<PermissionRule>) {
-        self.plugin_rules.replace(owner, rules);
+        let held = self.plugin_rules.lock().get(owner).cloned();
+        if held.unwrap_or_default() != rules {
+            self.plugin_rules.replace(owner, rules);
+        }
     }
 
     /// Every decision a call site asks for names the canonical project, which

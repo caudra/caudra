@@ -15,7 +15,8 @@ use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use caudra_config::{Effect, ToolKey};
+use caudra_config::spaces::SpaceContext;
+use caudra_config::{Effect, PermissionRule, ToolKey};
 use caudra_providers::estimate_tokens;
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
@@ -23,6 +24,7 @@ use caudra_storage::memory_journal::{
     EntryKind, EntryMeta, EntryOrigin, MemoryJournalError, Provenance,
 };
 use caudra_storage::projects::state_root;
+use caudra_storage::spaces::Access;
 use caudra_workspace::RecordScope;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -33,11 +35,8 @@ use crate::memory::collections::{CATALOG, Collections, LOCAL};
 use crate::memory::relevance::{self, COLLECTION_READ_HINT, Judge};
 use crate::memory::search::{Candidate, Hit, MAX_HITS, terms};
 use crate::memory::snapshot::EntryStatus;
-use crate::memory::store::{
-    MemoryError, MemoryStore, collection_dir, leaf_kind, local_dir, note_name,
-};
+use crate::memory::store::{MemoryError, MemoryStore, leaf_kind, local_dir, note_name};
 use crate::memory::tree::{self, Part};
-use crate::memory::visibility;
 use crate::permissions::PermissionResourceAccess;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
@@ -59,11 +58,10 @@ pub const DESCRIPTION: &str = "Persistent memory across sessions, kept in collec
 
 pub const TOOL_USAGE: &str = "- Proactively save non-obvious project knowledge to **memory**, and rewrite a note under its name when its facts change.";
 
-/// Tools allowed to touch the notes directory without prompting. Notes sit
-/// outside the project, where an effectful tool would otherwise always ask on
-/// every call.
-const POLICY_TOOLS: &[&str] = &[
-    crate::tools::MEMORY_TOOL_NAME,
+/// Tools that may edit notes as files without prompting. Notes sit outside
+/// the project, where an effectful tool would otherwise always ask on every
+/// call.
+const FILE_TOOLS: &[&str] = &[
     crate::tools::FILE_WRITE_TOOL_NAME,
     crate::tools::FILE_EDIT_TOOL_NAME,
     crate::tools::FILE_APPLY_PATCH_TOOL_NAME,
@@ -76,26 +74,33 @@ pub const RULE_OWNER: &str = "native:memory";
 /// project's, so a run without global memory can withhold them.
 pub const SHARED_RULE_OWNER: &str = "native:memory-shared";
 
-/// The rules for every folder the notes of a session at `cwd` can live in,
-/// each set with its owner: its project's own, then the shared collections it
-/// sees.
-pub fn permission_rules(cwd: &Path) -> [(&'static str, Vec<caudra_config::PermissionRule>); 2] {
-    let shared = shared_dirs(cwd).into_iter().map(|(_, dir)| dir);
+/// The rules for the folder of the project at `cwd`, which hold until a
+/// session there opens its memory and replaces them with
+/// [`permission_rules`].
+pub fn startup_rules(cwd: &Path) -> Vec<PermissionRule> {
+    folder_rules(local_dir(cwd).ok().map(|dir| (dir, Access::Home)))
+}
+
+/// The rules for the folders of the `visible` notes, each set with its
+/// owner: the project's own, then the shared collections'.
+pub fn permission_rules(visible: &Collections) -> [(&'static str, Vec<PermissionRule>); 2] {
     [
-        (RULE_OWNER, folder_rules(local_dir(cwd))),
-        (SHARED_RULE_OWNER, folder_rules(shared)),
+        (RULE_OWNER, folder_rules(visible.local_folder())),
+        (SHARED_RULE_OWNER, folder_rules(visible.shared_folders())),
     ]
 }
 
-/// The rules that let the memory and file tools work in `dirs` without
-/// asking.
-pub fn folder_rules(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<caudra_config::PermissionRule> {
-    dirs.into_iter()
-        .flat_map(|dir| {
+/// The rules that let the memory tool work in `folders` without asking, and
+/// the file tools in those whose notes the session may change.
+fn folder_rules(folders: impl IntoIterator<Item = (PathBuf, Access)>) -> Vec<PermissionRule> {
+    folders
+        .into_iter()
+        .flat_map(|(dir, access)| {
             let scope = format!("{}/**", dir.display());
-            POLICY_TOOLS
-                .iter()
-                .map(move |tool| caudra_config::PermissionRule {
+            let editors = FILE_TOOLS.iter().filter(move |_| access != Access::Read);
+            iter::once(&crate::tools::MEMORY_TOOL_NAME)
+                .chain(editors)
+                .map(move |tool| PermissionRule {
                     tool: ToolKey::Native((*tool).into()),
                     scope: Some(scope.clone()),
                     effect: Effect::Allow,
@@ -104,26 +109,34 @@ pub fn folder_rules(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<caudra_confi
         .collect()
 }
 
-/// The folders of the shared collections a session at `cwd` sees, in
-/// visibility order. None without a state directory.
-pub fn shared_dirs(cwd: &Path) -> Vec<(Collection, PathBuf)> {
-    let Ok(state) = StateDir::resolve() else {
-        return Vec::new();
-    };
-    visible(&state, cwd)
-        .into_iter()
-        .map(|collection| {
-            let dir = collection_dir(&state, &collection);
-            (collection, dir)
-        })
-        .collect()
+/// The collections an agent of `space` sees at `cwd`.
+fn visible(cwd: &Path, space: &SpaceContext) -> Result<Collections, MemoryError> {
+    let state = state_of(space)?;
+    let local = MemoryStore::for_cwd(&state, cwd)?;
+    Ok(Collections::open(&state, cwd, Some(local), space))
 }
 
-fn visible(state: &StateDir, cwd: &Path) -> Vec<Collection> {
-    visibility::visible(state, cwd)
-        .iter()
-        .filter_map(|meta| Collection::from_scope(&meta.scope))
-        .collect()
+/// The collections a call of `ctx` works in from `cwd`, as its space sees
+/// them now, so it never acts on one the space has lost. A run without
+/// shared memory works only in `local`.
+pub(crate) fn collections(ctx: &ToolContext, cwd: &Path) -> Result<Collections, MemoryError> {
+    let collections = if ctx.is_incognito() {
+        Collections::try_open_read_only(&state_of(&ctx.space)?, cwd, &ctx.space)?
+    } else {
+        visible(cwd, &ctx.space)?
+    };
+    Ok(if ctx.config.no_global_memory {
+        collections.without_shared()
+    } else {
+        collections
+    })
+}
+
+fn state_of(space: &SpaceContext) -> Result<StateDir, MemoryError> {
+    match space.state_dir() {
+        Some(state) => Ok(state.clone()),
+        None => Ok(StateDir::resolve()?),
+    }
 }
 
 const COMMANDS: &[&str] = &["view", "zoom", "search", "read", "write", "delete"];
@@ -131,6 +144,8 @@ const GLOBAL_SCOPE_PREFIX: &str = "global/";
 pub(crate) const GLOBAL_WITHHELD: &str =
     "shared memory collections are not available to this run, which writes project instructions";
 const NOT_VISIBLE: &str = "is not a collection this session sees; visible:";
+const NONE_VISIBLE: &str = "none";
+const READ_SHARE: &str = "this session may read the notes of this collection, not change them";
 const CATALOG_HEADING: &str = "Collections this session sees:";
 const COLLECTION_FOLDER_MISSING: &str = "its folder is missing, so these notes are as last seen";
 const PATH_REQUIRED_FOR: &str = "'path' is required for";
@@ -308,53 +323,41 @@ pub struct MemoryNoteInventory {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryInventory {
-    pub directory: PathBuf,
+    /// The project's notes folder, while the session sees it.
+    pub directory: Option<PathBuf>,
     pub notes: Vec<MemoryNoteInventory>,
     pub unreadable_files: usize,
 }
 
-/// The project's notes, then those of every shared collection it sees,
-/// named `global/<collection>/<note>`.
-pub fn inventory(cwd: &Path) -> Option<MemoryInventory> {
-    let directory = local_dir(cwd).ok()?;
-    Some(inventory_with(&directory, &shared_dirs(cwd), &TOKEN_CACHE))
+/// The notes an agent of `space` sees at `cwd`: the project's, then those of
+/// every shared collection, named `global/<collection>/<note>`.
+pub fn inventory(cwd: &Path, space: &SpaceContext) -> Option<MemoryInventory> {
+    Some(inventory_with(&visible(cwd, space).ok()?, &TOKEN_CACHE))
 }
 
-fn inventory_with(
-    directory: &Path,
-    globals: &[(Collection, PathBuf)],
-    cache: &Mutex<notes::TokenCache>,
-) -> MemoryInventory {
-    let mut inventory = inventory_dir(directory, cache);
-    for (collection, dir) in globals {
-        let global = inventory_dir(dir, cache);
-        inventory.unreadable_files += global.unreadable_files;
+fn inventory_with(visible: &Collections, cache: &Mutex<notes::TokenCache>) -> MemoryInventory {
+    let mut inventory = MemoryInventory {
+        directory: visible.local_folder().map(|(dir, _)| dir),
+        notes: Vec::new(),
+        unreadable_files: 0,
+    };
+    for (collection, store) in visible.tagged() {
+        let prefix = collection
+            .map(|collection| format!("{GLOBAL_SCOPE_PREFIX}{collection}/"))
+            .unwrap_or_default();
+        let (notes, warnings) = notes::scan(
+            &store.source().dir(),
+            &mut cache.lock().unwrap_or_else(PoisonError::into_inner),
+        );
+        inventory.unreadable_files += warnings.len();
         inventory
             .notes
-            .extend(global.notes.into_iter().map(|note| MemoryNoteInventory {
-                name: format!("{GLOBAL_SCOPE_PREFIX}{collection}/{}", note.name),
-                ..note
+            .extend(notes.into_iter().map(|note| MemoryNoteInventory {
+                name: format!("{prefix}{}", note.name),
+                on_load_tokens: note.tokens,
             }));
     }
     inventory
-}
-
-fn inventory_dir(dir: &Path, cache: &Mutex<notes::TokenCache>) -> MemoryInventory {
-    let (notes, warnings) = notes::scan(
-        dir,
-        &mut cache.lock().unwrap_or_else(PoisonError::into_inner),
-    );
-    MemoryInventory {
-        directory: dir.to_path_buf(),
-        notes: notes
-            .into_iter()
-            .map(|note| MemoryNoteInventory {
-                name: note.name,
-                on_load_tokens: note.tokens,
-            })
-            .collect(),
-        unreadable_files: warnings.len(),
-    }
 }
 
 /// The collection a call acts on.
@@ -386,7 +389,8 @@ impl Place {
 struct Reach {
     place: Place,
     store: Arc<MemoryStore>,
-    /// Empty for a command that reads only its own collection.
+    /// What the session may do with the notes of `store`.
+    access: Access,
     visible: Collections,
     /// The project's directory name, as the decision engine reads it.
     project: String,
@@ -500,131 +504,43 @@ impl MemoryCall {
         self.cwd.get_or_init(|| ctx.permissions.project_cwd())
     }
 
-    fn store(&self, ctx: &ToolContext, place: &Place) -> Result<Arc<MemoryStore>, ToolError> {
-        match place {
-            Place::Local => open_store(self.cwd(ctx)),
-            Place::Shared(collection) => {
-                let state = StateDir::resolve().map_err(MemoryError::from)?;
-                Ok(MemoryStore::global(&state, collection)?)
-            }
+    /// Where the call acts: in the collection it names, which the session
+    /// must see, or else in `local`. A search that names none looks in all
+    /// of them, so any will do.
+    fn reach(&self, ctx: &ToolContext) -> Result<Reach, ToolError> {
+        let named = self.collection.as_deref();
+        if ctx.config.no_global_memory && named.is_some_and(|name| name != LOCAL) {
+            return Err(invalid(GLOBAL_WITHHELD));
         }
-    }
-
-    fn collections(&self, ctx: &ToolContext) -> Result<Collections, ToolError> {
-        let cwd = self.cwd(ctx);
-        let state = StateDir::resolve().map_err(MemoryError::from)?;
-        if ctx.is_incognito() {
-            return Ok(Collections::try_open_read_only(
-                &state,
-                cwd,
-                ctx.config.no_global_memory,
-            )?);
-        }
-        let local = open_store(cwd).ok();
-        Ok(if ctx.config.no_global_memory {
-            Collections::local_only(local)
-        } else {
-            Collections::open(&state, cwd, local)
-        })
-    }
-
-    /// What the call reads besides `place`: every collection the session
-    /// sees for a search and a write, none for the rest. A run without
-    /// shared memory sees only `local`.
-    fn reach(&self, ctx: &ToolContext, place: Place) -> Result<Reach, ToolError> {
-        let cwd = self.cwd(ctx);
-        let (store, visible) = if ctx.is_incognito() {
-            let visible = self.collections(ctx)?;
-            let store = match &place {
-                Place::Local => visible.local(),
-                Place::Shared(collection) => visible
-                    .shared()
-                    .find(|shared| &shared.collection == collection)
-                    .map(|shared| &shared.store),
-            }
-            .ok_or_else(|| invalid(GLOBAL_WITHHELD))?;
-            (Arc::clone(store), visible)
-        } else {
-            let store = self.store(ctx, &place)?;
-            let visible = match self.command {
-                Command::Search | Command::Write => self.collections(ctx)?,
-                Command::View | Command::Zoom | Command::Read | Command::Delete => {
-                    Collections::default()
-                }
+        let visible = collections(ctx, self.cwd(ctx))?;
+        let anywhere = (self.command == Command::Search)
+            .then(|| visible.names().next())
+            .flatten();
+        let name = named.or(anywhere).unwrap_or(LOCAL);
+        let Some((store, access)) = visible.named(name) else {
+            let names: Vec<&str> = visible.names().collect();
+            let names = if names.is_empty() {
+                NONE_VISIBLE.to_owned()
+            } else {
+                names.join(", ")
             };
-            (store, visible)
+            return Err(invalid(format!("`{name}` {NOT_VISIBLE} {names}")));
         };
         Ok(Reach {
-            place,
-            store,
-            visible,
-            project: state_root(cwd)
+            place: Collection::from_scope(store.scope()).map_or(Place::Local, Place::Shared),
+            store: Arc::clone(store),
+            access,
+            project: state_root(self.cwd(ctx))
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            visible,
         })
-    }
-
-    /// The collection the call names, which the session must see, or else
-    /// `local`.
-    fn place(&self, ctx: &ToolContext) -> Result<Place, ToolError> {
-        let Some(name) = self.collection.as_deref().filter(|name| *name != LOCAL) else {
-            return Ok(Place::Local);
-        };
-        if ctx.config.no_global_memory {
-            return Err(invalid(GLOBAL_WITHHELD));
-        }
-        let visible = if ctx.is_incognito() {
-            self.collections(ctx)?
-                .shared()
-                .map(|shared| shared.collection.clone())
-                .collect()
-        } else {
-            let state = StateDir::resolve().map_err(MemoryError::from)?;
-            visible(&state, self.cwd(ctx))
-        };
-        match visible
-            .iter()
-            .find(|collection| collection.as_str() == name)
-        {
-            Some(collection) => Ok(Place::Shared(collection.clone())),
-            None => {
-                let names: Vec<&str> = iter::once(LOCAL)
-                    .chain(visible.iter().map(Collection::as_str))
-                    .collect();
-                Err(invalid(format!(
-                    "`{name}` {NOT_VISIBLE} {}",
-                    names.join(", ")
-                )))
-            }
-        }
     }
 
     /// The folder holding the notes the call acts on.
     fn notes_dir(&self, ctx: &ToolContext) -> Option<PathBuf> {
-        match self.place(ctx).ok()? {
-            Place::Local => local_dir(self.cwd(ctx)).ok(),
-            Place::Shared(collection) => {
-                let state = StateDir::resolve().ok()?;
-                Some(collection_dir(&state, &collection))
-            }
-        }
-    }
-
-    /// The collections the session sees, one row each, for a `view`. `None`
-    /// while it sees only `local`.
-    fn catalog(&self, ctx: &ToolContext) -> Option<String> {
-        if ctx.config.no_global_memory {
-            return None;
-        }
-        let collections = self.collections(ctx).ok()?;
-        collections.shared().next()?;
-        Some(
-            iter::once(CATALOG_HEADING.to_owned())
-                .chain(collections.catalog(CATALOG))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+        Some(self.reach(ctx).ok()?.store.source().dir())
     }
 
     /// Reconciles first, so the call sees notes edited outside the tool. A
@@ -639,6 +555,10 @@ impl MemoryCall {
         judge: Option<&Judge>,
         rows: Option<&NoteSink>,
     ) -> Result<Answer, ToolError> {
+        if self.command.access() == PermissionResourceAccess::Write && reach.access == Access::Read
+        {
+            return Err(ToolError::new(ToolFailure::Denied, READ_SHARE));
+        }
         let store = reach.store.as_ref();
         if let Err(error) = store.reconcile() {
             warn!(
@@ -649,7 +569,7 @@ impl MemoryCall {
             );
         }
         match request {
-            Request::View => view(store).map(Answer::Found),
+            Request::View => view(reach).map(Answer::Found),
             Request::Zoom { id, n } => zoom(store, id, n, caller).map(Answer::Found),
             Request::Search(query) => {
                 let sources: Vec<(relevance::Place, &MemoryStore)> = match self.collection {
@@ -773,10 +693,10 @@ impl ToolInvocation for MemoryCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let answer = match self.request().and_then(|request| {
-                let place = self.place(ctx)?;
-                Ok((request, self.reach(ctx, place)?))
-            }) {
+            let answer = match self
+                .request()
+                .and_then(|request| Ok((request, self.reach(ctx)?)))
+            {
                 Ok((request, reach)) => {
                     let judge = judge(ctx);
                     let rows = ctx.note_sink();
@@ -790,21 +710,6 @@ impl ToolInvocation for MemoryCall {
                     .await
                 }
                 Err(error) => Err(error),
-            };
-            let answer = match answer {
-                Ok(Answer::Found(MemoryOutput::Lines {
-                    heading,
-                    lines,
-                    mut notices,
-                })) if self.command == Command::View => {
-                    notices.splice(0..0, self.catalog(ctx));
-                    Ok(Answer::Found(MemoryOutput::Lines {
-                        heading,
-                        lines,
-                        notices,
-                    }))
-                }
-                answer => answer,
             };
             self.reply(answer)
         })
@@ -820,14 +725,6 @@ fn judge(ctx: &ToolContext) -> Option<Judge> {
         permissions: Some(Arc::clone(&ctx.permissions)),
         cancel: ctx.cancel.clone(),
     })
-}
-
-/// The notes the memory tool reads: the project's at `cwd`.
-pub(crate) fn open_store(cwd: &Path) -> Result<Arc<MemoryStore>, ToolError> {
-    Ok(MemoryStore::for_cwd(
-        &StateDir::resolve().map_err(MemoryError::from)?,
-        cwd,
-    )?)
 }
 
 fn entry_origin(ctx: &ToolContext) -> EntryOrigin {
@@ -866,9 +763,22 @@ impl Caller {
     }
 }
 
-fn view(store: &MemoryStore) -> Result<MemoryOutput, ToolError> {
+/// The collections `reach` sees, one row each, for a `view`. `None` while
+/// it sees only `local`.
+fn catalog(reach: &Reach) -> Option<String> {
+    reach.visible.shared().next()?;
+    Some(
+        iter::once(CATALOG_HEADING.to_owned())
+            .chain(reach.visible.catalog(CATALOG))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn view(reach: &Reach) -> Result<MemoryOutput, ToolError> {
+    let store = reach.store.as_ref();
     let block = store.view()?;
-    let mut notices = Vec::new();
+    let mut notices: Vec<String> = catalog(reach).into_iter().collect();
     if !store.available() {
         notices.push(format!("{}: {COLLECTION_FOLDER_MISSING}.", store.scope()));
     }
@@ -1332,12 +1242,13 @@ mod tests {
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::decision_log::DecisionEffect;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
-    use caudra_storage::id::{ItemId, SessionRef};
+    use caudra_storage::id::{ItemId, SessionRef, SpaceId};
     use caudra_storage::memory_collections::{
         CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION,
     };
     use caudra_storage::memory_journal::MemoryJournal;
-    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{GENERAL, ItemKind};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1345,12 +1256,14 @@ mod tests {
     use super::*;
     use crate::decisions::memory_placement::tests::{PlacementEngine, SURE, UNSURE};
     use crate::decisions::{DecisionNote, ENGINE_UNREACHABLE, NoteAnchor, NoteOutcome};
+    use crate::memory::collections::tests::everywhere_in;
     use crate::memory::relevance::tests::{
         NoteEngine, RELATED, RELEVANT, assert_effects, note_judge,
     };
-    use crate::memory::store::{NAME_TRAVERSAL, Source};
+    use crate::memory::store::{NAME_TRAVERSAL, Source, collection_dir};
     use crate::memory::tree::{NODE, PENDING, VIEW, ZoomError};
     use crate::permissions::{PermissionExecutorKind, PermissionSubject};
+    use crate::spaces::tests::Fixture as Spaces;
     use crate::tools::MEMORY_TOOL_NAME;
     use crate::tools::TEST_ROOT;
     use crate::tools::native::OWNER;
@@ -1438,7 +1351,8 @@ mod tests {
             Reach {
                 place: Place::Local,
                 store: Arc::clone(&self.store),
-                visible: Collections::local_only(Some(Arc::clone(&self.store))),
+                access: Access::Home,
+                visible: Collections::local_only(Arc::clone(&self.store)),
                 project: PROJECT.to_owned(),
             }
         }
@@ -1454,7 +1368,13 @@ mod tests {
             Reach {
                 place,
                 store,
-                visible: Collections::open(&state, Path::new(CWD), Some(Arc::clone(&self.store))),
+                access: Access::Home,
+                visible: Collections::open(
+                    &state,
+                    Path::new(CWD),
+                    Some(Arc::clone(&self.store)),
+                    &SpaceContext::detached(),
+                ),
                 project: PROJECT.to_owned(),
             }
         }
@@ -2415,7 +2335,8 @@ mod tests {
         collection(HIDDEN_COLLECTION, CollectionDraft::default());
         collection(SENSITIVE_COLLECTION, everywhere(true));
 
-        let [(_, local), (owner, shared)] = permission_rules(cwd.path());
+        let visible = visible(cwd.path(), &SpaceContext::detached()).unwrap();
+        let [(_, local), (owner, shared)] = permission_rules(&visible);
 
         let scopes = |rules: &[caudra_config::PermissionRule]| -> Vec<String> {
             rules.iter().filter_map(|rule| rule.scope.clone()).collect()
@@ -2468,7 +2389,9 @@ mod tests {
         }
         let input = json!({ "command": "delete", "path": NOTE, "collection": name });
 
-        let place = call_at(input, cwd.path()).place(&stub_ctx(&AgentMode::Build));
+        let place = call_at(input, cwd.path())
+            .reach(&stub_ctx(&AgentMode::Build))
+            .map(|reach| reach.place);
 
         match reached {
             true => assert_eq!(
@@ -2503,6 +2426,68 @@ mod tests {
         );
     }
 
+    /// What `ctx` answers a call from the folder of `spaces` with.
+    fn run_in(spaces: &Spaces, ctx: &ToolContext, input: Value) -> ToolExecResult {
+        let call = Box::new(call_at(input, &spaces.cwd));
+        smol::block_on(call.execute(ctx))
+    }
+
+    fn ctx_of(spaces: &Spaces, space: SpaceId) -> ToolContext {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = spaces.context(space);
+        ctx
+    }
+
+    #[test]
+    fn hidden_and_missing_collections_answer_alike() {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        everywhere_in(&spaces.state, HIDDEN_COLLECTION, spaces.home);
+        let ctx = ctx_of(&spaces, spaces.other);
+
+        let [hidden, missing] = [HIDDEN_COLLECTION, WORK_COLLECTION].map(|name| {
+            let input = json!({ "command": "view", "collection": name });
+            let refused = run_in(&spaces, &ctx, input).output.unwrap_err();
+            refused.replace(name, "")
+        });
+
+        assert!(hidden.contains(NOT_VISIBLE), "{hidden}");
+        assert_eq!(hidden, missing);
+    }
+
+    #[test_case(write_input(NOTE, EDITED) ; "write")]
+    #[test_case(json!({ "command": "delete", "path": NOTE }) ; "delete")]
+    fn read_share_refuses_changes(mut input: Value) {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        let store = everywhere_in(&spaces.state, WORK_COLLECTION, spaces.home);
+        store.write(NOTE, BODY, &EntryOrigin::External).unwrap();
+        spaces.share(ItemKind::Memory, WORK_COLLECTION, Some(Access::Read));
+        input["collection"] = json!(WORK_COLLECTION);
+
+        let refused = run_in(&spaces, &ctx_of(&spaces, spaces.other), input);
+
+        assert_eq!(refused.output.unwrap_err(), format!("error: {READ_SHARE}"));
+        assert_eq!(
+            fs::read_to_string(store.source().dir().join(NOTE)).unwrap(),
+            BODY
+        );
+    }
+
+    #[test]
+    fn unsharing_reaches_the_next_call() {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        everywhere_in(&spaces.state, WORK_COLLECTION, spaces.home);
+        let ctx = ctx_of(&spaces, spaces.other);
+        let refused = || {
+            let input = json!({ "command": "view", "collection": WORK_COLLECTION });
+            run_in(&spaces, &ctx, input).is_error
+        };
+
+        spaces.share(ItemKind::Memory, WORK_COLLECTION, Some(Access::Use));
+        assert!(!refused());
+        spaces.share(ItemKind::Memory, WORK_COLLECTION, None);
+        assert!(refused());
+    }
+
     #[test_case(json!({ "command": "view", "collection": DEFAULT_COLLECTION }) ; "view")]
     #[test_case(json!({ "command": "read", "path": NOTE, "collection": DEFAULT_COLLECTION }) ; "read")]
     #[test_case(json!({ "command": "search", "query": BODY, "collection": DEFAULT_COLLECTION }) ; "search")]
@@ -2513,9 +2498,9 @@ mod tests {
         ctx.config.no_global_memory = true;
         let call = call_at(input, cwd.path());
 
-        let refused = call.place(&ctx).unwrap_err().to_string();
+        let refused = call.reach(&ctx).map(|reach| reach.place).unwrap_err();
 
-        assert!(refused.contains(GLOBAL_WITHHELD), "{refused}");
+        assert_eq!(refused.to_string(), GLOBAL_WITHHELD);
         assert!(call.notes_dir(&ctx).is_none());
         assert!(call.mutation_targets(&ctx).is_empty());
     }
@@ -2534,37 +2519,36 @@ mod tests {
 
     #[test]
     fn the_inventory_lists_collection_notes_after_the_projects() {
-        let project = tempdir();
-        let collection = tempdir();
-        fs::write(project.path().join(NOTE), BODY).unwrap();
-        fs::write(collection.path().join(OTHER), BODY).unwrap();
-        let globals = [(
-            Collection::new(WORK_COLLECTION).unwrap(),
-            collection.path().to_path_buf(),
-        )];
+        let notes = fixture();
+        notes.put(NOTE, BODY);
+        notes
+            .shared_store(DEFAULT_COLLECTION)
+            .write(OTHER, BODY, &EntryOrigin::External)
+            .unwrap();
 
         let found = inventory_with(
-            project.path(),
-            &globals,
+            &notes.shared_reach(Place::Local).visible,
             &Mutex::new(notes::TokenCache::default()),
         );
 
         let names: Vec<&str> = found.notes.iter().map(|note| note.name.as_str()).collect();
         assert_eq!(
             names,
-            [NOTE.to_owned(), format!("global/{WORK_COLLECTION}/{OTHER}")]
+            [
+                NOTE.to_owned(),
+                format!("global/{DEFAULT_COLLECTION}/{OTHER}")
+            ]
         );
     }
 
     /// Every note-touching tool needs a rule for every directory notes can
     /// live in, or the model gets a prompt for its own scratchpad.
     #[test]
-    fn permission_rules_cover_each_policy_tool() {
+    fn startup_rules_cover_each_tool_that_touches_notes() {
         let temp = tempdir();
-        let [(owner, rules), _] = permission_rules(temp.path());
-        assert_eq!(owner, RULE_OWNER);
+        let rules = startup_rules(temp.path());
         assert!(!rules.is_empty(), "the state directory always resolves");
-        for tool in POLICY_TOOLS {
+        for tool in iter::once(&MEMORY_TOOL_NAME).chain(FILE_TOOLS) {
             assert!(
                 rules.iter().any(|rule| {
                     matches!(&rule.tool, ToolKey::Native(name) if &**name == *tool)
@@ -2593,9 +2577,12 @@ mod tests {
             &format!("---\ntags: [project, rust]\n---\n{INVENTORY_BODY}"),
         );
 
-        let found = inventory_dir(&notes.dir, &Mutex::new(notes::TokenCache::default()));
+        let found = inventory_with(
+            &notes.reach().visible,
+            &Mutex::new(notes::TokenCache::default()),
+        );
 
-        assert_eq!(found.directory, notes.dir);
+        assert_eq!(found.directory, Some(notes.dir));
         assert_eq!(found.unreadable_files, 0);
         assert_eq!(
             found.notes,

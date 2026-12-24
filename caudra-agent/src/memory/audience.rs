@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use caudra_config::spaces::SpaceView;
 use caudra_storage::private_file::PrivateFile;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, Target};
 use caudra_storage::project_registry::{ProjectRecord, ProjectRegistryError};
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::ItemKind;
 use caudra_storage::{StateClass, StateDir};
 use serde::Deserialize;
 
@@ -13,6 +15,7 @@ use super::visibility::session_resolver;
 use crate::permissions::review::redact_text;
 
 const UNKNOWN: &str = "an unknown project";
+const NO_TARGETS: &str = "no targeted projects";
 const DESCRIPTION_BYTES: usize = 96;
 const NODE_REGISTRY: &str = "serve/nodes.json";
 const NODE_REGISTRY_LIMIT: usize = 1024 * 1024;
@@ -20,15 +23,17 @@ const NODE_REGISTRY_LIMIT: usize = 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Audience {
     projects: HashMap<ProjectId, ProjectRecord>,
+    /// Those of `projects` the space does not know of.
+    hidden: HashSet<ProjectId>,
     aliases: HashMap<ProjectId, ProjectId>,
     at: Option<ProjectMatch>,
     nodes: HashMap<String, String>,
 }
 
 impl Audience {
-    pub(crate) fn read(state: &StateDir, cwd: &Path) -> Self {
+    pub(crate) fn read(state: &StateDir, cwd: &Path, view: &SpaceView) -> Self {
         let at = session_resolver(state).project_for(cwd);
-        let (projects, aliases) =
+        let (projects, aliases): (HashMap<ProjectId, ProjectRecord>, _) =
             SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
                 .ok()
                 .and_then(|db| {
@@ -43,6 +48,11 @@ impl Audience {
                 })
                 .unwrap_or_default();
         Self {
+            hidden: projects
+                .keys()
+                .filter(|id| !view.sees(ItemKind::Project, &id.to_string()))
+                .copied()
+                .collect(),
             projects,
             aliases,
             at,
@@ -54,12 +64,12 @@ impl Audience {
         self.aliases.get(&id).copied().unwrap_or(id)
     }
 
+    /// The projects `targets` name, without those the space does not know
+    /// of.
     pub(crate) fn targets(&self, targets: &[Target]) -> String {
-        if targets.is_empty() {
-            return "no targeted projects".to_owned();
-        }
         let targets = targets
             .iter()
+            .filter(|target| !self.hidden.contains(&self.canonical(target.project)))
             .map(|t| {
                 let id = self.canonical(t.project);
                 let record = self.projects.get(&id);
@@ -87,6 +97,9 @@ impl Audience {
                 s
             })
             .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return NO_TARGETS.to_owned();
+        }
         one_line(&targets.join("; "))
     }
 
@@ -144,8 +157,10 @@ fn node_labels(state: &StateDir) -> Option<HashMap<String, String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Audience, UNKNOWN};
+    use super::{Audience, NO_TARGETS, UNKNOWN};
     use crate::projects;
+    use crate::spaces::tests::Fixture;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::project_identity::{ProjectId, Target};
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectEdit, ProjectKind};
@@ -190,7 +205,7 @@ mod tests {
             )
             .unwrap();
         projects::bind(&state, cwd.path(), billing.id, DecidedBy::Operator).unwrap();
-        let audience = Audience::read(&state, cwd.path());
+        let audience = Audience::read(&state, cwd.path(), &SpaceContext::detached().held());
         let mut target = Target {
             project: alias,
             subpath: None,
@@ -208,5 +223,21 @@ mod tests {
             }]),
             UNKNOWN
         );
+    }
+
+    #[test]
+    fn a_hidden_project_is_no_target() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let target = Target {
+            project: fixture.project,
+            subpath: None,
+        };
+        let targets = |space| {
+            let view = fixture.context(space).held();
+            Audience::read(&fixture.state, &fixture.cwd, &view).targets(slice::from_ref(&target))
+        };
+
+        assert_ne!(targets(fixture.home), NO_TARGETS);
+        assert_eq!(targets(fixture.other), NO_TARGETS);
     }
 }

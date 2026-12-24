@@ -18,7 +18,7 @@ use caudra_storage::memory_groups::{BodyChange, RunLedger};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
 use caudra_storage::project_identity::ProjectMatch;
 use caudra_storage::sessions::SessionError;
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::ItemKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
@@ -428,7 +428,7 @@ pub(super) fn apply(
                     &planned.collection,
                     &planned.draft,
                     CreatedBy::Dreamer,
-                    GENERAL,
+                    dreamer.space,
                     request,
                     &run,
                 )
@@ -485,7 +485,8 @@ fn unless_moved<T>(
 /// Puts back what collection edit `stored` changed, while the row still
 /// holds what the run left: a collection the run created goes once it is
 /// empty again, an edited one gets its words back, keeping the run's
-/// sensitivity, and a retired one comes back empty. False when the row
+/// sensitivity, and a retired one comes back empty in the space it
+/// belonged to. False when the row
 /// moved, or the collection the run created still holds notes, which the
 /// log says.
 pub(super) fn undo(
@@ -534,9 +535,14 @@ pub(super) fn undo(
             Ok(true)
         }
         (Some(before), None, None) => {
+            let tree = journal
+                .spaces()
+                .tree()
+                .map_err(CollectionStoreError::from)?;
+            let space = tree.home(ItemKind::Memory, collection.as_str());
             match journal.mirrors_any()? {
-                true => rows.request(&collection, &before, CreatedBy::Dreamer, GENERAL)?,
-                false => rows.create(&collection, &before, CreatedBy::Dreamer, GENERAL)?,
+                true => rows.request(&collection, &before, CreatedBy::Dreamer, space)?,
+                false => rows.create(&collection, &before, CreatedBy::Dreamer, space)?,
             };
             drop(journal);
             if let Source::Anchored(dir) = store_for(&place)?.source() {
@@ -639,13 +645,14 @@ mod tests {
 
     use caudra_storage::StateDir;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
-    use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::id::{ItemId, SessionId, SpaceId};
     use caudra_storage::learning::DREAM;
     use caudra_storage::memory_collections::{
         DEFAULT_COLLECTION, LOCAL_COLLECTION, MAX_SHARED_COLLECTIONS,
     };
     use caudra_storage::memory_groups::{ChangeGroup, Expected, Holds, Ledger, NoteChange};
     use caudra_storage::memory_journal::{EntryOrigin, Provenance};
+    use caudra_storage::spaces::GENERAL;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -656,6 +663,7 @@ mod tests {
     };
     use crate::learning::dream::report::{DreamReport, MIRRORED_TARGET, NOT_SHOWN, validate};
     use crate::learning::dream::{ShownNote, accept_op, revert_op, revert_run};
+    use crate::spaces::tests::space;
 
     const PROJECT: &str = "/work/project";
     const OWNER: &str = "dreamer";
@@ -687,6 +695,8 @@ mod tests {
         learning: LearningStore,
         evidence: Evidence,
         cited: Vec<String>,
+        /// Where the dreamer works, and what its collections belong to.
+        space: SpaceId,
     }
 
     struct Dreamt {
@@ -719,7 +729,14 @@ mod tests {
                 memory,
                 evidence: Evidence::new([reference]),
                 cited,
+                space: GENERAL,
             }
+        }
+
+        fn elsewhere() -> Self {
+            let mut fixture = Self::new();
+            fixture.space = space(&fixture.state, OTHER);
+            fixture
         }
 
         /// Shared collection `name`, as an operator created it.
@@ -735,7 +752,7 @@ mod tests {
             self.memory
                 .journal()
                 .collections()
-                .create(&collection, &draft, CreatedBy::Operator, GENERAL)
+                .create(&collection, &draft, CreatedBy::Operator, self.space)
                 .unwrap();
             fs::create_dir_all(collection_dir(&self.state, &collection)).unwrap();
             MemoryStore::global(&self.state, &collection).unwrap()
@@ -744,6 +761,11 @@ mod tests {
         fn row(&self, name: &str) -> Option<CollectionMeta> {
             let scope = Collection::new(name).unwrap().scope();
             self.memory.journal().collections().get(&scope).unwrap()
+        }
+
+        fn home(&self, name: &str) -> SpaceId {
+            let tree = self.memory.journal().spaces().tree().unwrap();
+            tree.home(ItemKind::Memory, name)
         }
 
         /// What a dream sees of `collections`, each mirrored from a hub or
@@ -833,6 +855,7 @@ mod tests {
                 owner: OWNER,
                 model: MODEL,
                 state: &self.state,
+                space: self.space,
             };
             let (counts, skipped) = super::super::apply(&plan, &mut stores, &dreamer);
             Dreamt {
@@ -1038,6 +1061,34 @@ mod tests {
                 assert_eq!(fixture.memory.current().unwrap().len(), NOTES.len());
             }
         }
+    }
+
+    #[test]
+    fn created_collection_gets_the_runs_space() {
+        let fixture = Fixture::elsewhere();
+        let mut ops = fixture.moves(NEW, NOTES.len());
+        ops.push(create(NEW, true, false));
+
+        let dreamt = fixture.dream(ops, &fixture.ground(&[], None));
+
+        assert!(fixture.row(NEW).is_some(), "{:?}", reasons(&dreamt));
+        assert_eq!(fixture.home(NEW), fixture.space);
+    }
+
+    #[test]
+    fn undo_restores_the_home() {
+        let fixture = Fixture::elsewhere();
+        fixture.collection(WORK, false);
+        let ground = fixture.ground(&[(WORK, false)], None);
+        let op = json!({"op": "retire_collection", "name": WORK});
+        let dreamt = fixture.dream(vec![op], &ground);
+        assert!(fixture.row(WORK).is_none(), "{:?}", reasons(&dreamt));
+
+        let reverted = revert_op(&fixture.learning, dreamt.run, 0, &fixture.store_for());
+
+        assert_eq!(reverted.unwrap(), Reverted::Reverted);
+        assert!(fixture.row(WORK).is_some());
+        assert_eq!(fixture.home(WORK), fixture.space);
     }
 
     #[test]

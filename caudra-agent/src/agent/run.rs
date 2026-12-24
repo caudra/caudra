@@ -71,8 +71,9 @@ use crate::code::module::{MemberDoc, ModuleDoc};
 use crate::code::names::{DECISIONS_MODULE, MCP_MODULE, MESSAGING_MODULE};
 use crate::code::{CodeSession, MODULE_DOCS, pstack};
 use crate::context::{
-    BuiltinToolsInput, ContextCapture, ContextInventory, ContextPublisher, ContextReadiness,
-    ContextSnapshot, MainPrefix, RequestPrefix, estimate_context_usage, estimate_unscaled_request,
+    BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
+    ContextReadiness, ContextSnapshot, MainPrefix, RequestPrefix, estimate_context_usage,
+    estimate_unscaled_request,
 };
 use crate::decisions::output_pointers::output_focus;
 use crate::decisions::questions as decision_questions;
@@ -85,7 +86,7 @@ use crate::decisions::{
 use crate::hooks::handle::HookHandle;
 use crate::hooks::outbox::claim_message;
 use crate::mcp::McpSession;
-use crate::memory::collections::SharedStore;
+use crate::memory::collections::{Collections, LOCAL};
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
 use crate::memory::store::{MemoryStore, now_ms};
@@ -136,6 +137,7 @@ use caudra_storage::media::MediaStore;
 use caudra_storage::memory_journal::MemoryJournalError;
 use caudra_storage::memory_nudges::NudgeEvent;
 use caudra_storage::now_epoch;
+use caudra_storage::spaces::Access;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
 
@@ -665,12 +667,9 @@ pub struct AgentRunParams<'h> {
     /// configured when it was fixed. They are then sent as given, and a call
     /// to a tool that is no longer available fails at dispatch.
     pub tools_fixed: bool,
-    /// The project's notes, which the agent's turns may recall from. `None`
-    /// where nothing should be recalled, as for the learner.
-    pub memory_store: Option<Arc<MemoryStore>>,
-    /// The global collections recall pools with the project's notes: only
-    /// those the decision engine may read.
-    pub recall_collections: Vec<SharedStore>,
+    /// The memory the agent's turns may recall from. Empty where nothing
+    /// should be recalled, as for the learner.
+    pub collections: Collections,
 }
 
 pub struct Agent<'h> {
@@ -796,8 +795,7 @@ pub struct Agent<'h> {
     autopilot_observed: Option<(u64, usize)>,
     /// The group work item this run last reminded autopilot's agent to report.
     work_reminded: Option<String>,
-    memory_store: Option<Arc<MemoryStore>>,
-    recall_collections: Vec<SharedStore>,
+    collections: Collections,
     /// Provider requests since the last recall, which spaces the recalls the
     /// agent starts on its own.
     requests_since_recall: usize,
@@ -968,8 +966,7 @@ impl<'h> Agent<'h> {
             autopilot: None,
             autopilot_observed: None,
             work_reminded: None,
-            memory_store: run.memory_store,
-            recall_collections: run.recall_collections,
+            collections: run.collections,
             requests_since_recall: 0,
             books_decision_spend: !verbatim,
             memory_correction: false,
@@ -2842,23 +2839,25 @@ impl<'h> Agent<'h> {
             )
             .within(self.space.shown().limits());
         let cwd = self.permissions.project_cwd();
-        let inventory = ContextInventory::collect(
-            &cwd,
-            &self.registry,
-            &self.prompt_profiles,
-            &task_profiles,
-            self.active_prompt_profile_name.as_deref(),
-            Some(&BuiltinToolsInput {
-                registry: &self.registry,
-                filter: &self.tool_filter,
-                config: &self.config,
-                model: &self.model,
-                session_plan: self.mode.has_session_plan(self.plan.as_ref()),
-                audience: self.audience,
-                space: &self.space,
-            }),
-            self.mcp.as_ref(),
-        );
+        let inventory = ContextInventory {
+            memory: ContextMemoryInventory::at(&cwd, &self.space),
+            ..ContextInventory::configured(
+                &self.registry,
+                &self.prompt_profiles,
+                &task_profiles,
+                self.active_prompt_profile_name.as_deref(),
+                Some(&BuiltinToolsInput {
+                    registry: &self.registry,
+                    filter: &self.tool_filter,
+                    config: &self.config,
+                    model: &self.model,
+                    session_plan: self.mode.has_session_plan(self.plan.as_ref()),
+                    audience: self.audience,
+                    space: &self.space,
+                }),
+                self.mcp.as_ref(),
+            )
+        };
         publisher.publish(ContextSnapshot::capture(ContextCapture {
             readiness,
             mode: &self.mode,
@@ -3984,7 +3983,7 @@ impl<'h> Agent<'h> {
         if !self.tool_filter.matches(MEMORY_TOOL_NAME) {
             return None;
         }
-        let store = Arc::clone(self.memory_store.as_ref()?);
+        self.collections.stores().next()?;
         let decisions = self
             .permissions
             .decisions()
@@ -4016,8 +4015,7 @@ impl<'h> Agent<'h> {
         Some(
             Recall::new(
                 judge,
-                store,
-                self.recall_collections.clone(),
+                self.collections.clone(),
                 self.history.as_slice(),
                 query,
                 rows.caused(trigger.cause()),
@@ -4027,7 +4025,8 @@ impl<'h> Agent<'h> {
     }
 
     /// The project's memory and this session, when this agent may be nudged
-    /// to save notes: the main session building, with the `memory` tool.
+    /// to save notes: the main session building, with the `memory` tool, in
+    /// a space that may change that memory.
     fn memory_nudge_target(&self) -> Option<(Arc<MemoryStore>, String)> {
         if !self.config.memory_nudges
             || !self.is_main_session()
@@ -4036,8 +4035,14 @@ impl<'h> Agent<'h> {
         {
             return None;
         }
-        let store = Arc::clone(self.memory_store.as_ref()?);
-        Some((store, self.session_id.as_ref()?.as_str().to_owned()))
+        let (store, access) = self.collections.named(LOCAL)?;
+        if access == Access::Read {
+            return None;
+        }
+        Some((
+            Arc::clone(store),
+            self.session_id.as_ref()?.as_str().to_owned(),
+        ))
     }
 
     /// At a new user message: records the session in the project's nudge
@@ -5446,8 +5451,7 @@ impl<'h> Agent<'h> {
             self.tool_filter = refreshed.tool_filter;
             self.loaded_instructions = refreshed.loaded_instructions;
             self.task_environment = refreshed.task_environment;
-            self.memory_store = refreshed.memory_store;
-            self.recall_collections = refreshed.recall_collections;
+            self.collections = refreshed.collections;
         }
         let reminders =
             self.standing_reminders_with_favorites(compacted.history.as_slice(), listed);
@@ -6938,6 +6942,7 @@ mod tests {
     use crate::prompt::profile::BUILTIN_PROFILE_NAME;
     use crate::restart::{StopCause, nudge};
     use crate::session_fork::before_prompt;
+    use crate::spaces::tests::Fixture;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::skill::BuiltinSkill;
     use crate::tools::native::tests::tempdir;
@@ -6952,6 +6957,8 @@ mod tests {
     use crate::{Envelope, QueueItemId, StoredSession};
     use caudra_providers::provider_accounts::RefusedProviderAccount;
     use caudra_storage::id::SessionId;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::ItemKind;
 
     const DEFAULT_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const DEFAULT_MODEL_PRICING: ModelPricing = ModelPricing {
@@ -7734,7 +7741,8 @@ mod tests {
         provider: MockProvider,
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         let (mut agent, events) = make_agent(provider, history);
-        agent.memory_store = Some(note_store(state, &[(RECALL_NOTE, RECALL_CONTENT)]));
+        let store = note_store(state, &[(RECALL_NOTE, RECALL_CONTENT)]);
+        agent.collections = Collections::local_only(store);
         agent.permissions.set_decisions(Some(note_decisions(
             state,
             |features| features.memory_recall = mode,
@@ -7762,7 +7770,7 @@ mod tests {
     #[test_case(|agent| agent.root_tool_use_id = Some(RECALL_ROOT.into()), true ; "subagent_run")]
     #[test_case(|agent| agent.audience = ToolAudience::GENERAL_SUB, true ; "not_the_main_audience")]
     #[test_case(|agent| agent.tool_filter = ToolFilter::All.excluding(&[MEMORY_TOOL_NAME]), false ; "memory_tool_filtered_out")]
-    #[test_case(|agent| agent.memory_store = None, false ; "no_memory")]
+    #[test_case(|agent| agent.collections = Collections::default(), false ; "no_memory")]
     #[test_case(|agent| agent.permissions.set_decisions(None), false ; "no_engine")]
     fn memory_recall_reaches_any_agent_that_can_read_memory(
         adjust: fn(&mut Agent<'_>),
@@ -7927,7 +7935,7 @@ mod tests {
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         let (mut agent, events) = make_agent(provider, history);
         agent.config.generate_titles = false;
-        agent.memory_store = Some(note_store(state, &[]));
+        agent.collections = Collections::local_only(note_store(state, &[]));
         agent.session_id = Some(SessionRef::generate());
         agent.tools = json!(
             [FILE_READ_TOOL_NAME, FILE_EDIT_TOOL_NAME]
@@ -7996,6 +8004,22 @@ mod tests {
         });
     }
 
+    #[test_case(Access::Use, true ; "notes_it_may_change")]
+    #[test_case(Access::Read, false ; "notes_it_may_only_read")]
+    fn only_a_space_that_may_change_the_notes_is_nudged(access: Access, nudged: bool) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, Some(access));
+        let mut history = History::new(Vec::new());
+        let provider = MockProvider::new(Vec::new());
+        let (mut agent, _events) = nudged_agent(&mut history, fixture.state.path(), provider);
+        let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).ok();
+        let space = fixture.context(fixture.other);
+        agent.collections = Collections::open(&fixture.state, &fixture.cwd, local, &space);
+
+        assert_eq!(agent.memory_nudge_target().is_some(), nudged);
+    }
+
     #[test]
     fn a_project_that_keeps_notes_unprompted_is_never_nudged() {
         smol::block_on(async {
@@ -8004,7 +8028,7 @@ mod tests {
             let captured = Arc::clone(&provider.captured_messages);
             let mut history = History::new(Vec::new());
             let (mut agent, _events) = nudged_agent(&mut history, state.path(), provider);
-            let store = agent.memory_store.clone().unwrap();
+            let store = Arc::clone(agent.collections.local().unwrap());
             for session in ["earlier", "later"] {
                 for event in [NudgeEvent::Session, NudgeEvent::Unprompted] {
                     store
@@ -9679,8 +9703,7 @@ mod tests {
                     tool_filter: active.tool_filter.clone(),
                     loaded_instructions: LoadedInstructions::new(),
                     task_environment: crate::template::env_vars(),
-                    memory_store: None,
-                    recall_collections: Vec::new(),
+                    collections: Collections::default(),
                 })
             })
         }
@@ -10596,8 +10619,7 @@ mod tests {
                 event_tx: EventSender::new(raw_tx, 0),
                 tools: serde_json::json!([]),
                 tools_fixed: false,
-                memory_store: None,
-                recall_collections: Vec::new(),
+                collections: Collections::default(),
             },
         );
         // The pause is real time, and a stall case would otherwise wait it out
@@ -10668,8 +10690,7 @@ mod tests {
                     event_tx: EventSender::new(raw_tx, 0),
                     tools: declared_tools(),
                     tools_fixed: true,
-                    memory_store: None,
-                    recall_collections: Vec::new(),
+                    collections: Collections::default(),
                 },
             );
             assert_eq!(
