@@ -165,6 +165,7 @@ pub(crate) struct NodeView {
     pub incompatible: bool,
 }
 
+#[cfg(caudra_computers)]
 impl NodeView {
     /// The ID of the linked machine `name` names by its ID or its label, among `nodes`.
     pub(crate) fn find(nodes: &[Self], name: &str) -> Result<String, String> {

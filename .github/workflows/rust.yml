@@ -542,13 +542,16 @@ jobs:
           cargo test --locked -p workcell-files --lib metadata_descriptors_refuse_unsupported_platforms
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions
       - run: cargo test --locked -p workcell-js-runtime
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Computers, native desktop peers and fake service (no hypervisor required)
         run: |
           TMPDIR=$(mktemp -d /private/tmp/ct.XXXXXXXX)
           export TMPDIR
           trap 'rm -rf "$TMPDIR"' EXIT
           cargo test --locked -p caudra-computer --lib
-          cargo test --locked -p caudra-serve --features caudra-serve/web-ui --lib computer
+          cargo nextest run --locked --no-fail-fast -p caudra-serve --features caudra-serve/web-ui --lib computer
       - run: make build ARGS=--locked
       - run: python3 scripts/sign-macos.py --verify target/debug/caudra
       - run: python3 scripts/serve-smoke.py target/debug/caudra

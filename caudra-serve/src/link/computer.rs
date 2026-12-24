@@ -277,10 +277,12 @@ mod tests {
     use caudra_storage::computers::ComputerNode;
     use caudra_storage::id::ComputerId;
     use test_case::test_case;
+    #[cfg(caudra_computers)]
     use tokio::net::UnixListener;
     use tokio::sync::{Mutex, oneshot};
     use tokio::time::timeout;
 
+    #[cfg(caudra_computers)]
     use super::sessions::ASK_SOCKET;
     use super::{
         COMPUTER_PROTOCOL_VERSION, ComputerBinding, ComputerLink, PAIR_LIMIT, Pairing, Trust,

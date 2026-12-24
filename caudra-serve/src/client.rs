@@ -15,7 +15,9 @@ use std::time::Duration;
 use axum::body::{self, Body, Bytes};
 use caudra_agent::peers::mail::{CommandAnswer, MailCommand};
 use caudra_storage::id::{MailTokenId, SessionId, SessionRef};
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, IF_MATCH};
+#[cfg(caudra_computers)]
+use http::header::IF_MATCH;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -478,6 +480,7 @@ impl Client {
 
     /// Sends `body` as JSON with `method` to `path`, which the server refuses unless what it
     /// changes is still at `revision`, and reads the JSON reply.
+    #[cfg(caudra_computers)]
     pub(crate) fn json_at<T: DeserializeOwned, B: Serialize>(
         &self,
         record: &ServeRecord,

@@ -506,7 +506,7 @@ export const WEB_ASK_REPLY = "The browser's region question is handled."
 export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
 export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
 export const WEB_ASK_SUGGEST_PROMPT = "Suggest how I should answer the question form above"
-export const WEB_ASK_SUGGESTION = `\`\`\`json\n${JSON.stringify({ answers: [{ question: 1, pick: [ASK_REGION.options[1].label] }], why: "The users are in the United States." })}\n\`\`\``
+export const WEB_ASK_SUGGESTION = `\`\`\`json\n${JSON.stringify({ answers: [{ question: 1, pick: [ASK_REGION.options[1].label], why: "The users are in the United States." }] })}\n\`\`\``
 export const WEB_SECRET_PROMPT = "From the browser, ask for the deploy token."
 export const WEB_SECRET_REPLY = "The deploy token is saved."
 export const ASK_SECRET = { name: "DEPLOY_TOKEN", label: "Deploy token", reason: "The deploy reads it to reach the canary hosts." }
@@ -519,7 +519,7 @@ export const SCENARIOS: Scenario[] = [{
   ],
 },
   { prompt: DECISION_PROMPT, turns: [
-    { tool: { name: "code", arguments: { code: 'return "configuration fixture"' } } },
+    { tool: { name: "code", arguments: { code: 'await apps.list()\nreturn "configuration fixture"' } } },
     { text: DECISION_REPLY },
   ] },
   { prompt: SHELL_REVEAL_PROMPT, turns: [
@@ -582,7 +582,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: TUI_CHILD_PROMPT, turns: [{ tool: childTask(TUI_CHILD_LABEL, TUI_CHILD_TASK) }, { text: TUI_PARENT_REPLY }] },
   { prompt: TUI_CHILD_TASK, turns: [
     { thinking: TUI_CHILD_THOUGHT, tool: { name: "batch", arguments: { tool_calls: TUI_CHILD_BATCH } } },
-    { tool: { name: "code", arguments: { code: 'return "terminal child snippet"' } } },
+    { tool: { name: "code", arguments: { code: 'await apps.list()\nreturn "terminal child snippet"' } } },
     { text: TUI_CHILD_RUNNING, tool: { name: "shell", arguments: { command: TUI_CHILD_COMMAND } } },
     { text: TUI_CHILD_REPLY, hold: true },
   ] },

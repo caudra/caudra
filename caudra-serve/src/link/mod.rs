@@ -8,6 +8,7 @@ mod acp_scope;
 mod api;
 mod channels;
 mod command;
+#[cfg_attr(not(any(test, caudra_computers)), expect(dead_code))]
 mod computer;
 #[cfg(caudra_computers)]
 pub(crate) use computer::{

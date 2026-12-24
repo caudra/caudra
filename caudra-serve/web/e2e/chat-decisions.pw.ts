@@ -31,7 +31,7 @@ test("decisions stay on the folded call and its prompt across a reload", async (
     const promptChip = page.getByTestId("user-message").filter({ hasText: DECISION_PROMPT, visible: true }).getByRole("button", { name: "1 decision: would decide", exact: true })
     await expect(reply).toBeVisible()
     await expect(promptChip).toBeVisible()
-    if (await card.getAttribute("data-open") === "true") await card.locator(".tool-toggle").click()
+    if (await card.getAttribute("data-open") === "true") await card.locator(".tool-toggle").first().click()
     await expect(card).toHaveAttribute("data-open", "false")
     const phone = info.project.name === "phone"
     await expect(toolChip.locator('[data-tone="shadow"]')).toContainText(phone ? "1 decision" : "would flag")
