@@ -5,7 +5,6 @@
 //! dialed again, however often it fails. A refusal of the node's own link
 //! storage ends every dial at once, since waiting never clears it.
 
-#[cfg(unix)]
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, IsTerminal};

@@ -735,6 +735,7 @@ impl HubProviderAccountsStore {
     /// Takes the hub firewall profile `profile` off every node that holds
     /// it, whatever its tenure, and off the hub itself, answering each
     /// holder.
+    #[cfg(caudra_computers)]
     pub(crate) fn withdraw_firewall(&self, profile: &str) -> Result<Vec<String>, StoreError> {
         let mut withdrawn = Vec::new();
         let writing = self.writing();
@@ -1257,6 +1258,7 @@ impl HubProviderAccountsStore {
 
     /// The hub firewall profiles node `id` was given in `tenure`, none
     /// without one, or those the hub holds itself under [`SELF_NODE`].
+    #[cfg(caudra_computers)]
     pub(super) fn firewall(
         &self,
         id: &str,

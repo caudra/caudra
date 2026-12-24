@@ -77,7 +77,7 @@ pub use release::{
     deadline_at,
 };
 pub(crate) use screening::ScreenerSource;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use screening::testing as screening_testing;
 use screening::{Judgement, MailVerdict, ScreenKey, Screener, Submitted, judge, screening_mode};
 use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Journal, Settlements, settle_through};

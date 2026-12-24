@@ -3,6 +3,7 @@
 //! keeps its record, so it never links again. A removed node leaves only its
 //! id and when, so it is told so until a new invitation pairs it again.
 
+#[cfg_attr(not(caudra_computers), expect(dead_code))]
 pub(super) mod computers;
 
 use std::collections::BTreeSet;
