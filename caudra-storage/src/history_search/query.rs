@@ -618,6 +618,8 @@ mod tests {
     };
     use super::*;
     use crate::StateDir;
+    use crate::id::SpaceId;
+    use crate::spaces::GENERAL;
 
     const RETRY_LOOP: &str = "the retry loop sleeps too long";
     const LOOP_RETRY: &str = "loop forever, then retry";
@@ -856,6 +858,46 @@ mod tests {
             3
         );
         assert_eq!(count(HistoryScope::All), 4);
+    }
+
+    #[test_case(HistoryScope::All ; "everywhere")]
+    #[test_case(
+        HistoryScope::Project(ProjectScope::Local(vec![PROJECT.into()])) ; "a_shared_project"
+    )]
+    fn a_space_reaches_only_its_own_sessions(scope: HistoryScope) {
+        let (_temp, mut database) = database();
+        let mut sessions = [Some(GENERAL), Some(SpaceId::generate()), None].map(|space| {
+            let mut session = session_with(PROJECT, TITLE, vec![user("zebra")]);
+            session.set_space(space);
+            session
+        });
+        for session in &mut sessions {
+            database.save(session, None).unwrap();
+        }
+        catch_up(&database, &HistoryScope::All);
+        let own = sessions[0].id;
+        let scope = scope.within(GENERAL);
+
+        let hits = database
+            .search_history(&HistoryQuery::new("zebra", scope.clone()))
+            .unwrap()
+            .hits;
+        let listed = database.history_sessions(&scope, None, 10, 0).unwrap();
+
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.reference.session)
+                .collect::<Vec<_>>(),
+            [own]
+        );
+        assert_eq!(
+            listed.iter().map(|session| session.id).collect::<Vec<_>>(),
+            [own]
+        );
+        for session in &sessions {
+            let found = database.history_session(&scope, session.id).unwrap();
+            assert_eq!(found.is_some(), session.id == own);
+        }
     }
 
     #[test]

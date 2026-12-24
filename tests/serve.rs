@@ -11,6 +11,8 @@ extern crate dev_dylib;
 mod computer_sessions;
 #[path = "serve/session_holders.rs"]
 mod session_holders;
+#[path = "serve/spaces.rs"]
+mod spaces;
 
 use std::env;
 use std::fs;

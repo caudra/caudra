@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_config::ToolKey;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryQuery, HistoryRef, HistoryScope, HistorySort,
@@ -329,6 +330,7 @@ impl HostModule for HistoryModule {
 /// What a call needs of the run that made it, taken when it is made.
 struct Caller {
     session: Option<SessionId>,
+    space: SpaceContext,
     here: Here,
     project_only: bool,
     judge: Option<Judge>,
@@ -339,6 +341,7 @@ impl Caller {
     fn of(ctx: &ToolContext) -> Self {
         Self {
             session: ctx.session_id.as_ref().map(|session| session.id()),
+            space: ctx.space.clone(),
             here: Here::of(ctx),
             project_only: ctx.config.history_project_only,
             judge: judge(ctx),
@@ -347,13 +350,18 @@ impl Caller {
     }
 
     /// Which history `requested` names, and whether it is the session's own project. A run
-    /// held to its project reaches no other.
+    /// held to its project reaches no other, and none reaches past its space.
     fn reach(&self, requested: &Requested) -> Result<Reach, ScriptError> {
-        let reach = self.reach_any(requested)?;
+        let mut reach = self.reach_any(requested)?;
         if self.project_only && !reach.current {
             return Err(value_error(PROJECT_ONLY));
         }
+        reach.scope = self.in_space(reach.scope)?;
         Ok(reach)
+    }
+
+    fn in_space(&self, scope: HistoryScope) -> Result<HistoryScope, ScriptError> {
+        Ok(scope.within(self.space.current()?.space()))
     }
 
     fn reach_any(&self, requested: &Requested) -> Result<Reach, ScriptError> {
@@ -610,9 +618,10 @@ impl ReadCall {
             let session = reference.session;
             let here = caller.here.clone();
             let own = caller.session == Some(session);
+            let within_reach = caller.in_space(HistoryScope::All)?;
             let (reach, title) = store
                 .read(move |database| {
-                    let Some(found) = database.history_session(&HistoryScope::All, session)? else {
+                    let Some(found) = database.history_session(&within_reach, session)? else {
                         return Ok(None);
                     };
                     let project = here.project();

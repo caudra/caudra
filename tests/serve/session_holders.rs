@@ -260,7 +260,7 @@ fn refused_busy(results: &Value, session: &str) {
     );
 }
 
-struct Acp<'a> {
+pub(super) struct Acp<'a> {
     runtime: &'a Runtime,
     socket: WebSocketStream<SocketStream>,
     answer: String,
@@ -268,9 +268,11 @@ struct Acp<'a> {
 
 impl<'a> Acp<'a> {
     fn connect(runtime: &'a Runtime, chats: &Chats) -> Self {
-        let socket = chats
-            .browser
-            .socket(runtime, ACP_TICKET, LOCAL_ACP, ACP_PROTOCOL);
+        Self::signed_in(runtime, &chats.browser)
+    }
+
+    pub(super) fn signed_in(runtime: &'a Runtime, browser: &Browser) -> Self {
+        let socket = browser.socket(runtime, ACP_TICKET, LOCAL_ACP, ACP_PROTOCOL);
         let mut acp = Self {
             runtime,
             socket,
@@ -286,7 +288,15 @@ impl<'a> Acp<'a> {
     }
 
     fn create(&mut self, cwd: &Path) -> String {
-        self.send(OPEN, "session/new", json!({"cwd": cwd, "mcpServers": []}));
+        self.create_with(cwd, json!({}))
+    }
+
+    pub(super) fn create_with(&mut self, cwd: &Path, meta: Value) -> String {
+        self.send(
+            OPEN,
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": [], "_meta": meta}),
+        );
         self.result(OPEN)["sessionId"]
             .as_str()
             .expect("new session")
@@ -300,6 +310,15 @@ impl<'a> Acp<'a> {
             json!({"cwd": cwd, "sessionId": session, "mcpServers": []}),
         );
         self.until(|frame, _| frame["id"] == OPEN)
+    }
+
+    pub(super) fn prompt(&mut self, session: &str, text: &str) -> Value {
+        self.send(
+            TURN,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
+        );
+        self.result(TURN)
     }
 
     fn delete(&mut self, session: &str) -> Value {
@@ -366,8 +385,19 @@ fn begin_answer(runtime: &Runtime, provider: TcpListener) -> TcpStream {
         .expect("accept");
     let mut stream = stream.into_std().expect("mock stream");
     stream.set_nonblocking(false).expect("blocking");
+    assert!(completion(&mut stream).contains(PROMPT));
+    chunk(
+        &mut stream,
+        json!({"role": "assistant", "content": BEFORE}),
+        None,
+    );
+    stream
+}
+
+/// Reads the completion `stream` asks for, and starts the answer to it.
+pub(super) fn completion(stream: &mut TcpStream) -> String {
     stream.set_read_timeout(Some(WAIT)).expect("timeout");
-    let mut reader = BufReader::new(&stream);
+    let mut reader = BufReader::new(&*stream);
     let mut length = None;
     for line in reader.by_ref().lines() {
         let line = line.expect("HTTP header");
@@ -382,21 +412,15 @@ fn begin_answer(runtime: &Runtime, provider: TcpListener) -> TcpStream {
     }
     let mut body = vec![0; length.expect("content length")];
     reader.read_exact(&mut body).expect("completion");
-    assert!(String::from_utf8_lossy(&body).contains(PROMPT));
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     )
     .expect("SSE headers");
-    chunk(
-        &mut stream,
-        json!({"role": "assistant", "content": BEFORE}),
-        None,
-    );
-    stream
+    String::from_utf8(body).expect("JSON")
 }
 
-fn chunk(stream: &mut TcpStream, delta: Value, finish: Option<&str>) {
+pub(super) fn chunk(stream: &mut TcpStream, delta: Value, finish: Option<&str>) {
     let event = json!({"id": "scripted", "object": "chat.completion.chunk", "model": "scripted",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     write!(stream, "data: {event}\n\n").expect("SSE chunk");
@@ -404,7 +428,11 @@ fn chunk(stream: &mut TcpStream, delta: Value, finish: Option<&str>) {
 
 fn finish_answer(mut stream: TcpStream) {
     chunk(&mut stream, json!({"content": AFTER}), None);
-    chunk(&mut stream, json!({}), Some("stop"));
+    finish(stream, "stop");
+}
+
+pub(super) fn finish(mut stream: TcpStream, reason: &str) {
+    chunk(&mut stream, json!({}), Some(reason));
     write!(stream, "data: [DONE]\n\n").expect("end stream");
 }
 
