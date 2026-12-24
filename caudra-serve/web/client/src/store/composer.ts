@@ -29,7 +29,7 @@ import { RETURNED_SEPARATOR, withReturned, type ReturnedGuidance } from "@/compo
 import { signedIn } from "@/lib/api"
 import type { Notifier } from "@/lib/notifier"
 import type { AppState } from "@/store"
-import { sessionFeatures } from "@/store/chat"
+import { chatOpenFor, sessionFeatures } from "@/store/chat"
 import { controlsOf } from "@/store/controls"
 import { sendsLater } from "@/store/nodes"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -300,7 +300,7 @@ export function createComposerSlice(
         const later = sendsLater(state, sessionId)
         if (
           !session ||
-          (!later && (session.readiness !== "ready" || state.chatConnection !== "open")) ||
+          (!later && (session.readiness !== "ready" || !chatOpenFor(state, sessionId))) ||
           !hasPrompt(draft) ||
           sendRefusal(state, sessionId, draft)
         )
