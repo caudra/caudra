@@ -122,7 +122,7 @@ internal fun SideSheet(
                     state.phase == Phase.Connecting -> Text("Connecting…", style = MaterialTheme.typography.bodySmall)
                     !side.supported -> Text(SIDE_UNSUPPORTED, style = MaterialTheme.typography.bodySmall)
                     form != null -> if (side.canSuggest && canAsk) {
-                        if (apply != null && side.suggested(form)) Button(apply) { ActionLabel(Icons.Rounded.Check, "Fill in the form") }
+                        if (apply != null && side.suggested(form)) Button(apply) { ActionLabel(Icons.Rounded.Check, "Apply to form") }
                         else TextButton({ ask(SideQuestion("", SideAction.Suggest, form)) }) { ActionLabel(Icons.Rounded.AutoAwesome, SUGGEST) }
                     }
                     state.asks.isNotEmpty() -> TextButton(side::hide) { Text("Review request in chat") }
