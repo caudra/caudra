@@ -38,6 +38,7 @@ const TURN: u64 = 3;
 const LIST: u64 = 4;
 const OBSERVE: u64 = 5;
 const DELETE: u64 = 6;
+const CLOSE: u64 = 7;
 const SESSION_DELETE: &str = "session/delete";
 const HOLDERS: &str = "[serve]\nsession_holders = true";
 const PROMPT: &str = "Tell me when the server is back.";
@@ -303,7 +304,13 @@ impl<'a> Acp<'a> {
             .to_owned()
     }
 
-    fn load(&mut self, cwd: &Path, session: &str) -> Value {
+    /// Ends the session, so that whoever opens it next reads it from the disk.
+    pub(super) fn close(&mut self, session: &str) {
+        self.send(CLOSE, "session/close", json!({"sessionId": session}));
+        self.result(CLOSE);
+    }
+
+    pub(super) fn load(&mut self, cwd: &Path, session: &str) -> Value {
         self.send(
             OPEN,
             "session/load",
@@ -313,12 +320,19 @@ impl<'a> Acp<'a> {
     }
 
     pub(super) fn prompt(&mut self, session: &str, text: &str) -> Value {
+        let ended = self.turn(session, text);
+        assert!(ended["result"].is_object(), "{ended}");
+        ended["result"].clone()
+    }
+
+    /// Prompts the session and waits for how the turn ends, which may be an error.
+    pub(super) fn turn(&mut self, session: &str, text: &str) -> Value {
         self.send(
             TURN,
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
         );
-        self.result(TURN)
+        self.until(|frame, _| frame["id"] == TURN)
     }
 
     fn delete(&mut self, session: &str) -> Value {
@@ -326,7 +340,7 @@ impl<'a> Acp<'a> {
         self.until(|frame, _| frame["id"] == DELETE)
     }
 
-    fn send(&mut self, id: u64, method: &str, params: Value) {
+    pub(super) fn send(&mut self, id: u64, method: &str, params: Value) {
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.runtime
             .block_on(self.socket.send(Message::text(frame.to_string())))
@@ -339,7 +353,7 @@ impl<'a> Acp<'a> {
         frame["result"].clone()
     }
 
-    fn until(&mut self, done: impl Fn(&Value, &str) -> bool) -> Value {
+    pub(super) fn until(&mut self, done: impl Fn(&Value, &str) -> bool) -> Value {
         self.runtime.block_on(async {
             time::timeout(WAIT, async {
                 loop {

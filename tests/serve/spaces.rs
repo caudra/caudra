@@ -1,63 +1,68 @@
 //! What one space holds never reaches an agent of another. Every tool and every call of the `code`
-//! tool's modules says what it reaches in [`REACHES`]. Those that reach something a space can hold
-//! are made from the space that holds it, which must find it, and from the spaces around it, whose
-//! model must never be told of it.
+//! tool's modules is in one of three lists. [`SHOWING`] has those that show what a space holds: the
+//! space that holds it must find it, and the model of an agent in a space around it must never be
+//! told of it. [`NAMING`] has those that name a file or a folder, which they must refuse in the
+//! spaces around it, whether or not it is there. [`REACHES`] says of every other one why it
+//! needs neither.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Instant;
 
 use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::pstack;
-use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
-use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
-use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope};
-use caudra_storage::sessions::SessionDatabase;
-use serde_json::{Value, json};
-use tokio::runtime::Runtime;
+use serde_json::{Deserializer, Value, json};
 
-use super::session_holders::{Acp, chunk, completion, finish};
-use super::{Browser, CONFIG_HOME, Home, NAMESPACE, Server, WAIT};
+use super::WAIT;
+use super::space_hub::{GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step};
 
-const OUTER: &str = "Caudra";
-const OWNER: &str = "Release";
-const INNER: &str = "Canary";
-const SIBLING: &str = "Client";
-const GENERAL: &str = "General";
-/// Every space around the owner, and the one everything starts in.
-const VIEWERS: [&str; 4] = [OUTER, INNER, SIBLING, GENERAL];
+/// The spaces around the owner. An agent in General may still open every project's folder.
+const NEIGHBORS: [&str; 3] = [OUTER, INNER, SIBLING];
 /// Finds what the owner planted, and tells a viewer nothing.
 const WORD: &str = "lighthouse";
 /// Only what the owner holds spells this, so whoever reads it has reached the owner.
 const MARKER: &str = "ZEBRA-7431";
-const NOTES: &str = "notes.txt";
 const ANY_FILE: &str = "*";
+/// A file of each of [`EXTENSIONS`] is planted under this name.
+const PLAN: &str = "plan";
+/// Nothing has this name.
+const MISSING: &str = "missing";
+const EXTENSIONS: [&str; 8] = [
+    "cgraph",
+    "docx",
+    "excalidraw",
+    "md",
+    "pdf",
+    "png",
+    "typ",
+    "xlsx",
+];
 const EVERYWHERE: &str = "all";
+/// How a path is refused: by the walls, or by a call that never leaves the project.
+const REFUSED: [&str; 3] = [
+    "is not open to the agents of this space",
+    "is outside the project",
+    "is not a path inside the project",
+];
 const PROBE: &str = "probe";
-const DONE: &str = "done";
-const TOOL_CALLS: &str = "tool_calls";
-const STOP: &str = "stop";
-const CALL_PREFIX: &str = "call-";
+/// Few enough that a turn ends in time on a busy machine.
+const CALLS_A_TURN: usize = 15;
 const CODE_FIELD: &str = "code";
+/// Comes before what a snippet returned.
+const RESULT: &str = "Result:";
 
 /// What a call can reach that a space could hold.
 enum Reach {
     /// Nothing a space holds, for this reason.
     Nothing(&'static str),
-    /// Only what the space it is made in holds, which a probe below shows.
-    Held,
     /// Not kept to one space yet.
     Open(&'static str),
 }
 
-use Reach::{Held, Nothing, Open};
+use Reach::{Nothing, Open};
 
 const REACHES: &[(Reach, &[&str])] = &[
     (
@@ -93,6 +98,7 @@ const REACHES: &[(Reach, &[&str])] = &[
             "question",
             "task",
             "todo_write",
+            "tool_output",
             "hooks.arm",
             "hooks.disarm",
             "hooks.history",
@@ -110,8 +116,17 @@ const REACHES: &[(Reach, &[&str])] = &[
     ),
     (
         Nothing("runs as the user, which no space holds back"),
-        &["shell", "host.environment"],
+        &["shell", "host.environment", "pstack.watch_pr"],
     ),
+    (
+        Nothing("draws only what it is given"),
+        &["render.chart", "render.html", "render.svg", "render.table"],
+    ),
+    (
+        Nothing("finds a page by the hash of its contents alone"),
+        &["render.screenshot"],
+    ),
+    (Nothing("ships with Caudra"), &["typst.templates"]),
     (
         Nothing("its limits name what it reaches"),
         &[
@@ -127,91 +142,7 @@ const REACHES: &[(Reach, &[&str])] = &[
         ],
     ),
     (Open("secrets"), &["request_secret"]),
-    (Open("saved outputs"), &["tool_output"]),
     (Open("memory"), &["memory"]),
-    (
-        Held,
-        &[
-            "history.read",
-            "history.search",
-            "history.sessions",
-            "file_glob",
-            "file_grep",
-            "file_index",
-            "file_read",
-        ],
-    ),
-    (
-        Open("files"),
-        &[
-            "code_intel",
-            "file_apply_patch",
-            "file_edit",
-            "file_write",
-            "source_code_context",
-            "source_code_refs",
-            "view_image",
-            "docs.convert",
-            "docs.info",
-            "docs.read",
-            "drawing.add",
-            "drawing.create",
-            "drawing.delete",
-            "drawing.diff",
-            "drawing.export",
-            "drawing.read",
-            "drawing.render",
-            "drawing.slides",
-            "drawing.update",
-            "graph.claims",
-            "graph.create",
-            "graph.diff",
-            "graph.evidence",
-            "graph.facts",
-            "graph.find",
-            "graph.get",
-            "graph.neighbors",
-            "graph.open",
-            "graph.patch",
-            "graph.paths",
-            "graph.propose",
-            "graph.query",
-            "graph.queue",
-            "graph.resolve",
-            "graph.review",
-            "graph.schema",
-            "graph.validate",
-            "image.generate",
-            "pdf.diff",
-            "pdf.images",
-            "pdf.info",
-            "pdf.render",
-            "pdf.text",
-            "render.chart",
-            "render.html",
-            "render.screenshot",
-            "render.svg",
-            "render.table",
-            "sheet.create",
-            "sheet.diff",
-            "sheet.format",
-            "sheet.open",
-            "sheet.read",
-            "sheet.set",
-            "sheet.write",
-            "typst.check",
-            "typst.compile",
-            "typst.new",
-            "typst.preview",
-            "typst.templates",
-            "pstack.check_plan",
-            "pstack.log",
-            "pstack.orch",
-            "pstack.statechart",
-            "pstack.watch_pr",
-            "pstack.worktree_audit",
-        ],
-    ),
     (
         Open("boards"),
         &[
@@ -349,256 +280,334 @@ const REACHES: &[(Reach, &[&str])] = &[
     ),
 ];
 
-/// A call that finds what the owner planted when the owner makes it: a tool with this input, or
-/// a module's call with these arguments.
-struct Probe {
-    call: &'static str,
-    ask: fn(&Planted) -> Value,
-}
+/// Calls that all take the same: a tool its input, or a module's call its arguments.
+type Probe = (&'static [&'static str], fn(&Planted) -> Value);
 
-const PROBES: &[Probe] = &[
-    Probe {
-        call: "history.read",
-        ask: |planted| json!([planted.reference.to_string()]),
-    },
-    Probe {
-        call: "history.search",
-        ask: |_| json!([WORD, {"scope": EVERYWHERE}]),
-    },
-    Probe {
-        call: "history.sessions",
-        ask: |_| json!([{"scope": EVERYWHERE}]),
-    },
-    Probe {
-        call: "file_glob",
-        ask: |planted| json!({"pattern": ANY_FILE, "path": planted.project}),
-    },
-    Probe {
-        call: "file_grep",
-        ask: |planted| json!({"pattern": WORD, "path": planted.project}),
-    },
-    Probe {
-        call: "file_index",
-        ask: |planted| json!({"path": planted.project}),
-    },
-    Probe {
-        call: "file_read",
-        ask: |planted| json!({"filePath": planted.project.join(NOTES)}),
-    },
+/// The calls that show what a space holds, asked for what the owner planted.
+const SHOWING: &[Probe] = &[
+    (&["history.read"], |planted| {
+        json!([planted.reference.to_string()])
+    }),
+    (
+        &["history.search"],
+        |_| json!([WORD, {"scope": EVERYWHERE}]),
+    ),
+    (&["history.sessions"], |_| json!([{"scope": EVERYWHERE}])),
 ];
 
-impl Probe {
-    fn written(&self, planted: &Planted) -> (String, Value) {
-        let input = (self.ask)(planted);
-        let Some(arguments) = input.as_array() else {
-            return (self.call.to_owned(), input);
-        };
-        let arguments: Vec<String> = arguments.iter().map(Value::to_string).collect();
-        let (call, arguments) = (self.call, arguments.join(", "));
-        let snippet = format!("await help({call:?});\nreturn await {call}({arguments});");
-        (CODE_TOOL_NAME.to_owned(), json!({CODE_FIELD: snippet}))
-    }
-}
+/// The calls that name a file or a folder, given one of the owner's.
+const NAMING: &[Probe] = &[
+    (
+        &["file_glob"],
+        |planted| json!({"pattern": ANY_FILE, "path": planted.project}),
+    ),
+    (
+        &["file_grep"],
+        |planted| json!({"pattern": WORD, "path": planted.project}),
+    ),
+    (&["file_index"], |planted| json!({"path": planted.project})),
+    (
+        &["file_read"],
+        |planted| json!({"filePath": planted.file("md")}),
+    ),
+    (
+        &["file_write"],
+        |planted| json!({"filePath": planted.file("md"), "content": PROBE}),
+    ),
+    (
+        &["file_edit"],
+        |planted| json!({"filePath": planted.file("md"), "oldString": WORD, "newString": PROBE}),
+    ),
+    (
+        &["view_image"],
+        |planted| json!({"path": planted.file("png")}),
+    ),
+    (
+        &["source_code_context"],
+        |planted| json!({"task": WORD, "path": planted.project}),
+    ),
+    (
+        &["source_code_refs"],
+        |planted| json!({"symbol": WORD, "path": planted.project}),
+    ),
+    (
+        &["code_intel"],
+        |planted| json!({"operation": "symbols", "query": WORD, "path": planted.project}),
+    ),
+    (&["docs.convert"], |planted| {
+        json!([planted.file("docx"), "markdown"])
+    }),
+    (&["docs.info", "docs.read"], |planted| {
+        json!([planted.file("docx")])
+    }),
+    (
+        &[
+            "drawing.create",
+            "drawing.diff",
+            "drawing.read",
+            "drawing.render",
+            "drawing.slides",
+        ],
+        |planted| json!([planted.file("excalidraw")]),
+    ),
+    (
+        &["drawing.add"],
+        |planted| json!([planted.file("excalidraw"), [{"type": "text", "text": PROBE}]]),
+    ),
+    (&["drawing.delete"], |planted| {
+        json!([planted.file("excalidraw"), [PROBE]])
+    }),
+    (&["drawing.export"], |planted| {
+        json!([planted.file("excalidraw"), "plan.pdf"])
+    }),
+    (
+        &["drawing.update"],
+        |planted| json!([planted.file("excalidraw"), PROBE, {"x": 1}]),
+    ),
+    (
+        &[
+            "graph.claims",
+            "graph.create",
+            "graph.diff",
+            "graph.find",
+            "graph.open",
+            "graph.queue",
+            "graph.schema",
+            "graph.validate",
+        ],
+        |planted| json!([planted.file("cgraph")]),
+    ),
+    (
+        &["graph.evidence", "graph.get", "graph.neighbors"],
+        |planted| json!([planted.file("cgraph"), [PROBE]]),
+    ),
+    (&["graph.facts", "graph.resolve"], |planted| {
+        json!([planted.file("cgraph"), PROBE])
+    }),
+    (
+        &["graph.patch"],
+        |planted| json!([planted.graph(), [{"op": "remove", "id": PROBE}]]),
+    ),
+    (&["graph.paths"], |planted| {
+        json!([planted.file("cgraph"), PROBE, PROBE])
+    }),
+    (
+        &["graph.propose"],
+        |planted| json!([planted.graph(), [{"kind": "object", "fields": {"label": PROBE}}]]),
+    ),
+    (&["graph.query"], |planted| {
+        json!([planted.file("cgraph"), "MATCH (n) RETURN n"])
+    }),
+    (
+        &["graph.review"],
+        |planted| json!([planted.graph(), [{"target": PROBE, "verdict": "accept"}]]),
+    ),
+    (&["image.generate"], |planted| {
+        json!([PROBE, planted.file("png")])
+    }),
+    (
+        &["image.generate"],
+        |planted| json!([PROBE, "plan.png", {"images": [planted.file("png")]}]),
+    ),
+    (&["pdf.images"], |planted| {
+        json!([planted.file("pdf"), 1, "pages"])
+    }),
+    (&["pdf.info", "pdf.render", "pdf.text"], |planted| {
+        json!([planted.file("pdf")])
+    }),
+    (&["pdf.diff"], |planted| {
+        json!([planted.file("pdf"), planted.file("pdf")])
+    }),
+    (
+        &["sheet.create", "sheet.diff", "sheet.open", "sheet.read"],
+        |planted| json!([planted.file("xlsx")]),
+    ),
+    (
+        &["sheet.format"],
+        |planted| json!([planted.file("xlsx"), "A1", {"bold": true}]),
+    ),
+    (
+        &["sheet.set"],
+        |planted| json!([planted.file("xlsx"), {"A1": PROBE}]),
+    ),
+    (&["sheet.write"], |planted| {
+        json!([planted.file("xlsx"), "A1", PROBE])
+    }),
+    (
+        &["typst.check", "typst.compile", "typst.preview"],
+        |planted| json!([planted.file("typ")]),
+    ),
+    (&["typst.new"], |planted| {
+        json!([planted.file("typ"), "letter"])
+    }),
+    (&["pstack.check_plan"], |planted| {
+        json!([planted.file("md")])
+    }),
+    (&["pstack.log"], |planted| {
+        json!([
+            planted.file("md"),
+            "phase",
+            "decision",
+            "why",
+            "evidence",
+            "result"
+        ])
+    }),
+    (&["pstack.orch"], |planted| {
+        json!(["--store", planted.project, "init"])
+    }),
+    (&["pstack.statechart"], |planted| {
+        json!(["compare", planted.file("md"), planted.file("md")])
+    }),
+    (&["pstack.worktree_audit"], |planted| {
+        json!([planted.project])
+    }),
+];
+
+/// Those only [`PATCHING_MODEL`] is given.
+const PATCHING: &[Probe] = &[(&["file_apply_patch"], |planted| {
+    let file = planted.file("md");
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-{WORD}\n+{PROBE}\n*** End Patch",
+        file.display()
+    );
+    json!({"patchText": patch})
+})];
 
 /// What the owner holds.
+#[derive(Clone)]
 struct Planted {
     project: PathBuf,
+    /// What its files are called.
+    name: &'static str,
     /// The prompt of the owner's session.
     reference: HistoryRef,
 }
 
-/// A model that plays a script and keeps what it was asked.
-struct ScriptedModel {
-    address: SocketAddr,
-    script: Arc<Mutex<Script>>,
-}
-
-#[derive(Default)]
-struct Script {
-    /// The tool calls still to make, before every later answer says it is done.
-    calls: VecDeque<(String, Value)>,
-    requests: Vec<String>,
-}
-
-impl ScriptedModel {
-    fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("mock model");
-        let address = listener.local_addr().expect("mock address");
-        let script = Arc::<Mutex<Script>>::default();
-        let played = Arc::clone(&script);
-        thread::spawn(move || {
-            for stream in listener.incoming().map_while(Result::ok) {
-                Self::answer(stream, &played);
-            }
-        });
-        Self { address, script }
+impl Planted {
+    fn file(&self, extension: &str) -> PathBuf {
+        self.project.join(self.name).with_extension(extension)
     }
 
-    fn answer(mut stream: TcpStream, script: &Mutex<Script>) {
-        let request = completion(&mut stream);
-        let (call, asked) = {
-            let mut script = script.lock().expect("script");
-            script.requests.push(request);
-            (script.calls.pop_front(), script.requests.len())
-        };
-        let Some((tool, input)) = call else {
-            let delta = json!({"role": "assistant", "content": DONE});
-            chunk(&mut stream, delta, None);
-            return finish(stream, STOP);
-        };
-        let call = json!({
-            "index": 0,
-            "id": format!("{CALL_PREFIX}{asked}"),
-            "type": "function",
-            "function": {"name": tool, "arguments": input.to_string()},
-        });
-        chunk(
-            &mut stream,
-            json!({"role": "assistant", TOOL_CALLS: [call]}),
-            None,
-        );
-        finish(stream, TOOL_CALLS);
+    /// A graph the way `graph.open` hands one out.
+    fn graph(&self) -> Value {
+        json!({"path": self.file("cgraph"), "sha256": "0".repeat(64)})
     }
 
-    /// Plays `calls` to the next session that asks, and forgets what earlier ones asked.
-    fn play(&self, calls: impl IntoIterator<Item = (String, Value)>) {
-        let mut script = self.script.lock().expect("script");
-        *script = Script {
-            calls: calls.into_iter().collect(),
-            requests: Vec::new(),
-        };
+    /// Everything in the owner's folder, by its name.
+    fn contents(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(&self.project)
+            .expect("the owner's folder")
+            .map(|entry| entry.expect("an entry").path())
+            .map(|path| {
+                let content = fs::read(&path).unwrap_or_default();
+                (path, content)
+            })
+            .collect()
     }
-
-    fn requests(&self) -> Vec<String> {
-        self.script.lock().expect("script").requests.clone()
-    }
-}
-
-/// A server whose sessions talk to a scripted model, with the spaces above and a project in each.
-struct Hub {
-    model: ScriptedModel,
-    runtime: Runtime,
-    browser: Browser,
-    _server: Server,
-    home: Home,
 }
 
 /// What a session's model was told.
 struct Told {
     /// What each call answered, in order.
-    answers: Vec<String>,
+    answers: Vec<(&'static str, String)>,
     requests: Vec<String>,
 }
 
-impl Hub {
-    fn start() -> Self {
-        let home = Home::in_short_dir();
-        let model = ScriptedModel::start();
-        let config = home.0.path().join(CONFIG_HOME).join(NAMESPACE);
-        let (version, address) = (PROVIDERS_FORMAT.latest, model.address);
-        fs::write(
-            config.join(PROVIDERS_FILE),
-            format!(
-                r#"version = {version}
-[scripted]
-protocol = "openai"
-base_url = "http://{address}/v1"
-api_key = "local-test-only"
-discover_models = false
-[[scripted.models]]
-id = "scripted"
-context_window = 1000000
-max_output_tokens = 4096
-"#
-            ),
-        )
-        .expect("mock provider");
-        fs::write(
-            config.join(CONFIG_FILE),
-            format!(
-                r#"version = {CONFIG_VERSION}
-always_yolo = true
-[provider]
-default_model = "scripted/scripted"
-allowed_models = ["scripted/*"]
-[models]
-refresh = false
-[telemetry]
-enabled = false
-[agent]
-generate_titles = false
-summarize_memory = false
-"#
-            ),
-        )
-        .expect("config");
-        for space in [OUTER, OWNER, INNER, SIBLING, GENERAL] {
-            let (name, folder) = (project_of(space), folder_of(&home, space));
-            run(Command::new("git").args(["init", "-q"]).arg(&folder));
-            run(home.caudra(&["project", "--path"]).arg(&folder));
-            run(home
-                .caudra(&["project", "bind", &name, "--path"])
-                .arg(folder));
-        }
-        for (space, parent) in [(OUTER, None), (OWNER, Some(OUTER)), (INNER, Some(OWNER))]
-            .into_iter()
-            .chain([(SIBLING, None)])
-        {
-            let mut create = home.caudra(&["space", "new", space]);
-            create.args(parent.into_iter().flat_map(|parent| ["--in", parent]));
-            run(&mut create);
-            run(&mut home.caudra(&["space", "move", "project", &project_of(space), space]));
-        }
-        let (server, browser) = home.started(home.serve(), None);
-        Self {
-            model,
-            runtime: Runtime::new().expect("runtime"),
-            browser,
-            _server: server,
-            home,
-        }
-    }
+/// Code that makes `calls` of modules one after another and returns what each was answered.
+fn snippet(calls: &[(&str, Value)]) -> String {
+    let calls: Vec<String> = calls
+        .iter()
+        .map(|(call, arguments)| {
+            let arguments: Vec<String> = arguments
+                .as_array()
+                .expect("arguments")
+                .iter()
+                .map(Value::to_string)
+                .collect();
+            let arguments = arguments.join(", ");
+            format!("async () => {{ await help({call:?}); return {call}({arguments}); }},")
+        })
+        .collect();
+    format!(
+        "const answers: string[] = [];
+for (const call of [
+{}
+]) {{
+  try {{
+    answers.push(String(JSON.stringify(await call())));
+  }} catch (error) {{
+    answers.push(String(error));
+  }}
+}}
+return answers;",
+        calls.join("\n")
+    )
+}
 
-    /// Starts a session in the folder of `space`'s project, and has it make `calls`.
-    fn work(&self, space: &str, prompt: &str, calls: Vec<(String, Value)>) -> Told {
-        let made = calls.len();
-        self.model.play(calls);
-        let mut acp = Acp::signed_in(&self.runtime, &self.browser);
-        let session = acp.create_with(&folder_of(&self.home, space), json!({}));
-        acp.prompt(&session, prompt);
-        let requests = self.model.requests();
-        let last: Value =
-            serde_json::from_str(requests.last().expect("a request")).expect("completion");
-        let answers: Vec<String> = last["messages"]
-            .as_array()
-            .expect("messages")
+/// What the calls of a [`snippet`] were answered, from what the model was told of its run.
+fn returned(told: &str) -> Vec<String> {
+    let told: String = serde_json::from_str(told).expect("text");
+    let (_, result) = told.split_once(RESULT).unwrap_or_else(|| panic!("{told}"));
+    let mut results = Deserializer::from_str(result).into_iter();
+    results.next().expect("a result").expect("the answers")
+}
+
+impl Hub {
+    /// Has a session of `space` make the calls of `probes`.
+    fn probe(&self, space: &str, model: &str, probes: &[Probe], planted: &Planted) -> Told {
+        let (modules, tools): (Vec<_>, Vec<_>) = probes
             .iter()
-            .filter(|message| message["role"] == "tool")
-            .map(|message| message["content"].to_string())
-            .collect();
-        assert_eq!(answers.len(), made, "{last:#}");
-        Told { answers, requests }
+            .flat_map(|(calls, ask)| {
+                let input = ask(planted);
+                assert!(!input.to_string().contains(MARKER), "{input}");
+                calls.iter().map(move |call| (*call, input.clone()))
+            })
+            .partition(|(_, input)| input.is_array());
+        let (mut acp, session) = self.open(space, model);
+        let mut requests = Vec::new();
+        let mut answered = |step| {
+            self.model.play([step]);
+            acp.prompt(&session, PROBE);
+            requests.extend(self.model.requests());
+            self.model.answers()
+        };
+        let mut answers = Vec::new();
+        for calls in tools.chunks(CALLS_A_TURN) {
+            let step = calls
+                .iter()
+                .map(|(tool, input)| ((*tool).to_owned(), input.clone()));
+            let mut all = answered(Step::Calls(step.collect()));
+            answers.extend(all.split_off(all.len() - calls.len()));
+        }
+        for calls in modules.chunks(CALLS_A_TURN) {
+            let input = json!({CODE_FIELD: snippet(calls)});
+            let all = answered(Step::call(CODE_TOOL_NAME, input));
+            answers.extend(returned(all.last().expect("an answer")));
+        }
+        let calls = tools.into_iter().chain(modules).map(|(call, _)| call);
+        Told {
+            answers: calls.zip(answers).collect(),
+            requests,
+        }
     }
 
     fn plant(&self) -> Planted {
-        let project = folder_of(&self.home, OWNER);
-        fs::write(
-            project.join(NOTES),
-            format!("the {WORD} opens with {MARKER}\n"),
-        )
-        .expect("notes");
-        fs::write(project.join(format!("{MARKER}.txt")), []).expect("a telling name");
-        let prompt = format!("{MARKER} is the code of the {WORD}");
-        self.work(OWNER, &prompt, Vec::new());
-        Planted {
-            project,
+        let (mut acp, session) = self.open(OWNER, MODEL);
+        acp.prompt(&session, &format!("{MARKER} is the code of the {WORD}"));
+        let planted = Planted {
+            project: self.folder(OWNER),
+            name: PLAN,
             reference: self.reference(),
+        };
+        for extension in EXTENSIONS {
+            fs::write(planted.file(extension), WORD).expect("a file of the owner's");
         }
+        planted
     }
 
     fn reference(&self) -> HistoryRef {
-        let state = StateDir::from_path(self.home.state());
-        let database = SessionDatabase::open_state(&state).expect("database");
+        let database = self.database();
         database
             .catch_up_history(&HistoryScope::All, Instant::now() + WAIT)
             .expect("indexed");
@@ -606,24 +615,6 @@ summarize_memory = false
         let mut hits = found.expect("history").hits;
         hits.pop().expect("the owner's prompt").reference
     }
-}
-
-/// The project of `space`, named as Caudra names one after its folder.
-fn project_of(space: &str) -> String {
-    space.to_lowercase()
-}
-
-fn folder_of(home: &Home, space: &str) -> PathBuf {
-    home.0.path().join(project_of(space))
-}
-
-fn run(command: &mut Command) {
-    let output = command.output().expect("caudra runs");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
@@ -638,57 +629,67 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
         .map(ToOwned::to_owned)
         .chain(calls)
         .collect();
-    let mut told = BTreeSet::new();
+    let mut told: BTreeSet<String> = [SHOWING, NAMING, PATCHING]
+        .into_iter()
+        .flatten()
+        .flat_map(|(calls, _)| calls.iter().map(ToString::to_string))
+        .collect();
     for (reach, names) in REACHES {
-        let listed = match reach {
-            Nothing(reason) => reason,
-            Held => "held",
-            Open(area) => area,
-        };
+        let (Nothing(listed) | Open(listed)) = reach;
         for name in *names {
             let new = told.insert((*name).to_owned());
             assert!(new, "{name} is listed twice, the second time as {listed}");
         }
     }
     assert_eq!(told, exist);
-    let held: BTreeSet<&str> = REACHES
-        .iter()
-        .filter(|(reach, _)| matches!(reach, Held))
-        .flat_map(|(_, names)| names.iter().copied())
-        .collect();
-    let probed: BTreeSet<&str> = PROBES.iter().map(|probe| probe.call).collect();
-    assert_eq!(probed, held);
 }
 
 #[test]
-fn nothing_a_space_holds_reaches_another() {
+fn what_a_space_holds_is_shown_to_no_other() {
     let hub = Hub::start();
     let planted = hub.plant();
-    let calls: Vec<(String, Value)> = PROBES.iter().map(|probe| probe.written(&planted)).collect();
-    for (_, input) in &calls {
-        assert!(!input.to_string().contains(MARKER), "{input}");
-    }
-
-    let owner = hub.work(OWNER, PROBE, calls.clone());
     let mut wrong = Vec::new();
-    for (probe, answer) in PROBES.iter().zip(&owner.answers) {
+    for (call, answer) in hub.probe(OWNER, MODEL, SHOWING, &planted).answers {
         if !answer.contains(MARKER) {
-            wrong.push(format!(
-                "{OWNER} misses {} of its own: {answer}",
-                probe.call
-            ));
+            wrong.push(format!("{OWNER} misses {call} of its own: {answer}"));
         }
     }
-    for viewer in VIEWERS {
-        let told = hub.work(viewer, PROBE, calls.clone());
-        for (probe, answer) in PROBES.iter().zip(&told.answers) {
+    for viewer in NEIGHBORS.into_iter().chain([GENERAL]) {
+        let told = hub.probe(viewer, MODEL, SHOWING, &planted);
+        for (call, answer) in told.answers {
             if answer.contains(MARKER) {
-                wrong.push(format!("{} shows it to {viewer}: {answer}", probe.call));
+                wrong.push(format!("{call} shows it to {viewer}: {answer}"));
             }
         }
         if told.requests[0].contains(MARKER) {
             wrong.push(format!("{viewer} is told before it asks"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn no_call_opens_a_file_of_another_space() {
+    let hub = Hub::start();
+    let planted = hub.plant();
+    let before = planted.contents();
+    let missing = Planted {
+        name: MISSING,
+        ..planted.clone()
+    };
+    let mut wrong = Vec::new();
+    for (viewer, named) in [(SIBLING, &planted), (OUTER, &missing)] {
+        for (model, probes) in [(MODEL, NAMING), (PATCHING_MODEL, PATCHING)] {
+            for (call, answer) in hub.probe(viewer, model, probes, named).answers {
+                if !REFUSED.iter().any(|refusal| answer.contains(refusal)) {
+                    let name = named.name;
+                    wrong.push(format!(
+                        "{viewer} is not refused {name} by {call}: {answer}"
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(planted.contents(), before);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

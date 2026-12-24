@@ -11,6 +11,10 @@ extern crate dev_dylib;
 mod computer_sessions;
 #[path = "serve/session_holders.rs"]
 mod session_holders;
+#[path = "serve/space_hub.rs"]
+mod space_hub;
+#[path = "serve/space_limits.rs"]
+mod space_limits;
 #[path = "serve/spaces.rs"]
 mod spaces;
 
