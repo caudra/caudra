@@ -37,6 +37,7 @@ type Reading = (Arc<SpaceTree>, Option<SpaceId>);
 
 /// The tree of one state directory, read again when its revision moved.
 struct LiveTree {
+    state: StateDir,
     /// Readers never wait for a writer here, so an agent may ask on its
     /// executor's thread.
     database: Mutex<SessionDatabase>,
@@ -60,6 +61,7 @@ impl LiveTree {
             database: Mutex::new(database),
             ledger: Mutex::new(open()?),
             tree: RwLock::new(Arc::new(tree)),
+            state,
         });
         trees.retain(|_, live| live.strong_count() > 0);
         trees.insert(path, Arc::downgrade(&live));
@@ -265,14 +267,37 @@ impl SpaceContext {
         }
         let level =
             Level::new(LevelOwner::Task(name.to_owned()), limits).map_err(Refusal::unreadable)?;
+        self.under([Arc::new(level)])
+    }
+
+    /// This context for what `item` does on the agent's behalf: the limits of
+    /// both their spaces hold, and the agent's space pays. The limits of the
+    /// item's space stay as they are now.
+    pub fn through(&self, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
+        let current = self.current()?;
+        let home = current.tree.home(kind, item);
+        if home == current.space {
+            return Ok(self.clone());
+        }
+        let home = SpaceView::new(home, Arc::clone(&current.tree), &[])?;
+        home.check_running()?;
+        self.under(home.limits.levels().iter().cloned())
+    }
+
+    fn under(&self, levels: impl IntoIterator<Item = Arc<Level>>) -> Result<Self, Refusal> {
         let mut own = self.own.clone();
-        own.push(OwnLevel {
-            level: Arc::new(level),
+        own.extend(levels.into_iter().map(|level| OwnLevel {
+            level,
             spent: Arc::default(),
-        });
+        }));
         let current = self.current()?;
         let view = SpaceView::new(current.space, Arc::clone(&current.tree), &own)?;
         Ok(Self::holding(self.live.clone(), self.session, own, view))
+    }
+
+    /// Where the space is stored, `None` for a context nothing limits.
+    pub fn state_dir(&self) -> Option<&StateDir> {
+        self.live.as_deref().map(|live| &live.state)
     }
 
     /// What holds now. Fails rather than answer from an outdated view.
@@ -327,7 +352,7 @@ impl SpaceContext {
         view.check_running()?;
         view.limits.check(LimitPart::Model(kind), model)?;
         for OwnLevel { level, spent } in &self.own {
-            if let Some(budget) = &level.limits().budget {
+            if let (LevelOwner::Task(_), Some(budget)) = (level.owner(), &level.limits().budget) {
                 let spent = *held(spent);
                 check_budget(level.owner(), budget, spent, model, price, None)?;
             }
@@ -548,6 +573,78 @@ mod tests {
             .unwrap();
 
         assert!(!session.current().unwrap().sees(ItemKind::App, APP));
+    }
+
+    /// A space that holds the app, one the app is lent to, and a session there.
+    fn lent_app(state: &StateDir) -> (SpaceId, SpaceId, SpaceContext) {
+        let [home, caller] = ["Caudra", "Client"].map(|name| create(state, name, ALL_SPACES));
+        let database = SessionDatabase::open_state(state).unwrap();
+        let spaces = database.spaces();
+        spaces.set_home(ItemKind::App, APP, home, ACTOR).unwrap();
+        spaces
+            .share(ItemKind::App, APP, caller, Some(Access::Use), ACTOR)
+            .unwrap();
+        let session = SpaceContext::enter(state, None, caller).unwrap();
+        (home, caller, session)
+    }
+
+    #[test]
+    fn through_applies_both_spaces_limits() {
+        let (_directory, state) = state();
+        let (home, caller, session) = lent_app(&state);
+        edit(&state, home, |space| space.limits = limits(NO_SHELL));
+        let app = session.through(ItemKind::App, APP).unwrap();
+        assert!(may_shell(&session) && !may_shell(&app));
+        assert_eq!(app.current().unwrap().space(), caller);
+
+        edit(&state, caller, |space| {
+            space.limits = limits(r#"{"tools":{"except":["write"]}}"#);
+        });
+        let blocked = app.current().unwrap();
+        assert!(!blocked.limits().allows(LimitPart::Tool, "write"));
+        assert!(!blocked.limits().allows(LimitPart::Tool, SHELL));
+    }
+
+    #[test]
+    fn through_checks_the_homes_budget_but_charges_the_caller() {
+        let (_directory, state) = state();
+        let (home, caller, session) = lent_app(&state);
+        edit(&state, home, |space| space.limits = limits(TEN_TOKENS));
+        let app = session.through(ItemKind::App, APP).unwrap();
+
+        app.charge(HALF_DOLLAR).unwrap();
+        ask(&app, Price::Known).unwrap();
+        let spent = |space: SpaceId| {
+            SessionDatabase::open_state(&state)
+                .unwrap()
+                .spaces()
+                .spend(&[space].into(), day_of(0))
+                .unwrap()
+        };
+        assert_eq!(spent(caller), HALF_DOLLAR);
+        assert_eq!(spent(home), SpaceSpend::default());
+
+        SpaceContext::enter(&state, None, home)
+            .unwrap()
+            .charge(HALF_DOLLAR)
+            .unwrap();
+        assert!(matches!(
+            ask(&app, Price::Known),
+            Err(Refusal::Spent { by: LevelOwner::Space { id, .. }, .. }) if id == home
+        ));
+        ask(&session, Price::Known).unwrap();
+    }
+
+    #[test]
+    fn through_refuses_a_paused_home() {
+        let (_directory, state) = state();
+        let (home, _, session) = lent_app(&state);
+        edit(&state, home, |space| space.paused = true);
+        assert!(matches!(
+            session.through(ItemKind::App, APP),
+            Err(Refusal::Paused { .. })
+        ));
+        session.check_running().unwrap();
     }
 
     #[test]
