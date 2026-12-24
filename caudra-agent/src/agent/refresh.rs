@@ -3,12 +3,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceView;
 use caudra_providers::provider::Provider;
 use caudra_providers::{Message, Model, RequestOptions};
 use serde_json::Value;
 
 use super::run::{host_contract_notice, mode_switch_notice_with_tools, relocation_notice};
-use super::{History, LoadedInstructions, favorites, standing_notice};
+use super::{History, LoadedInstructions, favorites, space_notice, standing_notice};
 use crate::mcp::McpSession;
 use crate::mcp::code::catalog;
 use crate::memory::collections::SharedStore;
@@ -53,6 +54,7 @@ pub trait ContextRefresh: Send + Sync {
 
 pub struct StandingState<'a> {
     pub environment: Option<&'a str>,
+    pub space: &'a SpaceView,
     pub instructions: Option<&'a str>,
     pub memory: Option<&'a str>,
     pub configuration: Option<&'a str>,
@@ -105,6 +107,7 @@ impl StandingState<'_> {
             self.environment,
         ));
         notices.extend(relocation_notice(history, self.environment));
+        notices.extend(space_notice::notice(history, self.space));
         for (marker, text) in [
             (prompt::INSTRUCTIONS_CHANGED_MARKER, self.instructions),
             (prompt::MEMORY_UPDATED_MARKER, self.memory),
