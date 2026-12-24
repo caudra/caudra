@@ -120,6 +120,7 @@ internal fun EntryRow(
     start: StreamStart? = null,
     inPager: Boolean = false,
     find: FindHighlight? = null,
+    changes: RowChanges? = null,
 ) {
     if (entry is Compaction) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -138,7 +139,7 @@ internal fun EntryRow(
     if (inspecting && entry is ToolCall) ExecutionDetails(entry) { inspecting = false }
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
-    RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager) }) {
+    RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager, changes) }) {
         Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             CompositionLocalProvider(LocalFindHighlight provides find) {
                 when (entry) {
@@ -203,7 +204,7 @@ private fun RevealRow(label: String?, details: (() -> Unit)?, inPager: Boolean, 
 @Composable
 private fun RowActions(
     entry: Entry, sources: List<PassageSource>, enabled: Boolean, cite: (String) -> Unit,
-    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean,
+    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean, changes: RowChanges?,
 ) {
     val context = LocalContext.current
     val copyOnly = inPager || LocalPrivateChat.current
@@ -238,6 +239,11 @@ private fun RowActions(
             if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
             else review(sources)
         }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FactCheck, null) }, enabled = enabled)
+        val offered = changes?.offered(entry).orEmpty()
+        if (offered.isNotEmpty()) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        offered.forEach { change ->
+            DropdownMenuItem({ Text(change.label) }, { close(); changes?.choose(entry, change) }, leadingIcon = { Icon(change.icon, null) })
+        }
     }
 }
 

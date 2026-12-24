@@ -211,6 +211,123 @@ class ChatControllerTest {
         chat.close()
     }
 
+    private fun TestScope.changeable(pending: Boolean = false): ChatController {
+        val features = listOf(FORK_FEATURE, REWIND_FEATURE, RETRY_FEATURE, REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE)
+        server.settings.put("_meta", JSONObject().put("caudra", JSONObject().put("features", JSONArray(features)).put("pendingRevert", pending)))
+        server.replay = listOf("user" to "First", "agent" to "Reply", "user" to "Second", "agent" to "Failed").mapIndexed { index, (role, text) ->
+            JSONObject().put("sessionUpdate", "${role}_message_chunk").put("messageId", messages[index]).put("content", JSONObject().put("type", "text").put("text", text))
+        }
+        return controller().also { it.start(); runCurrent() }
+    }
+
+    private val messages = List(4) { MessageIds.next() }
+
+    private fun told(method: String, params: String) = server.push(JSONObject().put("method", method).put("params", JSONObject(params).put("sessionId", SESSION)))
+
+    private fun params(method: String) = server.sentFor(method).single().getJSONObject("params")
+
+    @Test fun editingAPromptTakesItOutAndHandsItBack() = runTest {
+        val chat = changeable()
+        val drafts = mutableListOf<Draft>()
+        chat.editPrompt(chat.state.value.entries[2], drafts::add)
+        chat.editPrompt(chat.state.value.entries[0], drafts::add)
+        runCurrent()
+        assertTrue(chat.state.value.sending)
+        assertEquals(messages[2], params(SESSION_REWIND).getString("messageId"))
+        told(SESSION_REWOUND, """{"messageId":"${messages[2]}"}""")
+        server.answer(server.sentFor(SESSION_REWIND).single(), JSONObject("""{"prompt":[{"type":"text","text":"Second"}]}"""))
+        runCurrent()
+        assertEquals(listOf("First", "Reply"), chat.texts())
+        assertEquals(listOf(Draft("Second")), drafts)
+        assertFalse(chat.state.value.sending)
+        assertEquals(1, server.sockets.size)
+        told(SESSION_REWOUND, """{"messageId":"${MessageIds.next()}"}""")
+        runCurrent()
+        assertEquals(2, server.sockets.size)
+        chat.close()
+    }
+
+    @Test fun aRevertReloadsOnceItIsAnsweredAndCanBeUndone() = runTest {
+        val chat = changeable()
+        val said = mutableListOf<String>()
+        chat.revert(chat.state.value.entries[1], RestoreMode.Files, said::add)
+        runCurrent()
+        assertEquals("files", params(SESSION_REVERT).getString("mode"))
+        assertEquals("agent", params(SESSION_REVERT).getJSONObject("at").getString("role"))
+        told(SESSION_BOUNDARY, """{"sequence":1}""")
+        runCurrent()
+        assertEquals(1, server.sockets.size)
+        server.answer(server.sentFor(SESSION_REVERT).single(), JSONObject("""{"status":"applied"}"""))
+        runCurrent()
+        assertEquals(listOf("Reverted."), said)
+        assertEquals(2, server.sockets.size)
+        assertEquals(Phase.Ready, chat.state.value.phase)
+        told(REVERT_PENDING, """{"pending":true}""")
+        runCurrent()
+        chat.undoRevert(chat.state.value.entries[1], said::add)
+        runCurrent()
+        server.answer(server.sentFor(SESSION_UNREVERT).single(), JSONObject("""{"status":"unchanged"}"""))
+        runCurrent()
+        assertEquals("Nothing to revert.", chat.state.value.notice)
+        told(SESSION_BOUNDARY, """{"sequence":2}""")
+        runCurrent()
+        assertEquals(3, server.sockets.size)
+        assertFalse(chat.state.value.pendingRevert)
+        chat.close()
+    }
+
+    @Test fun aForkOpensWithThePromptItStartsBefore() = runTest {
+        val chat = changeable()
+        told(TURN_STARTED, """{"promptId":"elsewhere"}""")
+        runCurrent()
+        val forks = mutableListOf<Fork>()
+        chat.fork(chat.state.value.entries[2], forks::add)
+        runCurrent()
+        val params = params(SESSION_FORK)
+        assertEquals(PROJECT_ROOT, params.getString("cwd"))
+        assertEquals(messages[2], params.getJSONObject("at").getString("messageId"))
+        server.answer(server.sentFor(SESSION_FORK).single(), JSONObject(
+            """{"sessionId":"$CREATED","_meta":{"caudra":{"fork":{"draft":[{"type":"text","text":"Second"}],"warning":"Shared files","loadRequired":true}}}}"""))
+        runCurrent()
+        val fork = forks.single()
+        assertEquals(listOf(CREATED, Draft("Second"), "Shared files"), listOf(fork.id, fork.draft, fork.warning))
+        assertTrue(chat.state.value.running)
+        chat.fork(chat.state.value.entries[0], forks::add)
+        runCurrent()
+        server.push(JSONObject().put("id", server.sentFor(SESSION_FORK).last().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        runCurrent()
+        assertEquals(1, forks.size)
+        assertEquals(REFUSED, chat.state.value.notice)
+        chat.close()
+    }
+
+    @Test fun aRetriedPromptRunsAgainAndItsFailureIsToldOnce() = runTest {
+        val chat = changeable()
+        fun refuse() = server.push(JSONObject().put("id", server.sentFor(SESSION_RETRY).last().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        chat.retryPrompt(chat.state.value.entries[0])
+        chat.retryPrompt(chat.state.value.entries[2])
+        runCurrent()
+        assertTrue(chat.state.value.sending)
+        told(TURN_STARTED, """{"promptId":"again"}""")
+        told(SESSION_REWOUND, """{"messageId":"${messages[2]}"}""")
+        runCurrent()
+        assertFalse(chat.state.value.sending)
+        assertTrue(chat.state.value.running)
+        assertEquals(listOf("First", "Reply"), chat.texts())
+        told(TURN_ENDED, """{"promptId":"again","error":{"message":"$REFUSED"}}""")
+        refuse()
+        runCurrent()
+        assertNull(chat.state.value.notice)
+        assertEquals(REFUSED, (chat.state.value.entries.last() as Notices).text)
+        chat.retryPrompt(chat.state.value.entries[0])
+        runCurrent()
+        refuse()
+        runCurrent()
+        assertEquals(REFUSED, chat.state.value.notice)
+        assertFalse(chat.state.value.sending)
+        chat.close()
+    }
+
     private fun sideNotice(method: String, run: Int, body: JSONObject, session: String = SESSION) {
         val params = body.put("sessionId", session).put("asideId", run.toString()).put("runId", run).put("threadId", 1)
         server.push(JSONObject().put("method", method).put("params", params))

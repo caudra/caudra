@@ -155,9 +155,11 @@ private class ServerLink(private val client: ServerClient, private val server: S
 internal class ChatDrafts(val messages: DraftStore) {
     val notes = mutableStateMapOf<String, List<PassageNote>>()
     val sides = mutableMapOf<String, SideConversation>()
+    val warnings = mutableMapOf<String, String>()
 
     fun clear() {
         notes.clear()
+        warnings.clear()
         sides.clear()
     }
 }
@@ -165,7 +167,7 @@ internal class ChatDrafts(val messages: DraftStore) {
 @Composable
 internal fun ChatScreen(
     client: ServerClient, server: Server, session: Session?, live: List<Session>, drafts: ChatDrafts,
-    outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
+    outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit, openFork: (Session) -> Unit,
     destination: String?, last: String?, queue: (Place) -> Unit, push: PushManager, handoff: Launch? = null,
     presented: (suspend (Session) -> Unit)? = null,
     startPrivate: ((PrivateStart) -> Unit)? = null,
@@ -227,6 +229,7 @@ internal fun ChatScreen(
     val route = current?.key ?: draftKey
     LaunchedEffect(controller, route) {
         if (current != null) drafts.sides[route] = controller.side
+        drafts.warnings.remove(route)?.let(controller::warn)
     }
     var draft by remember { mutableStateOf(drafts.messages[route] ?: Draft()) }
     val activeRoute by rememberUpdatedState(route)
@@ -293,6 +296,14 @@ internal fun ChatScreen(
             startPrivate = supported?.let { access -> startPrivate?.let { start -> { place -> start(PrivateStart(place, access, controller.models)) } } },
             onReview = current?.let { { reviewing = true } },
             onNext = next?.let { { open(it) } },
+            onFork = { fork ->
+                latest?.let { from ->
+                    val row = Session(fork.id, from.node, state.title, from.project, "", "idle", 0, from.machine, from.cwd, host = from.host)
+                    fork.draft?.let { drafts.messages[row.key] = it }
+                    fork.warning?.let { drafts.warnings[row.key] = it }
+                    openFork(row)
+                }
+            },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
             session = latest,
             positions = positions,
@@ -344,6 +355,7 @@ internal fun Chat(
     presented: (suspend (Session) -> Unit)?,
     positions: ReadPositions? = null,
     files: ComposerFiles? = null,
+    onFork: (Fork) -> Unit = {},
     follow: @Composable () -> Unit,
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -399,6 +411,24 @@ internal fun Chat(
                     }
                 }, close = { passages = null })
             }
+            var changing by remember(state.sessionId) { mutableStateOf<Pair<Entry, RowChange>?>(null) }
+            fun said(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+            val shown by rememberUpdatedState(state)
+            val choose by rememberUpdatedState { entry: Entry, change: RowChange ->
+                when (change) {
+                    RowChange.Edit, RowChange.Revert -> changing = entry to change
+                    RowChange.Retry -> controller.retryPrompt(entry)
+                    RowChange.ForkBefore, RowChange.Fork -> controller.fork(entry, onFork)
+                    RowChange.Undo -> controller.undoRevert(entry, ::said)
+                }
+            }
+            val changes = remember(controller) { RowChanges({ shown.rowChanges(it) }) { entry, change -> choose(entry, change) } }
+            changing?.let { (entry, change) ->
+                val enabled = change in state.rowChanges(entry)
+                val close = { changing = null }
+                if (change == RowChange.Edit) EditPromptDialog(enabled, { controller.editPrompt(entry, onDraft) }, close)
+                else RevertDialog(entry, UNREVERT_FEATURE in state.features, enabled, { controller.revert(entry, it, ::said) }, close)
+            }
             val subtitle = if (session?.status == "failed" && !state.running) "Turn failed" else project ?: state.place?.context
             Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview,
                 if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
@@ -435,7 +465,7 @@ internal fun Chat(
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text("Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> CompositionLocalProvider(LocalDelegations provides agents) {
-                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output, waitActions(state, controller))
+                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output, waitActions(state, controller), changes)
                     }
                 }
             }
@@ -573,7 +603,7 @@ internal fun Conversation(
     state: ChatState, list: LazyListState, searching: Boolean, earlier: () -> Unit,
     cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
     find: ConversationFind? = null, marker: ReadingStart? = null,
-    read: suspend (OutputRef) -> List<OutputSection>, actions: WaitActions? = null,
+    read: suspend (OutputRef) -> List<OutputSection>, actions: WaitActions? = null, changes: RowChanges? = null,
 ) {
     val newest = state.entries.lastOrNull()?.key
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
@@ -587,7 +617,7 @@ internal fun Conversation(
             Column {
                 if (marker?.key == it.key) ReadingDivider(marker.label)
                 EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null,
-                    find = find?.highlight(it.key))
+                    find = find?.highlight(it.key), changes = changes)
             }
         }
         val history = state.history

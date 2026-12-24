@@ -64,6 +64,11 @@ private const val PAGE_TIMEOUT_MS = 30_000L
 private const val CONFIG_TIMEOUT_MS = 30_000L
 private const val STEER_TIMEOUT = "The server didn’t answer. The request may still be waiting."
 internal const val CONFIG_TIMEOUT = "The hub didn't confirm the change. Reconnect to check the session settings."
+private const val REWRITE_TIMEOUT_MS = 120_000L
+private const val REWRITE_UNKNOWN = "The hub didn't confirm the change. Reconnect to check the conversation."
+private const val ATTACHMENTS_LOST = "Some attachments of this prompt couldn’t be restored. Attach them again."
+private const val UNDONE = "Undid the last revert."
+private const val HISTORY_CHANGED = "The conversation changed. Reconnect to load it again."
 private const val CHECK_PERMISSIONS = "Check this session’s permissions before sending."
 private const val HOLDER_TIMEOUT_MS = 2_000L
 private const val HELD = "The hub couldn't open this session while it was in use. If you have it open in a terminal, close it there, then reconnect."
@@ -115,6 +120,8 @@ internal data class ChatState(
     val progress: TodoProgress? = null,
     val prefill: Prefill? = null,
     val wait: RequestWait? = null,
+    val features: List<String> = emptyList(),
+    val pendingRevert: Boolean = false,
 ) {
     val canQueue get() = phase == Phase.Ready && running && !stopping && !sending && !configuring &&
         asks.isEmpty() && held.isEmpty() && owner?.features?.contains("queue/messageId") == true
@@ -167,6 +174,9 @@ private class Connection(val socket: WebSocket, val frames: Channel<Frame>) {
     var queueFeatures = emptyList<String>()
     var activePrompt: String? = null
     var admission: Admission? = null
+    var rewriting = false
+    var outdated = false
+    var retrying = false
 }
 
 private class Admission(val prompt: String, val message: String, val clearDraft: () -> Unit)
@@ -191,6 +201,7 @@ internal class ChatController(
     private var node = opening?.node?.takeIf { it.isNotBlank() } ?: SELF_NODE
     private val host = opening?.host?.takeIf { node == SELF_NODE }
     private var sessionId = opening?.id
+    private var cwd: String? = null
     private var renamed: String? = null
     private var current: Connection? = null
     private var connecting: Job? = null
@@ -317,6 +328,98 @@ internal class ChatController(
         }
     }
 
+    /** Takes the prompt [entry] and everything after it out of the conversation, and hands it back to edit. */
+    fun editPrompt(entry: Entry, returned: (Draft) -> Unit) {
+        val at = offered(entry, RowChange.Edit) ?: return
+        rewrite(SESSION_REWIND, JSONObject().put("messageId", at.getString("messageId"))) { answer ->
+            returned(restoredDraft(answer.optJSONArray("prompt")))
+        }
+    }
+
+    fun retryPrompt(entry: Entry) {
+        val connection = current ?: return
+        offered(entry, RowChange.Retry) ?: return
+        connection.retrying = true
+        mutableState.update { it.copy(sending = true, notice = null) }
+        scope.launch {
+            try {
+                connection.peer.request(SESSION_RETRY, JSONObject().put("sessionId", sessionId))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (connection === current && connection.retrying) mutableState.update { it.copy(notice = reason(failure)) }
+            } finally {
+                retried(connection)
+                drain()
+            }
+        }
+    }
+
+    /** The request of a retry is answered only when its turn ends, so the turn's start says it was taken. */
+    private fun retried(connection: Connection) {
+        if (!connection.retrying) return
+        connection.retrying = false
+        mutableState.update { it.copy(sending = false) }
+    }
+
+    fun fork(entry: Entry, opened: (Fork) -> Unit) {
+        val at = offered(entry, RowChange.ForkBefore) ?: offered(entry, RowChange.Fork) ?: return
+        val params = JSONObject().put("cwd", cwd ?: return).put("mcpServers", JSONArray())
+        if (REVERT_AT_FEATURE in state.value.features) params.put("at", at) else params.put("messageId", at.getString("messageId"))
+        rewrite(SESSION_FORK, params) { answer ->
+            val offer = answer.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("fork")
+            val draft = offer?.optJSONArray("draft")?.let { restoredDraft(it) }
+            opened(Fork(answer.getString("sessionId"), draft, listOfNotNull(offer?.text("warning"), state.value.notice).joinToString("\n").ifEmpty { null }))
+        }
+    }
+
+    fun revert(entry: Entry, mode: RestoreMode, said: (String) -> Unit) {
+        val at = offered(entry, RowChange.Revert) ?: return
+        rewrite(SESSION_REVERT, JSONObject().put("at", at).put("mode", mode.wire)) { say(it, said) }
+    }
+
+    fun undoRevert(entry: Entry, said: (String) -> Unit) {
+        if (RowChange.Undo in state.value.rowChanges(entry)) rewrite(SESSION_UNREVERT, JSONObject()) { answer ->
+            say(answer) { said(UNDONE) }
+        }
+    }
+
+    fun warn(text: String) = mutableState.update { it.copy(notice = text) }
+
+    private fun say(answer: JSONObject, said: (String) -> Unit) {
+        val (text, changed) = restored(answer.text("status"))
+        if (changed) said(text) else warn(text)
+    }
+
+    private fun offered(entry: Entry, change: RowChange): JSONObject? = entry.anchor().takeIf { change in state.value.rowChanges(entry) }
+
+    private suspend fun restoredDraft(blocks: JSONArray?): Draft {
+        val (draft, complete) = withContext(worker) { promptDraft(blocks ?: JSONArray()) }
+        if (!complete) warn(ATTACHMENTS_LOST)
+        return draft
+    }
+
+    /** Asks for one change of the saved conversation. A reload it calls for waits for its answer, which the old connection carries. */
+    private fun rewrite(method: String, params: JSONObject, done: suspend (JSONObject) -> Unit) {
+        val connection = current ?: return
+        connection.rewriting = true
+        mutableState.update { it.copy(sending = true, notice = null) }
+        scope.launch {
+            try {
+                val answer = withTimeoutOrNull(REWRITE_TIMEOUT_MS) { connection.peer.request(method, params.put("sessionId", sessionId)) }
+                if (answer == null) lost(connection, REWRITE_UNKNOWN) else done(answer)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (connection === current) warn(reason(failure))
+            } finally {
+                connection.rewriting = false
+                mutableState.update { it.copy(sending = false) }
+                if (connection === current && connection.outdated) reconnect() else drain()
+            }
+        }
+    }
+
     private fun controls(result: JSONObject) = ChatControls.parse(result) ?: ChatControls(emptyList(), null, null)
 
     fun create() {
@@ -347,6 +450,7 @@ internal class ChatController(
         val meta = result.optJSONObject("_meta")?.optJSONObject("caudra")
         val features = meta?.strings("features").orEmpty()
         side.features = if (meta?.has("features") == true) features else connection.hostFeatures
+        mutableState.update { it.copy(features = features, pendingRevert = meta?.optBoolean("pendingRevert") == true) }
         if (connection.childSessions) children.ready(side.features)
         if ("queue/lanes" !in features) return
         connection.queueFeatures = features
@@ -780,6 +884,7 @@ internal class ChatController(
                 opened.peer.request(INITIALIZE, initializeParams()) to directory?.await()
             }
             if (current !== opened) return
+            this.cwd = cwd
             val capabilities = init.optJSONObject("agentCapabilities")
             val extensions = capabilities?.optJSONObject("_meta")?.optJSONObject("caudra")
             val features = extensions?.strings("features").orEmpty()
@@ -982,6 +1087,7 @@ internal class ChatController(
         if (connection !== current) throw ConnectionLost(CONNECTION_CLOSED)
         val id = result.getString("sessionId")
         sessionId = id
+        cwd = place.root
         if (connection.childSessions) children.attach(ChildRpc(connection.peer::request), id)
         mutableState.update { it.copy(sessionId = id, controls = controls(result)) }
         sessionFeatures(connection, result)
@@ -1102,6 +1208,7 @@ internal class ChatController(
             TURN_STARTED -> if (ours(params)) {
                 val id = params.text("promptId")
                 connection.activePrompt = id
+                retried(connection)
                 connection.admission?.takeIf { it.prompt == id }?.let { accepted(connection, it) }
                 state.value.pending.find { it.promptId == id }?.let { connection.received.add(it.messageId) }
                 mutableState.update { it.copy(running = true) }
@@ -1128,6 +1235,15 @@ internal class ChatController(
             SESSION_DELIVERY -> if (ours(params)) {
                 val tone = if (params.text("kind") == STOP_FAILED) NoticeTone.Error else NoticeTone.Info
                 transcript.notice("delivery:${newId()}", params.text("message").orEmpty(), tone)
+            }
+            SESSION_REWOUND -> if (ours(params)) {
+                if (!transcript.rewound(params.getString("messageId")) && state.value.phase == Phase.Ready) reconnect()
+            }
+            REVERT_PENDING -> if (ours(params)) mutableState.update { it.copy(pendingRevert = params.optBoolean("pending")) }
+            SESSION_BOUNDARY -> if (ours(params)) when {
+                connection.rewriting -> connection.outdated = true
+                state.value.phase == Phase.Ready -> reconnect()
+                else -> lost(connection, HISTORY_CHANGED)
             }
             SESSION_RENAMED -> if (ours(params)) renamed = params.text("title")
             SESSION_CLOSED -> if (ours(params)) {

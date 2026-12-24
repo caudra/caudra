@@ -89,10 +89,22 @@ private fun decodedName(encoded: String): String? {
     }
 }
 
+internal fun attachmentName(resource: JSONObject): String? = resource.text("name")
+    ?: resource.text("uri")?.takeIf { it.startsWith("attachment:") }?.substringAfterLast('/', "")?.let(::decodedName)
+
+/** A prompt's own text, and the name and text of each file attached inside it. */
+internal fun attachedTexts(body: String): Pair<String, Sequence<Pair<String?, String>>> {
+    val first = ATTACHED_TEXT.find(body) ?: return body to emptySequence()
+    return body.substring(0, first.range.first).removeSuffix("\n") to generateSequence(first) { it.next() }.map { heading ->
+        val start = heading.range.last + 1
+        val next = heading.next()
+        decodedName(heading.groupValues[1]) to if (next == null) body.substring(start) else body.substring(start, next.range.first).removeSuffix("\n")
+    }
+}
+
 private fun resourceFile(block: JSONObject): SentFile {
     val resource = block.optJSONObject("resource") ?: block
-    val name = resource.text("name") ?: resource.text("uri")?.takeIf { it.startsWith("attachment:") }
-        ?.substringAfterLast('/', "")?.let(::decodedName)
+    val name = attachmentName(resource)
     val text = resource.text("text")
     return when {
         resource.text("mimeType") == PDF_TYPE -> SentFile(FileKind.Pdf, fileName(name), inlinePdf(resource.text("blob")))
@@ -144,14 +156,11 @@ private class Prompt(private var text: String = "", sent: List<SentFile>? = null
     private fun append(body: String) {
         if (awaitingText) text = ""
         awaitingText = false
-        var heading = ATTACHED_TEXT.find(body)
-        text += if (heading == null) body else body.substring(0, heading.range.first).removeSuffix("\n")
-        while (heading != null && files.size <= LABEL_COUNT) {
-            val next = heading.next()
-            val name = decodedName(heading.groupValues[1])
-            val start = heading.range.last + 1
-            add { textFile(name, if (next == null) body.substring(start) else body.substring(start, next.range.first).removeSuffix("\n")) }
-            heading = next
+        val (own, attached) = attachedTexts(body)
+        text += own
+        for ((name, content) in attached) {
+            if (files.size > LABEL_COUNT) break
+            add { textFile(name, content) }
         }
     }
 
@@ -289,6 +298,21 @@ internal class Transcript(private val page: String = "", private val stored: Boo
             inline.remove(key)
             remove { it.key == key }
         }
+    }
+
+    /** Drops the prompt [messageId] and everything after it. False where this page never held the prompt. */
+    fun rewound(messageId: String): Boolean {
+        val position = positions["${Role.User.prefix}:$messageId"] ?: return false
+        val dropped = entries.drop(position).mapTo(HashSet()) { it.key }
+        for (held in listOf(prompts, inline, writers, batchWrites)) held.keys -= dropped
+        remove { it.key in dropped }
+        latest = newestWriter()
+        plan = null
+        compacting = null
+        imageEcho = null
+        prefill = null
+        wait = null
+        return true
     }
 
     fun cancelOpenCalls() {
