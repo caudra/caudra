@@ -18,6 +18,7 @@ internal data class History(val cursor: Int, val snapshot: String, val loading: 
             val update = updates.getJSONObject(index)
             require(update.text("sessionUpdate") != null)
             earlier.apply(update)
+            update.optJSONObject("_meta")?.optJSONObject("caudra")?.objects("notices")?.forEach(earlier::event)
         }
         return earlier to if (start == 0) null else History(start, snapshot)
     }

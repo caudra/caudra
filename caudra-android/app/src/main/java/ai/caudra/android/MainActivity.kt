@@ -252,9 +252,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
             Session(entry.session, entry.node, entry.title, "", "", "idle", 0)
         }
     }
+    var forked by remember { mutableStateOf<Session?>(null) }
     val conversation = remember(selected, state.sessions == null, pending == null) {
         selected?.let { route ->
-            if (route.isEmpty()) Conversation(null) else (state.sessions?.find { it.key == route } ?: held.find { it.key == route })?.let(::Conversation)
+            if (route.isEmpty()) Conversation(null)
+            else (state.sessions?.find { it.key == route } ?: held.find { it.key == route } ?: forked?.takeIf { it.key == route })?.let(::Conversation)
         }
     }
     var overlay by rememberSaveable { mutableStateOf<Overlay?>(null) }
@@ -322,6 +324,12 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
         model.opened(row)
         selected = row.key
     }
+    fun openFork(row: Session) {
+        forked = row
+        launches.route = null
+        showChat(row)
+        model.refresh()
+    }
     fun open(row: Session) {
         val target = model.state.value.resolve(server, row.node, row.id, row.blocker)
         if (target?.node == row.node) {
@@ -368,9 +376,9 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                     }
                 }
             }) { files = null; projectRefresh++ }
-            else key(chatState) {
+            else key(selected, destinationKey, draftGeneration) {
                 ChatScreen(model.client, server, conversation.session, if (state.offline) emptyList() else sessions.orEmpty(),
-                    model.drafts(server), outbox, { selected = null; model.refresh() }, model::opened, ::open, destinationKey, state.last, ::openBoard, model.push,
+                    model.drafts(server), outbox, { selected = null; model.refresh() }, model::opened, ::open, ::openFork, destinationKey, state.last, ::openBoard, model.push,
                     presented = if (state.link != null || !state.live) null else ({ model.presented(server, it) }))
             }
             return
@@ -380,7 +388,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
         val api = remember(model, server) { QueueApi(model.client, server) }
         ProjectQueue(board, api, launches, { launches.route = null }) { launch, leave ->
             ChatScreen(model.client, server, null, if (state.offline) emptyList() else sessions.orEmpty(),
-                model.drafts(server), outbox, leave, model::opened, ::open, board.place.key, state.last, ::openBoard, model.push, launch,
+                model.drafts(server), outbox, leave, model::opened, ::open, ::openFork, board.place.key, state.last, ::openBoard, model.push, launch,
                 presented = if (state.link != null || !state.live) null else ({ model.presented(server, it) }))
         }
         return
@@ -561,10 +569,10 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                 conversation?.let { chat ->
                     Box(Modifier.weight(1f)) {
                         NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
-                            key(chatState) {
+                            key(selected, destinationKey, draftGeneration) {
                                 chatState.SaveableStateProvider("conversation") {
                                     ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
-                                        model.drafts(server), outbox, close, model::opened, ::open, destinationKey, state.last, ::openBoard, model.push,
+                                        model.drafts(server), outbox, close, model::opened, ::open, ::openFork, destinationKey, state.last, ::openBoard, model.push,
                                         presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
                                         startPrivate = if (state.incognito == null) ({ start -> close(); model.openPrivate(start) }) else null)
                                 }

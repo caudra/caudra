@@ -7,7 +7,6 @@ private const val SHELL_KIND = "execute"
 private const val NESTED_SEPARATOR = ':'
 private const val DRAFTING_STAGE = "drafting"
 private const val APPROVAL_STAGE = "awaitingApproval"
-private const val CANCELLED = "cancelled"
 
 internal data class RunningShell(val callId: String, val command: String, val agent: ChildRef?, val background: Boolean, val call: ToolCall?)
 

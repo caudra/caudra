@@ -70,6 +70,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
@@ -120,11 +122,16 @@ internal fun EntryRow(
     start: StreamStart? = null,
     inPager: Boolean = false,
     find: FindHighlight? = null,
+    changes: RowChanges? = null,
 ) {
     if (entry is Compaction) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text("Context compacted here", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (entry.complete) "Context compacted here" else "Compacting context…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        return
+    }
+    if (entry is Notices) {
+        CompositionLocalProvider(LocalFindHighlight provides find) { NoticeRow(entry, Modifier.findRow(find)) }
         return
     }
     val sources = remember(entry) { entry.passageSources() }
@@ -134,7 +141,7 @@ internal fun EntryRow(
     if (inspecting && entry is ToolCall) ExecutionDetails(entry) { inspecting = false }
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
-    RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager) }) {
+    RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager, changes) }) {
         Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             CompositionLocalProvider(LocalFindHighlight provides find) {
                 when (entry) {
@@ -144,7 +151,7 @@ internal fun EntryRow(
                         Role.Thought -> Thought(entry.text, streaming)
                     }
                     is ToolCall -> ToolCard(entry, read)
-                    is Compaction -> Unit
+                    is Compaction, is Notices -> Unit
                 }
             }
         }
@@ -199,7 +206,7 @@ private fun RevealRow(label: String?, details: (() -> Unit)?, inPager: Boolean, 
 @Composable
 private fun RowActions(
     entry: Entry, sources: List<PassageSource>, enabled: Boolean, cite: (String) -> Unit,
-    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean,
+    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean, changes: RowChanges?,
 ) {
     val context = LocalContext.current
     val copyOnly = inPager || LocalPrivateChat.current
@@ -234,6 +241,11 @@ private fun RowActions(
             if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
             else review(sources)
         }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FactCheck, null) }, enabled = enabled)
+        val offered = changes?.offered(entry).orEmpty()
+        if (offered.isNotEmpty()) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        offered.forEach { change ->
+            DropdownMenuItem({ Text(change.label) }, { close(); changes?.choose(entry, change) }, leadingIcon = { Icon(change.icon, null) })
+        }
     }
 }
 
@@ -381,21 +393,37 @@ private fun copyText(): (String, String) -> Unit {
 
 @Composable
 internal fun Thought(text: String, streaming: Boolean) {
-    val colors = MaterialTheme.colorScheme
     var open by rememberSaveable { mutableStateOf(true) }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    QuietTheme { Column {
+        val ink = LocalContentColor.current
         Row(
             Modifier.clip(RoundedCornerShape(12.dp)).semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
                 .clickable { open = !open }.heightIn(min = 48.dp).padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Rounded.Psychology, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-            Text(THINKING, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
-            Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            Icon(Icons.Rounded.Psychology, null, Modifier.size(16.dp), tint = ink)
+            Text(THINKING, style = MaterialTheme.typography.labelMedium)
+            Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = ink)
         }
-        if (open) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-            Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
-        }
+        if (open) Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
+    } }
+}
+
+/** Small type in one dim ink, as dim as small text stays readable. */
+@Composable
+private fun QuietTheme(content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val quiet = remember(colors) {
+        val ink = lerp(colors.onSurfaceVariant, colors.background, if (colors.background.luminance() < 0.5f) 0.35f else 0.15f)
+        colors.copy(onSurface = ink, onSurfaceVariant = ink)
+    }
+    val small = remember(type) {
+        type.copy(headlineSmall = type.bodySmall, titleLarge = type.bodySmall, titleMedium = type.bodySmall,
+            bodyLarge = type.bodySmall, bodyMedium = type.bodySmall, bodySmall = type.labelSmall)
+    }
+    MaterialTheme(quiet, typography = small) {
+        CompositionLocalProvider(LocalContentColor provides quiet.onSurface, content = content)
     }
 }

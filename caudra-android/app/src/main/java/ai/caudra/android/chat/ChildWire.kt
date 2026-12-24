@@ -200,6 +200,17 @@ internal data class ChildGuidance(val taskId: String, val id: String, val text: 
     }
 }
 
+internal data class ChildNotice(val key: String, val text: String, val messageIndex: Int) {
+    companion object {
+        /** What was added to a child's conversation for it to read, under one key live and saved. */
+        fun parse(told: JSONObject): ChildNotice? {
+            val event = told.optJSONObject("event")?.takeIf { it.text("type") == "injected" } ?: return null
+            val id = event.text("message_id") ?: told.text("eventId") ?: return null
+            return ChildNotice("$NOTICE:$id", event.text("text") ?: return null, told.optInt("messageIndex"))
+        }
+    }
+}
+
 internal data class PageRead(
     val position: Int?,
     val snapshotId: String?,
@@ -229,6 +240,7 @@ internal data class ChildPage(
     val saved: Set<String>,
     val finished: Boolean,
     val dropped: Boolean,
+    val notices: List<ChildNotice> = emptyList(),
 ) {
     companion object {
         fun parse(taskId: String, result: JSONObject): ChildPage? {
@@ -249,6 +261,7 @@ internal data class ChildPage(
                 saved = result.strings("saved").toSet(),
                 finished = result.optBoolean("finished"),
                 dropped = result.optBoolean("dropped"),
+                notices = result.objects("notices").mapNotNull(ChildNotice::parse).sortedBy { it.messageIndex },
             )
         }
     }

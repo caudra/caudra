@@ -15,7 +15,10 @@ private const val PLAN = "plan"
 private const val TODO_LIST = "TodoList"
 private const val BATCH = "Batch"
 private const val SUCCESS = "Success"
-private const val CANCELLED = "cancelled"
+internal const val CANCELLED = "cancelled"
+private const val STOPPED = "Stopped."
+private const val TURN_NOTICE = "turn:"
+internal const val DELIVERY_NOTICE = "delivery:"
 private val ANSWERS = setOf(AGENT_CHUNK, THOUGHT_CHUNK, TOOL_CALL)
 internal const val TOOL_KEY_PREFIX = "tool:"
 private const val DEFAULT_TOOL_TITLE = "Tool call"
@@ -50,7 +53,7 @@ internal sealed interface Entry {
 
 internal data class Message(override val key: String, val role: Role, val text: String, val sent: SentContent? = null) : Entry
 
-internal data class Compaction(override val key: String) : Entry
+internal data class Compaction(override val key: String, val complete: Boolean = true) : Entry
 
 internal data class ToolCall(
     override val key: String,
@@ -88,10 +91,22 @@ private fun decodedName(encoded: String): String? {
     }
 }
 
+internal fun attachmentName(resource: JSONObject): String? = resource.text("name")
+    ?: resource.text("uri")?.takeIf { it.startsWith("attachment:") }?.substringAfterLast('/', "")?.let(::decodedName)
+
+/** A prompt's own text, and the name and text of each file attached inside it. */
+internal fun attachedTexts(body: String): Pair<String, Sequence<Pair<String?, String>>> {
+    val first = ATTACHED_TEXT.find(body) ?: return body to emptySequence()
+    return body.substring(0, first.range.first).removeSuffix("\n") to generateSequence(first) { it.next() }.map { heading ->
+        val start = heading.range.last + 1
+        val next = heading.next()
+        decodedName(heading.groupValues[1]) to if (next == null) body.substring(start) else body.substring(start, next.range.first).removeSuffix("\n")
+    }
+}
+
 private fun resourceFile(block: JSONObject): SentFile {
     val resource = block.optJSONObject("resource") ?: block
-    val name = resource.text("name") ?: resource.text("uri")?.takeIf { it.startsWith("attachment:") }
-        ?.substringAfterLast('/', "")?.let(::decodedName)
+    val name = attachmentName(resource)
     val text = resource.text("text")
     return when {
         resource.text("mimeType") == PDF_TYPE -> SentFile(FileKind.Pdf, fileName(name), inlinePdf(resource.text("blob")))
@@ -143,14 +158,11 @@ private class Prompt(private var text: String = "", sent: List<SentFile>? = null
     private fun append(body: String) {
         if (awaitingText) text = ""
         awaitingText = false
-        var heading = ATTACHED_TEXT.find(body)
-        text += if (heading == null) body else body.substring(0, heading.range.first).removeSuffix("\n")
-        while (heading != null && files.size <= LABEL_COUNT) {
-            val next = heading.next()
-            val name = decodedName(heading.groupValues[1])
-            val start = heading.range.last + 1
-            add { textFile(name, if (next == null) body.substring(start) else body.substring(start, next.range.first).removeSuffix("\n")) }
-            heading = next
+        val (own, attached) = attachedTexts(body)
+        text += own
+        for ((name, content) in attached) {
+            if (files.size > LABEL_COUNT) break
+            add { textFile(name, content) }
         }
     }
 
@@ -207,6 +219,8 @@ private fun batchList(batch: JSONObject?): TodoProgress? {
     return null
 }
 
+private class Ending(val keys: Set<String>, val prompt: String?, val notices: List<Entry>)
+
 internal class Transcript(private val page: String = "", private val stored: Boolean = true, private val now: () -> Long = ::monotonicMs) {
     private val entries = ArrayList<Entry>()
     private val positions = HashMap<String, Int>()
@@ -218,6 +232,8 @@ internal class Transcript(private val page: String = "", private val stored: Boo
     private val batchWrites = HashMap<String, TreeMap<Int, TodoProgress>>()
     private var latest: String? = null
     private var plan: TodoProgress? = null
+    private var compacting: String? = null
+    private var ending: Ending? = null
 
     var title: String? = null
         private set
@@ -231,10 +247,12 @@ internal class Transcript(private val page: String = "", private val stored: Boo
     var wait: RequestWait? = null
         private set
 
-    fun snapshot(): List<Entry> {
+    fun rows(): List<Entry> {
         changed = false
         return entries.toList()
     }
+
+    fun snapshot(): List<Entry> = rows().stacked()
 
     fun progress(complete: Boolean): TodoProgress? = latest?.let(writers::get) ?: plan.takeIf { complete }
 
@@ -247,12 +265,32 @@ internal class Transcript(private val page: String = "", private val stored: Boo
         batchWrites.clear()
         latest = null
         plan = null
+        compacting = null
         imageEcho = null
         prefill = null
         wait = null
         title = null
         changed = true
     }
+
+    /** Clears the page for its server to replay, holding on to what only this page heard at its end. */
+    fun reload() {
+        if (ending == null) {
+            val told = entries.takeLastWhile { it is Notices }.filter { it.key.startsWith(TURN_NOTICE) || it.key.startsWith(DELIVERY_NOTICE) }
+            ending = Ending(positions.keys.toSet(), lastPrompt(), told)
+        }
+        clear()
+    }
+
+    /** Puts back what [reload] held, unless the conversation moved on or lost its end since. */
+    fun reloaded() {
+        val held = ending ?: return
+        ending = null
+        if ((lastPrompt() ?: held.prompt) != held.prompt || entries.lastOrNull { it !is Notices }?.key !in held.keys) return
+        held.notices.filterNot { it.key in positions }.forEach(::put)
+    }
+
+    private fun lastPrompt() = entries.lastOrNull { it is Message && it.role == Role.User }?.key
 
     fun prepend(earlier: Transcript) {
         val prefix = earlier.entries.filterNot { positions.containsKey(it.key) }
@@ -286,11 +324,41 @@ internal class Transcript(private val page: String = "", private val stored: Boo
         }
     }
 
+    /** Drops the prompt [messageId] and everything after it. False where this page never held the prompt. */
+    fun rewound(messageId: String): Boolean {
+        val position = positions["${Role.User.prefix}:$messageId"] ?: return false
+        val dropped = entries.drop(position).mapTo(HashSet()) { it.key }
+        for (held in listOf(prompts, inline, writers, batchWrites)) held.keys -= dropped
+        remove { it.key in dropped }
+        latest = newestWriter()
+        plan = null
+        compacting = null
+        imageEcho = null
+        prefill = null
+        wait = null
+        return true
+    }
+
     fun cancelOpenCalls() {
         for ((position, entry) in entries.withIndex()) {
             if (entry !is ToolCall || entry.status == ToolStatus.Done || entry.status == ToolStatus.Failed) continue
             replace(position, entry.copy(status = ToolStatus.Failed, outcome = CANCELLED, stage = null, body = entry.body.cancelled()))
         }
+    }
+
+    fun notice(key: String, text: String, tone: NoticeTone = NoticeTone.Info, observation: Boolean = false) {
+        if (text.isBlank()) return
+        val notice = Notices(key, listOf(SystemNotice(text, tone, observation)))
+        val position = positions[key]
+        if (position == null) put(notice) else replace(position, notice)
+    }
+
+    fun turnEnded(promptId: String?, stopReason: String?, error: String?) {
+        compacting?.let { open -> remove { it.key == open } }
+        compacting = null
+        val key = "$TURN_NOTICE${promptId ?: "$page${minted++}"}"
+        if (error != null) notice(key, error, NoticeTone.Error)
+        else if (stopReason == CANCELLED) notice(key, STOPPED)
     }
 
     private fun remove(matches: (Entry) -> Boolean) {
@@ -328,6 +396,19 @@ internal class Transcript(private val page: String = "", private val stored: Boo
             REQUEST_WAIT, RETRY -> {
                 wait = requestWait(event, now())
                 if ((wait as? RequestWait.Provider)?.accepted != true) prefill = null
+            }
+            NOTICE -> {
+                val id = event.text("slot") ?: params.text("eventId") ?: "$page${minted++}"
+                notice("$NOTICE:$id", event.text("text").orEmpty(), NoticeTone.of(event.text("tone")), event.optBoolean("observation"))
+            }
+            "compacting" -> if (compacting == null) {
+                val key = "compaction#$page${minted++}"
+                compacting = key
+                put(Compaction(key, complete = false))
+            }
+            "compaction_done" -> {
+                compacting?.let { replace(positions.getValue(it), Compaction(it)) }
+                compacting = null
             }
             "batch_progress", "code_progress" -> {
                 var id = event.text("id") ?: return

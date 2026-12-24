@@ -6,6 +6,7 @@ import ai.caudra.android.key
 import ai.caudra.android.network.Session
 import android.text.format.DateUtils
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.key
@@ -54,6 +55,53 @@ class ConversationTest {
         ui.onNodeWithText("Reading the tests and fixtures").assertDoesNotExist()
         ui.onNodeWithText("Thinking").performClick()
         ui.onNodeWithText("Reading the tests and fixtures").assertIsDisplayed()
+    }
+
+    @Test fun quietNoticesStackIntoOneRowAndOthersStandOnTheirOwn() {
+        val shell = "<system-reminder>\n# Long-running shell\n\nThe build has run for ten minutes.\n</system-reminder>"
+        val entries = listOf(
+            Notices("notice:1", listOf(SystemNotice(shell, observation = true))),
+            Notices("notice:2", listOf(SystemNotice("<system-reminder>\n# Memory updated\n\nRead it again.\n</system-reminder>", observation = true))),
+            Notices("notice:3", listOf(SystemNotice("The provider is overloaded", NoticeTone.Error))),
+        ).stacked()
+        ui.setContent { CaudraTheme { Column { entries.forEach { EntryRow(it, { error("No output") }, true, {}, {}) } } } }
+        ui.onNodeWithText("The provider is overloaded").assertIsDisplayed()
+        ui.onNodeWithText("Long-running shell").assertDoesNotExist()
+        ui.onNodeWithText("2 notices · Long-running shell, Memory updated").performClick()
+        ui.onNodeWithText("Memory updated").assertIsDisplayed()
+        ui.onNodeWithText("Long-running shell").performClick()
+        ui.onNodeWithText("The build has run for ten minutes.").assertIsDisplayed()
+        ui.onNodeWithText("system-reminder", substring = true).assertDoesNotExist()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun aPromptsMenuOffersWhatTheSessionCanChange() {
+        val prompt = Message("user:${MessageIds.next()}", Role.User, "Question")
+        val chosen = mutableListOf<RowChange>()
+        val reverted = mutableListOf<RestoreMode>()
+        val reverting = mutableStateOf(false)
+        ui.setContent { CaudraTheme {
+            EntryRow(prompt, { error("No output") }, true, {}, {}, changes = RowChanges({ listOf(RowChange.Edit, RowChange.ForkBefore, RowChange.Revert) }) { entry, change ->
+                assertEquals(prompt, entry)
+                chosen += change
+                reverting.value = change == RowChange.Revert
+            })
+            if (reverting.value) RevertDialog(prompt, canUndo = true, enabled = true, { reverted += it }) { reverting.value = false }
+        } }
+        fun choose(label: String) {
+            ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions)).performCustomAccessibilityActionWithLabel("Your message actions")
+            ui.onNodeWithText(label).performClick()
+        }
+        choose("Fork before this prompt")
+        choose("Revert…")
+        ui.onNodeWithText("You can undo it until another prompt starts.", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("Files only").performClick()
+        ui.onNodeWithText("Revert").performClick()
+        ui.runOnIdle {
+            assertEquals(listOf(RowChange.ForkBefore, RowChange.Revert), chosen)
+            assertEquals(listOf(RestoreMode.Files), reverted)
+        }
+        ui.onNodeWithText("Files only").assertDoesNotExist()
     }
 
     @OptIn(ExperimentalTestApi::class)

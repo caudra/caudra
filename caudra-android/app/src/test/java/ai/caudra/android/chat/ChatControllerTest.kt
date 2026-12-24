@@ -192,6 +192,179 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun aFailedTurnIsARowOfTheConversationAndARefusedPromptIsNot() = runTest {
+        val chat = controller()
+        chat.start()
+        runCurrent()
+        server.push(JSONObject("""{"method":"$TURN_STARTED","params":{"sessionId":"$SESSION","promptId":"elsewhere"}}"""))
+        server.push(JSONObject("""{"method":"$TURN_ENDED","params":{"sessionId":"$SESSION","promptId":"elsewhere","error":{"message":"Overloaded"}}}"""))
+        server.push(JSONObject("""{"method":"$SESSION_DELIVERY","params":{"sessionId":"$SESSION","kind":"retrying","message":"Saving again"}}"""))
+        runCurrent()
+        assertEquals(listOf("Overloaded", "Saving again"), chat.state.value.entries.map { (it as Notices).text })
+        assertNull(chat.state.value.notice)
+        assertTrue(chat.send("hello"))
+        advanceUntilIdle()
+        server.push(JSONObject().put("id", server.sentFor(SESSION_PROMPT).single().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        advanceUntilIdle()
+        assertEquals(REFUSED, chat.state.value.notice)
+        assertEquals(2, chat.state.value.entries.size)
+        chat.close()
+    }
+
+    private fun TestScope.changeable(pending: Boolean = false): ChatController {
+        val features = listOf(FORK_FEATURE, REWIND_FEATURE, RETRY_FEATURE, REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE)
+        server.settings.put("_meta", JSONObject().put("caudra", JSONObject().put("features", JSONArray(features)).put("pendingRevert", pending)))
+        server.replay = listOf("user" to "First", "agent" to "Reply", "user" to "Second", "agent" to "Failed").mapIndexed { index, (role, text) ->
+            JSONObject().put("sessionUpdate", "${role}_message_chunk").put("messageId", messages[index]).put("content", JSONObject().put("type", "text").put("text", text))
+        }
+        return controller().also { it.start(); runCurrent() }
+    }
+
+    private val messages = List(4) { MessageIds.next() }
+
+    private fun told(method: String, params: String) = server.push(JSONObject().put("method", method).put("params", JSONObject(params).put("sessionId", SESSION)))
+
+    private fun params(method: String) = server.sentFor(method).single().getJSONObject("params")
+
+    @Test fun editingAPromptTakesItOutAndHandsItBack() = runTest {
+        val chat = changeable()
+        val drafts = mutableListOf<Draft>()
+        chat.editPrompt(chat.state.value.entries[2], Draft("Mine"), drafts::add)
+        chat.editPrompt(chat.state.value.entries[0], Draft("Mine"), drafts::add)
+        runCurrent()
+        assertTrue(chat.state.value.sending)
+        assertEquals(messages[2], params(SESSION_REWIND).getString("messageId"))
+        told(SESSION_REWOUND, """{"messageId":"${messages[2]}"}""")
+        server.answer(server.sentFor(SESSION_REWIND).single(), JSONObject("""{"prompt":[{"type":"text","text":"Second"}]}"""))
+        runCurrent()
+        assertEquals(listOf("First", "Reply"), chat.texts())
+        assertEquals(listOf(Draft("Second"), Draft("Second")), drafts)
+        assertFalse(chat.state.value.sending)
+        assertEquals(1, server.sockets.size)
+        told(SESSION_REWOUND, """{"messageId":"${MessageIds.next()}"}""")
+        runCurrent()
+        assertEquals(2, server.sockets.size)
+        chat.close()
+    }
+
+    @Test fun anEditTheServerRefusesReturnsTheDraftAndOneItNeverAnswersKeepsThePrompt() = runTest {
+        val chat = changeable()
+        var draft = Draft("Mine")
+        fun edit() = chat.editPrompt(chat.state.value.entries[2], draft) { draft = it }
+        edit()
+        runCurrent()
+        server.push(JSONObject().put("id", server.sentFor(SESSION_REWIND).single().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        runCurrent()
+        assertEquals(Draft("Mine"), draft)
+        assertEquals(REFUSED, chat.state.value.notice)
+        edit()
+        runCurrent()
+        chat.pause()
+        runCurrent()
+        assertEquals(Draft("Second"), draft)
+        chat.close()
+    }
+
+    @Test fun howATurnEndedOutlivesAReconnectUntilTheConversationMovesOn() = runTest {
+        val chat = changeable()
+        told(TURN_ENDED, """{"promptId":"p","error":"Overloaded"}""")
+        runCurrent()
+        fun notices() = chat.state.value.entries.filterIsInstance<Notices>().map { it.text }
+        repeat(2) {
+            chat.pause()
+            chat.resume()
+            runCurrent()
+            assertEquals(listOf("Overloaded"), notices())
+        }
+        chat.pause()
+        server.replay = server.replay.dropLast(2)
+        chat.resume()
+        runCurrent()
+        assertTrue(notices().isEmpty())
+        chat.close()
+    }
+
+    @Test fun aRevertReloadsOnceItIsAnsweredAndCanBeUndone() = runTest {
+        val chat = changeable()
+        val said = mutableListOf<String>()
+        chat.revert(chat.state.value.entries[1], RestoreMode.Files, said::add)
+        runCurrent()
+        assertEquals("files", params(SESSION_REVERT).getString("mode"))
+        assertEquals("agent", params(SESSION_REVERT).getJSONObject("at").getString("role"))
+        told(SESSION_BOUNDARY, """{"sequence":1}""")
+        runCurrent()
+        assertEquals(1, server.sockets.size)
+        server.answer(server.sentFor(SESSION_REVERT).single(), JSONObject("""{"status":"applied"}"""))
+        runCurrent()
+        assertEquals(listOf("Reverted."), said)
+        assertEquals(2, server.sockets.size)
+        assertEquals(Phase.Ready, chat.state.value.phase)
+        told(REVERT_PENDING, """{"pending":true}""")
+        runCurrent()
+        chat.undoRevert(said::add)
+        runCurrent()
+        server.answer(server.sentFor(SESSION_UNREVERT).single(), JSONObject("""{"status":"unchanged"}"""))
+        runCurrent()
+        assertEquals("Nothing to revert.", chat.state.value.notice)
+        told(SESSION_BOUNDARY, """{"sequence":2}""")
+        runCurrent()
+        assertEquals(3, server.sockets.size)
+        assertFalse(chat.state.value.pendingRevert)
+        chat.close()
+    }
+
+    @Test fun aForkOpensWithThePromptItStartsBefore() = runTest {
+        val chat = changeable()
+        told(TURN_STARTED, """{"promptId":"elsewhere"}""")
+        runCurrent()
+        val forks = mutableListOf<Fork>()
+        chat.fork(chat.state.value.entries[2], forks::add)
+        runCurrent()
+        val params = params(SESSION_FORK)
+        assertEquals(PROJECT_ROOT, params.getString("cwd"))
+        assertEquals(messages[2], params.getJSONObject("at").getString("messageId"))
+        server.answer(server.sentFor(SESSION_FORK).single(), JSONObject(
+            """{"sessionId":"$CREATED","_meta":{"caudra":{"fork":{"draft":[{"type":"text","text":"Second"}],"warning":"Shared files","loadRequired":true}}}}"""))
+        runCurrent()
+        val fork = forks.single()
+        assertEquals(listOf(CREATED, Draft("Second"), "Shared files"), listOf(fork.id, fork.draft, fork.warning))
+        assertTrue(chat.state.value.running)
+        chat.fork(chat.state.value.entries[0], forks::add)
+        runCurrent()
+        server.push(JSONObject().put("id", server.sentFor(SESSION_FORK).last().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        runCurrent()
+        assertEquals(1, forks.size)
+        assertEquals(REFUSED, chat.state.value.notice)
+        chat.close()
+    }
+
+    @Test fun aRetriedPromptRunsAgainAndItsFailureIsToldOnce() = runTest {
+        val chat = changeable()
+        fun refuse() = server.push(JSONObject().put("id", server.sentFor(SESSION_RETRY).last().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        chat.retryPrompt(chat.state.value.entries[0])
+        chat.retryPrompt(chat.state.value.entries[2])
+        runCurrent()
+        assertTrue(chat.state.value.sending)
+        told(TURN_STARTED, """{"promptId":"again"}""")
+        told(SESSION_REWOUND, """{"messageId":"${messages[2]}"}""")
+        runCurrent()
+        assertFalse(chat.state.value.sending)
+        assertTrue(chat.state.value.running)
+        assertEquals(listOf("First", "Reply"), chat.texts())
+        told(TURN_ENDED, """{"promptId":"again","error":{"message":"$REFUSED"}}""")
+        refuse()
+        runCurrent()
+        assertNull(chat.state.value.notice)
+        assertEquals(REFUSED, (chat.state.value.entries.last() as Notices).text)
+        chat.retryPrompt(chat.state.value.entries[0])
+        runCurrent()
+        refuse()
+        runCurrent()
+        assertEquals(REFUSED, chat.state.value.notice)
+        assertFalse(chat.state.value.sending)
+        chat.close()
+    }
+
     private fun sideNotice(method: String, run: Int, body: JSONObject, session: String = SESSION) {
         val params = body.put("sessionId", session).put("asideId", run.toString()).put("runId", run).put("threadId", 1)
         server.push(JSONObject().put("method", method).put("params", params))
@@ -244,7 +417,7 @@ class ChatControllerTest {
         assertFalse(context.contains("draft"))
         assertFalse(chat.side.canSummarize)
         assertTrue(chat.askSide(SideQuestion("", SideAction.Suggest, form)))
-        val params = finishSide(2, """[{"question":1,"pick":["eu"],"why":"The deploy\n already runs there."},{"question":2,"pick":["B","C"]},
+        val params = finishSide(2, """[{"question":1,"pick":["eu"],"why":"The deploy\n already runs there."},{"question":2,"pick":["B","C"]},{"question":2,"pick":["C"],"why":"Nothing fits."},
             {"question":3,"custom":"Example","why":"Ships today."},{"question":4,"custom":"4","why":"Over the limit."},{"question":7,"custom":"extra"}]""")
         assertTrue(params.getBoolean("suggest"))
         assertEquals("", params.getString("question"))
@@ -271,6 +444,21 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun aSuggestionNeedsNoQuestionBeforeIt() = runTest {
+        val chat = formChat()
+        val ask = question(chat, """[{"question":"Which?","options":[{"label":"eu"}]}]""")
+        val form = chat.formFor(ask)!!
+        assertTrue(chat.side.suggests(form))
+        chat.side.show(form)
+        assertTrue(chat.askSide(SideQuestion("", SideAction.Suggest, form)))
+        assertFalse(chat.side.suggested(form))
+        finishSide(1, """[{"question":1,"pick":["eu"]}]""")
+        assertTrue(chat.side.suggested(form))
+        assertEquals(listOf("eu"), chat.applySuggestion(ask, ask.questions.map { it.initialDraft() })!!.drafts.single().picked)
+        assertFalse(chat.side.suggested(form))
+        chat.close()
+    }
+
     @Test fun repeatedQuestionIdCannotInheritPendingOrCompletedSuggestions() = runTest {
         val chat = formChat()
         val fields = """[{"question":"Which?","options":[{"label":"eu"}]}]"""
@@ -286,7 +474,7 @@ class ChatControllerTest {
         chat.side.show(form)
         finishSide(2, """[{"question":1,"pick":["eu"]}]""")
         val drafts = ask.questions.map { it.initialDraft() }
-        assertFalse(chat.side.canSuggest)
+        assertFalse(chat.side.suggested(form))
         assertTrue(chat.side.visible.isEmpty())
         assertNull(chat.applySuggestion(next, drafts))
         assertNull(chat.applySuggestion(ask, drafts))

@@ -28,7 +28,7 @@ internal fun Entry.passageSources(): List<PassageSource> = buildList {
             if (!input.isNullOrBlank()) add(PassageSource(key, "Tool call", input))
             if (!output.isNullOrBlank() && !previewOnly && deferred == null) add(PassageSource(key, "Tool result", output))
         }
-        is Compaction -> Unit
+        is Compaction, is Notices -> Unit
     }
 }
 

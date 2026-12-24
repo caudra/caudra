@@ -177,8 +177,7 @@ internal class SideConversation {
     val canReset get() = about == null && "btw/newThread" in features
     val canCatchUp get() = about == null && "btw/catchUp" in features
     val canSummarize get() = about == null && "btw/summarize" in features && exchanges.any { it.aboutChat && it.outcome == SideOutcome.Answered }
-    val canSuggest get() = about?.suggestable == true && "btw/suggest" in features &&
-        exchanges.any { it.formKey === about?.key && it.outcome == SideOutcome.Answered }
+    val canSuggest get() = suggests(about)
     val visible get() = about?.let { form -> exchanges.filter { it.formKey === form.key } } ?: exchanges
     val active get() = exchanges.lastOrNull { it.outcome == SideOutcome.Running }
     val busy get() = sending || active != null
@@ -190,6 +189,11 @@ internal class SideConversation {
     }
 
     fun hide() { open = false; about = null }
+
+    fun suggests(form: SideForm?) = form?.suggestable == true && "btw/suggest" in features
+
+    /** Whether the latest answer fills [form]. */
+    fun suggested(form: SideForm) = exchanges.lastOrNull()?.takeIf { it.formKey === form.key }?.suggestion != null
 
     fun reset() {
         if (!canReset || busy) return
@@ -206,7 +210,7 @@ internal class SideConversation {
             (fresh && about == null || request.action == SideAction.NewThread) && !canReset -> "This session can’t start a new side thread."
             request.action == SideAction.CatchUp && !canCatchUp -> "This session doesn’t support catch-up."
             request.action == SideAction.Summarize && !canSummarize -> "There’s no side conversation to summarize yet."
-            request.action == SideAction.Suggest && !canSuggest -> "Ask about the form before requesting a suggestion."
+            request.action == SideAction.Suggest && !canSuggest -> "This session can’t suggest answers for this form."
             request.text.toByteArray().size > MAX_SIDE_BYTES -> "Keep the side question under 64 KB."
             else -> null
         }
