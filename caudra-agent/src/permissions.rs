@@ -103,6 +103,7 @@ pub use tool_guard::{
 };
 mod read_roots;
 pub use read_roots::ReadRoots;
+mod walls;
 pub mod rebind;
 pub use paths::{
     BOUNDARY_UNVERIFIABLE_PREFIX, normalize_scope_path, physical_boundary_check, scope_matches,

@@ -249,6 +249,7 @@ impl DrawingCall {
         if let Some(path) = self.path.get() {
             return Ok(path);
         }
+        ctx.check_open(&self.raw_path).await?;
         let (raw, cwd, action) = (
             self.raw_path.clone(),
             ctx.permissions.project_cwd(),

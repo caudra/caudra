@@ -32,7 +32,7 @@ use crate::workspace_binding::{local_project_key, opaque_hash};
 use crate::{StateClass, StateDir, StorageError, atomic_write, sync_parent_dir};
 
 pub(crate) const GIT_MARKER: &str = ".git";
-pub(crate) const PROJECTS_DIR: &str = "projects";
+pub const PROJECTS_DIR: &str = "projects";
 const GRAPHS_DIR: &str = "graphs";
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

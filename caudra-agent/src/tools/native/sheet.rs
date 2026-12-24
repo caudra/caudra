@@ -314,6 +314,7 @@ impl SheetCall {
         if let Some(target) = self.target.get() {
             return Ok(target);
         }
+        ctx.check_open(&self.raw_path).await?;
         let (raw, cwd, action, cancel) = (
             self.raw_path.clone(),
             ctx.permissions.project_cwd(),

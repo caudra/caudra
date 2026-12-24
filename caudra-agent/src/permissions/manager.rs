@@ -686,7 +686,7 @@ impl PermissionManager {
             .unwrap_or_else(|error| error.into_inner()) = Some(space.clone());
     }
 
-    fn space(&self) -> Option<SpaceContext> {
+    pub(super) fn space(&self) -> Option<SpaceContext> {
         self.space
             .read()
             .unwrap_or_else(|error| error.into_inner())

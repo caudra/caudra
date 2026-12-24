@@ -326,6 +326,10 @@ impl TypstCall {
         if let Some(target) = self.target.get() {
             return Ok(target);
         }
+        ctx.check_open(&self.raw_path).await?;
+        if let Some(out) = &self.options.out {
+            ctx.check_open(out).await?;
+        }
         let (raw, out, format, cwd) = (
             self.raw_path.clone(),
             self.options.out.clone(),

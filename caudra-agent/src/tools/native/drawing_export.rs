@@ -191,6 +191,7 @@ impl DeckCall {
         let path = match self.path.get() {
             Some(path) => path,
             None => {
+                ctx.check_open(&self.raw_path).await?;
                 let (raw, cwd) = (self.raw_path.clone(), ctx.permissions.project_cwd());
                 let located = smol::unblock(move || locate(&raw, &cwd, DrawingAction::Read))
                     .await
@@ -202,6 +203,7 @@ impl DeckCall {
             (Kind::Render, _) => None,
             (Kind::Export { .. }, Some(to)) => Some(to),
             (Kind::Export { raw_to, format }, None) => {
+                ctx.check_open(raw_to).await?;
                 let named = resolve_path(raw_to, &ctx.permissions.project_cwd())
                     .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
                 let named = canonical(&named)?;

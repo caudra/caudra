@@ -158,6 +158,8 @@ const RENAME_ATTEMPTS: usize = 20;
 const NUL_IN_PATH: &str = "path contains an embedded NUL";
 const XDG_RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
 const EPHEMERAL_DIR_PREFIX: &str = "caudra-ephemeral";
+/// Where a skill's long reference is written out for the model to read.
+pub const SKILL_REFERENCES_DIR: &str = "docs";
 /// Held locked in an ephemeral root by the run that made it, for as long as
 /// that run lives.
 #[cfg(unix)]
@@ -230,6 +232,17 @@ fn ephemeral_parent() -> PathBuf {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir())
         .unwrap_or_else(env::temp_dir)
+}
+
+/// The volatile root the canonical `path` is in, of this process's ephemeral
+/// run or of another one.
+pub fn ephemeral_root_of(path: &Path) -> Option<PathBuf> {
+    let parent = paths::incremental_canonicalize(&ephemeral_parent())?;
+    let name = path.strip_prefix(&parent).ok()?.components().next()?;
+    name.as_os_str()
+        .to_str()?
+        .starts_with(EPHEMERAL_DIR_PREFIX)
+        .then(|| parent.join(name))
 }
 
 pub struct SessionArtifactLock {

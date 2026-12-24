@@ -55,7 +55,10 @@ use crate::code::hosted::HostedCall;
 use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
 use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
-use crate::permissions::{PermissionManager, PermissionResourceKind};
+use crate::permissions::{
+    PermissionManager, PermissionResourceAccess, PermissionResourceKind,
+    filesystem_permission_resource,
+};
 use crate::secrets::SessionSecrets;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
@@ -694,6 +697,25 @@ impl ToolContext {
                 ) && !roots.admits(Path::new(&resource.value))
             })
             .then_some(refusal)
+    }
+
+    /// Refuses the file a call names as `named` when the agent's space does
+    /// not open it, for calls that look at a file before they ask for it.
+    pub(crate) async fn check_open(&self, named: &str) -> Result<(), ToolError> {
+        let cwd = self.permissions.project_cwd();
+        let Ok(path) = resolve_path(named, &cwd) else {
+            return Ok(());
+        };
+        let file = filesystem_permission_resource(
+            PermissionResourceKind::File,
+            Path::new(&path),
+            PermissionResourceAccess::Read,
+            &cwd,
+        );
+        let permissions = Arc::clone(&self.permissions);
+        smol::unblock(move || permissions.check_walls(&[file]))
+            .await
+            .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))
     }
 
     pub fn job_scope(&self) -> Option<JobScope> {

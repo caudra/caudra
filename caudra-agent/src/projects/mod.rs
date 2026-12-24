@@ -202,6 +202,36 @@ pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsE
         .binding(&Folder::of(cwd).local_id)?)
 }
 
+/// A folder of this machine and the project it is bound to.
+pub(crate) struct BoundFolder {
+    pub(crate) local_id: String,
+    pub(crate) root: PathBuf,
+    pub(crate) project: ProjectId,
+}
+
+/// Every folder of this machine that is bound to a project, without deciding
+/// anything.
+pub(crate) fn bound_folders(state: &StateDir) -> Result<Vec<BoundFolder>, ProjectsError> {
+    kept(state).with_registry(|registry| {
+        let aliases: HashMap<_, _> = registry.aliases()?.into_iter().collect();
+        let folders = registry.bindings()?.into_iter().filter_map(|binding| {
+            let project = binding.decision.project?;
+            Some(BoundFolder {
+                local_id: binding.local_id,
+                root: binding.root.into(),
+                project: *aliases.get(&project).unwrap_or(&project),
+            })
+        });
+        Ok(folders.collect())
+    })
+}
+
+/// The checkout `cwd` is in, with the local id its folder is bound under.
+pub(crate) fn checkout_of(cwd: &Path) -> (PathBuf, String) {
+    let folder = Folder::of(cwd);
+    (folder.tree, folder.local_id)
+}
+
 fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
     SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
 }

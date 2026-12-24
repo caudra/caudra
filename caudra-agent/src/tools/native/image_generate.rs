@@ -248,7 +248,9 @@ impl ToolInvocation for ImageGenerateCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            self.local(ctx)?;
+            for reference in &self.local(ctx)?.references {
+                ctx.check_open(reference).await?;
+            }
             Ok(None)
         })
     }

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use caudra_config::ToolKey;
 use caudra_pstack::scripts::statechart::cli::{self as statechart, Touched};
-use caudra_pstack::scripts::{Script, check_plan, orch};
+use caudra_pstack::scripts::{Script, check_plan, orch, worktree_audit};
 use caudra_pstack::{Cancelled, Host, NAME, Output};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::SessionDatabase;
@@ -312,7 +312,12 @@ fn path_resources(
                 ),
             })
             .collect(),
-        Script::WorktreeAudit | Script::WatchPr => Vec::new(),
+        Script::WorktreeAudit => vec![(
+            PermissionResourceKind::Directory,
+            worktree_audit::repository(argv).map(str::to_owned),
+            access,
+        )],
+        Script::WatchPr => Vec::new(),
     };
     paths
         .into_iter()
@@ -546,6 +551,8 @@ mod tests {
     #[test_case("orch", &["--help"], &[] ; "orch_help_names_no_store")]
     #[test_case("check_plan", &[PLAN], &[(PermissionResourceKind::File, PLAN, PermissionResourceAccess::Read)] ; "check_plan_reads_its_plan")]
     #[test_case("check_plan", &[SESSION_PLAN_FLAG], &[] ; "the_session_plan_names_no_file")]
+    #[test_case("worktree_audit", &["-b", "origin/main", STORE], &[(PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Read)] ; "worktree_audit_reads_the_repository_it_names")]
+    #[test_case("worktree_audit", &["-b", "origin/main"], &[] ; "worktree_audit_of_the_current_repository_names_none")]
     #[test_case("watch_pr", &["--pr", "1"], &[] ; "watch_pr_names_no_file")]
     #[test_case("statechart", &[FROM_SPEC, SPEC_IN_FOLDER], &[(PermissionResourceKind::Directory, SPEC_FOLDER, PermissionResourceAccess::Write), (PermissionResourceKind::Directory, SPEC_OUT, PermissionResourceAccess::Write)] ; "statechart_writes_beside_its_spec")]
     #[test_case("statechart", &[FROM_SPEC, SPEC_IN_FOLDER, "--out", STORE], &[(PermissionResourceKind::Directory, SPEC_FOLDER, PermissionResourceAccess::Write), (PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Write)] ; "statechart_writes_its_out_folder")]

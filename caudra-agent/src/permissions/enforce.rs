@@ -503,6 +503,9 @@ impl PermissionManager {
         request: &PermissionRequest,
         context: &EvaluationContext,
     ) -> Result<CurrentPolicy, PermissionPolicyError> {
+        if context.exact_plan.is_none() {
+            self.check_walls(&request.resources)?;
+        }
         let revision = self
             .context_revision
             .read()
