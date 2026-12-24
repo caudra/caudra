@@ -31,6 +31,7 @@ pub use manage::{
     set_thresholds, sign_out, takes_fallback, takes_lend_only,
 };
 pub use quota::{QuotaWindow, WindowKind};
+pub(crate) use registry::no_account;
 pub use registry::{
     LOGIN_ENDS_SOON, LoginEnd, NextUp, PoolStatus, ProviderAccountKind,
     ProviderAccountOverrideError, ProviderAccountStatus, api_key_provider_account,

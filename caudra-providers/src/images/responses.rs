@@ -12,6 +12,7 @@
 
 use std::time::{Duration, Instant};
 
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::user_agent;
 use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use http::Request;
@@ -24,7 +25,7 @@ use super::{GeneratedImage, ImageEndpoint, ImageRequest, ImageUsage};
 use crate::AgentError;
 use crate::manifest::ManifestRegistry;
 use crate::model::ModelPurpose;
-use crate::provider_accounts::oauth_provider_account;
+use crate::provider_accounts::{no_account, oauth_provider_account};
 use crate::providers::oauth::{ProviderAccountStore, RefreshReason};
 use crate::providers::openai::auth::{PROVIDER, build_coding_plan_resolved, refresh_tokens};
 use crate::providers::{
@@ -56,20 +57,21 @@ const IGNORES_SEED: &str = "the ChatGPT backend ignores seed";
 /// alone refreshes it. Blocking.
 pub(super) fn subscription_auth(
     provider: &str,
+    limits: &EffectiveLimits,
 ) -> Result<(Vec<(String, String)>, String), AgentError> {
     if provider != PROVIDER {
         return Err(AgentError::Config {
             message: NOT_SUBSCRIPTION.into(),
         });
     }
-    let provider_account = oauth_provider_account(PROVIDER).ok_or_else(|| AgentError::Config {
+    let missing = || AgentError::Config {
         message: NOT_AUTHENTICATED.into(),
-    })?;
+    };
+    let provider_account = oauth_provider_account(PROVIDER, Some(limits))
+        .ok_or_else(|| no_account(PROVIDER, limits, missing()))?;
     let name = provider_account.id.name.to_string();
     let tokens = ProviderAccountStore::for_provider_account(&provider_account)?
-        .ok_or_else(|| AgentError::Config {
-            message: NOT_AUTHENTICATED.into(),
-        })?
+        .ok_or_else(missing)?
         .refresh(RefreshReason::Proactive, refresh_tokens)?;
     Ok((build_coding_plan_resolved(&tokens).headers, name))
 }
@@ -317,7 +319,8 @@ mod tests {
     fn a_hub_subscription_signs_with_its_lease() {
         install_hub_leases(Arc::new(Lending));
 
-        let (headers, provider_account) = subscription_auth(PROVIDER).unwrap();
+        let (headers, provider_account) =
+            subscription_auth(PROVIDER, &EffectiveLimits::default()).unwrap();
 
         assert_eq!(provider_account, POOL_NAME);
         assert!(

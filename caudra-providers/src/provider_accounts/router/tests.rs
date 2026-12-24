@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::provider_accounts::{AccountIdentity, ProviderAccountId, ProviderAccountName};
 use flume::Receiver;
+use serde_json::json;
 use test_case::test_case;
 
 use super::*;
@@ -57,6 +58,7 @@ const LENT: &str = "work";
 const LENT_SLOT: &str = "work-hub";
 const KEY: &str = "sk-test";
 const KEY_VARIABLE: &str = "TEST_API_KEY";
+const BLOCKING_TASK: &str = "scout";
 
 #[derive(Default)]
 struct Script {
@@ -184,6 +186,16 @@ impl Harness {
             events_tx,
             events,
         }
+    }
+
+    /// Holds the requests that follow to limits that block `provider_account`.
+    fn block(&mut self, provider_account: &str) {
+        let blocked = json!({"provider_accounts": {"except": [
+            format!("{}:{provider_account}", self.state.slug)
+        ]}});
+        let limits = serde_json::from_value(blocked).unwrap();
+        let space = SpaceContext::detached().with_limits(BLOCKING_TASK, limits);
+        self.opts.space = Some(space.unwrap());
     }
 
     /// Lets the conversation move along `targets` in order, with the other
@@ -602,6 +614,48 @@ fn a_selection_moves_the_conversation_at_its_next_request() {
 }
 
 #[test]
+fn limits_that_block_the_pinned_account_leave_the_others_to_choose_from() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], pinned(PRIMARY));
+    harness.block(PRIMARY);
+    harness.send(SESSION).unwrap();
+    assert_eq!(harness.served(), vec![SECONDARY]);
+}
+
+#[test]
+fn a_blocked_account_loses_its_conversation_at_the_next_request() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.send(SESSION).unwrap();
+    harness.block(PRIMARY);
+    harness.send(SESSION).unwrap();
+    assert_eq!(harness.served(), vec![PRIMARY, SECONDARY]);
+}
+
+#[test_case(ProviderAccountSelection::Auto ; "auto")]
+#[test_case(pinned(PRIMARY) ; "pinned")]
+fn the_refusal_names_who_blocks_the_only_account(selection: ProviderAccountSelection) {
+    let mut harness = Harness::new(&[PRIMARY], selection);
+    harness.block(PRIMARY);
+    let error = harness.send(SESSION).unwrap_err().to_string();
+    assert!(error.contains(BLOCKING_TASK), "{error}");
+    assert!(error.contains(&format!("{SLUG}:{PRIMARY}")), "{error}");
+    assert!(harness.served().is_empty());
+}
+
+#[test]
+fn a_blocked_account_is_no_way_out_of_a_rate_limit() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.block(SECONDARY);
+    harness.send(SESSION).unwrap();
+    let Failover::Stay {
+        exhausted: Some(exhaustion),
+    } = harness.failover(SESSION, &refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT)))
+    else {
+        panic!("the only account left is out of quota");
+    };
+    assert!(exhaustion.alternatives.is_empty());
+}
+
+#[test]
 fn an_idle_conversation_turns_cold() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
@@ -834,6 +888,16 @@ fn a_provider_account_nearly_out_of_quota_is_not_warmed() {
 }
 
 #[test]
+fn a_blocked_account_is_not_warmed() {
+    let mut harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+    harness.send(SESSION).unwrap();
+    harness.block(PRIMARY);
+    let warmer = harness.warmer(SESSION).unwrap();
+    assert!(smol::block_on(warmer.warm()).is_err());
+    assert!(harness.script.lock().unwrap().warmed.is_empty());
+}
+
+#[test]
 fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.state.replace_snapshot(snapshot(
@@ -873,7 +937,7 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
     assert!(
         harness
             .state
-            .unusable(&identified(RENAMED, PRIMARY), &harness.model.id)
+            .unusable(&identified(RENAMED, PRIMARY), &harness.model.id, None)
             .is_none(),
         "{RENAME_KEEPS_PROVIDER_ACCOUNT}"
     );
@@ -928,7 +992,7 @@ fn follow_rename_moves_lineage_failures_and_health() {
     let renamed = slot(subscription_on(RENAME_SLUG, RENAMED), false);
     assert_eq!(harness.lineage_provider_account(SESSION), RENAMED);
     assert!(matches!(
-        harness.state.unusable(&renamed, &harness.model.id),
+        harness.state.unusable(&renamed, &harness.model.id, None),
         Some(Unusable::AuthFailed)
     ));
     assert_eq!(

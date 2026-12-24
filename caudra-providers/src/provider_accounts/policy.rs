@@ -51,6 +51,8 @@ pub enum Unusable {
     ModelUnsupported,
     /// Kept for the nodes a hub lends it to.
     LendOnly,
+    /// The space of the request does not allow it.
+    Blocked,
 }
 
 /// One provider account of the pool as the router knows it right now.
@@ -358,7 +360,7 @@ impl<'a> Pool<'a> {
         match candidate.unusable {
             Some(Unusable::ModelUnsupported) => return SwitchReason::ModelUnsupported,
             Some(Unusable::SignedOut | Unusable::AuthFailed) => return SwitchReason::AuthFailed,
-            Some(Unusable::LendOnly) => return SwitchReason::Selected,
+            Some(Unusable::LendOnly | Unusable::Blocked) => return SwitchReason::Selected,
             None if is_blocked(candidate, self.input.now_ms) => {
                 return SwitchReason::RateLimited {
                     until_ms: candidate.blocked_until,

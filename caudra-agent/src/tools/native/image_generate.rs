@@ -296,12 +296,13 @@ impl ImageGenerateCall {
 
     async fn run(self, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let configured = ctx.config.images.model.clone();
+        let space = ctx.space.clone();
         let (spec, endpoint) = smol::unblock(move || {
             let dir = StateDir::resolve().map_err(|error| error.to_string())?;
             let selection = select(&dir, configured.as_ref(), &ProvidersConfig::load())
                 .map_err(|error| error.to_string())?;
-            let endpoint =
-                resolve_backend(&dir, &selection.backend).map_err(|error| error.to_string())?;
+            let endpoint = resolve_backend(&dir, &selection.backend, space.shown().limits())
+                .map_err(|error| error.to_string())?;
             Ok::<_, String>((selection.spec, endpoint))
         })
         .await?;

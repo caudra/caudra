@@ -38,7 +38,7 @@ use caudra_config::decisions::{
     DecisionFeature as FeatureSetting, DecisionFeatures, DecisionPreset, DecisionProtocol,
     DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
-use caudra_config::limits::{LimitPart, ModelUse};
+use caudra_config::limits::{LimitPart, ModelUse, Refusal};
 use caudra_config::named_endpoint::KeySource;
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
 use caudra_config::spaces::{Price, SpaceContext};
@@ -49,7 +49,9 @@ use caudra_decision::{
     Usage,
 };
 use caudra_providers::TokenUsage;
-use caudra_providers::copilot_decisions::{decision_headers, enterprise_decision_base_url};
+use caudra_providers::copilot_decisions::{
+    decision_account, decision_headers, enterprise_decision_base_url,
+};
 use caudra_providers::decision_pricing::decision_cost;
 use caudra_providers::spending;
 use caudra_storage::decision_log::{
@@ -1257,11 +1259,17 @@ impl Decisions {
         let (service, model) = (self.clone(), model.to_owned());
         smol::unblock(move || {
             let (spec, price) = (service.spec(&model), service.price(&model));
-            space.check_request(ModelUse::Decision, &spec, price)
+            let view = space.check_request(ModelUse::Decision, &spec, price)?;
+            match service
+                .endpoint()
+                .and_then(|endpoint| decision_account(&endpoint.base_url))
+            {
+                Some(account) => Ok(view.limits().check(LimitPart::ProviderAccount, &account)?),
+                None => Ok(()),
+            }
         })
         .await
-        .map(drop)
-        .map_err(|refusal| DecisionError::Blocked(refusal.to_string()))
+        .map_err(|refusal: Refusal| DecisionError::Blocked(refusal.to_string()))
     }
 
     /// The answer deadline and the engine, unless the request cannot be sent.

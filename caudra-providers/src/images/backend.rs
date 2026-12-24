@@ -8,6 +8,7 @@ use caudra_config::images::{
     IMAGE_BACKENDS, ImageBackendPreset, ImageCredential, ImageEndpoint as ConfiguredEndpoint,
     ImageSpec, ImageWire,
 };
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::providers::ProvidersConfig;
 use caudra_models::ImageModel;
 use caudra_storage::StateDir;
@@ -18,7 +19,7 @@ use tracing::warn;
 use super::{ImageEndpoint, image_entry, responses};
 use crate::AgentError;
 use crate::model::Billing;
-use crate::provider_accounts::{api_key_provider_account, oauth_provider_account};
+use crate::provider_accounts::{api_key_provider_account, no_account, oauth_provider_account};
 
 pub const NO_IMAGE_BACKEND: &str = "no image backend is signed in; sign in to a ChatGPT subscription with `caudra auth login openai`, save a key with `caudra auth login --image`, or set an API key such as OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, BFL_API_KEY or FAL_KEY";
 const UNKNOWN_BACKEND: &str = "is not an image backend; use one of chatgpt, openai, google, openrouter, xai, bfl, fal, or an [images.<name>] endpoint in providers.toml";
@@ -129,10 +130,10 @@ impl ImageBackend {
         match self {
             Self::Preset(preset) => match preset.credential {
                 ImageCredential::Subscription { provider } => {
-                    oauth_provider_account(provider).is_some()
+                    oauth_provider_account(provider, None).is_some()
                 }
                 ImageCredential::ProviderKey { provider } => {
-                    api_key_provider_account(provider).is_some()
+                    api_key_provider_account(provider, None).is_some()
                         || stored_key(dir, preset.name).is_some()
                 }
                 ImageCredential::OwnKey { env } => {
@@ -148,11 +149,12 @@ impl ImageBackend {
     }
 }
 
-/// Signs `backend` in, refreshing a subscription's token when it is due.
-/// Blocking: call it off the executor.
+/// Signs `backend` in with an account `limits` allow, refreshing a
+/// subscription's token when it is due. Blocking: call it off the executor.
 pub fn resolve_backend(
     dir: &StateDir,
     backend: &ImageBackend,
+    limits: &EffectiveLimits,
 ) -> Result<ImageEndpoint, AgentError> {
     let wire = backend.wire();
     let endpoint = |base_url: &str, key: Option<String>, provider_account: String| ImageEndpoint {
@@ -173,7 +175,7 @@ pub fn resolve_backend(
     match backend {
         ImageBackend::Preset(preset) => match preset.credential {
             ImageCredential::Subscription { provider } => {
-                let (headers, provider_account) = responses::subscription_auth(provider)?;
+                let (headers, provider_account) = responses::subscription_auth(provider, limits)?;
                 Ok(ImageEndpoint {
                     headers,
                     billing: Billing::Subscription,
@@ -188,7 +190,8 @@ pub fn resolve_backend(
                         KEYLESS_PROVIDER_ACCOUNT.into(),
                     ));
                 }
-                let provider_account = api_key_provider_account(provider).ok_or_else(missing)?;
+                let provider_account = api_key_provider_account(provider, Some(limits))
+                    .ok_or_else(|| no_account(provider, limits, missing()))?;
                 let key = provider_account.optional_api_key().ok_or_else(missing)?;
                 Ok(endpoint(
                     preset.base_url,
@@ -374,6 +377,7 @@ pub fn backend_status(
 #[cfg(test)]
 mod tests {
     use caudra_config::images::{ImageSpec, ImageWire};
+    use caudra_config::limits::EffectiveLimits;
     use caudra_config::providers::ProvidersConfig;
     use caudra_storage::StateDir;
     use caudra_storage::auth::save_image_credentials;
@@ -441,7 +445,7 @@ mod tests {
         save_image_credentials(&dir, "bfl", KEY).unwrap();
         let backend = ImageBackend::find("bfl", &ProvidersConfig::default()).unwrap();
         assert!(backend.ready(&dir));
-        let endpoint = resolve_backend(&dir, &backend).unwrap();
+        let endpoint = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap();
         assert_eq!(endpoint.headers, auth_headers(ImageWire::Bfl, KEY));
         assert_eq!(endpoint.base_url, "https://api.bfl.ai/v1");
     }
@@ -454,7 +458,7 @@ mod tests {
         );
         let backend = ImageBackend::find("local", &providers).unwrap();
         assert_eq!(backend.models(), ["sd-turbo"]);
-        let endpoint = resolve_backend(&dir, &backend).unwrap();
+        let endpoint = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap();
         assert!(endpoint.headers.is_empty());
         assert_eq!(endpoint.base_url, "http://127.0.0.1:8080/v1");
     }
@@ -467,7 +471,7 @@ mod tests {
         );
         let backend = ImageBackend::find("together", &providers).unwrap();
         assert!(!backend.ready(&dir));
-        let error = resolve_backend(&dir, &backend).unwrap_err();
+        let error = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap_err();
         assert!(
             error.to_string().contains("CAUDRA_TEST_UNSET_IMAGE_KEY"),
             "{error}"
@@ -483,7 +487,7 @@ mod tests {
         ));
         let backend = ImageBackend::find("together", &providers).unwrap();
         assert!(!backend.ready(&dir));
-        let error = resolve_backend(&dir, &backend).unwrap_err();
+        let error = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap_err();
         assert!(error.to_string().contains(&path), "{error}");
     }
 }
