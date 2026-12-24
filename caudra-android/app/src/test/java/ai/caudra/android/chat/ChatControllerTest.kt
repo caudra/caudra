@@ -212,7 +212,7 @@ class ChatControllerTest {
     }
 
     private fun TestScope.changeable(pending: Boolean = false): ChatController {
-        val features = listOf(FORK_FEATURE, REWIND_FEATURE, RETRY_FEATURE, REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE)
+        val features = listOf(FORK_FEATURE, REWIND_FEATURE, RETRY_FEATURE, REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE, "queue")
         server.settings.put("_meta", JSONObject().put("caudra", JSONObject().put("features", JSONArray(features)).put("pendingRevert", pending)))
         server.replay = listOf("user" to "First", "agent" to "Reply", "user" to "Second", "agent" to "Failed").mapIndexed { index, (role, text) ->
             JSONObject().put("sessionUpdate", "${role}_message_chunk").put("messageId", messages[index]).put("content", JSONObject().put("type", "text").put("text", text))
@@ -335,6 +335,33 @@ class ChatControllerTest {
         runCurrent()
         assertEquals(1, forks.size)
         assertEquals(REFUSED, chat.state.value.notice)
+        chat.close()
+    }
+
+    @Test fun aFinishedPlanIsImplementedHereOrInAFreshSession() = runTest {
+        val chat = changeable()
+        val done = mutableListOf<Fork?>()
+        chat.implementPlan(false, done::add)
+        chat.implementPlan(true, done::add)
+        runCurrent()
+        assertFalse(params(IMPLEMENT_PLAN).getBoolean("clearContext"))
+        server.push(JSONObject().put("id", server.sentFor(IMPLEMENT_PLAN).single().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        runCurrent()
+        assertEquals(REFUSED, chat.state.value.notice)
+        assertTrue(done.isEmpty())
+        chat.implementPlan(false, done::add)
+        runCurrent()
+        server.answer(server.sentFor(IMPLEMENT_PLAN).last(), JSONObject())
+        runCurrent()
+        assertEquals(listOf(null), done)
+        chat.implementPlan(true, done::add)
+        runCurrent()
+        assertTrue(server.sentFor(IMPLEMENT_PLAN).last().getJSONObject("params").getBoolean("clearContext"))
+        server.answer(server.sentFor(IMPLEMENT_PLAN).last(), JSONObject("""{"sessionId":"$CREATED","warning":"The plan was cut"}"""))
+        runCurrent()
+        val fresh = done.last()!!
+        assertEquals(listOf(CREATED, "New session", null, "The plan was cut"), listOf(fresh.id, fresh.title, fresh.draft, fresh.warning))
+        assertNull(chat.state.value.notice)
         chat.close()
     }
 

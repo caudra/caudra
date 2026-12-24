@@ -98,7 +98,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -299,7 +302,7 @@ internal fun ChatScreen(
             onNext = next?.let { { open(it) } },
             onFork = { fork ->
                 latest?.let { from ->
-                    val row = Session(fork.id, from.node, state.title, from.project, "", "idle", 0, from.machine, from.cwd, host = from.host)
+                    val row = Session(fork.id, from.node, fork.title, from.project, "", "idle", 0, from.machine, from.cwd, host = from.host)
                     fork.draft?.let { drafts.messages[row.key] = it }
                     fork.warning?.let { drafts.warnings[row.key] = it }
                     openFork(row)
@@ -445,8 +448,12 @@ internal fun Chat(
                     presented(row)
                 }
             }
+            val planWaits = session?.blocker == PLAN_BLOCKER && !state.running
+            var chosen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
+            LaunchedEffect(planWaits) { if (!planWaits) chosen = false }
+            val composer = remember { FocusRequester() }
             if (side.open && side.about == null) {
-                SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
+                SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert, planWaits = planWaits)
             }
             val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
             if (!searching && (controls != null || next != null || showSide || work.count > 0)) {
@@ -497,6 +504,17 @@ internal fun Chat(
                     }
                 }
                 state.notice?.let { Notice(it, controller::dismissNotice) }
+                if (planWaits && !chosen && !searching && state.phase == Phase.Ready && state.implementsPlans) {
+                    PlanReady(
+                        !state.sending,
+                        implement = { clear -> controller.implementPlan(clear) { fresh -> if (fresh == null) chosen = true else onFork(fresh) } },
+                        refine = {
+                            chosen = true
+                            composer.requestFocus()
+                        },
+                        ask = if (side.supported) ({ side.show(plan = true) }) else null,
+                    )
+                }
                 if (state.source == null && !searching && held == null) key(state.sessionId ?: state.place?.key) {
                     Composer(
                         draft = draft,
@@ -507,6 +525,7 @@ internal fun Chat(
                         onSend = { controller.send(draft.text, draft.files) { onDraft(Draft()) } },
                         onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
                         onStop = controller::stop,
+                        focus = composer,
                     )
                 }
             }
@@ -651,18 +670,21 @@ internal fun ConversationList(list: LazyListState, running: Boolean, working: @C
         }
     }
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(
-            Modifier.fillMaxSize(),
-            state = list,
-            reverseLayout = true,
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            item(key = WORKING_KEY) {
-                if (running) Box(Modifier.padding(bottom = 16.dp)) { working() }
-                else Spacer(Modifier.height(2.dp))
+        val sticky = remember(list) { StickyPlace(StickyViewport(list)) }
+        CompositionLocalProvider(LocalStickyPlace provides sticky) {
+            LazyColumn(
+                Modifier.fillMaxSize().onPlaced { sticky.viewport.coordinates = it },
+                state = list,
+                reverseLayout = true,
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                item(key = WORKING_KEY) {
+                    if (running) Box(Modifier.padding(bottom = 16.dp)) { working() }
+                    else Spacer(Modifier.height(2.dp))
+                }
+                content()
             }
-            content()
         }
         if (list.canScrollBackward) {
             val latest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
@@ -782,7 +804,7 @@ private fun ComposerInput(
 @Composable
 internal fun Composer(
     draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, files: ComposerFiles?, side: SideConversation,
-    onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit,
+    onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit, focus: FocusRequester = remember { FocusRequester() },
 ) {
     val colors = MaterialTheme.colorScheme
     var loading by remember { mutableStateOf(false) }
@@ -796,7 +818,7 @@ internal fun Composer(
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
-            ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier)
+            ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier.focusRequester(focus))
             when {
                 sideCommand(draft.text) != null && !state.sending -> {
                     FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }

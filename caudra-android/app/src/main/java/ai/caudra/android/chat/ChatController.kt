@@ -373,7 +373,7 @@ internal class ChatController(
             val draft = offer?.optJSONArray("draft")?.let { restoredDraft(it) }
             val sent = (entry as? Message)?.sent?.files.orEmpty().count { it.kind == FileKind.Pdf }
             if (draft != null && draft.files.count { it.mime == PDF_TYPE } < sent) warn(ATTACHMENTS_LOST)
-            opened(Fork(answer.getString("sessionId"), draft, listOfNotNull(offer?.text("warning"), state.value.notice).joinToString("\n").ifEmpty { null }))
+            opened(Fork(answer.getString("sessionId"), state.value.title, draft, listOfNotNull(offer?.text("warning"), state.value.notice).joinToString("\n").ifEmpty { null }))
         }
     }
 
@@ -385,6 +385,18 @@ internal class ChatController(
     fun undoRevert(said: (String) -> Unit) {
         if (state.value.canUndoRevert) rewrite(SESSION_UNREVERT, JSONObject()) { answer ->
             say(answer) { said(UNDONE) }
+        }
+    }
+
+    /** Implements the finished plan here, or in a fresh session that [done] gets. */
+    fun implementPlan(clearContext: Boolean, done: (Fork?) -> Unit) {
+        val shown = state.value
+        if (!shown.implementsPlans || shown.phase != Phase.Ready || shown.sending) return
+        rewrite(IMPLEMENT_PLAN, JSONObject().put("clearContext", clearContext)) { answer ->
+            val warning = answer.text("warning")
+            val fresh = answer.text("sessionId")?.let { Fork(it, NEW_TITLE, null, warning) }
+            if (fresh == null && warning != null) warn(warning)
+            done(fresh)
         }
     }
 

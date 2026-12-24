@@ -92,12 +92,14 @@ internal fun NoticeRow(entry: Notices, modifier: Modifier = Modifier) {
     if (only != null) return SingleNotice(only, modifier)
     var open by rememberSaveable { mutableStateOf(false) }
     val shown = open || LocalFindHighlight.current != null
-    Column(modifier.fillMaxWidth()) {
+    StickyCard(shown, MaterialTheme.colorScheme.background, modifier.fillMaxWidth(), title = { fold ->
         val count = "${entry.items.size} notices"
         val titles = remember(entry) { entry.items.joinToString { noticeParts(it.text).first } }
-        NoticeLine(Icons.Rounded.Layers, MaterialTheme.colorScheme.onSurfaceVariant, if (shown) count else "$count · $titles", shown) { open = !shown }
-        if (shown) Column(Modifier.padding(start = 12.dp)) { entry.items.forEach { SingleNotice(it) } }
-    }
+        NoticeLine(Icons.Rounded.Layers, MaterialTheme.colorScheme.onSurfaceVariant, if (shown) count else "$count · $titles", shown) {
+            if (shown) fold()
+            open = !shown
+        }
+    }) { Column(Modifier.padding(start = 12.dp)) { entry.items.forEach { SingleNotice(it) } } }
 }
 
 @Composable
@@ -126,10 +128,12 @@ private fun SingleNotice(notice: SystemNotice, modifier: Modifier = Modifier) {
     val (title, body) = remember(notice) { noticeParts(notice.text) }
     var open by rememberSaveable { mutableStateOf(false) }
     val shown = open || LocalFindHighlight.current != null
-    Column(modifier.fillMaxWidth()) {
-        NoticeLine(icon, tint, title, shown.takeIf { body.isNotEmpty() || title.length > MAX_TITLE }) { open = !shown }
-        if (shown && body.isNotEmpty()) NoticeText(body, colors.onSurfaceVariant, Modifier.padding(start = INDENT, bottom = 8.dp))
-    }
+    StickyCard(shown && body.isNotEmpty(), colors.background, modifier.fillMaxWidth(), title = { fold ->
+        NoticeLine(icon, tint, title, shown.takeIf { body.isNotEmpty() || title.length > MAX_TITLE }) {
+            if (shown) fold()
+            open = !shown
+        }
+    }) { NoticeText(body, colors.onSurfaceVariant, Modifier.padding(start = INDENT, bottom = 8.dp)) }
 }
 
 /** One line of a notice, which a tap opens where [open] says whether it is. */

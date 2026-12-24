@@ -15,12 +15,13 @@ internal const val SIDE_BUSY = "Wait for the side question to finish or stop it 
 internal const val SIDE_CATCH_UP = "Catch me up"
 internal const val SIDE_SUMMARY = "Summarize for chat"
 
-internal enum class SideAction { Ask, CatchUp, NewThread, Summarize, Suggest }
+internal enum class SideAction { Ask, CatchUp, NewThread, Summarize, RefinePlan, Suggest }
 
 internal data class SideQuestion(val text: String, val action: SideAction = SideAction.Ask, val form: SideForm? = null) {
     val label get() = when (action) {
         SideAction.CatchUp -> SIDE_CATCH_UP
         SideAction.Summarize -> SIDE_SUMMARY
+        SideAction.RefinePlan -> REFINE_PLAN
         SideAction.Suggest -> SUGGEST
         else -> text
     }
@@ -32,6 +33,7 @@ internal data class SideQuestion(val text: String, val action: SideAction = Side
         when (action) {
             SideAction.CatchUp -> put("catchUp", JSONObject().put("focus", text))
             SideAction.Summarize -> put("summarize", JSONObject().put("target", "chat"))
+            SideAction.RefinePlan -> put("summarize", JSONObject().put("target", "plan"))
             else -> Unit
         }
     }
@@ -89,7 +91,7 @@ internal class SideExchange(val id: String, params: JSONObject) {
     fun accepted(request: SideQuestion, reply: JSONObject) {
         from = null
         runId = (reply.opt("runId") as? Number)?.toLong() ?: runId
-        summary = request.action == SideAction.Summarize
+        summary = request.action == SideAction.Summarize || request.action == SideAction.RefinePlan
         formKey = request.form?.key
         if (formKey != null) clarifying = true
         suggesting = request.action == SideAction.Suggest
@@ -155,6 +157,8 @@ internal class SideConversation {
     val exchanges = mutableStateListOf<SideExchange>()
     var about by mutableStateOf<SideForm?>(null)
         private set
+    var aboutPlan by mutableStateOf(false)
+        private set
     private var chatDraft by mutableStateOf("")
     var draft: String
         get() = about?.draft ?: chatDraft
@@ -182,8 +186,9 @@ internal class SideConversation {
     val active get() = exchanges.lastOrNull { it.outcome == SideOutcome.Running }
     val busy get() = sending || active != null
 
-    fun show(form: SideForm? = null) {
+    fun show(form: SideForm? = null, plan: Boolean = false) {
         about = form
+        aboutPlan = plan
         open = true
         unread = false
     }
@@ -209,7 +214,7 @@ internal class SideConversation {
             busy -> SIDE_BUSY
             (fresh && about == null || request.action == SideAction.NewThread) && !canReset -> "This session can’t start a new side thread."
             request.action == SideAction.CatchUp && !canCatchUp -> "This session doesn’t support catch-up."
-            request.action == SideAction.Summarize && !canSummarize -> "There’s no side conversation to summarize yet."
+            (request.action == SideAction.Summarize || request.action == SideAction.RefinePlan) && !canSummarize -> "There’s no side conversation to summarize yet."
             request.action == SideAction.Suggest && !canSuggest -> "This session can’t suggest answers for this form."
             request.text.toByteArray().size > MAX_SIDE_BYTES -> "Keep the side question under 64 KB."
             else -> null

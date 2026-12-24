@@ -60,7 +60,8 @@ internal enum class RestoreMode(val wire: String, val label: String) {
 
 internal class RowChanges(val offered: (Entry) -> List<RowChange>, val choose: (Entry, RowChange) -> Unit)
 
-internal class Fork(val id: String, val draft: Draft?, val warning: String?)
+/** A session another one started, opened under [title] until the server names it. */
+internal class Fork(val id: String, val title: String, val draft: Draft?, val warning: String?)
 
 private val Entry.prompt get() = this is Message && role == Role.User
 
