@@ -185,6 +185,13 @@ Replies show images, links, code, and cards that you can tap.
 - `Copy code` copies a code block.
 - Tap a diagram to open it at a larger size. You can also view the source or export the diagram as a PNG.
 
+### Session notices
+
+The chat shows what Caudra tells you and the agent, such as provider errors, a stopped turn, or a reminder that a shell command is still running.
+
+- Tap a reminder to read all of it.
+- Several reminders in a row share one line with their count and titles. Tap it to list them.
+
 ### Prompt queue
 
 A line above the message box counts the waiting prompts, such as `2 queued`. Tap it to show them. A prompt's menu moves it up or down, switches it between `Guide` and `Up next`, or deletes it.
@@ -206,9 +213,17 @@ You can collect notes from several rows. Tap the pending note count above the me
 | Row | Actions |
 | --- | --- |
 | A reply | `Copy`, `Copy as Markdown`, and `Cite in composer`, which quotes the reply in your draft |
-| A prompt | `Cite in composer` and the actions the session supports |
+| A prompt | `Cite in composer`, `Edit`, `Fork before this prompt` and `Revert…`. The last prompt also has `Retry` |
+| A reply, thought or finished tool call | `Fork here` and `Revert…` |
 | A row in a subagent conversation | Copy and open actions only |
 | A row in a side answer | Copy actions and `Cite in composer` |
+
+The menu shows only the actions the session supports. You can fork before a prompt during a turn. The other changes wait until the turn and any open request are finished.
+
+- `Edit` removes the prompt and everything after it from the conversation, and puts its text and attachments in the message box. It replaces your current draft and does not change files.
+- `Retry` runs the last prompt again and replaces its reply.
+- `Fork before this prompt` opens a new session that ends before the prompt, with the prompt in the message box. `Fork here` keeps the row you chose. The original session stays as it is. PDF attachments do not come along, so attach them again. See [Fork boundaries](/docs/sessions/#fork-boundaries).
+- `Revert…` moves the [conversation, the files or both](/docs/sessions/revert/) back to that point. `Undo the last revert` stays in the menu until another prompt starts. In a chat without messages, it is above the message box.
 
 ### Finished plans
 
@@ -218,7 +233,7 @@ You can collect notes from several rows. Tap the pending note count above the me
 
 A side question asks about the conversation without adding to it. The main turn continues.
 
-- Tap `Side question` or send `/btw` and a question.
+- Tap `Side question` or send `/btw` and a question. While a question form is open, `Side question` opens the conversation about that form.
 - For a summary, tap `Catch me up` in the side question sheet, or send `/catchup` with an optional topic.
 - The `Side question` sheet shows the thread as one chat. Each question is a prompt, followed by its answer and the read-only tools it runs. Its title and follow-up box stay in view as you scroll.
 - `Stop` ends a running answer. `New thread` starts again without the earlier questions. `Forget` also closes the sheet.
@@ -228,7 +243,9 @@ On servers that support [side question summaries](/docs/serve/chat/#summaries-fr
 | Opened from | How to use the answer |
 | --- | --- |
 | Chat | Choose `Summarize for chat`, then `Use in chat` to add the summary to your draft. |
-| `Ask about this` on a question | Choose `Suggest an answer`, then `Apply to form`. The reason for each answer goes into the form's note. Check or edit the answers and the note before submitting. |
+| `Ask about this` or `Suggest an answer` on a question | Choose `Apply to form` to fill in the suggested answers. The reason for each answer goes into the form's note. Check or edit the answers and the note before you send them. |
+
+`Suggest an answer` works without asking anything first. Forms from MCP servers and requests for secrets do not offer it.
 
 ### Chat controls
 
