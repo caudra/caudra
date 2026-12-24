@@ -72,7 +72,8 @@ internal class FindHighlight(val key: String, val needle: String) {
     }
 }
 
-internal class TextHit(private val start: Int) {
+/** Where a match is in its row. The titles pinned above it cover the [covered] pixels before it. */
+internal class TextHit(private val start: Int, private val covered: () -> Int) {
     private var coordinates: LayoutCoordinates? = null
     private var top = 0f
     private var bottom = 0f
@@ -89,7 +90,7 @@ internal class TextHit(private val start: Int) {
     fun within(row: LayoutCoordinates): ClosedFloatingPointRange<Float>? {
         val text = coordinates?.takeIf { it.isAttached } ?: return null
         val offset = row.localPositionOf(text, Offset.Zero).y
-        return offset + top..offset + bottom
+        return offset + top - covered()..offset + bottom
     }
 }
 
@@ -128,7 +129,8 @@ internal fun highlighted(text: AnnotatedString): HighlightedText? {
         val style = SpanStyle(color = colors.onTertiaryContainer, background = colors.tertiaryContainer)
         AnnotatedString.Builder(text).apply { ranges.forEach { addStyle(style, it.first, it.last + 1) } }.toAnnotatedString()
     }
-    val hit = remember(find, ranges.first().first) { TextHit(ranges.first().first) }
+    val place = LocalStickyPlace.current
+    val hit = remember(find, ranges.first().first, place) { TextHit(ranges.first().first, place?.top ?: { 0 }) }
     DisposableEffect(find, hit) {
         find.add(hit)
         onDispose { find.remove(hit) }

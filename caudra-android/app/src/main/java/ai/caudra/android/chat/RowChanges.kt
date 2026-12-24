@@ -63,7 +63,7 @@ internal class RowChanges(val offered: (Entry) -> List<RowChange>, val choose: (
 /** A session another one started, opened under [title] until the server names it. */
 internal class Fork(val id: String, val title: String, val draft: Draft?, val warning: String?)
 
-private val Entry.prompt get() = this is Message && role == Role.User
+internal val Entry.prompt get() = this is Message && role == Role.User
 
 /** Where the server finds this row again, or null where nothing can start from it. */
 internal fun Entry.anchor(): JSONObject? {

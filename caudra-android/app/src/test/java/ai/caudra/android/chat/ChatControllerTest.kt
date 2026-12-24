@@ -7,6 +7,7 @@ import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.QueueItem
 import java.io.IOException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -20,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -54,6 +56,12 @@ private class FakeServer : ChatLink {
     var nodes = "[]"
     val creations = mutableListOf<Pair<String, JSONObject>>()
     var createdTree = ""
+    val followed = mutableListOf<String>()
+    var holdFollow = false
+    override suspend fun beforePrompt(node: String, session: String) {
+        followed += session
+        if (holdFollow) awaitCancellation()
+    }
     override suspend fun fresh(path: String, body: JSONObject): String {
         creations.add(path to body)
         return createdTree
@@ -362,6 +370,38 @@ class ChatControllerTest {
         val fresh = done.last()!!
         assertEquals(listOf(CREATED, "New session", null, "The plan was cut"), listOf(fresh.id, fresh.title, fresh.draft, fresh.warning))
         assertNull(chat.state.value.notice)
+        assertEquals(listOf(SESSION, SESSION, CREATED), server.followed)
+        chat.close()
+    }
+
+    @Test fun aPlanWaitsForThePromptThatChangesIt() = runTest {
+        val chat = changeable()
+        val offered = chat.state.value.planTurn
+        server.holdFollow = true
+        assertTrue(chat.send("Change step 2"))
+        runCurrent()
+        assertFalse(chat.state.value.canImplementPlan)
+        chat.implementPlan(false) {}
+        advanceUntilIdle()
+        assertEquals(1, server.sentFor(SESSION_PROMPT).size)
+        assertTrue(server.sentFor(IMPLEMENT_PLAN).isEmpty())
+        assertNotEquals(offered, chat.state.value.planTurn)
+        chat.close()
+    }
+
+    @Test fun anImplementationTheConnectionLosesIsToldAsUnknown() = runTest {
+        val chat = changeable()
+        val offered = chat.state.value.planTurn
+        chat.implementPlan(true) { throw AssertionError() }
+        runCurrent()
+        chat.pause()
+        runCurrent()
+        assertTrue(chat.state.value.notice!!.contains("session list"))
+        chat.resume()
+        runCurrent()
+        assertTrue(chat.state.value.notice!!.contains("session list"))
+        assertTrue(chat.state.value.canImplementPlan)
+        assertEquals(offered, chat.state.value.planTurn)
         chat.close()
     }
 

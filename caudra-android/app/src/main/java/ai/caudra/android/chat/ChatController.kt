@@ -65,7 +65,8 @@ private const val CONFIG_TIMEOUT_MS = 30_000L
 private const val STEER_TIMEOUT = "The server didn’t answer. The request may still be waiting."
 internal const val CONFIG_TIMEOUT = "The hub didn't confirm the change. Reconnect to check the session settings."
 private const val REWRITE_TIMEOUT_MS = 120_000L
-private const val REWRITE_UNKNOWN = "The hub didn't confirm the change. Reconnect to check the conversation."
+private const val FOLLOW_TIMEOUT_MS = 1_500L
+private const val REWRITE_UNKNOWN = "The hub didn't confirm the change. Check this chat and the session list before you try again."
 private const val ATTACHMENTS_LOST = "Some attachments of this prompt couldn’t be restored. Attach them again."
 private const val UNDONE = "Undid the last revert."
 private const val HISTORY_CHANGED = "The conversation changed. Reconnect to load it again."
@@ -390,15 +391,18 @@ internal class ChatController(
 
     /** Implements the finished plan here, or in a fresh session that [done] gets. */
     fun implementPlan(clearContext: Boolean, done: (Fork?) -> Unit) {
-        val shown = state.value
-        if (!shown.implementsPlans || shown.phase != Phase.Ready || shown.sending) return
-        rewrite(IMPLEMENT_PLAN, JSONObject().put("clearContext", clearContext)) { answer ->
+        if (!state.value.canImplementPlan) return
+        val id = sessionId ?: return
+        rewrite(IMPLEMENT_PLAN, JSONObject().put("clearContext", clearContext), before = { if (!clearContext) follow(node, id) }) { answer ->
             val warning = answer.text("warning")
             val fresh = answer.text("sessionId")?.let { Fork(it, NEW_TITLE, null, warning) }
-            if (fresh == null && warning != null) warn(warning)
+            if (fresh != null) follow(node, fresh.id) else if (warning != null) warn(warning)
             done(fresh)
         }
     }
+
+    /** Readies live progress for a turn that starts in [session]. */
+    private suspend fun follow(node: String, session: String) = withTimeoutOrNull(FOLLOW_TIMEOUT_MS) { link.beforePrompt(host ?: node, session) }
 
     fun warn(text: String) = mutableState.update { it.copy(notice = text) }
 
@@ -416,19 +420,22 @@ internal class ChatController(
     }
 
     /** Asks for one change of the saved conversation. A reload it calls for waits for its answer, which the old connection carries. */
-    private fun rewrite(method: String, params: JSONObject, refused: () -> Unit = {}, done: suspend (JSONObject) -> Unit) {
+    private fun rewrite(
+        method: String, params: JSONObject, refused: () -> Unit = {}, before: suspend () -> Unit = {}, done: suspend (JSONObject) -> Unit,
+    ) {
         val connection = current ?: return
         connection.rewriting = true
         mutableState.update { it.copy(sending = true, notice = null) }
         scope.launch {
             try {
+                before()
                 val answer = withTimeoutOrNull(REWRITE_TIMEOUT_MS) { connection.peer.request(method, params.put("sessionId", sessionId)) }
                 if (answer == null) lost(connection, REWRITE_UNKNOWN) else done(answer)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 if (failure is RpcError) refused()
-                if (connection === current) warn(reason(failure))
+                if (connection === current) warn(reason(failure)) else if (failure is ConnectionLost) warn(REWRITE_UNKNOWN)
             } finally {
                 connection.rewriting = false
                 mutableState.update { it.copy(sending = false) }
@@ -1041,7 +1048,7 @@ internal class ChatController(
         try {
             val submit = connection.peer.preparePrompt(entry, worker)
             if (current !== connection || entry.messageId in connection.received) return
-            withTimeoutOrNull(1500L) { link.beforePrompt(host ?: entry.node, entry.session) }
+            follow(entry.node, entry.session)
             if (current !== connection || entry.messageId in connection.received) return
             if (!change { outbox.replace(entry, attempt) }) return
             if (current !== connection || !state.value.canSend || controls != state.value.controls || entry.messageId in connection.received) {

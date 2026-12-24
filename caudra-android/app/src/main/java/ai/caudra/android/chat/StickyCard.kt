@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.unit.Dp
@@ -29,6 +30,7 @@ internal class StickyPlace(val viewport: StickyViewport, val top: () -> Int = { 
 
 internal class StickyViewport(private val list: LazyListState) {
     var coordinates: LayoutCoordinates? = null
+    val height get() = coordinates?.size?.height ?: 0
 
     fun position(card: LayoutCoordinates): Int? = coordinates?.takeIf { it.isAttached && card.isAttached }?.localPositionOf(card, Offset.Zero)?.y?.roundToInt()
 
@@ -46,9 +48,11 @@ private class StickyTitle {
     var shift by mutableIntStateOf(0)
     var y: Int? = null
     var lost = 0
+    var closed: Int? = null
 }
 
-/** A card whose [title] stays in sight while its [body] scrolls past. The title calls `fold` before it closes the card. */
+/** A card whose [title] stays in sight while its [body] scrolls past, unless pinned titles would cover half the list. The
+ * title calls `fold` before it closes the card. */
 @Composable
 internal fun StickyCard(
     open: Boolean, ground: Color, modifier: Modifier = Modifier, gap: Dp = 0.dp,
@@ -62,7 +66,7 @@ internal fun StickyCard(
         Box(Modifier.drawWithContent {
             drawContent()
             if (head.shift > 0) drawLine(edge, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
-        }.background(ground)) {
+        }.background(ground).pointerInput(Unit) {}) {
             title { head.y?.let { place?.viewport?.hold(it + head.shift, head.shift, head.lost) } }
         }
         if (open) CompositionLocalProvider(LocalStickyPlace provides inner) { Column { body() } }
@@ -72,13 +76,18 @@ internal fun StickyCard(
         val rest = measurables.getOrNull(1)?.measure(loose)
         val start = pinned.height + if (rest == null) 0 else gap.roundToPx()
         val height = start + (rest?.height ?: 0)
-        head.height = pinned.height
-        head.lost = height - pinned.height
+        if (rest == null) head.closed = pinned.height
+        head.lost = height - (head.closed ?: pinned.height)
         layout(maxOf(pinned.width, rest?.width ?: 0), height) {
-            head.y = if (place == null) null else coordinates?.let(place.viewport::position)
-            head.shift = head.y?.let { (place!!.top() - it).coerceIn(0, head.lost) } ?: 0
+            val y = if (place == null) null else coordinates?.let(place.viewport::position)
+            val top = place?.top() ?: 0
+            val pins = place != null && (top + pinned.height) * 2 <= place.viewport.height
+            val shift = if (y != null && pins) (top - y).coerceIn(0, height - pinned.height) else 0
+            head.y = y
+            head.height = if (pins) pinned.height else 0
+            head.shift = shift
             rest?.placeRelative(0, start)
-            pinned.placeRelative(0, head.shift, zIndex = 1f)
+            pinned.placeRelative(0, shift, zIndex = 1f)
         }
     }
 }

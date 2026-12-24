@@ -57,6 +57,10 @@ private val CHOICE_PADDING = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
 /** Every hub that says a plan waits can implement it where prompts queue. The feature named after it is offered only to
  * clients that also take back guidance a subagent never read. */
 internal val ChatState.implementsPlans get() = "queue" in features
+internal val ChatState.canImplementPlan get() = implementsPlans && sessionId != null && canSend && inFlight == null
+
+/** The turn that wrote the plan on offer, by the prompt that started it. */
+internal val ChatState.planTurn get() = entries.lastOrNull { it.prompt }?.key ?: sessionId
 
 /** What to do with a finished plan. The choices make way for the keyboard. */
 @OptIn(ExperimentalLayoutApi::class)

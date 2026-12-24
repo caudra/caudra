@@ -449,8 +449,7 @@ internal fun Chat(
                 }
             }
             val planWaits = session?.blocker == PLAN_BLOCKER && !state.running
-            var chosen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
-            LaunchedEffect(planWaits) { if (!planWaits) chosen = false }
+            var chosen by rememberSaveable { mutableStateOf<String?>(null) }
             val composer = remember { FocusRequester() }
             if (side.open && side.about == null) {
                 SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert, planWaits = planWaits)
@@ -504,12 +503,15 @@ internal fun Chat(
                     }
                 }
                 state.notice?.let { Notice(it, controller::dismissNotice) }
-                if (planWaits && !chosen && !searching && state.phase == Phase.Ready && state.implementsPlans) {
+                if (planWaits && chosen != state.planTurn && !searching && state.phase == Phase.Ready && state.implementsPlans) {
                     PlanReady(
-                        !state.sending,
-                        implement = { clear -> controller.implementPlan(clear) { fresh -> if (fresh == null) chosen = true else onFork(fresh) } },
+                        state.canImplementPlan,
+                        implement = { clear ->
+                            val turn = state.planTurn
+                            controller.implementPlan(clear) { fresh -> if (fresh == null) chosen = turn else onFork(fresh) }
+                        },
                         refine = {
-                            chosen = true
+                            chosen = state.planTurn
                             composer.requestFocus()
                         },
                         ask = if (side.supported) ({ side.show(plan = true) }) else null,
