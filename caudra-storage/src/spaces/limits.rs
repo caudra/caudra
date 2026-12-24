@@ -1,0 +1,289 @@
+//! What one level of the space tree allows, as stored and exchanged. Deciding
+//! what a chain of levels allows is `caudra-config`'s job.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::ops::Range;
+
+use jiff::ToSpan;
+use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
+
+use crate::thinking::effort_rank;
+
+const MAX_LIMITS_BYTES: usize = 256 * 1024;
+const MICROS_PER_USD: f64 = 1_000_000.0;
+const EPOCH: Date = Date::constant(1970, 1, 1);
+const DAYS_PER_WEEK: u64 = 7;
+/// How many days after a Monday the epoch was.
+const EPOCH_WEEKDAY: u64 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LimitsError {
+    #[error("{0:?} is not an effort level")]
+    Effort(String),
+    #[error("a budget needs a dollar amount or a token count")]
+    EmptyBudget,
+    #[error("a budget in dollars must be zero or more")]
+    BudgetUsd,
+    #[error("{0} holds an empty name")]
+    EmptyItem(&'static str),
+    #[error("these limits are larger than {MAX_LIMITS_BYTES} bytes")]
+    TooLarge,
+}
+
+/// Which items of one kind a level allows. `Only` also blocks items that
+/// appear later, `Except` also allows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemSet {
+    Only(BTreeSet<String>),
+    Except(BTreeSet<String>),
+}
+
+impl ItemSet {
+    pub fn items(&self) -> &BTreeSet<String> {
+        match self {
+            Self::Only(items) | Self::Except(items) => items,
+        }
+    }
+}
+
+/// Model specs, or patterns of them, for each kind of model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<ItemSet>,
+}
+
+/// A call that is always refused: `tool`, narrowed by `scope` the way a
+/// permission rule narrows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockedCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetPeriod {
+    Day,
+    Week,
+    Month,
+}
+
+impl BudgetPeriod {
+    /// The UTC days, counted from the epoch, of the period `day` falls in.
+    /// Weeks start on Monday.
+    pub fn around(self, day: u64) -> Range<u64> {
+        match self {
+            Self::Day => day..day + 1,
+            Self::Week => {
+                let start = day.saturating_sub((day + EPOCH_WEEKDAY) % DAYS_PER_WEEK);
+                start..start + DAYS_PER_WEEK
+            }
+            Self::Month => {
+                let first = date_of(day).first_of_month();
+                day_number(first)..day_number(first.saturating_add(1.month()))
+            }
+        }
+    }
+
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+}
+
+/// The date of the UTC day `day` counts from the epoch.
+pub fn date_of(day: u64) -> Date {
+    EPOCH.saturating_add(i64::try_from(day).unwrap_or(i64::MAX).days())
+}
+
+fn day_number(date: Date) -> u64 {
+    let days = EPOCH.until(date).map_or(0, |span| span.get_days());
+    u64::try_from(days).unwrap_or_default()
+}
+
+/// The most a space and everything inside it may spend in each UTC period, in
+/// dollars at list price, in tokens, or both.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    pub per: BudgetPeriod,
+}
+
+impl Budget {
+    /// The dollar amount in millionths.
+    pub fn micros(&self) -> Option<u64> {
+        self.usd.map(|usd| (usd * MICROS_PER_USD).round() as u64)
+    }
+}
+
+impl fmt::Display for Budget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(usd) = self.usd {
+            let cents = if usd.fract() == 0.0 { 0 } else { 2 };
+            write!(formatter, "${usd:.cents$}")?;
+        }
+        if self.usd.is_some() && self.tokens.is_some() {
+            formatter.write_str(" or ")?;
+        }
+        if let Some(tokens) = self.tokens {
+            write!(formatter, "{tokens} tokens")?;
+        }
+        write!(formatter, " a {}", self.per.noun())
+    }
+}
+
+/// One level's limits. A missing part adds nothing to what the levels above
+/// already say. Unknown parts fail to parse, so a build that cannot enforce a
+/// limit never drops it silently.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<BlockedCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websites: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub models: ModelLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_accounts: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<ItemSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
+}
+
+impl Limits {
+    pub fn is_empty(&self) -> bool {
+        is_default(self)
+    }
+
+    pub fn validate(&self) -> Result<(), LimitsError> {
+        if let Some(effort) = &self.effort
+            && effort_rank(effort).is_none()
+        {
+            return Err(LimitsError::Effort(effort.clone()));
+        }
+        if let Some(budget) = &self.budget {
+            if budget.usd.is_none() && budget.tokens.is_none() {
+                return Err(LimitsError::EmptyBudget);
+            }
+            if budget.usd.is_some_and(|usd| !usd.is_finite() || usd < 0.0) {
+                return Err(LimitsError::BudgetUsd);
+            }
+        }
+        for (part, set) in self.sets() {
+            if set
+                .iter()
+                .any(|set| set.items().iter().any(|item| item.trim().is_empty()))
+            {
+                return Err(LimitsError::EmptyItem(part));
+            }
+        }
+        if self.blocked.iter().any(|call| call.tool.trim().is_empty()) {
+            return Err(LimitsError::EmptyItem("blocked"));
+        }
+        if serde_json::to_string(self).is_ok_and(|text| text.len() > MAX_LIMITS_BYTES) {
+            return Err(LimitsError::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn sets(&self) -> [(&'static str, &Option<ItemSet>); 11] {
+        [
+            ("tools", &self.tools),
+            ("websites", &self.websites),
+            ("models.chat", &self.models.chat),
+            ("models.decisions", &self.models.decisions),
+            ("models.embeddings", &self.models.embeddings),
+            ("models.images", &self.models.images),
+            ("provider_accounts", &self.provider_accounts),
+            ("profiles", &self.profiles),
+            ("skills", &self.skills),
+            ("mcp_servers", &self.mcp_servers),
+            ("connections", &self.connections),
+        ]
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(r#"{"tools":{"only":["read"]},"budget":{"usd":20.0,"per":"day"}}"#; "set_and_budget")]
+    #[test_case(r#"{"models":{"chat":{"except":["openai/*"]}},"effort":"high"}"#; "models_and_effort")]
+    #[test_case("{}"; "empty")]
+    fn limits_keep_their_text(text: &str) {
+        let limits: Limits = serde_json::from_str(text).unwrap();
+        limits.validate().unwrap();
+        assert_eq!(serde_json::to_string(&limits).unwrap(), text);
+    }
+
+    #[test_case(BudgetPeriod::Day, "2026-12-24", "2026-12-24", "2026-12-25"; "day")]
+    #[test_case(BudgetPeriod::Week, "2026-12-27", "2026-12-21", "2026-12-28"; "a_week_ends_on_sunday")]
+    #[test_case(BudgetPeriod::Week, "2026-12-28", "2026-12-28", "2027-01-04"; "a_week_starts_on_monday")]
+    #[test_case(BudgetPeriod::Month, "2026-12-31", "2026-12-01", "2027-01-01"; "month_over_the_year")]
+    fn a_period_covers_its_utc_days(per: BudgetPeriod, day: &str, first: &str, next: &str) {
+        let period = per.around(day_number(day.parse().unwrap()));
+        assert_eq!(date_of(period.start).to_string(), first);
+        assert_eq!(date_of(period.end).to_string(), next);
+    }
+
+    #[test_case(r#"{"usd":20.0,"per":"day"}"#, "$20 a day"; "whole_dollars")]
+    #[test_case(r#"{"usd":0.5,"tokens":9000,"per":"week"}"#, "$0.50 or 9000 tokens a week"; "both")]
+    fn a_budget_reads_as_a_phrase(text: &str, expected: &str) {
+        let budget: Budget = serde_json::from_str(text).unwrap();
+        assert_eq!(budget.to_string(), expected);
+    }
+
+    #[test_case(r#"{"unknown":1}"#; "part")]
+    #[test_case(r#"{"tools":{"maybe":[]}}"#; "set")]
+    #[test_case(r#"{"budget":{"usd":1.0,"per":"year"}}"#; "period")]
+    fn an_unknown_limit_never_parses(text: &str) {
+        assert!(serde_json::from_str::<Limits>(text).is_err());
+    }
+
+    #[test_case(r#"{"effort":"huge"}"#, LimitsError::Effort("huge".into()); "effort")]
+    #[test_case(r#"{"budget":{"per":"day"}}"#, LimitsError::EmptyBudget; "empty_budget")]
+    #[test_case(r#"{"budget":{"usd":-1.0,"per":"day"}}"#, LimitsError::BudgetUsd; "negative_budget")]
+    #[test_case(r#"{"skills":{"only":[" "]}}"#, LimitsError::EmptyItem("skills"); "blank_item")]
+    fn invalid_limits_are_refused(text: &str, expected: LimitsError) {
+        let limits: Limits = serde_json::from_str(text).unwrap();
+        assert_eq!(limits.validate(), Err(expected));
+    }
+}

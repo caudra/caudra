@@ -188,11 +188,24 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 98.
+/// Undoes schema 99.
+#[cfg(test)]
+macro_rules! spaces_downgrade {
+    () => {
+        "DROP INDEX sessions_by_space; ALTER TABLE sessions DROP COLUMN space_id; \
+         DROP TABLE session_uses; DROP TABLE space_spend; DROP TABLE space_revisions; \
+         DROP TABLE space_items; DROP TABLE spaces;\n"
+    };
+}
+
+/// Undoes schema 98 and later.
 #[cfg(test)]
 macro_rules! computer_history_downgrade {
     () => {
-        "DROP TRIGGER computer_history_saved; DROP TABLE computer_history; DROP TABLE computer_archives;\n"
+        concat!(
+            spaces_downgrade!(),
+            "DROP TRIGGER computer_history_saved; DROP TABLE computer_history; DROP TABLE computer_archives;\n"
+        )
     };
 }
 
@@ -894,6 +907,7 @@ use crate::mail_journal::{self, JournalEntry, JournalWrite};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
 use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
+use crate::spaces::{self, session_space};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
@@ -965,7 +979,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 98;
+const SCHEMA_VERSION: i64 = 99;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -979,6 +993,7 @@ const INFERENCE_VERSION: i64 = 94;
 const BOOT_PURPOSE_VERSION: i64 = 95;
 const COMPUTER_NODES_VERSION: i64 = 96;
 const NODE_RESTART_VERSION: i64 = 97;
+const COMPUTER_HISTORY_VERSION: i64 = 98;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -2088,8 +2103,13 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: NODE_RESTART_VERSION,
-        to: SCHEMA_VERSION,
+        to: COMPUTER_HISTORY_VERSION,
         sql: computer_history::TABLES,
+    },
+    Migration {
+        from: COMPUTER_HISTORY_VERSION,
+        to: SCHEMA_VERSION,
+        sql: spaces::TABLES,
     },
 ];
 
@@ -2634,6 +2654,7 @@ fn full_schema() -> String {
             crate::computers::NODE_BINDINGS,
             crate::computers::NODE_RESTART,
             computer_history::TABLES,
+            spaces::TABLES,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -7601,6 +7622,7 @@ where
         |row| row.get::<_, i64>(0),
     )?;
     meta.permission_generation = from_i64(permission_generation, "sessions.permission_generation")?;
+    let space = session_space(connection, id)?;
     let workspace_binding: StoredWorkspaceBinding =
         deserialize_json(&root.workspace_binding, "sessions.workspace_binding")?;
     let write_version = Arc::new(std::sync::atomic::AtomicI64::new(root.write_version));
@@ -7611,6 +7633,7 @@ where
         cwd: root.cwd,
         model: root.model,
         workspace_binding: Some(Box::new(workspace_binding)),
+        space,
         messages: Arc::new(messages),
         token_usage,
         tool_outputs,
@@ -9578,8 +9601,8 @@ fn insert_root<M, U, T>(
         "INSERT INTO sessions (\
              id, format_version, title, cwd, model, created_at, updated_at, write_version,\
              logical_bytes, history_item_count, tool_output_count, subagent_item_count,\
-             token_usage, metadata, workspace_binding\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             token_usage, metadata, workspace_binding, space_id\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             session.id.as_bytes().as_slice(),
             i64::from(session.version),
@@ -9595,6 +9618,7 @@ fn insert_root<M, U, T>(
             serialized.root.token_usage,
             serialized.root.metadata,
             serialized.root.workspace_binding,
+            session.space.map(|space| space.to_string()),
         ],
     )?;
     Ok(())
@@ -9667,7 +9691,7 @@ fn update_root_values<M, U, T>(
              created_at = ?5, updated_at = ?6, write_version = write_version + 1,\
              logical_bytes = ?7, history_item_count = ?8, tool_output_count = ?9,\
              subagent_item_count = ?10, token_usage = ?11, metadata = ?12,\
-             workspace_binding = ?13 \
+             workspace_binding = ?13, space_id = coalesce(space_id, ?16) \
          WHERE id = ?14 AND write_version = ?15",
         params![
             i64::from(session.version),
@@ -9685,6 +9709,7 @@ fn update_root_values<M, U, T>(
             root.workspace_binding,
             session.id.as_bytes().as_slice(),
             expected,
+            session.space.map(|space| space.to_string()),
         ],
     )?;
     if changed != 1 {
@@ -17141,6 +17166,26 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
     }
 
+    const ADD_SPACE_COLUMN: &str = "ALTER TABLE sessions ADD COLUMN space_id TEXT;";
+    const DROP_SPACE_COLUMN: &str = "ALTER TABLE sessions DROP COLUMN space_id;";
+
+    /// Runs `write`, which uses today's code, on a database from before spaces,
+    /// lending it the column for the write only.
+    fn write_below_spaces(connection: &Connection, write: impl FnOnce(&Transaction<'_>)) {
+        let transaction = connection.unchecked_transaction().unwrap();
+        transaction.execute_batch(ADD_SPACE_COLUMN).unwrap();
+        write(&transaction);
+        transaction.execute_batch(DROP_SPACE_COLUMN).unwrap();
+        transaction.commit().unwrap();
+    }
+
+    fn insert_root_below_spaces(connection: &Connection, session: &TestSession) {
+        let serialized = SerializedSession::new(session).unwrap();
+        write_below_spaces(connection, |transaction| {
+            insert_root(transaction, session, &serialized).unwrap();
+        });
+    }
+
     /// Every save writes the purpose table, so a save with today's code into a
     /// database downgraded below it needs the table for the write and must
     /// drop it again, or the upgrade under test finds it already there.
@@ -17162,7 +17207,12 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(projections::COLUMNS)
             .unwrap();
+        database.connection.execute_batch(ADD_SPACE_COLUMN).unwrap();
         database.save(session, None).unwrap();
+        database
+            .connection
+            .execute_batch(DROP_SPACE_COLUMN)
+            .unwrap();
         database
             .connection
             .execute_batch(session_projections_downgrade!())
@@ -18116,6 +18166,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(USAGE_NO_COST_ESTIMATE_DOWNGRADE, USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA; "usage_cost_estimates_from_forty_one")]
     #[test_case(SPEED_SAMPLES_DOWNGRADE, SPEED_SAMPLES_PREVIOUS_SCHEMA; "speed_samples_from_seventy_five")]
     #[test_case(computer_history_downgrade!(), NODE_RESTART_VERSION; "computer_history_from_ninety_five")]
+    #[test_case(spaces_downgrade!(), COMPUTER_HISTORY_VERSION; "spaces_from_ninety_eight")]
     fn added_tables_migrate_from_the_schema_before_them(downgrade: &str, previous: i64) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -21245,7 +21296,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let (_temp, dir) = state_dir();
         let path = dir.path().join(SESSIONS_DB_FILE);
         create_owner_only(&path).unwrap();
-        let mut old = Connection::open(&path).unwrap();
+        let old = Connection::open(&path).unwrap();
         old.pragma_update(None, "auto_vacuum", "INCREMENTAL")
             .unwrap();
         old.execute_batch("VACUUM").unwrap();
@@ -21265,10 +21316,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 "lifetime": "conversation", "effect": "deny"}
         }]))
         .unwrap();
-        let serialized = SerializedSession::new(&session).unwrap();
-        let transaction = old.transaction().unwrap();
-        insert_root(&transaction, &session, &serialized).unwrap();
-        transaction.commit().unwrap();
+        insert_root_below_spaces(&old, &session);
         let mut before = raw_permission_snapshot_on(&old).unwrap();
         let backup_path = dir.path().join(BACKUPS_DIR).join(format!(
             "{SESSIONS_DB_FILE}.v{PERMISSION_PREVIOUS_SCHEMA}.bak"
@@ -21300,9 +21348,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             session.meta.structured_permission_rules[0].rule.effect =
                 StructuredPermissionEffect::Ask;
             let serialized = SerializedSession::new(&session).unwrap();
-            let transaction = old.transaction().unwrap();
-            update_root(&transaction, &session, &serialized, 0).unwrap();
-            transaction.commit().unwrap();
+            write_below_spaces(&old, |transaction| {
+                update_root(transaction, &session, &serialized, 0).unwrap();
+            });
             before = raw_permission_snapshot_on(&old).unwrap();
             drop(reader);
         }
@@ -21535,6 +21583,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(spaces::TABLES, "")
                     .replace(crate::computers::NODE_RESTART, "")
                     .replace(computer_history::TABLES, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
@@ -21630,10 +21679,7 @@ CREATE TABLE subagent_history_items (
             HISTORY_STREAM.into(),
             vec![TestMessage(ARTIFACT_NAME.into())],
         );
-        let serialized = SerializedSession::new(&session).unwrap();
-        let transaction = connection.unchecked_transaction().unwrap();
-        insert_root(&transaction, &session, &serialized).unwrap();
-        transaction.commit().unwrap();
+        insert_root_below_spaces(&connection, &session);
 
         let payload = serde_json::to_string(&TestMessage(ARTIFACT_NAME.into())).unwrap();
         let id = session.id.as_bytes();
@@ -21708,6 +21754,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(spaces::TABLES, "")
                     .replace(crate::computers::NODE_RESTART, "")
                     .replace(computer_history::TABLES, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
@@ -21797,10 +21844,7 @@ CREATE TABLE subagents (
             .unwrap();
 
         let session = TestSession::new(MODEL, CWD);
-        let serialized = SerializedSession::new(&session).unwrap();
-        let transaction = connection.unchecked_transaction().unwrap();
-        insert_root(&transaction, &session, &serialized).unwrap();
-        transaction.commit().unwrap();
+        insert_root_below_spaces(&connection, &session);
         connection
             .execute(
                 "INSERT INTO subagents (\

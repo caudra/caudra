@@ -22,7 +22,7 @@ use crate::autopilot::StoredAutopilot;
 use crate::background::TaskRecord;
 use crate::goal_log::StoredGoalCursor;
 use crate::id::OutputId;
-use crate::id::{ItemId, MessageId, SessionId};
+use crate::id::{ItemId, MessageId, SessionId, SpaceId};
 use crate::media::MediaHash;
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
@@ -859,6 +859,11 @@ pub struct Session<M, U, T> {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_binding: Option<Box<StoredWorkspaceBinding>>,
+    /// The space the session works in, once one was decided. Only moving the
+    /// session changes a stored one, which a save never writes over, and
+    /// another machine decides for itself.
+    #[serde(skip)]
+    space: Option<SpaceId>,
     messages: Arc<Vec<M>>,
     pub token_usage: U,
     #[serde(default = "HashMap::new")]
@@ -1028,6 +1033,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             cwd: self.cwd.clone(),
             model: self.model.clone(),
             workspace_binding: self.workspace_binding.clone(),
+            space: self.space,
             messages: Arc::clone(&self.messages),
             token_usage: self.token_usage.clone(),
             tool_outputs: self.tool_outputs.clone(),
@@ -1822,6 +1828,7 @@ where
             cwd: cwd.into(),
             model: model.into(),
             workspace_binding: Some(Box::new(StoredWorkspaceBinding::local_from_cwd(cwd))),
+            space: None,
             messages: Arc::default(),
             token_usage: U::default(),
             tool_outputs: HashMap::new(),
@@ -1980,6 +1987,20 @@ where
 
     pub fn workspace_binding(&self) -> Option<&StoredWorkspaceBinding> {
         self.workspace_binding.as_deref()
+    }
+
+    /// The space the session works in, `None` while none was decided.
+    pub fn space(&self) -> Option<SpaceId> {
+        self.space
+    }
+
+    /// Has the session work in `space`, which its next save stores unless one
+    /// is stored already.
+    pub fn set_space(&mut self, space: Option<SpaceId>) {
+        if self.space != space {
+            self.space = space;
+            self.touch();
+        }
     }
 
     pub fn set_persisted_write_version(&mut self, version: Option<i64>) {

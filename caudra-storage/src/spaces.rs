@@ -1,0 +1,1288 @@
+//! The space tree: which space each thing belongs to, whom it is shared with,
+//! and the limits each space adds. A tree is read whole as a [`SpaceTree`],
+//! which answers every question about it from memory, and every change to it
+//! writes one row of `space_revisions`, so a reader can tell cheaply whether
+//! its copy is current.
+
+pub mod limits;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::auth::now_millis;
+use crate::chains::day_of;
+use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::id::{SessionId, SpaceId};
+use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
+use limits::{Limits, LimitsError};
+
+/// The baseline above every space. No work happens in it, and nothing lives
+/// in it.
+pub const ALL_SPACES: SpaceId = SpaceId::from_bytes(1_u128.to_be_bytes());
+/// The space everything belongs to that no other space claims. Every machine
+/// has it under the same id.
+pub const GENERAL: SpaceId = SpaceId::from_bytes(2_u128.to_be_bytes());
+const ALL_SPACES_NAME: &str = "All spaces";
+const GENERAL_NAME: &str = "General";
+/// How many levels deep a space may sit below [`ALL_SPACES`].
+pub const MAX_DEPTH: usize = 8;
+pub const MAX_NAME_CHARS: usize = 64;
+/// The node name this machine's own spend is kept under.
+pub const THIS_NODE: &str = "";
+const ID_FIELD: &str = "spaces.id";
+const LIMITS_FIELD: &str = "spaces.limits";
+const MODE_FIELD: &str = "spaces.default_mode";
+const REVISION_FIELD: &str = "spaces.revision";
+const CREATED_FIELD: &str = "spaces.created_ms";
+const ITEM_KIND_FIELD: &str = "space_items.kind";
+const ITEM_ACCESS_FIELD: &str = "space_items.access";
+const CHANGE_FIELD: &str = "space_revisions.change";
+const DAY_FIELD: &str = "space_spend.day";
+const MICROS_FIELD: &str = "space_spend.micros";
+const TOKENS_FIELD: &str = "space_spend.tokens";
+
+pub(crate) const TABLES: &str = r#"
+CREATE TABLE spaces (
+    id           TEXT PRIMARY KEY,
+    parent       TEXT REFERENCES spaces(id),
+    name         TEXT NOT NULL,
+    limits       TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(limits)),
+    default_mode TEXT,
+    paused       INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0, 1)),
+    created_ms   INTEGER NOT NULL,
+    revision     INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
+    CHECK(parent IS NULL OR parent != id)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX spaces_by_name ON spaces(parent, name COLLATE NOCASE);
+CREATE TABLE space_items (
+    kind   TEXT NOT NULL,
+    item   TEXT NOT NULL,
+    space  TEXT NOT NULL REFERENCES spaces(id),
+    access TEXT NOT NULL CHECK(access IN ('home', 'use', 'read')),
+    PRIMARY KEY(kind, item, space)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX space_items_home ON space_items(kind, item) WHERE access = 'home';
+CREATE TABLE space_revisions (
+    revision INTEGER PRIMARY KEY,
+    space    TEXT NOT NULL,
+    at_ms    INTEGER NOT NULL,
+    actor    TEXT NOT NULL,
+    change   TEXT NOT NULL CHECK(json_valid(change))
+) STRICT;
+CREATE TABLE space_spend (
+    space  TEXT NOT NULL,
+    node   TEXT NOT NULL,
+    day    INTEGER NOT NULL,
+    micros INTEGER NOT NULL CHECK(micros >= 0),
+    tokens INTEGER NOT NULL CHECK(tokens >= 0),
+    PRIMARY KEY(space, node, day)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE session_uses (
+    session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    item       TEXT NOT NULL,
+    outcome    TEXT NOT NULL CHECK(outcome IN ('allowed', 'asked', 'blocked')),
+    count      INTEGER NOT NULL CHECK(count > 0),
+    PRIMARY KEY(session_id, kind, item, outcome)
+) STRICT, WITHOUT ROWID;
+INSERT INTO spaces (id, parent, name, created_ms) VALUES
+    ('spc_00000000000000000000000001', NULL, 'All spaces', 0),
+    ('spc_00000000000000000000000002', 'spc_00000000000000000000000001', 'General', 0);
+ALTER TABLE sessions ADD COLUMN space_id TEXT;
+UPDATE sessions SET space_id = 'spc_00000000000000000000000002';
+CREATE INDEX sessions_by_space ON sessions(space_id);
+"#;
+
+macro_rules! space_columns {
+    () => {
+        "id, parent, name, limits, default_mode, paused, created_ms, revision"
+    };
+}
+
+const SELECT_SPACES: &str = concat!("SELECT ", space_columns!(), " FROM spaces");
+const SELECT_SPACE: &str = concat!("SELECT ", space_columns!(), " FROM spaces WHERE id = ?1");
+const UPSERT_SPACE: &str = concat!(
+    "INSERT INTO spaces (",
+    space_columns!(),
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET \
+     parent = excluded.parent, name = excluded.name, limits = excluded.limits, \
+     default_mode = excluded.default_mode, paused = excluded.paused, \
+     revision = excluded.revision"
+);
+const SELECT_ITEMS: &str = "SELECT kind, item, space, access FROM space_items";
+const SELECT_ITEM: &str =
+    "SELECT kind, item, space, access FROM space_items WHERE kind = ?1 AND item = ?2";
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceError {
+    #[error(transparent)]
+    Storage(#[from] SessionError),
+    #[error(transparent)]
+    Limits(#[from] LimitsError),
+    #[error("could not encode the space: {0}")]
+    Encode(#[from] serde_json::Error),
+    #[error("no space {0}")]
+    NotFound(SpaceId),
+    #[error("the space changed since you read it; reload and try again")]
+    Conflict,
+    #[error("a space name needs 1 to {MAX_NAME_CHARS} characters on one line")]
+    Name,
+    #[error("a space named {0:?} already exists there")]
+    NameTaken(String),
+    #[error("{0} cannot be moved, renamed or deleted")]
+    Fixed(&'static str),
+    #[error("a space cannot be moved into itself")]
+    Cycle,
+    #[error("spaces nest at most {MAX_DEPTH} deep")]
+    TooDeep,
+    #[error("nothing can live in the baseline above every space")]
+    Baseline,
+}
+
+impl From<rusqlite::Error> for SpaceError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Space {
+    pub id: SpaceId,
+    pub parent: Option<SpaceId>,
+    pub name: String,
+    pub limits: Limits,
+    /// The mode new sessions start in. `None` keeps the machine's own default.
+    pub default_mode: Option<PermissionMode>,
+    pub paused: bool,
+    pub created_ms: u64,
+    /// The revision of the tree that last changed this space.
+    pub revision: u64,
+}
+
+text_enum!(ItemKind as "space item kind" {
+    Project = "project",
+    Memory = "memory",
+    Computer = "computer",
+    BrowserProfile = "browser_profile",
+    Agent = "agent",
+    Topic = "topic",
+    App = "app",
+    Secret = "secret",
+});
+
+text_enum!(Access as "space item access" {
+    Home = "home",
+    Use = "use",
+    Read = "read",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceItem {
+    pub kind: ItemKind,
+    pub item: String,
+    pub space: SpaceId,
+    pub access: Access,
+}
+
+/// What one revision changed, with enough to put it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "on")]
+pub enum Change {
+    Space {
+        before: Option<Box<Space>>,
+        after: Option<Box<Space>>,
+    },
+    Item {
+        kind: ItemKind,
+        item: String,
+        before: Vec<SpaceItem>,
+        after: Vec<SpaceItem>,
+    },
+    Session {
+        session: SessionId,
+        before: Option<SpaceId>,
+        after: SpaceId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Revision {
+    pub revision: u64,
+    pub space: SpaceId,
+    pub at_ms: u64,
+    pub actor: String,
+    pub change: Change,
+}
+
+/// What a space spent, in millionths of a dollar at list price and in tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSpend {
+    pub micros: u64,
+    pub tokens: u64,
+}
+
+/// The whole tree as of one revision. The default is the one every machine
+/// starts with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "TreeRecord", into = "TreeRecord")]
+pub struct SpaceTree {
+    revision: u64,
+    spaces: BTreeMap<SpaceId, Space>,
+    items: BTreeMap<(ItemKind, String), BTreeMap<SpaceId, Access>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreeRecord {
+    revision: u64,
+    spaces: Vec<Space>,
+    items: Vec<SpaceItem>,
+}
+
+impl From<TreeRecord> for SpaceTree {
+    fn from(record: TreeRecord) -> Self {
+        let mut items: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+        for SpaceItem {
+            kind,
+            item,
+            space,
+            access,
+        } in record.items
+        {
+            items.entry((kind, item)).or_default().insert(space, access);
+        }
+        Self {
+            revision: record.revision,
+            spaces: record
+                .spaces
+                .into_iter()
+                .map(|space| (space.id, space))
+                .collect(),
+            items,
+        }
+    }
+}
+
+impl From<SpaceTree> for TreeRecord {
+    fn from(tree: SpaceTree) -> Self {
+        Self {
+            revision: tree.revision,
+            items: tree.items().collect(),
+            spaces: tree.spaces.into_values().collect(),
+        }
+    }
+}
+
+impl Default for SpaceTree {
+    fn default() -> Self {
+        let fixed = |id, parent, name: &str| Space {
+            id,
+            parent,
+            name: name.to_owned(),
+            limits: Limits::default(),
+            default_mode: None,
+            paused: false,
+            created_ms: 0,
+            revision: 0,
+        };
+        TreeRecord {
+            revision: 0,
+            spaces: vec![
+                fixed(ALL_SPACES, None, ALL_SPACES_NAME),
+                fixed(GENERAL, Some(ALL_SPACES), GENERAL_NAME),
+            ],
+            items: Vec::new(),
+        }
+        .into()
+    }
+}
+
+impl SpaceTree {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn get(&self, id: SpaceId) -> Option<&Space> {
+        self.spaces.get(&id)
+    }
+
+    pub fn spaces(&self) -> impl Iterator<Item = &Space> {
+        self.spaces.values()
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = SpaceItem> + '_ {
+        self.items.iter().flat_map(|((kind, item), spaces)| {
+            spaces.iter().map(|(space, access)| SpaceItem {
+                kind: *kind,
+                item: item.clone(),
+                space: *space,
+                access: *access,
+            })
+        })
+    }
+
+    /// Whether anything but the untouched General space exists, which is when
+    /// spaces are worth showing.
+    pub fn is_used(&self) -> bool {
+        self.spaces.values().any(|space| {
+            (space.id != GENERAL && space.id != ALL_SPACES)
+                || !space.limits.is_empty()
+                || space.paused
+        })
+    }
+
+    /// The levels above and including `id`, the baseline first. `None` when
+    /// `id` or a level above it is missing.
+    pub fn chain(&self, id: SpaceId) -> Option<Vec<&Space>> {
+        let mut chain = Vec::new();
+        let mut next = Some(id);
+        while let Some(id) = next {
+            if chain.len() > MAX_DEPTH {
+                return None;
+            }
+            let space = self.spaces.get(&id)?;
+            chain.push(space);
+            next = space.parent;
+        }
+        chain.reverse();
+        (chain.first()?.id == ALL_SPACES).then_some(chain)
+    }
+
+    /// `id` and every space inside it.
+    pub fn within(&self, id: SpaceId) -> BTreeSet<SpaceId> {
+        self.spaces
+            .keys()
+            .copied()
+            .filter(|space| {
+                self.chain(*space)
+                    .is_some_and(|chain| chain.iter().any(|level| level.id == id))
+            })
+            .collect()
+    }
+
+    /// The space `item` belongs to: General unless another one claims it.
+    pub fn home(&self, kind: ItemKind, item: &str) -> SpaceId {
+        self.accesses(kind, item)
+            .into_iter()
+            .flatten()
+            .find_map(|(space, access)| (*access == Access::Home).then_some(*space))
+            .unwrap_or(GENERAL)
+    }
+
+    /// What `space` may do with `item`, or `None` when it cannot know of it.
+    pub fn access(&self, space: SpaceId, kind: ItemKind, item: &str) -> Option<Access> {
+        if self.home(kind, item) == space {
+            return Some(Access::Home);
+        }
+        self.accesses(kind, item)?.get(&space).copied()
+    }
+
+    fn accesses(&self, kind: ItemKind, item: &str) -> Option<&BTreeMap<SpaceId, Access>> {
+        self.items.get(&(kind, item.to_owned()))
+    }
+
+    fn sibling_named(&self, space: &Space) -> bool {
+        self.spaces.values().any(|other| {
+            other.id != space.id
+                && other.parent == space.parent
+                && other.name.eq_ignore_ascii_case(&space.name)
+        })
+    }
+
+    /// Checks that `space` may stand in this tree as it is, in place of the
+    /// space of the same id.
+    fn check(&self, space: &Space) -> Result<(), SpaceError> {
+        let name = &space.name;
+        if name.trim() != name
+            || name.is_empty()
+            || name.chars().count() > MAX_NAME_CHARS
+            || name.contains(char::is_control)
+        {
+            return Err(SpaceError::Name);
+        }
+        space.limits.validate()?;
+        let Some(parent) = space.parent else {
+            return if space.id == ALL_SPACES {
+                Ok(())
+            } else {
+                Err(SpaceError::Fixed("A space without a parent"))
+            };
+        };
+        let inside = self.within(space.id);
+        if inside.contains(&parent) || parent == space.id {
+            return Err(SpaceError::Cycle);
+        }
+        let above = self
+            .chain(parent)
+            .ok_or(SpaceError::NotFound(parent))?
+            .len();
+        let own_depth = self.chain(space.id).map_or(0, |chain| chain.len() - 1);
+        let below = inside
+            .iter()
+            .filter_map(|id| self.chain(*id))
+            .map(|chain| chain.len() - 1 - own_depth)
+            .max()
+            .unwrap_or_default();
+        if above + below > MAX_DEPTH {
+            return Err(SpaceError::TooDeep);
+        }
+        if self.sibling_named(space) {
+            return Err(SpaceError::NameTaken(name.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// A space to create.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSpace {
+    pub name: String,
+    pub parent: SpaceId,
+    pub limits: Limits,
+    pub default_mode: Option<PermissionMode>,
+}
+
+/// The tree in a database. Every edit names the `actor` who made it.
+pub struct Spaces<'a> {
+    connection: &'a Connection,
+}
+
+impl SessionDatabase {
+    pub fn spaces(&self) -> Spaces<'_> {
+        Spaces {
+            connection: self.connection(),
+        }
+    }
+}
+
+impl Spaces<'_> {
+    /// The revision of the last change, which grows with every one.
+    pub fn revision(&self) -> Result<u64, SpaceError> {
+        Ok(revision(self.connection)?)
+    }
+
+    pub fn tree(&self) -> Result<SpaceTree, SpaceError> {
+        let transaction =
+            Transaction::new_unchecked(self.connection, TransactionBehavior::Deferred)?;
+        Ok(tree(&transaction)?)
+    }
+
+    pub fn create(&self, new: NewSpace, actor: &str) -> Result<Space, SpaceError> {
+        self.write(|connection| {
+            let space = Space {
+                id: SpaceId::generate(),
+                parent: Some(new.parent),
+                name: new.name,
+                limits: new.limits,
+                default_mode: new.default_mode,
+                paused: false,
+                created_ms: now_millis(),
+                revision: 0,
+            };
+            tree(connection)?.check(&space)?;
+            put(connection, None, space, actor)
+        })
+    }
+
+    /// Applies `edit` to the space `id`, which must still be at `expected`
+    /// when a reader's revision is given.
+    pub fn update(
+        &self,
+        id: SpaceId,
+        expected: Option<u64>,
+        actor: &str,
+        edit: impl FnOnce(&mut Space),
+    ) -> Result<Space, SpaceError> {
+        self.write(|connection| {
+            let tree = tree(connection)?;
+            let before = tree.get(id).ok_or(SpaceError::NotFound(id))?.clone();
+            if expected.is_some_and(|expected| expected != before.revision) {
+                return Err(SpaceError::Conflict);
+            }
+            let mut after = before.clone();
+            edit(&mut after);
+            after.id = before.id;
+            after.created_ms = before.created_ms;
+            after.revision = before.revision;
+            if after == before {
+                return Ok(before);
+            }
+            let renamed = after.name != before.name;
+            let moved = after.parent != before.parent;
+            if id == ALL_SPACES && (renamed || moved || after.paused != before.paused) {
+                return Err(SpaceError::Fixed("The baseline"));
+            }
+            if id == GENERAL && moved {
+                return Err(SpaceError::Fixed("General"));
+            }
+            tree.check(&after)?;
+            put(connection, Some(before), after, actor)
+        })
+    }
+
+    /// Deletes the space `id`, handing what it holds, its inner spaces and its
+    /// spend to `into`.
+    pub fn delete(&self, id: SpaceId, into: SpaceId, actor: &str) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let tree = tree(connection)?;
+            let space = tree.get(id).ok_or(SpaceError::NotFound(id))?.clone();
+            if id == ALL_SPACES || id == GENERAL {
+                return Err(SpaceError::Fixed("This space"));
+            }
+            if into == ALL_SPACES {
+                return Err(SpaceError::Baseline);
+            }
+            if tree.get(into).is_none() {
+                return Err(SpaceError::NotFound(into));
+            }
+            if tree.within(id).contains(&into) {
+                return Err(SpaceError::Cycle);
+            }
+            for child in tree.spaces().filter(|child| child.parent == Some(id)) {
+                let moved = Space {
+                    parent: Some(into),
+                    ..child.clone()
+                };
+                tree.check(&moved)?;
+                put(connection, Some(child.clone()), moved, actor)?;
+            }
+            let held: Vec<SpaceItem> = tree.items().filter(|item| item.space == id).collect();
+            for SpaceItem {
+                kind, item, access, ..
+            } in held
+            {
+                change_item(connection, kind, &item, id, actor, |rows| {
+                    rows.remove(&id);
+                    if access == Access::Home {
+                        rows.insert(into, Access::Home);
+                    }
+                })?;
+            }
+            let ids = params![id.to_string(), into.to_string()];
+            connection.execute("UPDATE sessions SET space_id = ?2 WHERE space_id = ?1", ids)?;
+            connection.execute(
+                "INSERT INTO space_spend (space, node, day, micros, tokens)
+                 SELECT ?2, node, day, micros, tokens FROM space_spend WHERE space = ?1
+                 ON CONFLICT(space, node, day) DO UPDATE SET
+                     micros = micros + excluded.micros, tokens = tokens + excluded.tokens",
+                ids,
+            )?;
+            connection.execute(
+                "DELETE FROM space_spend WHERE space = ?1",
+                params![id.to_string()],
+            )?;
+            connection.execute("DELETE FROM spaces WHERE id = ?1", params![id.to_string()])?;
+            record(
+                connection,
+                id,
+                actor,
+                &Change::Space {
+                    before: Some(Box::new(space)),
+                    after: None,
+                },
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Moves `item` to `space`. Whom it is shared with stays.
+    pub fn set_home(
+        &self,
+        kind: ItemKind,
+        item: &str,
+        space: SpaceId,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            check_holder(connection, space)?;
+            change_item(connection, kind, item, space, actor, |rows| {
+                rows.retain(|_, access| *access != Access::Home);
+                rows.insert(space, Access::Home);
+            })
+        })
+    }
+
+    /// Shares `item` with `space`, or stops sharing it when `access` is
+    /// `None`. The space it belongs to always keeps it.
+    pub fn share(
+        &self,
+        kind: ItemKind,
+        item: &str,
+        space: SpaceId,
+        access: Option<Access>,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            check_holder(connection, space)?;
+            if tree(connection)?.home(kind, item) == space {
+                return Ok(());
+            }
+            change_item(connection, kind, item, space, actor, |rows| {
+                match access.filter(|access| *access != Access::Home) {
+                    Some(access) => rows.insert(space, access),
+                    None => rows.remove(&space),
+                };
+            })
+        })
+    }
+
+    /// Forgets `item`, which no longer exists.
+    pub fn forget_item(&self, kind: ItemKind, item: &str, actor: &str) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let home = tree(connection)?.home(kind, item);
+            change_item(connection, kind, item, home, actor, BTreeMap::clear)
+        })
+    }
+
+    /// The space `session` belongs to, `None` while none was decided or the
+    /// session was never saved.
+    pub fn session_space(&self, session: SessionId) -> Result<Option<SpaceId>, SpaceError> {
+        Ok(session_space(self.connection, session)?)
+    }
+
+    /// Moves a saved session to `space`.
+    pub fn move_session(
+        &self,
+        session: SessionId,
+        space: SpaceId,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            check_holder(connection, space)?;
+            let before = session_space(connection, session)?;
+            if before == Some(space) {
+                return Ok(());
+            }
+            let moved = connection.execute(
+                "UPDATE sessions SET space_id = ?2 WHERE id = ?1",
+                params![session.as_bytes().as_slice(), space.to_string()],
+            )?;
+            if moved > 0 {
+                record(
+                    connection,
+                    space,
+                    actor,
+                    &Change::Session {
+                        session,
+                        before,
+                        after: space,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The newest `limit` changes of `space`, or of the whole tree.
+    pub fn history(
+        &self,
+        space: Option<SpaceId>,
+        limit: usize,
+    ) -> Result<Vec<Revision>, SpaceError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT revision, space, at_ms, actor, change FROM space_revisions
+             WHERE ?1 IS NULL OR space = ?1 ORDER BY revision DESC LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![
+            space.map(|space| space.to_string()),
+            to_i64(limit, REVISION_FIELD)?
+        ])?;
+        let mut revisions = Vec::new();
+        while let Some(row) = rows.next()? {
+            revisions.push(Revision {
+                revision: from_i64(row.get(0)?, REVISION_FIELD)?,
+                space: space_id(row, 1)?,
+                at_ms: from_i64(row.get(2)?, CREATED_FIELD)?,
+                actor: row.get(3)?,
+                change: json(row, 4, CHANGE_FIELD)?,
+            });
+        }
+        Ok(revisions)
+    }
+
+    /// What `spaces` spent together since the UTC day `from_day`, on every
+    /// machine that reported.
+    pub fn spend(
+        &self,
+        spaces: &BTreeSet<SpaceId>,
+        from_day: u64,
+    ) -> Result<SpaceSpend, SpaceError> {
+        let mut total = SpaceSpend::default();
+        let mut statement = self.connection.prepare_cached(
+            "SELECT coalesce(sum(micros), 0), coalesce(sum(tokens), 0) FROM space_spend
+             WHERE space = ?1 AND day >= ?2",
+        )?;
+        for space in spaces {
+            let (micros, tokens) = statement.query_row(
+                params![space.to_string(), to_i64(from_day, DAY_FIELD)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            total.micros = total.micros.saturating_add(from_i64(micros, MICROS_FIELD)?);
+            total.tokens = total.tokens.saturating_add(from_i64(tokens, TOKENS_FIELD)?);
+        }
+        Ok(total)
+    }
+
+    /// Adds what this machine spent in `space` just now.
+    pub fn charge(&self, space: SpaceId, spend: SpaceSpend) -> Result<(), SpaceError> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO space_spend (space, node, day, micros, tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(space, node, day) DO UPDATE SET
+                     micros = micros + excluded.micros, tokens = tokens + excluded.tokens",
+            )?
+            .execute(params![
+                space.to_string(),
+                THIS_NODE,
+                to_i64(day_of(now_millis()), DAY_FIELD)?,
+                to_i64(spend.micros, MICROS_FIELD)?,
+                to_i64(spend.tokens, TOKENS_FIELD)?,
+            ])?;
+        Ok(())
+    }
+
+    fn write<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> Result<T, SpaceError>,
+    ) -> Result<T, SpaceError> {
+        let transaction =
+            Transaction::new_unchecked(self.connection, TransactionBehavior::Immediate)?;
+        let value = work(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    }
+}
+
+fn revision(connection: &Connection) -> Result<u64, SessionError> {
+    let revision = connection
+        .prepare_cached("SELECT coalesce(max(revision), 0) FROM space_revisions")?
+        .query_row([], |row| row.get(0))?;
+    from_i64(revision, REVISION_FIELD)
+}
+
+fn tree(connection: &Connection) -> Result<SpaceTree, SessionError> {
+    let mut spaces = Vec::new();
+    let mut statement = connection.prepare_cached(SELECT_SPACES)?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        spaces.push(space_from_row(row)?);
+    }
+    let mut statement = connection.prepare_cached(SELECT_ITEMS)?;
+    let items = items_from(statement.query([])?)?;
+    Ok(TreeRecord {
+        revision: revision(connection)?,
+        spaces,
+        items,
+    }
+    .into())
+}
+
+fn put(
+    connection: &Connection,
+    before: Option<Space>,
+    mut after: Space,
+    actor: &str,
+) -> Result<Space, SpaceError> {
+    after.revision = revision(connection)? + 1;
+    let mode = after
+        .default_mode
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    connection.prepare_cached(UPSERT_SPACE)?.execute(params![
+        after.id.to_string(),
+        after.parent.map(|parent| parent.to_string()),
+        after.name,
+        serde_json::to_string(&after.limits)?,
+        mode,
+        after.paused,
+        to_i64(after.created_ms, CREATED_FIELD)?,
+        to_i64(after.revision, REVISION_FIELD)?,
+    ])?;
+    record(
+        connection,
+        after.id,
+        actor,
+        &Change::Space {
+            before: before.map(Box::new),
+            after: Some(Box::new(after.clone())),
+        },
+    )?;
+    Ok(after)
+}
+
+fn record(
+    connection: &Connection,
+    space: SpaceId,
+    actor: &str,
+    change: &Change,
+) -> Result<(), SpaceError> {
+    connection
+        .prepare_cached(
+            "INSERT INTO space_revisions (space, at_ms, actor, change) VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![
+            space.to_string(),
+            to_i64(now_millis(), CREATED_FIELD)?,
+            actor,
+            serde_json::to_string(change)?,
+        ])?;
+    Ok(())
+}
+
+/// Checks that things may live in `space`.
+fn check_holder(connection: &Connection, space: SpaceId) -> Result<(), SpaceError> {
+    if space == ALL_SPACES {
+        return Err(SpaceError::Baseline);
+    }
+    connection
+        .prepare_cached(SELECT_SPACE)?
+        .exists(params![space.to_string()])?
+        .then_some(())
+        .ok_or(SpaceError::NotFound(space))
+}
+
+/// Rewrites whom `item` belongs to and is shared with, recording the change
+/// under `space` when there is one.
+fn change_item(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    space: SpaceId,
+    actor: &str,
+    edit: impl FnOnce(&mut BTreeMap<SpaceId, Access>),
+) -> Result<(), SpaceError> {
+    let mut statement = connection.prepare_cached(SELECT_ITEM)?;
+    let before = items_from(statement.query(params![kind.as_str(), item])?)?;
+    let mut rows = before.iter().map(|row| (row.space, row.access)).collect();
+    edit(&mut rows);
+    let after: Vec<SpaceItem> = rows
+        .into_iter()
+        .map(|(space, access)| SpaceItem {
+            kind,
+            item: item.to_owned(),
+            space,
+            access,
+        })
+        .collect();
+    if before == after {
+        return Ok(());
+    }
+    connection.execute(
+        "DELETE FROM space_items WHERE kind = ?1 AND item = ?2",
+        params![kind.as_str(), item],
+    )?;
+    let mut insert = connection.prepare_cached(
+        "INSERT INTO space_items (kind, item, space, access) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for row in &after {
+        insert.execute(params![
+            kind.as_str(),
+            item,
+            row.space.to_string(),
+            row.access.as_str()
+        ])?;
+    }
+    record(
+        connection,
+        space,
+        actor,
+        &Change::Item {
+            kind,
+            item: item.to_owned(),
+            before,
+            after,
+        },
+    )
+}
+
+pub(crate) fn session_space(
+    connection: &Connection,
+    session: SessionId,
+) -> Result<Option<SpaceId>, SessionError> {
+    let space: Option<Option<String>> = connection
+        .prepare_cached("SELECT space_id FROM sessions WHERE id = ?1")?
+        .query_row(params![session.as_bytes().as_slice()], |row| row.get(0))
+        .optional()?;
+    space.flatten().map(|space| parse_space(&space)).transpose()
+}
+
+fn space_from_row(row: &Row<'_>) -> Result<Space, SessionError> {
+    Ok(Space {
+        id: space_id(row, 0)?,
+        parent: row
+            .get::<_, Option<String>>(1)?
+            .map(|parent| parse_space(&parent))
+            .transpose()?,
+        name: row.get(2)?,
+        limits: json(row, 3, LIMITS_FIELD)?,
+        default_mode: row
+            .get::<_, Option<String>>(4)?
+            .map(|mode| serde_json::from_str(&mode).map_err(|error| corrupt(MODE_FIELD, error)))
+            .transpose()?,
+        paused: row.get(5)?,
+        created_ms: from_i64(row.get(6)?, CREATED_FIELD)?,
+        revision: from_i64(row.get(7)?, REVISION_FIELD)?,
+    })
+}
+
+fn items_from(mut rows: rusqlite::Rows<'_>) -> Result<Vec<SpaceItem>, SessionError> {
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        items.push(SpaceItem {
+            kind: parse_column(row, 0, ITEM_KIND_FIELD)?,
+            item: row.get(1)?,
+            space: space_id(row, 2)?,
+            access: parse_column(row, 3, ITEM_ACCESS_FIELD)?,
+        });
+    }
+    Ok(items)
+}
+
+fn space_id(row: &Row<'_>, index: usize) -> Result<SpaceId, SessionError> {
+    parse_space(&row.get::<_, String>(index)?)
+}
+
+fn parse_space(text: &str) -> Result<SpaceId, SessionError> {
+    text.parse().map_err(|error| corrupt(ID_FIELD, error))
+}
+
+fn json<T: DeserializeOwned>(
+    row: &Row<'_>,
+    index: usize,
+    field: &'static str,
+) -> Result<T, SessionError> {
+    serde_json::from_str(&row.get::<_, String>(index)?).map_err(|error| corrupt(field, error))
+}
+
+fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
+    SessionError::CorruptDatabaseValue {
+        field,
+        reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+    use tempfile::{TempDir, tempdir};
+    use test_case::test_case;
+
+    use super::limits::ItemSet;
+    use super::*;
+    use crate::StateDir;
+    use crate::sessions::Session;
+
+    const ACTOR: &str = "test";
+    const COMPUTER: &str = "pc_one";
+
+    fn database() -> (TempDir, SessionDatabase) {
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        (directory, database)
+    }
+
+    fn space(database: &SessionDatabase, name: &str, parent: SpaceId) -> SpaceId {
+        database
+            .spaces()
+            .create(
+                NewSpace {
+                    name: name.into(),
+                    parent,
+                    limits: Limits::default(),
+                    default_mode: Some(PermissionMode::Yolo),
+                },
+                ACTOR,
+            )
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn a_fresh_tree_holds_only_general_under_the_baseline() {
+        let (_directory, database) = database();
+        let tree = database.spaces().tree().unwrap();
+        assert_eq!(tree, SpaceTree::default());
+        let chain: Vec<SpaceId> = tree
+            .chain(GENERAL)
+            .unwrap()
+            .iter()
+            .map(|space| space.id)
+            .collect();
+        assert_eq!(chain, [ALL_SPACES, GENERAL]);
+        assert!(!tree.is_used());
+        assert_eq!(tree.home(ItemKind::Computer, COMPUTER), GENERAL);
+    }
+
+    #[test]
+    fn a_tree_survives_being_sent() {
+        let (_directory, database) = database();
+        let outer = space(&database, "Caudra", ALL_SPACES);
+        database
+            .spaces()
+            .set_home(ItemKind::Computer, COMPUTER, outer, ACTOR)
+            .unwrap();
+        let tree = database.spaces().tree().unwrap();
+        let sent = serde_json::to_string(&tree).unwrap();
+        assert_eq!(serde_json::from_str::<SpaceTree>(&sent).unwrap(), tree);
+    }
+
+    #[test]
+    fn neither_an_inner_nor_an_outer_space_sees_the_others_things() {
+        let (_directory, database) = database();
+        let outer = space(&database, "Caudra", ALL_SPACES);
+        let inner = space(&database, "Release", outer);
+        let spaces = database.spaces();
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, outer, ACTOR)
+            .unwrap();
+        spaces
+            .set_home(ItemKind::Topic, "ship", inner, ACTOR)
+            .unwrap();
+        let tree = spaces.tree().unwrap();
+        assert_eq!(tree.access(inner, ItemKind::Computer, COMPUTER), None);
+        assert_eq!(tree.access(GENERAL, ItemKind::Computer, COMPUTER), None);
+        assert_eq!(tree.access(outer, ItemKind::Topic, "ship"), None);
+
+        spaces
+            .share(
+                ItemKind::Computer,
+                COMPUTER,
+                inner,
+                Some(Access::Use),
+                ACTOR,
+            )
+            .unwrap();
+        let shared = spaces.tree().unwrap();
+        assert_eq!(
+            shared.access(inner, ItemKind::Computer, COMPUTER),
+            Some(Access::Use)
+        );
+        assert_eq!(
+            shared.access(outer, ItemKind::Computer, COMPUTER),
+            Some(Access::Home)
+        );
+
+        spaces
+            .share(ItemKind::Computer, COMPUTER, inner, None, ACTOR)
+            .unwrap();
+        assert_eq!(
+            spaces
+                .tree()
+                .unwrap()
+                .access(inner, ItemKind::Computer, COMPUTER),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reader_with_an_old_revision_cannot_overwrite() {
+        let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
+        let spaces = database.spaces();
+        let read = spaces.tree().unwrap().get(id).unwrap().revision;
+        let limits = Limits {
+            tools: Some(ItemSet::Only(["read".to_owned()].into())),
+            ..Limits::default()
+        };
+        let edited = spaces
+            .update(id, Some(read), ACTOR, |space| space.limits = limits.clone())
+            .unwrap();
+        assert!(edited.revision > read);
+        assert_eq!(spaces.revision().unwrap(), edited.revision);
+        assert!(matches!(
+            spaces.update(id, Some(read), ACTOR, |space| space.paused = true),
+            Err(SpaceError::Conflict)
+        ));
+        assert_eq!(spaces.tree().unwrap().get(id).unwrap().limits, limits);
+    }
+
+    #[test]
+    fn another_spaces_change_does_not_block_an_edit() {
+        let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
+        let read = database.spaces().tree().unwrap().get(id).unwrap().revision;
+        space(&database, "Client", ALL_SPACES);
+        database
+            .spaces()
+            .update(id, Some(read), ACTOR, |space| space.paused = true)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_space_never_moves_into_itself() {
+        let (_directory, database) = database();
+        let outer = space(&database, "Caudra", ALL_SPACES);
+        let inner = space(&database, "Release", outer);
+        assert!(matches!(
+            database
+                .spaces()
+                .update(outer, None, ACTOR, |space| space.parent = Some(inner)),
+            Err(SpaceError::Cycle)
+        ));
+    }
+
+    #[test]
+    fn moving_a_subtree_counts_its_whole_depth() {
+        let (_directory, database) = database();
+        let mut deepest = ALL_SPACES;
+        for level in 1..MAX_DEPTH {
+            deepest = space(&database, &format!("Level {level}"), deepest);
+        }
+        let outer = space(&database, "Outer", ALL_SPACES);
+        space(&database, "Inner", outer);
+        assert!(matches!(
+            database
+                .spaces()
+                .update(outer, None, ACTOR, |space| space.parent = Some(deepest)),
+            Err(SpaceError::TooDeep)
+        ));
+        space(&database, "Last", deepest);
+    }
+
+    #[test_case(ALL_SPACES, |space| space.paused = true; "pausing_the_baseline")]
+    #[test_case(GENERAL, |space| space.parent = None; "orphaning_general")]
+    fn the_fixed_spaces_keep_their_place(id: SpaceId, edit: fn(&mut Space)) {
+        let (_directory, database) = database();
+        assert!(matches!(
+            database.spaces().update(id, None, ACTOR, edit),
+            Err(SpaceError::Fixed(_))
+        ));
+    }
+
+    #[test_case("" ; "empty")]
+    #[test_case(" Caudra" ; "padded")]
+    #[test_case("two\nlines" ; "multiline")]
+    fn an_unreadable_name_is_refused(name: &str) {
+        let (_directory, database) = database();
+        assert!(matches!(
+            database
+                .spaces()
+                .update(GENERAL, None, ACTOR, |space| space.name = name.into()),
+            Err(SpaceError::Name)
+        ));
+    }
+
+    #[test]
+    fn siblings_need_different_names() {
+        let (_directory, database) = database();
+        let outer = space(&database, "Caudra", ALL_SPACES);
+        space(&database, "caudra", outer);
+        assert!(matches!(
+            database.spaces().create(
+                NewSpace {
+                    name: "CAUDRA".into(),
+                    parent: ALL_SPACES,
+                    limits: Limits::default(),
+                    default_mode: None,
+                },
+                ACTOR,
+            ),
+            Err(SpaceError::NameTaken(_))
+        ));
+    }
+
+    #[test]
+    fn a_save_never_writes_over_the_space_a_session_was_moved_to() {
+        let (_directory, mut database) = database();
+        let first = space(&database, "Caudra", ALL_SPACES);
+        let moved = space(&database, "Client", ALL_SPACES);
+        let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
+        let id = session.id;
+        let saved = database.save(&session, None).unwrap();
+        assert_eq!(database.spaces().session_space(id).unwrap(), None);
+
+        session.set_space(Some(first));
+        let saved = database.save(&session, Some(&saved)).unwrap();
+        assert_eq!(database.spaces().session_space(id).unwrap(), Some(first));
+
+        database.spaces().move_session(id, moved, ACTOR).unwrap();
+        session.set_title("Renamed".into());
+        database.save(&session, Some(&saved)).unwrap();
+        assert_eq!(database.spaces().session_space(id).unwrap(), Some(moved));
+        let loaded: Session<Value, Value, Value> = database.load(id).unwrap();
+        assert_eq!(loaded.space(), Some(moved));
+    }
+
+    #[test]
+    fn deleting_a_space_hands_over_everything_it_held() {
+        let (_directory, database) = database();
+        let doomed = space(&database, "Caudra", ALL_SPACES);
+        let inner = space(&database, "Release", doomed);
+        let heir = space(&database, "Client", ALL_SPACES);
+        let spaces = database.spaces();
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, doomed, ACTOR)
+            .unwrap();
+        spaces
+            .share(
+                ItemKind::Computer,
+                COMPUTER,
+                heir,
+                Some(Access::Read),
+                ACTOR,
+            )
+            .unwrap();
+        let spend = SpaceSpend {
+            micros: 5,
+            tokens: 7,
+        };
+        for space in [doomed, heir] {
+            spaces.charge(space, spend).unwrap();
+        }
+
+        spaces.delete(doomed, heir, ACTOR).unwrap();
+
+        let tree = spaces.tree().unwrap();
+        assert!(tree.get(doomed).is_none());
+        assert_eq!(tree.get(inner).unwrap().parent, Some(heir));
+        assert_eq!(tree.home(ItemKind::Computer, COMPUTER), heir);
+        assert_eq!(
+            spaces.spend(&tree.within(heir), 0).unwrap(),
+            SpaceSpend {
+                micros: 10,
+                tokens: 14
+            }
+        );
+    }
+
+    #[test]
+    fn a_space_cannot_hand_over_to_one_inside_it() {
+        let (_directory, database) = database();
+        let doomed = space(&database, "Caudra", ALL_SPACES);
+        let inner = space(&database, "Release", doomed);
+        assert!(matches!(
+            database.spaces().delete(doomed, inner, ACTOR),
+            Err(SpaceError::Cycle)
+        ));
+    }
+
+    #[test]
+    fn history_tells_who_changed_what() {
+        let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
+        database
+            .spaces()
+            .update(id, None, "phone", |space| space.paused = true)
+            .unwrap();
+        let history = database.spaces().history(Some(id), 1).unwrap();
+        assert_eq!(history[0].actor, "phone");
+        let Change::Space {
+            before: Some(before),
+            after: Some(after),
+        } = &history[0].change
+        else {
+            panic!("an edit keeps both sides");
+        };
+        assert!(!before.paused && after.paused);
+    }
+}
