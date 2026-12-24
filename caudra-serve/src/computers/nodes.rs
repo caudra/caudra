@@ -246,7 +246,7 @@ pub(crate) fn verify_cache(digest: [u8; 32]) -> Result<NodeArchive, ComputerRefu
     let pin = GuestTarget::native()
         .and_then(|target| BuildPin::for_local_hub(target, digest))
         .map_err(|_| missing())?;
-    pin.cached(&home::resolve()?).map_err(|_| missing())
+    pin.cached(&home::directory()?).map_err(|_| missing())
 }
 
 fn local(

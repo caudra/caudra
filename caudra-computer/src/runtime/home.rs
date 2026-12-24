@@ -58,18 +58,23 @@ pub enum HomeError {
     TooLong { path: PathBuf, length: usize },
 }
 
-/// Creates `<data dir>/msb` and returns its canonical path, refusing one too long for the
+/// The [`directory`], refusing a host that cannot run computers and a path too long for the
 /// sockets microsandbox derives from it.
 pub fn resolve() -> Result<PathBuf, HomeError> {
     #[cfg(target_os = "macos")]
     HOST.map_err(HomeError::Host)?;
+    check_length(directory()?)
+}
+
+/// Creates `<data dir>/msb` and returns its canonical path, for reading files kept there on a
+/// host that may not run computers.
+pub fn directory() -> Result<PathBuf, HomeError> {
     let path = caudra_storage::paths::data_dir()
         .map_err(HomeError::DataDir)?
         .join(HOME_DIR);
-    let path = caudra_storage::paths::ensure_private_dir(&path)
+    caudra_storage::paths::ensure_private_dir(&path)
         .and_then(|path| path.canonicalize())
-        .map_err(|source| HomeError::Create { path, source })?;
-    check_length(path)
+        .map_err(|source| HomeError::Create { path, source })
 }
 
 #[cfg(target_os = "macos")]
