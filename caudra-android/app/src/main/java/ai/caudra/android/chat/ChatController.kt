@@ -328,10 +328,12 @@ internal class ChatController(
         }
     }
 
-    /** Takes the prompt [entry] and everything after it out of the conversation, and hands it back to edit. */
-    fun editPrompt(entry: Entry, returned: (Draft) -> Unit) {
+    /** Takes the prompt [entry] and everything after it out of the conversation, and hands it back to edit in place of
+     * [draft]. Its text is handed back at once, as the answer that carries all of it can get lost. */
+    fun editPrompt(entry: Entry, draft: Draft, returned: (Draft) -> Unit) {
         val at = offered(entry, RowChange.Edit) ?: return
-        rewrite(SESSION_REWIND, JSONObject().put("messageId", at.getString("messageId"))) { answer ->
+        if (entry is Message) returned(Draft(entry.sent?.text ?: entry.text))
+        rewrite(SESSION_REWIND, JSONObject().put("messageId", at.getString("messageId")), { returned(draft) }) { answer ->
             returned(restoredDraft(answer.optJSONArray("prompt")))
         }
     }
@@ -369,6 +371,8 @@ internal class ChatController(
         rewrite(SESSION_FORK, params) { answer ->
             val offer = answer.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("fork")
             val draft = offer?.optJSONArray("draft")?.let { restoredDraft(it) }
+            val sent = (entry as? Message)?.sent?.files.orEmpty().count { it.kind == FileKind.Pdf }
+            if (draft != null && draft.files.count { it.mime == PDF_TYPE } < sent) warn(ATTACHMENTS_LOST)
             opened(Fork(answer.getString("sessionId"), draft, listOfNotNull(offer?.text("warning"), state.value.notice).joinToString("\n").ifEmpty { null }))
         }
     }
@@ -378,8 +382,8 @@ internal class ChatController(
         rewrite(SESSION_REVERT, JSONObject().put("at", at).put("mode", mode.wire)) { say(it, said) }
     }
 
-    fun undoRevert(entry: Entry, said: (String) -> Unit) {
-        if (RowChange.Undo in state.value.rowChanges(entry)) rewrite(SESSION_UNREVERT, JSONObject()) { answer ->
+    fun undoRevert(said: (String) -> Unit) {
+        if (state.value.canUndoRevert) rewrite(SESSION_UNREVERT, JSONObject()) { answer ->
             say(answer) { said(UNDONE) }
         }
     }
@@ -400,7 +404,7 @@ internal class ChatController(
     }
 
     /** Asks for one change of the saved conversation. A reload it calls for waits for its answer, which the old connection carries. */
-    private fun rewrite(method: String, params: JSONObject, done: suspend (JSONObject) -> Unit) {
+    private fun rewrite(method: String, params: JSONObject, refused: () -> Unit = {}, done: suspend (JSONObject) -> Unit) {
         val connection = current ?: return
         connection.rewriting = true
         mutableState.update { it.copy(sending = true, notice = null) }
@@ -411,6 +415,7 @@ internal class ChatController(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                if (failure is RpcError) refused()
                 if (connection === current) warn(reason(failure))
             } finally {
                 connection.rewriting = false
@@ -893,11 +898,12 @@ internal class ChatController(
             if (id == null && START_MODEL_FEATURE in features) models = ModelCatalog.parse(init.optJSONObject("_meta")?.optJSONObject("caudra"))
             val attachments = AttachmentSupport.parse(capabilities?.optJSONObject("promptCapabilities"), "prompt/pdf" in features)
             val loaded = if (id != null && cwd != null) {
-                transcript.clear()
+                transcript.reload()
                 if (opened.childSessions) children.attach(ChildRpc(opened.peer::request), id)
                 opened.peer.request(SESSION_LOAD, loadParams(id, cwd))
             } else null
             if (current === opened) {
+                if (loaded != null) transcript.reloaded()
                 val entries = transcript.snapshot()
                 complete = loaded == null || !History.partial(loaded)
                 val progress = transcript.progress(complete)
@@ -1234,7 +1240,7 @@ internal class ChatController(
             }
             SESSION_DELIVERY -> if (ours(params)) {
                 val tone = if (params.text("kind") == STOP_FAILED) NoticeTone.Error else NoticeTone.Info
-                transcript.notice("delivery:${newId()}", params.text("message").orEmpty(), tone)
+                transcript.notice("$DELIVERY_NOTICE${newId()}", params.text("message").orEmpty(), tone)
             }
             SESSION_REWOUND -> if (ours(params)) {
                 if (!transcript.rewound(params.getString("messageId")) && state.value.phase == Phase.Ready) reconnect()

@@ -15,8 +15,10 @@ private const val PLAN = "plan"
 private const val TODO_LIST = "TodoList"
 private const val BATCH = "Batch"
 private const val SUCCESS = "Success"
-private const val CANCELLED = "cancelled"
+internal const val CANCELLED = "cancelled"
 private const val STOPPED = "Stopped."
+private const val TURN_NOTICE = "turn:"
+internal const val DELIVERY_NOTICE = "delivery:"
 private val ANSWERS = setOf(AGENT_CHUNK, THOUGHT_CHUNK, TOOL_CALL)
 internal const val TOOL_KEY_PREFIX = "tool:"
 private const val DEFAULT_TOOL_TITLE = "Tool call"
@@ -217,6 +219,8 @@ private fun batchList(batch: JSONObject?): TodoProgress? {
     return null
 }
 
+private class Ending(val keys: Set<String>, val prompt: String?, val notices: List<Entry>)
+
 internal class Transcript(private val page: String = "", private val stored: Boolean = true, private val now: () -> Long = ::monotonicMs) {
     private val entries = ArrayList<Entry>()
     private val positions = HashMap<String, Int>()
@@ -229,6 +233,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
     private var latest: String? = null
     private var plan: TodoProgress? = null
     private var compacting: String? = null
+    private var ending: Ending? = null
 
     var title: String? = null
         private set
@@ -267,6 +272,25 @@ internal class Transcript(private val page: String = "", private val stored: Boo
         title = null
         changed = true
     }
+
+    /** Clears the page for its server to replay, holding on to what only this page heard at its end. */
+    fun reload() {
+        if (ending == null) {
+            val told = entries.takeLastWhile { it is Notices }.filter { it.key.startsWith(TURN_NOTICE) || it.key.startsWith(DELIVERY_NOTICE) }
+            ending = Ending(positions.keys.toSet(), lastPrompt(), told)
+        }
+        clear()
+    }
+
+    /** Puts back what [reload] held, unless the conversation moved on or lost its end since. */
+    fun reloaded() {
+        val held = ending ?: return
+        ending = null
+        if ((lastPrompt() ?: held.prompt) != held.prompt || entries.lastOrNull { it !is Notices }?.key !in held.keys) return
+        held.notices.filterNot { it.key in positions }.forEach(::put)
+    }
+
+    private fun lastPrompt() = entries.lastOrNull { it is Message && it.role == Role.User }?.key
 
     fun prepend(earlier: Transcript) {
         val prefix = earlier.entries.filterNot { positions.containsKey(it.key) }
@@ -332,7 +356,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
     fun turnEnded(promptId: String?, stopReason: String?, error: String?) {
         compacting?.let { open -> remove { it.key == open } }
         compacting = null
-        val key = "turn:${promptId ?: "$page${minted++}"}"
+        val key = "$TURN_NOTICE${promptId ?: "$page${minted++}"}"
         if (error != null) notice(key, error, NoticeTone.Error)
         else if (stopReason == CANCELLED) notice(key, STOPPED)
     }

@@ -25,7 +25,7 @@ class RowChangesTest {
         assertEquals(mapOf("messageId" to id, "role" to "user"), fields(prompt))
         assertEquals(mapOf("messageId" to id, "role" to "thought", "part" to 2), fields(Message("thought:$id:thought:2", Role.Thought, "Hm")))
         assertEquals(mapOf("toolCallId" to "call:1"), fields(call(ToolStatus.Failed)))
-        for (entry in listOf(call(ToolStatus.Running), Message("thought:$id", Role.Thought, "Hm"), Message("agent:$id:thought:1", Role.Agent, "Hm"),
+        for (entry in listOf(call(ToolStatus.Running), call(ToolStatus.Failed).copy(outcome = CANCELLED), Message("thought:$id", Role.Thought, "Hm"), Message("agent:$id:thought:1", Role.Agent, "Hm"),
             Message("agent#1", Role.Agent, "Hm"), Message("user:elsewhere", Role.User, "Hm"), Compaction("compaction:1"), Notices("notice:$id", emptyList()))) {
             assertNull(entry.key, entry.anchor())
         }
@@ -60,6 +60,9 @@ class RowChangesTest {
         assertTrue(complete)
         assertEquals("Compare\n@src/main.rs\nwith this", draft.text)
         assertEquals(listOf("my notes.txt" to "one", "b.txt" to "two", "Image" to image, "plan.pdf" to pdf.data), draft.files.map { it.name to it.data })
+        val (text, file) = promptDraft(JSONArray().put(JSONObject().put("type", "text").put("text", "Read\n--- attachment:z/notes.txt ---\nabove"))
+            .put(JSONObject("""{"type":"resource_link","name":"my notes.md","uri":"file:///my%20notes.md"}""")).put(JSONObject("""{"type":"text","text":"below"}"""))).first
+        assertEquals("Read" to "above\n@\"my notes.md\"\nbelow", text to file.single().data)
         val (kept, whole) = promptDraft(JSONArray().put(JSONObject("""{"type":"text","text":"Look"}""")).put(JSONObject("""{"type":"image","data":"%%"}""")))
         assertEquals(Draft("Look"), kept)
         assertFalse(whole)

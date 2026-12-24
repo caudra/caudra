@@ -42,10 +42,10 @@ internal class SideForm private constructor(val ask: QuestionAsk, private val co
             val picks = answer.strings("pick").filter { label -> question.choices.any { it.label == label } }
             val draft = when {
                 question.typed -> QuestionDraft(emptyList(), words ?: continue)
+                picks.isEmpty() && words == null -> continue
                 question.multiple -> QuestionDraft((before.picked + picks).distinct(), words ?: before.typed)
                 picks.isNotEmpty() -> QuestionDraft(listOf(picks.first()), "")
-                words != null -> QuestionDraft(emptyList(), words)
-                else -> continue
+                else -> QuestionDraft(emptyList(), words.orEmpty())
             }
             if (question.labels(draft) == null) continue
             next[index] = draft

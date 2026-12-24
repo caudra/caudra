@@ -55,6 +55,7 @@ class TranscriptTest {
         val rows = transcript.snapshot().map { it as Notices }
         assertEquals(listOf(2, 1, 1), rows.map { it.items.size })
         assertEquals("Long running shell" to "It runs since 10 minutes.", noticeParts(rows[0].items[0].text))
+        assertEquals("Background work" to "1 running", noticeParts("Background work\n<system-reminder>\n# Background work\n\n1 running\n</system-reminder>"))
         assertEquals(SystemNotice("Goal met", NoticeTone.Success), rows[2].items.single())
         assertEquals(rows[0].key, findInConversation(rows, "files changed", null)?.key)
     }

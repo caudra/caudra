@@ -67,7 +67,7 @@ private val Entry.prompt get() = this is Message && role == Role.User
 /** Where the server finds this row again, or null where nothing can start from it. */
 internal fun Entry.anchor(): JSONObject? {
     if (this is ToolCall) {
-        val settled = status == ToolStatus.Done || status == ToolStatus.Failed
+        val settled = status == ToolStatus.Done || status == ToolStatus.Failed && outcome != CANCELLED
         return if (settled) JSONObject().put("toolCallId", key.removePrefix(TOOL_KEY_PREFIX)) else null
     }
     val (role, id, part) = messageKey.matchEntire(key)?.destructured ?: return null
@@ -75,11 +75,15 @@ internal fun Entry.anchor(): JSONObject? {
     return JSONObject().put("messageId", id).put("role", role).apply { if (part.isNotEmpty()) put("part", part.toInt()) }
 }
 
+private val ChatState.changeable get() = sessionId != null && phase == Phase.Ready && !sending
+internal val ChatState.canUndoRevert get() =
+    changeable && canSend && inFlight == null && pendingRevert && REVERT_AT_FEATURE in features && UNREVERT_FEATURE in features
+
 internal fun ChatState.rowChanges(entry: Entry): List<RowChange> = buildList {
-    if (sessionId == null || phase != Phase.Ready || sending) return@buildList
+    if (!changeable) return@buildList
     val ready = canSend && inFlight == null
     val anywhere = REVERT_AT_FEATURE in features
-    if (ready && pendingRevert && anywhere && UNREVERT_FEATURE in features) add(RowChange.Undo)
+    if (canUndoRevert) add(RowChange.Undo)
     if (entry.anchor() == null) return@buildList
     if (ready && entry.prompt) {
         if (REWIND_FEATURE in features) add(RowChange.Edit)
@@ -103,7 +107,6 @@ internal fun restored(status: String?): Pair<String, Boolean> = when (status) {
 
 /** The prompt the server gave back as a draft, and whether all its attachments came with it. */
 internal fun promptDraft(blocks: JSONArray): Pair<Draft, Boolean> {
-    val lines = mutableListOf<String>()
     val files = mutableListOf<Attachment>()
     var complete = true
     fun attach(name: String?, bytes: () -> ByteArray) {
@@ -115,23 +118,24 @@ internal fun promptDraft(blocks: JSONArray): Pair<Draft, Boolean> {
             complete = false
         }
     }
-    for (index in 0 until blocks.length()) {
-        val block = blocks.optJSONObject(index) ?: continue
-        when (block.text("type")) {
-            "text" -> {
-                val (own, attached) = attachedTexts(block.text("text").orEmpty())
-                if (own.isNotEmpty()) lines += own
-                attached.forEach { (name, text) -> attach(name) { text.encodeToByteArray() } }
-            }
-            "resource_link" -> lines += "@${blockText(block)}"
-            "image" -> attach(null) { Base64.decode(block.text("data").orEmpty()) }
-            "resource" -> {
-                val resource = block.optJSONObject("resource") ?: continue
-                attach(attachmentName(resource)) { resource.text("text")?.encodeToByteArray() ?: Base64.decode(resource.text("blob").orEmpty()) }
-            }
+    val parts = List(blocks.length()) { blocks.optJSONObject(it) }.filterNotNull()
+    val body = parts.mapNotNull { part ->
+        when (part.text("type")) {
+            "text" -> blockText(part)
+            "resource_link" -> fileSuggestion(blockText(part)).insert
+            else -> null
         }
     }
-    return Draft(lines.joinToString("\n"), files) to complete
+    val (own, attached) = attachedTexts(body.joinToString("\n"))
+    attached.forEach { (name, text) -> attach(name) { text.encodeToByteArray() } }
+    for (part in parts) when (part.text("type")) {
+        "image" -> attach(null) { Base64.decode(part.text("data").orEmpty()) }
+        "resource" -> {
+            val resource = part.optJSONObject("resource") ?: continue
+            attach(attachmentName(resource)) { resource.text("text")?.encodeToByteArray() ?: Base64.decode(resource.text("blob").orEmpty()) }
+        }
+    }
+    return Draft(own, files) to complete
 }
 
 @Composable

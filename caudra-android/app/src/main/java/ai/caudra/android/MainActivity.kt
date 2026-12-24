@@ -376,7 +376,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                     }
                 }
             }) { files = null; projectRefresh++ }
-            else key(chatState) {
+            else key(selected, destinationKey, draftGeneration) {
                 ChatScreen(model.client, server, conversation.session, if (state.offline) emptyList() else sessions.orEmpty(),
                     model.drafts(server), outbox, { selected = null; model.refresh() }, model::opened, ::open, ::openFork, destinationKey, state.last, ::openBoard, model.push,
                     presented = if (state.link != null || !state.live) null else ({ model.presented(server, it) }))
@@ -569,7 +569,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                 conversation?.let { chat ->
                     Box(Modifier.weight(1f)) {
                         NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
-                            key(chatState) {
+                            key(selected, destinationKey, draftGeneration) {
                                 chatState.SaveableStateProvider("conversation") {
                                     ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
                                         model.drafts(server), outbox, close, model::opened, ::open, ::openFork, destinationKey, state.last, ::openBoard, model.push,

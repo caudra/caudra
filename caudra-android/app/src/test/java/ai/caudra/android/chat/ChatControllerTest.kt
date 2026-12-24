@@ -229,8 +229,8 @@ class ChatControllerTest {
     @Test fun editingAPromptTakesItOutAndHandsItBack() = runTest {
         val chat = changeable()
         val drafts = mutableListOf<Draft>()
-        chat.editPrompt(chat.state.value.entries[2], drafts::add)
-        chat.editPrompt(chat.state.value.entries[0], drafts::add)
+        chat.editPrompt(chat.state.value.entries[2], Draft("Mine"), drafts::add)
+        chat.editPrompt(chat.state.value.entries[0], Draft("Mine"), drafts::add)
         runCurrent()
         assertTrue(chat.state.value.sending)
         assertEquals(messages[2], params(SESSION_REWIND).getString("messageId"))
@@ -238,12 +238,49 @@ class ChatControllerTest {
         server.answer(server.sentFor(SESSION_REWIND).single(), JSONObject("""{"prompt":[{"type":"text","text":"Second"}]}"""))
         runCurrent()
         assertEquals(listOf("First", "Reply"), chat.texts())
-        assertEquals(listOf(Draft("Second")), drafts)
+        assertEquals(listOf(Draft("Second"), Draft("Second")), drafts)
         assertFalse(chat.state.value.sending)
         assertEquals(1, server.sockets.size)
         told(SESSION_REWOUND, """{"messageId":"${MessageIds.next()}"}""")
         runCurrent()
         assertEquals(2, server.sockets.size)
+        chat.close()
+    }
+
+    @Test fun anEditTheServerRefusesReturnsTheDraftAndOneItNeverAnswersKeepsThePrompt() = runTest {
+        val chat = changeable()
+        var draft = Draft("Mine")
+        fun edit() = chat.editPrompt(chat.state.value.entries[2], draft) { draft = it }
+        edit()
+        runCurrent()
+        server.push(JSONObject().put("id", server.sentFor(SESSION_REWIND).single().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        runCurrent()
+        assertEquals(Draft("Mine"), draft)
+        assertEquals(REFUSED, chat.state.value.notice)
+        edit()
+        runCurrent()
+        chat.pause()
+        runCurrent()
+        assertEquals(Draft("Second"), draft)
+        chat.close()
+    }
+
+    @Test fun howATurnEndedOutlivesAReconnectUntilTheConversationMovesOn() = runTest {
+        val chat = changeable()
+        told(TURN_ENDED, """{"promptId":"p","error":"Overloaded"}""")
+        runCurrent()
+        fun notices() = chat.state.value.entries.filterIsInstance<Notices>().map { it.text }
+        repeat(2) {
+            chat.pause()
+            chat.resume()
+            runCurrent()
+            assertEquals(listOf("Overloaded"), notices())
+        }
+        chat.pause()
+        server.replay = server.replay.dropLast(2)
+        chat.resume()
+        runCurrent()
+        assertTrue(notices().isEmpty())
         chat.close()
     }
 
@@ -264,7 +301,7 @@ class ChatControllerTest {
         assertEquals(Phase.Ready, chat.state.value.phase)
         told(REVERT_PENDING, """{"pending":true}""")
         runCurrent()
-        chat.undoRevert(chat.state.value.entries[1], said::add)
+        chat.undoRevert(said::add)
         runCurrent()
         server.answer(server.sentFor(SESSION_UNREVERT).single(), JSONObject("""{"status":"unchanged"}"""))
         runCurrent()
@@ -380,7 +417,7 @@ class ChatControllerTest {
         assertFalse(context.contains("draft"))
         assertFalse(chat.side.canSummarize)
         assertTrue(chat.askSide(SideQuestion("", SideAction.Suggest, form)))
-        val params = finishSide(2, """[{"question":1,"pick":["eu"],"why":"The deploy\n already runs there."},{"question":2,"pick":["B","C"]},
+        val params = finishSide(2, """[{"question":1,"pick":["eu"],"why":"The deploy\n already runs there."},{"question":2,"pick":["B","C"]},{"question":2,"pick":["C"],"why":"Nothing fits."},
             {"question":3,"custom":"Example","why":"Ships today."},{"question":4,"custom":"4","why":"Over the limit."},{"question":7,"custom":"extra"}]""")
         assertTrue(params.getBoolean("suggest"))
         assertEquals("", params.getString("question"))

@@ -76,10 +76,15 @@ internal fun List<Entry>.stacked(): List<Entry> {
 
 private fun readable(text: String): String = text.lineSequence().filterNot { framing.matches(it.trim()) }.joinToString("\n").trim()
 
+/** The first line of a notice, and the rest without the heading that says the same again. */
 internal fun noticeParts(text: String): Pair<String, String> {
     val shown = readable(text)
-    return shown.substringBefore('\n').replace(headingMarks, "").trim() to shown.substringAfter('\n', "").trim()
+    val title = heading(shown)
+    val body = shown.substringAfter('\n', "").trim()
+    return title to if (heading(body) == title) body.substringAfter('\n', "").trim() else body
 }
+
+private fun heading(text: String) = text.substringBefore('\n').replace(headingMarks, "").trim()
 
 @Composable
 internal fun NoticeRow(entry: Notices, modifier: Modifier = Modifier) {
@@ -88,7 +93,9 @@ internal fun NoticeRow(entry: Notices, modifier: Modifier = Modifier) {
     var open by rememberSaveable { mutableStateOf(false) }
     val shown = open || LocalFindHighlight.current != null
     Column(modifier.fillMaxWidth()) {
-        NoticeLine(Icons.Rounded.Layers, MaterialTheme.colorScheme.onSurfaceVariant, "${entry.items.size} notices", shown) { open = !shown }
+        val count = "${entry.items.size} notices"
+        val titles = remember(entry) { entry.items.joinToString { noticeParts(it.text).first } }
+        NoticeLine(Icons.Rounded.Layers, MaterialTheme.colorScheme.onSurfaceVariant, if (shown) count else "$count · $titles", shown) { open = !shown }
         if (shown) Column(Modifier.padding(start = 12.dp)) { entry.items.forEach { SingleNotice(it) } }
     }
 }
@@ -135,7 +142,7 @@ private fun NoticeLine(icon: ImageVector, tint: Color, title: String, open: Bool
         Icon(icon, null, Modifier.size(18.dp), tint = tint)
         val found = highlighted(AnnotatedString(title))
         Text(found?.text ?: AnnotatedString(title), Modifier.weight(1f, fill = false).then(found?.modifier ?: Modifier), style = MaterialTheme.typography.labelLarge,
-            color = colors.onSurfaceVariant, maxLines = if (open == true) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis, onTextLayout = found?.measure ?: {})
+            color = colors.onSurfaceVariant, maxLines = if (open == false) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis, onTextLayout = found?.measure ?: {})
         if (open != null) Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
     }
 }

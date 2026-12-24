@@ -67,7 +67,7 @@ class ConversationTest {
         ui.setContent { CaudraTheme { Column { entries.forEach { EntryRow(it, { error("No output") }, true, {}, {}) } } } }
         ui.onNodeWithText("The provider is overloaded").assertIsDisplayed()
         ui.onNodeWithText("Long-running shell").assertDoesNotExist()
-        ui.onNodeWithText("2 notices").performClick()
+        ui.onNodeWithText("2 notices · Long-running shell, Memory updated").performClick()
         ui.onNodeWithText("Memory updated").assertIsDisplayed()
         ui.onNodeWithText("Long-running shell").performClick()
         ui.onNodeWithText("The build has run for ten minutes.").assertIsDisplayed()

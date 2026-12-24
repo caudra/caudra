@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.ActionLabel
 import ai.caudra.android.Filter
 import ai.caudra.android.SessionSwitcher
 import ai.caudra.android.StepLine
@@ -419,14 +420,14 @@ internal fun Chat(
                     RowChange.Edit, RowChange.Revert -> changing = entry to change
                     RowChange.Retry -> controller.retryPrompt(entry)
                     RowChange.ForkBefore, RowChange.Fork -> controller.fork(entry, onFork)
-                    RowChange.Undo -> controller.undoRevert(entry, ::said)
+                    RowChange.Undo -> controller.undoRevert(::said)
                 }
             }
             val changes = remember(controller) { RowChanges({ shown.rowChanges(it) }) { entry, change -> choose(entry, change) } }
             changing?.let { (entry, change) ->
                 val enabled = change in state.rowChanges(entry)
                 val close = { changing = null }
-                if (change == RowChange.Edit) EditPromptDialog(enabled, { controller.editPrompt(entry, onDraft) }, close)
+                if (change == RowChange.Edit) EditPromptDialog(enabled, { controller.editPrompt(entry, draft, onDraft) }, close)
                 else RevertDialog(entry, UNREVERT_FEATURE in state.features, enabled, { controller.revert(entry, it, ::said) }, close)
             }
             val subtitle = if (session?.status == "failed" && !state.running) "Turn failed" else project ?: state.place?.context
@@ -488,6 +489,9 @@ internal fun Chat(
                 if (state.held.isNotEmpty()) PendingMessages(state, controller)
                 if (!searching) FlowRow {
                     state.owner?.let { PromptQueue(it, state.controls?.option(MODE_OPTION)?.current, controller) }
+                    if (state.canUndoRevert && state.entries.none { it.anchor() != null }) TextButton({ controller.undoRevert(::said) }) {
+                        ActionLabel(RowChange.Undo.icon, RowChange.Undo.label)
+                    }
                     if (notes.isNotEmpty()) TextButton({ passages = emptyList() }, enabled = !state.sending) {
                         Text(noteCount(notes.size))
                     }
