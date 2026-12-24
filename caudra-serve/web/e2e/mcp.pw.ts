@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page, type Request } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { once } from "node:events"
 import { readFile, rm } from "node:fs/promises"
@@ -60,15 +60,20 @@ async function openNodeMcp(page: Page) {
 interface Answer { method: string; path: string; body: string }
 
 /** Keeps every JSON answer from `/api` from now on, to check no secret came back. A body that cannot be read fails
- * the test rather than passing unexamined. */
+ * the test rather than passing unexamined. It reads each once the request finished: reading one that a navigation cut
+ * off never settles. */
 function answers(page: Page): () => Promise<Answer[]> {
-  const kept: Promise<Answer>[] = []
-  page.on("response", (response) => {
-    const path = new URL(response.url()).pathname
-    const json = response.headers()["content-type"]?.startsWith("application/json") ?? false
-    if (json && path.startsWith("/api/")) kept.push(response.text().then((body) => ({ method: response.request().method(), path, body })))
+  const kept: Promise<Answer[]>[] = []
+  const answer = async (request: Request, path: string): Promise<Answer[]> => {
+    const response = await request.response()
+    const json = response?.headers()["content-type"]?.startsWith("application/json") ?? false
+    return json ? [{ method: request.method(), path, body: await response!.text() }] : []
+  }
+  page.on("requestfinished", (request) => {
+    const path = new URL(request.url()).pathname
+    if (path.startsWith("/api/")) kept.push(answer(request, path))
   })
-  return () => Promise.all(kept)
+  return async () => (await Promise.all(kept)).flat()
 }
 
 /** Checks `answers` held the ones the test is about, so a check of them examined something. */
