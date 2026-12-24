@@ -127,6 +127,7 @@ function ContextMenuSubTrigger({
   )
 }
 
+/** A closed submenu fades out, as one that goes at once can close under the pointer that opened it. */
 function ContextMenuSubContent({
   className,
   ...props
@@ -135,7 +136,7 @@ function ContextMenuSubContent({
     <ContextMenuPrimitive.SubContent
       data-slot="context-menu-sub-content"
       onContextMenu={noBrowserMenu}
-      className={cn("z-50 min-w-32 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg duration-100 data-open:animate-in data-open:fade-in-0", className )}
+      className={cn("z-50 min-w-32 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg duration-100 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0", className )}
       {...props}
     />
   )
