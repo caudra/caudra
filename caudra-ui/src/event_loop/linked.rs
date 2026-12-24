@@ -597,20 +597,22 @@ impl SpawnCtx {
             .canonicalize()
             .map_err(|error| NewSessionError::Failed(error.to_string()))?;
         let spec = new.model.spec();
+        let mut session = StoredSession::new(&spec, &cwd.to_string_lossy());
+        session.id = new.session.id();
+        let space = enter_space(&self.storage, &mut session).map_err(NewSessionError::Failed)?;
         let default = self.model_slot.load_full();
         let model = if spec == default.model.spec() {
             default
         } else {
-            let (model, provider) = self.resolve_model(&spec).map_err(NewSessionError::Failed)?;
+            let (model, provider) = self
+                .resolve_model(&spec, &self.model_policy.within(&space))
+                .map_err(NewSessionError::Failed)?;
             Arc::new(ModelSlot {
                 model,
                 provider,
                 home: None,
             })
         };
-        let mut session = StoredSession::new(&spec, &cwd.to_string_lossy());
-        session.id = new.session.id();
-        let space = enter_space(&self.storage, &mut session).map_err(NewSessionError::Failed)?;
         session.meta.permission_mode = Some(new.permission_mode(self.starting_mode(&space)));
         session.meta.mode = new.mode;
         let lease = SessionLease::acquire(&self.storage, session.id)

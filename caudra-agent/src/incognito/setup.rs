@@ -153,11 +153,12 @@ pub(super) async fn prepare(
 }
 
 fn chosen_model(host: &Host, policy: &ModelPolicy) -> Result<Model, String> {
-    let spec = host
-        .model
-        .clone()
-        .or_else(|| read_model(&host.state, StoredMode::Build).filter(|spec| policy.allows(spec)))
-        .or_else(|| host.default_model.clone());
+    let spec = host.model.clone().or_else(|| {
+        read_model(&host.state, StoredMode::Build)
+            .into_iter()
+            .chain(host.default_model.clone())
+            .find(|spec| policy.allows(spec))
+    });
     match spec {
         Some(spec) => {
             policy.check(&spec).map_err(|refusal| refusal.to_string())?;
