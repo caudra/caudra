@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use http::{HeaderMap, Method};
 use url::Url;
-use workcell_net::{PrivateAllowlist, UrlPolicy, UrlPolicyError};
+use workcell_net::{HopCheck, PrivateAllowlist, UrlPolicy, UrlPolicyError};
 
 use super::sites::{self, SitePlan};
 use super::{MAX_PDF_RESPONSE_BYTES, MAX_REDIRECTS, WebfetchError, content};
@@ -40,6 +40,8 @@ pub(crate) struct NormalizedWebfetchInput {
     pub site: Option<Box<SitePlan>>,
     /// The browser a low-signal HTML page is rendered in, when the host lends one.
     pub renderer: Option<Arc<dyn PageRenderer>>,
+    /// What the host asks of every hop.
+    pub hop_check: Option<HopCheck>,
 }
 
 /// Plain HTTP is upgraded to HTTPS, except for a target `private` admits by its
@@ -102,6 +104,7 @@ pub(crate) fn normalize_input(
         pdf_attachment_page_limit: None,
         site,
         renderer: None,
+        hop_check: None,
     })
 }
 

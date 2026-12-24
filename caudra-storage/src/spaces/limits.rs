@@ -82,23 +82,18 @@ pub struct ModelLimits {
     pub images: Option<ItemSet>,
 }
 
-/// A call that is always refused: `tool`, narrowed by `scope` the way a
-/// permission rule narrows it.
+/// Calls that are always refused: those of `tool` that `scope` covers, read
+/// the way a permission rule reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockedCall {
     pub tool: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
+    pub scope: String,
 }
 
 impl fmt::Display for BlockedCall {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.tool)?;
-        match &self.scope {
-            Some(scope) => write!(formatter, " {scope}"),
-            None => Ok(()),
-        }
+        write!(formatter, "{} {}", self.tool, self.scope)
     }
 }
 
@@ -235,7 +230,12 @@ impl Limits {
                 return Err(LimitsError::EmptyItem(part));
             }
         }
-        if self.blocked.iter().any(|call| call.tool.trim().is_empty()) {
+        let blank = |call: &BlockedCall| {
+            [&call.tool, &call.scope]
+                .iter()
+                .any(|name| name.trim().is_empty())
+        };
+        if self.blocked.iter().any(blank) {
             return Err(LimitsError::EmptyItem(BLOCKED));
         }
         if serde_json::to_string(self).is_ok_and(|text| text.len() > MAX_LIMITS_BYTES) {
@@ -292,6 +292,7 @@ mod tests {
 
     #[test_case(r#"{"tools":{"only":["read"]},"budget":{"usd":20.0,"per":"day"}}"#; "set_and_budget")]
     #[test_case(r#"{"models":{"chat":{"except":["openai/*"]}},"effort":"high"}"#; "models_and_effort")]
+    #[test_case(r#"{"blocked":[{"tool":"shell","scope":"git push *"}]}"#; "blocked_calls")]
     #[test_case("{}"; "empty")]
     fn limits_keep_their_text(text: &str) {
         let limits: Limits = serde_json::from_str(text).unwrap();
@@ -335,6 +336,7 @@ mod tests {
     #[test_case(r#"{"budget":{"per":"day"}}"#, LimitsError::EmptyBudget; "empty_budget")]
     #[test_case(r#"{"budget":{"usd":-1.0,"per":"day"}}"#, LimitsError::BudgetUsd; "negative_budget")]
     #[test_case(r#"{"skills":{"only":[" "]}}"#, LimitsError::EmptyItem("skills"); "blank_item")]
+    #[test_case(r#"{"blocked":[{"tool":"shell","scope":""}]}"#, LimitsError::EmptyItem("blocked"); "blank_scope")]
     fn invalid_limits_are_refused(text: &str, expected: LimitsError) {
         let limits: Limits = serde_json::from_str(text).unwrap();
         assert_eq!(limits.validate(), Err(expected));

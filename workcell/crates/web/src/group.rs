@@ -1,6 +1,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use tokio_util::sync::CancellationToken;
+use workcell_net::HopCheck;
 
 use crate::fetch::{self, WebfetchError};
 use crate::renderer::PageRenderer;
@@ -46,6 +47,15 @@ impl PreparedWebfetch {
     #[must_use]
     pub fn with_page_renderer(mut self, renderer: Arc<dyn PageRenderer>) -> Self {
         self.input.renderer = Some(renderer);
+        self
+    }
+
+    /// Asks `check` before each request the fetch sends, redirects included, and refuses the
+    /// fetch for the reason it gives. A page renderer sends requests of its own, which `check`
+    /// never sees. The model can neither see nor set this.
+    #[must_use]
+    pub fn with_hop_check(mut self, check: HopCheck) -> Self {
+        self.input.hop_check = Some(check);
         self
     }
 }

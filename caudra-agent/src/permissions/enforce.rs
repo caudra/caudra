@@ -506,6 +506,7 @@ impl PermissionManager {
         if context.exact_plan.is_none() {
             self.check_walls(&request.resources)?;
         }
+        self.check_limits(request)?;
         let revision = self
             .context_revision
             .read()

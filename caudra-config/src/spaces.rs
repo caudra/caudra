@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use jiff::civil::Date;
+use url::Url;
 
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
@@ -336,6 +337,13 @@ impl SpaceContext {
         let view = self.current()?;
         view.check_running()?;
         Ok(view.limits.check(part, item)?)
+    }
+
+    /// Whether the agent may reach the website of `url` now.
+    pub fn check_url(&self, url: &Url) -> Result<(), Refusal> {
+        let view = self.current()?;
+        view.check_running()?;
+        Ok(view.limits.check_url(url)?)
     }
 
     /// Whether the agent may send `model` a request now, as a model of `kind`

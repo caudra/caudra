@@ -10,13 +10,14 @@ use globset::GlobSet;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::{Host, Url};
 
 use caudra_storage::id::SpaceId;
 use caudra_storage::spaces::ALL_SPACES;
 use caudra_storage::spaces::limits::{BlockedCall, Budget, ItemSet, Limits, LimitsError};
 use caudra_storage::thinking::effort_rank;
 
-use crate::model_glob;
+use crate::{Effect, PermissionRule, ToolKey, ToolKeyParseError, model_glob};
 
 /// Tools that only carry other calls or show what a call already returned.
 /// Each carried call is checked on its own, so blocking the carrier would
@@ -175,6 +176,12 @@ pub enum LevelError {
     Limits(#[from] LimitsError),
     #[error("invalid pattern in limits: {0}")]
     Pattern(#[from] globset::Error),
+    #[error("limits block calls of no tool: {0}")]
+    BlockedTool(#[from] ToolKeyParseError),
+    #[error(
+        "limits name a website by its host alone, such as example.com, which covers everything below it, not {0:?}"
+    )]
+    Website(String),
 }
 
 #[derive(Debug)]
@@ -186,9 +193,14 @@ enum Matcher {
 }
 
 impl Matcher {
-    fn new(part: LimitPart, items: &BTreeSet<String>) -> Result<Self, globset::Error> {
+    fn new(part: LimitPart, items: &BTreeSet<String>) -> Result<Self, LevelError> {
         if part == LimitPart::Website {
-            return Ok(Self::Hosts(items.iter().map(|item| host(item)).collect()));
+            let hosts = items.iter().map(|item| {
+                host(item)
+                    .filter(|host| !host.contains('*'))
+                    .ok_or_else(|| LevelError::Website(item.clone()))
+            });
+            return Ok(Self::Hosts(hosts.collect::<Result<_, _>>()?));
         }
         let mut names = GlobSet::builder();
         for item in items {
@@ -205,20 +217,20 @@ impl Matcher {
     fn matches(&self, item: &str) -> bool {
         match self {
             Self::Names(names) => names.is_match(item),
-            Self::Hosts(hosts) => {
-                let host = host(item);
+            Self::Hosts(hosts) => host(item).is_some_and(|host| {
                 hosts.iter().any(|known| {
                     host.strip_suffix(known.as_str())
                         .is_some_and(|above| above.is_empty() || above.ends_with('.'))
                 })
-            }
+            }),
         }
     }
 }
 
-/// `name` as hosts are compared: lower case, without the root's dot.
-fn host(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
+/// `name` as hosts are compared: the way a URL spells it, without the root's dot.
+fn host(name: &str) -> Option<String> {
+    let host = Host::parse(name.trim_end_matches('.')).ok()?;
+    Some(host.to_string())
 }
 
 #[derive(Debug)]
@@ -234,6 +246,8 @@ pub struct Level {
     owner: LevelOwner,
     limits: Limits,
     sets: Vec<PartSet>,
+    /// The permission rule for each of the limits' blocked calls.
+    denials: Vec<PermissionRule>,
 }
 
 impl Level {
@@ -249,12 +263,29 @@ impl Level {
                     items: Matcher::new(part, set.items())?,
                 })
             })
-            .collect::<Result<_, globset::Error>>()?;
+            .collect::<Result<_, LevelError>>()?;
+        let denials = limits
+            .blocked
+            .iter()
+            .map(|call| {
+                Ok(PermissionRule {
+                    tool: ToolKey::parse(&call.tool)?,
+                    scope: Some(call.scope.clone()),
+                    effect: Effect::Deny,
+                })
+            })
+            .collect::<Result<_, ToolKeyParseError>>()?;
         Ok(Self {
             owner,
             limits,
             sets,
+            denials,
         })
+    }
+
+    /// Refuses `limits` that no agent could be held to, so they are never saved.
+    pub fn check(limits: &Limits) -> Result<(), LevelError> {
+        Self::new(LevelOwner::Task(String::new()), limits.clone()).map(|_| ())
     }
 
     pub fn owner(&self) -> &LevelOwner {
@@ -310,15 +341,25 @@ impl EffectiveLimits {
         }
     }
 
+    /// Whether every level allows the website of `url`.
+    pub fn check_url(&self, url: &Url) -> Result<(), Blocked> {
+        url.host_str()
+            .map_or(Ok(()), |host| self.check(LimitPart::Website, host))
+    }
+
     pub fn allows(&self, part: LimitPart, item: &str) -> bool {
         self.check(part, item).is_ok()
     }
 
-    /// The calls every level refuses, with the level that does.
-    pub fn blocked_calls(&self) -> impl Iterator<Item = (&LevelOwner, &BlockedCall)> {
-        self.levels
-            .iter()
-            .flat_map(|level| level.limits.blocked.iter().map(|call| (&level.owner, call)))
+    /// The calls the levels refuse: which level does, and the permission rule
+    /// that finds such a call.
+    pub fn blocked_calls(
+        &self,
+    ) -> impl Iterator<Item = (&LevelOwner, &BlockedCall, &PermissionRule)> {
+        self.levels.iter().flat_map(|level| {
+            let calls = level.limits.blocked.iter().zip(&level.denials);
+            calls.map(|(call, denial)| (&level.owner, call, denial))
+        })
     }
 
     /// The highest effort every level allows, `None` without a maximum.
@@ -342,6 +383,7 @@ impl EffectiveLimits {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, from_value, json};
     use test_case::test_case;
 
     use super::*;
@@ -385,6 +427,26 @@ mod tests {
     fn a_website_covers_its_subdomains(host: &str, allowed: bool) {
         let limits = chain(r#"{"websites":{"only":["github.com"]}}"#, "{}");
         assert_eq!(limits.allows(LimitPart::Website, host), allowed);
+    }
+
+    #[test_case("https://bücher.example/buy", "bücher.example"; "in_its_own_script")]
+    #[test_case("http://[::1]:8080/", "[::1]"; "an_address")]
+    #[test_case("http://0x7f.1/", "127.0.0.1"; "an_address_spelled_otherwise")]
+    fn a_url_is_held_to_its_website(url: &str, website: &str) {
+        let limits = chain(
+            &json!({"websites": {"except": [website]}}).to_string(),
+            "{}",
+        );
+        limits.check_url(&Url::parse(url).unwrap()).unwrap_err();
+    }
+
+    #[test_case(json!({"websites": {"only": ["https://github.com"]}}); "a_url")]
+    #[test_case(json!({"websites": {"only": ["github.com/caudra"]}}); "a_page")]
+    #[test_case(json!({"websites": {"except": ["*.github.com"]}}); "a_pattern_of_hosts")]
+    #[test_case(json!({"blocked": [{"tool": "mcp:github", "scope": "*"}]}); "a_blocked_tool_that_does_not_exist")]
+    #[test_case(json!({"tools": {"only": ["[shell"]}}); "a_broken_pattern")]
+    fn limits_that_hold_nothing_are_refused(limits: Value) {
+        Level::check(&from_value(limits).unwrap()).unwrap_err();
     }
 
     #[test]

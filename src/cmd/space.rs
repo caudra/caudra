@@ -7,6 +7,7 @@ use std::path::Path;
 
 use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::projects::{self, operator};
+use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
@@ -189,10 +190,12 @@ fn item_id(state: &StateDir, named: &SpaceItemArgs) -> Result<String> {
 }
 
 fn limits_of(edit: &SpaceEdit) -> Result<Option<Limits>> {
-    edit.limits
-        .as_deref()
-        .map(|file| Ok(toml::from_str(&read_text(file)?)?))
-        .transpose()
+    let Some(file) = &edit.limits else {
+        return Ok(None);
+    };
+    let limits = toml::from_str(&read_text(file)?)?;
+    Level::check(&limits)?;
+    Ok(Some(limits))
 }
 
 fn read_text(file: &Path) -> Result<String> {
@@ -391,6 +394,7 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
     entries.sort_by_key(|entry| entry.path.matches(PATH_SEPARATOR).count());
     spaces.atomically(|spaces| {
         for SpaceEntry { path, mode, limits } in entries {
+            Level::check(&limits).with_context(|| path.clone())?;
             let tree = spaces.tree()?;
             if let Some(id) = tree.at(&path) {
                 spaces.update(id, None, ACTOR, |space| {

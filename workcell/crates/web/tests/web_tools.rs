@@ -29,6 +29,8 @@ const TIMED_OUT_CODE: &str = "timed_out";
 
 const WEB_REQUEST_DENIED_CODE: &str = "web_request_denied";
 
+const HOP_REFUSAL: &str = "the host refuses this website";
+
 const NOT_FOUND_CODE: &str = "not_found";
 
 const OPERATION_FAILED_CODE: &str = "operation_failed";
@@ -252,6 +254,32 @@ async fn webfetch_error(group: &WebToolGroup, url: &str) -> WebfetchError {
         )
         .await
         .expect_err("webfetch must fail")
+}
+
+#[tokio::test]
+async fn webfetch_hands_on_the_check_of_the_host_and_the_reason_it_gives() {
+    let refusal = Err(WebHttpError::HopRefused(HOP_REFUSAL.into()));
+    let http = Arc::new(FakeHttp::with_responses(vec![refusal]));
+    let group = WebToolGroup::with_dependencies(
+        WebsearchExecutionConfiguration::unconfigured(),
+        dependencies(http.clone(), Arc::new(FakeIcons::default()), default_pdf()),
+    );
+    let input = WebfetchInput {
+        url: "https://example.test/start".into(),
+        format: WebfetchFormat::Text,
+        pdf_mode: WebfetchPdfMode::Extract,
+        timeout: None,
+    };
+    let prepared = group.prepare_webfetch(input).unwrap();
+    let prepared = prepared.with_hop_check(Arc::new(|_| Err(HOP_REFUSAL.into())));
+    let refused = group
+        .execute_webfetch(prepared, CancellationToken::new())
+        .await
+        .expect_err("the hop is refused");
+
+    assert_eq!(refused.to_string(), HOP_REFUSAL);
+    assert_eq!(refused.code(), WEB_REQUEST_DENIED_CODE);
+    assert!(http.requests()[0].hop_check.is_some());
 }
 
 #[tokio::test]

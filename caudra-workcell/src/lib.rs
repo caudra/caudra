@@ -76,6 +76,7 @@ use caudra_agent::{
     SnapshotLine, SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted,
     tally,
 };
+use caudra_config::limits::LimitPart;
 use caudra_config::{
     CODE_INTEL_TOOL_NAME, ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent,
 };
@@ -1189,14 +1190,18 @@ impl WorkcellInvocation {
                 }
             }
             Input::Webfetch(input) => {
+                let space = ctx.space.clone();
                 let prepared = self
                     .host
                     .web
                     .prepare_webfetch(input.clone())
                     .map_err(webfetch_error)?
-                    .with_pdf_attachment_page_limit(ctx.model.pdf_page_budget());
-                let renderer = RENDER_FALLBACK
-                    .load(Ordering::Relaxed)
+                    .with_pdf_attachment_page_limit(ctx.model.pdf_page_budget())
+                    .with_hop_check(Arc::new(move |url| {
+                        space.check_url(url).map_err(|refusal| refusal.to_string())
+                    }));
+                let every_website = !ctx.space.shown().limits().limits_part(LimitPart::Website);
+                let renderer = (every_website && RENDER_FALLBACK.load(Ordering::Relaxed))
                     .then(|| browser::page_renderer(ctx))
                     .flatten();
                 let prepared = match renderer {
