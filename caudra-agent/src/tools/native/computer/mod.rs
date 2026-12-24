@@ -29,7 +29,7 @@ use caudra_config::computers::{
     MAX_PREVIEW_PNG_BYTES, MAX_SCREENSHOT_PNG_BYTES, is_observation_id, is_screenshot_id,
 };
 use caudra_storage::computers::ComputerKind;
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, SpaceId};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use jiff::Timestamp;
 #[cfg(unix)]
@@ -2359,11 +2359,12 @@ async fn delivered(
         desktop: reply.desktop.take(),
         error: reply.windows_error.take(),
     };
-    if let Some(answer) = smol::unblock(move || saved_screenshot(reply)).await? {
+    let space = ctx.space.shown().space();
+    if let Some(answer) = smol::unblock(move || saved_screenshot(space, reply)).await? {
         return Ok((answer, windows));
     }
     let reply = read_reply(ask(ctx, fresh, aim).await?)?;
-    let answer = smol::unblock(move || saved_screenshot(reply))
+    let answer = smol::unblock(move || saved_screenshot(space, reply))
         .await?
         .ok_or_else(|| UNREADABLE_ANSWER.to_owned())?;
     Ok((answer, windows))
@@ -2388,10 +2389,10 @@ fn read_reply<T: DeserializeOwned>(answer: Value) -> Result<T, String> {
     serde_json::from_value(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())
 }
 
-/// Writes screenshot `reply` to a new owner-only file of the scratch directory, named by its id,
-/// which the file lives as long as. A screenshot that looked as an earlier one did answers that
-/// one's id and file, or `None` when that file is gone.
-fn saved_screenshot(reply: ScreenshotReply) -> Result<Option<Value>, String> {
+/// Writes screenshot `reply` to a new owner-only file of the scratch directory of `space`, named
+/// by its id, which the file lives as long as. A screenshot that looked as an earlier one did
+/// answers that one's id and file, or `None` when that file is gone.
+fn saved_screenshot(space: SpaceId, reply: ScreenshotReply) -> Result<Option<Value>, String> {
     let ScreenshotReply {
         png,
         unchanged_since,
@@ -2409,12 +2410,12 @@ fn saved_screenshot(reply: ScreenshotReply) -> Result<Option<Value>, String> {
     answer.insert(HEIGHT_FIELD.to_owned(), height.into());
     match (png, unchanged_since) {
         (Some(png), None) if png.len() <= MAX_SCREENSHOT_BASE64_BYTES => {
-            let path = screenshot_path(&screenshot_id)?;
+            let path = screenshot_path(space, &screenshot_id)?;
             write_png(&path, &png)?;
             answer.insert(PATH_FIELD.to_owned(), json!(path));
         }
         (None, Some(shown)) if is_screenshot_id(&shown) => {
-            let path = screenshot_path(&shown)?;
+            let path = screenshot_path(space, &shown)?;
             if !path.exists() {
                 return Ok(None);
             }
@@ -2429,8 +2430,10 @@ fn saved_screenshot(reply: ScreenshotReply) -> Result<Option<Value>, String> {
 }
 
 /// Where screenshot `id`'s PNG is saved.
-fn screenshot_path(id: &str) -> Result<PathBuf, String> {
-    Ok(screenshots_dir()?.join(id).with_extension(PNG_EXTENSION))
+fn screenshot_path(space: SpaceId, id: &str) -> Result<PathBuf, String> {
+    Ok(screenshots_dir(space)?
+        .join(id)
+        .with_extension(PNG_EXTENSION))
 }
 
 /// Writes PNG `png`, in base64, to new owner-only file `path`.
@@ -2576,8 +2579,11 @@ async fn observe(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Res
     if windows_unavailable {
         answer.insert(WINDOWS_UNAVAILABLE_FIELD.to_owned(), true.into());
     }
+    let space = ctx.space.shown().space();
     let marked = match (marks, marks_error) {
-        (Some(marks), _) => Some(smol::unblock(move || saved_marks(&observation, &marks)).await),
+        (Some(marks), _) => {
+            Some(smol::unblock(move || saved_marks(space, &observation, &marks)).await)
+        }
         (None, Some(error)) => Some(Err(error)),
         (None, None) => None,
     };
@@ -2604,13 +2610,13 @@ async fn waited(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Resu
 }
 
 /// Writes the marked copy of `observation`'s screenshot to a new owner-only file of the scratch
-/// directory, answering its path.
-fn saved_marks(observation: &str, marks: &MarksReply) -> Result<PathBuf, String> {
+/// directory of `space`, answering its path.
+fn saved_marks(space: SpaceId, observation: &str, marks: &MarksReply) -> Result<PathBuf, String> {
     let extension = match marks.mime.as_str() {
         JPEG => JPEG_EXTENSION,
         _ => PNG_EXTENSION,
     };
-    let path = screenshots_dir()?
+    let path = screenshots_dir(space)?
         .join(format!("{observation}{MARKS_SUFFIX}"))
         .with_extension(extension);
     created(&path, &decoded_png(&marks.data)?)
@@ -2705,22 +2711,24 @@ async fn preview(
     }
     let path = match &png {
         Some(png) => {
-            let png = png.clone();
-            smol::unblock(move || saved_preview(&png)).await.ok()
+            let (space, png) = (ctx.space.shown().space(), png.clone());
+            smol::unblock(move || saved_preview(space, &png)).await.ok()
         }
         None => None,
     };
     Some(PermissionPreview { png, path, keys })
 }
 
-/// Writes preview `png`, in base64, to an owner-only file of the scratch directory named by its
-/// digest, answering its path.
-fn saved_preview(png: &str) -> Result<String, String> {
+/// Writes preview `png`, in base64, to an owner-only file of the scratch directory of `space`,
+/// named by its digest, answering its path.
+fn saved_preview(space: SpaceId, png: &str) -> Result<String, String> {
     let mut name = PREVIEW_PREFIX.to_owned();
     for byte in &Sha256::digest(png.as_bytes())[..PREVIEW_DIGEST_BYTES] {
         let _ = write!(name, "{byte:02x}");
     }
-    let path = screenshots_dir()?.join(name).with_extension(PNG_EXTENSION);
+    let path = screenshots_dir(space)?
+        .join(name)
+        .with_extension(PNG_EXTENSION);
     match created(&path, &decoded_png(png)?) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
             Err(format!("{}: {error}", path.display()))
@@ -2729,10 +2737,10 @@ fn saved_preview(png: &str) -> Result<String, String> {
     }
 }
 
-/// The screenshot directory of the private scratch directory startup made, refused unless this
-/// user owns it and nobody else may enter it.
-fn screenshots_dir() -> Result<PathBuf, String> {
-    let directory = scratch::private_dir()
+/// The screenshot directory of the private scratch directory of `space`, refused unless this user
+/// owns it and nobody else may enter it.
+fn screenshots_dir(space: SpaceId) -> Result<PathBuf, String> {
+    let directory = scratch::private_dir(space)
         .ok_or_else(|| NO_SCRATCH.to_owned())?
         .join(SCREENSHOTS_DIR);
     let failed = |error: io::Error| format!("{}: {error}", directory.display());
@@ -3334,6 +3342,7 @@ mod tests {
         PatternDefinition, PatternSlot, PatternToken, SlotCombinations, SlotId,
     };
     use caudra_storage::permission_state::PermissionState;
+    use caudra_storage::spaces::GENERAL;
     use futures_lite::future;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -5772,7 +5781,7 @@ mod tests {
     fn a_screenshot_never_writes_through_a_file_already_at_its_path() {
         let shot = fresh_shot();
         scratch::settle(std::env::temp_dir());
-        let directory = screenshots_dir().unwrap();
+        let directory = screenshots_dir(GENERAL).unwrap();
         let path = directory.join(&shot).with_extension(PNG_EXTENSION);
         let target = directory.join(format!("{shot}-target"));
         fs::write(&target, PLANTED).unwrap();
@@ -5811,10 +5820,10 @@ mod tests {
     #[test]
     fn a_screenshot_directory_others_may_enter_is_refused() {
         scratch::settle(std::env::temp_dir());
-        let directory = screenshots_dir().unwrap();
+        let directory = screenshots_dir(GENERAL).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(SHARED_MODE)).unwrap();
 
-        let refused = screenshots_dir();
+        let refused = screenshots_dir(GENERAL);
 
         fs::set_permissions(&directory, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
         assert_eq!(
@@ -6446,7 +6455,7 @@ mod tests {
             Emit::Silent,
         ));
 
-        let path = screenshots_dir()
+        let path = screenshots_dir(GENERAL)
             .unwrap()
             .join(&shot)
             .with_extension(PNG_EXTENSION);
@@ -6736,7 +6745,7 @@ mod tests {
         )
         .unwrap();
 
-        let directory = screenshots_dir().unwrap();
+        let directory = screenshots_dir(GENERAL).unwrap();
         let screenshot = directory.join(&shot).with_extension(PNG_EXTENSION);
         let marked = directory
             .join(format!("{observation}{MARKS_SUFFIX}"))

@@ -819,6 +819,8 @@ impl TurnAssembler {
         if let Some(changes) = &self.base().changes {
             changes.count_run();
         }
+        let space = self.base.space.shown().space();
+        self.base.task_environment = self.vars().clone().within(space);
         let params = self.agent_params(&effective, &selected, turn.slots, turn.tool_filter);
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();

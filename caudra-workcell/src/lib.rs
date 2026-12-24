@@ -1220,7 +1220,8 @@ impl WorkcellInvocation {
                 let input = input.clone();
                 let output_filter = ctx.config.shell_output_filter;
                 let LocalShell { overlay, redactor } =
-                    LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref());
+                    LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref())
+                        .within(ctx.space.shown().space());
                 let environment = local_shell_environment(
                     overlay,
                     ctx.session_id.as_ref().map(SessionRef::id),

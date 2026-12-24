@@ -589,13 +589,13 @@ impl AppsModule {
         })
     }
 
-    fn checkout(&self, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
+    fn checkout(&self, ctx: &ToolContext, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
         let helper = qualified(CHECKOUT);
         let arguments = bind(&helper, CHECKOUT_PARAMS, call)?;
         let name = required_text(&arguments, &helper, NAME_PARAM)?;
         let prefix = text(&arguments, &helper, REVISION_PARAM)?;
         let apps = self.service()?;
-        let scratch = scratch::local_dir()
+        let scratch = scratch::local_dir(ctx.space.shown().space())
             .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
@@ -2380,7 +2380,7 @@ impl HostModule for AppsModule {
         }
         let planned = match call.name.as_str() {
             LIST => Ok(self.listing()),
-            CHECKOUT => self.checkout(&call),
+            CHECKOUT => self.checkout(ctx, &call),
             VALIDATE => self.validate(ctx, &call),
             TEST => self.test(ctx, &call),
             TRY => return self.try_draft(ctx, &call),

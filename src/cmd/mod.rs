@@ -94,9 +94,6 @@ use crate::update;
 pub use restart::{Finish, migration_probe, restart};
 use service::Program;
 
-/// The three names Workcell's shell forwards from this process into every
-/// command it runs. Windows reads the last two, Unix the first.
-const TEMP_DIR_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 const INIT_LUA_SKIPPED: &str = "init.lua not loaded, because Lua plugins are experimental and turned off; move its settings to caudra.toml (`caudra config example` lists them all), or set `experimental.lua_plugins = true` in the global caudra.toml and restart Caudra";
 const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact files are not trusted; read .caudra/init.lua, .caudra/lua/ and .caudra/plugin.toml, then trust them with /init-lua trust in the TUI";
 /// Enough of a digest for the user to tell two versions apart.
@@ -621,7 +618,7 @@ fn redirect_temp_dir() {
         }
     };
     if env::temp_dir() != scratch {
-        for name in TEMP_DIR_VARS {
+        for name in scratch::TEMP_DIR_VARS {
             // SAFETY: called before any thread is spawned, so nothing can be
             // reading the environment concurrently.
             unsafe { env::set_var(name, &scratch) };

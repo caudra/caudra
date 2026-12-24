@@ -160,7 +160,8 @@ fn plan(cwd: PathBuf, call: ScriptCall) -> Result<HostCallPlan, ScriptError> {
                 return Ok(answered(check_session_plan(&ctx)));
             }
             let (_stop_on_drop, cancel) = ctx.cancel.child();
-            let shell = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref());
+            let shell = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref())
+                .within(ctx.space.shown().space());
             let host = LocalHost {
                 cwd,
                 cancel,

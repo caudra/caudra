@@ -241,7 +241,7 @@ impl DeckCall {
         }
         match to {
             None => {
-                let scratch = scratch::local_dir()
+                let scratch = scratch::local_dir(ctx.space.shown().space())
                     .ok_or_else(|| ToolError::new(ToolFailure::Other, NO_LOCAL_SCRATCH))?;
                 let theme = self.options.theme;
                 let rendered =

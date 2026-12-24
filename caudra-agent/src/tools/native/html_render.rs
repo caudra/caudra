@@ -381,7 +381,7 @@ impl ToolInvocation for ScreenshotCall {
             let Some(outputs) = ctx.tool_output_store.as_ref().filter(|_| available(ctx)) else {
                 return ToolExecResult::failed(ToolFailure::Other, UNAVAILABLE);
             };
-            let Some(scratch) = scratch::local_dir() else {
+            let Some(scratch) = scratch::local_dir(ctx.space.shown().space()) else {
                 return ToolExecResult::failed(ToolFailure::Other, NO_LOCAL_SCRATCH);
             };
             let store = MediaStore::new(outputs.state_dir());

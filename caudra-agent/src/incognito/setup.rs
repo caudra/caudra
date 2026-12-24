@@ -101,7 +101,7 @@ pub(super) async fn prepare(
     ctx.chat_provider = Arc::clone(&provider);
     ctx.model = Arc::clone(&model);
     ctx.chat_model = Arc::clone(&model);
-    ctx.task_environment = env_vars_at(cwd);
+    ctx.task_environment = env_vars_at(cwd).within(space.shown().space());
     ctx.loaded_instructions = project.instructions.loaded;
     ctx.mcp = host
         .mcp

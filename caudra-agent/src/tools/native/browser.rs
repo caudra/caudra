@@ -1455,7 +1455,7 @@ async fn observe(ctx: &ToolContext, request: AgentRequest) -> Result<Value, Agen
     if observed.get(MARKS_FIELD).is_none() && observed.get(CROPS_FIELD).is_none() {
         return Ok(observed);
     }
-    let directory = scratch::local_dir()
+    let directory = scratch::local_dir(ctx.space.shown().space())
         .ok_or(NO_LOCAL_SCRATCH)?
         .join(IMAGES_DIRECTORY);
     Ok(smol::unblock(move || save_images(observed, &directory)).await?)

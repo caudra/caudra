@@ -1,16 +1,20 @@
-//! What a command Caudra starts on this machine receives: Workcell's fixed allowlist, the
-//! terminal host's pane names, what the managing hub lends, the user's `[agent.shell_env]`, then
-//! the session's secrets, so the `shell` tool and every other local command see one environment.
+//! What a command Caudra starts on this machine receives: Workcell's fixed allowlist, the temp
+//! directory of the session's space, the terminal host's pane names, what the managing hub lends,
+//! the user's `[agent.shell_env]`, then the session's secrets, so the `shell` tool and every other
+//! local command see one environment.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 
 use caudra_config::shell_env::{ShellEnvConfig, forwarded_variables};
 use caudra_config::shell_visible_environment;
+use caudra_storage::id::SpaceId;
+use caudra_storage::spaces::GENERAL;
 use caudra_terminal_host::PANE_ENVIRONMENT;
 use workcell_tool_contract::shell_env::command_environment;
 
 use crate::lent_env::{HubLayer, LentRow, OwnValues};
+use crate::scratch;
 use crate::secrets::SessionSecrets;
 use crate::secrets::redact::Redactor;
 
@@ -49,6 +53,16 @@ impl LocalShell {
             .chain(session)
             .collect();
         Self { overlay, redactor }
+    }
+
+    /// This environment for a command of `space`. General keeps the temp directory of the process,
+    /// and one the user chose always wins.
+    pub fn within(mut self, space: SpaceId) -> Self {
+        if let Some(dir) = scratch::local_dir(space).filter(|_| space != GENERAL) {
+            let names = scratch::TEMP_DIR_VARS.map(|name| (name.to_owned(), dir.clone().into()));
+            self.overlay.splice(..0, names);
+        }
+        self
     }
 
     /// The whole environment, for a command started with a cleared environment.
@@ -234,6 +248,40 @@ mod tests {
         let fixture = Fixture::new(name).with(lower).with(higher);
 
         assert_eq!(fixture.received().as_deref(), Some(expected));
+    }
+
+    #[test_case(true, false; "of_its_own")]
+    #[test_case(true, true; "the_user_chose")]
+    #[test_case(false, false; "of_the_process")]
+    fn a_command_gets_the_temp_directory(own_space: bool, configured: bool) {
+        let [temp_dir, ..] = scratch::TEMP_DIR_VARS;
+        let space = if own_space {
+            SpaceId::generate()
+        } else {
+            GENERAL
+        };
+        let mut config = ShellEnvConfig::default();
+        if configured {
+            config
+                .set
+                .insert(temp_dir.to_owned(), CONFIGURED.to_owned());
+        }
+
+        let environment = LocalShell::of(&config, None, &HubLayer::default())
+            .within(space)
+            .command_environment();
+
+        let received = environment
+            .into_iter()
+            .rev()
+            .find(|(name, _)| name == temp_dir)
+            .map(|(_, value)| value);
+        let expected = match (configured, own_space) {
+            (true, _) => Some(CONFIGURED.into()),
+            (false, true) => scratch::local_dir(space).map(Into::into),
+            (false, false) => env::var_os(temp_dir),
+        };
+        assert_eq!(received, expected);
     }
 
     #[test]

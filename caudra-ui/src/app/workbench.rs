@@ -15,6 +15,7 @@ use caudra_agent::permissions::VerifiedLocalSourceLocator;
 use caudra_agent::scratch;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
 use caudra_storage::projects::project_document_dirs;
+use caudra_storage::spaces::GENERAL;
 use caudra_workbench::{DocumentKey, HostMount, TabLabel};
 
 use super::tasks::MAIN_TASK_ID;
@@ -163,7 +164,8 @@ impl App {
             .map(|root| mount(CONFIG_MOUNT, root, false));
         let [plans, notes] =
             project_document_dirs(&self.storage, Path::new(&self.state.session.cwd));
-        let scratch = scratch::local_dir().map(|root| mount(SCRATCH_MOUNT, root, false));
+        let space = self.state.session.space().unwrap_or(GENERAL);
+        let scratch = scratch::local_dir(space).map(|root| mount(SCRATCH_MOUNT, root, false));
         config
             .into_iter()
             .chain([
