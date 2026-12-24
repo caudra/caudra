@@ -992,6 +992,22 @@ test("two sessions on one node keep separate sockets, questions, and reconnect l
   expect(store.getState().sessions[SECOND_SESSION]!.asks).toHaveLength(1)
 })
 
+test("a linked chat takes a prompt while the server's own chat still reconnects", async () => {
+  const own = new ScriptedAgent()
+  const linked = new ScriptedAgent()
+  const { store } = start(own, { openSocket: async (_, { node }) => (node === LINKED ? linked : own).socket() })
+  await store.getState().newSession(DIR)
+  store.setState({ nodeListing: { kind: "listed", nodes: [LINKED_NODE] } })
+  store.getState().open({ id: SECOND_SESSION, cwd: DIR, title: null, node: LINKED })
+  await until(() => store.getState().sessions[SECOND_SESSION]?.readiness === "ready")
+  own.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  expect(store.getState().submitDraft(SECOND_SESSION, { text: FIRST_PROMPT, attachments: [] }, "queue")).toBe(true)
+  await until(() => promptedTexts(linked).length === 1)
+  expect(promptedTexts(linked)).toEqual([FIRST_PROMPT])
+  expect(promptedTexts(own)).toEqual([])
+})
+
 test.each([true, false])("a host ending during deletion reloads the chat only on failure (deleted: %s)", async (deleted) => {
   const agent = new ScriptedAgent()
   const { store } = start(agent)
