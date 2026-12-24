@@ -1587,9 +1587,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     super::adopt_checkout_state(&storage, &cwd);
     moved_back.extend(super::reconcile_worktrees(&storage, &cwd));
 
-    let seed_permission_mode = permission_mode_override
-        .clone()
-        .unwrap_or_else(|| super::permission_mode_seed(&stack.config));
+    let configured_mode = super::permission_mode_seed(&stack.config);
 
     if cli.is_sdk_mode() {
         let resumed = cli.session.as_deref().and_then(|id| id.parse().ok());
@@ -1614,7 +1612,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             decisions_config: stack.config.decisions,
-            seed_permission_mode: Some(seed_permission_mode),
+            seed_permission_mode: Some(configured_mode),
             snapshots: stack.config.storage.snapshots,
             change_stores: workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
@@ -1644,6 +1642,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         }
         let session = SessionId::generate();
         let space = enter_space(&cli, &mut stack, &storage, Some(session), &cwd)?;
+        let starting_mode = permission_mode_override
+            .or_else(|| space.default_mode())
+            .unwrap_or(configured_mode);
         let fast = stack.config.always_fast && stack.model.supports_fast();
         let thinking = stack
             .config
@@ -1664,7 +1665,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             stack.config.agent,
             stack.config.permissions,
             stack.config.decisions,
-            Some(seed_permission_mode),
+            Some(starting_mode),
             stack.config.storage.snapshots,
             workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
@@ -1808,11 +1809,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 stack.plugin_host.plugin_rules(),
             ),
         );
-        permissions.set_seed_mode(
-            permission_mode_override
-                .clone()
-                .unwrap_or_else(|| super::permission_mode_seed(&stack.config)),
-        );
+        permissions.set_seed_mode(configured_mode.clone());
+        permissions.set_session_mode(permission_mode_override.clone());
         permissions.enter(&SpaceContext::enter(&storage, None, GENERAL)?);
         permissions.set_decisions(Some(
             resolve_active_decisions(&stack.config.decisions, &storage, ProvidersConfig::load)

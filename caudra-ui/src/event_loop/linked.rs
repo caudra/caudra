@@ -12,7 +12,7 @@ use flume::{Receiver, Sender, TryRecvError};
 use futures_lite::future::Boxed;
 
 use super::host_lua::AdoptedFork;
-use super::{EventLoop, OpenThen, SessionRuntime, SpawnCtx, install_fork_draft};
+use super::{EventLoop, OpenThen, SessionRuntime, SpawnCtx, enter_space, install_fork_draft};
 use crate::SessionTab;
 use crate::agent::ModelSlot;
 use crate::components::link_modal::{LINK_UNAVAILABLE, LinkStatus, PRIVATE_TAB};
@@ -610,7 +610,8 @@ impl SpawnCtx {
         };
         let mut session = StoredSession::new(&spec, &cwd.to_string_lossy());
         session.id = new.session.id();
-        session.meta.permission_mode = Some(new.permission_mode(self.permissions.mode()));
+        let space = enter_space(&self.storage, &mut session).map_err(NewSessionError::Failed)?;
+        session.meta.permission_mode = Some(new.permission_mode(self.starting_mode(&space)));
         session.meta.mode = new.mode;
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| NewSessionError::Failed(error.to_string()))?;

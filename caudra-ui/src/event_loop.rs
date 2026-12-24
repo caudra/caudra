@@ -149,8 +149,8 @@ use caudra_storage::id::{IdParseError, SessionId};
 use caudra_storage::provider_accounts::ProviderAccountName;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
-    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation,
-    SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
+    PermissionMode, SessionArrangement, SessionDatabase, SessionError, SessionLease,
+    SessionLocation, SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
 use caudra_storage::spaces::GENERAL;
 use caudra_storage::state::WorkspaceTabs;
@@ -1636,13 +1636,24 @@ impl SpawnCtx {
     /// The process's permissions forked for `session`, with the project and
     /// its permissions file taken from the directory the session works in.
     /// A file that fails to load denies every tool call there until it loads.
-    fn session_permissions(&self, session: &AppSession) -> PermissionManager {
+    fn session_permissions(&self, session: &AppSession, space: &SpaceContext) -> PermissionManager {
         let permissions = self.permissions.fork_session(session.id);
+        permissions.set_seed_mode(self.starting_mode(space));
         let Some(root) = self.foreign_root(session) else {
             return permissions;
         };
         permissions.set_project_with_config(root, self.permissions_in(root));
         permissions
+    }
+
+    /// The mode a session of `space` starts in unless it has one of its own:
+    /// the one this process was started with, else the space's, else the
+    /// configured one.
+    fn starting_mode(&self, space: &SpaceContext) -> PermissionMode {
+        self.permissions
+            .persisted_mode()
+            .or_else(|| space.default_mode())
+            .unwrap_or_else(|| self.permissions.mode())
     }
 
     /// The permissions file in `root`, every tool call there denied while it
@@ -1870,7 +1881,7 @@ impl SpawnCtx {
         let (system_prompt_profile_name, system_prompt_profile) =
             self.resolve_prompt_profile(&session, space.shown().limits())?;
         progress.phase(LoadPhase::Permissions);
-        let permissions = Arc::new(self.session_permissions(&session));
+        let permissions = Arc::new(self.session_permissions(&session, &space));
         // Publishing writes the session out so a conversation grant has a row
         // to be fenced against, or leaves that to the runtime that writes it.
         // A session holding nothing has nothing to keep, so it earns its row at
@@ -4297,8 +4308,8 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
-        let mode = handoff.permission_mode(self.ctx.permissions.mode());
-        tab.session.meta.permission_mode = Some(mode);
+        let starting = self.ctx.starting_mode(&self.sessions[index].mcp.space);
+        tab.session.meta.permission_mode = Some(handoff.permission_mode(starting));
         let HostPlanHandoff {
             input,
             plan:
@@ -6485,6 +6496,7 @@ mod tests {
     use test_case::test_case;
 
     pub(super) const NO_BACKGROUND: &str = "the tab runs no background tasks";
+    const ACTOR: &str = "test";
     const MADE_UP_KEY: &str = "made-up-key";
     const ONE_PASSED: &str = "test result: ok. 1 passed";
     pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
@@ -7963,6 +7975,29 @@ mod tests {
         for runtime in [process_tab, other_tab] {
             runtime.handles.cancel();
         }
+    }
+
+    #[test_case(None, None, PermissionMode::Ask; "the_configured_one")]
+    #[test_case(Some(PermissionMode::Yolo), None, PermissionMode::Yolo; "the_one_of_its_space")]
+    #[test_case(Some(PermissionMode::Yolo), Some(PermissionMode::Auto), PermissionMode::Auto; "the_one_this_process_started_with")]
+    fn a_new_tab_starts_in_the_mode(
+        of_the_space: Option<PermissionMode>,
+        of_the_process: Option<PermissionMode>,
+        expected: PermissionMode,
+    ) {
+        let (runtime, _ctx) = idle_runtime_configured(|ctx| {
+            ctx.permissions.set_session_mode(of_the_process);
+            SessionDatabase::open_state(&ctx.storage)
+                .unwrap()
+                .spaces()
+                .update(GENERAL, None, ACTOR, |general| {
+                    general.default_mode = of_the_space;
+                })
+                .unwrap();
+        });
+        assert_eq!(runtime.app.permissions.mode(), expected);
+        assert_eq!(runtime.app.permissions.persisted_mode(), None);
+        runtime.handles.cancel();
     }
 
     #[test_case(0, &[0, 2] ; "from_a_tab_in_the_process_root")]

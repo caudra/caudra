@@ -15,7 +15,7 @@ use url::Url;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
 use caudra_storage::id::{SessionId, SpaceId};
-use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, Limits, date_of};
 use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree};
 use caudra_storage::{StateClass, StateDir};
@@ -335,6 +335,12 @@ impl SpaceContext {
     /// What holds now, or the view last read when that fails, for showing.
     pub fn shown(&self) -> Arc<SpaceView> {
         self.current().unwrap_or_else(|_| self.held())
+    }
+
+    /// The mode sessions of the space start in, when the space sets one.
+    pub fn default_mode(&self) -> Option<PermissionMode> {
+        let view = self.shown();
+        view.tree.get(view.space)?.default_mode.clone()
     }
 
     /// Refuses while the space, or one above it, is paused.

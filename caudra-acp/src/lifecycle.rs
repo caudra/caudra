@@ -1776,6 +1776,10 @@ fn interactive_params(
     let fast = start.fast && start.model.supports_fast();
     let mode = start.mode.resolver();
     let tab = ctx.tab.as_ref();
+    let seed_mode = start
+        .space
+        .default_mode()
+        .or_else(|| runtime.seed_permission_mode.clone());
     InteractiveParams {
         space: start.space,
         model: start.model,
@@ -1810,8 +1814,8 @@ fn interactive_params(
         initial_history: start.history,
         prepared_session: start.handed,
         seed_permission_mode: match &ctx.agent {
-            Some(open) => open.seed_mode(runtime.seed_permission_mode.clone()),
-            None => runtime.seed_permission_mode.clone(),
+            Some(open) => open.seed_mode(seed_mode),
+            None => seed_mode,
         },
         structured_permission_rules,
         session_permission_mode: {
