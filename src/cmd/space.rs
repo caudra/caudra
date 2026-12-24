@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+use caudra_agent::memory::visibility::shared_rows;
 use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::projects::{self, operator};
 use caudra_config::limits::Level;
@@ -12,6 +13,7 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
 use caudra_storage::id::SpaceId;
+use caudra_storage::memory_collections::Collection;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
@@ -146,7 +148,7 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
                 let project = projects::lookup(state, &item.item)?.id;
                 operator::move_to_space(state, project, space, ACTOR)?;
             } else {
-                spaces.set_home(item.kind, &item.item, space, ACTOR)?;
+                spaces.set_home(item.kind, &item_id(state, &item)?, space, ACTOR)?;
             }
             space
         }
@@ -154,10 +156,15 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
             item,
             space,
             read,
+            write,
             stop,
         } => {
             let space = tree.find(&space)?;
-            let access = if read { Access::Read } else { Access::Use };
+            let access = if read || (item.kind == ItemKind::Memory && !write) {
+                Access::Read
+            } else {
+                Access::Use
+            };
             let item_id = item_id(state, &item)?;
             spaces.share(item.kind, &item_id, space, (!stop).then_some(access), ACTOR)?;
             space
@@ -185,6 +192,15 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
 fn item_id(state: &StateDir, named: &SpaceItemArgs) -> Result<String> {
     Ok(match named.kind {
         ItemKind::Project => projects::lookup(state, &named.item)?.id.to_string(),
+        ItemKind::Memory => {
+            let collection = Collection::new(&named.item)?;
+            let (known, _) = shared_rows(state)?;
+            ensure!(
+                known.iter().any(|row| row.scope == collection.scope()),
+                "there is no memory collection {collection}"
+            );
+            collection.to_string()
+        }
         _ => named.item.clone(),
     })
 }
@@ -432,6 +448,8 @@ mod tests {
     const OUTER: &str = "Caudra";
     const INNER: &str = "Release";
     const APP: &str = "builds";
+    const COLLECTION: &str = "default";
+    const NO_COLLECTION: &str = "beacons";
     const LIMITS: &str = "effort = \"high\"\n[tools]\nexcept = [\"shell\"]\n";
 
     /// The space `Caudra` with two limits and `Release` inside it with one.
@@ -498,12 +516,25 @@ mod tests {
     #[test_case(&["move", "app", APP, INNER], "app builds (home)\n" ; "move_an_item")]
     #[test_case(&["share", "app", APP, INNER], "app builds (use)\n" ; "share")]
     #[test_case(&["share", "app", APP, INNER, "--read"], "app builds (read)\n" ; "share_to_read")]
+    #[test_case(&["move", "memory", COLLECTION, INNER], "memory default (home)\n" ; "move_a_collection")]
+    #[test_case(&["share", "memory", COLLECTION, INNER], "memory default (read)\n" ; "share_a_collection")]
+    #[test_case(&["share", "memory", COLLECTION, INNER, "--use"], "memory default (use)\n" ; "share_a_collection_to_change")]
     fn a_change_shows_the_space_it_changed(args: &[&str], expected: &str) {
         let (_directory, state) = nested();
         let before = ran(&state, &["show", INNER]).unwrap();
         let after = ran(&state, args).unwrap();
         assert!(!before.contains(expected));
         assert!(after.contains(expected), "{after}");
+    }
+
+    #[test_case("move" ; "moved")]
+    #[test_case("share" ; "shared")]
+    fn an_unknown_collection_is_not(action: &str) {
+        let (_directory, state) = nested();
+        let before = ran(&state, &["show", INNER]).unwrap();
+        let refused = ran(&state, &[action, "memory", NO_COLLECTION, INNER]).unwrap_err();
+        assert!(refused.to_string().contains(NO_COLLECTION), "{refused}");
+        assert_eq!(ran(&state, &["show", INNER]).unwrap(), before);
     }
 
     #[test]

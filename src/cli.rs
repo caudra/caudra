@@ -2640,9 +2640,12 @@ pub enum SpaceAction {
         #[command(flatten)]
         item: SpaceItemArgs,
         space: String,
-        /// Let it read only
+        /// Let it read only, which is the default for memory
         #[arg(long)]
         read: bool,
+        /// Let it change the notes of a memory collection as well
+        #[arg(long = "use", conflicts_with_all = ["read", "stop"])]
+        write: bool,
         /// Stop sharing it with that space
         #[arg(long, conflicts_with = "read")]
         stop: bool,
