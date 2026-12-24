@@ -20,6 +20,7 @@ use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
 use caudra_agent::headless;
 use caudra_agent::incognito::Host as IncognitoHost;
+use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS, parse_handle};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
@@ -38,7 +39,7 @@ use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_serve::MailLink;
 use caudra_storage::history_search::HistoryScope;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, SessionOpenRetry,
@@ -817,6 +818,35 @@ fn build_stack(
     ))
 }
 
+/// The session whose shell started this process.
+fn calling_session() -> Option<SessionId> {
+    env::var(SESSION_VARIABLE).ok()?.parse().ok()
+}
+
+/// The space a new session is to work in: the one `--space` named, else the
+/// one of the session that started this process.
+fn asked_space(
+    named: Option<&str>,
+    caller: Option<SessionId>,
+    storage: &StateDir,
+) -> Result<Option<SpaceId>> {
+    if named.is_none() && caller.is_none() {
+        return Ok(None);
+    }
+    let database = SessionDatabase::open_state(&storage.for_class(StateClass::Persistent))?;
+    let tree = database.spaces().tree()?;
+    let named = named.map(|space| tree.find(space));
+    let caller = caller.map(|session| database.spaces().session_space(session));
+    match (named.transpose()?, caller.transpose()?.flatten()) {
+        (Some(named), Some(caller)) if named != caller => bail!(
+            "an agent in {:?} cannot start a session in {:?}",
+            tree.path(caller),
+            tree.path(named)
+        ),
+        (named, caller) => Ok(named.or(caller)),
+    }
+}
+
 /// The space a one-shot run or an SDK session works in. It runs on another
 /// model than the stack's where the space allows no such one.
 fn enter_space(
@@ -826,7 +856,8 @@ fn enter_space(
     session: Option<SessionId>,
     cwd: &Path,
 ) -> Result<SpaceContext> {
-    let space = spaces::enter(storage, session, None, cwd)?;
+    let asked = asked_space(cli.space.as_deref(), calling_session(), storage)?;
+    let space = spaces::enter(storage, session, asked, cwd)?;
     let Config { provider, ui, .. } = &mut stack.config;
     provider.model_policy = provider.model_policy.within(&space);
     if !provider.model_policy.allows(&stack.model.spec()) {
@@ -1653,6 +1684,12 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     if let Some(mode) = &permission_mode_override {
         tabs[focused].session.meta.permission_mode = Some(mode.clone());
     }
+    if let Some(space) = asked_space(cli.space.as_deref(), calling_session(), &storage)? {
+        let session = &mut tabs[focused].session;
+        let cwd = Path::new(&session.cwd);
+        spaces::enter(&storage, Some(session.id), Some(space), cwd)?;
+        session.set_space(Some(space));
+    }
     let mut warnings = resolved.warnings;
     warnings.extend(stack_warnings);
     warnings.extend(config_notices);
@@ -2215,6 +2252,8 @@ mod tests {
         SlotCombinations,
     };
     use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
     use caudra_ui::SessionAddress;
@@ -2232,6 +2271,8 @@ mod tests {
     const TEST_MODEL: &str = "test/model";
     const TEST_CWD: &str = "/tmp";
     const PATTERN_TEST_WAIT: Duration = Duration::from_secs(10);
+    const OUTER_SPACE: &str = "Caudra";
+    const OTHER_SPACE: &str = "Client";
     const PATTERN_TEST_SOURCE: &str = "history-test";
     const PATTERN_TEST_ANALYSIS: &str = "test-analysis/v1";
     const PATTERN_TEST_COMMAND: &str = "fixture-command";
@@ -2792,6 +2833,36 @@ mod tests {
                 .raw_permission_snapshot()
                 .unwrap()
         );
+    }
+
+    #[test_case(None, false => matches None ; "neither")]
+    #[test_case(Some(OUTER_SPACE), false => matches Some(Ok(true)) ; "named")]
+    #[test_case(None, true => matches Some(Ok(true)) ; "called_from_a_session")]
+    #[test_case(Some(OUTER_SPACE), true => matches Some(Ok(true)) ; "named_as_the_caller_works_in")]
+    #[test_case(Some(OTHER_SPACE), true => matches Some(Err(_)) ; "an_agent_never_leaves_its_space")]
+    fn a_run_works_in_the_space_it_was_asked_to(
+        named: Option<&str>,
+        called: bool,
+    ) -> Option<Result<bool>> {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("storage"));
+        fs::create_dir(storage.path()).unwrap();
+        let database = SessionDatabase::open_state(&storage).unwrap();
+        let [outer, _] = [OUTER_SPACE, OTHER_SPACE].map(|name| {
+            let space = NewSpace {
+                name: name.to_owned(),
+                parent: ALL_SPACES,
+                limits: Limits::default(),
+                default_mode: None,
+            };
+            database.spaces().create(space, TEST_MODEL).unwrap().id
+        });
+        let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
+        session.set_space(Some(outer));
+        session.save(&storage).unwrap();
+        asked_space(named, called.then_some(session.id), &storage)
+            .map(|asked| asked.map(|space| space == outer))
+            .transpose()
     }
 
     fn relocation_test_tab(storage: &StateDir, cwd: &Path) -> SessionTab {

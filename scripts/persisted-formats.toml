@@ -49,6 +49,14 @@ const = "RECEIPT_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "spaces-export"
+path = "src/cmd/space.rs"
+const = "FILE_VERSION"
+# v1 is the TOML `caudra space export` writes and `caudra space import` reads: each
+# space's path, mode, and limits.
+kind = "record"
+
+[[tracked]]
 name = "link-node-key"
 path = "caudra-link/src/identity.rs"
 const = "IDENTITY_VERSION"

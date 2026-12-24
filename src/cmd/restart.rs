@@ -67,6 +67,7 @@ const DROPPED: &[&str] = &[
     "model",
     "verbose",
     "continue_session",
+    "space",
     "session",
     "output_format",
     "input_format",

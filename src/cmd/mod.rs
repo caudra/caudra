@@ -35,6 +35,8 @@ mod service;
 mod session_controls;
 #[cfg(unix)]
 mod session_holder;
+#[cfg(debug_assertions)]
+mod space;
 mod speed;
 mod storage;
 mod subcmd;
@@ -675,6 +677,8 @@ pub fn dispatch(
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
         Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
+        #[cfg(debug_assertions)]
+        Some(Command::Space { json, action }) => space::run(action, json)?,
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
         Some(Command::Computer { node, action }) => {
             return computer::run(action, node, &cli).map(Finish::Exit);

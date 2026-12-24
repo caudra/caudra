@@ -34,6 +34,8 @@ use caudra_storage::messages::{
 use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::ItemKind;
+use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
 use caudra_storage::usage_merge::{UsageCutoff, UsageSubject};
 use caudra_storage::version::UpdateChannel;
 use caudra_ui::SessionAddress;
@@ -74,6 +76,10 @@ const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall
 const MACHINE_PROFILE_FORMAT: &str = "Use NODE:NAME: a machine's label, node id, or self, then the name `computer firewall list` shows.";
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
+/// What clears a value of a space.
+const NONE: &str = "none";
+const INVALID_BUDGET: &str = "write a budget as 20/day in dollars, \"5000000 tokens/week\", or none; the period is day, week, or month";
+const TOKENS_SUFFIX: &str = "tokens";
 const DEFAULT_HOME_GIB: u32 = 8;
 const DEFAULT_DISPOSABLE_MINUTES: u32 = 60;
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
@@ -171,6 +177,10 @@ pub struct Cli {
     /// Include full turn-by-turn messages in --print output
     #[arg(long)]
     pub verbose: bool,
+
+    /// Work in this space, given by its name, path, or id. Without it, a session works in the space its folder's project belongs to
+    #[arg(long, value_name = "SPACE", hide = true)]
+    pub space: Option<String>,
 
     /// Resume the most recent session in this directory
     #[arg(short = 'c', long = "continue")]
@@ -801,6 +811,15 @@ pub enum Command {
         json: bool,
         #[command(subcommand)]
         action: Option<ProjectAction>,
+    },
+    /// Group projects into spaces, and limit what the agents in each may use and spend
+    #[cfg(debug_assertions)]
+    Space {
+        /// Print the result as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<SpaceAction>,
     },
     /// Manage the built-in browser of caudra serve
     Browser {
@@ -2581,6 +2600,140 @@ pub enum ProjectAction {
     },
 }
 
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum SpaceAction {
+    /// List the spaces, each below the one it is in
+    List,
+    /// Show a space: every limit on it and where the limit comes from, what the space holds, and what it spent
+    Show {
+        /// The space's name, its path such as Caudra/Release, or its id
+        space: String,
+    },
+    /// Create a space. Its agents start in YOLO unless --mode says otherwise
+    New {
+        name: String,
+        /// Put it inside this space, so the limits there hold in it too
+        #[arg(long = "in", value_name = "SPACE")]
+        parent: Option<String>,
+        #[command(flatten)]
+        edit: SpaceEdit,
+    },
+    /// Rename a space, put it inside another one, or change its limits
+    Set {
+        space: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Put it inside this space. "All spaces" takes it back out
+        #[arg(long = "in", value_name = "SPACE")]
+        parent: Option<String>,
+        #[command(flatten)]
+        edit: SpaceEdit,
+    },
+    /// Move a project, or something else a space holds, to another space. The sessions of a project move along
+    Move {
+        #[command(flatten)]
+        item: SpaceItemArgs,
+        space: String,
+    },
+    /// Let another space use something without moving it there
+    Share {
+        #[command(flatten)]
+        item: SpaceItemArgs,
+        space: String,
+        /// Let it read only
+        #[arg(long)]
+        read: bool,
+        /// Stop sharing it with that space
+        #[arg(long, conflicts_with = "read")]
+        stop: bool,
+    },
+    /// Stop what runs in a space and in the spaces inside it, until you resume it
+    Pause { space: String },
+    /// Let agents work in a paused space again
+    Resume { space: String },
+    /// Delete a space and move what it holds to another one
+    Delete {
+        space: String,
+        /// The space that takes its projects, sessions, and inner spaces
+        #[arg(long, value_name = "SPACE")]
+        into: String,
+        /// Confirm the deletion without prompting
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List the changes to one space, or to all of them, newest first
+    History { space: Option<String> },
+    /// Print every space with its mode and limits as TOML
+    Export,
+    /// Create and update spaces from a file `caudra space export` printed. Spaces it leaves out stay as they are
+    Import {
+        /// The file, or - for standard input
+        file: PathBuf,
+    },
+}
+
+#[derive(Args, Debug, PartialEq)]
+pub struct SpaceItemArgs {
+    /// What to move or share: project, memory, computer, browser_profile, agent, topic, app, or secret
+    #[arg(value_name = "KIND")]
+    pub kind: ItemKind,
+    /// Its name or id
+    #[arg(value_name = "ITEM")]
+    pub item: String,
+}
+
+#[derive(Args, Debug, PartialEq)]
+pub struct SpaceEdit {
+    /// The mode new sessions start in: ask, auto, or yolo; none for the mode this machine uses
+    #[arg(long, value_name = "MODE", value_parser = parse_space_mode)]
+    pub mode: Option<OrNone<PermissionMode>>,
+    /// Replace the limits with the ones in this TOML file, or in standard input for -
+    #[arg(long, value_name = "FILE")]
+    pub limits: Option<PathBuf>,
+    /// The most its agents may spend, such as 20/day in dollars at list price or "5000000 tokens/week"; none for no budget
+    #[arg(long, value_name = "BUDGET", value_parser = parse_budget)]
+    pub budget: Option<OrNone<Budget>>,
+}
+
+/// A value the word `none` clears.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrNone<T>(pub Option<T>);
+
+impl<T> OrNone<T> {
+    fn parse(value: &str, parse: impl FnOnce(&str) -> Result<T, String>) -> Result<Self, String> {
+        let set = (value != NONE).then(|| parse(value)).transpose()?;
+        Ok(Self(set))
+    }
+}
+
+fn parse_space_mode(value: &str) -> Result<OrNone<PermissionMode>, String> {
+    OrNone::parse(value, parse_permission_mode)
+}
+
+fn parse_budget(value: &str) -> Result<OrNone<Budget>, String> {
+    OrNone::parse(value, |value| {
+        budget(value).ok_or_else(|| INVALID_BUDGET.to_owned())
+    })
+}
+
+fn budget(value: &str) -> Option<Budget> {
+    let (amount, per) = value.split_once('/')?;
+    let per: BudgetPeriod = serde_json::from_value(Value::String(per.trim().to_owned())).ok()?;
+    let amount = amount.trim();
+    Some(match amount.strip_suffix(TOKENS_SUFFIX) {
+        Some(tokens) => Budget {
+            usd: None,
+            tokens: Some(tokens.trim().parse().ok()?),
+            per,
+        },
+        None => Budget {
+            usd: Some(amount.trim_start_matches('$').parse().ok()?),
+            tokens: None,
+            per,
+        },
+    })
+}
+
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum MemoryAction {
     /// List the collections this machine shares with nodes, with each
@@ -3613,6 +3766,16 @@ mod tests {
             refused.err().map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
         );
+    }
+
+    #[test_case("20/day" => Some((Some(20.0), None, BudgetPeriod::Day)) ; "dollars")]
+    #[test_case("$2.50 / week" => Some((Some(2.5), None, BudgetPeriod::Week)) ; "dollars_with_a_sign")]
+    #[test_case("5000000 tokens/month" => Some((None, Some(5_000_000), BudgetPeriod::Month)) ; "tokens")]
+    #[test_case("20" => None ; "no_period")]
+    #[test_case("20/year" => None ; "unknown_period")]
+    #[test_case("much/day" => None ; "no_number")]
+    fn a_budget_parses(value: &str) -> Option<(Option<f64>, Option<u64>, BudgetPeriod)> {
+        budget(value).map(|budget| (budget.usd, budget.tokens, budget.per))
     }
 
     #[test]
