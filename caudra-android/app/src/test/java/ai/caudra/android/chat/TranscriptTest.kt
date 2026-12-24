@@ -43,6 +43,43 @@ class TranscriptTest {
         assertEquals(entries.last().key, findInConversation(entries, "after", null)?.key)
     }
 
+    private fun notice(id: String, text: String, tone: String = "info", observation: Boolean = true, slot: String? = null) = JSONObject().put("eventId", id)
+        .put("event", JSONObject().put("type", "notice").put("tone", tone).put("text", text).put("observation", observation).putOpt("slot", slot))
+
+    @Test fun quietNoticesStackAndCallsToAttentionStandAlone() {
+        transcript.event(notice("a", "<system-reminder>\n# Long running shell\n\nIt runs since 10 minutes.\n</system-reminder>"))
+        transcript.event(notice("b", "Files changed"))
+        transcript.event(notice("c", "Out of accounts", tone = "warning"))
+        transcript.event(notice("d", "Goal check 1", slot = "goal:1", observation = false))
+        transcript.event(notice("e", "Goal met", tone = "success", slot = "goal:1", observation = false))
+        val rows = transcript.snapshot().map { it as Notices }
+        assertEquals(listOf(2, 1, 1), rows.map { it.items.size })
+        assertEquals("Long running shell" to "It runs since 10 minutes.", noticeParts(rows[0].items[0].text))
+        assertEquals(SystemNotice("Goal met", NoticeTone.Success), rows[2].items.single())
+        assertEquals(rows[0].key, findInConversation(rows, "files changed", null)?.key)
+    }
+
+    @Test fun earlierPagesTellTheirNoticesAfterTheUpdateThatCarriesThem() {
+        val carried = chunk("user_message_chunk", "hi", "u").put("_meta", JSONObject().put("caudra", JSONObject().put("notices", JSONArray().put(notice("history:n", "Reminder")))))
+        val result = JSONObject().put("snapshotChanged", false).put("snapshotId", "v").put("start", 0).put("end", 2).put("total", 2)
+            .put("prevCursor", JSONObject.NULL).put("updates", JSONArray().put(carried).put(chunk("agent_message_chunk", "hello", "a")))
+        assertEquals(listOf("user:u", "notice:history:n", "agent:a"), History(2, "v").page(result).first.snapshot().map { it.key })
+    }
+
+    @Test fun aTurnSaysWhyItEndedAndDropsACompactionItNeverFinished() {
+        fun event(type: String) = transcript.event(JSONObject().put("event", JSONObject().put("type", type)))
+        event("compacting")
+        assertFalse((transcript.snapshot().single() as Compaction).complete)
+        event("compaction_done")
+        assertTrue((transcript.snapshot().single() as Compaction).complete)
+        event("compacting")
+        transcript.turnEnded("p", "cancelled", null)
+        transcript.turnEnded("q", null, "Overloaded")
+        transcript.turnEnded("r", "end_turn", null)
+        val told = transcript.snapshot().drop(1).map { (it as Notices).items.single() }
+        assertEquals(listOf(SystemNotice("Stopped."), SystemNotice("Overloaded", NoticeTone.Error)), told)
+    }
+
     @Test fun oldInlineToolImagesGiveUpTheirDataAndKeepTheirCaption() {
         fun image(id: String) = transcript.apply(JSONObject().put("sessionUpdate", "tool_call_update").put("toolCallId", id).put("status", "completed")
             .put("_meta", JSONObject().put("caudra", JSONObject().put("output", JSONObject().put("Image", JSONObject().put("text", id).put("source",

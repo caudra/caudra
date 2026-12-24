@@ -123,8 +123,12 @@ internal fun EntryRow(
 ) {
     if (entry is Compaction) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text("Context compacted here", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (entry.complete) "Context compacted here" else "Compacting context…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        return
+    }
+    if (entry is Notices) {
+        CompositionLocalProvider(LocalFindHighlight provides find) { NoticeRow(entry, Modifier.findRow(find)) }
         return
     }
     val sources = remember(entry) { entry.passageSources() }
@@ -144,7 +148,7 @@ internal fun EntryRow(
                         Role.Thought -> Thought(entry.text, streaming)
                     }
                     is ToolCall -> ToolCard(entry, read)
-                    is Compaction -> Unit
+                    is Compaction, is Notices -> Unit
                 }
             }
         }

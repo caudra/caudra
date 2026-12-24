@@ -192,6 +192,25 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun aFailedTurnIsARowOfTheConversationAndARefusedPromptIsNot() = runTest {
+        val chat = controller()
+        chat.start()
+        runCurrent()
+        server.push(JSONObject("""{"method":"$TURN_STARTED","params":{"sessionId":"$SESSION","promptId":"elsewhere"}}"""))
+        server.push(JSONObject("""{"method":"$TURN_ENDED","params":{"sessionId":"$SESSION","promptId":"elsewhere","error":{"message":"Overloaded"}}}"""))
+        server.push(JSONObject("""{"method":"$SESSION_DELIVERY","params":{"sessionId":"$SESSION","kind":"retrying","message":"Saving again"}}"""))
+        runCurrent()
+        assertEquals(listOf("Overloaded", "Saving again"), chat.state.value.entries.map { (it as Notices).text })
+        assertNull(chat.state.value.notice)
+        assertTrue(chat.send("hello"))
+        advanceUntilIdle()
+        server.push(JSONObject().put("id", server.sentFor(SESSION_PROMPT).single().get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED)))
+        advanceUntilIdle()
+        assertEquals(REFUSED, chat.state.value.notice)
+        assertEquals(2, chat.state.value.entries.size)
+        chat.close()
+    }
+
     private fun sideNotice(method: String, run: Int, body: JSONObject, session: String = SESSION) {
         val params = body.put("sessionId", session).put("asideId", run.toString()).put("runId", run).put("threadId", 1)
         server.push(JSONObject().put("method", method).put("params", params))

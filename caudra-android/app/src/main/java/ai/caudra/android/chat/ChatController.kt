@@ -57,6 +57,7 @@ private const val MOVED = "This checkout changed or is no longer available. Choo
 private const val UNCERTAIN = "The worktree may have been created. Check the list and choose a checkout before trying again."
 private const val ANSWER_NOT_SENT = "The answer did not reach the server."
 private const val OUTBOX_ERROR = "Couldn’t update saved messages. Check this phone’s storage and reconnect."
+private const val STOP_FAILED = "stop-failed"
 private const val PROMPT_RETRY = "promptRetry"
 private const val SESSION_IN_USE = -32001
 private const val PAGE_TIMEOUT_MS = 30_000L
@@ -185,8 +186,8 @@ internal class ChatController(
     private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
-    val children = ChildWork(scope)
     private val transcript = Transcript()
+    val children = ChildWork(scope) { transcript.notice("guidance:${it.id}:${it.ref.run}", "${it.label} ended before reading the guidance.", NoticeTone.Warning) }
     private var node = opening?.node?.takeIf { it.isNotBlank() } ?: SELF_NODE
     private val host = opening?.host?.takeIf { node == SELF_NODE }
     private var sessionId = opening?.id
@@ -404,8 +405,9 @@ internal class ChatController(
             val params = promptParams(id, pending.prompt, pending.message, text.trim())
             params.getJSONObject("_meta").getJSONObject("caudra").put("delivery", Lane.Next.wire)
             try {
-                connection.peer.request(SESSION_PROMPT, params)
+                val answer = connection.peer.request(SESSION_PROMPT, params)
                 accepted(connection, pending)
+                finishPrompt(connection, pending.prompt, answer.text("stopReason"))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -414,18 +416,19 @@ internal class ChatController(
                         connection.admission = null
                         mutableState.update { it.copy(sending = false) }
                     }
-                    mutableState.update { it.copy(notice = reason(failure)) }
+                    if (!finishPrompt(connection, pending.prompt, error = reason(failure))) mutableState.update { it.copy(notice = reason(failure)) }
                 }
-            } finally {
-                finishPrompt(connection, pending.prompt)
             }
         }
     }
 
-    private fun finishPrompt(connection: Connection, id: String) {
-        if (current !== connection || connection.activePrompt != id) return
+    private fun finishPrompt(connection: Connection, id: String, stopReason: String? = null, error: String? = null): Boolean {
+        if (current !== connection || connection.activePrompt != id) return false
         connection.activePrompt = null
+        transcript.turnEnded(id, stopReason, error)
         mutableState.update { it.copy(running = false, stopping = false) }
+        flush()
+        return true
     }
 
     private fun queueConnection(queue: OwnerQueue, item: WaitingPrompt, action: QueueAction): Connection? {
@@ -926,16 +929,17 @@ internal class ChatController(
             flush()
             connection.activePrompt = entry.promptId
             mutableState.update { it.copy(running = true) }
-            submit()
+            val answer = submit()
             connection.received.add(entry.messageId)
-            finishPrompt(connection, entry.promptId)
+            finishPrompt(connection, entry.promptId, answer.text("stopReason"))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: RpcError) {
             if (current === connection) {
-                finishPrompt(connection, entry.promptId)
-                mutableState.update { it.copy(notice = reason(failure)) }
-                if (attempt in state.value.pending && attempt.messageId !in connection.received) {
+                val refused = attempt in state.value.pending && attempt.messageId !in connection.received
+                val told = finishPrompt(connection, entry.promptId, error = reason(failure).takeUnless { refused })
+                if (refused || !told) mutableState.update { it.copy(notice = reason(failure)) }
+                if (refused) {
                     transcript.withdraw(attempt.messageId)
                     flush()
                     change { outbox.replace(attempt, attempt.copy(delivery = Delivery.Rejected)) }
@@ -1104,8 +1108,8 @@ internal class ChatController(
             }
             TURN_ENDED -> if (ours(params)) {
                 connection.activePrompt = null
-                val error = params.text("error") ?: params.optJSONObject("error")?.text("message")
-                mutableState.update { it.copy(running = false, stopping = false, notice = error ?: it.notice) }
+                transcript.turnEnded(params.text("promptId"), params.text("stopReason"), params.text("error") ?: params.optJSONObject("error")?.text("message"))
+                mutableState.update { it.copy(running = false, stopping = false) }
             }
             REQUEST_RESOLVED, CANCEL_REQUEST -> RpcId.of(params.opt("requestId"))?.let(::withoutAsk)
             REQUEST_REFUSED -> RpcId.of(params.opt("requestId"))?.let { id ->
@@ -1120,6 +1124,10 @@ internal class ChatController(
             MODELS_CHANGED -> if (sessionId == null && models != null) {
                 models = ModelCatalog.parse(params) ?: models
                 mutableState.update { it.copy(start = it.start?.let { choices.controls(node, models) }) }
+            }
+            SESSION_DELIVERY -> if (ours(params)) {
+                val tone = if (params.text("kind") == STOP_FAILED) NoticeTone.Error else NoticeTone.Info
+                transcript.notice("delivery:${newId()}", params.text("message").orEmpty(), tone)
             }
             SESSION_RENAMED -> if (ours(params)) renamed = params.text("title")
             SESSION_CLOSED -> if (ours(params)) {

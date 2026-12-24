@@ -13,7 +13,7 @@ private val ID_PREFIXES = setOf("user", "agent", "thought", "tool")
 
 internal enum class ChildShown { Rows, Loading, Empty, Failed }
 
-private class HeldPage(val previous: Int?, val end: Int, val updates: List<JSONObject>)
+private class HeldPage(val previous: Int?, val end: Int, val updates: List<JSONObject>, val notices: List<ChildNotice>)
 
 private fun storedId(id: String): String = id.substringBefore(THOUGHT_INFIX)
 
@@ -34,6 +34,18 @@ private fun positional(updates: List<JSONObject>, start: Int): List<JSONObject> 
         val id = update.text("messageId") ?: return@map update
         JSONObject(update.toString()).put("messageId", ids.getOrPut(id) { "$start:${ids.size}" })
     }
+}
+
+private fun Transcript.show(page: HeldPage) {
+    val notices = ArrayDeque(page.notices)
+    fun tell(before: Int) {
+        while (notices.isNotEmpty() && notices.first().messageIndex <= before) notices.removeFirst().let { notice(it.key, it.text, observation = true) }
+    }
+    for (update in page.updates) {
+        (update.optJSONObject("_meta")?.optJSONObject("caudra")?.opt("messageIndex") as? Int)?.let(::tell)
+        apply(update)
+    }
+    tell(Int.MAX_VALUE)
 }
 
 private fun ended(entry: Entry?): Boolean = entry is ToolCall && (entry.status == ToolStatus.Done || entry.status == ToolStatus.Failed)
@@ -109,7 +121,7 @@ internal class ChildConversation(paged: Boolean) {
             val id = event.text("messageId")?.let(::storedId) ?: return
             discard(listOf(id) + owners.filterValues { it == id }.keys)
         }
-        live.event(params)
+        ChildNotice.parse(params)?.let { live.notice(it.key, it.text, observation = true) } ?: live.event(params)
         changed = changed || live.changed
     }
 
@@ -232,7 +244,7 @@ internal class ChildConversation(paged: Boolean) {
         val end = page.end ?: page.nextCursor ?: page.total ?: start
         val updates = if (page.stableIds) page.updates else positional(page.updates, start)
         pages.entries.removeIf { (heldStart, heldPage) -> heldStart == start || heldStart < end && start < heldPage.end }
-        pages[start] = HeldPage(page.prevCursor?.takeIf { it in 0 until start }, end, updates)
+        pages[start] = HeldPage(page.prevCursor?.takeIf { it in 0 until start }, end, updates, page.notices)
         while (pages.size > MAX_PAGES) pages.pollFirstEntry()
         for (id in read.have) verdicts[id] = id in page.saved
         reading = null
@@ -249,8 +261,8 @@ internal class ChildConversation(paged: Boolean) {
         stale = false
         failed = false
         val saved = Transcript(SAVED_PAGE)
-        for (heldPage in pages.values) heldPage.updates.forEach(saved::apply)
-        savedEntries = saved.snapshot()
+        for (heldPage in pages.values) saved.show(heldPage)
+        savedEntries = saved.rows()
         savedKeys = savedEntries.mapTo(HashSet()) { it.key }
         savedIds = savedKeys.mapNotNullTo(HashSet(), ::entryId)
         changed = true
@@ -258,8 +270,8 @@ internal class ChildConversation(paged: Boolean) {
     }
 
     fun entries(liveOnly: Boolean): List<Entry> {
-        if (live.changed) liveEntries = live.snapshot()
-        if (!paged || liveOnly) return liveEntries.takeLast(MAX_SHOWN)
+        if (live.changed) liveEntries = live.rows()
+        if (!paged || liveOnly) return liveEntries.stacked().takeLast(MAX_SHOWN)
         val livePositions = liveEntries.associateBy { it.key }
         val merged = savedEntries.mapTo(ArrayList()) { saved ->
             val mine = livePositions[saved.key]
@@ -276,7 +288,7 @@ internal class ChildConversation(paged: Boolean) {
                 if (id == null || id !in discarded && verdicts[id] == false && owners[id]?.let { verdicts[it] == true || it in savedIds } != true) merged += entry
             }
         }
-        return merged.takeLast(MAX_SHOWN)
+        return merged.stacked().takeLast(MAX_SHOWN)
     }
 
     fun published() {

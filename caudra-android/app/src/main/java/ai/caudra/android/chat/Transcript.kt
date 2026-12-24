@@ -16,6 +16,7 @@ private const val TODO_LIST = "TodoList"
 private const val BATCH = "Batch"
 private const val SUCCESS = "Success"
 private const val CANCELLED = "cancelled"
+private const val STOPPED = "Stopped."
 private val ANSWERS = setOf(AGENT_CHUNK, THOUGHT_CHUNK, TOOL_CALL)
 internal const val TOOL_KEY_PREFIX = "tool:"
 private const val DEFAULT_TOOL_TITLE = "Tool call"
@@ -50,7 +51,7 @@ internal sealed interface Entry {
 
 internal data class Message(override val key: String, val role: Role, val text: String, val sent: SentContent? = null) : Entry
 
-internal data class Compaction(override val key: String) : Entry
+internal data class Compaction(override val key: String, val complete: Boolean = true) : Entry
 
 internal data class ToolCall(
     override val key: String,
@@ -218,6 +219,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
     private val batchWrites = HashMap<String, TreeMap<Int, TodoProgress>>()
     private var latest: String? = null
     private var plan: TodoProgress? = null
+    private var compacting: String? = null
 
     var title: String? = null
         private set
@@ -231,10 +233,12 @@ internal class Transcript(private val page: String = "", private val stored: Boo
     var wait: RequestWait? = null
         private set
 
-    fun snapshot(): List<Entry> {
+    fun rows(): List<Entry> {
         changed = false
         return entries.toList()
     }
+
+    fun snapshot(): List<Entry> = rows().stacked()
 
     fun progress(complete: Boolean): TodoProgress? = latest?.let(writers::get) ?: plan.takeIf { complete }
 
@@ -247,6 +251,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
         batchWrites.clear()
         latest = null
         plan = null
+        compacting = null
         imageEcho = null
         prefill = null
         wait = null
@@ -293,6 +298,21 @@ internal class Transcript(private val page: String = "", private val stored: Boo
         }
     }
 
+    fun notice(key: String, text: String, tone: NoticeTone = NoticeTone.Info, observation: Boolean = false) {
+        if (text.isBlank()) return
+        val notice = Notices(key, listOf(SystemNotice(text, tone, observation)))
+        val position = positions[key]
+        if (position == null) put(notice) else replace(position, notice)
+    }
+
+    fun turnEnded(promptId: String?, stopReason: String?, error: String?) {
+        compacting?.let { open -> remove { it.key == open } }
+        compacting = null
+        val key = "turn:${promptId ?: "$page${minted++}"}"
+        if (error != null) notice(key, error, NoticeTone.Error)
+        else if (stopReason == CANCELLED) notice(key, STOPPED)
+    }
+
     private fun remove(matches: (Entry) -> Boolean) {
         if (!entries.removeAll(matches)) return
         positions.clear()
@@ -328,6 +348,19 @@ internal class Transcript(private val page: String = "", private val stored: Boo
             REQUEST_WAIT, RETRY -> {
                 wait = requestWait(event, now())
                 if ((wait as? RequestWait.Provider)?.accepted != true) prefill = null
+            }
+            NOTICE -> {
+                val id = event.text("slot") ?: params.text("eventId") ?: "$page${minted++}"
+                notice("$NOTICE:$id", event.text("text").orEmpty(), NoticeTone.of(event.text("tone")), event.optBoolean("observation"))
+            }
+            "compacting" -> if (compacting == null) {
+                val key = "compaction#$page${minted++}"
+                compacting = key
+                put(Compaction(key, complete = false))
+            }
+            "compaction_done" -> {
+                compacting?.let { replace(positions.getValue(it), Compaction(it)) }
+                compacting = null
             }
             "batch_progress", "code_progress" -> {
                 var id = event.text("id") ?: return

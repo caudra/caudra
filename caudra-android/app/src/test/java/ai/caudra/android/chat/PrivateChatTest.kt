@@ -77,7 +77,7 @@ private class PrivateServer(
         when (it) {
             is Message -> "${it.role}: ${it.text}"
             is ToolCall -> it.summary().run { "$tone: ${listOfNotNull(verb, target.ifEmpty { null }).joinToString(" ")}" }
-            is Compaction -> it.key
+            is Compaction, is Notices -> it.key
         }
     }
 

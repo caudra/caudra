@@ -291,6 +291,35 @@ class ChildWorkTest {
         assertTrue(work.child().queuedGuidance.isEmpty())
     }
 
+    @Test fun whatAChildWasToldKeepsItsPlaceBetweenLiveAndSavedPages() = runTest {
+        val told = JSONObject("""{"eventId":"live","event":{"type":"injected","text":"<system-reminder>\nStill running\n</system-reminder>","message_id":"n1"}}""")
+        val work = work(ready = false)
+        work.receive(SUBAGENT_SPAWNED, spawned(CHILD))
+        work.receive(STRUCTURED_EVENT, JSONObject(told.toString()).put("sessionId", childSession(ROOT, CHILD)))
+        work.flush()
+        assertEquals("Still running", (work.child().entries.single() as Notices).text)
+        work.ready(FEATURES)
+        work.open(CHILD)
+        runCurrent()
+        fun indexed(kind: String, id: String, index: Int) = chunk(kind, id, id).put("_meta", JSONObject("""{"caudra":{"messageIndex":$index}}"""))
+        val saved = page(listOf(indexed("user_message_chunk", "u1", 0), indexed("agent_message_chunk", "m1", 2)), total = 3)
+        saved.put("notices", JSONArray().put(told.put("eventId", "history:n1").put("messageIndex", 1)))
+        rpc.last(TASK_TRANSCRIPT).answer.complete(saved)
+        runCurrent()
+        assertEquals(listOf("user:u1", "notice:n1", "agent:m1"), work.child().entries.map { it.key })
+    }
+
+    @Test fun guidanceAChildNeverReadIsReportedWhenItEnds() = runTest {
+        val unread = mutableListOf<String>()
+        val work = ChildWork(backgroundScope) { unread += it.label }.also { it.attach(rpc, ROOT); it.ready(FEATURES) }
+        work.receive(SUBAGENT_SPAWNED, spawned(CHILD))
+        val queued = JSONObject().put("type", GUIDANCE_QUEUED).put("task_id", CHILD).put("id", "g").put("text", "use the cache")
+        work.receive(STRUCTURED_EVENT, JSONObject().put("sessionId", ROOT).put("event", queued))
+        val finished = JSONObject().put("sessionId", ROOT).put("subagentId", CHILD).put("status", "completed")
+        repeat(2) { work.receive(SUBAGENT_FINISHED, finished) }
+        assertEquals(listOf("Look around"), unread)
+    }
+
     @Test fun visibleTextDropsControlsAndBidiOverridesButKeepsEmoji() {
         val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67"
         assertEquals("ab c $family", visible("a\u0000b\u202E c $family", CHILD_LABEL_LIMIT))
