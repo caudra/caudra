@@ -1054,10 +1054,14 @@ impl TurnAssembler {
         .await
     }
 
-    /// The instructions in the files under `{cwd}`.
+    /// The instructions in the files under `{cwd}`, as the session's space
+    /// reads them.
     async fn read_instructions(&self) -> Instructions {
-        let cwd = self.cwd();
-        smol::unblock(move || agent::load_instructions(&cwd)).await
+        let (cwd, space) = (self.cwd(), self.base.space.clone());
+        smol::unblock(move || {
+            agent::load_instructions(&cwd, agent::sees_learned_instructions(&space))
+        })
+        .await
     }
 
     fn compose_system(

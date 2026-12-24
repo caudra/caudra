@@ -72,7 +72,7 @@ pub(crate) use instructions::{INSTRUCTION_FILES, LOCAL_INSTRUCTION_FILE};
 pub use instructions::{
     InstructionBaseline, InstructionScope, Instructions, LoadedInstructions, build_system_prompt,
     environment_block, find_subdirectory_instructions, is_instruction_file, load_instruction_text,
-    load_instructions,
+    load_instructions, sees_learned_instructions,
 };
 pub use live_switch::{ConversationControl, LiveSwitch, SettingsChange};
 pub use provider_projection::{ProjectedHistory, project_for_inspection, project_request};

@@ -1278,8 +1278,11 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         "{task_system_prompt_profiles}",
         bindings.task_tool_summary(BUILTIN_TASK_PROFILE_DESCRIPTION),
     );
-    let cwd = vars.apply("{cwd}").into_owned();
-    let instructions = smol::unblock(move || crate::agent::load_instruction_text(&cwd)).await;
+    let (cwd, space) = (vars.apply("{cwd}").into_owned(), ctx.space.clone());
+    let instructions = smol::unblock(move || {
+        crate::agent::load_instruction_text(&cwd, crate::agent::sees_learned_instructions(&space))
+    })
+    .await;
     let mut routed = match spec.model {
         Some(_) => None,
         None => {

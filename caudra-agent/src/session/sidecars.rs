@@ -552,7 +552,7 @@ pub async fn task_host(
         ToolFilter::ceiling_from_config(&base.config, assembler.excluded_tools()),
     );
     let loaded_instructions =
-        agent::load_instructions(&params.task_environment.apply(CWD_VAR)).loaded;
+        agent::load_instructions(&params.task_environment.apply(CWD_VAR), true).loaded;
     TaskHostContext::from_agent_params(
         &params,
         HostExtras {

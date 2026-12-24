@@ -1812,7 +1812,9 @@ pub fn prompt(
     names: bool,
 ) -> Result<()> {
     use crate::cli::PromptVariant;
-    use caudra_agent::agent::{build_system_prompt, environment_block, load_instruction_text};
+    use caudra_agent::agent::{
+        build_system_prompt, environment_block, load_instruction_text, sees_learned_instructions,
+    };
     use caudra_agent::memory::baseline::{MemoryBaseline, open_store as open_memory_store};
     use caudra_agent::memory::collections::Collections;
     use caudra_agent::prompt::{
@@ -1840,7 +1842,7 @@ pub fn prompt(
     super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     let cwd_str = cwd.to_string_lossy();
-    let instructions = load_instruction_text(&cwd_str);
+    let instructions = load_instruction_text(&cwd_str, sees_learned_instructions(&space));
     let prompt_profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
     let profile_name = prompt_profiles.starting(
         cli.system_prompt_profile.as_deref(),

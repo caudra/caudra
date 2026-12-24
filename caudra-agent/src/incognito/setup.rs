@@ -13,7 +13,9 @@ use caudra_storage::sessions::StoredMode;
 use caudra_storage::usage_ledger::LedgerPurpose;
 
 use super::Host;
-use crate::agent::{Instructions, build_system_prompt, load_instructions};
+use crate::agent::{
+    Instructions, build_system_prompt, load_instructions, sees_learned_instructions,
+};
 use crate::context::RequestPrefix;
 use crate::memory::baseline::MemoryBaseline;
 use crate::memory::collections::Collections;
@@ -207,7 +209,7 @@ fn read_project(
         .view()
         .map(str::to_owned);
     Ok(Project {
-        instructions: load_instructions(&cwd.to_string_lossy()),
+        instructions: load_instructions(&cwd.to_string_lossy(), sees_learned_instructions(space)),
         memory,
         permissions,
     })
