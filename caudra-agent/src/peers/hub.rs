@@ -42,7 +42,7 @@ use crate::permissions::hex_encode;
 
 pub use super::hub_store::{InboxChanged, SqliteMailStore};
 pub use caudra_storage::mail::{AgentPin, MailCounts, NewMail, QueuedMail};
-pub use command::{ExternalSender, HubHistory};
+pub use command::{ExternalSender, HubHistory, OWNER_ONLY};
 
 use super::mail::{
     MAIL_BACKLOG, MailClient, MailError, MailFrame, MailFuture, MailSettlement, SenderNode,

@@ -842,9 +842,7 @@ fn asked_space(
     let Some(caller) = caller else {
         return Ok(named.map(|space| tree.find(space)).transpose()?);
     };
-    let home = spaces
-        .session_space(caller)?
-        .or((!tree.is_divided()).then_some(GENERAL));
+    let home = spaces.settled_space(caller)?;
     let asked = named.map_or(home, |space| tree.find(space).ok());
     ensure!(home.is_some() && asked == home, OWN_SPACE);
     Ok(home)

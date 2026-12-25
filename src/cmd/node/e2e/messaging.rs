@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_agent::AgentMode;
+use caudra_agent::peers::mail::MailActor;
 use caudra_agent::peers::{
     PeerDescriptor, PeerHost, PeerSession, RequestIdentity, STATUS_QUEUED, SendReceipt,
 };
@@ -110,7 +111,15 @@ pub(super) fn message(
         panic!("{NOT_A_MESSAGE_COMMAND}");
     };
     let (mut out, mut warnings) = (Vec::new(), Vec::new());
-    let code = on_machine(state, link, action, &mut out, &mut warnings).unwrap();
+    let code = on_machine(
+        state,
+        link,
+        MailActor::Owner,
+        action,
+        &mut out,
+        &mut warnings,
+    )
+    .unwrap();
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -280,7 +289,14 @@ fn caudra_message_subscriptions_belong_to_a_subscribe_token() {
         let Some(Command::Message { action }) = cli.command else {
             panic!("{NOT_A_MESSAGE_COMMAND}");
         };
-        let refused = on_machine(&state, &link, action, &mut Vec::new(), &mut Vec::new());
+        let refused = on_machine(
+            &state,
+            &link,
+            MailActor::Owner,
+            action,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
 
         let created = &json_lines(&created)[0];
         assert_eq!(created[FILTER_FIELD][KINDS_FIELD][0], KIND);
@@ -305,6 +321,7 @@ fn caudra_message_tokens_need_the_server_of_this_machine() {
     let refused = on_machine(
         &state,
         &LinkConfig::default(),
+        MailActor::Owner,
         action,
         &mut Vec::new(),
         &mut Vec::new(),

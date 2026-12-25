@@ -670,14 +670,8 @@ pub fn dispatch(
         }
         Some(Command::Embeddings { action }) => embeddings::run(action, &cli)?,
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
-        Some(Command::Agents { action }) => {
-            message::require_owner()?;
-            agents::run(action, &cli)?;
-        }
-        Some(Command::Commissions { action }) => {
-            message::require_owner()?;
-            commissions::run(action, &cli)?;
-        }
+        Some(Command::Agents { action }) => agents::run(action, &cli)?,
+        Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
         Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
         #[cfg(debug_assertions)]

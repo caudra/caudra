@@ -20,7 +20,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use futures_lite::future::Boxed;
 
-use super::message::{SEPARATOR, local_time};
+use super::message::{SEPARATOR, local_time, require_owner};
 use crate::cli::{Cli, CommissionAction, CommissionTarget};
 
 const LOCAL_ONLY: &str = "commissions live on this machine's hub; drop --ephemeral";
@@ -48,6 +48,7 @@ pub fn run(action: CommissionAction, cli: &Cli) -> Result<()> {
         bail!(LOCAL_ONLY);
     }
     let state = StateDir::resolve().context("resolve data directory")?;
+    require_owner(&state)?;
     on_hub(&state, action, &mut io::stdout().lock())
 }
 
