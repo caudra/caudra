@@ -29,7 +29,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::secrets::list_session_secrets;
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{SpaceError, scoped};
+use caudra_storage::spaces::{GENERAL, SpaceError, scoped};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -198,6 +198,16 @@ enum Scope {
     Remembered,
     Space(SpaceId),
     Session(SessionId),
+}
+
+impl Scope {
+    /// `remembered` for General named by its ID.
+    fn resolved(self) -> Self {
+        match self {
+            Self::Space(space) if space == GENERAL => Self::Remembered,
+            scope => scope,
+        }
+    }
 }
 
 /// A secret to save. Never printed: `value` is the secret.
@@ -695,6 +705,7 @@ async fn save_secret(
     };
     let value = SecretValue::new(value);
     let saving = name.clone();
+    let scope = scope.resolved();
     let remembered = matches!(scope, Scope::Remembered);
     secret_change(
         &state,
@@ -731,6 +742,7 @@ async fn delete_secret(
         return refused(StatusCode::BAD_REQUEST, INVALID_TARGET, INVALID_BODY_KIND);
     };
     let deleting = name.clone();
+    let scope = scope.resolved();
     let remembered = matches!(scope, Scope::Remembered);
     let lending = state.hub_lending.clone();
     secret_change(
@@ -839,7 +851,7 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::secrets::{is_remembered_secret, load_remembered_secret, remembered_path};
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::{Value, json};
@@ -1491,6 +1503,19 @@ mod tests {
         assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
         assert!(!is_remembered_secret(node.state(), &key));
         assert_eq!(node.report().get("space_secrets"), None);
+    }
+
+    #[test]
+    fn a_secret_of_general_changes_only_at_its_revision_also_by_the_id_of_general() {
+        let node = Node::serving();
+        let scope = json!({ "space": GENERAL });
+        let saved = json!({ "name": SESSION_NAME, "value": REPLACED, "scope": scope });
+        let deleted = json!({ "name": SESSION_NAME, "scope": scope });
+
+        for (method, body) in [(Method::POST, saved), (Method::DELETE, deleted)] {
+            let refused = node.send(method, SECRETS_PATH, None, body);
+            assert_eq!(kind(&refused), REVISION_REQUIRED_KIND);
+        }
     }
 
     /// An ephemeral server stores its sessions apart from the spaces.
