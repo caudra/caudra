@@ -353,6 +353,8 @@ pub(crate) fn parse_params<T: DeserializeOwned>(raw: &Value) -> Result<T, AcpErr
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use caudra_agent::headless::RewindError;
     use caudra_agent::session::anchor::AnchorError;
     use caudra_config::limits::{Blocked, LevelOwner, LimitPart, ModelUse};
@@ -374,6 +376,8 @@ mod tests {
     const BROKEN: &str = "server error (500): upstream exploded";
     const AUTH_REQUIRED_WIRE_CODE: i32 = -32000;
     const UNKNOWN_CALL: &str = "call-missing";
+    const DOLLARS: f64 = 2.5;
+    const TOKENS: u64 = 200_000;
 
     #[test_case(LOGIN_MISSING, ErrorCode::AuthRequired, None ; "missing_credentials_ask_for_sign_in")]
     #[test_case(REJECTED, ErrorCode::AuthRequired, None ; "rejected_credentials_ask_for_sign_in")]
@@ -406,72 +410,94 @@ mod tests {
         assert_eq!(across.message, in_process.message);
     }
 
-    /// What the web client parses: each kind of refusal, every part of the limits, and every
-    /// owner of a limit.
-    #[test]
-    fn a_refused_turn_speaks_what_the_web_client_reads() {
-        let space = |id: SpaceId, name: &str| LevelOwner::Space {
+    fn space(id: SpaceId, name: &str) -> LevelOwner {
+        LevelOwner::Space {
             id,
             name: name.to_owned(),
-        };
-        let general = space(GENERAL, "General");
-        let blocked = [
-            (LimitPart::Tool, "shell"),
-            (LimitPart::Website, "example.com"),
-            (LimitPart::Model(ModelUse::Chat), OFFLINE_SPEC),
-            (LimitPart::Model(ModelUse::Decision), OFFLINE_SPEC),
-            (LimitPart::Model(ModelUse::Embedding), OFFLINE_SPEC),
-            (LimitPart::Model(ModelUse::Image), OFFLINE_SPEC),
-            (LimitPart::ProviderAccount, "openai:work"),
-            (LimitPart::Profile, "reviewer"),
-            (LimitPart::Skill, "deploy"),
-            (LimitPart::McpServer, "github"),
-            (LimitPart::Connection, "jira:alice"),
-            (LimitPart::Repository, "caudra/caudra"),
-        ]
-        .map(|(part, item)| {
-            Refusal::Blocked(Blocked {
-                part,
-                item: item.to_owned(),
-                by: general.clone(),
-            })
-        });
-        let others = [
-            Refusal::BlockedCall {
-                call: BlockedCall {
-                    tool: "shell".to_owned(),
-                    scope: "git push *".to_owned(),
-                },
-                by: space(ALL_SPACES, "All spaces"),
+        }
+    }
+
+    fn general() -> LevelOwner {
+        space(GENERAL, "General")
+    }
+
+    fn blocked(part: LimitPart, item: &str) -> Refusal {
+        Refusal::Blocked(Blocked {
+            part,
+            item: item.to_owned(),
+            by: general(),
+        })
+    }
+
+    fn blocked_model(model_use: ModelUse) -> Refusal {
+        blocked(LimitPart::Model(model_use), OFFLINE_SPEC)
+    }
+
+    fn spent(usd: Option<f64>, tokens: Option<u64>) -> Refusal {
+        Refusal::Spent {
+            by: LevelOwner::Task("scout".to_owned()),
+            budget: Budget {
+                usd,
+                tokens,
+                per: BudgetPeriod::Week,
             },
-            Refusal::Unnamed {
+            next: date(2026, 11, 2),
+        }
+    }
+
+    /// The refusal the fixture tells after `told`. It matches without a wildcard, so a new kind or
+    /// part of refusal does not compile until it has its place in the row.
+    fn after(told: &Refusal) -> Option<Refusal> {
+        Some(match told {
+            Refusal::Blocked(Blocked { part, .. }) => match part {
+                LimitPart::Tool => blocked(LimitPart::Website, "example.com"),
+                LimitPart::Website => blocked_model(ModelUse::Chat),
+                LimitPart::Model(ModelUse::Chat) => blocked_model(ModelUse::Decision),
+                LimitPart::Model(ModelUse::Decision) => blocked_model(ModelUse::Embedding),
+                LimitPart::Model(ModelUse::Embedding) => blocked_model(ModelUse::Image),
+                LimitPart::Model(ModelUse::Image) => {
+                    blocked(LimitPart::ProviderAccount, "openai:work")
+                }
+                LimitPart::ProviderAccount => blocked(LimitPart::Profile, "reviewer"),
+                LimitPart::Profile => blocked(LimitPart::Skill, "deploy"),
+                LimitPart::Skill => blocked(LimitPart::McpServer, "github"),
+                LimitPart::McpServer => blocked(LimitPart::Connection, "jira:alice"),
+                LimitPart::Connection => blocked(LimitPart::Repository, "caudra/caudra"),
+                LimitPart::Repository => Refusal::BlockedCall {
+                    call: BlockedCall {
+                        tool: "shell".to_owned(),
+                        scope: "git push *".to_owned(),
+                    },
+                    by: space(ALL_SPACES, "All spaces"),
+                },
+            },
+            Refusal::BlockedCall { .. } => Refusal::Unnamed {
                 part: LimitPart::Repository,
                 by: LevelOwner::Agent("reviewer".to_owned()),
             },
-            Refusal::Paused {
-                by: general.clone(),
-            },
-            Refusal::Spent {
-                by: LevelOwner::Task("scout".to_owned()),
-                budget: Budget {
-                    usd: Some(2.5),
-                    tokens: Some(200_000),
-                    per: BudgetPeriod::Week,
+            Refusal::Unnamed { .. } => Refusal::Paused { by: general() },
+            Refusal::Paused { .. } => spent(Some(DOLLARS), Some(TOKENS)),
+            Refusal::Spent { budget, .. } => match (budget.usd, budget.tokens) {
+                (Some(_), Some(_)) => spent(Some(DOLLARS), None),
+                (Some(_), None) => spent(None, Some(TOKENS)),
+                (None, _) => Refusal::Unpriced {
+                    by: general(),
+                    model: OFFLINE_SPEC.to_owned(),
                 },
-                next: date(2026, 11, 2),
             },
-            Refusal::Unpriced {
-                by: general.clone(),
-                model: OFFLINE_SPEC.to_owned(),
-            },
-            Refusal::Gone,
-            Refusal::Unreadable {
+            Refusal::Unpriced { .. } => Refusal::Gone,
+            Refusal::Gone => Refusal::Unreadable {
                 error: "database is locked".to_owned(),
             },
-        ];
-        let told = blocked
-            .into_iter()
-            .chain(others)
+            Refusal::Unreadable { .. } => return None,
+        })
+    }
+
+    /// What the web client parses: each kind of refusal, every part of the limits, every owner of
+    /// a limit, and a budget with both amounts or either one.
+    #[test]
+    fn a_refused_turn_speaks_what_the_web_client_reads() {
+        let told = iter::successors(Some(blocked(LimitPart::Tool, "shell")), after)
             .map(|refusal| {
                 let sentence = refusal.to_string();
                 let error = limit_refused(&sentence, &refusal);

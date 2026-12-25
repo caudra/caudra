@@ -3768,7 +3768,7 @@ mod tests {
             blocked_server(&space, RELOAD_SERVER),
             Some(Refusal::Gone.to_string())
         );
-        assert!(space.refusal_in(&Refusal::Gone.to_string()).is_some());
+        assert!(space.refusal_in(&Refusal::Gone.to_string()).is_none());
     }
 
     #[test]

@@ -343,8 +343,9 @@ impl McpModule {
                         };
                         Ok((output, value))
                     }
-                    Err(error) => Err(CallFailure::new(error.failure(), error.to_string())
-                        .with_interactions(scope.take_interactions())),
+                    Err(error) => {
+                        Err(CallFailure::from(error).with_interactions(scope.take_interactions()))
+                    }
                 }
             })
         });
@@ -419,16 +420,15 @@ impl McpModule {
                 );
                 match binding.call(&input, &scope).await {
                     Ok(output) if output.is_error => {
-                        let error = binding.reported_error(&output);
-                        Err(CallFailure::new(error.failure(), error.to_string())
-                            .with_output(output))
+                        Err(CallFailure::from(binding.reported_error(&output)).with_output(output))
                     }
                     Ok(output) => {
                         let value = output_value(&output);
                         Ok((output, value))
                     }
-                    Err(error) => Err(CallFailure::new(error.failure(), error.to_string())
-                        .with_interactions(scope.take_interactions())),
+                    Err(error) => {
+                        Err(CallFailure::from(error).with_interactions(scope.take_interactions()))
+                    }
                 }
             })
         });
