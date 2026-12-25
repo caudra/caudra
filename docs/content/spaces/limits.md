@@ -24,7 +24,7 @@ Only you change limits. An agent that runs `caudra space set` in its shell is re
 
 ## Write limits in a file
 
-`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format.
+`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format. A file without any limits is refused. To remove all limits of a space, run `caudra space set <space> --limits none`.
 
 ```toml
 effort = "high"
