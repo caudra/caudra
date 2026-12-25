@@ -142,7 +142,7 @@ internal fun EntryRow(
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
     RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager, changes) }) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
+        Box((if (streaming && entry is Message) Modifier.growsInPlace() else Modifier).fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             CompositionLocalProvider(LocalFindHighlight provides find) {
                 when (entry) {
                     is Message -> when (entry.role) {

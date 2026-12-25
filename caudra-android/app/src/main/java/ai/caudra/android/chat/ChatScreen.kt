@@ -47,7 +47,6 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -102,6 +101,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -555,7 +555,9 @@ internal fun Chat(
                         state = state,
                         files = files,
                         side = side,
-                        onSend = { controller.send(draft.text, draft.files) { onDraft(Draft()) } },
+                        onSend = {
+                            if (controller.send(draft.text, draft.files) { onDraft(Draft()) }) list.requestScrollToItem(0)
+                        },
                         onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
                         onStop = controller::stop,
                         focus = composer,
@@ -688,25 +690,11 @@ internal fun Conversation(
 @Composable
 internal fun ConversationList(list: LazyListState, running: Boolean, working: @Composable () -> Unit, jump: String? = null, content: LazyListScope.() -> Unit) {
     val scope = rememberCoroutineScope()
-    LaunchedEffect(list, running) {
-        if (!running) return@LaunchedEffect
-        var previous: LazyListItemInfo? = null
-        snapshotFlow {
-            if (!list.canScrollBackward) null else list.layoutInfo.visibleItemsInfo
-                .firstOrNull { it.key != WORKING_KEY }?.takeIf { it.contentType == Message::class }
-        }.collect { row ->
-            val before = previous
-            previous = row
-            if (row != null && before != null && row.key == before.key && row.size > before.size) {
-                list.dispatchRawDelta((row.size - before.size).toFloat())
-            }
-        }
-    }
     Box(Modifier.fillMaxSize()) {
         val sticky = remember(list) { StickyPlace(StickyViewport(list)) }
         CompositionLocalProvider(LocalStickyPlace provides sticky) {
             LazyColumn(
-                Modifier.fillMaxSize().onPlaced { sticky.viewport.coordinates = it },
+                Modifier.fillMaxSize().nestedScroll(rememberFollowAgain(list, running)).then(sticky.viewport).onPlaced { sticky.viewport.coordinates = it },
                 state = list,
                 reverseLayout = true,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),

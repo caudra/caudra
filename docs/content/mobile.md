@@ -127,7 +127,7 @@ An incognito chat starts with the model and effort you last chose. Tap the line 
 
 A chat streams replies, reasoning, and tool calls as they run.
 
-- Scroll up to read without following the stream. Tap `Jump to latest` to follow it again.
+- Scroll up to read without following the stream. To follow it again, scroll back down to the end or tap `Jump to latest`. Sending a message also takes you to the end.
 - Tap `Find in chat` to search the conversation.
 - Review [permission requests](#approve-a-call) and questions in the chat.
 - Tap `Stop` to end a running turn. `Queue next` holds a follow-up until the turn ends.
