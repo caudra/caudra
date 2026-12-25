@@ -7917,6 +7917,28 @@ mod tests {
         });
     }
 
+    /// The preview of a long error may leave out the sentence its refusal is found by.
+    #[test]
+    fn a_long_error_keeps_its_refusal() {
+        smol::block_on(async {
+            let mut fixture = ShellDispatchFixture::new(None, Effect::Allow).await;
+            fixture.ctx.config.max_output_lines = POINTER_PREVIEW_LINES;
+            let refusal = fixture.ctx.space.refuse(Refusal::Gone);
+            let sentence = refusal.to_string();
+            let error = pointer_output().replace(POINTER_MARKER, &sentence);
+            fixture
+                .results
+                .send(ToolExecResult::from(Err(error)))
+                .unwrap();
+
+            let output = fixture.dispatch().await.output;
+
+            assert!(!output.as_text().contains(&sentence));
+            assert_eq!(output.refusal(), Some(refusal));
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
     impl ShellDispatchFixture {
         async fn quoting_a_refusal(&self, state: &Option<Value>, is_error: bool) -> ToolOutput {
             let refusal = self.ctx.space.refuse(Refusal::Gone);
