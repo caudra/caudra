@@ -34,7 +34,7 @@ use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegi
 use caudra_agent::worktree::Backend;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_config::spaces::SpaceContext;
-use caudra_config::{Config, SkillPacks, StorageConfig};
+use caudra_config::{Config, SkillPacks, StorageConfig, global_env_value};
 use caudra_lua::PluginHost;
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
@@ -822,7 +822,7 @@ fn build_stack(
 
 /// The session whose shell started this process.
 fn calling_session() -> Option<SessionId> {
-    env::var(SESSION_VARIABLE).ok()?.parse().ok()
+    global_env_value(SESSION_VARIABLE).ok()??.parse().ok()
 }
 
 /// The space a new session is to work in: the one `--space` named, if any. One
