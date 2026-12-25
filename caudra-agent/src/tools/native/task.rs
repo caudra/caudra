@@ -260,7 +260,8 @@ impl Tool for TaskTool {
                 .get("limits")
                 .map(parse_limits)
                 .transpose()?
-                .filter(|limits| !limits.is_empty()),
+                .filter(|limits| !limits.is_empty())
+                .map(Box::new),
             output_schema: input.get("output_schema").cloned(),
             background: input.get("background").and_then(Value::as_bool),
         }))
@@ -295,7 +296,7 @@ struct TaskCall {
     profile: Option<String>,
     mode: Option<SubagentTaskMode>,
     model: TaskModel,
-    limits: Option<Limits>,
+    limits: Option<Box<Limits>>,
     output_schema: Option<Value>,
 }
 

@@ -1449,7 +1449,7 @@ pub struct StoredSubagentTaskSpec {
     pub thinking: Option<StoredThinking>,
     /// What the caller held this task to beyond its own limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<Limits>,
+    pub limits: Option<Box<Limits>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

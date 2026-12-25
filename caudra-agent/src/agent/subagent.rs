@@ -1167,7 +1167,7 @@ pub struct TaskOptions {
     pub mode: Option<SubagentTaskMode>,
     pub model: TaskModel,
     /// What this task is held to beyond the limits its caller works under.
-    pub limits: Option<Limits>,
+    pub limits: Option<Box<Limits>>,
     /// The prompt the task will be sent, read only by subagent routing, which
     /// sees a redacted excerpt of it.
     pub routing_prompt: Option<String>,
@@ -1256,7 +1256,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
     let held = spec
         .limits
         .clone()
-        .map(|limits| ctx.held_to(&opts.name, limits))
+        .map(|limits| ctx.held_to(&opts.name, *limits))
         .transpose()
         .map_err(|refusal| refusal.to_string())?;
     let ctx = held.as_ref().unwrap_or(ctx);

@@ -102,7 +102,7 @@ pub struct TaskRequest {
     /// What runs this task: a job, or the model and level the `task` tool names.
     pub model: TaskModel,
     /// What a new task is held to beyond the limits of its caller.
-    pub limits: Option<Limits>,
+    pub limits: Option<Box<Limits>>,
     /// JSON Schema (object) the result must match. When set, `output` is the
     /// validated value the subagent reported through `structured_output`.
     pub output_schema: Option<Value>,
