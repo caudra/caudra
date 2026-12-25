@@ -641,14 +641,18 @@ impl TestSession {
             session.id = session_id();
             SessionStore::from_session(self.state_dir.clone(), session, true, Arc::clone(&lease))
         } else {
-            SessionStore::open_in_with_lease(
+            let mut store = SessionStore::open_in_with_lease(
                 self.state_dir.clone(),
                 session_id(),
                 &cwd.to_string_lossy(),
                 MODEL_SPEC,
                 Arc::clone(&lease),
             )
-            .unwrap()
+            .unwrap();
+            if store.created {
+                store.save().unwrap();
+            }
+            store
         };
         if let Some(seed) = self.seed_store {
             seed(&mut store);
