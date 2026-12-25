@@ -1055,16 +1055,22 @@ fn focused_space(tabs: &[SessionTab], focused: usize) -> Option<SpaceId> {
 }
 
 /// The space a restart has to name to go on where the focused tab worked. A
-/// saved session is reopened in its own, and General alone needs no name.
-fn space_to_name(
-    tabs: &[SessionTab],
-    focused: usize,
-    storage: &StateDir,
-) -> Result<Option<SpaceId>> {
+/// saved session is reopened in its own, and General alone needs no name. A
+/// database that does not answer stops no restart: the space of the tab is
+/// named then, which is right for a saved session too.
+fn space_to_name(tabs: &[SessionTab], focused: usize, storage: &StateDir) -> Option<SpaceId> {
+    let space = focused_space(tabs, focused)?;
+    let named = needs_its_space(tabs, storage).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read whether a restart has to name its space");
+        space != GENERAL
+    });
+    named.then_some(space)
+}
+
+fn needs_its_space(tabs: &[SessionTab], storage: &StateDir) -> Result<bool> {
     let database = SessionDatabase::open_state(&storage.for_class(StateClass::Persistent))?;
     let saved = database.saved_among(tabs.iter().map(|tab| tab.session.id))?;
-    let named = saved.is_empty() && database.spaces().tree()?.is_divided();
-    Ok(focused_space(tabs, focused).filter(|_| named))
+    Ok(saved.is_empty() && database.spaces().tree()?.is_divided())
 }
 
 fn local_runtime_cwd(
@@ -2162,11 +2168,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         }
                         return Ok(match finished {
                             Updated::Installed(binary) if !storage.is_ephemeral() => {
-                                let command = space.and_then(|space| {
-                                    let argv = env::args_os();
-                                    Ok(restart::restart_command(&binary, argv, &attach, space)?)
-                                });
-                                match command {
+                                let argv = env::args_os();
+                                match restart::restart_command(&binary, argv, &attach, space) {
                                     Ok(command) => Finish::Restart(Restart::resuming(command)),
                                     Err(error) => {
                                         eprintln!("{UPDATE_NO_RESTART}: {error}");
@@ -2190,8 +2193,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     .ok_or_else(|| RELAUNCH_UNKNOWN.to_owned())
                     .and_then(|binary| {
                         restart::binary_runs(binary)?;
-                        let space = space_to_name(&stopped, stopped_focus, &storage)
-                            .map_err(|error| error.to_string())?;
+                        let space = space_to_name(&stopped, stopped_focus, &storage);
                         Restart::relaunching(binary, env::args_os(), &attach, space)
                             .map_err(|error| error.to_string())
                     });
@@ -2436,7 +2438,7 @@ mod tests {
     };
     use caudra_storage::project_identity::ProjectId;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
-    use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
+    use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
     use caudra_storage::state::write_workspace_tabs;
@@ -3261,9 +3263,23 @@ mod tests {
             tab.session.save(storage).unwrap();
         }
 
-        let space = space_to_name(&[tab], 0, storage).unwrap();
+        let space = space_to_name(&[tab], 0, storage);
 
         assert_eq!(space, named.then_some(spaces.outer));
+    }
+
+    #[test]
+    fn a_restart_names_the_space_of_the_tab_without_a_database() {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let tabs = [spaces.outer, GENERAL].map(|space| {
+            fresh_tab(TEST_MODEL, &spaces.folder, Some(space), &spaces.storage).unwrap()
+        });
+        let broken = StateDir::from_path(spaces.storage.path().with_file_name("broken"));
+        fs::create_dir_all(broken.path().join(SESSIONS_DB_FILE)).unwrap();
+
+        let named = [0, 1].map(|focused| space_to_name(&tabs, focused, &broken));
+
+        assert_eq!(named, [Some(spaces.outer), None]);
     }
 
     #[test]
@@ -3273,7 +3289,7 @@ mod tests {
         fs::create_dir(storage.path()).unwrap();
         let tab = fresh_tab(TEST_MODEL, Path::new(TEST_CWD), Some(GENERAL), &storage).unwrap();
 
-        assert_eq!(space_to_name(&[tab], 0, &storage).unwrap(), None);
+        assert_eq!(space_to_name(&[tab], 0, &storage), None);
     }
 
     #[test_case("\nmaybe\ny\n", Some(true), 3; "only_a_word_that_answers_counts")]
