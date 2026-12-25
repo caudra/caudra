@@ -348,37 +348,19 @@ fn delete_unshared(
     }
 }
 
-/// Moves the remembered secret `key` to the space `into`, which shares it with nobody. A value
-/// `into` already has under that name wins, so the secret then stays where it is.
+/// Moves the remembered secret `key` to the space `into`, which shares it with nobody. Another
+/// value `into` already has under that name wins, so the secret then stays where it is.
 pub fn move_remembered(
     state_dir: &StateDir,
     config: &Path,
     key: &str,
     into: SpaceId,
 ) -> Result<(), SecretError> {
+    if split_scoped(key).0 == into {
+        return Ok(());
+    }
     copy_remembered(state_dir, config, key, into)?;
     delete_remembered(state_dir, config, key)
-}
-
-/// Moves everything the space `from` remembers to `into` in the deletion of `from`, whose own
-/// transaction drops the shares. Returns the names `into` already has a value of its own for,
-/// whose other value is gone.
-pub fn move_all_remembered(
-    state_dir: &StateDir,
-    config: &Path,
-    from: SpaceId,
-    into: SpaceId,
-) -> Result<Vec<String>, SecretError> {
-    let mut dropped = Vec::new();
-    for name in list_remembered_secrets(state_dir, from)? {
-        match copy_remembered(state_dir, config, &scoped(from, &name), into) {
-            Ok(()) => {}
-            Err(SecretError::Taken(_) | SecretError::ForeignEntry(_)) => dropped.push(name),
-            Err(error) => return Err(error),
-        }
-    }
-    delete_space_secrets(state_dir, from)?;
-    Ok(dropped)
 }
 
 /// A secret of a deleted space that is gone, because the space that has its other things now had
@@ -403,12 +385,16 @@ pub fn hand_over_remembered(
         let Some(heir) = spaces.resolve(space)?.filter(|heir| *heir != space) else {
             continue;
         };
-        let names = move_all_remembered(state_dir, config, space, heir)?;
-        dropped.extend(
-            names
-                .into_iter()
-                .map(|name| DroppedSecret { name, space, heir }),
-        );
+        for name in list_remembered_secrets(state_dir, space)? {
+            match copy_remembered(state_dir, config, &scoped(space, &name), heir) {
+                Ok(()) => {}
+                Err(SecretError::Taken(_) | SecretError::ForeignEntry(_)) => {
+                    dropped.push(DroppedSecret { name, space, heir });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        delete_space_secrets(state_dir, space)?;
     }
     Ok(dropped)
 }
@@ -434,7 +420,8 @@ fn copy_remembered(
     let (_, name) = split_scoped(key);
     let value = remembered_value(state_dir, key)?;
     let target = scoped(into, name);
-    if is_remembered_secret(state_dir, &target) {
+    let own = load_remembered_secret(state_dir, &target)?;
+    if own.is_some_and(|own| own != value.expose()) {
         return Err(SecretError::Taken(name.to_owned()));
     }
     save_remembered(state_dir, config, &target, &value, ForeignEntry::Refuse)
@@ -968,6 +955,21 @@ mod tests {
         assert_eq!(fixture.values(lender), []);
     }
 
+    #[test_case(|_| GENERAL; "general")]
+    #[test_case(|lender| lender; "another_space")]
+    fn a_secret_moved_to_its_own_space_stays(of: fn(SpaceId) -> SpaceId) {
+        let fixture = Fixture::new(None);
+        let space = of(fixture.space(LENDER));
+        let key = scoped(space, NAME);
+        fixture.remember(&key, VALUE);
+        let set = fixture.set_entry();
+
+        move_remembered(fixture.state_dir(), &fixture.config, &key, space).unwrap();
+
+        assert_eq!(fixture.values(space), [entry(NAME, VALUE)]);
+        assert_eq!(fixture.set_entry(), set);
+    }
+
     #[test]
     fn a_moved_secret_leaves_the_sessions_that_loaded_it_before() {
         let fixture = Fixture::new(None);
@@ -1011,10 +1013,14 @@ mod tests {
             Some(LENDERS)
         );
 
-        let mut dropped =
-            move_all_remembered(fixture.state_dir(), &fixture.config, lender, GENERAL).unwrap();
-        dropped.sort();
-        assert_eq!(dropped, [NAME, OTHER_NAME]);
+        // As a move that stopped after its copy leaves it.
+        fixture.remember(UNSHARED_NAME, LENDERS);
+        let database = SessionDatabase::open_state(fixture.state_dir()).unwrap();
+        let spaces = database.spaces();
+        spaces.delete(lender, GENERAL, SPACE_ACTOR).unwrap();
+        let dropped = hand_over_remembered(fixture.state_dir(), &fixture.config, &spaces).unwrap();
+        let dropped: BTreeSet<&str> = dropped.iter().map(|secret| secret.name.as_str()).collect();
+        assert_eq!(dropped, [NAME, OTHER_NAME].into());
         assert_eq!(
             fixture.values(GENERAL),
             [

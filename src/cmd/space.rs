@@ -8,7 +8,7 @@ use std::path::Path;
 use caudra_agent::memory::visibility::shared_rows;
 use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::projects::{self, operator};
-use caudra_agent::secrets::scope::{move_all_remembered, move_remembered};
+use caudra_agent::secrets::scope::{DroppedSecret, hand_over_remembered, move_remembered};
 use caudra_agent::spaces::unknown_tools;
 use caudra_config::global_config_path;
 use caudra_config::limits::Level;
@@ -25,7 +25,7 @@ use caudra_storage::spaces::{
     SpaceSpend, SpaceTree, Spaces, scoped,
 };
 use color_eyre::Result;
-use color_eyre::eyre::{Context, OptionExt, Report, ensure};
+use color_eyre::eyre::{Context, OptionExt, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -196,14 +196,18 @@ fn perform(
             if !confirm(yes, &question)? {
                 return Ok(());
             }
-            let dropped = spaces.atomically(|spaces| {
-                spaces.delete(space, into, ACTOR)?;
-                Ok::<_, Report>(move_all_remembered(state, config, space, into)?)
+            spaces.delete(space, into, ACTOR)?;
+            let dropped = hand_over_remembered(state, config, &spaces).with_context(|| {
+                format!(
+                    "{} is deleted, but not all of its secrets moved to {}; the next start of Caudra moves the rest",
+                    tree.path(space),
+                    tree.path(into)
+                )
             })?;
-            for name in dropped {
+            for DroppedSecret { name, space, heir } in dropped {
                 eprintln!(
                     "warning: {} already has its own {name}, so the one of {} was deleted",
-                    tree.path(into),
+                    tree.path(heir),
                     tree.path(space)
                 );
             }
@@ -667,6 +671,23 @@ mod tests {
         ran(&state, &["delete", INNER, "--into", OUTER, "--yes"]).unwrap();
         assert_eq!(remembered(&state, OUTER).as_deref(), Some(expected));
         assert_eq!(load_remembered_secret(&state, &deleted).unwrap(), None);
+    }
+
+    #[test]
+    fn the_next_deletion_finishes_one_that_stopped_before_its_secrets_moved() {
+        let (_directory, state) = nested();
+        ran(&state, &["move", "secret", SECRET, INNER]).unwrap();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let tree = spaces.tree().unwrap();
+        let [inner, outer] = [INNER, OUTER].map(|space| tree.find(space).unwrap());
+        spaces.delete(inner, outer, ACTOR).unwrap();
+        assert_eq!(remembered(&state, OUTER), None);
+
+        ran(&state, &["new", INNER]).unwrap();
+        ran(&state, &["delete", INNER, "--into", GENERAL_NAME, "--yes"]).unwrap();
+        assert_eq!(remembered(&state, OUTER).as_deref(), Some(VALUE));
+        assert_eq!(remembered(&state, GENERAL_NAME), None);
     }
 
     #[test]
