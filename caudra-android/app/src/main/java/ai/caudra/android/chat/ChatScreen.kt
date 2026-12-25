@@ -1,6 +1,7 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.ActionLabel
+import ai.caudra.android.Begin
 import ai.caudra.android.Filter
 import ai.caudra.android.SessionSwitcher
 import ai.caudra.android.StepLine
@@ -119,6 +120,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -138,6 +140,9 @@ private const val PLACEHOLDER = "Message Caudra"
 private const val WELCOME_TITLE = "Start a new session"
 private const val WELCOME_BODY = "Choose where the agent works, then send your first message."
 private const val LOADING_PLACES = "Finding projects…"
+private const val NO_INCOGNITO = "Couldn’t open incognito. Try again, or tap New session to choose another project."
+private const val INCOGNITO_OFFLINE = "Couldn’t open incognito. Check your connection, then try again."
+private const val INCOGNITO_PROJECT = "Couldn’t open incognito. Tap New session, choose a project, then tap Incognito."
 private const val WORKING_KEY = "working"
 private const val REPLY_PREVIEW_CHARS = 280
 private val replySpaces = Regex("\\s+")
@@ -175,6 +180,7 @@ internal fun ChatScreen(
     destination: String?, last: String?, queue: (Place) -> Unit, push: PushManager, handoff: Launch? = null,
     presented: (suspend (Session) -> Unit)? = null,
     startPrivate: ((PrivateStart) -> Unit)? = null,
+    begin: Begin? = null, begun: () -> Unit = {},
 ) {
     var created by rememberSaveable { mutableStateOf(handoff?.session) }
     var createdNode by rememberSaveable { mutableStateOf(handoff?.shown?.item?.place?.node ?: SELF_NODE) }
@@ -264,8 +270,28 @@ internal fun ChatScreen(
     BackHandler(enabled = !reviewing, onBack = back)
     val privateTarget = state.place?.takeIf { startPrivate != null && state.sessionId == null && state.fresh == null && state.phase == Phase.Ready }
     var supported by remember(privateTarget?.key) { mutableStateOf<PrivateAccess?>(null) }
+    fun leave(reason: String) {
+        Toast.makeText(application, reason, Toast.LENGTH_LONG).show()
+        onBack()
+    }
     LaunchedEffect(privateTarget?.key) {
-        if (privateTarget != null) supported = privateAccess(client, server, privateTarget)
+        if (privateTarget == null) return@LaunchedEffect
+        val access = privateAccess(client, server, privateTarget)
+        supported = access
+        if (begin != Begin.Incognito) return@LaunchedEffect
+        if (access == null) return@LaunchedEffect leave(NO_INCOGNITO)
+        begun()
+        startPrivate?.invoke(PrivateStart(privateTarget, access, controller.models))
+    }
+    if (begin == Begin.Incognito) {
+        LaunchedEffect(state.phase, state.place) {
+            when {
+                state.phase is Phase.Offline -> leave(INCOGNITO_OFFLINE)
+                state.phase == Phase.Ready && state.place == null -> leave(INCOGNITO_PROJECT)
+            }
+        }
+        OpeningIncognito()
+        return
     }
     var image by remember(route) { mutableStateOf<String?>(null) }
     val showImage = remember(route) { { path: String -> image = path } }
@@ -313,6 +339,7 @@ internal fun ChatScreen(
             positions = positions,
             files = remember(client, server, latest?.key, latest?.cwd) { ComposerFiles(client, server, latest) },
             presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
+            typing = begun.takeIf { begin == Begin.Typing },
             follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
         )
         if (latest != null) image?.let { path ->
@@ -360,6 +387,7 @@ internal fun Chat(
     positions: ReadPositions? = null,
     files: ComposerFiles? = null,
     onFork: (Fork) -> Unit = {},
+    typing: (() -> Unit)? = null,
     follow: @Composable () -> Unit,
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -451,6 +479,9 @@ internal fun Chat(
             val planWaits = session?.blocker == PLAN_BLOCKER && !state.running
             var chosen by rememberSaveable { mutableStateOf<String?>(null) }
             val composer = remember { FocusRequester() }
+            if (typing != null && (state.place != null || state.phase != Phase.Connecting)) {
+                TypeAtOnce(composer, typing)
+            }
             if (side.open && side.about == null) {
                 SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert, planWaits = planWaits)
             }
@@ -733,6 +764,27 @@ private fun Welcome(state: ChatState, controller: ChatController, queue: (Place)
                 }
             }
             TextButton(controller::create, enabled = state.canSend) { Text("Create without sending") }
+        }
+    }
+}
+
+/** Opens the keyboard on [field] once the window has focus. Before that, Android ignores the request. */
+@Composable
+internal fun TypeAtOnce(field: FocusRequester, done: () -> Unit = {}) {
+    val window = LocalWindowInfo.current
+    LaunchedEffect(field) {
+        snapshotFlow { window.isWindowFocused }.first { it }
+        field.requestFocus()
+        done()
+    }
+}
+
+@Composable
+private fun OpeningIncognito() = Surface(Modifier.fillMaxSize()) {
+    Centered {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            CircularProgressIndicator()
+            Text("Opening incognito…")
         }
     }
 }

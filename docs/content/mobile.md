@@ -424,6 +424,15 @@ Links open the app with a draft, and never send it.
 
 Touch and hold the Caudra launcher icon for `New session` and up to three recent chats on the selected server.
 
+### Add the home screen widget
+
+On Android, the `Ask Caudra` widget starts a chat from the home screen.
+
+1. Touch and hold an empty part of the home screen, then tap `Widgets`.
+2. Find `Caudra` and drag `Ask Caudra` to the home screen.
+
+Tap `Ask Caudra` to open a new session with the keyboard ready. Tap the crossed-out eye for a new [incognito](/docs/sessions/#incognito-sessions) chat, or to return to the one you have open. Both use the selected hub and the project of the last session you opened. If App lock is on, unlock the app first.
+
 ### Offline sending and saved chats
 
 A message you send while disconnected waits above the composer, and goes out when the chat reconnects.

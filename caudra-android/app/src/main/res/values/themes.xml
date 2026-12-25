@@ -3,6 +3,9 @@
     <color name="launch_surface">#FAF9FF</color>
     <color name="launch_ink">#14151A</color>
     <color name="launch_grid">#E9E7F1</color>
+    <color name="widget_surface">#EAE8F1</color>
+    <color name="widget_ink">#5C5969</color>
+    <color name="widget_ripple">#DCD8E6</color>
 
     <style name="Theme.Caudra" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/launch_surface</item>

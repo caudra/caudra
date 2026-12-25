@@ -251,6 +251,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     var projects by rememberSaveable { mutableStateOf(false) }
     var appLink by remember { mutableStateOf<String?>(null) }
     var draftGeneration by rememberSaveable { mutableIntStateOf(0) }
+    var begin by rememberSaveable { mutableStateOf<Begin?>(null) }
     val outbox = model.outbox(server)
     val pending by outbox.entries.collectAsStateWithLifecycle()
     val held = remember(pending) {
@@ -346,6 +347,10 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     val share by model.shares.state.collectAsStateWithLifecycle()
     if (state.showingPrivate || files != null || board != null) {
         LaunchedEffect(share != null, state.link) {
+            if (state.showingPrivate && share == null && state.link == ShortcutLink(INCOGNITO)) {
+                model.consumedLink()
+                return@LaunchedEffect
+            }
             val action = when {
                 share != null -> "choose where to share"
                 state.link is ShortcutLink -> "open the shortcut"
@@ -404,6 +409,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
             overlay = null
             menu = false
             destinationKey = place?.key
+            begin = null
             if (session != null) model.opened(session)
             selected = session?.key.orEmpty()
             draftGeneration++
@@ -416,8 +422,15 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
         if (link is ShortcutLink) {
             if (state.sessions == null && !state.offline) return@LaunchedEffect
             model.consumedLink()
-            val row = if (link.id == NEW_SESSION) null else state.shortcutSession(link.id)
-            if (state.offline || (link.id != NEW_SESSION && row == null)) {
+            val beginning = Begin.of(link.id)
+            if (beginning == Begin.Incognito && state.incognito != null) {
+                menu = false
+                overlay = null
+                model.openPrivate()
+                return@LaunchedEffect
+            }
+            val row = if (beginning != null) null else state.shortcutSession(link.id)
+            if (state.offline || (beginning == null && row == null)) {
                 val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this hub."
                 Toast.makeText(model.getApplication(), message, Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
@@ -426,6 +439,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
             overlay = null
             tab = Tab.Home
             destinationKey = null
+            begin = beginning
             if (row != null) model.opened(row) else draftGeneration++
             selected = row?.key.orEmpty()
             return@LaunchedEffect
@@ -490,13 +504,14 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     }
     val close = {
         selected = null
+        begin = null
         if (fromInbox) { fromInbox = false; overlay = Overlay.Inbox }
         model.refresh()
     }
     if (tab == Tab.Home && selected == null && !menu && state.link == null && !state.offline && state.sessions != null) {
         NotificationSetup(model.push, name) { overlay = Overlay.Notifications }
     }
-    val start: (String?) -> Unit = { destinationKey = it; selected = "" }
+    val start: (String?) -> Unit = { destinationKey = it; begin = null; selected = "" }
     val select: (Tab) -> Unit = { tab = it; selected = null; fromInbox = false }
     BackHandler(tab != Tab.Home || conversation != null) {
         if (conversation != null) close() else select(Tab.Home)
@@ -581,7 +596,8 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
                                     ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
                                         model.drafts(server), outbox, close, model::opened, ::open, ::openFork, destinationKey, state.last, ::openBoard, model.push,
                                         presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
-                                        startPrivate = if (state.incognito == null) ({ start -> close(); model.openPrivate(start) }) else null)
+                                        startPrivate = if (state.incognito == null) ({ start -> close(); model.openPrivate(start) }) else null,
+                                        begin = begin.takeIf { chat.session == null }, begun = { begin = null })
                                 }
                             }
                         }
