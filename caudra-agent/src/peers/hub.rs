@@ -24,6 +24,7 @@ use caudra_storage::chains::{
     CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, LINK_RETENTION_MS, LinkRecipient, MailLink,
     Spend, SpendReport,
 };
+use caudra_storage::fault::{self, Fault};
 use caudra_storage::id::{AgentId, CommissionId, SessionId, SpaceId};
 use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
@@ -1789,6 +1790,7 @@ impl<S: MailStore> RouterState<S> {
                 self.tree = Arc::new(spaces.tree().map_err(|error| error.to_string())?);
             }
         }
+        fault::reached(Fault::SpacesRead).map_err(|error| error.to_string())?;
         Ok(Arc::clone(&self.tree))
     }
 
@@ -3342,6 +3344,7 @@ mod tests {
         CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend,
         SpendReport, day_of,
     };
+    use caudra_storage::fault::{self, Fault};
     use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId, SpaceId};
     use caudra_storage::mail::{
         Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, MailQueue,
@@ -5513,6 +5516,22 @@ mod tests {
         let changed = read();
         assert_ne!(changed.0, first.0);
         assert_ne!(changed.1, first.1);
+    }
+
+    #[test]
+    fn an_agent_created_while_the_directory_is_read_shows_in_its_own_space_only() {
+        let fixture = Divided::new();
+        let (state, private) = (fixture.state(), fixture.private);
+        fault::at(Fault::SpacesRead, move || {
+            let mut registry = AgentRegistry::open(&state).unwrap();
+            create_agent(&mut registry, private, OTHER_NODE, MISSING_ALIAS);
+            Ok(())
+        });
+        let router = &fixture.caller.connection.router.0;
+        let registered = |space| lock(&router.state).directory(space).1.len();
+
+        assert_eq!(registered(GENERAL), 0);
+        assert_eq!(registered(private), 1);
     }
 
     #[test]
