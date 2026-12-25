@@ -603,6 +603,16 @@ impl Spaces<'_> {
         Ok(tree(&transaction)?)
     }
 
+    /// Runs `read` on the database as it stands now, whatever others write to
+    /// it meanwhile.
+    pub fn at_once<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, SpaceError>,
+    ) -> Result<T, SpaceError> {
+        let _snapshot = Scope::open(self.connection, TransactionBehavior::Deferred)?;
+        read(self)
+    }
+
     /// Runs `work` in one transaction, which every edit in it joins. An error
     /// from `work` takes all of them back.
     pub fn atomically<T, E: From<SpaceError>>(
@@ -661,7 +671,7 @@ impl Spaces<'_> {
             if id == ALL_SPACES && (renamed || moved || after.paused != before.paused) {
                 return Err(SpaceError::Fixed("The baseline"));
             }
-            if id == GENERAL && moved {
+            if id == GENERAL && (renamed || moved) {
                 return Err(SpaceError::Fixed("General"));
             }
             tree.check(&after)?;
@@ -687,6 +697,12 @@ impl Spaces<'_> {
             if tree.within(id).contains(&into) {
                 return Err(SpaceError::Cycle);
             }
+            // An inner space of the same name may take its place.
+            connection.execute(
+                "UPDATE spaces SET name = id WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            let tree = self::tree(connection)?;
             for child in tree.spaces().filter(|child| child.parent == Some(id)) {
                 let moved = Space {
                     parent: Some(into),
@@ -852,20 +868,20 @@ impl Spaces<'_> {
         spaces: &BTreeSet<SpaceId>,
         from_day: u64,
     ) -> Result<SpaceSpend, SpaceError> {
-        let mut total = SpaceSpend::default();
-        let mut statement = self.connection.prepare_cached(
-            "SELECT coalesce(sum(micros), 0), coalesce(sum(tokens), 0) FROM space_spend
-             WHERE space = ?1 AND day >= ?2",
-        )?;
-        for space in spaces {
-            let (micros, tokens) = statement.query_row(
-                params![space.to_string(), to_i64(from_day, DAY_FIELD)?],
+        let (micros, tokens) = self
+            .connection
+            .prepare_cached(
+                "SELECT coalesce(sum(micros), 0), coalesce(sum(tokens), 0) FROM space_spend
+                 WHERE space IN (SELECT value FROM json_each(?1)) AND day >= ?2",
+            )?
+            .query_row(
+                params![encode(spaces)?, to_i64(from_day, DAY_FIELD)?],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            total.micros = total.micros.saturating_add(from_i64(micros, MICROS_FIELD)?);
-            total.tokens = total.tokens.saturating_add(from_i64(tokens, TOKENS_FIELD)?);
-        }
-        Ok(total)
+        Ok(SpaceSpend {
+            micros: from_i64(micros, MICROS_FIELD)?,
+            tokens: from_i64(tokens, TOKENS_FIELD)?,
+        })
     }
 
     /// Adds what this machine spent in `space` just now.
@@ -1510,6 +1526,7 @@ mod tests {
 
     #[test_case(ALL_SPACES, |space| space.paused = true; "pausing_the_baseline")]
     #[test_case(GENERAL, |space| space.parent = None; "orphaning_general")]
+    #[test_case(GENERAL, |space| space.name = NAME.into(); "renaming_general")]
     fn the_fixed_spaces_keep_their_place(id: SpaceId, edit: fn(&mut Space)) {
         let (_directory, database) = database();
         assert!(matches!(
@@ -1524,10 +1541,11 @@ mod tests {
     #[test_case("Caudra/Release" ; "a_path")]
     fn an_unreadable_name_is_refused(name: &str) {
         let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
         assert!(matches!(
             database
                 .spaces()
-                .update(GENERAL, None, ACTOR, |space| space.name = name.into()),
+                .update(id, None, ACTOR, |space| space.name = name.into()),
             Err(SpaceError::Name)
         ));
     }
@@ -1684,6 +1702,27 @@ mod tests {
                 tokens: 14
             }
         );
+    }
+
+    #[test]
+    fn an_inner_space_may_have_the_name_of_the_deleted_one() {
+        let (_directory, database) = database();
+        let doomed = space(&database, "Caudra", ALL_SPACES);
+        let inner = space(&database, "caudra", doomed);
+        let heir = space(&database, "Client", ALL_SPACES);
+        let spaces = database.spaces();
+        spaces
+            .update(doomed, None, ACTOR, |space| space.parent = Some(heir))
+            .unwrap();
+
+        spaces.delete(doomed, heir, ACTOR).unwrap();
+
+        assert_eq!(spaces.tree().unwrap().path(inner), "Client/caudra");
+        let Change::Space { before, .. } = &spaces.history(Some(doomed), 1).unwrap()[0].change
+        else {
+            panic!("the last change of a deleted space is its deletion");
+        };
+        assert_eq!(before.as_ref().unwrap().name, "Caudra");
     }
 
     #[test]
