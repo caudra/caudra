@@ -47,7 +47,6 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -67,6 +66,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.ListAlt
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.Search
@@ -86,6 +86,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -102,6 +103,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -161,6 +164,9 @@ private class ServerLink(private val client: ServerClient, private val server: S
         client.socket(server, path, protocols, listener)
 }
 
+/** Where the draft of a session that does not exist yet is kept, followed by its project if one was chosen. */
+internal const val NEW_DRAFT = "new:"
+
 internal class ChatDrafts(val messages: DraftStore) {
     val notes = mutableStateMapOf<String, List<PassageNote>>()
     val sides = mutableMapOf<String, SideConversation>()
@@ -190,12 +196,14 @@ internal fun ChatScreen(
     val listed = live.find { it.id == (session?.id ?: created) && it.node == (session?.node ?: createdNode) }
     val host = (listed ?: session)?.host
     val application = LocalContext.current.applicationContext
+    val repeats by rememberSaveable { mutableStateOf(begin == Begin.Repeat) }
+    val choices = remember(application, server.id) { StartChoices(application, server) }
     val controller = remember(client, server.id, session?.key, host) {
         val opening = session?.let { Opening(it.id, it.node, it.title, host) } ?: created?.let { Opening(it, createdNode, "", host) }
         ChatController(ServerLink(client, server, push), opening, outbox, target = target, recent = live.find { it.key == last },
             initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff,
             side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation(),
-            choices = StartChoices(application, server))
+            choices = if (repeats) choices.like(last) else choices)
     }
     DisposableEffect(controller) {
         controller.start()
@@ -235,7 +243,10 @@ internal fun ChatScreen(
         val place = state.place
         Session(it, place?.node ?: createdNode, state.title, place?.title.orEmpty(), "", "idle", 0, place?.machine.orEmpty(), place?.root.orEmpty())
     }
-    val draftKey = if (handoff == null) "new:${destination.orEmpty()}" else "queue:${destination}:${handoff.shown.item.key}"
+    LaunchedEffect(choices, current?.key, state.controls) {
+        choices.used(current?.node ?: return@LaunchedEffect, current.key, state.controls ?: return@LaunchedEffect)
+    }
+    val draftKey = if (handoff == null) NEW_DRAFT + destination.orEmpty() else "queue:${destination}:${handoff.shown.item.key}"
     val route = current?.key ?: draftKey
     LaunchedEffect(controller, route) {
         if (current != null) drafts.sides[route] = controller.side
@@ -339,7 +350,7 @@ internal fun ChatScreen(
             positions = positions,
             files = remember(client, server, latest?.key, latest?.cwd) { ComposerFiles(client, server, latest) },
             presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
-            typing = begun.takeIf { begin == Begin.Typing },
+            typing = begun.takeIf { begin != null },
             follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
         )
         if (latest != null) image?.let { path ->
@@ -555,7 +566,9 @@ internal fun Chat(
                         state = state,
                         files = files,
                         side = side,
-                        onSend = { controller.send(draft.text, draft.files) { onDraft(Draft()) } },
+                        onSend = {
+                            if (controller.send(draft.text, draft.files) { onDraft(Draft()) } && sideCommand(draft.text) == null) list.requestScrollToItem(0)
+                        },
                         onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
                         onStop = controller::stop,
                         focus = composer,
@@ -688,25 +701,17 @@ internal fun Conversation(
 @Composable
 internal fun ConversationList(list: LazyListState, running: Boolean, working: @Composable () -> Unit, jump: String? = null, content: LazyListScope.() -> Unit) {
     val scope = rememberCoroutineScope()
-    LaunchedEffect(list, running) {
-        if (!running) return@LaunchedEffect
-        var previous: LazyListItemInfo? = null
-        snapshotFlow {
-            if (!list.canScrollBackward) null else list.layoutInfo.visibleItemsInfo
-                .firstOrNull { it.key != WORKING_KEY }?.takeIf { it.contentType == Message::class }
-        }.collect { row ->
-            val before = previous
-            previous = row
-            if (row != null && before != null && row.key == before.key && row.size > before.size) {
-                list.dispatchRawDelta((row.size - before.size).toFloat())
-            }
-        }
-    }
     Box(Modifier.fillMaxSize()) {
         val sticky = remember(list) { StickyPlace(StickyViewport(list)) }
+        val ran = remember(list) { booleanArrayOf(running) }
+        SideEffect {
+            if (ran[0] && !running && list.firstVisibleItemIndex == 0 && list.canScrollBackward) list.requestScrollToItem(0)
+            ran[0] = running
+        }
         CompositionLocalProvider(LocalStickyPlace provides sticky) {
             LazyColumn(
-                Modifier.fillMaxSize().onPlaced { sticky.viewport.coordinates = it },
+                Modifier.fillMaxSize().nestedScroll(rememberFollowAgain(list, running)).then(sticky.viewport).onPlaced { sticky.viewport.coordinates = it }
+                    .onGloballyPositioned { sticky.viewport.settle() },
                 state = list,
                 reverseLayout = true,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),
@@ -864,6 +869,7 @@ internal fun Composer(
     var loading by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     val field = rememberComposerField(draft.text) { onDraft(draft.copy(text = it)) }
+    val dictate = rememberDictation({ problem = it }) { onDraft(draft.copy(text = listOf(draft.text, it).filter(String::isNotBlank).joinToString(" "))) }
     problem?.let { Notice(it) { problem = null } }
     if (draft.files.isNotEmpty()) AttachmentStrip(draft.files, enabled = !state.sending) { onDraft(draft.copy(files = draft.files - it)) }
     if (!loading && !state.sending && state.phase == Phase.Ready && field.focused) {
@@ -873,6 +879,8 @@ internal fun Composer(
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
             ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier.focusRequester(focus))
+            val empty = !draft.sendable && !loading && !state.sending && (state.sessionId != null || state.place != null)
+            if (dictate != null && empty && (!state.running || state.canQueue)) IconButton(dictate) { Icon(Icons.Rounded.Mic, "Dictate") }
             when {
                 sideCommand(draft.text) != null && !state.sending -> {
                     FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }
@@ -887,7 +895,7 @@ internal fun Composer(
                 state.sending -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 }
-                else -> FilledIconButton(onClick = onSend, enabled = state.canCompose && draft.sendable && !loading) {
+                dictate == null || !empty -> FilledIconButton(onClick = onSend, enabled = state.canCompose && draft.sendable && !loading) {
                     if (state.phase is Phase.Offline || state.pending.isNotEmpty()) Icon(Icons.Rounded.CloudOff, "Queue message")
                     else Icon(Icons.Rounded.ArrowUpward, SEND)
                 }

@@ -141,8 +141,10 @@ internal fun EntryRow(
     if (inspecting && entry is ToolCall) ExecutionDetails(entry) { inspecting = false }
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
+    val streamed = remember(entry.key) { booleanArrayOf(false) }
+    if (streaming && entry is Message) streamed[0] = true
     RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager, changes) }) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
+        Box((if (streamed[0]) Modifier.growsInPlace() else Modifier).fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             CompositionLocalProvider(LocalFindHighlight provides find) {
                 when (entry) {
                     is Message -> when (entry.role) {

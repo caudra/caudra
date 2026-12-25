@@ -127,7 +127,7 @@ An incognito chat starts with the model and effort you last chose. Tap the line 
 
 A chat streams replies, reasoning, and tool calls as they run.
 
-- Scroll up to read without following the stream. Tap `Jump to latest` to follow it again.
+- Scroll up to read without following the stream. To follow it again, scroll back down to the end or tap `Jump to latest`. Sending a message also takes you to the end.
 - Tap `Find in chat` to search the conversation.
 - Review [permission requests](#approve-a-call) and questions in the chat.
 - Tap `Stop` to end a running turn. `Queue next` holds a follow-up until the turn ends.
@@ -273,6 +273,8 @@ You can also open a subagent from the call that started it. Swipe between siblin
 - To stop a subagent, select the stop action and confirm.
 
 ### Composer and session controls
+
+On Android, tap the microphone in an empty message box to dictate a prompt. The text appears in the box for you to check and send. Your phone's speech service does the recognition and may process the audio online, so incognito chats have no microphone. The button is missing if the phone has no speech service.
 
 Use `Attach file` to add an image, a PDF, or a UTF-8 text file. You can also [share files to Caudra](#share-to-caudra) from another app. Use `Controls` to choose among the modes, models, and [permission settings](/docs/permissions/) available to this session.
 
@@ -427,7 +429,23 @@ On Android, the `Ask Caudra` widget starts a chat from the home screen.
 1. Touch and hold an empty part of the home screen, then tap `Widgets`.
 2. Find `Caudra` and drag `Ask Caudra` to the home screen.
 
-Tap `Ask Caudra` to open a new session with the keyboard ready. Tap the crossed-out eye for a new [incognito](/docs/sessions/#incognito-sessions) chat, or to return to the one you have open. Both use the selected hub and the project of the last session you opened. If App lock is on, unlock the app first.
+The widget has three buttons:
+
+- `Ask Caudra` opens a new session with the keyboard ready. It uses the model, effort, and permissions you last chose for a new session.
+- The two arrows open a new session like the last one you opened. It starts with the model, effort, and permissions that session had when you last viewed it on this phone. This includes YOLO, which shows above the composer before you send anything. Plan mode does not carry over. If the project is gone, the new session uses your usual settings.
+- The crossed-out eye opens a new [incognito](/docs/sessions/#incognito-sessions) chat, or returns to the one you have open.
+
+All three use the selected hub and the project of the last session you opened. If App lock is on, unlock the app first.
+
+### Open Caudra from anywhere in Android
+
+Each of these opens a new session on the selected hub with the keyboard ready. Caudra never sends anything until you tap `Send`.
+
+- **Assistant gesture:** In Android's settings, open the default apps and choose `Caudra` as the digital assistant app. Then swipe up from a bottom corner, or hold the power button if your phone uses it for the assistant. Caudra replaces the current assistant for these gestures. It does not listen for a wake word or read your screen.
+- **Selected text:** Select text in another app and tap `Ask Caudra` in the menu that appears. It may be behind the three dots. The text goes into the draft of a new session, after anything you already wrote there. If the hub is offline, the text waits in that draft.
+- **Quick Settings:** Edit the Quick Settings panel and add the `Ask Caudra` tile.
+
+After you force-stop Caudra, open it once before you use the gesture.
 
 ### Offline sending and saved chats
 

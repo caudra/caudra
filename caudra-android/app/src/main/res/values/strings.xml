@@ -12,6 +12,7 @@
     <string name="workspace">Workspace</string>
     <string name="apps">Apps</string>
     <string name="widget_ask">Ask Caudra</string>
+    <string name="widget_repeat">New session like the last one</string>
     <string name="widget_incognito">New incognito chat</string>
     <string name="widget_description">Start a session or an incognito chat</string>
 </resources>
