@@ -50,7 +50,7 @@ use crate::link::dial::LinkStore;
 use crate::link::linked::NODE_REFUSED;
 use crate::link::mail::mail_only_policy;
 use crate::link::projects::keep_projects;
-use crate::link::{LinkHub, NodeKind, Selection, SpacesView};
+use crate::link::{LinkHub, Selection, SpacesView};
 use crate::manage::library::mirror::MirrorLock;
 use crate::node::{AcpClient, Node, NodeLookup};
 use crate::test_server::private_dir;
@@ -905,9 +905,7 @@ async fn a_process_on_the_hubs_machine_is_never_held_back() {
     let opened = other.open(&machine.tui.key, session).await;
 
     assert!(opened.is_ok(), "{:?}", opened.err());
-    let nodes = machine.hub.views().await.unwrap();
-    let local = nodes.iter().find(|node| node.kind == NodeKind::Local);
-    assert_eq!(local.unwrap().spaces, None);
+    assert_eq!(machine.hub.presences()[&machine.tui.key].spaces, None);
 }
 
 /// Over real links, from the change on the hub to the prompt on the machine.
