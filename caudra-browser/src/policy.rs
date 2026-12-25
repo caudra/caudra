@@ -1,8 +1,10 @@
 //! What a tab's page may load. While a tab has a policy, each HTTP(S) request it makes pauses at
 //! the request stage until the policy lets it go on or blocks it. The profile's filter lists are
 //! one policy. A tab an agent uses may carry one more, which holds unless the user controls the tab.
-//! Chromium pauses no WebSocket, WebTransport or WebRTC connection, no request of a shared or
-//! service worker itself, and no page it loads ahead for a speculation rule.
+//! Chromium pauses no WebSocket, WebTransport or WebRTC connection and no request of a shared or
+//! service worker itself, so the agent's policy also takes those from the tab's documents and
+//! dedicated workers ([`NO_SOCKETS`]). A connection opened before the policy stays open, and no
+//! policy sees a page Chromium loads ahead for a speculation rule.
 
 use std::borrow::Cow;
 
@@ -16,6 +18,16 @@ pub(crate) const BLOCKED_BY_CLIENT: &str = "BlockedByClient";
 /// redirect of a navigation.
 pub(crate) const PATTERN: &str = "http*://*";
 pub(crate) const REQUEST_STAGE: &str = "Request";
+/// Takes from a document or worker the connections request interception never sees, and the
+/// workers whose requests it misses.
+pub(crate) const NO_SOCKETS: &str = r"(() => {
+  const refusal = () => new DOMException('Caudra blocks WebSocket, WebTransport and WebRTC connections, shared workers and service workers on this page', 'SecurityError');
+  const refused = function () { throw refusal(); };
+  for (const name of ['WebSocket', 'WebSocketStream', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'SharedWorker']) {
+    if (name in globalThis) globalThis[name] = refused;
+  }
+  if (globalThis.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = async () => { throw refusal(); };
+})();";
 
 /// One request a page made, as interception paused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

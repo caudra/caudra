@@ -789,6 +789,38 @@ const SERVICE_WORKER: &str = "/workers-sw.js";
 const SERVICE_WORKER_BODY: &str = "addEventListener('fetch', () => {});";
 const SERVICE_WORKER_ACTIVE: &str = "active";
 const REGISTER_SERVICE_WORKER: &str = "navigator.serviceWorker.register('/workers-sw.js').then(() => navigator.serviceWorker.ready).then(registration => registration.active.state === 'activated' || registration.active.state === 'activating' ? 'active' : registration.active.state)";
+const REALMS: &str = "/realms";
+const REALMS_WORKER: &str = "/realms.js";
+/// Hands code to `everywhere`, which runs it in the page, in a worker of the page, in a frame of
+/// another site and in a worker of that frame, and answers with what each answered.
+const REALMS_PAGE: &str = r#"<!doctype html><title>Realms</title><body><script>
+const worker = new Worker('/realms.js');
+const told = (target, code) => new Promise(answered => { const { port1, port2 } = new MessageChannel(); port1.onmessage = ({ data }) => answered(data); target.postMessage(code, { targetOrigin: '*', transfer: [port2] }); });
+const here = async code => [await eval(code), await told(worker, code)];
+onmessage = async ({ data, ports: [port] }) => port?.postMessage(await here(data));
+if (top === self) {
+  const frame = document.createElement('iframe');
+  const framed = new Promise(loaded => frame.onload = loaded);
+  frame.src = location.href.replace('127.0.0.1', 'localhost');
+  document.body.append(frame);
+  window.everywhere = async code => { await framed; return [...await here(code), ...await told(frame.contentWindow, code)]; };
+}
+</script>"#;
+const REALMS_WORKER_BODY: &str =
+    "onmessage = async ({ data, ports: [port] }) => port.postMessage(await eval(data));";
+/// Names what a realm can start whose requests interception never sees.
+const START_UNSEEN: &str = "(async () => { const started = []; const starts = { WebSocket: () => new WebSocket('{other}'.replace('http', 'ws')), RTCPeerConnection: () => new RTCPeerConnection(), SharedWorker: () => new SharedWorker('data:text/javascript,'), ServiceWorker: () => navigator.serviceWorker.register('/workers-sw.js') }; for (const [name, start] of Object.entries(starts)) { try { await start(); started.push(name); } catch {} } return started; })()";
+const UNSEEN_IN_A_DOCUMENT: [&str; 4] = [
+    "WebSocket",
+    "RTCPeerConnection",
+    "SharedWorker",
+    "ServiceWorker",
+];
+const UNSEEN_IN_A_WORKER: [&str; 1] = ["WebSocket"];
+/// Runs `{code}` in a blank popup as soon as it opened it, then loads `/second` and `/asked` in
+/// frames of the popup.
+const THROUGH_A_POPUP: &str = "(async () => { const popup = open('about:blank'); const started = popup.eval({code}); for (const path of ['/second', '/asked']) { const frame = popup.document.createElement('iframe'); const loaded = new Promise(done => frame.onload = done); frame.src = location.origin + path; popup.document.body.append(frame); await loaded; } return started; })()";
+const CODE: &str = "{code}";
 const IN_WORKER: &str = "inWorker";
 const IN_FRAME: &str = "inFrame";
 const BURN_MESSAGE: &str = "burn";
@@ -1045,6 +1077,8 @@ fn page(request: &str) -> (&'static str, &'static str) {
         SERVICE_WORKER => (JAVASCRIPT, SERVICE_WORKER_BODY),
         WORKERS_FRAME => (HTML, WORKERS_FRAME_PAGE),
         WORKER_DATA | FRAME_DATA => (JSON, WORKERS_DATA_BODY),
+        REALMS => (HTML, REALMS_PAGE),
+        REALMS_WORKER => (JAVASCRIPT, REALMS_WORKER_BODY),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -5114,7 +5148,30 @@ async fn a_popup_never_asks_for_a_page_its_openers_policy_blocks() {
     assert!(site.heads_for(SECOND).is_empty());
 }
 
+/// The opener uses the popup before the browser tells of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opener_gets_no_further_through_a_popup_than_its_policy_lets_it() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let site = Recorder::new(vec![(LAB, html(LAB_PAGE)), (SECOND, html(SECOND_PAGE))]);
+    lab.block(SECOND);
+    let opener = open_url(&lab, format!("{}{LAB}", site.site)).await;
+
+    let started = evaluate(
+        &lab,
+        &opener,
+        &THROUGH_A_POPUP.replace(CODE, &starting(&other)),
+    )
+    .await;
+
+    assert_eq!(started, json!([]));
+    assert_eq!(other.connections(), 0);
+    assert!(site.heads_for(SECOND).is_empty());
+    assert_eq!(site.heads_for(ASKED).len(), 1);
+}
+
 #[test_case(format!("'{ASKING}'") ; "loaded_from_the_site")]
+#[test_case(format!("'{ASKING}', '', 'noopener'") ; "cut_off_from_its_opener")]
 #[test_case(format!("URL.createObjectURL(new Blob([`{ASKING_PAGE}`], {{ type: '{HTML}' }}))") ; "written_by_its_opener")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_requests_of_a_popups_page_are_held_to_its_openers_policy(url: String) {
@@ -7466,14 +7523,19 @@ fn emulating(browser: &Browser, tab: &str) -> Option<Emulation> {
         .emulating
 }
 
-/// What `fetch` of a page of the site answers in `tab`, read through a session of its own, so it
-/// reads a tab the user holds too.
+/// What `fetch` of a page of the site answers in `tab`, as [`evaluate_attached`] reads it.
 async fn fetches(browser: &Browser, tab: &str) -> Value {
+    evaluate_attached(browser, tab, FETCH_SECOND_UNCACHED).await
+}
+
+/// What `expression` evaluates to in `tab`, read through a session of its own, so it reads a tab
+/// the user holds too.
+async fn evaluate_attached(browser: &Browser, tab: &str, expression: &str) -> Value {
     let session = CaptureSession::attach(browser, tab).await.unwrap();
     let reply = session
         .call(
             "Runtime.evaluate",
-            json!({ "expression": FETCH_SECOND_UNCACHED, "awaitPromise": true, "returnByValue": true }),
+            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
         )
         .await
         .unwrap();
@@ -8059,6 +8121,76 @@ async fn policies_and_routes_hold_the_requests_of_a_tabs_workers_and_frames_of_o
     assert_eq!(json!(running), held);
     assert_eq!(json!(started), held);
     assert_eq!(blocked[BLOCKED_FIELD], json!(AGENT_POLICY), "{blocked:#}");
+}
+
+/// [`START_UNSEEN`] as a string in a page's code, reaching for `other`.
+fn starting(other: &Recorder) -> String {
+    json!(START_UNSEEN.replace(OTHER_SITE, &other.site)).to_string()
+}
+
+/// What [`START_UNSEEN`] starts everywhere on [`REALMS_PAGE`] while no policy holds the tab.
+fn everything() -> Value {
+    let (document, worker) = (UNSEEN_IN_A_DOCUMENT, UNSEEN_IN_A_WORKER);
+    json!([document, worker, document, worker])
+}
+
+/// What it starts there while a policy holds the tab.
+fn nothing() -> Value {
+    json!([[], [], [], []])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_under_a_policy_starts_nothing_interception_never_sees() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    lab.block(SECOND);
+    let tab = open(&lab, REALMS).await;
+
+    let started = evaluate(&lab, &tab, &format!("everywhere({})", starting(&other))).await;
+
+    assert_eq!(started, nothing());
+    assert_eq!(other.connections(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_tab_starts_nothing_interception_never_sees_once_a_policy_holds_it() {
+    let Some(lab) = lab() else { return };
+    let start = format!("everywhere({})", starting(&Recorder::new(Vec::new())));
+    let starts =
+        async |tab, expected| (evaluate(&lab, tab, &start).await == expected).then_some(());
+    let tab = open(&lab, REALMS).await;
+    eventually(|| starts(&tab, everything())).await;
+
+    lab.block(SECOND);
+    eventually(|| starts(&tab, nothing())).await;
+
+    lab.hold_to(None);
+    run(&lab, navigating(&tab, &format!("{}{REALMS}", lab.site)))
+        .await
+        .unwrap();
+    eventually(|| starts(&tab, everything())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_the_user_loads_in_a_tab_they_control_starts_what_it_likes() {
+    let Some(lab) = lab() else { return };
+    let start = format!("everywhere({})", starting(&Recorder::new(Vec::new())));
+    lab.block(SECOND);
+    let tab = open(&lab, REALMS).await;
+    let browser = lab.supervisor.current().unwrap();
+    let starts = async |expected| {
+        (evaluate_attached(&browser, &tab, &start).await == expected).then_some(())
+    };
+
+    take_over(&browser, &tab).await;
+    browser
+        .navigate(&tab, &format!("{}{REALMS}", lab.site))
+        .await
+        .unwrap();
+    eventually(|| starts(everything())).await;
+
+    browser.hand_back(&tab, None).unwrap();
+    eventually(|| starts(nothing())).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
