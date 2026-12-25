@@ -173,7 +173,7 @@ Add files, diffs, notes, artifacts, graph selections, browser tabs, app sources,
 | Chevron (`Choose session…`) | Open the `Add to a session` picker. A button without a suitable session reads `Add to session` and opens the picker. |
 | `Add to session` in a menu | List up to five sessions, default first, then `Choose session…` and `New session in` the source project if available. |
 
-Each picker row explains the match and shows project, machine, and waiting attachments. Type to filter by title and folder. Use arrow keys to move and `Enter` to add.
+Each picker row explains the match and shows project, machine, and waiting attachments. It starts with the session's [space](/docs/spaces/), unless that is `General`. Type to filter by title and folder. Use arrow keys to move and `Enter` to add.
 
 | Group | Sessions |
 | --- | --- |
@@ -181,7 +181,9 @@ Each picker row explains the match and shows project, machine, and waiting attac
 | `Needs you`, `Working`, `Finished` | Remaining sessions, including the latest 20 finished ones |
 | `Older`, `Archived` | Search results from the server and every linked machine |
 
-`New session` at the bottom or `Mod+Enter` starts a session and adds to it. For sources without a project, such as apps or pull requests, the adjacent project list defaults to your last choice.
+`New session` at the bottom or `Mod+Enter` starts a session and adds to it. The button names the project of the source. If the session opens in a space other than `General`, the button names that space first, as in `New session in Release · api`.
+
+For sources without a project, such as apps or pull requests, choose a project in the list beside the button. The list starts on your last choice. While a space is picked in the sidebar, it starts on a project of that space, or on `Choose a project` if there is none.
 
 - This browser remembers the session you pick for each source, such as each file, browser tab, app, or pull request, and never swaps it for another. When that session is archived, deleted, or on a machine that is offline, the button opens the picker, which says the session is no longer available.
 - A toast names the destination and chat opens there. Browser tabs and app `Source` tabs stay in front and offer `Open chat` in the toast.

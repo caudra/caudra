@@ -3,7 +3,9 @@ title: "The Spaces page"
 description: "Create spaces, change their limits and contents, and undo changes in the web UI."
 ---
 
-The Spaces page at `/hub/spaces` in the [web UI](/docs/serve/web-ui/) shows every [space](/docs/spaces/), what its agents may use, and what they have spent. Everything you change there you can also change with [`caudra space`](/docs/cli/spaces/). [Spaces in the web UI](/docs/spaces/#in-the-web-ui) describes how the sidebar and the chats show spaces.
+The Spaces page of the [web UI](/docs/serve/web-ui/) shows every [space](/docs/spaces/), what its agents may use, and what they have spent. Everything you change there you can also change with [`caudra space`](/docs/cli/spaces/). [Spaces in the web UI](/docs/spaces/#in-the-web-ui) describes how the sidebar and the chats show spaces.
+
+To open the page, choose `Settings` > `Manage` > `Spaces`, or run `Open Spaces` from the command palette. Its address is `/hub/spaces`.
 
 The spaces are on the left and the details of the selected one are on the right. A phone shows one of the two at a time. The address keeps the space, the tab and the open dialog, so Back, a reload and a link find them again.
 
@@ -20,6 +22,8 @@ Each space stands below the one it is in, with `All spaces` at the top. Its row 
 | Bar | The spent share of the budget, amber from 80% on and red once the budget is spent |
 | `2 running`, `1 waiting` | Sessions that are working and sessions that wait for you, including those in the spaces inside |
 | `Paused` | You paused this space or one around it |
+
+Select a row to open the details of that space, which show the same counts beside its name. Select the counts there to pick the space and see its sessions on [Home](/docs/serve/web-ui/#home).
 
 ## Create a space on the page
 
@@ -70,8 +74,38 @@ The `Contents` tab lists what belongs to the space and what other spaces share w
 
 The menu next to the button creates a space inside this one, renames it, moves it into another one, or deletes it. When you delete a space, you choose which space gets everything it holds. Its limits and its budget are gone.
 
+## See what a space used and blocked
+
+The `Activity` tab sums up what the sessions of a space, and of the spaces inside it, did on this machine. Once you have a second space, set a limit or pause a space, it shows these groups:
+
+| Group | Shows |
+| --- | --- |
+| `Used so far` | The tools, websites, models, provider accounts and connections that sessions used, how many sessions used each one, and a link to the first of them |
+| `Latest shell commands` | Up to ten commands that succeeded in the last five sessions that used a tool |
+| `Blocked lately` | Up to 20 refusals that would happen again now, the latest first, each with its session. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). |
+
+- `Websites` lists the pages that agents opened or fetched. It leaves out what a page loads by itself.
+- [Linked machines](/docs/serve/nodes/) and [sessions in a computer](/docs/computers/sessions/) follow the same limits, but the tab does not show what they used.
+
+### Limit a space to the tools it used
+
+The `Activity` tab can turn the tools that a space used into a limit, which blocks every other tool. It offers this with `Limit Release to the tools it used?` once the last five sessions that used a tool needed no new one. Caudra changes nothing before you save, and the other limits stay as they are.
+
+1. Select `Review limits`. The `Tools` limit opens with `Only these` chosen and the suggested tools at the top of the list. They include the tools that Caudra needs to find other tools and to learn from your sessions.
+2. Uncheck the tools that the space must not use, and check any that are missing.
+3. Turn on `Stop asking (YOLO)` if new sessions should use these tools without asking you. Open sessions keep their mode.
+4. Select `Save`.
+
+A chat in Ask mode shows the offer too, below a permission prompt. There, `Review limits` opens the `Activity` tab, and `Not now` hides the offer in this browser until the suggested tools change.
+
+Caudra makes no offer in these cases:
+
+- The space is `All spaces`, or it limits its tools already.
+- Its sessions start in Auto or YOLO.
+- A linked machine has worked in the space.
+
 ## See who changed a space
 
-The `Activity` tab lists each change with its time and who made it: a browser by the name of its [device](/docs/serve/sign-in/#devices), `Command line` or `Terminal`. `All spaces` lists the changes of every space.
+`Changes` on the `Activity` tab lists each change with its time and who made it: a browser by the name of its [device](/docs/serve/sign-in/#devices), `Command line` or `Terminal`. `All spaces` lists the changes of every space. The message that confirms a change also offers `Undo`.
 
 `Undo` shows what the change did and asks you before it puts that back. It is refused when somebody has changed the same thing again since. Creating or deleting a space cannot be undone.

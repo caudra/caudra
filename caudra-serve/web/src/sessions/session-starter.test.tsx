@@ -40,7 +40,7 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup, offersIncognito 
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode): Promise<string | null | undefined> => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode, _space?: SpaceId | null): Promise<string | null | undefined> => {
     store.setState({ activeSessionId: STARTED })
     return STARTED
   })
@@ -84,7 +84,7 @@ test("a session starts where the tab offers, as placed, and gets what was writte
 
   await start(container)
 
-  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT]])
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, undefined, null]])
   expect(submitDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }, "queue"]])
   expect(complete.mock.calls).toEqual([[STARTED]])
 })
@@ -186,7 +186,7 @@ test("if the chosen model disappears during creation, opening with the default u
   act(() => container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click())
   await start(container)
   expect(create).toHaveBeenCalledTimes(1)
-  expect(newSession.mock.calls).toEqual([[CREATED.root, undefined, SELF_NODE, PLACEMENT]])
+  expect(newSession.mock.calls).toEqual([[CREATED.root, undefined, SELF_NODE, PLACEMENT, undefined, null]])
 })
 
 test("a lost creation reply does not invite a second worktree or fall back to the original", async () => {
@@ -219,6 +219,18 @@ test("an interrupted start does not send after reconnecting and never creates th
   await start(container)
   expect(create).toHaveBeenCalledTimes(1)
   expect(newSession.mock.calls[0][0]).toBe(CREATED.root)
+})
+
+test("a chat in a fresh worktree asks for the space that was picked when it was submitted", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root, projectTree: [{ ...REPO, spaces: [CLIENT, RELEASE] }] })
+  const created = Promise.withResolvers<typeof CREATED>()
+  act(() => store.setState({ space: RELEASE, spaces: TEST_SPACES, freshWorktree: () => created.promise }))
+  toggle(container)
+  await start(container)
+  act(() => store.setState({ space: CLIENT }))
+  await act(async () => created.resolve(CREATED))
+
+  expect(newSession.mock.calls).toEqual([[CREATED.root, undefined, SELF_NODE, PLACEMENT, undefined, RELEASE]])
 })
 
 test("a changed source branch must be reviewed before creating a worktree", async () => {
@@ -292,7 +304,7 @@ test("a chat the person gives up leaves what was written in the starter, without
 })
 
 test("the chip names the space the chat asks for, else the home of its project, and an incognito chat asks for the same one", async () => {
-  const { store, container } = mountStarter({ projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }], offersIncognito: true })
+  const { store, container } = mountStarter({ cwd: APP.root, projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }], offersIncognito: true })
   await act(async () => store.setState({ spaces: TEST_SPACES }))
   const incognito = container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!
   const named = (space: SpaceId) => {
@@ -310,8 +322,12 @@ test("the chip names the space the chat asks for, else the home of its project, 
   expect(Object.values(store.getState().incognito.getState()).map((chat) => chat.space)).toEqual([RELEASE, undefined])
 })
 
-test("with no place known it asks for one, and cannot start until one is picked", () => {
-  const { container } = mountStarter({ projectTree: [] })
+test.each<[string, Project[], SpaceId | null]>([
+  ["no place known", [], null],
+  ["no project of the picked space", [{ ...APP, spaces: [CLIENT, RELEASE] }], CAUDRA],
+])("with %s it asks for one, and cannot start until one is picked", (_, projectTree, space) => {
+  const { store, container } = mountStarter({ projectTree: null })
+  act(() => store.setState({ projectTree, space, spaces: TEST_SPACES }))
 
   expect(chip(container).textContent).toBe(CHOOSE_PLACE)
   expect(chip(container).getAttribute("aria-expanded")).toBe("true")
@@ -456,14 +472,14 @@ test("the mode chip offers the directory's default, and the mode chosen there is
   expect(modeChip(container)?.textContent).toBe("Build")
   await start(container)
 
-  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, MODE_BUILD]])
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, MODE_BUILD, null]])
 })
 
 test("leaving the mode alone starts the session in whatever the directory's default is", async () => {
   const { store, container, newSession } = mountStarter({ cwd: APP.root })
   await offerModes(store, () => MODE_PLAN)
   await start(container)
-  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, undefined]])
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, undefined, null]])
 })
 
 test("a mode chosen for one directory gives way to the next directory's default", async () => {

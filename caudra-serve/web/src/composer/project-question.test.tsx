@@ -141,7 +141,7 @@ test("a chat that its server refuses after someone decided the folder otherwise 
   await press(noUse(PICKED))
 
   expect(await started).toBeNull()
-  expect(asked()).toHaveLength(2)
+  expect(asked()).toEqual([IN_PICKED_SPACE, IN_PICKED_SPACE])
   expect(store.getState().chatError).toBe(NOT_SHARED)
   await until(() => dialog() === null)
 })

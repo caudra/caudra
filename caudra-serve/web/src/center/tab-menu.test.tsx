@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CenterContext } from "#web/center/context"
 import { HOME_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
-import { TabActionItems, useTabBindings } from "#web/center/tab-menu"
+import { newChatTab, TabActionItems, useTabBindings } from "#web/center/tab-menu"
 import { emptySession } from "@/chat/reducer"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { EVENTS_PATH } from "@/events/stream"
@@ -16,6 +16,7 @@ import { UNTITLED } from "@/sessions/send-to"
 import { ADD_TO_SESSION } from "#web/sessions/send-to-session"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
+import { RELEASE } from "@/test/spaces"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
 import { COMPARE_LABELS } from "#web/workbench/compare-selection"
 import { SHORT_HASH } from "@/workbench/model"
@@ -138,6 +139,16 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     "Split left",
     "Split up",
   ])
+})
+
+test("a new chat tab offers where the focused chat works, but no place while a space is picked", () => {
+  const store = setup()
+  store.setState({ activeSessionId: SESSION })
+  const tab = { kind: "chat-new" as const, nonce: expect.any(String) }
+  expect(newChatTab(store.getState())).toEqual({ ...tab, node: SELF_NODE, cwd: ROOT })
+
+  store.setState({ space: RELEASE })
+  expect(newChatTab(store.getState())).toEqual(tab)
 })
 
 /** Adds through the tab menu's Add to session to the session the test opens. */

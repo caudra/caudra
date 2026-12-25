@@ -64,11 +64,11 @@ When a folder's project belongs to a space other than `General` and the binding 
 | Answer in the terminal | Button in the web UI | What happens |
 | --- | --- | --- |
 | `y` | `Yes, use Acme` | Caudra confirms the binding, as `caudra project bind` does, and the session works in the space of the project. |
-| `n` | `No, use General` | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked, or in `General` if you picked none. |
+| `n` | `No, use General`, or `No, use Release` if you picked `Release` | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked, or in `General` if you picked none. |
 
 - `Cancel` in the web UI starts no session and leaves the folder as it is. Your prompt stays in the message box.
 - A session that you start in a space that may use the project opens without the question. Pick the space with `--space`, or [in the web UI](/docs/spaces/#in-the-web-ui).
-- Where Caudra cannot ask, such as in a headless run, a new terminal tab or the Android app, you get an error that names the project and its space.
+- Where Caudra cannot ask, such as in a headless run, a new terminal tab, an incognito chat in the web UI or the Android app, you get an error that names the project and its space.
 - `caudra project merge` refuses two projects of different spaces. Move one of them first.
 
 ## The project marker

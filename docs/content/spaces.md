@@ -143,6 +143,7 @@ The [Spaces page](/docs/spaces/web/) shows every space with its limits, its cont
 - `Needs you` and `Working` hold the sessions of every space, whichever one you picked.
 - A new chat works in the space you picked if that space may use the project of the folder, or if the folder has no project. Otherwise it works in the space of the project.
 - When a space blocks something, the chat names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
+- When several spaces have the same name, the web UI shows their paths, such as `Acme/Release`.
 
 ## Move or delete a space
 

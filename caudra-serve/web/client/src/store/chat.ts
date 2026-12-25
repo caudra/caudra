@@ -160,10 +160,11 @@ export interface ChatState {
   chatError: string | null
   /** Opens a fresh session in `cwd` on `node`, the server's own unless
    * given, on `model` and in `mode` when given, and shows it as `placement`
-   * says, in a new tab unless given. It asks for the picked space where
-   * {@link askedSpace} says so. Resolves to the session it started, null when
-   * it started none, or undefined when the person gave it up. */
-  newSession: (cwd: string, model?: string, node?: NodeId, placement?: ChatPlacement, mode?: StartMode) => Promise<string | null | undefined>
+   * says, in a new tab unless given. It asks for `space`, else for the one
+   * {@link askedSpace} names now. Null leaves it to the server. Resolves to the
+   * session it started, null when it started none, or undefined when the
+   * person gave it up. */
+  newSession: (cwd: string, model?: string, node?: NodeId, placement?: ChatPlacement, mode?: StartMode, space?: SpaceId | null) => Promise<string | null | undefined>
   /** The new sessions the page is asking for, by request, oldest first. */
   starts: Record<string, Start>
   /** Says whether the folder of the start `request` belongs to the project its server matched it with, and sends the
@@ -489,10 +490,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = ready(sessionId)
         return through && supports(sessionId, TOKENS_ESTIMATE_FEATURE) ? through.estimateTokens(sessionId, items) : null
       },
-      newSession: (cwd, model, node = SELF_NODE, placement = "tab", mode) => {
-        const space = askedSpace(get(), node, cwd)
-        return runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }), ...(space === null ? {} : { space }) }))
-      },
+      newSession: (cwd, model, node = SELF_NODE, placement = "tab", mode, space = askedSpace(get(), node, cwd)) =>
+        runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }), ...(space === null ? {} : { space }) })),
       answerProject: async (request, belongs) => {
         const start = get().starts[request]
         if (start?.question === undefined) return null

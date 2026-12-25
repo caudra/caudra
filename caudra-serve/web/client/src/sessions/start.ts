@@ -10,6 +10,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { sessionTarget } from "@/nodes/routing"
 import { checkoutAt, type FreshWorktree } from "@/projects/api"
 import type { SessionPlace } from "@/sessions/place"
+import type { SpaceId } from "@/spaces/api"
 import { chatConnectionOf, featuresOf, modelsOf, newSessionRefusal, noticeOf, projectsOf, remoteMachines, sessionWritable, useApp, type AppState, type AppStore } from "@/store"
 import { SignedOut } from "@/store/shell"
 
@@ -59,6 +60,8 @@ export interface StartOptions {
   effort?: string
   /** The mode it opens in, else the node's default. */
   mode?: StartMode
+  /** The space it asks for, as `newSession` of the store takes it. */
+  space?: SpaceId | null
   placement?: ChatPlacement
   /** The first prompt, sent unless `sends` is false, when it then waits in the chat's composer. */
   text?: string
@@ -138,11 +141,11 @@ async function requestEffort(store: AppStore, session: string, model: string | u
 /** Starts a session at `place` and shows it as `placement` says. Resolves to
  * the session's id, or null when the person gave it up, and rejects with why
  * it did not start. */
-export async function startSession(store: AppStore, place: SessionPlace, { model, effort, mode, placement, text = "", attachments = [], sends = true, proceed }: StartOptions = {}): Promise<string | null> {
+export async function startSession(store: AppStore, place: SessionPlace, { model, effort, mode, space, placement, text = "", attachments = [], sends = true, proceed }: StartOptions = {}): Promise<string | null> {
   const before = store.getState()
   const refusal = placeRefusal(before, place.node)
   if (refusal !== null) throw new Error(refusal)
-  const session = await before.newSession(place.cwd, model, place.node, placement, mode)
+  const session = await before.newSession(place.cwd, model, place.node, placement, mode, space)
   if (session === undefined) return null
   if (session === null) throw new Error(store.getState().chatError ?? START_FAILED)
   const draft = { text: text.trim(), attachments }

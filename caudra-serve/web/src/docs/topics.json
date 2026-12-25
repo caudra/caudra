@@ -44,6 +44,7 @@
   "pair-node": "serve/nodes#run-a-node",
   "pair-device": "serve/sign-in#another-device",
   "server-pages": "serve/web-ui#server-pages",
+  "spaces": "spaces/web",
   "node-mcp": "serve/node-settings#node-mcp-servers",
   "hub-mcp": "serve/hub#hub-mcp-servers",
   "node-env": "serve/node-settings#node-env-and-secrets",

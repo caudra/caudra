@@ -3,15 +3,17 @@ import type { Notifier } from "@/lib/notifier"
 import { undoHistory } from "@/lib/undo"
 import type { Update } from "@/store/status"
 
-const UNDO_TOAST_ID = "undo"
+let shownUndo: string | number | undefined
 
 export function undoToast(message: string, undo: () => void | Promise<void>) {
-  return showUndo(message, undoHistory.add(undo))
+  showUndo(message, undoHistory.add(undo))
 }
 
+/** Replaces the undo shown before. Not under one shared id, as a toast that is
+ * already leaving would take the new message with it. */
 function showUndo(message: string, run: () => Promise<void>) {
-  return toast(message, {
-    id: UNDO_TOAST_ID,
+  if (shownUndo !== undefined) toast.dismiss(shownUndo)
+  shownUndo = toast(message, {
     position: "bottom-center",
     className: "pointer-events-auto",
     action: {

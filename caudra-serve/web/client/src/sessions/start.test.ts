@@ -9,7 +9,9 @@ import type { LinkedNode } from "@/nodes/api"
 import { OPTION_APPLIED, OPTION_UNAVAILABLE, type OptionOutcome } from "@/acp/controls"
 import { EFFORT_OPTION, MODEL_OPTION, MODE_PLAN, type StartMode } from "@/acp/wire"
 import { preparePlace, START_FAILED, startModels, startModes, startSession, UncertainCreation } from "@/sessions/start"
+import type { SpaceId } from "@/spaces/api"
 import { controlsOf, createAppStore, OFFLINE, type AppState } from "@/store"
+import { CLIENT } from "@/test/spaces"
 
 const STARTED = "s-started"
 const EARLIER = "s-earlier"
@@ -42,7 +44,7 @@ function storeAnswering(outcome: Partial<AppState>) {
     setTimeout: () => () => undefined,
     page: { protocol: "https:", host: "caudra.test", assign: () => undefined },
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode): Promise<string | null | undefined> => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode, _space?: SpaceId | null): Promise<string | null | undefined> => {
     store.setState(outcome)
     return outcome.activeSessionId ?? null
   })
@@ -52,12 +54,12 @@ function storeAnswering(outcome: Partial<AppState>) {
   return { store, newSession, submitDraft, setDraft }
 }
 
-test("a session starts on the model and in the mode chosen, sends the first prompt, and answers its id", async () => {
+test("a session starts on the model, in the mode and in the space chosen, sends the first prompt, and answers its id", async () => {
   const { store, newSession, submitDraft } = storeAnswering({ activeSessionId: STARTED })
 
-  expect(await startSession(store, { node: SELF_NODE, cwd: CWD }, { model: MODEL, mode: MODE_PLAN, placement: "route", text: ` ${PROMPT}\n` })).toBe(STARTED)
+  expect(await startSession(store, { node: SELF_NODE, cwd: CWD }, { model: MODEL, mode: MODE_PLAN, space: CLIENT, placement: "route", text: ` ${PROMPT}\n` })).toBe(STARTED)
 
-  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, "route", MODE_PLAN]])
+  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, "route", MODE_PLAN, CLIENT]])
   expect(submitDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }, "queue"]])
 })
 

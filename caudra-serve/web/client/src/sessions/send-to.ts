@@ -5,6 +5,7 @@ import { within } from "@/lib/paths"
 import { checkoutAt, inProject, placeLabel, type ProjectSession } from "@/projects/api"
 import type { ListedSession, SessionMatch } from "@/sessions/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
+import { defaultPlace } from "@/sessions/place"
 import { sourceKey, type Source, type WorktreeFile } from "@/sessions/source"
 import { changedAt, TRIAGE_LABELS } from "@/sessions/triage"
 import { visitScore, type Visits } from "@/sessions/visits"
@@ -174,7 +175,7 @@ export function targetGone(state: AppState, target: Pick<TargetRef, "id" | "node
 }
 
 function refRow(ref: TargetRef): ListedSession {
-  return { id: ref.id, cwd: ref.cwd, title: ref.title, name: ref.title, node: ref.node }
+  return { id: ref.id, cwd: ref.cwd, title: ref.title, name: ref.title, node: ref.node, space: ref.space }
 }
 
 /** Every session the page knows of and could add to: those lists showed, those the projects of
@@ -370,11 +371,15 @@ export function projectChoices(state: AppState): SessionPlace[] {
   })
 }
 
-/** The project a new session for a source with no project starts in by default: the one used
- * last while it is still listed, else the first. */
+/** The project a new session for a source with no project starts in by default. In a picked space
+ * it is the one {@link defaultPlace} starts in, if any. Else it is the one used last while it is
+ * still listed, else the first. */
 export function defaultProject(state: AppState, choices: readonly SessionPlace[]): SessionPlace | null {
-  const last = state.lastProject
-  return choices.find((choice) => last !== null && choice.node === last.node && choice.root === last.root) ?? choices[0] ?? null
+  const listed = (project: ProjectChoice | null) => choices.find((choice) => choice.node === project?.node && choice.root === project.root)
+  if (state.space === null) return listed(state.lastProject) ?? choices[0] ?? null
+  const place = defaultPlace(state)
+  const at = place && checkoutAt(place.cwd, projectsOf(state, place.node) ?? [])
+  return (at && listed({ node: place.node, root: at.project.root })) ?? null
 }
 
 /** Adds what `build` makes for `target` to its draft and keeps `target` as the session `source`
