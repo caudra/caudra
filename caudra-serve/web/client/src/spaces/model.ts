@@ -1,6 +1,6 @@
 import type { LinkedNode } from "@/nodes/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
-import { ALL_SPACES, GENERAL, MODES, type ItemSet, type Limits, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, MODES, type Access, type ItemKind, type ItemRef, type ItemSet, type Limits, type Mode, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
 import type { BlockedCall, Budget } from "@/spaces/refusal"
 import type { AppState } from "@/store"
 
@@ -91,6 +91,22 @@ export function spentShare({ spent, limits: { budget } }: SpaceView): number | n
   if (budget === undefined) return null
   return Math.max(spent.usd / (budget.usd ?? Infinity), spent.tokens / (budget.tokens ?? Infinity))
 }
+
+/** The kinds that go by their name in the space they are in, so they can be shared but not moved. */
+const NAMED_KINDS: ReadonlySet<ItemKind> = new Set(["topic", "secret"])
+const READABLE_KINDS: ReadonlySet<ItemKind> = new Set(["project", "memory", "topic"])
+const MACHINE_KINDS: ReadonlySet<ItemKind> = new Set(["browser_profile", "app", "secret"])
+
+export const itemKey = ({ kind, item }: ItemRef) => `${kind}/${item}`
+/** `items` by name, which the server lists by id. */
+export const byName = (items: SpaceItem[]) => items.toSorted((left, right) => left.name.localeCompare(right.name))
+export const isMovable = (kind: ItemKind) => !NAMED_KINDS.has(kind)
+/** Whether a space can be let read an item of `kind` without using it. */
+export const isReadable = (kind: ItemKind) => READABLE_KINDS.has(kind)
+/** Whether an item of `kind` stays on its machine, which decides over it also while a hub manages the machine. */
+export const staysHere = (kind: ItemKind) => MACHINE_KINDS.has(kind)
+/** The access to propose for `items`: notes are only read, as `caudra space share` has it. */
+export const proposedAccess = (items: ItemRef[]): Access => (items.some(({ kind }) => kind === "memory") ? "read" : "use")
 
 export interface SpaceCounts {
   running: number

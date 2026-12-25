@@ -16,7 +16,9 @@ function showUndo(message: string, run: () => Promise<void>) {
     className: "pointer-events-auto",
     action: {
       label: "Undo",
-      onClick: () => {
+      onClick: (event) => {
+        // The toaster returns the focus as soon as it loses it, which would take it from a dialog that the undo opens.
+        event.currentTarget.blur()
         void run().catch(undoFailed)
       },
     },

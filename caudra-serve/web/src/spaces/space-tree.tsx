@@ -7,7 +7,7 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Progress } from "#web/components/ui/progress"
 import { nextSearch, SPACES_PAGE } from "#web/spaces/search"
 import type { SpaceId, SpaceItem, SpacesView, SpaceView } from "@/spaces/api"
-import { countsBySpace, pausedBy, spentShare, type SpaceCounts } from "@/spaces/model"
+import { byName, countsBySpace, pausedBy, spentShare, type SpaceCounts } from "@/spaces/model"
 import { PAUSED, runningText, SPACES, spaceSummary, spendText, waitingText } from "@/spaces/text"
 import { useApp } from "@/store"
 
@@ -35,7 +35,7 @@ export function CountPills({ counts: { running, waiting } }: { counts: SpaceCoun
   )
 }
 
-export const PausedPill = () => <StatusPill size="sm" icon={PauseIcon} label={PAUSED} className="border-border" data-testid="space-paused" />
+export const PausedPill = ({ label = PAUSED }: { label?: string }) => <StatusPill size="sm" icon={PauseIcon} label={label} className="border-border" data-testid="space-paused" />
 
 /** How much of its budget a space spent, as a thin bar. The words beside it say the same. */
 function SpentBar({ share }: { share: number }) {
@@ -43,7 +43,7 @@ function SpentBar({ share }: { share: number }) {
     <Progress
       aria-hidden
       value={Math.min(share, WHOLE) * PERCENT}
-      className="w-24 self-center justify-self-end"
+      className="w-24 self-center justify-self-end bg-foreground/10"
       indicatorClassName={share >= WHOLE ? "bg-destructive" : share >= NEARLY_SPENT ? "bg-amber-500" : undefined}
     />
   )
@@ -58,7 +58,7 @@ interface TreeProps {
 }
 
 function Row({ space, view, counts, items, selected }: TreeProps & { space: SpaceView }) {
-  const projects = items.filter(({ kind, home }) => kind === "project" && home === space.id).map(({ name }) => name)
+  const projects = byName(items.filter(({ kind, home }) => kind === "project" && home === space.id)).map(({ name }) => name)
   const summary = spaceSummary(space, projects)
   const share = spentShare(space)
   return (

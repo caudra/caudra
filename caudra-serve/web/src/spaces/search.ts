@@ -18,6 +18,9 @@ export interface SpacesSearch {
   undo?: number
 }
 
+/** Changes the address. A dialog that closes takes the place of its opening, so Back does not open it again. */
+export type Go = (change: SpacesSearch, replace?: boolean) => void
+
 /** The address of the Spaces page. Any other key, or a value the page could not show, is dropped. */
 export function spacesSearch({ space, tab, edit, undo }: Record<string, unknown>): SpacesSearch {
   return {

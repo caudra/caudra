@@ -1,4 +1,6 @@
-import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type SpaceChoices, type SpaceHistory, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
+import type { LinkedNode } from "../nodes/api"
+import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceChoices, type SpaceHistory, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
+import { testNodeId } from "./ids"
 
 export const CAUDRA = "spc_01kd0000000000000000000001"
 export const RELEASE = "spc_01kd0000000000000000000002"
@@ -6,6 +8,7 @@ export const CANARY = "spc_01kd0000000000000000000003"
 export const CLIENT = "spc_01kd0000000000000000000004"
 export const NEW_SPACE = "spc_01kd0000000000000000000005"
 const REVISION = 12
+export const SAVED_CHANGE = 41
 const OK = 200
 const JSON_TYPE = "application/json"
 
@@ -36,8 +39,23 @@ export const withSpace = (view: SpacesView, id: string, change: Partial<SpaceVie
   spaces: view.spaces.map((space) => (space.id === id ? { ...space, ...change } : space)),
 })
 
+/** An item that belongs to General and is shared with no space, but for `extra`. */
+export const testItem = (kind: ItemKind, item: string, name: string, extra: Partial<SpaceItem> = {}): SpaceItem => ({ kind, item, name, detail: "", home: GENERAL, shared: [], ...extra })
+
+/** The linked machine "gpu", whose processes start sessions in `modes` at most. */
+export const testMachine = (modes: string[], extra: Partial<LinkedNode> = {}): LinkedNode => ({
+  id: testNodeId("gpu"), label: "gpu", kind: "remote", online: true, sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null, ...extra,
+  instances: modes.map((mode, index) => ({
+    instance: `i-${index}`, process_kind: "server", pid: 1, app_version: "0.3.0", linked_at: 0,
+    policy: { revision: 1, paused: false, allow_new_sessions: true, max_permission_mode: mode, services: [], roots: [] },
+  })),
+})
+
 /** What a write that affects nobody answers. */
 export const written = (extra: Partial<Written> = {}): Written => ({ revision: REVISION, change: null, space: null, removed: [], warnings: [], affected: [], machines: [], ...extra })
+
+/** Answers a preview as one that affects nobody, and a save as the next change, made in `space`. */
+export const saves = (space: string | null) => ({ preview }: SentEdit) => (preview ? written() : written({ revision: REVISION + 1, change: SAVED_CHANGE, space }))
 
 export const refused = (status: number, body: { error: string; kind: string; field?: string }) => Response.json(body, { status })
 

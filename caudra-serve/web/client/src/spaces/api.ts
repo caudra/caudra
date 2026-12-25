@@ -25,7 +25,9 @@ export const GONE = 404
 export const MODES = ["ask", "auto", "yolo"] as const
 const modeSchema = z.enum(MODES)
 export type Mode = z.infer<typeof modeSchema>
-const itemKindSchema = z.enum(["project", "memory", "computer", "browser_profile", "agent", "topic", "app", "secret"])
+/** What a space can hold, in the order the page shows it. */
+export const ITEM_KINDS = ["project", "memory", "computer", "browser_profile", "agent", "topic", "app", "secret"] as const
+const itemKindSchema = z.enum(ITEM_KINDS)
 export type ItemKind = z.infer<typeof itemKindSchema>
 const itemSetSchema = z.union([z.object({ only: z.array(z.string()) }), z.object({ except: z.array(z.string()) })])
 export type ItemSet = z.infer<typeof itemSetSchema>
