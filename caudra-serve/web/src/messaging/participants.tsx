@@ -199,7 +199,7 @@ export function Participants(props: MessagingProps) {
           const state = stateOf(t, data)
           const handle = t.agent?.alias?.alias ?? t.live?.handle
           return <div key={t.id} className="flex items-center pl-3">
-            <input type="checkbox" aria-label={`Select ${t.name} on ${t.machine}`} disabled={!t.live?.control && !t.agent?.revision} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
+            <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={!t.live?.control && !t.agent?.revision} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
             <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
               <Icon className="size-4 shrink-0 text-muted-foreground" />
               <span className="min-w-0 flex-1"><span className="block truncate font-medium">{t.name}</span>

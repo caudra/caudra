@@ -11,8 +11,9 @@ import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { useMailRequest, useReadNames, type Audience, type MessagingProps } from "./model"
+import { BROADCAST_SPACE, useDivided } from "./space-field"
 
-const FIELD = "h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm"
+const FIELD = "h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm text-ellipsis"
 const REFUSALS = new Map([
   ["preview_changed", "The audience changed or the preview expired. Preview the message again before sending."],
   ["unknown_recipient", "The participant disconnected or changed. Select a current participant."],
@@ -33,6 +34,7 @@ type Props = MessagingProps & { kind: Audience; target: string; close: () => voi
 export function Compose({ data, search, close, refresh, kind: initialKind, target: initialTarget }: Props) {
   const request = useMailRequest()
   const read = useReadNames()
+  const divided = useDivided()
   const [kind, setKind] = useState(initialKind)
   const [target, setTarget] = useState(initialTarget)
   const [text, setText] = useState("")
@@ -107,7 +109,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
                 const next = event.target.value
                 if (next === "direct" || next === "topic" || next === "broadcast") setKind(next)
                 setTarget("")
-              }}><option value="direct">One participant</option><option value="topic">A topic</option><option value="broadcast">Everyone accepting broadcasts</option></select></label>
+              }}><option value="direct">One participant</option><option value="topic">A topic</option><option value="broadcast">{divided ? BROADCAST_SPACE : "Everyone accepting broadcasts"}</option></select></label>
               {kind === "direct" && <label>Participant<select className={FIELD} value={target} onChange={event => setTarget(event.target.value)}>
                 <option value="">Choose a participant</option>
                 {options.map(item => <option key={item.id} value={item.id}>{item.name} · {item.place}</option>)}

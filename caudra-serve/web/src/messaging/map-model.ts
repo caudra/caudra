@@ -1,12 +1,13 @@
 import { stateTone, type PillTone } from "@/lib/state-tone"
 import type { SpacesView } from "@/spaces/api"
+import { divided } from "@/spaces/model"
 import { readNames } from "@/spaces/place"
 import { OWNER, type Activity, type Snapshot, type Topic, type Trace, type WorkGroup } from "@/store/messaging"
 import { matches, patternOf, placeOf, recipients, type Memberships, type Recipient, type Selection } from "./memberships"
 import type { MessagingSearch } from "./model"
 import {
-  counted, DELIVERY_LABELS, ELIGIBLE, KIND_NAMES, LAYER_NAMES, MEMBER_STATES, more, NO_RECIPIENTS, NO_RECIPIENTS_DETAIL, outsideScope, RECORDED,
-  skipped, UNREPORTED, WORK_LABELS, YOU,
+  BROADCASTS_BY_SPACE, counted, DELIVERY_LABELS, ELIGIBLE, KIND_NAMES, LAYER_NAMES, MEMBER_STATES, more, NO_RECIPIENTS, NO_RECIPIENTS_DETAIL,
+  outsideScope, RECORDED, skipped, UNREPORTED, WORK_LABELS, YOU,
 } from "./map-words"
 
 export type NodeKind = keyof typeof KIND_NAMES
@@ -136,11 +137,12 @@ function groupNode(group: WorkGroup | undefined, name: string): MapNode {
 
 type Source = { source: string; topic?: string; via?: string }
 
-/** `graph` with its topics, groups and places after the names of their spaces. */
+/** `graph` with its topics, groups and places after the names of their spaces, and its broadcasts within one space. */
 export function readGraph({ nodes, edges }: MapGraph, spaces: SpacesView | null): MapGraph {
   const read = (text: string) => readNames(spaces, text)
+  const bySpace = spaces !== null && divided(spaces)
   return {
-    nodes: nodes.map(node => ({ ...node, label: read(node.label), details: node.details.map(read) })),
+    nodes: nodes.map(node => ({ ...node, label: read(node.label), details: bySpace && node.kind === "broadcast" ? [BROADCASTS_BY_SPACE] : node.details.map(read) })),
     edges: edges.map(edge => ({ ...edge, label: read(edge.label), details: edge.details.map(read) })),
   }
 }

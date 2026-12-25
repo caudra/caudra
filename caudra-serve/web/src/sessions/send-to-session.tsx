@@ -11,7 +11,6 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import {
   attachmentsWaiting,
-  candidatePlace,
   defaultProject,
   GROUP_LABELS,
   NEW_SESSION,
@@ -27,6 +26,7 @@ import {
 import type { Source } from "@/sessions/source"
 import { usePickerRows } from "@/sessions/use-candidates"
 import { useKept } from "@/lib/use-kept"
+import { candidatePlace } from "@/spaces/place"
 import { useApp } from "@/store"
 import { useSendTo, type SendTo, type SendToOptions } from "./use-send-to"
 

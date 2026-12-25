@@ -42,7 +42,7 @@ export function recipients(data: Snapshot): Recipient[] {
 }
 
 /** Where `target` works, for `useReadNames`: its machine in its space. */
-export const placeOf = ({ space, machine }: Recipient) => scopedName(space, machine)
+export const placeOf = ({ space = GENERAL, machine }: Pick<Participant, "space" | "machine">) => scopedName(space, machine)
 
 export function validTopic(value: string, wildcards = false) {
   const { name } = splitName(value)

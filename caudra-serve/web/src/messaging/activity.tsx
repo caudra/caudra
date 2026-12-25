@@ -6,6 +6,7 @@ import { MESSAGING, OWNER, type Activity as Entry, type ActivityPage, type Snaps
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { placeOf } from "./memberships"
 import { useMailRequest, useReadNames, useTrace, type MessagingProps } from "./model"
 
 const FIELD = "min-w-0 max-w-full rounded-md border bg-background px-2 py-1 text-sm"
@@ -150,7 +151,7 @@ export function Activity(props: MessagingProps) {
         <option value="">Every topic</option>{data.topics.map(topic => <option key={topic.name} value={topic.name}>{read(topic.name)}</option>)}
       </select>
       <select aria-label="Filter by session" className={FIELD} value={search.session ?? ""} onChange={event => go({ session: event.target.value || undefined, seq: undefined })}>
-        <option value="">Every session</option>{data.participants.map(peer => <option key={peer.instance} value={mailbox ? peer.instance : peer.session}>{peer.name} · {peer.machine}</option>)}
+        <option value="">Every session</option>{data.participants.map(peer => <option key={peer.instance} value={mailbox ? peer.instance : peer.session}>{peer.name} · {read(placeOf(peer))}</option>)}
       </select>
     </div>
     <Feed key={query} query={query} {...props} />

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
 import { MessagingPage } from "#web/messaging/page"
-import { AGENT_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
+import { AGENT_SPACE, BROADCAST_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
 import { choose, click, flush, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
 import type { SpaceId, SpacesView } from "@/spaces/api"
@@ -96,6 +96,7 @@ test.each<[string, Record<string, string>, string | null]>([
   ["The detail of a group", { view: "work", group: JOBS }, null],
   ["The form of an agent", { view: "participants" }, "New agent"],
   ["The form of a group", { view: "work" }, "New group"],
+  ["The form of a broadcast", { view: "topics" }, "Compose a broadcast"],
 ])("%s has the same HTML while General is the only space as while there are none", async (_, search, opens) => {
   const { store } = await open(search)
   if (opens) await click(button(opens))
@@ -109,7 +110,7 @@ test.each<[string, string[]]>([
   ["participants", ["Client · Laptop · Agent", "Client · Laptop · Session"]],
   ["topics", [`Client · ${TOPIC}`]],
   ["work", [`Client · ${JOBS}`]],
-  ["activity", [`Client · ${TOPIC}`]],
+  ["activity", [`Client · ${TOPIC}`, "Builder · Client · Laptop"]],
 ])("the %s view tells what is of another space, and leaves General unnamed", async (view, expected) => {
   await open({ view }, CLIENT)
 
@@ -166,4 +167,29 @@ test("the form of a group offers every space but All spaces, and the form of an 
   await click(button("New agent"))
   expect(testId("agent-space")!.textContent).toBe(AGENT_SPACE)
   expect(store.getState().messaging.data?.agents.map(({ space }) => space)).toEqual([undefined, CLIENT])
+})
+
+test("the boxes that pick a session tell it from one of the same name in another space", async () => {
+  await open({ view: "participants" }, CLIENT)
+
+  expect([field("Select Writer on Laptop"), field("Select Builder on Client · Laptop")]).not.toContain(null)
+})
+
+test("the form of a broadcast says that it stays in General while there are other spaces", async () => {
+  const { store } = await open({ view: "topics" }, CLIENT)
+  await click(button("Compose a broadcast"))
+
+  expect(await htmlWith(store, ONLY_GENERAL)).not.toContain(BROADCAST_SPACE)
+  expect(await htmlWith(store, TEST_SPACES)).toContain(BROADCAST_SPACE)
+})
+
+test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
+  const { store } = await open({ view: "overview" }, CLIENT)
+  const { messaging } = store.getState()
+  const broadcast = { ...post(1, TOPIC), kind: "broadcast", topic: null }
+  await act(async () => store.setState({ messaging: { ...messaging, data: { ...messaging.data!, activity: { items: [broadcast], next: null } } } }))
+
+  expect(testId("overview-message")!.textContent).toContain("Writer → broadcast")
+  await htmlWith(store, ONLY_GENERAL)
+  expect(testId("overview-message")!.textContent).toContain("Writer → everyone")
 })

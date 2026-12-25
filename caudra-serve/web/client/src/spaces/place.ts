@@ -1,18 +1,26 @@
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
+import type { Candidate } from "@/sessions/send-to"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { divided, spaceOf } from "@/spaces/model"
 import { sessionSpace } from "@/spaces/scope"
 import { placeInSpace } from "@/spaces/text"
-import { projectsOf, type AppState } from "@/store"
+import { machineLabel, projectNode, projectsOf, type AppState } from "@/store"
 
 const ITS_SPACE = "its space"
 const SPACE_BEFORE_NAME = /\b(spc_\w+)\//g
 
 /** Where `session` works, as {@link placeLabel} names it, after the name of its space. */
-export function sessionPlace(state: AppState, session: ListedSession): string {
+export function sessionPlace(state: AppState, session: Pick<ListedSession, "id" | "cwd" | "node" | "space">): string {
   return placeInSpace(state.spaces, sessionSpace(state, session), placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
+}
+
+/** The project, as {@link sessionPlace} names it, and machine a candidate shows under its title. The machine is null on a
+ * server that links none. */
+export function candidatePlace(state: AppState, { id, cwd, node }: Candidate): { project: string; machine: string | null } {
+  const on = projectNode(state, node)
+  return { project: sessionPlace(state, { id, cwd, node: on, space: state.known[id]?.space }), machine: machineLabel(state, on) }
 }
 
 /** How a label names the space whose sessions share what the session `id` keeps for them all, or null while every session
