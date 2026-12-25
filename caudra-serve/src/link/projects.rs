@@ -11,7 +11,9 @@
 //! Where both offer the `spaces` feature, the channel also carries the
 //! hub's spaces to the node. They are read after every frame that names a
 //! project and go out ahead of it, so the node knows where each project
-//! belongs before it takes it. The node names none before it has them.
+//! belongs before it takes it. The node names none before it has them. What it
+//! ignores while it refuses them comes again on a new channel, which it opens
+//! once they apply.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
@@ -65,6 +67,7 @@ const NO_HELLO: &str = "the projects channel did not open with a hello";
 const NO_WELCOME: &str = "the hub did not welcome the projects channel";
 const OUT_OF_TURN: &str = "a projects frame came out of turn";
 const NO_LONGER_MANAGING: &str = "the hub no longer manages this machine";
+const NO_LONGER_REFUSED: &str = "this machine takes the spaces of the hub again";
 
 /// The hub's registry, opened by the first use, and the channel of each
 /// node syncing now, by which an operator's decision reaches it.
@@ -733,7 +736,8 @@ impl NodeChannel {
 
     /// Applies what the hub last said of its spaces, also again when this
     /// machine changed since, and tells it what became of them and what was
-    /// spent here.
+    /// spent here. Fails when they apply after they were refused, because the
+    /// hub sends what this machine ignored meanwhile only on a new channel.
     async fn install(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
@@ -752,10 +756,14 @@ impl NodeChannel {
         if installed.applied != self.installed.applied {
             memory_sync::tell_changed();
         }
+        let refused_before = self.installed.refused.is_some();
         self.installed = Arc::new(installed.clone());
         self.sent
             .send(ProjectsFrame::SpacesReport(installed), writer)
             .await?;
+        if refused_before && self.installed.refused.is_none() {
+            return Err(io::Error::other(NO_LONGER_REFUSED).into());
+        }
         match spent {
             Some(spent) => self.sent.send(spent, writer).await,
             None => Ok(()),

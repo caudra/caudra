@@ -912,7 +912,8 @@ impl NodeProjects {
     /// Applies a frame from the hub, answering the offered project it
     /// settled, if any. It takes the spaces the hub sent before it in the same
     /// transaction, so a project is never in another space than on the hub,
-    /// unless this machine keeps spaces of its own.
+    /// unless this machine keeps spaces of its own. A frame whose spaces this
+    /// machine refuses changes nothing.
     pub fn take(
         &self,
         frame: &ProjectsFrame,
@@ -926,6 +927,12 @@ impl NodeProjects {
             match taken {
                 Err(ProjectsSyncError::Space(SpaceError::OwnSpaces))
                     if database.spaces().managed_by()?.as_ref() != Some(&self.hub) => {}
+                Err(ProjectsSyncError::Space(error))
+                    if !matches!(error, SpaceError::Storage(_)) =>
+                {
+                    debug!(hub = self.hub, %error, "took nothing from a hub whose spaces do not apply");
+                    return Ok(None);
+                }
                 taken => return taken,
             }
         }
@@ -1778,10 +1785,22 @@ mod tests {
         assert_eq!(folders, [Some(told)]);
     }
 
-    /// A hub that lost a space, as one restored from a backup, has nowhere to
-    /// put what the node takes from it.
-    #[test]
-    fn a_node_takes_no_answer_without_the_spaces_of_its_hub() {
+    /// `sent` with a name that no space may have.
+    fn damaged(sent: HubTree) -> HubTree {
+        let mut sent = serde_json::to_value(sent).unwrap();
+        for space in sent["tree"]["spaces"].as_array_mut().unwrap() {
+            space["name"] = "".into();
+        }
+        serde_json::from_value(sent).unwrap()
+    }
+
+    /// The node has nowhere to put what it takes from its hub then. An error
+    /// would end the channel, which then opens and fails again for ever.
+    #[test_case(|backup, _| backup ; "of_a_hub_that_lost_a_space")]
+    #[test_case(|_, sent| damaged(sent) ; "that_are_damaged")]
+    fn a_node_ignores_an_answer_while_it_refuses_the_spaces(
+        refused: fn(HubTree, HubTree) -> HubTree,
+    ) {
         let fixture = Fixture::new();
         let node = fixture.node(NODE_A);
         let (backup, _) = fixture.sent_to(NODE_A);
@@ -1795,16 +1814,14 @@ mod tests {
             .offer(NODE_A, &offered, &BTreeMap::new(), NOW)
             .unwrap();
 
-        let refused = node.take(&answers[0], Some(&backup), NOW);
+        let (sent, _) = fixture.sent_to(NODE_A);
+        let refused = refused(backup, sent.clone());
 
-        assert!(matches!(
-            refused,
-            Err(ProjectsSyncError::Space(SpaceError::OwnSpaces))
-        ));
+        assert_eq!(node.take(&answers[0], Some(&refused), NOW).unwrap(), None);
+
         let state = fixture.state(NODE_A);
         assert_eq!(canonical(&state, local), local);
-        let (tree, _) = fixture.sent_to(NODE_A);
-        node.take(&answers[0], Some(&tree), NOW).unwrap();
+        node.take(&answers[0], Some(&sent), NOW).unwrap();
         assert_eq!(canonical(&state, local), theirs);
     }
 

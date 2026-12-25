@@ -458,6 +458,30 @@ async fn the_first_report_of_a_machine_has_its_folders_of_every_space() {
     assert_eq!(report[0]["folders"][0]["project"], project.to_string());
 }
 
+/// Its hub was restored from a backup that lacks a space, and then got the
+/// space back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_refuses_the_spaces_syncs_anew_once_they_apply() {
+    let (hub, id, state) = keeping_projects().await;
+    let (_, tree) = space_of_hub(&id, &database(state.path()));
+    let opening = ["hello", "spaces_report", "spent", "report"];
+    let mut channel = welcomed(&hub, HubTree::default()).await;
+    assert_eq!(told(&mut channel, 4).await, opening);
+
+    let registry = ProjectsFrame::Registry {
+        aliases: Vec::new(),
+        projects: Vec::new(),
+    };
+    for frame in [registry, ProjectsFrame::Spaces(tree.clone())] {
+        write_frame(&mut channel, &frame).await.unwrap();
+    }
+
+    assert_eq!(told(&mut channel, 1).await, ["spaces_report"]);
+    assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+    let mut channel = welcomed(&hub, tree).await;
+    assert_eq!(told(&mut channel, 4).await, opening);
+}
+
 /// The machine's project reaches its hub whatever either knows of spaces, and
 /// only after every frame before it.
 #[test_case(knows_spaces, knows_spaces, true; "both know spaces")]
