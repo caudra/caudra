@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
 import { MessagingPage } from "#web/messaging/page"
-import { AGENT_SPACE, BROADCAST_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
+import { AGENT_SPACE, BROADCAST_SPACE, GROUP_SPACE, TOPIC_SPACE } from "#web/messaging/space-field"
 import { choose, click, flush, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
 import type { SpaceId, SpacesView } from "@/spaces/api"
@@ -140,6 +140,23 @@ test("a topic counts the subscribers and groups of its own space alone, and remo
   expect(sent).toEqual([{ path: MEMBERSHIP_PATH, body: { instance: "i-s-builder", revision: "1", action: "unsubscribe", value: TOPIC } }])
 })
 
+test("a session moves to its space as soon as its status tells it", async () => {
+  const { store } = await open({ view: "topics", topic: `${CLIENT}/${TOPIC}` }, CLIENT)
+  await act(async () => store.setState({ statuses: {} }))
+  expect(field("Select Builder on Laptop")).toBeNull()
+
+  await act(async () => store.setState({ statuses: { "s-builder": status("s-builder", CLIENT) } }))
+  expect(field("Select Builder on Laptop")).not.toBeNull()
+})
+
+test("a topic that only a subscription names is listed in the space of its subscriber, and a pattern is not", async () => {
+  const { store } = await open({ view: "topics" }, CLIENT)
+  const { messaging } = store.getState()
+  await act(async () => store.setState({ messaging: { ...messaging, data: { ...messaging.data!, topics: [] } } }))
+
+  expect([...document.querySelectorAll("button .font-medium")].map(({ textContent }) => textContent)).toEqual([TOPIC, `Client · ${TOPIC}`])
+})
+
 test("an agent of another space keeps its bare topics and groups in what the hub takes back", async () => {
   const { sent } = await open({ view: "participants", participant: "agt_qa" }, CLIENT)
   expect([field("Unsubscribe from ci.*"), document.querySelector('[aria-label="Unsubscribe from Client · ci.*"]')?.tagName]).toEqual([null, "BUTTON"])
@@ -168,15 +185,29 @@ test.each<[string, string | null, Record<string, string>]>([["General unless ano
 })
 
 test("the form of a group offers every space but All spaces, and the form of an agent says which space it gets", async () => {
-  const { store } = await open({ view: "work" }, CLIENT)
+  await open({ view: "work" }, CLIENT)
   await click(button("New group"))
   expect(await offeredBy(testId("group-space"))).toEqual(["General", "Caudra", "Caudra/Release", "Caudra/Release/Canary", "Client"])
   unmount()
 
-  await open({ view: "participants" }, CLIENT)
+  const { store } = await open({ view: "participants" }, CLIENT)
   await click(button("New agent"))
   expect(testId("agent-space")!.textContent).toBe(AGENT_SPACE)
-  expect(store.getState().messaging.data?.agents.map(({ space }) => space)).toEqual([undefined, CLIENT])
+  await htmlWith(store, ONLY_GENERAL)
+  expect(testId("agent-space")).toBeNull()
+})
+
+test("only the form of a new topic says that it belongs to General, and only while there are other spaces", async () => {
+  const { store } = await open({ view: "topics", topic: `${CLIENT}/${TOPIC}` }, CLIENT)
+  const opened = () => [document.querySelector('[role="dialog"] h2')?.textContent, testId("topic-space")?.textContent]
+  await click(button("Edit description"))
+  expect(opened()).toEqual(["Edit topic", undefined])
+  await click(button("Cancel"))
+
+  await click(testId("messaging-new-topic"))
+  expect(opened()).toEqual(["New topic", TOPIC_SPACE])
+  await htmlWith(store, ONLY_GENERAL)
+  expect(opened()).toEqual(["New topic", undefined])
 })
 
 test("the boxes that pick a session tell it from one of the same name in another space", async () => {

@@ -10,6 +10,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { matchingGroups, matches, matchingPatterns, MembershipEditor, placeOf, recipients, SELECT, validTopic, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
 import { Directory, Recent, ROW, stateOf } from "./participants"
+import { SpaceNote, TOPIC_SPACE } from "./space-field"
 
 function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
@@ -87,6 +88,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
         <form id="topic-editor" className="space-y-3" onSubmit={submit}>
           {!edit?.toggle && <>
             <label className="grid gap-1">Topic name<Input required value={original ? read(name) : name} onChange={event => setName(event.target.value)} readOnly={!!original} disabled={busy} placeholder="ci.failures" maxLength={128} /></label>
+            {!original && <SpaceNote text={TOPIC_SPACE} testId="topic-space" />}
             <label className="grid gap-1">Description<Textarea value={description} onChange={event => setDescription(event.target.value)} disabled={busy} /></label>
           </>}
         </form>
