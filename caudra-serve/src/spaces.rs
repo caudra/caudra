@@ -440,13 +440,15 @@ async fn activity(
     let Some(config) = state.config_path.clone() else {
         return Err(Refusal::unreadable(NO_CONFIG_DIRECTORY));
     };
-    let mut linked = BTreeSet::new();
-    if let Ok(links) = state.nodes.links() {
-        let nodes = links.views().await.map_err(Refusal::unreadable)?;
-        let trusted = nodes.into_iter().filter(|node| node.revoked_at.is_none());
-        linked.extend(trusted.map(|node| node.id));
-    }
-    let read = move || activity::activity(&state.state_dir, &config, space, &linked);
+    let linked = match state.nodes.links() {
+        Ok(links) => {
+            let nodes = links.views().await.map_err(Refusal::unreadable)?;
+            let trusted = nodes.into_iter().filter(|node| node.revoked_at.is_none());
+            Some(trusted.map(|node| node.id).collect())
+        }
+        Err(_) => None,
+    };
+    let read = move || activity::activity(&state.state_dir, &config, space, linked.as_ref());
     let activity = blocking(read).await?.ok_or_else(|| {
         let gone = SpaceError::NotFound(space);
         Refusal::new(StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND, &gone)

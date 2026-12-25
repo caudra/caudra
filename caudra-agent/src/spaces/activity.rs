@@ -89,12 +89,13 @@ pub struct Offer {
 type Named<'a> = (&'a RecordedSession, BTreeSet<(&'static str, String)>);
 
 /// What was done in `space`, `None` when there is no such space. `linked` are
-/// the machines that are linked now. Blocks on storage.
+/// the machines that are linked now, `None` while nobody can tell, when no
+/// limit is offered. Blocks on storage.
 pub fn activity(
     state: &StateDir,
     config: &Path,
     space: SpaceId,
-    linked: &BTreeSet<String>,
+    linked: Option<&BTreeSet<String>>,
 ) -> Result<Option<Activity>, OwnerError> {
     let database = open(state)?;
     let (tree, managed, records) = database.spaces().at_once(|spaces| {
@@ -109,8 +110,9 @@ pub fn activity(
     let sessions = named(&records.sessions, &installed);
     let used = used(&sessions);
     let last = last_with_a_tool(&sessions);
-    let nodes: BTreeSet<_> = records.nodes.intersection(linked).cloned().collect();
-    let offer = (!managed && nodes.is_empty())
+    let mut nodes = records.nodes;
+    nodes.retain(|node| linked.is_some_and(|linked| linked.contains(node)));
+    let offer = (!managed && linked.is_some() && nodes.is_empty())
         .then(|| offer(&tree, space, &used, &last, &installed))
         .flatten();
     Ok(Some(Activity {
@@ -366,9 +368,12 @@ pub(crate) mod tests {
     }
 
     fn read(state: &StateDir, space: SpaceId) -> Activity {
+        read_with(state, space, Some(&[MACHINE.to_owned()].into()))
+    }
+
+    fn read_with(state: &StateDir, space: SpaceId, linked: Option<&BTreeSet<String>>) -> Activity {
         let config = state.path().join(CONFIG_FILE);
-        let linked = [MACHINE.to_owned()].into();
-        activity(state, &config, space, &linked).unwrap().unwrap()
+        activity(state, &config, space, linked).unwrap().unwrap()
     }
 
     /// The tools `space` is offered once enough sessions did the same `work`.
@@ -447,6 +452,15 @@ pub(crate) mod tests {
         change(&fixture, &spaces).unwrap();
 
         assert_eq!(read(&fixture.state, space).offer, None);
+    }
+
+    #[test]
+    fn an_offer_waits_until_the_linked_machines_are_known() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        offered(&fixture.state, GENERAL, |session| {
+            call(session, SHELL_TOOL_NAME);
+        });
+        assert_eq!(read_with(&fixture.state, GENERAL, None).offer, None);
     }
 
     #[test]
