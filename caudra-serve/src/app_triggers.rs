@@ -1005,24 +1005,24 @@ impl Triggers {
         }
     }
 
-    /// Offers the mail queued for agents again at the first pass, once the spaces or the UTC day
-    /// moved, since the pause or the budget that held it may be over, and after mail was held
-    /// because those could not be read.
+    /// Offers the mail queued for every agent again at the first pass and once the spaces or the
+    /// UTC day moved, since the pause or the budget that held it may be over. Any other pass
+    /// offers what [`MailRouter::offer_again`] does.
     fn offer_on_change(&self, mail: &MailIngress, now_ms: u64) -> Result<(), String> {
         let spaces = (mail.budgets.spaces())
             .and_then(SpaceContext::current)
             .map_err(|error| error.to_string())?;
         let now = Some((spaces.tree().revision(), day_of(now_ms)));
         let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
-        if mail.router.take_unread() {
-            *offered = None;
+        let drains = if *offered == now {
+            mail.router.offer_again()?
+        } else {
+            mail.router.offer_waiting()?
+        };
+        if let Some(drains) = drains {
+            self.commissioner.runtime.spawn(drains);
         }
-        if *offered != now {
-            if let Some(drains) = mail.router.offer_waiting()? {
-                self.commissioner.runtime.spawn(drains);
-            }
-            *offered = now;
-        }
+        *offered = now;
         Ok(())
     }
 

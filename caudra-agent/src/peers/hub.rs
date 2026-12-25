@@ -3339,6 +3339,7 @@ pub(super) fn loopback(directory: &Path) -> Result<MailRouter<MemoryMailStore>, 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -7872,13 +7873,10 @@ mod tests {
 
         assert!(!asleep.wake());
         assert_eq!(asleep.problems(), [Some(LIMITS_UNREAD.to_owned())]);
-        assert!(asleep.hub.router.take_unread());
-        assert!(!asleep.hub.router.take_unread(), "it is told once");
 
         fs::remove_file(&blocker).unwrap();
-        assert!(asleep.wake());
-        assert!(!asleep.hub.router.take_unread());
-        assert_eq!(entered.try_recv(), Ok(asleep.agent));
+        smol::spawn(asleep.hub.router.offer_again().unwrap().unwrap()).detach();
+        assert_eq!(smol::block_on(entered.recv_async()), Ok(asleep.agent));
     }
 
     #[test]
@@ -7914,6 +7912,85 @@ mod tests {
         assert_eq!(looked_up(), (false, 0));
         spend_dollars(&asleep.state, asleep.space);
         assert_eq!(looked_up(), (true, 1));
+    }
+
+    /// An admission that cannot read the space of `unread`, and tells which
+    /// agents the hub asks it about.
+    struct UnreadHome {
+        unread: AgentId,
+        asked: flume::Sender<AgentId>,
+    }
+
+    impl WakeAdmission for UnreadHome {
+        fn admit(
+            &self,
+            _: &mut dyn MailStore,
+            _: &AdmissionRequest<'_>,
+        ) -> Result<(), AdmissionRefusal> {
+            Ok(())
+        }
+
+        fn check_home(
+            &self,
+            _: &mut dyn MailStore,
+            agent: &AgentId,
+        ) -> Result<(), AdmissionRefusal> {
+            self.asked.send(*agent).unwrap();
+            if *agent == self.unread {
+                return Err(AdmissionRefusal::Store(UNREADABLE.into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_an_agent_whose_limits_could_not_be_read_is_offered_its_mail_again() {
+        let hub = Hub::default();
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let [unread, other] = [WAKEABLE_ALIAS, UNLINKED_ALIAS].map(|alias| {
+            let agent = asleep(&hub, alias, NODE);
+            sender.send(&handle_address(alias), delivery(&sender.route));
+            assert_eq!(reason(&sender.sent()).0, STATUS_QUEUED);
+            agent
+        });
+        let (asked, homes) = flume::unbounded();
+        let (answers, scripted) = flume::unbounded();
+        hub.router.set_wake_host(
+            Arc::new(Scripted(scripted)),
+            Some(Arc::new(UnreadHome { unread, asked })),
+        );
+        for _ in 0..2 {
+            let reason = NO_ANSWER.into();
+            answers.send(WakeRequest::Refused { reason }).unwrap();
+        }
+
+        smol::block_on(hub.router.offer_waiting().unwrap().unwrap());
+        assert_eq!(
+            homes.drain().collect::<HashSet<_>>(),
+            [unread, other].into()
+        );
+
+        smol::block_on(hub.router.offer_again().unwrap().unwrap());
+        assert_eq!(homes.drain().collect::<Vec<_>>(), [unread]);
+    }
+
+    #[test]
+    fn an_offer_a_running_drain_kept_from_its_agent_is_made_again() {
+        let asleep = Asleep::new(None, 1);
+        Hold::Pause.begin(&asleep.state, asleep.space);
+        install(&asleep.hub, asleep.budgets());
+        let (holder, drain) = asleep.open();
+        let router = &asleep.hub.router;
+        assert!(router.offer_waiting().unwrap().is_none());
+        smol::block_on(drain);
+        assert!(holder.frames.is_empty());
+
+        Hold::Pause.end(&asleep.state, asleep.space);
+        smol::spawn(router.offer_again().unwrap().unwrap()).detach();
+
+        let (_, received, _) = holder.durable_delivery();
+        assert_eq!(received.message_id, asleep.waiting()[0].mail.message_id);
+        assert!(router.offer_again().unwrap().is_none(), "it is made once");
     }
 
     /// A wake host that gives these answers in turn.
