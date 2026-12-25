@@ -1,4 +1,8 @@
 use super::*;
+use caudra_config::spaces::SpaceContext;
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, Space, Spaces};
 use test_case::test_case;
 
 const COMMIT_LOADING_CAPTURES: &str = "a popup with no rows must not capture keys or clicks";
@@ -380,6 +384,47 @@ fn opening_a_figure_clears_footer_hover(target: StatusBarHitTarget) {
     click_status(&mut app, target);
 
     assert_eq!(app.status_hover, None);
+}
+
+const SPACE_ACTOR: &str = "test";
+
+const SPACE: &str = "Release";
+
+const RENAMED_SPACE: &str = "Canary";
+
+fn change_space(spaces: &Spaces<'_>, space: SpaceId, change: fn(&mut Space)) {
+    spaces.update(space, None, SPACE_ACTOR, change).unwrap();
+}
+
+/// The CLI, the web and other sessions change spaces behind the tab's back.
+#[test_case(|spaces, _, space| change_space(spaces, space, |space| space.paused = true), "[Release: paused]" ; "pause")]
+#[test_case(|spaces, _, space| change_space(spaces, space, |space| space.name = RENAMED_SPACE.into()), "[Canary]" ; "rename")]
+#[test_case(|spaces, session, _| { spaces.move_sessions(&[session], GENERAL, SPACE_ACTOR).unwrap(); }, "[General]" ; "moved_session")]
+fn a_space_change_reaches_the_chip(change: fn(&Spaces<'_>, SessionId, SpaceId), shown: &str) {
+    let (_tmp, storage, _, mut app) = tempdir_app();
+    let database = SessionDatabase::open_state(&storage).unwrap();
+    let spaces = database.spaces();
+    let space = NewSpace {
+        name: SPACE.to_owned(),
+        parent: ALL_SPACES,
+        limits: Limits::default(),
+        default_mode: None,
+    };
+    let space = spaces.create(space, SPACE_ACTOR).unwrap().id;
+    let session = app.state.session.id;
+    app.state.session_mut().set_space(Some(space));
+    app.state.session_mut().save(&storage).unwrap();
+    let context = SpaceContext::enter(&storage, Some(session), space).unwrap();
+    app.permissions.enter(&context);
+    assert_eq!(app.poll_space(), Dirty::YES);
+    let entered = status_glyphs(&mut app, StatusBarHitTarget::Space);
+    assert_eq!(entered, format!("[{SPACE}]"));
+    assert_eq!(app.poll_space(), Dirty::NO);
+
+    change(&spaces, session, space);
+
+    assert_eq!(app.poll_space(), Dirty::YES);
+    assert_eq!(status_glyphs(&mut app, StatusBarHitTarget::Space), shown);
 }
 
 #[test]

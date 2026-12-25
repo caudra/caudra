@@ -1901,7 +1901,11 @@ pub(crate) fn status_hit(
 /// how many columns it has, so tests read the control's own glyphs instead of
 /// asserting on one of the two spellings.
 fn thinking_chip(app: &mut App) -> String {
-    let hit = status_hit(app, StatusBarHitTarget::Thinking);
+    status_glyphs(app, StatusBarHitTarget::Thinking)
+}
+
+fn status_glyphs(app: &mut App, target: StatusBarHitTarget) -> String {
+    let hit = status_hit(app, target);
     let backend = ratatui::backend::TestBackend::new(80, 24);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.view(frame)).unwrap();

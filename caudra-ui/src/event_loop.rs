@@ -8131,7 +8131,7 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    fn change_general(storage: &StateDir, change: impl FnOnce(&mut Space)) {
+    pub(super) fn change_general(storage: &StateDir, change: impl FnOnce(&mut Space)) {
         SessionDatabase::open_state(storage)
             .unwrap()
             .spaces()

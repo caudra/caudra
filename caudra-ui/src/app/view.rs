@@ -943,6 +943,7 @@ impl App {
         let ctx = StatusBarContext {
             status: &self.status,
             mode,
+            space: self.space.get(),
             model_id,
             pending_model: pending_model.map(Cow::Borrowed),
             live_switch: live_pending.is_some(),
