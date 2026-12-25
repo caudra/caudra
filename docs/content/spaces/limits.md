@@ -150,6 +150,7 @@ When a budget is spent, running replies finish and the next request is refused. 
 - Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
 - Under a budget in dollars, a model without a known price is refused. For a chat model on your own hardware, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/). A decision model on your own network counts as free without that.
 - A reply that was stopped counts with an estimate once the provider started to answer.
+- A budget of $0 allows only models that cost nothing, and a budget of 0 tokens allows none. The inbox does not ask about either.
 
 ## Limit one subagent
 

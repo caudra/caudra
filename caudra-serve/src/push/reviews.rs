@@ -365,22 +365,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_agent::peers::{COMPLETION_REQUIRED, HELD_SCREENED, HELD_SCREENED_WORK};
-    use caudra_config::spaces::SpentBudget;
-    use caudra_storage::id::{AgentId, CommissionId, SpaceId};
+    use caudra_storage::id::{AgentId, CommissionId};
     use caudra_storage::mail::InboxEntry;
     use caudra_storage::messages::{ListedCommission, WorkItem};
-    use caudra_storage::spaces::SpaceSpend;
-    use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
-    use jiff::civil::{Date, date};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
+    use caudra_storage::spaces::{ALL_SPACES, NewSpace, SpaceSpend};
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::{
-        INBOX_URL, MAX_READ, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews, spent_budgets,
+        INBOX_URL, Kind, MAX_READ, REVIEW_ID, Reviews, SETTLE, Waiting, Waits, payload, reviews,
     };
     use crate::push::ledger::Stamp;
     use crate::push::ledger::wire::{ALERT_FIELD, AT, AT_FIELD, SEQ, SEQ_FIELD};
     use crate::push::triggers::REVIEW_BODY;
+    use crate::test_server::TestServer;
 
     const ALIAS: &str = "deployer";
     const GROUP: &str = "ci-triage";
@@ -399,10 +399,10 @@ mod tests {
     const URL_FIELD: &str = "url";
     const REVIEW_ALERT: &str = "review";
     const SPACE: &str = "Acme";
-    const FIRST_NEXT: Date = date(2026, 12, 25);
-    const SECOND_NEXT: Date = date(2026, 12, 26);
+    const TESTER: &str = "tester";
+    const DAILY_USD: f64 = 20.0;
     const BUDGET_SPENT: &str =
-        "The space \"Acme\" has spent its budget of $20 a day; it starts over on 2026-12-25 (UTC)";
+        "The space \"Acme\" has spent its budget of $20 a day; it starts over on ";
 
     #[derive(Clone, Copy, Debug)]
     enum Case {
@@ -506,34 +506,61 @@ mod tests {
         assert!(reviews.nothing_waits());
     }
 
+    /// What the hub's inbox reads, a budget told of a day earlier standing in
+    /// for one whose period is over.
     #[test]
     fn a_spent_budget_alerts_once_per_period() {
-        let mut reviews = seeded();
-        let space = SpaceId::generate();
-        let spent = |usd, next: Date| {
-            vec![spent_budgets(vec![SpentBudget {
-                space,
-                name: SPACE.to_owned(),
-                budget: Budget {
-                    usd: Some(20.0),
-                    tokens: None,
-                    per: BudgetPeriod::Day,
-                },
-                spent: SpaceSpend::new(usd, 0),
-                next,
-            }])]
+        let hub = TestServer::start();
+        let database = SessionDatabase::open_state(&hub.state_dir).unwrap();
+        let budget = Budget {
+            usd: Some(DAILY_USD),
+            tokens: None,
+            per: BudgetPeriod::Day,
         };
+        let space = NewSpace {
+            name: SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits {
+                budget: Some(budget),
+                ..Limits::default()
+            },
+            default_mode: None,
+        };
+        let space = database.spaces().create(space, TESTER).unwrap().id;
+        let spend = || {
+            let spent = SpaceSpend::new(DAILY_USD, 0);
+            database.spaces().charge(space, spent).unwrap();
+        };
+        let read = |reviews: &mut Reviews| {
+            let links = hub.server.links().unwrap();
+            let waits = hub.block_on(super::waiting(links, &hub.state_dir));
+            reviews.read(waits.unwrap())
+        };
+        let mut reviews = Reviews::new(Instant::now());
+        assert_eq!(read(&mut reviews), None);
 
-        let told = reviews.read(spent(20.0, FIRST_NEXT)).unwrap();
-        let still_spent = reviews.read(spent(21.0, FIRST_NEXT));
-        let next_period = reviews.read(spent(20.0, SECOND_NEXT));
+        spend();
+        let told = read(&mut reviews).unwrap();
+        spend();
+        let still_spent = read(&mut reviews);
+        let seen = reviews.seen.as_mut().unwrap();
+        let budgets = seen.get_mut(&Kind::Budget).unwrap();
+        for waiting in budgets.waiting.drain().collect::<Vec<_>>() {
+            let Waiting::Budget(space, next) = waiting else {
+                panic!("{waiting:?} is no budget");
+            };
+            let last = Waiting::Budget(space, next.yesterday().unwrap());
+            budgets.waiting.insert(last);
+        }
+        let next_period = read(&mut reviews);
 
         let sent = payload(&told, &Stamp { seq: SEQ, at: AT }).unwrap();
-        let read: Value = serde_json::from_slice(&sent).unwrap();
-        assert_eq!(read[TITLE_FIELD], "Budget of Acme");
-        assert_eq!(read[BODY_FIELD], BUDGET_SPENT);
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent[TITLE_FIELD], "Budget of Acme");
+        let body = sent[BODY_FIELD].as_str().unwrap();
+        assert!(body.starts_with(BUDGET_SPENT), "{body}");
         assert_eq!(still_spent, None);
-        assert!(next_period.is_some());
+        assert_eq!(next_period, Some(told));
     }
 
     #[test]

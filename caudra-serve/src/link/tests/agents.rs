@@ -959,24 +959,40 @@ fn a_raised_budget_leaves_the_inbox() {
     assert_eq!(listed_budgets(&rig), []);
 }
 
+/// Lets the work of `space` wait until its budget starts over.
+fn later(rig: &Rig, space: SpaceId) -> Reply {
+    let path = PUT_OFF_PATH.replace(SPACE_PLACEHOLDER, &space.to_string());
+    rig.send(Method::POST, &path, None)
+}
+
 #[test]
 fn a_budget_put_off_leaves_the_inbox() {
     let rig = routing_mail(None);
     let space = spent_space(&rig);
-    let later = |space: SpaceId| {
-        let path = PUT_OFF_PATH.replace(SPACE_PLACEHOLDER, &space.to_string());
-        rig.send(Method::POST, &path, None)
-    };
 
-    let unknown = later(SpaceId::generate());
+    let unknown = later(&rig, SpaceId::generate());
     let before = listed_budgets(&rig).len();
-    let known = later(space);
+    let known = later(&rig, space);
 
     assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
     assert_eq!(reason(&unknown), ITEM_NOT_FOUND);
     assert_eq!(before, 1);
     assert_eq!(known.status, StatusCode::NO_CONTENT, "{}", known.body);
     assert_eq!(listed_budgets(&rig), []);
+}
+
+/// The server's own secret opens the API to agents with a shell, which are no
+/// owner.
+#[test]
+fn only_a_device_puts_a_budget_off() {
+    let mut rig = routing_mail(None);
+    let space = spent_space(&rig);
+    rig.token = rig.hub.server.secret().expose().to_owned();
+
+    let refused = later(&rig, space);
+
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(listed_budgets(&rig).len(), 1);
 }
 
 /// One pass of the hub's app triggers at `now`.
