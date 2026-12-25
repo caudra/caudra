@@ -16,6 +16,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, fs};
 
+use caudra_config::limits::Refusal;
 use caudra_config::shell_env::ShellEnvFileError;
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::{SessionId, SpaceId};
@@ -71,8 +72,8 @@ pub enum SecretError {
     ForeignEntry(String),
     #[error("a secret named {0} is already saved there")]
     Taken(String),
-    /// The session is not stored yet, and there is more than one space to remember for.
-    #[error("the space of this session is decided with its first message")]
+    /// The session is not stored here, and there is more than one space to remember for.
+    #[error("this machine does not know which space this session works in")]
     Undecided,
     #[error("{} cannot be named in a {{file:…}} reference", .0.display())]
     UnreferenceablePath(PathBuf),
@@ -82,6 +83,8 @@ pub enum SecretError {
     Config(#[from] ShellEnvFileError),
     #[error(transparent)]
     Space(#[from] SpaceError),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
 }
 
 /// A secret's value. It has no `Display` and no `Serialize`, and `Debug` masks it, so it reaches

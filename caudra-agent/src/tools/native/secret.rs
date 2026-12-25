@@ -236,7 +236,7 @@ pub async fn take_reply(
     name: &str,
     reply: SecretReply,
 ) -> Result<String, SecretError> {
-    let space = ctx.space.shown().space();
+    let space = ctx.space.current()?.space();
     let SecretReply::Hub { entry, digest } = reply else {
         let config = global_config_path();
         return settle(secrets, config.as_deref(), &scoped(space, name), reply);

@@ -394,6 +394,10 @@ impl TestServer {
 
     /// A server whose sessions go to a volatile root, as `--ephemeral` makes.
     pub(crate) fn start_ephemeral() -> Self {
+        Self::start_ephemeral_with_access(Access::default())
+    }
+
+    pub(crate) fn start_ephemeral_with_access(access: Access) -> Self {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let state_dir = StateDir::split(root.join(VOLATILE_ROOT), root);
@@ -403,7 +407,7 @@ impl TestServer {
             state_dir,
             SERVE_LIMITS,
             SOCKET_LIMITS,
-            Access::default(),
+            access,
             echo(),
             projects_of,
             no_status(),

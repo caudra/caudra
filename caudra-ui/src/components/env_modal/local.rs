@@ -52,6 +52,8 @@ const HOST_PANE_NOTE: &str =
 /// credential names a forward should ask about first, and the session's secrets by name.
 pub(crate) struct LocalEnvironment {
     pub(crate) file: GlobalShellEnvFile,
+    /// The space the session works in.
+    pub(crate) space: SpaceId,
     /// [`EnvSource::ProjectEnvFile`] marks a name only the project's `.env` set, which no
     /// shell command receives.
     pub(crate) variables: BTreeMap<String, HostVariable>,
@@ -103,6 +105,7 @@ impl LocalEnvironment {
             .collect();
         Self {
             file,
+            space,
             variables,
             credentials,
             secrets,
