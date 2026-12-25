@@ -285,14 +285,18 @@ impl SpaceContext {
         }
     }
 
-    /// This context for a child that `name`s limits of its own, which only add
-    /// to the ones that already hold.
+    /// This context for a child that `name`s limits of its own.
     pub fn with_limits(&self, name: &str, limits: Limits) -> Result<Self, Refusal> {
+        self.with_level(LevelOwner::Task(name.to_owned()), limits)
+    }
+
+    /// This context with the `limits` of `owner`, which only add to the ones
+    /// that already hold.
+    pub fn with_level(&self, owner: LevelOwner, limits: Limits) -> Result<Self, Refusal> {
         if limits.is_empty() {
             return Ok(self.clone());
         }
-        let level =
-            Level::new(LevelOwner::Task(name.to_owned()), limits).map_err(Refusal::unreadable)?;
+        let level = Level::new(owner, limits).map_err(Refusal::unreadable)?;
         let mut own = self.own.clone();
         own.push(OwnLevel {
             level: Arc::new(level),

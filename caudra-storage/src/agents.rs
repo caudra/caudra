@@ -20,6 +20,7 @@ use crate::id::{AgentId, SessionId, SpaceId};
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize, to_i64,
 };
+use crate::spaces::limits::{Limits, LimitsError};
 use crate::spaces::{self, GENERAL, ItemKind, SpaceError, Spaces, scoped, split_scoped};
 use crate::topics::{MAX_PATTERNS, parse_pattern};
 use crate::{StateDir, StorageError};
@@ -104,13 +105,14 @@ const AGENT_COLUMNS: &str =
 const ALIAS_COLUMNS: &str = "alias, generation, agent_id, requires_agent_id, bound_ms, retired_ms";
 const REVISION_COLUMNS: &str = "agent_id, revision, cwd, model, profile, mode, inbound_policy, \
      permission_ceiling, enabled, max_concurrent, wakes_per_hour, budget, created_ms, topics, groups, \
-     broadcasts";
+     broadcasts, limits";
 const AGENT_ID_FIELD: &str = "agent_id";
 const LIFECYCLE_FIELD: &str = "agents.lifecycle";
 const TIME_FIELD: &str = "agent time";
 const GENERATION_FIELD: &str = "agent generation";
 const WAKE_FIELD: &str = "agent_revisions wake limit";
 const BUDGET_FIELD: &str = "agent_revisions.budget";
+pub(crate) const AGENT_LIMITS_FIELD: &str = "agent_revisions.limits";
 const TOPICS_FIELD: &str = "agent_revisions.topics";
 const GROUPS_FIELD: &str = "agent_revisions.groups";
 const SESSION_FIELD: &str = "agent_conversations.session_id";
@@ -129,6 +131,8 @@ const TOO_MANY_TOPICS: &str = "an agent subscribes to at most 16 topic patterns"
 const INVALID_TOPIC_PATTERN: &str = "a subscribed topic pattern is invalid";
 const TOO_MANY_GROUPS: &str = "an agent joins at most 16 consumer groups";
 const INVALID_GROUP_NAME: &str = "a consumer group name is empty or too long";
+/// Such a budget would start over at every wake, so it would limit nothing.
+pub const LIMITS_WITH_BUDGET: &str = "limits of an agent cannot hold a budget. Set `budget.daily_usd` in its definition, or give its space a budget";
 
 // `paused` stops wakes while mail still queues. `retired` is terminal: the
 // agent never wakes or changes again and its alias is a tombstone.
@@ -146,6 +150,8 @@ pub enum AgentError {
     Space(#[from] SpaceError),
     #[error(transparent)]
     Session(#[from] SessionError),
+    #[error(transparent)]
+    Limits(#[from] LimitsError),
     #[error("agent {0} is not registered")]
     UnknownAgent(AgentId),
     #[error("agent {0} is already registered")]
@@ -267,6 +273,9 @@ pub struct AgentDefinition {
     pub wake: WakeLimits,
     /// `None` spends without a limit of its own.
     pub budget: Option<AgentBudget>,
+    /// What the agent may use of what its space allows.
+    #[serde(default, skip_serializing_if = "Limits::is_empty")]
+    pub limits: Limits,
     #[serde(flatten)]
     pub subscriptions: AgentSubscriptions,
 }
@@ -907,10 +916,11 @@ fn insert_revision(
     definition: &AgentDefinition,
     now_ms: u64,
 ) -> Result<Revision, AgentError> {
+    let limits = (!definition.limits.is_empty()).then_some(&definition.limits);
     connection.execute(
         &format!(
             "INSERT INTO agent_revisions ({REVISION_COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         ),
         params![
             id.to_string(),
@@ -924,17 +934,12 @@ fn insert_revision(
             definition.enabled,
             definition.wake.max_concurrent.get(),
             definition.wake.per_hour.get(),
-            definition
-                .budget
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(StorageError::from)
-                .map_err(SessionError::from)?,
+            definition.budget.as_ref().map(json_text).transpose()?,
             to_i64(now_ms, TIME_FIELD)?,
             json_text(&definition.subscriptions.topics)?,
             json_text(&definition.subscriptions.groups)?,
             definition.subscriptions.broadcasts,
+            limits.map(json_text).transpose()?,
         ],
     )?;
     if let Some(dropped) = revision.checked_sub(MAX_REVISIONS) {
@@ -993,11 +998,15 @@ fn validate(definition: &AgentDefinition) -> Result<(), AgentError> {
     if let Some(budget) = &definition.budget {
         budget.validate()?;
     }
+    if definition.limits.budget.is_some() {
+        return Err(AgentError::InvalidDefinition(LIMITS_WITH_BUDGET));
+    }
+    definition.limits.validate()?;
     definition.subscriptions.validate()
 }
 
-fn json_text(values: &[String]) -> Result<String, AgentError> {
-    serde_json::to_string(values)
+fn json_text(value: &impl Serialize) -> Result<String, AgentError> {
+    serde_json::to_string(value)
         .map_err(|error| AgentError::Session(StorageError::from(error).into()))
 }
 
@@ -1063,6 +1072,11 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
         .get::<_, Option<String>>(11)?
         .map(|budget| deserialize_json(&budget, BUDGET_FIELD))
         .transpose()?;
+    let limits = row
+        .get::<_, Option<String>>(16)?
+        .map(|limits| deserialize_json(&limits, AGENT_LIMITS_FIELD))
+        .transpose()?
+        .unwrap_or_default();
     Ok(Revision {
         agent: agent_id(row, 0)?,
         revision: row.get(1)?,
@@ -1079,6 +1093,7 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
                 per_hour: wake(10)?,
             },
             budget,
+            limits,
             subscriptions: AgentSubscriptions {
                 topics: deserialize_json(&row.get::<_, String>(13)?, TOPICS_FIELD)?,
                 groups: deserialize_json(&row.get::<_, String>(14)?, GROUPS_FIELD)?,
@@ -1103,13 +1118,14 @@ mod tests {
     use super::{
         AgentBudget, AgentDefinition, AgentError, AgentRegistry, AgentSubscriptions,
         DEFAULT_MAX_HOPS, EMPTY_FIELD, INVALID_GROUP_NAME, INVALID_HOPS, INVALID_TOPIC_PATTERN,
-        INVALID_USD, LONG_ALIAS, Lifecycle, MAX_ALIAS_BYTES, MAX_PERSISTENT_AGENTS, MAX_REVISIONS,
-        NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
+        INVALID_USD, LIMITS_WITH_BUDGET, LONG_ALIAS, Lifecycle, MAX_ALIAS_BYTES,
+        MAX_PERSISTENT_AGENTS, MAX_REVISIONS, NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
     };
     use crate::StateDir;
     use crate::id::{AgentId, SessionId, SpaceId};
     use crate::sessions::Session;
-    use crate::spaces::{GENERAL, ItemKind, NewSpace, SpaceError, scoped};
+    use crate::spaces::limits::{Budget, BudgetPeriod, Limits};
+    use crate::spaces::{self, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
 
     const ALIAS: &str = "ci-watcher";
     const OTHER_ALIAS: &str = "release-watcher";
@@ -1124,6 +1140,8 @@ mod tests {
     const NOW: u64 = 1_800_000_000_000;
     const BINDERS: usize = 4;
     const DAILY_USD: f64 = 5.0;
+    const EFFORT: &str = "high";
+    const OTHER_EFFORT: &str = "low";
     const TOPIC_PATTERN: &str = "ci.*";
     const INVALID_PATTERN: &str = "CI";
     const GROUP: &str = "reviewers";
@@ -1331,7 +1349,15 @@ mod tests {
                 per_hour: NonZeroU32::MIN,
             },
             budget: None,
+            limits: Default::default(),
             subscriptions: Default::default(),
+        }
+    }
+
+    fn limits(effort: &str) -> Limits {
+        Limits {
+            effort: Some(effort.into()),
+            ..Limits::default()
         }
     }
 
@@ -1357,6 +1383,7 @@ mod tests {
         let changed = AgentDefinition {
             model: Some(OTHER_MODEL.into()),
             budget: Some(budget(DAILY_USD)),
+            limits: limits(EFFORT),
             subscriptions: AgentSubscriptions {
                 topics: vec![TOPIC_PATTERN.into()],
                 groups: vec![GROUP.into()],
@@ -1386,6 +1413,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 1]
         );
+    }
+
+    #[test]
+    fn a_change_of_limits_reaches_every_agent() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        let held_to = |effort| AgentDefinition {
+            limits: limits(effort),
+            ..definition()
+        };
+        registry.update(&agent, 1, &held_to(EFFORT), NOW).unwrap();
+
+        let changed = spaces::rewrite_limits(registry.database.connection(), POLICY, |given| {
+            let held = given.effort.is_some();
+            if held {
+                *given = limits(OTHER_EFFORT);
+            }
+            held
+        })
+        .unwrap();
+
+        assert_eq!(changed, 1);
+        let current = registry.current(&agent).unwrap().unwrap();
+        assert_eq!(current.definition, held_to(OTHER_EFFORT));
     }
 
     #[test]
@@ -1627,6 +1678,7 @@ mod tests {
     #[test_case(|definition| definition.mode = String::new(), EMPTY_FIELD; "empty_mode")]
     #[test_case(|definition| definition.budget = Some(budget(-1.0)), INVALID_USD; "negative_budget")]
     #[test_case(|definition| definition.budget = Some(AgentBudget { max_hops: 0, ..budget(1.0) }), INVALID_HOPS; "zero_hops")]
+    #[test_case(|definition| definition.limits.budget = Some(Budget { usd: None, tokens: Some(1), per: BudgetPeriod::Day }), LIMITS_WITH_BUDGET; "a_budget_in_its_limits")]
     #[test_case(|definition| definition.subscriptions.topics = vec![INVALID_PATTERN.into()], INVALID_TOPIC_PATTERN; "invalid_topic")]
     #[test_case(|definition| definition.subscriptions.groups = vec![String::new()], INVALID_GROUP_NAME; "empty_group")]
     fn invalid_definitions_are_refused(change: fn(&mut AgentDefinition), reason: &str) {

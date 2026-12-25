@@ -11,11 +11,13 @@ use std::fmt;
 use std::iter::successors;
 use std::str::FromStr;
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
+use crate::agents::AGENT_LIMITS_FIELD;
 use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
@@ -53,7 +55,22 @@ pub const THIS_NODE: &str = "";
 pub const HUB_ACTOR: &str = "hub";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
-const TASK_LIMITS_FIELD: &str = "subagent_streams.task_spec.limits";
+/// Limits kept outside the tree: the field, how to read each with the two
+/// columns of its key, and how to write it back.
+const LIMITS_ELSEWHERE: [(&str, &str, &str); 2] = [
+    (
+        "subagent_streams.task_spec.limits",
+        "SELECT session_id, subagent_id, json_extract(task_spec, '$.limits')
+         FROM subagent_streams WHERE json_extract(task_spec, '$.limits') IS NOT NULL",
+        "UPDATE subagent_streams SET task_spec = json_set(task_spec, '$.limits', json(?3))
+         WHERE session_id = ?1 AND subagent_id = ?2",
+    ),
+    (
+        AGENT_LIMITS_FIELD,
+        "SELECT agent_id, revision, limits FROM agent_revisions WHERE limits IS NOT NULL",
+        "UPDATE agent_revisions SET limits = ?3 WHERE agent_id = ?1 AND revision = ?2",
+    ),
+];
 const MODE_FIELD: &str = "spaces.default_mode";
 const REVISION_FIELD: &str = "spaces.revision";
 const CREATED_FIELD: &str = "spaces.created_ms";
@@ -116,6 +133,7 @@ ALTER TABLE sessions ADD COLUMN space_id TEXT;
 UPDATE sessions SET space_id = 'spc_00000000000000000000000002';
 CREATE INDEX sessions_by_space ON sessions(space_id);
 ALTER TABLE messages ADD COLUMN space_id TEXT;
+ALTER TABLE agent_revisions ADD COLUMN limits TEXT CHECK(json_valid(limits));
 "#;
 
 macro_rules! space_columns {
@@ -1536,9 +1554,9 @@ fn record(
     Ok(())
 }
 
-/// Applies `change` to the limits of every space and of every subagent, and
-/// returns how many of them it changed. The spaces of a hub keep theirs, which
-/// come with the names the hub uses.
+/// Applies `change` to the limits of every space, subagent and persistent
+/// agent, and returns how many of them it changed. The spaces of a hub keep
+/// theirs, which come with the names the hub uses.
 pub(crate) fn rewrite_limits(
     connection: &Connection,
     actor: &str,
@@ -1556,23 +1574,19 @@ pub(crate) fn rewrite_limits(
             changed += 1;
         }
     }
-    let tasks: Vec<(Vec<u8>, String, String)> = connection
-        .prepare(
-            "SELECT session_id, subagent_id, json_extract(task_spec, '$.limits')
-             FROM subagent_streams WHERE json_extract(task_spec, '$.limits') IS NOT NULL",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut update = connection.prepare(
-        "UPDATE subagent_streams SET task_spec = json_set(task_spec, '$.limits', json(?3))
-         WHERE session_id = ?1 AND subagent_id = ?2",
-    )?;
-    for (session, subagent, limits) in tasks {
-        let mut limits =
-            serde_json::from_str(&limits).map_err(|error| corrupt(TASK_LIMITS_FIELD, error))?;
-        if change(&mut limits) {
-            update.execute(params![session, subagent, encode(&limits)?])?;
-            changed += 1;
+    for (field, select, update) in LIMITS_ELSEWHERE {
+        let held: Vec<(Value, Value, String)> = connection
+            .prepare(select)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut update = connection.prepare(update)?;
+        for (owner, part, limits) in held {
+            let mut limits =
+                serde_json::from_str(&limits).map_err(|error| corrupt(field, error))?;
+            if change(&mut limits) {
+                update.execute(params![owner, part, encode(&limits)?])?;
+                changed += 1;
+            }
         }
     }
     Ok(changed)

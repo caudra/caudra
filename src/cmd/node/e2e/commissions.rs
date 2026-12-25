@@ -738,6 +738,7 @@ fn create_agent(hub: &Hub, alias: &str, node: &str, cwd: String) {
                 per_hour: PER_HOUR,
             },
             budget: None,
+            limits: Default::default(),
             subscriptions: Default::default(),
         },
     };

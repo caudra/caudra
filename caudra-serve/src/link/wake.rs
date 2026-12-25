@@ -224,6 +224,9 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
         if wake.space != GENERAL {
             request["space"] = json!(wake.space);
         }
+        if !wake.definition.limits.is_empty() {
+            request["revision"]["limits"] = json!(wake.definition.limits);
+        }
         open(host.as_ref(), asked.controller, request).await
     };
     match woken.await {

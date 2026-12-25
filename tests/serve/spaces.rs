@@ -798,6 +798,7 @@ impl Hub {
                 per_hour: NonZeroU32::MIN,
             },
             budget: None,
+            limits: Default::default(),
             subscriptions: Default::default(),
         };
         AgentRegistry::open(&state)

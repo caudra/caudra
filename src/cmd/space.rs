@@ -1,7 +1,6 @@
 //! `caudra space`: the tree of spaces from the command line.
 
 use std::env;
-use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -9,9 +8,7 @@ use caudra_agent::memory::visibility::shared_rows;
 use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::projects::{self, operator};
 use caudra_agent::secrets::scope::{move_all_remembered, move_remembered};
-use caudra_agent::spaces::unknown_tools;
 use caudra_config::global_config_path;
-use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
@@ -29,6 +26,7 @@ use color_eyre::eyre::{Context, OptionExt, Report, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::limits;
 use super::message::local_time;
 use super::mobile::confirm;
 use crate::cli::{OrNone, SpaceAction, SpaceEdit, SpaceItemArgs};
@@ -38,7 +36,6 @@ const DATA_DIR: &str = "resolve data directory";
 const NO_GLOBAL_CONFIG: &str = "no global config directory";
 const ONLY_YOU: &str = "agents cannot change spaces; run this in your own terminal";
 const GONE: &str = "this space no longer exists";
-const STDIN: &str = "-";
 const INDENT: &str = "  ";
 const HISTORY_LIMIT: usize = 50;
 const FILE_VERSION: u32 = 1;
@@ -106,13 +103,13 @@ fn perform(
         }
         SpaceAction::Export => return Ok(out.write_all(exported(&tree)?.as_bytes())?),
         SpaceAction::Import { file } => {
-            import(&spaces, &read_text(&file)?)?;
+            import(&spaces, &limits::read_text(&file)?)?;
             return list(&spaces.tree()?, json, out);
         }
         SpaceAction::Show { space } => tree.find(&space)?,
         SpaceAction::New { name, parent, edit } => {
             let parent = parent.map_or(Ok(ALL_SPACES), |parent| tree.find(&parent))?;
-            let mut limits = limits_of(&edit)?.unwrap_or_default();
+            let mut limits = read_limits(&edit)?.unwrap_or_default();
             if let Some(OrNone(budget)) = edit.budget {
                 limits.budget = budget;
             }
@@ -134,7 +131,7 @@ fn perform(
         } => {
             let space = tree.find(&space)?;
             let parent = parent.map(|parent| tree.find(&parent)).transpose()?;
-            let limits = limits_of(&edit)?;
+            let limits = read_limits(&edit)?;
             let changed = spaces.update(space, None, ACTOR, |space| {
                 if let Some(name) = name {
                     space.name = name;
@@ -261,32 +258,8 @@ fn key_of(database: &SessionDatabase, item: &str) -> Result<String> {
     Ok(scoped(database.spaces().tree()?.find(space)?, name))
 }
 
-fn limits_of(edit: &SpaceEdit) -> Result<Option<Limits>> {
-    let Some(file) = &edit.limits else {
-        return Ok(None);
-    };
-    let limits = toml::from_str(&read_text(file)?)?;
-    check(&limits)?;
-    Ok(Some(limits))
-}
-
-/// Refuses limits no agent could be held to, and warns about tools that do not
-/// exist.
-fn check(limits: &Limits) -> Result<()> {
-    Level::check(limits)?;
-    for tool in unknown_tools(limits) {
-        eprintln!(
-            "warning: Caudra has no tool named {tool:?}; naming it does nothing unless a plugin adds it"
-        );
-    }
-    Ok(())
-}
-
-fn read_text(file: &Path) -> Result<String> {
-    if file == Path::new(STDIN) {
-        return Ok(io::read_to_string(io::stdin())?);
-    }
-    fs::read_to_string(file).with_context(|| format!("read {}", file.display()))
+fn read_limits(edit: &SpaceEdit) -> Result<Option<Limits>> {
+    edit.limits.as_deref().map(limits::read).transpose()
 }
 
 fn print_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
@@ -484,7 +457,7 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
     entries.sort_by_key(|entry| entry.path.matches(PATH_SEPARATOR).count());
     spaces.atomically(|spaces| {
         for SpaceEntry { path, mode, limits } in entries {
-            check(&limits).with_context(|| path.clone())?;
+            limits::check(&limits).with_context(|| path.clone())?;
             let tree = spaces.tree()?;
             if let Some(id) = tree.at(&path) {
                 spaces.update(id, None, ACTOR, |space| {
@@ -511,6 +484,8 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
     use clap::Parser;

@@ -80,6 +80,7 @@ const MAIL_CONTROLLER: &str = "mail:";
 const REASON_FIELD: &str = "reason";
 const SCOPES_FIELD: &str = "scopes";
 const CHANGED_MODEL: &str = "anthropic/claude-test";
+const LIMITED_TOOL: &str = "websearch";
 const NEVER_WOKEN: &str = "the hub never woke the agent";
 const NEVER_DELIVERED: &str = "the woken agent's inbox never got the mail";
 const NEVER_NOTED: &str = "the hub never noted why the agent did not wake";
@@ -344,6 +345,7 @@ fn definition(cwd: &Path) -> AgentDefinition {
             per_hour: WAKES_PER_HOUR,
         },
         budget: None,
+        limits: Default::default(),
         subscriptions: Default::default(),
     }
 }
@@ -481,7 +483,12 @@ fn mail_wakes_an_agent_on_its_node_into_its_inbox() {
     let host = AgentHost::new(machine.peers.clone());
     let _node = machine.start(&host);
     rig.until_online(&machine.id, true);
-    let agent = machine.agent(&rig, Some(ALIAS));
+    let limits = json!({ "tools": { "except": [LIMITED_TOOL] } });
+    let limited = AgentDefinition {
+        limits: serde_json::from_value(limits.clone()).unwrap(),
+        ..machine.definition()
+    };
+    let agent = create(&rig, Some(ALIAS), Some(machine.id.clone()), limited);
     let sender = Machine::linked(&rig);
 
     mail(&sender, ALIAS);
@@ -489,6 +496,7 @@ fn mail_wakes_an_agent_on_its_node_into_its_inbox() {
     let woken = host.session();
     eventually(NEVER_DELIVERED, || woken.has_pending());
     let (params, controller) = host.opens().pop().unwrap();
+    assert_eq!(params["revision"]["limits"], limits);
     assert!(controller.starts_with(MAIL_CONTROLLER), "{controller}");
     assert_eq!(params["agentId"], agent.agent.id.to_string());
     assert_eq!(params["alias"], ALIAS);

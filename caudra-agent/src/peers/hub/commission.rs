@@ -2220,6 +2220,7 @@ mod tests {
                             per_hour: 1.try_into().unwrap(),
                         },
                         budget,
+                        limits: Default::default(),
                         subscriptions: Default::default(),
                     },
                 },

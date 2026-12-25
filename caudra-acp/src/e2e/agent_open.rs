@@ -7,14 +7,17 @@ use std::sync::Arc;
 
 use caudra_storage::id::{AgentId, SessionId};
 use serde_json::{Value, json};
+use tempfile::tempdir;
 use test_case::test_case;
 
+use super::methods::SESSION_SET_CONFIG_OPTION;
 use super::{Client, Host, isolated, params, script_for};
 use crate::agent_open::{
     AGENT_OPEN, NOT_THIS_AGENT, STALE_GENERATION, UNATTESTED_CONTROLLER, UNTRUSTED_CONNECTION,
 };
+use crate::methods::MODEL_CONFIG_ID;
 use crate::ownership::TABS_OPEN_NO_AGENTS;
-use crate::test_support::SELECTED_SPEC;
+use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC};
 
 const PROJECT: &str = "agents";
 const CONTROLLER: &str = "mail:deployer";
@@ -110,6 +113,41 @@ fn an_open_after_a_restart_resumes_the_conversation_it_created() {
         let mut client = host.connect_agent_host(CONTROLLER);
 
         assert!(agent.opened(&agent.open(&mut client, GENERATION, &cwd)));
+    });
+}
+
+#[test]
+fn an_agent_is_held_to_its_limits_however_its_conversation_opens() {
+    isolated(|| {
+        let agent = Agent::new();
+        let project = tempdir().unwrap();
+        for resumed in [false, true] {
+            let host = Host::start();
+            let _script = script_for(&host.models, project.path());
+            let mut client = host.connect_agent_host(CONTROLLER);
+            let mut open = agent.params(GENERATION, project.path());
+            open["revision"]["limits"] = json!({"models": {"chat": {"except": [OFFLINE_SPEC]}}});
+            let id = client.request(AGENT_OPEN, open);
+            assert_eq!(agent.opened(&client.response(id)), resumed);
+
+            let id = client.request(
+                SESSION_SET_CONFIG_OPTION,
+                json!({
+                    "sessionId": agent.conversation.to_string(),
+                    "configId": MODEL_CONFIG_ID,
+                    "value": OFFLINE_SPEC,
+                }),
+            );
+            let refused = client.response(id);
+
+            assert_eq!(
+                refused["error"]["message"],
+                format!("The agent \"{}\" blocks the model {OFFLINE_SPEC}", agent.id),
+                "{refused}"
+            );
+            drop(client);
+            host.shutdown();
+        }
     });
 }
 

@@ -9,12 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::peers::{PeerAgent, parse_handle};
 use caudra_agent::spaces;
+use caudra_config::limits::LevelOwner;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::id::{AgentId, SessionRef, SpaceId};
 use caudra_storage::mail_journal::{MailJournal, SessionBind};
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionError, StoredInboundPolicy, StoredMode,
 };
 use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,6 +72,9 @@ pub(crate) struct AgentRevision {
     pub(crate) inbound_policy: Option<StoredInboundPolicy>,
     #[serde(default)]
     pub(crate) permission_ceiling: Option<PermissionMode>,
+    /// What the agent may use of what its space allows.
+    #[serde(default)]
+    pub(crate) limits: Limits,
 }
 
 #[derive(Serialize)]
@@ -145,6 +151,15 @@ impl AgentOpen {
             alias: self.alias.clone(),
             inbound: self.revision.inbound_policy.clone(),
         }
+    }
+
+    /// `space` with the limits of the revision, which hold until the
+    /// conversation opens again.
+    pub(crate) fn limited(&self, space: &SpaceContext) -> Result<SpaceContext, AcpError> {
+        let name = self.alias.clone().unwrap_or_else(|| self.agent.to_string());
+        space
+            .with_level(LevelOwner::Agent(name), self.revision.limits.clone())
+            .map_err(|refusal| invalid_params(&refusal))
     }
 
     /// `mode` held to the revision's permission ceiling. With no mode set,
