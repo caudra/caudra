@@ -1726,7 +1726,7 @@ impl<S: MailStore> Router<S> {
                                 let _ = state.store.note_problem(row, NO_ANSWER);
                                 if state
                                     .holder(&pin)
-                                    .is_some_and(|(holder, _)| holder != endpoint)
+                                    .is_some_and(|(holder, _)| holder.endpoint != endpoint)
                                 {
                                     deferred.clear();
                                     continue;
@@ -2565,33 +2565,26 @@ impl<S: MailStore> RouterState<S> {
             .collect()
     }
 
-    /// The live session holding `pin`'s alias, by endpoint and route.
-    fn holder(&mut self, pin: &AgentPin) -> Option<(u64, String)> {
-        let owner = *self.owners.get(&pin.alias)?;
+    /// The live session holding the alias `pin`'s agent has now, which a move
+    /// to another space changes, and its route.
+    fn holder(&mut self, pin: &AgentPin) -> Option<(Owner, String)> {
+        let alias = self.store.alias(&pin.agent).ok()??;
+        let owner = *self.owners.get(&alias)?;
         let endpoint = self.endpoints.get(&owner.endpoint)?;
         if endpoint.node.id != pin.node {
             return None;
         }
         let peer = endpoint.roster.iter().find(|peer| {
-            peer.session_id == owner.session && peer.alias_key().as_ref() == Some(&pin.alias)
+            peer.session_id == owner.session && peer.alias_key().as_ref() == Some(&alias)
         })?;
         let advertised = peer.agent;
         let route = peer.target.clone();
-        if self.space_of(peer.session_id, peer.space())? != split_scoped(&pin.alias).0 {
+        if self.space_of(peer.session_id, peer.space())? != split_scoped(&alias).0 {
             return None;
         }
-        if !self
-            .binding_allows(&pin.agent, owner.session, advertised)
+        self.binding_allows(&pin.agent, owner.session, advertised)
             .ok()?
-        {
-            return None;
-        }
-        match self.store.resolve(&pin.alias, Some(&pin.agent)).ok()? {
-            Resolution::Agent { agent, .. } if agent.id == pin.agent => {
-                Some((owner.endpoint, route))
-            }
-            _ => None,
-        }
+            .then_some((owner, route))
     }
 
     /// Hands `delivery` to `endpoint`, as mail its queue keeps until
@@ -2682,9 +2675,9 @@ impl<S: MailStore> RouterState<S> {
                 .into_iter()
                 .filter(|row| {
                     !held_back.contains(&row.id)
-                        && !self.offered.get(&row.id).is_some_and(|offered| {
-                            self.owners.get(&pin.alias) == Some(offered) && holder.is_some()
-                        })
+                        && !holder
+                            .as_ref()
+                            .is_some_and(|(owner, _)| self.offered.get(&row.id) == Some(owner))
                 })
                 .collect();
             let waiting = !rows.is_empty();
@@ -2694,7 +2687,7 @@ impl<S: MailStore> RouterState<S> {
             if next.is_none() && waiting && holder.is_some() {
                 return Next::Deferred;
             }
-            let Some((queued, (endpoint, route))) = next.zip(holder) else {
+            let Some((queued, (owner, route))) = next.zip(holder) else {
                 self.stop_drain(&pin.agent);
                 return Next::Ended;
             };
@@ -2760,7 +2753,7 @@ impl<S: MailStore> RouterState<S> {
                 warn!(%error, row = queued.id, "mail attempt not counted");
             }
             let Some(forward) = self.forward(
-                endpoint,
+                owner.endpoint,
                 delivery,
                 Some(queued.mail.expires_ms),
                 Some(settlement),
@@ -2768,9 +2761,7 @@ impl<S: MailStore> RouterState<S> {
                 self.stop_drain(&pin.agent);
                 return Next::Ended;
             };
-            if let Some(owner) = self.owners.get(&pin.alias) {
-                self.offered.insert(queued.id, *owner);
-            }
+            self.offered.insert(queued.id, owner);
             return Next::Offered {
                 row: queued.id,
                 sender: queued.mail.sender_route,
@@ -4320,6 +4311,27 @@ mod tests {
         }
     }
 
+    /// Creates a persistent agent on `node` in `space` that no session holds.
+    fn create_agent(
+        registry: &mut AgentRegistry,
+        space: SpaceId,
+        node: &str,
+        alias: &str,
+    ) -> AgentId {
+        let agent = AgentId::generate();
+        let new = NewAgent {
+            id: agent,
+            node: node.into(),
+            origin_hub: HUB.into(),
+            generated: false,
+            created_ms: wall_ms(),
+        };
+        registry
+            .create_in(space, &new, Some(alias), &definition("accept"), wall_ms())
+            .unwrap();
+        agent
+    }
+
     fn persistent(hub: &Hub, session: SessionId) -> AgentId {
         let mut state = lock(&hub.router.0.state);
         let agent = state.store.pin(ALIAS).unwrap().unwrap().agent;
@@ -4443,17 +4455,7 @@ mod tests {
             );
             let owner = Node::link(&hub, NODE, None);
             let caller = Node::link(&hub, OTHER_NODE, Some(WAKEABLE_ALIAS));
-            let agent = AgentId::generate();
-            let new = NewAgent {
-                id: agent,
-                node: NODE.into(),
-                origin_hub: HUB.into(),
-                generated: false,
-                created_ms: wall_ms(),
-            };
-            registry
-                .create_in(private, &new, Some(ALIAS), &definition("accept"), wall_ms())
-                .unwrap();
+            let agent = create_agent(&mut registry, private, NODE, ALIAS);
             registry
                 .bind_conversation(&agent, &owner.route.session, None, wall_ms())
                 .unwrap();
@@ -4665,27 +4667,16 @@ mod tests {
             derived: true,
             ..peer(&fixture.caller.route, Some(MISSING_ALIAS))
         }]));
-        let incoming = NewAgent {
-            id: AgentId::generate(),
-            node: OTHER_NODE.into(),
-            origin_hub: HUB.into(),
-            generated: false,
-            created_ms: wall_ms(),
-        };
-        fixture
-            .registry
-            .create_in(
-                fixture.private,
-                &incoming,
-                Some(MISSING_ALIAS),
-                &definition("accept"),
-                wall_ms(),
-            )
-            .unwrap();
+        let incoming = create_agent(
+            &mut fixture.registry,
+            fixture.private,
+            OTHER_NODE,
+            MISSING_ALIAS,
+        );
         fixture
             .registry
             .spaces()
-            .move_agent(incoming.id, GENERAL, HUB)
+            .move_agent(incoming, GENERAL, HUB)
             .unwrap();
         fixture.caller.receive(MailFrame::List {
             id: CALL,
@@ -4698,7 +4689,7 @@ mod tests {
             panic!()
         };
         assert_eq!(peers[0].handle, None);
-        assert_eq!(asleep[0].agent, incoming.id);
+        assert_eq!(asleep[0].agent, incoming);
     }
 
     #[test]
@@ -5357,6 +5348,48 @@ mod tests {
                 author(NAME.into(), OTHER_NODE),
             ]
         );
+    }
+
+    #[test]
+    fn mail_reaches_an_agent_that_moves_while_it_is_woken() {
+        let mut fixture = Divided::new();
+        let agent = create_agent(
+            &mut fixture.registry,
+            fixture.private,
+            OTHER_NODE,
+            MISSING_ALIAS,
+        );
+        let (entered, waking) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        fixture.caller.connection.router.set_wake_host(
+            Arc::new(WakeProbe {
+                entered,
+                release: released,
+            }),
+            None,
+        );
+        let sent = delivery(&fixture.owner.route);
+        fixture
+            .owner
+            .send(&handle_address(MISSING_ALIAS), sent.clone());
+        assert_eq!(smol::block_on(waking.recv_async()), Ok(agent));
+
+        fixture
+            .registry
+            .spaces()
+            .move_agent(agent, GENERAL, HUB)
+            .unwrap();
+        fixture
+            .registry
+            .bind_conversation(&agent, &fixture.caller.route.session, None, wall_ms())
+            .unwrap();
+        fixture.caller.receive(MailFrame::roster(vec![PeerInfo {
+            agent: Some(agent),
+            ..peer(&fixture.caller.route, Some(MISSING_ALIAS))
+        }]));
+        release.send(()).unwrap();
+
+        assert_eq!(fixture.caller.take().message_id, sent.message_id);
     }
 
     #[test]

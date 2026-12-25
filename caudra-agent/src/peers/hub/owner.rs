@@ -477,7 +477,7 @@ impl<S: MailStore> RouterState<S> {
         let durable = peer.alias_key().and_then(|handle| {
             let pin = self.store.pin(&handle).ok()??;
             let (holder, held_route) = self.holder(&pin)?;
-            (holder == endpoint && held_route == target)
+            (holder.endpoint == endpoint && held_route == target)
                 .then(|| Destination::durable_target(split_scoped(&handle).1, pin.agent))
         });
         Some(OwnerParticipant {
