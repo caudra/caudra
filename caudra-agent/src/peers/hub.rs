@@ -1829,13 +1829,25 @@ impl<S: MailStore> RouterState<S> {
         Ok(scoped(viewer.unwrap_or(GENERAL), name))
     }
 
-    /// The space and the address `agent` has now, unless its name was retired.
-    fn address_of(&mut self, agent: &AgentId) -> Result<Option<(SpaceId, String)>, String> {
-        let alias = self.store.alias(agent)?;
-        Ok(alias.map(|alias| {
+    /// The space `agent` works in, and the address it has there unless its name
+    /// was retired. A plain session the hub forgot has All spaces, where nobody
+    /// works.
+    fn address_of(&mut self, agent: &AgentId) -> Result<(SpaceId, Option<String>), String> {
+        if let Some(alias) = self.store.alias(agent)? {
             let (space, alias) = split_scoped(&alias);
-            (space, agent_address(alias, agent))
-        }))
+            return Ok((space, Some(agent_address(alias, agent))));
+        }
+        let persistent = self
+            .store
+            .agent(agent)?
+            .is_some_and(|agent| agent.persistent);
+        let tree = self.tree()?;
+        let space = if persistent || !tree.is_divided() {
+            tree.home(ItemKind::Agent, &agent.to_string())
+        } else {
+            ALL_SPACES
+        };
+        Ok((space, None))
     }
 
     /// The name `space` knows `agent` by: `alias`, `alias#agt_...` when
@@ -3323,6 +3335,7 @@ pub(super) fn loopback(directory: &Path) -> Result<MailRouter<MemoryMailStore>, 
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -3340,8 +3353,8 @@ mod tests {
     };
     use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId, SpaceId};
     use caudra_storage::mail::{
-        Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
-        Settlement,
+        Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, MailQueue,
+        OutcomeKind, Settlement,
     };
     use caudra_storage::mail_events::{EventKind, MailEvents, NewMailEvent};
     use caudra_storage::messages::{
@@ -3350,7 +3363,7 @@ mod tests {
         WorkFilter, WorkOutcome, WorkRefusal, WorkState,
     };
     use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-    use caudra_storage::spaces::{Access, GENERAL, ItemKind, NewSpace, scoped};
+    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -4532,9 +4545,8 @@ mod tests {
             }
         }
 
-        /// Queues a post on [`TOPIC`] for [`GROUP`], both of the private
-        /// space, answering the work's name.
-        fn queue_work(&mut self) -> String {
+        /// Creates [`GROUP`] on [`TOPIC`], both of the private space.
+        fn create_group(&mut self) {
             self.log
                 .create_group(
                     &scoped(self.private, GROUP),
@@ -4543,6 +4555,11 @@ mod tests {
                     wall_ms(),
                 )
                 .unwrap();
+        }
+
+        /// Queues a post for the group it creates, answering the work's name.
+        fn queue_work(&mut self) -> String {
+            self.create_group();
             let (_, receipt) = self.post();
             assert_eq!(receipt.queued[0].group, GROUP);
             receipt.queued[0].work.clone()
@@ -4566,6 +4583,30 @@ mod tests {
 
         fn recall(&self, read: HistoryRead) -> HistoryAnswer {
             self.caller.recall(read).unwrap()
+        }
+
+        /// Has `assignee` do `commission`, answering what the history records
+        /// of its outcome.
+        fn outcome_of(
+            &self,
+            assignee: &Node<SqliteMailStore>,
+            commission: CommissionId,
+        ) -> LogEntry {
+            let token = assignee.lease(commission);
+            assignee.commission(CommissionOp::Complete {
+                commission,
+                token,
+                result: TEXT.into(),
+                evidence: Vec::new(),
+            });
+            assignee.commissioned().unwrap();
+            self.owner_log(LogChannel::All).remove(0)
+        }
+
+        fn retire_agent(&mut self) {
+            self.registry
+                .set_lifecycle(&self.agent, Lifecycle::Retired, wall_ms())
+                .unwrap();
         }
 
         fn work(&self, op: WorkOp) -> Result<WorkAnswer, String> {
@@ -4677,6 +4718,19 @@ mod tests {
         let receipt = receipt_of(smol::block_on(sent));
         assert_eq!(receipt.recipients[0].status, STATUS_QUEUED);
         assert!(fixture.caller.frames.is_empty());
+    }
+
+    #[test]
+    fn a_saved_name_of_an_unknown_session_does_not_reach_its_namesake_in_general() {
+        let fixture = Divided::new();
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        let sent = fixture.ask(to_session(SessionId::generate(), Some(WAKEABLE_ALIAS)));
+
+        assert_eq!(
+            smol::block_on(sent),
+            CommandAnswer::refused(SESSION_UNREACHABLE)
+        );
     }
 
     #[test]
@@ -5078,6 +5132,30 @@ mod tests {
         assert_eq!(item.state, WorkState::Pending);
     }
 
+    /// The hub no longer knows that the session worked in the private space,
+    /// so it takes it for no reader of General either.
+    #[test]
+    fn work_finished_by_a_closed_session_names_no_sender_of_general() {
+        let mut fixture = Divided::new();
+        fixture.share(ItemKind::Topic, Some(Access::Use));
+        fixture.create_group();
+        mem::swap(&mut fixture.owner, &mut fixture.caller);
+        fixture.post();
+        let claim = fixture.claim();
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        let finished = fixture.work(WorkOp::Finish {
+            work: claim.item.name,
+            token: Some(claim.token),
+            outcome: WorkOutcome::Completed(None),
+        });
+
+        let Ok(WorkAnswer::Item { item }) = finished else {
+            panic!("expected the work, got {finished:?}");
+        };
+        assert!(item.message.message.sender.name.is_empty());
+    }
+
     /// A linked machine reports its roster on its own time, so until then the
     /// hub knows no space for a session of it.
     #[test]
@@ -5112,6 +5190,19 @@ mod tests {
         let entries = fixture.owner_log(LogChannel::All);
         assert_eq!(entries[0].deliveries.len(), 1);
         assert_eq!(entries[0].deliveries[0].status, STATUS_CONSUMED);
+    }
+
+    #[test]
+    fn a_closed_session_whose_space_the_hub_lost_is_no_reader_in_general() {
+        let fixture = Divided::new();
+        fixture.share(ItemKind::Topic, Some(Access::Read));
+        fixture.admit_caller(None);
+        let (post, _) = fixture.post();
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        fixture.caller.note_reached(&post, STATUS_CONSUMED);
+
+        assert!(fixture.owner_log(LogChannel::All)[0].deliveries.is_empty());
     }
 
     #[test]
@@ -5301,6 +5392,69 @@ mod tests {
         fixture.caller.commissioned().unwrap();
         let outcome = fixture.owner.take();
         assert!(outcome.commission.unwrap().finish.is_some());
+    }
+
+    #[test]
+    fn an_outcome_for_a_retired_requester_is_recorded_in_the_space_it_worked_in() {
+        let mut fixture = Divided::new();
+        fixture.admit_caller(Some(WAKEABLE_ALIAS));
+        let (commission, _) = fixture
+            .owner
+            .request_of(&fixture.caller, &handle_address(WAKEABLE_ALIAS));
+        fixture.retire_agent();
+
+        let outcome = fixture.outcome_of(&fixture.caller, commission);
+
+        assert_eq!(outcome.message.message.sender.space, Some(fixture.private));
+        assert_eq!(outcome.deliveries[0].space, Some(fixture.private));
+    }
+
+    #[test]
+    fn an_outcome_for_a_requester_the_hub_forgot_is_recorded_in_no_space_anyone_works_in() {
+        let fixture = Divided::new();
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        fixture.caller.receive(MailFrame::roster(vec![PeerInfo {
+            derived: true,
+            ..peer(&fixture.caller.route, Some(MISSING_ALIAS))
+        }]));
+        let (commission, _) = fixture
+            .caller
+            .request_of(&fixture.owner, &fixture.address());
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+        let mut queue = MailQueue::open(&fixture.state()).unwrap();
+        assert_eq!(queue.prune(wall_ms() + DAY_MS).unwrap(), 1);
+
+        let outcome = fixture.outcome_of(&fixture.owner, commission);
+
+        assert_eq!(outcome.message.message.sender.space, Some(ALL_SPACES));
+        assert_eq!(outcome.deliveries[0].space, Some(ALL_SPACES));
+    }
+
+    #[test]
+    fn an_approved_request_to_a_retired_agent_is_recorded_in_the_space_it_worked_in() {
+        let mut fixture = Divided::new();
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        fixture
+            .registry
+            .update(&fixture.agent, 1, &definition("hold"), wall_ms())
+            .unwrap();
+        fixture.caller.commission(CommissionOp::Request {
+            target: fixture.address(),
+            key: RETRY_KEY.into(),
+            deadline_ms: None,
+            delivery: Box::new(delivery(&fixture.caller.route)),
+        });
+        let Ok(CommissionAnswer::Requested { commission, .. }) = fixture.caller.commissioned()
+        else {
+            panic!("expected a commission");
+        };
+        fixture.retire_agent();
+
+        let router = &fixture.caller.connection.router;
+        smol::block_on(router.approve_commission(commission.id, commission.revision)).unwrap();
+
+        let request = fixture.owner_log(LogChannel::All).pop().unwrap();
+        assert_eq!(request.deliveries[0].space, Some(fixture.private));
     }
 
     #[test]

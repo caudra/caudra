@@ -8,7 +8,7 @@ use std::sync::Arc;
 use caudra_providers::PeerAudience;
 use caudra_storage::agents::Resolution;
 use caudra_storage::chains::ChainStamp;
-use caudra_storage::id::{AgentId, SpaceId};
+use caudra_storage::id::{AgentId, SessionId, SpaceId};
 use caudra_storage::messages::{
     DeliveryRecord, Freeze, HistoryChannel, MessageAudience, MessageChannel, MessageLog,
     MessageLogError, MessageRecipient, MessageRef, MessageThread, NewMessage, OWNER_SESSION,
@@ -707,19 +707,28 @@ impl<S> RouterState<S> {
 }
 
 impl<S: MailStore> RouterState<S> {
-    /// The space of the session `route` names: its roster's, else the one the
-    /// hub's database keeps for it, else `reported`. One that reports none is
-    /// in General while there is no other space.
+    /// The space of the session `route` names: its roster's, else that of a
+    /// closed session.
     fn space_at(&mut self, route: &Route, reported: Option<SpaceId>) -> Option<SpaceId> {
-        if let Some(peer) = self.peer(&route.target()) {
-            return Some(peer.space());
+        match self.peer(&route.target()) {
+            Some(peer) => Some(peer.space()),
+            None => self.closed_space(route.session, reported),
         }
+    }
+
+    /// The space the hub's database keeps for `session`, else `reported`. One
+    /// that reports none is in General while there is no other space.
+    pub(super) fn closed_space(
+        &mut self,
+        session: SessionId,
+        reported: Option<SpaceId>,
+    ) -> Option<SpaceId> {
         // Nobody works in All spaces, so there it stays unknown.
         let unknown = match self.tree().ok()?.is_divided() {
             true => ALL_SPACES,
             false => GENERAL,
         };
-        self.space_of(route.session, reported.unwrap_or(unknown))
+        self.space_of(session, reported.unwrap_or(unknown))
     }
 
     fn note_origin(
@@ -738,7 +747,7 @@ impl<S: MailStore> RouterState<S> {
         if !tree.is_divided() {
             return Some(NoteOrigin::Routed(GENERAL));
         }
-        let space = self.space_at(route, Some(GENERAL))?;
+        let space = self.space_at(route, None).unwrap_or(ALL_SPACES);
         let linked = match self.peer(&route.target()).cloned() {
             Some(peer) => self.link_to(endpoint, &peer, sender, message),
             None => self.link_to_closed(route.session, sender, message),
@@ -786,21 +795,25 @@ impl<S: MailStore> MailConnection<S> {
         let (route, outbound) = {
             let mut state = lock(&router.state);
             state.helloed(self.endpoint)?;
-            // The token of a lease proves that the hub gave the session the
-            // work, so a closed session can still return or pause it.
             let reported = match &op {
                 WorkOp::Check { space, .. } => Some(space.unwrap_or(GENERAL)),
-                WorkOp::Release { .. }
-                | WorkOp::Renew { .. }
-                | WorkOp::Pause { .. }
-                | WorkOp::Finish { token: Some(_), .. } => Some(GENERAL),
                 _ => None,
             };
+            // The token of a lease proves that the hub gave the session the
+            // work, so a closed session can still return or pause it.
+            let leased = matches!(
+                op,
+                WorkOp::Release { .. }
+                    | WorkOp::Renew { .. }
+                    | WorkOp::Pause { .. }
+                    | WorkOp::Finish { token: Some(_), .. }
+            );
             let route = state
                 .attested_route(self.endpoint, route)
                 .and_then(|route| {
                     let space = state
                         .space_at(&route, reported)
+                        .or(leased.then_some(ALL_SPACES))
                         .ok_or_else(|| LedgerFailure::failed(NOT_ATTESTED))?;
                     Ok((route, space))
                 });
