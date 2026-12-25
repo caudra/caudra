@@ -69,12 +69,13 @@ function SessionItem({ session }: { session: ListedSession }) {
   const open = useApp((state) => state.open)
   const title = useSessionLabel(session)
   const mark = useApp(useShallow((state) => activity(state, [session.id])))
-  const place = useApp((state) => sessionPlace(state, session))
+  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session)))
   return (
     <Row
       testId="home-session"
       data-session-id={session.id}
       title={title}
+      space={space}
       details={[place, mark.pill === null && session.updatedAt ? age(session.updatedAt, now) : null]}
       badge={<MachineBadge node={nodeOf(session)} />}
       mark={<ActivityMark activity={mark} />}

@@ -198,13 +198,13 @@ test("sessions that need the user or work list under their own groups, and archi
   expect(candidates.map((candidate) => candidate.group)).toEqual(["suggested", "suggested", "suggested", "suggested", "needs", "working"])
 })
 
-test("a candidate's project follows the name of its session's space, unless that is General", () => {
+test("a candidate names the space of its session, unless that is General", () => {
   const app = store()
   app.setState({ spaces: TEST_SPACES, known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } } })
 
-  const places = ranked(app.getState(), FILE, SIGNALS).map((candidate) => [candidate.id, candidatePlace(app.getState(), candidate).project])
+  const places = ranked(app.getState(), FILE, SIGNALS).map((candidate) => [candidate.id, candidatePlace(app.getState(), candidate)])
 
-  expect(Object.fromEntries(places)).toMatchObject({ [CHOSEN.id]: "Client · app", [OLDER.id]: APP.name })
+  expect(Object.fromEntries(places)).toMatchObject({ [CHOSEN.id]: { space: "Client", place: APP.name }, [OLDER.id]: { space: null, place: APP.name } })
 })
 
 test("only the leading few suggest themselves, and only the latest that rest are listed", () => {
