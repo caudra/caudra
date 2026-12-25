@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use caudra_browser::codrive::RunEvent;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::id::{ComputerRun, ComputerRunId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -330,6 +331,7 @@ pub(crate) struct Driver {
     /// Told a line for each step as it goes.
     pub progress: Box<dyn Fn(String) + Send + Sync>,
     pub session: Option<String>,
+    pub space: SpaceContext,
     pub clock: Arc<dyn Clock>,
     /// When the call that runs it must answer by.
     pub deadline: Option<Instant>,
@@ -419,6 +421,7 @@ impl Driver {
         AgentCall {
             version: PROTOCOL_VERSION,
             session: self.session.clone(),
+            space: self.space.caller(),
             user: false,
             computer: self.computer.clone(),
             boot: self.boot,

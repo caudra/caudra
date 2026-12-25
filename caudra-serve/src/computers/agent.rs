@@ -2,6 +2,7 @@
 //! with an [`AgentReply`], a refusal as much as a result.
 
 use std::collections::BTreeMap;
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,10 +30,13 @@ use caudra_computer::registry::{
     AGENT_CREATOR, AdminAccess, Computer, Computers, CreateRequest, DisposableRequest,
     DisposableSource, LinkedRequest, RegistryError, ReviewedAccess, USER_CREATOR, UpdatePlan,
 };
+use caudra_config::computers::ComputerNetwork;
+use caudra_config::limits::LimitPart;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerKind, Lifecycle, SystemState};
-use caudra_storage::id::ComputerId;
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::id::{ComputerId, SpaceId};
+use caudra_storage::spaces::ItemKind;
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,9 +52,10 @@ use super::codrive::Permit;
 use super::{
     ComputerRefusal, ComputerService, ComputerView, created, desktop, firewall, launches, observe,
     plain, removed, service, started, stopped, templates, terminal_in, transfers, updates,
+    websites,
 };
 use crate::Peer;
-use crate::auth::{Principal, proven_session};
+use crate::auth::{Principal, calling_space, proven_session};
 use crate::lifetime::Lifetime;
 use crate::node::{self, NodeState};
 use crate::terminal::{Inside, Printed, TerminalId, TerminalInfo};
@@ -222,6 +227,7 @@ async fn published(computers: &Computers) -> Result<Value, RegistryError> {
 async fn private(
     computers: &Computers,
     owner: &str,
+    space: SpaceId,
     launch: PrivateLaunch,
 ) -> Result<Computer, RegistryError> {
     launch
@@ -250,7 +256,7 @@ async fn private(
                             home_gib,
                         },
                         owner,
-                        GENERAL,
+                        space,
                     )
                     .await;
             }
@@ -273,7 +279,7 @@ async fn private(
                 firewall: Policy::offline(),
             },
             owner,
-            GENERAL,
+            space,
         )
         .await
 }
@@ -335,8 +341,11 @@ async fn view(
     Ok(view)
 }
 
-async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, ComputerRefusal> {
+async fn answer(state: &Arc<NodeState>, mut call: AgentCall) -> Result<Value, ComputerRefusal> {
     let service = service(state)?;
+    let caller = mem::take(&mut call.space);
+    let space = calling_space(&state.state_dir, call.session.as_deref(), caller).await?;
+    call.user &= call.session.is_none();
     let expected = call
         .computer
         .as_deref()
@@ -400,6 +409,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     };
     let boot = target.as_ref().map(|computer| computer.lifecycle.boot);
     let expecting = expected.as_ref();
+    let agent_space = (!call.user).then_some(&space);
     let session = call.session;
     let lease = call.lease;
     let apps = call.apps.as_deref();
@@ -433,10 +443,11 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                     status: StatusCode::FORBIDDEN,
                     message: SESSION_REQUIRED.to_owned(),
                 })?;
+            let home = space.held().space();
             let computer = service
-                .mutate(
-                    move |computers| async move { Ok(private(&computers, &owner, launch).await?) },
-                )
+                .mutate(move |computers| async move {
+                    Ok(private(&computers, &owner, home, launch).await?)
+                })
                 .await?;
             view(service, &computer, false).await?
         }
@@ -486,7 +497,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         AgentRequest::UpdatePlan { names } => {
             let computers = service.computers().await?;
             let names = updatable(&computers, names, call.user, session.as_deref()).await?;
-            json!(plan_for(&computers, names.as_deref(), call.user).await?)
+            json!(plan_for(&computers, names.as_deref(), agent_space).await?)
         }
         AgentRequest::Update {
             names,
@@ -496,7 +507,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         } => {
             let computers = service.computers().await?;
             let names = updatable(&computers, names, call.user, session.as_deref()).await?;
-            let planned = plan_for(&computers, names.as_deref(), call.user).await?;
+            let planned = plan_for(&computers, names.as_deref(), agent_space).await?;
             match plan {
                 Some(approved) if !approved.same_as(&reply_of(&planned)) => {
                     return Err(ComputerRefusal::Request {
@@ -544,16 +555,24 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 (false, Some(session)) => session,
                 (false, None) => AGENT_CREATOR.to_owned(),
             };
+            let computers = service.computers().await?;
+            let network = network.unwrap_or(computers.config().network);
+            let firewall = match (agent_space, network) {
+                (Some(space), ComputerNetwork::Public) => {
+                    websites::firewall(space.held().limits())?
+                }
+                _ => None,
+            };
             let request = CreateRequest {
                 name,
                 image,
                 cpus,
                 memory_mib,
                 disk_gib,
-                network,
-                firewall: None,
+                network: Some(network),
+                firewall,
                 project: None,
-                space: None,
+                space: agent_space.map(|space| space.held().space()),
                 created_by,
                 archive: None,
                 admin: AdminAccess::restricted_if(restrict_admin),
@@ -785,16 +804,21 @@ pub(super) fn update_wait(wait_sec: Option<u64>) -> Duration {
     })
 }
 
-/// What an update of `names` does. Only the user updates the Caudra nodes in computers, so an
-/// agent's plan is about packages alone.
+/// What an update of `names` does. Only the user updates the Caudra nodes in computers, so the
+/// plan of an agent is about packages alone. Neither its `agent_space` nor the space of a computer
+/// may limit websites for the update to open package mirrors there.
 async fn plan_for(
     computers: &Computers,
     names: Option<&[String]>,
-    user: bool,
-) -> Result<UpdatePlan, RegistryError> {
+    agent_space: Option<&SpaceContext>,
+) -> Result<UpdatePlan, ComputerRefusal> {
     let mut plan = computers.plan_update(names).await?;
-    if !user {
+    if let Some(space) = agent_space {
         plan.nodes.clear();
+        for target in &mut plan.targets {
+            let both = space.through(ItemKind::Computer, &target.id.to_string())?;
+            target.keeps_firewall = both.held().limits().limits_part(LimitPart::Website);
+        }
     }
     Ok(plan)
 }
@@ -1384,6 +1408,7 @@ mod tests {
     };
     use caudra_config::LinkService;
     use caudra_config::computers::is_observation_id;
+    use caudra_config::spaces::CallerSpace;
     use caudra_storage::auth::now_millis;
     use caudra_storage::computers::ComputerStore;
     use caudra_storage::id::{ComputerId, SessionId};
@@ -1577,6 +1602,7 @@ mod tests {
             self.sent(AgentCall {
                 version: PROTOCOL_VERSION,
                 session: session.map(str::to_owned),
+                space: CallerSpace::default(),
                 user: false,
                 computer: computer.map(str::to_owned),
                 boot: None,
@@ -1910,6 +1936,7 @@ mod tests {
         AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(session.to_owned()),
+            space: CallerSpace::default(),
             user: false,
             computer: None,
             boot: None,
@@ -2494,6 +2521,7 @@ mod tests {
         let call = AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
+            space: CallerSpace::default(),
             user: false,
             computer: None,
             boot: None,
@@ -2886,6 +2914,7 @@ mod tests {
         let call = AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
+            space: CallerSpace::default(),
             user: false,
             computer: None,
             boot: None,

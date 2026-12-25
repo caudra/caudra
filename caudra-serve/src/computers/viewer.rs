@@ -1182,6 +1182,7 @@ mod tests {
     use caudra_computer::desktop::input::Input;
     use caudra_computer::desktop::keys;
     use caudra_computer::fake::CannedExec;
+    use caudra_config::spaces::CallerSpace;
 
     use futures_util::{SinkExt, Stream, StreamExt};
     use serde_json::{Value, json};
@@ -1378,6 +1379,7 @@ mod tests {
             .block_on(server.server.sessions_reach().call(AgentCall {
                 version: PROTOCOL_VERSION,
                 session: Some(SESSION.to_owned()),
+                space: CallerSpace::default(),
                 user: false,
                 computer: None,
                 boot: None,

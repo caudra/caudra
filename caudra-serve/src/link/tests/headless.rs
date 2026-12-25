@@ -22,6 +22,7 @@ use caudra_agent::worktree::Backend;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
 };
+use caudra_config::spaces::CallerSpace;
 use caudra_config::{ComputersConfig, LinkService};
 use caudra_link::{
     AddressKind, CloseCode, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity,
@@ -1366,6 +1367,7 @@ fn a_node_answers_agent_browser_calls_on_the_socket_its_record_names() {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().join(NO_PROJECT),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1409,6 +1411,7 @@ fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
             version: AGENT_PROTOCOL_VERSION,
             directory: state.path().join(NO_PROJECT),
             session: None,
+            space: CallerSpace::default(),
             request: AgentRequest::Status,
         }))
     };
@@ -1592,6 +1595,7 @@ fn a_settings_reload_keeps_the_reach_of_a_linked_tui_until_it_stops() {
                     version: AGENT_PROTOCOL_VERSION,
                     directory: state.path().join(NO_PROJECT),
                     session: None,
+                    space: CallerSpace::default(),
                     request: AgentRequest::Status,
                 },
             ),

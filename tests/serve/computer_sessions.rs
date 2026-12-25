@@ -11,6 +11,7 @@ use caudra_agent::tools::native::computer::wire::{
 };
 use caudra_computer::desktop::shots::ShotError;
 use caudra_config::CODE_TOOL_NAME;
+use caudra_config::spaces::CallerSpace;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_serve::RECORD_FILE;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -138,6 +139,7 @@ fn claimed(browser: &Browser, secret: &str, session: &str, request: AgentRequest
     let call = AgentCall {
         version: PROTOCOL_VERSION,
         session: None,
+        space: CallerSpace::default(),
         user: false,
         computer: None,
         boot: None,

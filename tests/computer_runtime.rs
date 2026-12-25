@@ -58,7 +58,7 @@ use caudra_config::client::{self, HttpClient};
 use caudra_config::decisions::{
     DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
 };
-use caudra_config::spaces::SpaceContext;
+use caudra_config::spaces::{CallerSpace, SpaceContext};
 use caudra_config::{ComputersConfig, PermissionsConfig, ProxyRoute};
 use caudra_serve::{
     HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, desktop_clipboard,
@@ -1046,6 +1046,7 @@ async fn session_call(
     let call = AgentCall {
         version: PROTOCOL_VERSION,
         session: Some(session.to_owned()),
+        space: CallerSpace::default(),
         user: false,
         computer: None,
         boot: None,

@@ -24,6 +24,7 @@ use caudra_browser::network::Filter;
 use caudra_browser::prerender::NetworkRules;
 use caudra_browser::upload::{MAX_UPLOAD_BYTES, NO_FILES};
 use caudra_browser::wire::UploadFile;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use serde::de::DeserializeOwned;
@@ -1004,6 +1005,7 @@ fn agent_call(ctx: &ToolContext, request: AgentRequest) -> AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: ctx.permissions.project_cwd(),
         session: ctx.session_id.as_ref().map(ToString::to_string),
+        space: ctx.space.caller(),
         request,
     }
 }
@@ -1131,13 +1133,16 @@ async fn wait(ctx: &ToolContext, held: Held, run: Option<String>) -> Result<Task
             hold: held.hold,
         },
     );
+    let space = ctx.space.clone();
     let card = scope
         .admit_browser_wait(
             metadata,
             &ctx.subagent_history,
             &ctx.cancel,
             ctx.deadline,
-            move |cancel, _| await_hand_back(reach, call, run, cancel, call_id, Arc::new(Sleep)),
+            move |cancel, _| {
+                await_hand_back(reach, call, space, run, cancel, call_id, Arc::new(Sleep))
+            },
         )
         .await
         .map_err(|error| format!("{NO_WAIT}: {error}"))?;
@@ -1151,9 +1156,11 @@ async fn wait(ctx: &ToolContext, held: Held, run: Option<String>) -> Result<Task
 /// goes on as a wait for the hold that started. `run` is the run to resume when the hold does not
 /// name one. A server it cannot reach it asks again after a pause that doubles each time, until
 /// [`MAX_WAIT_FAILURES`] in a row. Cancelled, it tells the server the session no longer waits.
+/// Each time it asks from `space` as that stands then.
 async fn await_hand_back(
     reach: Arc<dyn BrowserReach>,
     mut call: AgentCall,
+    space: SpaceContext,
     run: Option<String>,
     cancel: CancelToken,
     call_id: String,
@@ -1164,6 +1171,7 @@ async fn await_hand_back(
     };
     let mut failures = 0;
     loop {
+        call.space = space.caller();
         let Ok(reply) = cancel.race(reach.call(call.clone())).await else {
             forget(&*reach, &call, &*clock).await;
             return cancelled(call_id);
@@ -1282,13 +1290,18 @@ pub fn page_renderer(ctx: &ToolContext) -> Option<Arc<dyn PageRenderer>> {
     unavailable().is_none().then(|| {
         Arc::new(Prerenderer {
             directory: ctx.permissions.project_cwd(),
+            session: ctx.session_id.as_ref().map(ToString::to_string),
+            space: ctx.space.clone(),
         }) as Arc<dyn PageRenderer>
     })
 }
 
-/// Renders pages in a throwaway context of the browser of the project at `directory`.
+/// Renders pages for `session` in a throwaway context of the browser of the project at
+/// `directory`.
 struct Prerenderer {
     directory: PathBuf,
+    session: Option<String>,
+    space: SpaceContext,
 }
 
 #[async_trait]
@@ -1298,7 +1311,8 @@ impl PageRenderer for Prerenderer {
         let call = AgentCall {
             version: AGENT_PROTOCOL_VERSION,
             directory: self.directory.clone(),
-            session: None,
+            session: self.session.clone(),
+            space: self.space.caller(),
             request: AgentRequest::Prerender {
                 url: request.url.to_string(),
                 rules: NetworkRules {
@@ -1356,6 +1370,7 @@ async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, Ag
         }),
         configured: ctx.config.browser.driver.unwrap_or_default(),
         session: ctx.session_id.as_ref().map(ToString::to_string),
+        space: ctx.space.clone(),
         clock: Arc::new(Sleep),
     };
     let answer = driver.call(spec, once).await;
@@ -1766,6 +1781,7 @@ mod tests {
     use caudra_browser::emulation::{BAD_NETWORK, Cache, NetworkSetting, Preset};
     use caudra_browser::network::{StatusClass, StatusFilter};
     use caudra_browser::routes::Fulfill;
+    use caudra_config::spaces::CallerSpace;
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
@@ -2090,6 +2106,7 @@ mod tests {
         let done = smol::block_on(await_hand_back(
             Arc::clone(&fake) as Arc<dyn BrowserReach>,
             call,
+            SpaceContext::detached(),
             None,
             CancelToken::none(),
             CALL.to_owned(),
@@ -2113,6 +2130,7 @@ mod tests {
             version: AGENT_PROTOCOL_VERSION,
             directory: PathBuf::new(),
             session: None,
+            space: CallerSpace::default(),
             request: AgentRequest::AwaitHandBack {
                 tab: TAB.to_owned(),
                 hold: HOLD.to_owned(),
@@ -2139,6 +2157,7 @@ mod tests {
         let done = smol::block_on(await_hand_back(
             reach,
             await_call(),
+            SpaceContext::detached(),
             Some(RUN.to_owned()),
             CancelToken::none(),
             CALL.to_owned(),
@@ -2171,6 +2190,7 @@ mod tests {
         let mut waiting = Box::pin(await_hand_back(
             reach,
             await_call(),
+            SpaceContext::detached(),
             None,
             cancel,
             CALL.to_owned(),
@@ -2214,6 +2234,7 @@ mod tests {
         let done = smol::block_on(await_hand_back(
             Arc::clone(&fake) as Arc<dyn BrowserReach>,
             await_call(),
+            SpaceContext::detached(),
             None,
             CancelToken::none(),
             CALL.to_owned(),

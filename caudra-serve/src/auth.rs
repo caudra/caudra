@@ -9,6 +9,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::{CallerSpace, SpaceContext};
 use caudra_connect::label::redact;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
@@ -34,7 +36,7 @@ use crate::device_proof::refuse_pairing;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
-use crate::link::SESSION_HEADER;
+use crate::link::{SESSION_HEADER, spawn_blocking};
 use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
@@ -93,6 +95,8 @@ pub(crate) const HUB_OWN_WORK_REFUSED: &str =
     "refused a request the hub made for no one beyond reading its lists";
 pub(crate) const HUB_OWN_WORK: &str =
     "Acting for no one, the hub may only read this machine's lists\n";
+const PERSON_ONLY: &str = "Only a person may do this, not an agent\n";
+const PERSON_ONLY_REFUSED: &str = "refused a session's agent a route of the user's";
 /// How a node hears of the command line and of a device signed out since.
 const COMMAND_LINE: &str = "command line";
 const SIGNED_OUT_DEVICE: &str = "signed-out device";
@@ -1185,6 +1189,44 @@ pub(crate) fn proven_session(
     _headers: &HeaderMap,
 ) -> Option<SessionId> {
     None
+}
+
+/// The space an agent's call comes from: the one `session` is stored under, else the one that
+/// `caller` says. A space this machine does not have refuses the call.
+pub(crate) async fn calling_space(
+    state_dir: &StateDir,
+    session: Option<&str>,
+    caller: CallerSpace,
+) -> Result<SpaceContext, Refusal> {
+    let state_dir = state_dir.clone();
+    let session = session.and_then(|session| session.parse().ok());
+    spawn_blocking(move || SpaceContext::enter_caller(&state_dir, session, caller))
+        .await
+        .unwrap_or_else(|error| {
+            Err(Refusal::Unreadable {
+                error: error.to_string(),
+            })
+        })
+}
+
+/// Refuses a session's agent what only the user may see, once there are spaces to keep apart.
+pub(crate) async fn person_only(
+    State(state_dir): State<StateDir>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let agent = request
+        .extensions()
+        .get::<Caller>()
+        .is_some_and(|caller| caller.session.is_some());
+    if agent {
+        let general = calling_space(&state_dir, None, CallerSpace::default()).await;
+        if general.map_or(true, |general| general.held().tree().is_divided()) {
+            tracing::debug!(route = route(&request), "{PERSON_ONLY_REFUSED}");
+            return (StatusCode::FORBIDDEN, PERSON_ONLY).into_response();
+        }
+    }
+    next.run(request).await
 }
 
 /// The template of the route a request matched, never its path, which may carry a ticket or a

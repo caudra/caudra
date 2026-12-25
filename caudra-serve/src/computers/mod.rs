@@ -15,6 +15,8 @@ mod observe;
 mod parity;
 mod relay;
 mod service;
+#[cfg(test)]
+mod space_tests;
 mod streams;
 mod templates;
 mod transfer;
@@ -23,6 +25,7 @@ mod unavailable;
 mod update_log;
 mod updates;
 mod viewer;
+mod websites;
 mod windows;
 
 use std::path::PathBuf;
@@ -57,6 +60,7 @@ use caudra_computer::registry::{
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
 use caudra_config::computers::ComputerNetwork;
+use caudra_config::limits::Refusal;
 use caudra_link::Acting;
 use caudra_link::control::ProcessKind;
 use caudra_storage::computers::{ComputerStoreError, LifecycleError};
@@ -208,6 +212,8 @@ pub(crate) enum ComputerRefusal {
     Clipboard(String),
     #[error("this machine's computers run in its `caudra serve`, which a hub reaches as well")]
     ServedElsewhere,
+    #[error(transparent)]
+    Space(#[from] Refusal),
 }
 
 impl From<JsonRejection> for ComputerRefusal {
@@ -247,6 +253,7 @@ impl ComputerRefusal {
             Self::RuntimeMissing => (StatusCode::CONFLICT, REASON_RUNTIME_MISSING),
             Self::ConsentRequired => (StatusCode::BAD_REQUEST, REASON_CONSENT_REQUIRED),
             Self::DeviceOnly => (StatusCode::FORBIDDEN, REASON_DEVICE_ONLY),
+            Self::Space(_) => (StatusCode::FORBIDDEN, REASON_INVALID),
             Self::Installing => (StatusCode::CONFLICT, REASON_INSTALLING),
             Self::Archive(_) => (StatusCode::BAD_REQUEST, REASON_INVALID),
             Self::ServedElsewhere => (StatusCode::CONFLICT, REASON_SERVED_ELSEWHERE),

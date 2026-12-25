@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use caudra_config::spaces::CallerSpace;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time;
@@ -42,7 +43,7 @@ pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 22;
+pub const AGENT_PROTOCOL_VERSION: u32 = 23;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -489,6 +490,10 @@ pub struct AgentCall {
     /// The session whose agent makes the call, which waits for a tab the user takes from it.
     #[serde(default)]
     pub session: Option<String>,
+    /// The space the agent works in. A session the server has stored counts in the space it is
+    /// stored under instead.
+    #[serde(default)]
+    pub space: CallerSpace,
     pub request: AgentRequest,
 }
 

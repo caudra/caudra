@@ -357,6 +357,10 @@ impl Browsers {
         &self.assets
     }
 
+    pub(super) fn state_dir(&self) -> &StateDir {
+        &self.storage
+    }
+
     /// Where discovery looks: `executable` when set, then this machine's browsers, then the
     /// downloads under `cache`, Caudra's cache directory.
     pub(crate) fn places(executable: Option<PathBuf>, cache: &Path) -> Places {

@@ -17,6 +17,7 @@ use caudra_computer::registry::{
     AdminAccess, LifecycleView, RegistryError, TEMPLATE_PROTOCOL, TemplateAction,
 };
 use caudra_config::computers::ComputerNetwork;
+use caudra_config::spaces::CallerSpace;
 use caudra_serve::{computer_reach, linked_machine};
 use caudra_storage::StateDir;
 use caudra_storage::id::ComputerId;
@@ -199,6 +200,7 @@ pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
     AgentCall {
         version: PROTOCOL_VERSION,
         session: None,
+        space: CallerSpace::default(),
         user: true,
         computer: None,
         boot: None,

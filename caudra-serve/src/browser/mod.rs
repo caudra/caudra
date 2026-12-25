@@ -47,7 +47,7 @@ use tokio::runtime::Handle;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{Principal, request_host};
+use crate::auth::{Principal, calling_space, request_host};
 use crate::instance::{ServiceHost, serves_here, service_host};
 use crate::lifetime::Lifetime;
 use crate::link::{Selection, spawn_blocking};
@@ -611,6 +611,10 @@ fn other_protocol(version: u32) -> AgentReply {
 async fn answer(browsers: Arc<Browsers>, call: AgentCall) -> AgentReply {
     if call.version != AGENT_PROTOCOL_VERSION {
         return other_protocol(call.version);
+    }
+    let session = call.session.as_deref();
+    if let Err(refusal) = calling_space(browsers.state_dir(), session, call.space).await {
+        return AgentReply::Error(refusal.to_string());
     }
     let directory: PathBuf = call.directory;
     let Ok(Some(project)) = task::spawn_blocking(move || project_id(&directory)).await else {

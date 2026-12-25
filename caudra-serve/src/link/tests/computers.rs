@@ -26,13 +26,15 @@ use caudra_computer::fake::CannedExec;
 use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
 use caudra_config::LinkService;
 use caudra_config::computers::ComputersConfig;
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::CallerSpace;
 use caudra_link::NodeIdentity;
 use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
 use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
-use caudra_storage::id::{ComputerId, NodeId, SessionId};
-use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::id::{ComputerId, NodeId, SessionId, SpaceId};
+use caudra_storage::sessions::{PermissionMode, SessionDatabase};
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -80,6 +82,8 @@ const IMAGE_USER: &str = "ubuntu";
 const GUEST_HOME: &str = "/home/ubuntu";
 const VNC_PORT: &str = "5901";
 const SESSION: &str = "ses_01h455vb4pex5vsknk084sn02q";
+const SPACE: &str = "Release";
+const OWNER: &str = "test";
 const RUN: &str = "crn_save-notes";
 const OTHER_RUN: &str = "crn_other";
 const GOAL: &str = "save the notes";
@@ -323,6 +327,7 @@ fn call(request: AgentRequest) -> AgentCall {
     AgentCall {
         version: PROTOCOL_VERSION,
         session: Some(SESSION.to_owned()),
+        space: CallerSpace::default(),
         user: false,
         computer: None,
         boot: None,
@@ -353,6 +358,48 @@ fn agent(linked: &Linked, via: Via, request: AgentRequest) -> Result<Value, Stri
         )),
     };
     reply.into()
+}
+
+fn node_state(linked: &Linked) -> StateDir {
+    StateDir::from_path(linked.node.root().to_owned())
+}
+
+/// A new space on the linked machine, next to General.
+fn space(linked: &Linked) -> SpaceId {
+    let space = NewSpace {
+        name: SPACE.to_owned(),
+        parent: ALL_SPACES,
+        limits: Default::default(),
+        default_mode: None,
+    };
+    let database = SessionDatabase::open_state(&node_state(linked)).unwrap();
+    database.spaces().create(space, OWNER).unwrap().id
+}
+
+/// The machine counts the call in the space of the hub's agent, once it has that space as well.
+#[test]
+fn linked_call_keeps_space() {
+    let (linked, _service) = computing();
+    let space = space(&linked);
+    let create_in = |space| -> Result<Value, String> {
+        let websites = Vec::new();
+        let call = AgentCall {
+            space: CallerSpace { space, websites },
+            ..call(create())
+        };
+        let hub = &linked.rig.hub;
+        hub.block_on(forwarded(&hub.server.state().nodes, &linked.id, call))
+            .into()
+    };
+
+    assert_eq!(
+        create_in(SpaceId::generate()),
+        Err(Refusal::Gone.to_string())
+    );
+    let made: ComputerId =
+        serde_json::from_value(create_in(space).unwrap()[ID_FIELD].clone()).unwrap();
+    let store = ComputerStore::open(&node_state(&linked)).unwrap();
+    assert_eq!(store.space(made).unwrap(), space);
 }
 
 /// What the node answers `request` posted through the hub with its secret by a process that

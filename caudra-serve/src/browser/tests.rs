@@ -55,6 +55,9 @@ use caudra_browser::wire::{
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::CallerSpace;
+use caudra_storage::id::SpaceId;
 #[cfg(unix)]
 use caudra_storage::try_node_lock;
 use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
@@ -473,6 +476,7 @@ fn call_in(directory: &Path, request: AgentRequest) -> AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: directory.to_owned(),
         session: Some(SESSION.to_owned()),
+        space: CallerSpace::default(),
         request,
     }
 }
@@ -804,6 +808,22 @@ fn an_agent_call_names_the_protocol_and_the_project() {
 }
 
 #[test]
+fn an_agent_call_from_an_unknown_space_is_refused() {
+    let fixture = Fixture::without_browser();
+    let call = AgentCall {
+        space: CallerSpace {
+            space: SpaceId::generate(),
+            websites: Vec::new(),
+        },
+        ..fixture.call(AgentRequest::Status)
+    };
+
+    let answered = fixture.agent(&call);
+
+    assert_eq!(answered, AgentReply::Error(Refusal::Gone.to_string()));
+}
+
+#[test]
 fn a_caller_on_a_newer_protocol_hears_which_one_the_server_speaks() {
     let fixture = Fixture::without_browser();
     let mut call = serde_json::to_value(fixture.call(AgentRequest::Status)).unwrap();
@@ -945,6 +965,7 @@ fn a_session_without_a_server_is_told_to_start_one(serve_only: bool) {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1019,6 +1040,7 @@ fn a_linked_process_reaches_the_server_only_while_another_process_serves(served:
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1048,6 +1070,7 @@ fn a_linked_process_reaches_the_node_unless_it_is_that_node(node_here: bool) {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1092,6 +1115,7 @@ fn dropping_an_in_process_call_withdraws_the_approval_it_asked_for() {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: Some(SESSION.to_owned()),
+        space: CallerSpace::default(),
         request,
     };
     let asking = |status: &AgentReply| match status {
