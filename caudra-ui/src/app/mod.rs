@@ -318,6 +318,7 @@ const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 const FLASH_EXIT: &str = "Press Ctrl+D again to exit...";
 const CONFIRMATION_DURATION: Duration = Duration::from_secs(3);
+const SPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const RUNTIME_ANSWERED_WITHIN: Duration = Duration::from_secs(10);
 const FLASH_NO_CHORD: &str = "is not a chord";
@@ -735,6 +736,7 @@ pub struct App {
     pub(super) status_bar: StatusBar,
     /// The space the session works in, `None` while another process runs it.
     space: Watch<SpaceView>,
+    last_space_read: Option<Instant>,
     pub(super) status_hits: Vec<StatusBarHit>,
     pub(super) status_mouse_down: Option<StatusBarHit>,
     pub(super) status_hover: Option<StatusBarHitTarget>,
@@ -1199,6 +1201,7 @@ impl App {
             workbench_mounts: None,
             status_bar,
             space: Watch::default(),
+            last_space_read: None,
             status_hits: Vec::new(),
             status_mouse_down: None,
             status_hover: None,
@@ -7589,11 +7592,21 @@ impl App {
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }
 
-    /// Rereads the space the session works in, which any process may change. Where another
-    /// process runs the session, the tab's own permissions name the wrong space.
+    /// Follows the space the session works in, and rereads it once every
+    /// [`SPACE_REFRESH_INTERVAL`], since any process may change it. Where another process runs
+    /// the session, the tab's own permissions name the wrong space.
     fn poll_space(&mut self) -> Dirty {
+        let due = self
+            .last_space_read
+            .is_none_or(|last| last.elapsed() >= SPACE_REFRESH_INTERVAL);
+        if due {
+            self.last_space_read = Some(Instant::now());
+        }
         let space = self.permissions.space().filter(|_| self.runtime_in_process);
-        self.space.poll(space.map(|space| space.shown()))
+        self.space.poll(space.map(|space| match due {
+            true => space.shown(),
+            false => space.held(),
+        }))
     }
 
     /// A settled quota fetch also moved the readings `/usage` lists per provider account.
