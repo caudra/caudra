@@ -4,8 +4,8 @@ import type { SessionStatus } from "@/events/stream"
 import type { ListedSession } from "@/sessions/api"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { bareMemberships, scopedMemberships, scopedName, splitName } from "@/spaces/names"
-import { readNames, sharingSpace } from "@/spaces/place"
-import { CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
+import { pickedName, readNames, sharingSpace } from "@/spaces/place"
+import { CLIENT, NEW_SPACE, RELEASE, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
 
 const ID = "s1"
 const TOPIC = "ci.failures"
@@ -19,6 +19,7 @@ const row = (space: SpaceId): ListedSession => ({ id: ID, cwd: "/work", title: n
 test.each<[string, SpacesView | null, SessionStatus | null, ListedSession | null, string | null]>([
   ["the space of its status", TEST_SPACES, working(RELEASE), row(CLIENT), "Release"],
   ["the space of its row while it has no status", TEST_SPACES, null, row(CLIENT), "Client"],
+  ["the path of a space whose name another has too", TWO_RELEASES, working(RELEASE), null, "Caudra/Release"],
   ["General while its status names no space", TEST_SPACES, working(), null, "General"],
   ["an unnamed space while nothing tells which it is", TEST_SPACES, null, null, ITS_SPACE],
   ["an unnamed space while the page does not hold its space", TEST_SPACES, working(GONE), null, ITS_SPACE],
@@ -27,6 +28,10 @@ test.each<[string, SpacesView | null, SessionStatus | null, ListedSession | null
   ["no space before the spaces are read", null, working(RELEASE), null, null],
 ])("what a session keeps for others is said to be shared in %s", (_, spaces, status, known, expected) => {
   expect(sharingSpace({ spaces, statuses: status ? { [ID]: status } : {}, known: known ? { [ID]: known } : {} }, ID)).toBe(expected)
+})
+
+test("the picked space has a name once the spaces are read, and its path where another has that name", () => {
+  expect([null, TEST_SPACES, TWO_RELEASES].map((spaces) => pickedName({ space: RELEASE, spaces }))).toEqual([null, "Release", "Caudra/Release"])
 })
 
 test("a name of a space tells it from the same name elsewhere, and one of General stays as it is", () => {
@@ -47,4 +52,8 @@ test.each<[string, string, string]>([
   ["no ID of a space the page does not hold", `${GONE}/${TOPIC}`, TOPIC],
 ])("a text reads %s", (_, text, expected) => {
   expect(readNames(TEST_SPACES, text)).toBe(expected)
+})
+
+test("a text tells the spaces of one name apart", () => {
+  expect(readNames(TWO_RELEASES, `${RELEASE}/${TOPIC}, ${NEW_SPACE}/${TOPIC}`)).toBe(`Caudra/Release · ${TOPIC}, Client/Release · ${TOPIC}`)
 })

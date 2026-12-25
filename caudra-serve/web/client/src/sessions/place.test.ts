@@ -6,6 +6,7 @@ import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { defaultPlace, latestCheckout, placeOptions } from "@/sessions/place"
 import type { AppState } from "@/store"
+import { CAUDRA, CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 
 const NODE = testNodeId("node")
 const OLD = 1
@@ -16,9 +17,14 @@ const APP: Project = { id: "app", root: MAIN.root, name: "app", worktrees: [MAIN
 const PLAIN: Project = { id: "plain", root: "/work/plain", name: "plain", worktrees: null, sessions: [] }
 const GROUP = { root: "/srv/site", sessions: "/api/n/x/worktrees/site/sessions", node: NODE }
 const ACTIVE = "s-active"
+/** The page while it shows a chat in `/chat`. */
+const SHOWN: Partial<AppState> = { activeSessionId: ACTIVE, sessions: { [ACTIVE]: { cwd: "/chat" } } as unknown as AppState["sessions"] }
+const OWN: Project = { ...PLAIN, id: "own", root: "/work/own", spaces: [CAUDRA] }
+const INNER: Project = { ...APP, spaces: [RELEASE] }
+const ELSEWHERE: Project = { ...APP, id: "elsewhere", spaces: [CLIENT] }
 
 function state(overrides: Partial<AppState>): AppState {
-  return { group: null, activeSessionId: null, sessions: {}, projectTree: [PLAIN, APP], nodeProjects: {}, nodeListing: { kind: "listed", nodes: [] }, ...overrides } as unknown as AppState
+  return { group: null, space: null, spaces: TEST_SPACES, activeSessionId: null, sessions: {}, projectTree: [PLAIN, APP], nodeProjects: {}, nodeListing: { kind: "listed", nodes: [] }, ...overrides } as unknown as AppState
 }
 
 test("a machine offers its projects and the roots its processes start sessions in that none of them covers", () => {
@@ -41,9 +47,13 @@ test.each<[string, Partial<AppState>, Parameters<typeof defaultPlace>[1], Return
   ["an explicit machine never falls back to another", { group: GROUP }, { node: SELF_NODE }, { node: SELF_NODE, cwd: FEATURE.root }],
   ["wait for the machine in a prompt link", {}, { node: NODE }, null],
   ["the picked row comes next", { group: GROUP }, undefined, { node: NODE, cwd: GROUP.root }],
-  ["then the focused chat's directory", { activeSessionId: ACTIVE, sessions: { [ACTIVE]: { cwd: "/chat" } } as unknown as AppState["sessions"] }, undefined, { node: SELF_NODE, cwd: "/chat" }],
+  ["then the focused chat's directory", SHOWN, undefined, { node: SELF_NODE, cwd: "/chat" }],
   ["then the latest checkout", {}, undefined, { node: SELF_NODE, cwd: FEATURE.root }],
   ["else none", { projectTree: [] }, undefined, null],
+  ["a picked space offers its own checkout before a later one of a space in it", { ...SHOWN, space: CAUDRA, projectTree: [ELSEWHERE, INNER, OWN] }, undefined, { node: SELF_NODE, cwd: OWN.root }],
+  ["then the latest one of a space in it", { ...SHOWN, space: CAUDRA, projectTree: [ELSEWHERE, INNER] }, undefined, { node: SELF_NODE, cwd: FEATURE.root }],
+  ["and no folder of another space", { ...SHOWN, space: CAUDRA, projectTree: [ELSEWHERE, PLAIN] }, undefined, null],
+  ["nor one on a machine it was asked for", { space: CAUDRA, projectTree: [OWN], nodeProjects: { [NODE]: [ELSEWHERE] } }, { node: NODE }, null],
 ])("a new session's place: %s", (_, overrides, place, expected) => {
   expect(defaultPlace(state(overrides), place)).toEqual(expected)
 })

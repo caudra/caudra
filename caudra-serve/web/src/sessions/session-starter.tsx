@@ -15,12 +15,13 @@ import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
 import { DISCLOSURE, INCOGNITO, UNAVAILABLE, useIncognitoAvailable } from "@/incognito"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { WorktreeSettings } from "#web/sessions/worktree-settings"
+import { SpaceLine } from "#web/spaces/space-line"
 import { SELF_NODE } from "@/lib/node"
 import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
 import { askedSpace } from "@/spaces/scope"
-import { placeInSpace } from "@/spaces/text"
+import { spaceBefore } from "@/spaces/text"
 import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
@@ -79,7 +80,7 @@ export default function SessionStarter({
   const busy = phase !== null
   const at = target && checkoutAt(target.cwd, projects ?? [])
   const tree = at?.worktree
-  const placeName = useApp(state => target && placeInSpace(state.spaces, (incognito ? null : askedSpace(state, node, target.cwd)) ?? at?.project.spaces?.[0], placeLabel(target.cwd, projects ?? [])))
+  const space = useApp(state => target && spaceBefore(state.spaces, askedSpace(state, node, target.cwd) ?? at?.project.spaces?.[0]))
   const pinned = card && projects?.find(project => project.worktrees?.some(item => item.id === card.origin.worktree.worktree))
   const wrongProject = card && (!pinned || pinned.id !== at?.project.id || node !== card.origin.worktree.node || !tree)
   const source = at && tree && !tree.folder ? { source: tree.id, project: at.project.id, expected_branch: tree.branch } : undefined
@@ -148,7 +149,7 @@ export default function SessionStarter({
     if (!ready || !target || starting.current) return
     if (incognito) {
       const state = store.getState()
-      const id = state.incognito.start({ node, cwd: target.cwd, model, effort: effort?.value, text, sends })
+      const id = state.incognito.start({ node, cwd: target.cwd, space: askedSpace(state, node, target.cwd) ?? undefined, model, effort: effort?.value, text, sends })
       const tab: CenterTab = { kind: "incognito", id }
       setText("")
       setIncognito(false)
@@ -239,7 +240,7 @@ export default function SessionStarter({
         <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full gap-1.5 text-muted-foreground pointer-coarse:min-h-11"
           aria-expanded={picking} aria-busy={target === null && !listed} data-testid="place-chip" ref={placeChip}
           title={target?.cwd} disabled={busy || (!!card && !pinned)} onClick={() => setChoosing(picking ? "closed" : "explicit")}>
-          <FolderIcon aria-hidden /><span className="truncate">{placeName ?? CHOOSE_PLACE}</span>
+          <FolderIcon aria-hidden /><SpaceLine space={space} rest={target ? placeLabel(target.cwd, projects ?? []) : CHOOSE_PLACE} />
           {target && machine && <><MachineMark node={node} /><span className="truncate">{machine}</span></>}
           <ChevronDownIcon aria-hidden />
         </Button>

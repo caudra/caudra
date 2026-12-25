@@ -165,7 +165,8 @@ export type Result =
   | (Over & { type: "CancelFailed"; sessionId: string; error: Failure })
   | { type: "NewSessionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }
   | { type: "NewSessionFailed"; request: string; channel: number; error: Failure }
-  | { type: "NewSessionRetry"; request: string }
+  /** `space` is the one the person chose where the start waited for an answer about its folder. */
+  | { type: "NewSessionRetry"; request: string; space?: SpaceId }
   | { type: "CloseAnswered"; request: string; sessionId: string }
   | { type: "CloseFailed"; request: string; error: string }
   | { type: "OptionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }

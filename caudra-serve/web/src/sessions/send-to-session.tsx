@@ -26,6 +26,8 @@ import {
 import type { Source } from "@/sessions/source"
 import { usePickerRows } from "@/sessions/use-candidates"
 import { useKept } from "@/lib/use-kept"
+import { PLACE_SEPARATOR } from "@/projects/api"
+import { SpaceLine } from "#web/spaces/space-line"
 import { candidatePlace } from "@/spaces/place"
 import { useApp } from "@/store"
 import { useSendTo, type SendTo, type SendToOptions } from "./use-send-to"
@@ -70,9 +72,10 @@ export function invoker(): HTMLElement | null {
 }
 
 function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate: Candidate; id: string; selected: boolean; onPick: () => void; onHover: () => void }) {
-  const { project, machine } = useApp(useShallow((state) => candidatePlace(state, candidate)))
+  const { space, place, machine } = useApp(useShallow((state) => candidatePlace(state, candidate)))
   const waiting = useWaiting(candidate.id)
-  const detail = [...candidate.reasons, project, machine, waiting].filter((part) => part !== null).join(" · ")
+  const { reasons } = candidate
+  const rest = [...(space === null ? reasons : []), place, machine, waiting].filter((part) => part !== null).join(PLACE_SEPARATOR)
   return (
     <button
       type="button"
@@ -86,7 +89,7 @@ function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate:
       onClick={onPick}
     >
       <span className="w-full truncate">{candidate.title}</span>
-      <span className="w-full truncate text-xs text-muted-foreground">{detail}</span>
+      <SpaceLine className="w-full text-xs text-muted-foreground" space={space && [...reasons, space].join(PLACE_SEPARATOR)} rest={rest} />
     </button>
   )
 }
@@ -305,7 +308,7 @@ export function SendToSession({
   const chevron = useRef<HTMLButtonElement>(null)
   const label = addToLabel(sendTo.target, what)
   const place = useApp(useShallow((state) => sendTo.target && candidatePlace(state, sendTo.target)))
-  const destination = place && [place.project, place.machine].filter(Boolean).join(" · ")
+  const destination = place && [place.space, place.place, place.machine].filter(Boolean).join(PLACE_SEPARATOR)
   const title = destination ? `${label}\n${destination}` : label
   const add = () => {
     if (sendTo.target) void sendTo.sendPrepared(build).then((sent) => sent && onSent?.())

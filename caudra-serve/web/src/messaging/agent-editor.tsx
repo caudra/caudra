@@ -7,7 +7,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { SELECT } from "./memberships"
 import { useMailRequest, type MessagingProps } from "./model"
-import { AGENT_SPACE, useDivided } from "./space-field"
+import { AGENT_SPACE, SpaceNote } from "./space-field"
 
 const LABELS = {
   create: "Create agent", edit: "Save definition", pause: "Pause agent", resume: "Resume agent", retire: "Retire agent", reclaim: "Reclaim name",
@@ -84,7 +84,6 @@ function DefinitionFields({ current }: { current?: AgentDefinition }) {
 
 export function AgentEditor({ data, search, go, refresh, command, close }: MessagingProps & { command: AgentAction; close: () => void }) {
   const request = useMailRequest()
-  const divided = useDivided()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const { action } = command
@@ -141,7 +140,7 @@ export function AgentEditor({ data, search, go, refresh, command, close }: Messa
                 </select>
               </label>
             </div>}
-            {divided && action === "create" && <p className="text-xs text-muted-foreground" data-testid="agent-space">{AGENT_SPACE}</p>}
+            {action === "create" && <SpaceNote text={AGENT_SPACE} testId="agent-space" />}
             {(action === "edit" || action === "create") && <DefinitionFields current={agent?.revision?.definition} />}
             {action === "reclaim" && <>
               <label className={FIELD}>Retired name<Input name="alias" required /></label>

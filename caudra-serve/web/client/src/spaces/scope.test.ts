@@ -6,7 +6,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import { heldPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { GENERAL, SPACES_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
-import { askedSpace, inPickedSpace, pickedName, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
+import { askedSpace, inPickedSpace, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
 import { createAppStore, GROUP_KEY, SPACE_KEY, type TokenStorage } from "@/store"
 import { testNodeId } from "@/test/ids"
 import { TEST_PAGE } from "@/test/page"
@@ -65,10 +65,6 @@ test("a new chat asks for no space until the projects of its machine are listed"
   const linked = testNodeId("linked")
   const asked = (nodeProjects: Record<NodeId, Project[]>) => askedSpace({ space: CLIENT, projectTree: [], nodeProjects }, linked, PORTAL.root)
   expect([asked({}), asked({ [linked]: [PORTAL] })]).toEqual([null, CLIENT])
-})
-
-test("the picked space has a name once the spaces are read", () => {
-  expect([null, TEST_SPACES].map((spaces) => pickedName({ space: RELEASE, spaces }))).toEqual([null, "Release"])
 })
 
 /** What a browser keeps beyond a page, starting with `kept`. */

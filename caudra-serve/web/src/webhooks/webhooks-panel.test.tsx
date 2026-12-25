@@ -252,7 +252,7 @@ test("a created token's secret and signing key show once, in the dialog alone", 
   expect(byTestId("webhook-form")).not.toBeNull()
 })
 
-test("a token of another space says so on its card and in its details", async () => {
+test("only a token of another space says so on its card and in its details", async () => {
   const store = hubStore(fakeHub([TOKEN, { ...TOKEN, id: "mtk_release", scopes: { ...TOKEN.scopes, space: RELEASE } }]).fetch)
   mount(store, <WebhookList />)
   await act(async () => {
@@ -262,8 +262,10 @@ test("a token of another space says so on its card and in its details", async ()
 
   const cards = [...document.querySelectorAll(CARD)]
   expect(cards.map((card) => card.querySelector('[data-testid="webhook-used"]')?.textContent)).toEqual([NEVER_USED, `Release · ${NEVER_USED}`])
-  const details = await openDetails(cards[1]!)
-  expect(details.querySelector('[data-testid="webhook-scopes"]')?.textContent).toContain("SpaceCaudra/ReleaseNames@house-agent")
+  const scopes = async (card: Element) => (await openDetails(card)).querySelector('[data-testid="webhook-scopes"]')?.textContent
+  expect(await scopes(cards[1]!)).toStartWith("SpaceCaudra/ReleaseNames@house-agent")
+  await closeDialog()
+  expect(await scopes(cards[0]!)).toStartWith("Names@house-agent")
 })
 
 test.each<[string, string | null, { space?: string }]>([
