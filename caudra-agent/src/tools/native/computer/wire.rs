@@ -732,6 +732,28 @@ impl AgentRequest {
         )
     }
 
+    /// Whether the request only reads, so plan mode allows it.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Images
+                | Self::Published {}
+                | Self::List
+                | Self::Get { .. }
+                | Self::Read { .. }
+                | Self::Screen { .. }
+                | Self::Since { .. }
+                | Self::Screenshot { .. }
+                | Self::Observe { .. }
+                | Self::WaitFor { .. }
+                | Self::Clipboard { text: None, .. }
+                | Self::UpdatePlan { .. }
+                | Self::TransferPlan { .. }
+                | Self::TransferStatus { .. }
+                | Self::UpdateStatus { .. }
+        )
+    }
+
     /// Whether the request sends input to a desktop: a pointer, key or text event, an `act`, a
     /// clipboard write, or a new screen size.
     pub fn sends_input(&self) -> bool {

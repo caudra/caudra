@@ -447,6 +447,7 @@ mod tests {
             running: false,
             linked: linked.iter().map(|name| (*name).to_owned()).collect(),
             keeps_firewall: false,
+            hides_others: false,
         }
     }
 

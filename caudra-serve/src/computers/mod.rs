@@ -5,6 +5,7 @@
 //! dropped request does not cancel.
 
 mod agent;
+mod asker;
 mod codrive;
 mod desktop;
 mod firewall;
@@ -54,8 +55,8 @@ use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::progress::Progress;
 use caudra_computer::registry::{
-    AdminAccess, Computer, CreateRequest, DesktopState, LifecycleView, NetworkDevice,
-    RegistryError, ResizePolicy, USER_CREATOR, size_limits,
+    AGENT_CREATOR, AdminAccess, Computer, CreateRequest, DesktopState, LifecycleView,
+    NetworkDevice, RegistryError, ResizePolicy, USER_CREATOR, size_limits,
 };
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
@@ -476,6 +477,26 @@ impl<'a> From<&'a DesktopState> for DesktopView<'a> {
             DesktopState::Starting => Self::Starting,
             DesktopState::Ready => Self::Ready,
             DesktopState::Failed(reason) => Self::Failed { reason },
+        }
+    }
+}
+
+impl ComputerView<'_> {
+    /// The computer as another space sees it that it is shared with: without the folder, the
+    /// session, the clone and the machine it has to do with.
+    fn shared(self) -> Self {
+        Self {
+            project: None,
+            created_by: match self.created_by {
+                USER_CREATOR => USER_CREATOR,
+                _ => AGENT_CREATOR,
+            },
+            lifecycle: LifecycleView {
+                pending_clone: None,
+                transferring_to: None,
+                ..self.lifecycle
+            },
+            ..self
         }
     }
 }

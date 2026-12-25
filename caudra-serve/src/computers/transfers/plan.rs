@@ -29,6 +29,8 @@ const LINKED: &str = "Wait for the template mirror to sync, or choose its home m
 const NO_VERSION: &str = "Publish a template version first.";
 const BUSY: &str = "This computer is busy. Wait for it to finish, then review again.";
 const NO_DISK: &str = "Caudra cannot find this computer's disk on its machine.";
+const OUTSIDE_GENERAL: &str =
+    "Computers of a space other than General can't be moved or copied to another machine yet.";
 const RENAME_UNPLANNED: &str = "choose a new name only for a computer in this plan";
 
 #[derive(Deserialize)]
@@ -250,6 +252,7 @@ impl Choice {
                 (Ok((from, _)), Ok((to, _)), _) if node == self.to || Arc::ptr_eq(from, to) => {
                     Some(format!("already on {to_label}"))
                 }
+                (_, _, Some(c)) if c.outside_general => Some(OUTSIDE_GENERAL.into()),
                 (_, _, Some(c)) if c.kind == ComputerKind::Disposable => Some(DISPOSABLE.into()),
                 (_, _, Some(c)) if c.kind == ComputerKind::Draft && !explicit => {
                     Some(TEMPLATE.into())

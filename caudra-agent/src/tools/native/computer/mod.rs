@@ -1620,23 +1620,7 @@ impl ToolInvocation for ComputerCall {
 
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
         match &self.request {
-            Request::Agent(
-                AgentRequest::Images
-                | AgentRequest::Published {}
-                | AgentRequest::List
-                | AgentRequest::Get { .. }
-                | AgentRequest::Read { .. }
-                | AgentRequest::Screen { .. }
-                | AgentRequest::Since { .. }
-                | AgentRequest::Screenshot { .. }
-                | AgentRequest::Observe { .. }
-                | AgentRequest::WaitFor { .. }
-                | AgentRequest::Clipboard { text: None, .. }
-                | AgentRequest::UpdatePlan { .. }
-                | AgentRequest::TransferPlan { .. }
-                | AgentRequest::TransferStatus { .. }
-                | AgentRequest::UpdateStatus { .. },
-            ) => ToolEffect::ReadOnly,
+            Request::Agent(request) if request.is_read_only() => ToolEffect::ReadOnly,
             _ => registered,
         }
     }

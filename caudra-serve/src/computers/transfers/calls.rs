@@ -4,6 +4,7 @@ use std::sync::{Arc, Weak};
 use caudra_agent::tools::native::computer::wire::{AgentRequest, TemplateMode};
 use caudra_computer::registry::transfer::Review;
 use caudra_storage::computers::ComputerKind;
+use caudra_storage::spaces::GENERAL;
 use http::StatusCode;
 use serde_json::{Value, json};
 
@@ -13,6 +14,7 @@ use super::{
     begin, conflict,
 };
 use crate::computers::agent::update_wait;
+use crate::computers::asker::Asker;
 use crate::computers::transfer::MIRRORS;
 use crate::computers::{ComputerRefusal, ComputerService};
 use crate::link::NodeView;
@@ -21,6 +23,10 @@ use crate::node::SELF_NODE;
 const NEED_HUB: &str = "Start `caudra serve` on the hub to transfer computers.";
 const PERSON_ONLY: &str = "Only a person can cancel transfers or stop mirroring a template.";
 const NO_SESSION: &str = "A transfer needs a verified session or a command from the user.";
+const OUTSIDE_GENERAL: &str =
+    "Only a session in General can move or copy computers to another machine.";
+const SHARED_DRAFT: &str =
+    "A template's draft is shared by every space, so only the user can copy it.";
 const STOP_MIRROR: &str = "stop";
 /// The hub, when it has neither a chosen name nor a host name.
 const HUB_LABEL: &str = "the hub";
@@ -30,8 +36,7 @@ const TEMPLATE_MOVE: &str =
 pub(in crate::computers) async fn request(
     service: &ComputerService,
     request: AgentRequest,
-    user: bool,
-    session: Option<String>,
+    asker: &Asker,
 ) -> Result<Value, ComputerRefusal> {
     let state =
         service
@@ -42,13 +47,18 @@ pub(in crate::computers) async fn request(
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 message: NEED_HUB.into(),
             })?;
-    if user == session.is_some() {
+    let refused = match asker.user {
+        true => None,
+        false if asker.session.is_none() => Some(NO_SESSION),
+        false => (asker.space.current()?.space() != GENERAL).then_some(OUTSIDE_GENERAL),
+    };
+    if let Some(message) = refused {
         return Err(ComputerRefusal::Request {
             status: StatusCode::FORBIDDEN,
-            message: NO_SESSION.into(),
+            message: message.into(),
         });
     }
-    dispatch(state, request, session)
+    dispatch(state, request, asker)
         .await
         .map_err(|Refusal(status, message)| ComputerRefusal::Request { status, message })
 }
@@ -56,8 +66,9 @@ pub(in crate::computers) async fn request(
 async fn dispatch(
     state: Arc<AppState>,
     request: AgentRequest,
-    session: Option<String>,
+    asker: &Asker,
 ) -> Result<Value, Refusal> {
+    let session = asker.session.clone();
     let caller = Caller {
         principal: Some(Principal::Cli),
         same_origin: true,
@@ -70,7 +81,7 @@ async fn dispatch(
             mode,
             template_mode,
         } => {
-            let choice = named(&state, &caller, names, to, mode, template_mode).await?;
+            let choice = named(&state, &caller, names, to, mode, template_mode, asker).await?;
             return Ok(json!(choice.review(&state, &caller).await?.0));
         }
         AgentRequest::Transfer {
@@ -82,7 +93,7 @@ async fn dispatch(
             names_map,
             wait_sec,
         } => {
-            let choice = named(&state, &caller, names, to, mode, template_mode).await?;
+            let choice = named(&state, &caller, names, to, mode, template_mode, asker).await?;
             let plan = serde_json::from_value(plan).map_err(|_| conflict(CHANGED))?;
             let start = Start {
                 choice,
@@ -151,6 +162,10 @@ async fn dispatch(
         .transfers
         .wait(job, update_wait(wait_sec), None)
         .await?;
+    let sees = asker.sees()?;
+    if !result.items.iter().all(|item| sees(item.id)) {
+        return Err(Refusal(StatusCode::NOT_FOUND, UNKNOWN.into()));
+    }
     result.by = None;
     Ok(json!(result))
 }
@@ -203,7 +218,12 @@ async fn named(
     to: String,
     mode: Mode,
     template_mode: Option<TemplateMode>,
+    asker: &Asker,
 ) -> Result<Choice, Refusal> {
+    if template_mode == Some(TemplateMode::Fork) && asker.walled()? {
+        return Err(Refusal(StatusCode::FORBIDDEN, SHARED_DRAFT.into()));
+    }
+    let sees = asker.sees()?;
     let nodes = nodes(state).await?;
     let to = machine(&nodes, &to)?;
     let mut inventories = BTreeMap::<String, Review>::new();
@@ -217,6 +237,7 @@ async fn named(
             inventories.insert(node.clone(), remote.read(EXPORTS).await.map_err(conflict)?);
         }
         let review = &inventories[&node];
+        let elsewhere = !asker.user && node != SELF_NODE;
         let template = review.templates.iter().find(|t| t.name == name);
         let (id, kind) = if let Some(template) = template {
             if mode == Mode::Move {
@@ -230,6 +251,7 @@ async fn named(
                 .find(|c| {
                     c.name == name && c.kind != ComputerKind::Draft && template_mode.is_none()
                 })
+                .filter(|c| sees(c.id) && !(elsewhere && c.outside_general))
                 .ok_or_else(|| {
                     conflict(format!("No matching computer or template named {input}."))
                 })?;
