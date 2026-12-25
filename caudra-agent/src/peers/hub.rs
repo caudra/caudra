@@ -3328,10 +3328,10 @@ pub(super) fn loopback(directory: &Path) -> Result<MailRouter<MemoryMailStore>, 
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::{io, mem};
 
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_providers::PeerAudience;
@@ -5554,6 +5554,22 @@ mod tests {
         let changed = read();
         assert_ne!(changed.0, first.0);
         assert_ne!(changed.1, first.1);
+    }
+
+    #[test]
+    fn a_roster_waits_until_the_spaces_can_be_read() {
+        let fixture = Divided::new();
+        // One read compares the roster with the last one, and one places it.
+        for _ in 0..2 {
+            fault::at(Fault::SpacesRead, || Err(io::Error::other(DISK_FULL)));
+        }
+
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        let caller = fixture.caller.route.target();
+        let state = &fixture.caller.connection.router.0.state;
+        assert!(lock(state).peer(&caller).is_some());
+        assert!(fixture.caller.handles().is_empty());
     }
 
     #[test]
