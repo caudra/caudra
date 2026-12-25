@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_config::config_file::load_global_config;
-use caudra_config::limits::ModelUse;
+use caudra_config::limits::{ModelUse, Refusal as SpaceRefusal};
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, global_config_path};
@@ -318,6 +318,13 @@ impl Route {
         })
     }
 
+    /// Whether `space` lets a request use the route's model and account now.
+    pub fn check(&self, space: &SpaceContext) -> Result<(), SpaceRefusal> {
+        let view = space.check_request(ModelUse::Chat, &self.model.spec(), price(&self.model))?;
+        check_account(view.limits(), &self.slug, &self.account, None)?;
+        Ok(())
+    }
+
     /// Refuses a request whose cost has no limit, and returns how many bytes it sends.
     fn check_wire(&self, call: &Call) -> Result<u64, Failure> {
         let wire = self
@@ -383,10 +390,7 @@ impl Route {
         let computer = scope.machine.computer.to_string();
         let space = SpaceContext::enter_home(&scope.state, ItemKind::Computer, &computer)
             .map_err(|_| DENIED)?;
-        let view = space
-            .check_request(ModelUse::Chat, &self.model.spec(), price(&self.model))
-            .map_err(|_| DENIED)?;
-        check_account(view.limits(), &self.slug, &self.account, None).map_err(|_| DENIED)?;
+        self.check(&space).map_err(|_| DENIED)?;
         self.maximum()?;
         let images = request.image_count() as u64;
         self.model.max_output_tokens = Some(self.output_cap);
@@ -610,7 +614,7 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::{CallId, ComputerId, NodeId, RequestId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::{GENERAL, Space};
+    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace, Space};
     use caudra_storage::usage_ledger::inference::{
         Amounts, Attempt, Limits, Machine, Outcome, Quota, Receipt,
     };
@@ -936,18 +940,28 @@ mod tests {
         assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test_case(|general| general.paused = true ; "a_paused_space")]
-    #[test_case(|general| general.limits = serde_json::from_value(json!({
+    #[test_case(|home| home.paused = true ; "a_paused_space")]
+    #[test_case(|home| home.limits = serde_json::from_value(json!({
         "provider_accounts": {"except": [format!("{SLUG}:{ACCOUNT}")]}
     }))
     .unwrap() ; "a_blocked_account")]
     fn a_computer_sends_nothing_its_space_refuses(edit: fn(&mut Space)) {
         let fixture = Fixture::new(Reply::Success);
-        SessionDatabase::open_state(&fixture.scope.state)
-            .unwrap()
-            .spaces()
-            .update(GENERAL, None, ACCOUNT, edit)
+        let database = SessionDatabase::open_state(&fixture.scope.state).unwrap();
+        let spaces = database.spaces();
+        let home = NewSpace {
+            name: TEXT.into(),
+            parent: ALL_SPACES,
+            limits: Default::default(),
+            default_mode: None,
+        };
+        let home = spaces.create(home, ACCOUNT).unwrap().id;
+        let computer = fixture.scope.machine.computer.to_string();
+        spaces
+            .set_home(ItemKind::Computer, &computer, home, ACCOUNT)
             .unwrap();
+        spaces.update(home, None, ACCOUNT, edit).unwrap();
+
         assert_eq!(smol::block_on(fixture.run()).0, Err(DENIED));
         assert!(fixture.receipt().is_none());
         assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 0);

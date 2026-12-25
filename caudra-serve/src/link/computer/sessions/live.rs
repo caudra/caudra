@@ -161,7 +161,7 @@ pub(crate) enum SessionRefusal {
     Answered,
     #[error("This hub has no copy of that session.")]
     Unarchived,
-    /// The computer's space does not let sessions run in it.
+    /// The computer's space does not let the session run, or use the model.
     #[error(transparent)]
     Space(#[from] Refusal),
     #[error("Caudra could not read or save the session's history on this hub.")]
@@ -405,7 +405,8 @@ pub(super) enum Choice {
         model: String,
         account: String,
     },
-    /// Someone inside the computer, who gets the first model the owner chose unless they name one.
+    /// Someone inside the computer, who gets the first model the owner chose that the computer's
+    /// space allows, unless they name one.
     Guest {
         model: Option<String>,
     },
@@ -578,7 +579,8 @@ impl LinkHub {
     ) -> StdResult<Turn, SessionRefusal> {
         let binding = permit.check(now_ms())?;
         let space = self.computer_space(binding.computer)?;
-        let limits = for_guest(&space)?;
+        let held = space.current()?;
+        let limits = for_guest(&held)?;
         let view = self.pairing.registry.inspect_funding(
             binding.hub,
             binding.host,
@@ -586,28 +588,34 @@ impl LinkHub {
             binding.revision,
         )?;
         let access = view.access.ok_or(SessionRefusal::Unfunded)?;
-        let (model, account) = match asked.choice {
-            Choice::Owner { model, account } => (model, account),
+        let choices = match asked.choice {
+            Choice::Owner { model, account } => vec![(model, account)],
             Choice::Guest { .. } if access.initiation != Initiation::Guest => {
                 return Err(SessionRefusal::HubOnly);
             }
             Choice::Guest { model } => access
                 .models
                 .into_iter()
-                .find(|choice| model.as_ref().is_none_or(|model| *model == choice.model))
+                .filter(|choice| model.as_ref().is_none_or(|model| *model == choice.model))
                 .map(|choice| (choice.model, choice.account))
-                .ok_or(SessionRefusal::Unfunded)?,
+                .collect(),
         };
-        let payer = Payer {
-            guest: view.review.guest,
-            revision: view.review.revision,
-            model,
-            account,
-            parent: CallId::generate(),
-        };
-        let (route, _) = self
-            .computer_route(permit, &payer)
-            .map_err(|_| SessionRefusal::Unfunded)?;
+        let mut tried = choices.into_iter().map(|(model, account)| {
+            let payer = Payer {
+                guest: view.review.guest,
+                revision: view.review.revision,
+                model,
+                account,
+                parent: CallId::generate(),
+            };
+            let (route, _) = self
+                .computer_route(permit, &payer)
+                .map_err(|_| SessionRefusal::Unfunded)?;
+            route.check(&space)?;
+            Ok((payer, route))
+        });
+        let first = tried.next().unwrap_or(Err(SessionRefusal::Unfunded));
+        let (payer, route) = first.or_else(|refusal| tried.find_map(Result::ok).ok_or(refusal))?;
         let session = asked.key.session;
         let scope = scope(binding);
         let db = SessionDatabase::open_state(&self.store).map_err(HistoryError::from)?;
@@ -625,7 +633,7 @@ impl LinkHub {
             None => (Open::Resume, Retention::GuestOnly),
         };
         let mut servers = asked.servers;
-        servers.retain(|server| space.limits().allows(LimitPart::McpServer, server));
+        servers.retain(|server| held.limits().allows(LimitPart::McpServer, server));
         let start = TurnStart {
             session,
             open,
@@ -637,6 +645,7 @@ impl LinkHub {
         };
         Ok(Turn {
             payer: Arc::new(payer),
+            space,
             start,
             prompt: asked.prompt,
         })
