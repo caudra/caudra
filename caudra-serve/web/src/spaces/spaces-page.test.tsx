@@ -30,6 +30,8 @@ import {
   SHELL_GETS_AROUND,
   SLIGHTLY_OVER,
   SPACE_GONE,
+  SPACES,
+  SPACES_DETAIL,
   SPACES_FAILED,
   TRY_AGAIN,
   UNDO_CHANGE,
@@ -63,6 +65,14 @@ test("without spaces the page says what they are for, and opens the limits of ev
   expect(shownSpace()).toBe(ALL_SPACES)
   expect(testId("space-limits")?.textContent).toContain(HOLDS_EVERYWHERE)
   expect(shows("space-mode")).toBe(false)
+})
+
+test("the page says what it holds, and its docs stay open beside it from space to space", async () => {
+  const { router } = await openSpaces(spacesHub())
+  expect(testId("spaces")?.textContent).toContain(SPACES_DETAIL)
+  await click(document.querySelector(`[aria-label="Help with ${SPACES}"]`))
+  await click(treeRow(RELEASE))
+  expect(router.state.location.search).toEqual({ panel: "docs", doc: "spaces/web", space: RELEASE })
 })
 
 test("a limit shows what the space sets, and below it what each space around sets", async () => {

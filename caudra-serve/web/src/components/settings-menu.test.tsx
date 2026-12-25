@@ -14,8 +14,10 @@ import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { MANAGE, PREFERENCES } from "#web/fleet/navigation"
+import { SPACES_PAGE } from "#web/spaces/search"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { SESSION_HOSTS } from "@/sessions/hosts"
+import { SPACES } from "@/spaces/text"
 import { until } from "#web/test/owner-agent"
 import { toastsFromNow } from "#web/test/toasts"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
@@ -214,6 +216,7 @@ test("picking effects saves them, and Full keeps blurs and animations on a brows
 test.each([
   [DEVICES, "/hub/devices"],
   [NODES, "/nodes"],
+  [SPACES, SPACES_PAGE],
   [INTEGRATIONS, "/hub/integrations"],
   [APPS, "/hub/apps"],
   [MESSAGING, "/hub/messaging"],
@@ -310,7 +313,7 @@ test("the palette opens Devices, Nodes and Restart server only while the server 
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => actions(false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(expect.arrayContaining(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, RESTART_SERVER, ...page]))
+  expect(labels(true)).toEqual(expect.arrayContaining(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SPACES}`, `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, RESTART_SERVER, ...page]))
   expect(labels(true)).not.toContain("Open Webhooks")
   expect(labels(true, true)).toContain("Open Webhooks")
   expect(labels(true)).not.toContain(`Open ${SESSION_HOSTS}`)

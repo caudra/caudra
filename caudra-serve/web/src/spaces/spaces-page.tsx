@@ -36,6 +36,7 @@ import {
   SHOW_SESSIONS,
   SPACE_GONE,
   SPACES,
+  SPACES_DETAIL,
   SPACES_FAILED,
   TAB_NAMES,
   WHAT_SPACES_DO,
@@ -210,6 +211,8 @@ export function SpacesPage() {
     <div className="flex flex-col gap-4" data-testid="spaces">
       <PageHeader
         title={SPACES}
+        topic="spaces"
+        description={SPACES_DETAIL}
         actions={create && !empty && <Button size="sm" className="pointer-coarse:min-h-11" onClick={() => create(ALL_SPACES)} data-testid="space-new-start"><PlusIcon aria-hidden />{NEW_SPACE}</Button>}
       />
       {failed && <LoadFailed retry={() => void refreshSpaces()} data-testid="spaces-failed">{SPACES_FAILED}</LoadFailed>}

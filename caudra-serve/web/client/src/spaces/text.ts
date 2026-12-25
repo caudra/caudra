@@ -25,6 +25,7 @@ export const MACHINES_STOP = "Once you use spaces, these machines open no more s
 export const andMore = (count: number) => `and ${count} more`
 
 export const SPACES = "Spaces"
+export const SPACES_DETAIL = "What belongs to each space, what its agents may use, and what they spent."
 export const BACK_TO_SPACES = "Back to spaces"
 export const READING_SPACES = "Reading the spaces…"
 export const SPACES_FAILED = "The spaces could not be loaded."
