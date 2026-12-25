@@ -697,8 +697,8 @@ impl TurnAssembler {
 
     /// The prefix of the turn whose last input is `inputs`'s, on `route`:
     /// instructions and memory as they stand, the prompt slots collected now,
-    /// and the cached prefix kept unless it went stale or the memory view was
-    /// taken again.
+    /// and the cached prefix kept unless it went stale, the memory view was
+    /// taken again or the session no longer reads what Caudra learned.
     pub async fn prepare(
         &mut self,
         history: &History,
@@ -724,18 +724,19 @@ impl TurnAssembler {
             cwd: self.cwd(),
         };
         let epoch = history.epoch();
-        let rebuild = self.surface.stale(
-            &key,
-            epoch,
-            rebuild_after(
-                history.as_slice(),
-                route
-                    .effective
-                    .provider
-                    .prompt_cache_ttl(&route.effective.model),
-            ),
-            Instant::now(),
-        );
+        let rebuild = self.instructions.unlearns(&current)
+            || self.surface.stale(
+                &key,
+                epoch,
+                rebuild_after(
+                    history.as_slice(),
+                    route
+                        .effective
+                        .provider
+                        .prompt_cache_ttl(&route.effective.model),
+                ),
+                Instant::now(),
+            );
         let origin = self.base.session_id.clone();
         let memory = self
             .memory
@@ -1396,6 +1397,7 @@ fn binds_thinking(history: &[Message]) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1417,6 +1419,7 @@ pub(crate) mod tests {
         TurnSession, framed_system, model_purpose, rebuild_after, refreshed_environment,
         restored_notice, tool_names,
     };
+    use crate::editable_queue::input;
     use crate::memory::store::{MemoryStore, collection_dir};
     use crate::spaces::tests::Fixture;
     use crate::template::{self, Vars};
@@ -1438,6 +1441,10 @@ pub(crate) mod tests {
     const SIGNATURE: &str = "signature";
     const REPLY: &str = "reply";
     const ROOT_CALL: &str = "root";
+    const PROMPT: &str = "go on";
+    const INSTRUCTIONS: &str = "AGENTS.md";
+    const FIRST_RULE: &str = "answer in English";
+    const SECOND_RULE: &str = "answer in German";
     const NOTE_TOOLS: [&str; 4] = [
         MEMORY_TOOL_NAME,
         FILE_WRITE_TOOL_NAME,
@@ -1525,6 +1532,33 @@ pub(crate) mod tests {
         };
         assert_eq!(unasked(&owner), [keys(&NOTE_TOOLS), Vec::new()]);
         assert_eq!(unasked(&guest), [keys(granted), keys(granted)]);
+    }
+
+    #[test]
+    fn a_session_that_no_longer_reads_what_was_learned_gets_a_new_prompt() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, Some(Access::Read));
+        let mut session = assembler(&fixture, fixture.other, |base| {
+            base.tool_output_store = None
+        });
+        let mut history = History::default();
+        smol::block_on(session.initialize(&mut history)).unwrap();
+        let mut quotes = |rule: &str| {
+            fs::write(fixture.cwd.join(INSTRUCTIONS), rule).unwrap();
+            let turn = async {
+                let route = session.route(&AgentMode::Build, false).await?;
+                let input = &mut [input(PROMPT)];
+                session.prepare(&history, input, route).await
+            };
+            smol::block_on(turn).unwrap().system.contains(rule)
+        };
+        assert!(quotes(FIRST_RULE));
+        assert!(!quotes(SECOND_RULE));
+
+        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, None);
+
+        assert!(quotes(SECOND_RULE));
+        assert!(!quotes(FIRST_RULE));
     }
 
     fn reply(transport: ReasoningTransport, thought: bool) -> Message {
