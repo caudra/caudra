@@ -9,7 +9,7 @@ use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef, SpaceId};
 use caudra_storage::sessions::{
     ListingKey, SessionDatabase, SessionListing, SessionPreview, private_sessions,
 };
-use caudra_storage::spaces::{SpaceError, SpaceTree, told_space};
+use caudra_storage::spaces::{SpaceTree, Spaces, told_space};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -44,7 +44,7 @@ pub(crate) fn list_sessions(
     };
     let archived = archived_only(request.meta.as_ref())?;
     let space = requested_space(request.meta.as_ref())?;
-    let mut after = request
+    let cursor = request
         .cursor
         .as_deref()
         .map(|cursor| {
@@ -55,29 +55,34 @@ pub(crate) fn list_sessions(
         .transpose()?;
     let database = SessionDatabase::open_state(storage).map_err(|error| internal(&error))?;
     let private = private_sessions(storage).map_err(|error| internal(&error))?;
-    let tree = spaces::open(storage)
-        .map_err(SpaceError::from)
-        .and_then(|database| database.spaces().tree())
+    let persistent = storage
+        .is_ephemeral()
+        .then(|| spaces::open(storage))
+        .transpose()
         .map_err(|error| internal(&error))?;
-    let within = space.map(|space| tree.within(space));
-    let listed = |row: &SessionListing| {
-        !private.contains(&row.id)
-            && within
-                .as_ref()
-                .is_none_or(|within| row.space.is_some_and(|space| within.contains(&space)))
-    };
-    let mut page = Vec::new();
-    loop {
-        let rows = database
-            .local_session_page(cwd.as_deref(), archived, after.as_ref(), PAGE_SIZE + 1)
-            .map_err(|error| internal(&error))?;
-        let last_page = rows.len() <= PAGE_SIZE;
-        after = rows.last().map(SessionListing::key);
-        page.extend(rows.into_iter().filter(&listed));
-        if last_page || page.len() > PAGE_SIZE {
-            break;
+    let spaces = persistent.as_ref().unwrap_or(&database).spaces();
+    let (tree, mut page) = with_tree(&spaces, |tree| {
+        let within = space.map(|space| tree.within(space));
+        let listed = |row: &SessionListing| {
+            !private.contains(&row.id)
+                && within
+                    .as_ref()
+                    .is_none_or(|within| row.space.is_some_and(|space| within.contains(&space)))
+        };
+        let mut after = cursor.clone();
+        let mut page = Vec::new();
+        loop {
+            let rows = database
+                .local_session_page(cwd.as_deref(), archived, after.as_ref(), PAGE_SIZE + 1)
+                .map_err(|error| internal(&error))?;
+            let last_page = rows.len() <= PAGE_SIZE;
+            after = rows.last().map(SessionListing::key);
+            page.extend(rows.into_iter().filter(&listed));
+            if last_page || page.len() > PAGE_SIZE {
+                return Ok(page);
+            }
         }
-    }
+    })?;
     let next_cursor = if page.len() > PAGE_SIZE {
         page.truncate(PAGE_SIZE);
         page.last().map(|row| row.key().to_string())
@@ -90,6 +95,21 @@ pub(crate) fn list_sessions(
         .map(|row| session_info(&database, &tree, row))
         .collect();
     Ok(ListSessionsResponse::new(sessions).next_cursor(next_cursor))
+}
+
+/// The tree and what `read` makes of it. It reads again when the tree changed
+/// meanwhile, since the rows may then name a space that only the newer one has.
+fn with_tree<T>(
+    spaces: &Spaces<'_>,
+    read: impl Fn(&SpaceTree) -> Result<T, AcpError>,
+) -> Result<(SpaceTree, T), AcpError> {
+    loop {
+        let tree = spaces.tree().map_err(|error| internal(&error))?;
+        let value = read(&tree)?;
+        if spaces.revision().map_err(|error| internal(&error))? == tree.revision() {
+            return Ok((tree, value));
+        }
+    }
 }
 
 /// A session as listed. A history that cannot be read previews nothing
@@ -196,6 +216,7 @@ pub(crate) fn archived_only(meta: Option<&Meta>) -> Result<bool, AcpError> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::OnceCell;
     use std::path::PathBuf;
     use std::thread;
 
@@ -275,6 +296,16 @@ mod tests {
 
     fn listed(storage: &StateDir, request: ListSessionsRequest) -> ListSessionsResponse {
         list_sessions(storage, &request).unwrap()
+    }
+
+    fn create_space(database: &SessionDatabase) -> SpaceId {
+        let new = NewSpace {
+            name: CLIENT_SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        database.spaces().create(new, ACTOR).unwrap().id
     }
 
     fn arrange(storage: &StateDir, session: &SessionId, pin: Option<i64>, archived: bool) {
@@ -398,13 +429,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let database = SessionDatabase::open_state(&storage).unwrap();
-        let used = NewSpace {
-            name: CLIENT_SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        database.spaces().create(used, ACTOR).unwrap();
+        create_space(&database);
         let tree = database.spaces().tree().unwrap();
         let space = FIXTURE_SPACE.parse().unwrap();
         let request = asking(META_SPACE, json!(FIXTURE_SPACE));
@@ -425,6 +450,23 @@ mod tests {
         );
 
         assert!(list_sessions(&storage, &request).is_ok());
+    }
+
+    #[test]
+    fn rows_are_read_again_when_a_space_is_made_meanwhile() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let [reader, writer] = [(); 2].map(|()| SessionDatabase::open_state(&storage).unwrap());
+        let made = OnceCell::new();
+
+        let (tree, known) = with_tree(&reader.spaces(), |tree| {
+            let space = made.get_or_init(|| create_space(&writer));
+            Ok(tree.get(*space).is_some())
+        })
+        .unwrap();
+
+        assert!(known);
+        assert!(tree.get(*made.get().unwrap()).is_some());
     }
 
     #[test_case(Some(GENERAL); "in_general")]
