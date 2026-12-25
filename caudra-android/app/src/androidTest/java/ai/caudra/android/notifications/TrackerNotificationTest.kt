@@ -82,8 +82,7 @@ class TrackerNotificationTest {
         post(names[3])
         await("a fourth") { it.grouped() == setOf(tags[3]) && it.pins() == tags.take(3).toSet() && LIVE_GROUP in it }
         post(names[4])
-        val five = await("a group") { it.size == 6 && it.grouped() == tags.drop(3).toSet() && it.pins() == tags.take(3).toSet() }
-        assertEquals("2 live sessions", five.getValue(LIVE_GROUP).extras.getString(Notification.EXTRA_TITLE))
+        val five = await("a group") { it.size == 6 && it.grouped() == tags.drop(3).toSet() && it.pins() == tags.take(3).toSet() && it.countsTwo() }
         assertTrue(five.getValue(LIVE_GROUP).isSummary)
         five.getValue(tags[4]).let(::assertDetailed)
         post(names[4], rev = 3, state = "blocked")
@@ -215,7 +214,7 @@ class TrackerNotificationTest {
         val single = await("fallback single") { first in it }.getValue(first)
         assertDetailed(single)
         post(SECOND, state = "blocked", until = if (shortLived) System.currentTimeMillis() / 1000 + 4 else expires)
-        return await("fallback group") { cards -> cards.size == 3 && cards.grouped() == setOf(first, second) && cards.getValue(LIVE_GROUP).extras.getString(Notification.EXTRA_TITLE) == "2 live sessions" }
+        return await("fallback group") { cards -> cards.size == 3 && cards.grouped() == setOf(first, second) && cards.countsTwo() }
     }
 
     private fun appOps(command: String, mode: String = ""): String {
@@ -267,6 +266,8 @@ class TrackerNotificationTest {
     private fun Map<String, Notification>.pins() = filterValues { it.extras.getBoolean(Notification.EXTRA_REQUEST_PROMOTED_ONGOING) }.keys
 
     private fun Map<String, Notification>.grouped() = filterValues { it.group != null && !it.isSummary }.keys
+
+    private fun Map<String, Notification>.countsTwo() = get(LIVE_GROUP)?.extras?.getString(Notification.EXTRA_TITLE) == "2 live sessions"
 
     private fun active() = manager.activeNotifications.filter { it.tag == LIVE_GROUP || it.tag?.startsWith("$instance:") == true }
         .associate { requireNotNull(it.tag) to it.notification }
