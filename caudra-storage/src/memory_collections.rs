@@ -28,7 +28,7 @@ use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, purge_scope
 use crate::project_identity::Target;
 use crate::project_registry::ProjectRegistryError;
 use crate::sessions::{SessionError, from_i64, from_i64_usize};
-use crate::spaces::{self, GENERAL, ItemKind, SpaceError};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 pub const GLOBAL_DIR: &str = "global";
 /// The collection a project sees when no rule maps it to another.
@@ -529,14 +529,16 @@ impl CollectionStore<'_> {
         Ok(created)
     }
 
-    /// Creates `collection` for node `node`, which asked for it, and shares
-    /// it with that node alone, in one step. A node asking again for a
-    /// collection it created and still shares gets the row as it stands.
+    /// Creates `collection` in `space` for node `node`, which asked for it,
+    /// and shares it with that node alone, in one step. A node asking again
+    /// for a collection it created and still shares gets the row as it
+    /// stands.
     pub fn create_for(
         &self,
         collection: &Collection,
         mut draft: CollectionDraft,
         created_by: CreatedBy,
+        space: SpaceId,
         node: &str,
     ) -> Result<u64, CollectionStoreError> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
@@ -567,7 +569,7 @@ impl CollectionStore<'_> {
             collection,
             &draft,
             created_by,
-            GENERAL,
+            space,
             Some(node),
             now_ms(),
         )?;
@@ -1243,7 +1245,7 @@ mod tests {
     use crate::project_identity::ProjectId;
     use crate::sessions::COLLECTION_GENERATIONS_DOWNGRADE;
     use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, NewSpace, SpaceTree};
+    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace, SpaceTree};
 
     const PROJECT_SCOPE: &str = "projects/abc";
     const WORK: &str = "work";
@@ -1879,12 +1881,24 @@ mod tests {
         };
 
         let created = store
-            .create_for(&collection(WORK), draft.clone(), CreatedBy::Learner, NODE)
+            .create_for(
+                &collection(WORK),
+                draft.clone(),
+                CreatedBy::Learner,
+                GENERAL,
+                NODE,
+            )
             .unwrap();
         let again = store
-            .create_for(&collection(WORK), draft.clone(), CreatedBy::Learner, NODE)
+            .create_for(
+                &collection(WORK),
+                draft.clone(),
+                CreatedBy::Learner,
+                GENERAL,
+                NODE,
+            )
             .unwrap();
-        let other = store.create_for(&collection(WORK), draft, CreatedBy::Learner, TEAM);
+        let other = store.create_for(&collection(WORK), draft, CreatedBy::Learner, GENERAL, TEAM);
 
         let row = store.get(&collection(WORK).scope()).unwrap().unwrap();
         assert_eq!(row.origin_node.as_deref(), Some(NODE));

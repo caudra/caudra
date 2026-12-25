@@ -55,7 +55,7 @@ use crate::manage::library::mirror::MirrorLock;
 use crate::node::{AcpClient, Node, NodeLookup};
 use crate::test_server::private_dir;
 
-const ACTOR: &str = "test";
+pub(super) const ACTOR: &str = "test";
 const NAME: &str = "Caudra";
 const INNER: &str = "Mobile app";
 const COMPUTER: &str = "pc_test";
@@ -107,7 +107,7 @@ const FAILED: Unfit = Unfit {
     said: "studio could not apply the spaces and limits of this hub. It keeps the last ones it could read, and its log says why.",
 };
 
-fn database(state: &Path) -> SessionDatabase {
+pub(super) fn database(state: &Path) -> SessionDatabase {
     SessionDatabase::open_state(&StateDir::from_path(state.to_owned())).unwrap()
 }
 

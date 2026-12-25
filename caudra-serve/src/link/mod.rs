@@ -2351,6 +2351,13 @@ impl LinkHub {
         self.linked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether node `id` is linked and lets this hub manage it.
+    fn manages(&self, id: &str) -> bool {
+        self.linked()
+            .get(id)
+            .is_some_and(|node| node.management == Management::Managing)
+    }
+
     fn noted_presences(&self) -> MutexGuard<'_, BTreeMap<String, NodePresence>> {
         self.presences
             .lock()

@@ -26,9 +26,7 @@ use caudra_agent::secrets::scope::hand_over_after_hub;
 use caudra_config::global_config_path;
 use caudra_link::control::{Control, LIBRARY_FEATURE, Message};
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::{
-    Channel, ChannelKind, CloseCode, Link, LinkError, Management, OpenHeader, Responder,
-};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::StateDir;
 #[cfg(caudra_computers)]
 use caudra_storage::computers::ComputerStore;
@@ -439,11 +437,7 @@ impl LinkHub {
         if kind == NodeKind::Local {
             return Err(SHARES_STATE);
         }
-        let managed = self
-            .linked()
-            .get(id)
-            .is_some_and(|node| node.management == Management::Managing);
-        if !managed {
+        if !self.manages(id) {
             return Err(NOT_MANAGED);
         }
         if !self.library_sync.syncing().insert(id.to_owned()) {

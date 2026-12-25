@@ -150,7 +150,7 @@ impl LinkHub {
         };
         let label = self.mail_node(&id, kind).await.label;
         match responder.accept().await {
-            Ok(channel) => serve_memory(&syncing, label, channel, control).await,
+            Ok(channel) => serve_memory(self, &syncing, label, channel, control).await,
             Err(error) => tracing::debug!(node = %id, %error, "a memory channel did not open"),
         }
     }
@@ -289,11 +289,18 @@ fn ended(ended: Result<(), SyncError>, id: u32, control: &Control) {
     }
 }
 
-async fn serve_memory(syncing: &Syncing, label: String, channel: Channel, control: Control) {
+async fn serve_memory(
+    links: Arc<LinkHub>,
+    syncing: &Syncing,
+    label: String,
+    channel: Channel,
+    control: Control,
+) {
     let id = channel.id();
     let (reader, mut writer) = split(channel);
     let (frames, reading) = incoming(reader);
     let mut hub = HubChannel {
+        links,
         sync: Arc::clone(&syncing.memory.sync),
         node: syncing.node.clone(),
         label,
@@ -319,6 +326,7 @@ struct Pages {
 
 /// The hub's end of one node's memory channel.
 struct HubChannel {
+    links: Arc<LinkHub>,
     sync: Arc<HubSync>,
     node: String,
     label: String,
@@ -627,7 +635,8 @@ impl HubChannel {
     ) -> Result<(), SyncError> {
         let collection = asked.name.clone();
         let node = self.node.clone();
-        let answer = match off(&self.sync, move |sync| sync.create(&node, &asked)).await? {
+        let manages = self.links.manages(&node);
+        let answer = match off(&self.sync, move |sync| sync.create(&node, manages, &asked)).await? {
             Ok(epoch) => SyncFrame::Created { collection, epoch },
             Err(reason) => {
                 tracing::info!(node = %self.node, %collection, %reason, "did not create the memory collection a node asked for");
