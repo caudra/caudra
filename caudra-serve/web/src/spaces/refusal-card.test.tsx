@@ -5,7 +5,7 @@ import { AllowRefusedHost } from "#web/App"
 import { ChatPane } from "#web/chat/chat-pane"
 import RefusalCard from "#web/spaces/refusal-card"
 import { SPACES_PAGE } from "#web/spaces/search"
-import { changeElsewhere, click, flush, mount, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import type { DeferredOutput, ToolOutput } from "@/acp/structured"
 import { emptySession, reduce } from "@/chat/reducer"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
@@ -15,8 +15,8 @@ import type { LinkedNode } from "@/nodes/api"
 import { SPACES_PATH, type SpacesView } from "@/spaces/api"
 import type { SpaceRefusal } from "@/spaces/model"
 import type { Refusal } from "@/spaces/refusal"
-import { removesEntry } from "@/spaces/text"
-import { CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { CANCEL, removesEntry } from "@/spaces/text"
+import { CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const SESSION = "s1"
 const REASON = "The limits refused this."
@@ -173,6 +173,20 @@ test("the button comes back when the space changes again, and not when another d
   expect([said(), shows("refusal-allow")]).toEqual([["Release allows shell now."], false])
   await changeElsewhere(hub, store, withSpace(hub.view, RELEASE, { limits: { tools: { except: ["shell"] } } }))
   expect([said(), shows("refusal-allow")]).toEqual([[], true])
+})
+
+test.each(OUT_OF_REACH)("the question about a space that %s stays open and says why, and the focus goes to the card once it closes", async (_, view, write, why) => {
+  const hub = releaseHub()
+  const { store } = await chat(hub, [refusedCall(SHELL)])
+  act(() => testId("refusal-allow")!.focus())
+  await click(testId("refusal-allow"))
+  hub.write = write
+  await changeElsewhere(hub, store, view)
+  await pause()
+  expect([testId("space-edit-failed")?.textContent, saveButton().disabled, shows("refusal-allow")]).toEqual([why, true, false])
+  await click(buttonNamed(CANCEL))
+  await pause()
+  expect([shows("space-allow"), document.activeElement === testId("refusal-card")]).toEqual([false, true])
 })
 
 test("the question stays open when the card leaves the page, and is gone after a no", async () => {

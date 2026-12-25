@@ -3,7 +3,7 @@ import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
 import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Part, type PartValues } from "@/spaces/model"
-import type { BlockedCall, Budget, Period } from "@/spaces/refusal"
+import type { BlockedCall, Budget, LimitPart, Period } from "@/spaces/refusal"
 
 const LOCALE = "en"
 const CENTS = new Intl.NumberFormat(LOCALE, { style: "currency", currency: "USD" })
@@ -303,6 +303,19 @@ export function affectedText({ name, loses, stops }: AffectedSession, path?: str
   return stops ? `${session} stops.` : `${session} loses ${listText(loses)}.`
 }
 
+type NamedPart = Exclude<LimitPart, "tool">
+const NOUNS: Record<Extract<NamedPart, string>, string> = {
+  website: "website",
+  provider_account: "provider account",
+  profile: "prompt profile",
+  skill: "skill",
+  mcp_server: "MCP server",
+  connection: "connection",
+  repository: "repository",
+}
+/** What a thing of `part` is called, as in the sentence of its refusal. */
+const nounOf = (part: NamedPart) => (typeof part === "string" ? NOUNS[part] : "model")
+
 /** What the dialog says that allows or blocks one thing in a space. */
 export interface ItemWords {
   /** The thing, as the limits write it. */
@@ -317,12 +330,13 @@ export interface ItemWords {
 
 export function allowWords({ name, path }: SpaceView, allowance: Allowance): ItemWords {
   const item = thingText(allowance)
+  const named = "call" in allowance || allowance.part === "tool" ? item : `the ${nounOf(allowance.part)} ${item}`
   return {
     item,
-    title: `${ALLOW} ${item} in ${path}?`,
+    title: `${ALLOW} ${named} in ${path}?`,
     action: ALLOW,
     warning: "part" in allowance && allowance.part === "tool" && item === SHELL ? SHELL_GETS_AROUND : undefined,
-    saved: `${name} allows ${item} now.`,
+    saved: `${name} allows ${named} now.`,
     unchanged: `${name} allows this already.`,
   }
 }

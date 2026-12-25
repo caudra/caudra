@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { PERMISSIONS_OPTION } from "@/acp/wire"
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpaceItems, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
 import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
@@ -167,12 +167,21 @@ test("every part that holds names has a limit of its own to change", () => {
   expect(new Set(limits)).toEqual(new Set(PARTS.filter((part) => !nameless.includes(part))))
 })
 
-test.each([
-  [{ part: "tool", item: "shell" }, "shell", SHELL_GETS_AROUND],
-  [{ part: "skill", item: "shell" }, "shell", undefined],
-  [{ call: PUSH }, "shell git push *", undefined],
-] as const)("allowing %j is asked about %p", (allowance, item, warning) => {
-  expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${item} in Caudra/Release?`, warning, saved: `Release allows ${item} now.` })
+test.each<[Allowance, string]>([
+  [{ part: "tool", item: "shell" }, "shell"],
+  [{ call: PUSH }, "shell git push *"],
+  [{ part: "skill", item: "shell" }, "the skill shell"],
+  [{ part: "website", item: "docs.rs" }, "the website docs.rs"],
+  [{ part: "provider_account", item: "work" }, "the provider account work"],
+  [{ part: "profile", item: "review" }, "the prompt profile review"],
+  [{ part: "mcp_server", item: "github" }, "the MCP server github"],
+  [{ part: "connection", item: "github" }, "the connection github"],
+  [{ part: "repository", item: "caudra/caudra" }, "the repository caudra/caudra"],
+  [{ part: { model: "embedding" }, item: "openai/*" }, "the model openai/*"],
+])("allowing %j is asked about %p", (allowance, named) => {
+  const item = "call" in allowance ? named : allowance.item
+  const warning = named === "shell" ? SHELL_GETS_AROUND : undefined
+  expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning, saved: `Release allows ${named} now.` })
 })
 
 test("a part goes into the document and out of it without touching the others", () => {

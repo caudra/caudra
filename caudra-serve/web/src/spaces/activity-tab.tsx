@@ -17,7 +17,6 @@ import { formatTime } from "@/devices/text"
 import { UNTITLED } from "@/sessions/send-to"
 import { ALL_SPACES, type SpaceActivity, type SpaceChange, type SpaceHistory, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { allowanceOf, mayHoldComputer, PARTS, type Part } from "@/spaces/model"
-import type { Refusal } from "@/spaces/refusal"
 import {
   actorName,
   allowIn,
@@ -191,9 +190,8 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
   const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const [activity, setActivity] = useState<SpaceActivity | null>(null)
   const { failed, retry } = useReadAgain(() => client.activity(space.id), setActivity, [client, space.id])
-  const [refusal, setRefusal] = useState<Refusal | null>(null)
-  const allowed = refusal && allowanceOf(view, refusal)
-  const keepFocus = useKeptFocus()
+  const [allowing, setAllowing] = useState<ReturnType<typeof allowanceOf>>(null)
+  const keepFocus = useKeptFocus(allowing !== null)
   return (
     <div className="flex flex-col gap-4" onFocus={keepFocus} data-testid="space-usage">
       {failed && <LoadFailed retry={retry} data-testid="space-usage-failed">{USED_FAILED}</LoadFailed>}
@@ -222,12 +220,12 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
           <Group title={BLOCKED_LATELY}>
             {activity.blocked.length === 0 && <p className="py-2 text-muted-foreground">{NOTHING_BLOCKED}</p>}
             <ul className="flex flex-col divide-y">
-              {activity.blocked.map((entry) => <Blocked key={JSON.stringify([entry.refusal, entry.session.id])} view={view} entry={entry} now={now} allow={() => setRefusal(entry.refusal)} />)}
+              {activity.blocked.map((entry) => <Blocked key={JSON.stringify([entry.refusal, entry.session.id])} view={view} entry={entry} now={now} allow={() => setAllowing(allowanceOf(view, entry.refusal))} />)}
             </ul>
           </Group>
         </>
       )}
-      {allowed && <AllowDialog edit={{ kind: "allow", id: allowed.space.id, allowance: allowed.allowance }} words={allowWords(allowed.space, allowed.allowance)} close={() => setRefusal(null)} />}
+      {allowing && <AllowDialog edit={{ kind: "allow", id: allowing.space.id, allowance: allowing.allowance }} words={allowWords(allowing.space, allowing.allowance)} close={() => setAllowing(null)} />}
     </div>
   )
 }

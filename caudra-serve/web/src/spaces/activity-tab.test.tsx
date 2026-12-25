@@ -4,8 +4,8 @@ import { afterEach, expect, test } from "bun:test"
 import { buttonNamed, changeElsewhere, click, flush, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type SetPart, type SpaceActivity, type SpaceChange } from "@/spaces/api"
 import fixture from "@/spaces/fixtures/activity.json"
-import { andMore, CHANGE_FAILED, CHANGES_FAILED, INSIDE_COMPUTERS, LATEST_COMMANDS, NOTHING_BLOCKED, NOTHING_USED_YET, PAGES_OPENED, TRY_AGAIN, UNDID, USED_FAILED } from "@/spaces/text"
-import { activityPath, CAUDRA, CLIENT, NOTHING_DONE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, type SpacesHub } from "@/test/spaces"
+import { andMore, CANCEL, CHANGE_FAILED, CHANGES_FAILED, INSIDE_COMPUTERS, LATEST_COMMANDS, NOTHING_BLOCKED, NOTHING_USED_YET, PAGES_OPENED, TRY_AGAIN, UNDID, USED_FAILED } from "@/spaces/text"
+import { activityPath, CAUDRA, CLIENT, NOTHING_DONE, OUT_OF_REACH, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
 const MINUTE_MS = 60_000
@@ -137,6 +137,24 @@ test("what was blocked is allowed in the space that refused it, by the name that
   await click(saveButton())
   expect(hub.sent.at(-1)).toEqual({ method: "POST", path: `${SPACES_PATH}/${RELEASE}/allow`, revision: '"12"', preview: false, body: { part: "tool", item: "browser:open" } })
   expect([shows("space-allow"), shows("space-blocked"), document.activeElement === openTab()]).toEqual([false, false, true])
+})
+
+test.each(OUT_OF_REACH)("the question about a space that %s stays open and says why, and the focus goes to the tab once it closes", async (_, view, write, why) => {
+  const hub = spacesHub({ activity: { ...NOTHING_DONE, blocked: [BLOCKED] } })
+  const { store } = await openSpaces(hub, { space: CAUDRA, tab: "activity" })
+  act(() => testId("space-allow-start")!.focus())
+  await click(testId("space-allow-start"))
+  act(() => saveButton().focus())
+  hub.write = write
+  // The browser takes the focus from "Allow" once that is turned off.
+  act(() => saveButton().blur())
+  await changeElsewhere(hub, store, view)
+  await pause()
+  expect([testId("space-edit-failed")?.textContent, shows("space-changed"), saveButton().disabled]).toEqual([why, false, true])
+  expect([shows("space-allow-start"), document.activeElement === openTab()]).toEqual([false, false])
+  await click(buttonNamed(CANCEL))
+  await pause()
+  expect([shows("space-allow"), document.activeElement === openTab()]).toEqual([false, true])
 })
 
 test("a machine that a hub manages shows what was blocked without a way to allow it", async () => {

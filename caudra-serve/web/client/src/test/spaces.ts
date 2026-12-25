@@ -1,5 +1,6 @@
 import type { LinkedNode } from "../nodes/api"
 import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceActivity, type SpaceChoices, type SpaceHistory, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
+import { CHANGE_ON_HUB, SPACE_GONE } from "../spaces/text"
 import { testNodeId } from "./ids"
 
 export const CAUDRA = "spc_01kd0000000000000000000001"
@@ -10,6 +11,8 @@ export const NEW_SPACE = "spc_01kd0000000000000000000005"
 const REVISION = 12
 export const SAVED_CHANGE = 41
 const OK = 200
+const NOT_FOUND = 404
+const CONFLICT = 409
 const SERVER_ERROR = 500
 const JSON_TYPE = "application/json"
 
@@ -63,6 +66,12 @@ export const written = (extra: Partial<Written> = {}): Written => ({ revision: R
 export const saves = (space: string | null) => ({ preview }: SentEdit) => (preview ? written() : written({ revision: REVISION + 1, change: SAVED_CHANGE, space }))
 
 export const refused = (status: number, body: { error: string; kind: string; field?: string }) => Response.json(body, { status })
+
+/** What takes Release out of the reach of the user: the spaces then, the answer to an edit of it, and what the page says. */
+export const OUT_OF_REACH: [string, SpacesView, () => Response, string][] = [
+  ["is deleted", { ...TEST_SPACES, revision: REVISION + 1, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) }, () => refused(NOT_FOUND, { error: `No space ${RELEASE}.`, kind: "unknown_space" }), SPACE_GONE],
+  ["comes under a hub", { ...TEST_SPACES, revision: REVISION + 1, managed_by: "Home hub" }, () => refused(CONFLICT, { error: CHANGE_ON_HUB, kind: "managed" }), CHANGE_ON_HUB],
+]
 
 export interface SentEdit {
   method: string
