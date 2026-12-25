@@ -34,7 +34,6 @@ private const val SWIPED_REQUEST = 2
 private const val EXTRA_NODE = "ai.caudra.push.NODE"
 private const val EXTRA_SESSION = "ai.caudra.push.SESSION"
 private const val EXTRA_GENERATION = "ai.caudra.push.GENERATION"
-private const val EXTRA_REVISION = "ai.caudra.push.REVISION"
 private const val EXTRA_WAITING = "ai.caudra.push.WAITING"
 private const val EXTRA_EXPIRES = "ai.caudra.push.EXPIRES"
 private const val DISMISS_SCHEME = "caudra-live"
@@ -89,19 +88,13 @@ internal class LiveStore(private val context: Context) {
   /** The unfollows still to send, each kept until the app acknowledges that its server took it. */
   fun pendingUnfollows(): List<Unfollow> = parseUnfollows(preferences.getString(UNFOLLOWS, null))
 
-  fun dismiss(items: List<Unfollow>): List<Unfollow> = synchronized(LOCK) {
-    val removed = items.distinct().filter { (instance, node, session, generation) ->
-      val current = record(instance, node, session) ?: return@filter false
-      dismissalApplies(current, generation)
-    }
-    if (removed.isEmpty()) return@synchronized emptyList()
-    val editor = preferences.edit()
-    for ((instance, node, session, generation) in removed) {
-      val next = dismissed(record(instance, node, session), generation)
-      editor.putString(recordKey(instance, node, session), next.toJson())
-    }
-    editor.putString(UNFOLLOWS, encodeUnfollows(removed.fold(pendingUnfollows(), ::queued))).commit()
-    removed
+  fun dismiss(item: Unfollow): Boolean = synchronized(LOCK) {
+    val (instance, node, session, generation) = item
+    val current = record(instance, node, session) ?: return@synchronized false
+    if (!dismissalApplies(current, generation)) return@synchronized false
+    preferences.edit().putString(recordKey(instance, node, session), dismissed(current, generation).toJson())
+      .putString(UNFOLLOWS, encodeUnfollows(queued(pendingUnfollows(), item))).commit()
+    true
   }
 
   fun acknowledgeUnfollow(item: Unfollow) = synchronized(LOCK) { saveUnfollows(pendingUnfollows() - item) }
@@ -168,23 +161,11 @@ internal object LiveCards {
    * unfollow to send. A dismissal that reaches the phone after a newer follow replaced the card changes nothing.
    */
   fun dismiss(context: Context, instance: String, node: String, session: String, generation: Long) {
-    dismiss(context, listOf(Unfollow(instance, node, session, generation)))
-  }
-
-  fun dismiss(context: Context, items: List<Unfollow>) {
-    val store = LiveStore(context)
-    val removed = synchronized(LOCK) {
-      val removed = store.dismiss(items)
-      val manager = NotificationManagerCompat.from(context)
-      for ((instance, node, session) in removed) {
-        manager.cancel(liveTag(instance, node, session), NOTIFICATION_ID)
-      }
-      if (removed.isNotEmpty()) reconcile(context)
-      removed
+    synchronized(LOCK) {
+      if (!LiveStore(context).dismiss(Unfollow(instance, node, session, generation))) return
+      remove(context, liveTag(instance, node, session))
     }
-    for ((instance, node, session, generation) in removed) {
-      PushEvents.emit("unfollowed", followEvent(instance, node, session, generation))
-    }
+    PushEvents.emit("unfollowed", followEvent(instance, node, session, generation))
   }
 
   /** Arms the follow of [generation], which a live push must match before it shows. */
@@ -220,7 +201,6 @@ internal object LiveCards {
       .setCategory(NotificationCompat.CATEGORY_PROGRESS)
       .addExtras(bundleOf(
         EXTRA_GENERATION to snapshot.generation,
-        EXTRA_REVISION to snapshot.rev,
         EXTRA_EXPIRES to snapshot.expires,
         EXTRA_WAITING to (snapshot.state == LiveState.BLOCKED),
       ))
@@ -268,7 +248,7 @@ internal object LiveCards {
       val tag = posted.tag ?: continue
       val record = records[tag] ?: continue
       val card = posted.notification
-      if (record.generation != card.extras.getLong(EXTRA_GENERATION) || record.rev != card.extras.getLong(EXTRA_REVISION) && tag != fresh?.first) continue
+      if (record.generation != card.extras.getLong(EXTRA_GENERATION)) continue
       if (card.expiresAt > now) cards[tag] = card
     }
     val pinned = cards.filterValues { it.pinned }.keys
@@ -291,7 +271,7 @@ internal object LiveCards {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) builder.setTimeoutAfter(card.expiresAt - now)
         manager.notify(tag, NOTIFICATION_ID, builder.build())
       }
-      if (others.isNotEmpty()) summarize(context, others.values, summary, now)
+      if (others.isNotEmpty()) summarize(context, others.values, summary)
     }.onFailure { Log.w(TAG, "Could not update live progress") }
   }
 
@@ -299,14 +279,13 @@ internal object LiveCards {
   private val Notification.waiting: Boolean get() = extras.getBoolean(EXTRA_WAITING)
   private val Notification.pinned: Boolean get() = extras.getBoolean(NotificationCompat.EXTRA_REQUEST_PROMOTED_ONGOING)
 
-  private fun summarize(context: Context, cards: Collection<Notification>, posted: Notification?, now: Long) {
+  private fun summarize(context: Context, cards: Collection<Notification>, posted: Notification?) {
     val waiting = cards.count { it.waiting }
     val title = if (cards.size == 1) "1 live session" else "${cards.size} live sessions"
     val text = if (waiting == 0) "Working" else "$waiting waiting for you"
-    val expires = cards.maxOf { it.extras.getLong(EXTRA_EXPIRES) }
     val open = (cards.firstOrNull { it.waiting } ?: cards.first()).contentIntent
-    if (posted != null && posted.extras.getString(Notification.EXTRA_TITLE) == title && posted.extras.getString(Notification.EXTRA_TEXT) == text &&
-      posted.extras.getLong(EXTRA_EXPIRES) == expires && posted.contentIntent == open) return
+    if (posted != null && posted.extras.getString(Notification.EXTRA_TITLE) == title &&
+      posted.extras.getString(Notification.EXTRA_TEXT) == text && posted.contentIntent == open) return
     val public = NotificationCompat.Builder(context, LIVE_CHANNEL).caudraIcon(context).setContentTitle(title).setContentText(text).build()
     val summary = NotificationCompat.Builder(context, LIVE_CHANNEL)
       .caudraIcon(context)
@@ -322,8 +301,6 @@ internal object LiveCards {
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setPublicVersion(public)
       .setContentIntent(open)
-      .addExtras(bundleOf(EXTRA_EXPIRES to expires))
-      .setTimeoutAfter(expires * MILLIS_PER_SECOND - now)
     NotificationManagerCompat.from(context).post(LIVE_GROUP, summary)
   }
 

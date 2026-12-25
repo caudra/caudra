@@ -38,7 +38,8 @@ private const val FIRST = "first"
 private const val SECOND = "second"
 private const val THIRD = "third"
 private const val PRIVATE_STEP = "Private task"
-private const val PUSH_SPACING_MS = 650L
+private const val PUSH_SPACING_MS = 1_000L
+private var nextPush = 0L
 
 class TrackerNotificationTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -50,7 +51,6 @@ class TrackerNotificationTest {
     private val second = liveTag(instance, NODE, SECOND)
     private val expires = System.currentTimeMillis() / 1000 + 300
     private var restoreMode: String? = null
-    private var nextPush = 0L
 
     @Before fun grantNotifications() {
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
@@ -91,6 +91,7 @@ class TrackerNotificationTest {
         assertTrue(tags[3] in waiting.grouped())
         assertDetailed(waiting.getValue(waiting.grouped().first { it != tags[3] }))
         val left = names.first { liveTag(instance, NODE, it) in waiting.pins() && it != names[4] }
+        pacePush()
         send(waiting.getValue(liveTag(instance, NODE, left)).deleteIntent)
         val four = await("one moves up") { it.size == 5 && it.pins().size == 3 && it.grouped().size == 1 }
         if (expected == true) assertTrue(four.filterKeys { it in four.pins() }.values.all { it.flags and Notification.FLAG_PROMOTED_ONGOING != 0 })
@@ -114,6 +115,14 @@ class TrackerNotificationTest {
             PushNotifications.cancel(app, other)
             store.forget(other)
         }
+    }
+
+    @Test fun aCardWhoseLastUpdateAndroidDroppedStillCounts() {
+        group()
+        store.update(instance, NODE, SECOND) { it!!.copy(rev = 3) }
+        post(FIRST, rev = 3)
+        assertEquals(setOf(first, second, LIVE_GROUP), active().keys)
+        assertEquals("2 live sessions", active().getValue(LIVE_GROUP).extras.getString(Notification.EXTRA_TITLE))
     }
 
     @Test fun previewsLimitWhatEachLiveUpdateShows() {
@@ -168,14 +177,12 @@ class TrackerNotificationTest {
     @Test fun childExpiryLeavesTheSurvivorWithoutUnfollowingEitherSession() {
         assumeTrue(Build.VERSION.SDK_INT >= 26)
         val grouped = group(shortLived = true)
-        val summary = grouped.values.single { it.isSummary }
-        assertTrue(summary.timeoutAfter > grouped.getValue(second).timeoutAfter)
         val survivor = await("expiry") { it.keys == setOf(first, LIVE_GROUP) }.getValue(first)
         assertDetailed(survivor)
         assertTrue(pending().isEmpty())
         assertTrue(store.record(instance, NODE, SECOND)!!.following)
-        LiveCards.disarm(app, instance, NODE, FIRST)
-        await("disarm") { it.isEmpty() }
+        post(FIRST, rev = 3, until = System.currentTimeMillis() / 1000 + 4)
+        await("last expiry") { it.isEmpty() }
     }
 
     @Test fun androidForwardsGroupRemovalToEachGenerationAndOldDeletesCannotUnpinANewFollow() {
