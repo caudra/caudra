@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use caudra_config::ProjectsConfig;
 use caudra_config::projects::AUTO_BIND_DEFAULT;
+use caudra_config::spaces::SpaceView;
 use caudra_files::fs::confined;
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
@@ -32,6 +33,7 @@ use caudra_storage::project_registry::{
 };
 use caudra_storage::projects::{local_project_id, project_root, state_root};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 use tracing::warn;
@@ -43,7 +45,7 @@ pub use manage::{
 pub use marker::{MARKER_PATH, write_marker};
 
 use matching::evidence;
-use resolve::Resolver;
+use resolve::{Resolver, current_match};
 
 const SUBPATH_SEPARATOR: &str = "/";
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -212,6 +214,33 @@ pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsE
     Ok(open(state)?
         .project_registry()
         .binding(&Folder::of(cwd).local_id)?)
+}
+
+/// What a session of `view`'s space may do with what follows the project of its folder. What
+/// follows a folder without a project is General's.
+pub(crate) fn access_to(project: Option<ProjectId>, view: &SpaceView) -> Option<Access> {
+    match project {
+        Some(project) => view.access(ItemKind::Project, &project.to_string()),
+        None => (view.space() == GENERAL).then_some(Access::Home),
+    }
+}
+
+/// [`access_to`] the project `cwd`'s folder is bound to, without deciding which one that is.
+/// Blocks.
+pub fn folder_access(
+    state: &StateDir,
+    cwd: &Path,
+    view: &SpaceView,
+) -> Result<Option<Access>, ProjectsError> {
+    if !view.tree().is_divided() {
+        return Ok(Some(Access::Home));
+    }
+    let folder = Folder::of(cwd);
+    let bound = kept(state).with_registry(|registry| {
+        let binding = registry.binding(&folder.local_id)?;
+        current_match(registry, &folder, binding)
+    })?;
+    Ok(access_to(bound.map(|at| at.project), view))
 }
 
 /// A folder of this machine and the project it is bound to.
@@ -395,10 +424,10 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::ProjectRecord;
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
-    use caudra_storage::spaces::{GENERAL, ItemKind};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -576,6 +605,24 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_folder_is_generals_until_a_session_binds_it() {
+        let fixture = Fixture::new();
+        let folder = fixture.repository(FIRST);
+        let other = space(&fixture.state, NAME);
+        let access = || {
+            [GENERAL, other].map(|space| {
+                let context = SpaceContext::enter(&fixture.state, None, space).unwrap();
+                folder_access(&fixture.state, &folder, &context.held()).unwrap()
+            })
+        };
+        assert_eq!(access(), [Some(Access::Home), None]);
+
+        resolve_session(&fixture.state, &ProjectsConfig::default(), &folder, other).unwrap();
+
+        assert_eq!(access(), [None, Some(Access::Home)]);
     }
 
     #[test_case(true, true ; "auto_bind_binds")]

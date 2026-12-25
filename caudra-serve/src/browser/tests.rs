@@ -1,3 +1,5 @@
+mod spaces;
+
 use std::any::Any;
 use std::env;
 use std::fs;
@@ -170,6 +172,7 @@ const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
 const DOC: &str = "d1";
 const PROJECT_ID: &str = "p1";
 const SESSION: &str = "s1";
+const OTHER_SESSION: &str = "s2";
 const OTHER_PROJECT_ID: &str = "p2";
 const WORK_PROFILE: &str = "work";
 const QA_PROFILE: &str = "qa";
@@ -1757,30 +1760,7 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
         panic!("no status for the project");
     };
     let deleted = fixture.delete_profile(WORK_PROFILE);
-    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
-    let taken = fixture.server.block_on(async {
-        let (mut socket, _) = connect_async(fixture.viewer_request_on(
-            &ticket,
-            ViewerKind::Screencast,
-            Some(&tab),
-        ))
-        .await
-        .unwrap();
-        until(&mut socket, |message| matches!(message, ServerMessage::Hello { .. })).await;
-        for message in [
-            ClientMessage::Attach {
-                id: Some(tab.clone()),
-            },
-            ClientMessage::TakeControl,
-        ] {
-            let text = serde_json::to_string(&message).unwrap();
-            socket.send(Message::Text(text.into())).await.unwrap();
-        }
-        until(&mut socket, |message| {
-            matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab && summary.owner == Owner::User))
-        })
-        .await
-    });
+    let taken = taken_by_the_user(&fixture, &tab);
     let status: BrowserStatus = serde_json::from_str(
         &fixture
             .device(Method::GET, &fixture.path("status"), None)
@@ -1828,6 +1808,34 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
             .collect::<Vec<_>>(),
         [(tab.as_str(), Owner::User)]
     );
+}
+
+/// The tabs a viewer shows once the user took control of tab `tab` in it.
+fn taken_by_the_user(fixture: &Fixture, tab: &str) -> ServerMessage {
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    fixture.server.block_on(async {
+        let (mut socket, _) = connect_async(fixture.viewer_request_on(
+            &ticket,
+            ViewerKind::Screencast,
+            Some(tab),
+        ))
+        .await
+        .unwrap();
+        until(&mut socket, |message| matches!(message, ServerMessage::Hello { .. })).await;
+        for message in [
+            ClientMessage::Attach {
+                id: Some(tab.to_owned()),
+            },
+            ClientMessage::TakeControl,
+        ] {
+            let text = serde_json::to_string(&message).unwrap();
+            socket.send(Message::Text(text.into())).await.unwrap();
+        }
+        until(&mut socket, |message| {
+            matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab && summary.owner == Owner::User))
+        })
+        .await
+    })
 }
 
 #[test]

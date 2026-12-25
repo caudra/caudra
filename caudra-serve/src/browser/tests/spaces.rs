@@ -1,0 +1,255 @@
+//! What the agents of a space reach of this machine's browsers.
+
+use caudra_agent::projects;
+use caudra_browser::hold::HandBack;
+use caudra_storage::project_identity::ProjectId;
+use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+use test_case::test_case;
+
+use super::*;
+use crate::browser::asker::READ_SHARE;
+
+const SPACE: &str = "Release";
+const PROJECT: &str = "app";
+const ACTOR: &str = "test";
+const DOWNLOADS_A_FILE: &str = "Object.assign(document.createElement('a'), \
+    { href: 'data:text/plain,notes', download: 'notes.txt' }).click()";
+
+/// A server whose project belongs to a new space, and whose profile [`WORK_PROFILE`], which the
+/// project uses, belongs to General.
+struct Rig {
+    fixture: Fixture,
+    space: SpaceId,
+    project: ProjectId,
+}
+
+impl Rig {
+    fn over(fixture: Fixture) -> Self {
+        let state = &fixture.server.state_dir;
+        let database = SessionDatabase::open_state(state).unwrap();
+        let space = NewSpace {
+            name: SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let registry = database.project_registry();
+        let project = registry.create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false);
+        let project = project.unwrap().id;
+        registry.place(project, space).unwrap();
+        projects::bind(state, fixture.project.path(), project, DecidedBy::Operator).unwrap();
+        fixture.create_profile(WORK_PROFILE);
+        let assigned = fixture.assign_profile(&fixture.id, Some(WORK_PROFILE));
+        assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.body);
+        Self {
+            fixture,
+            space,
+            project,
+        }
+    }
+
+    /// Gives `space` access to `item`, or takes it back.
+    fn share(&self, kind: ItemKind, item: &str, space: SpaceId, access: Option<Access>) {
+        let database = SessionDatabase::open_state(&self.fixture.server.state_dir).unwrap();
+        let spaces = database.spaces();
+        spaces.share(kind, item, space, access, ACTOR).unwrap();
+    }
+
+    fn share_profile(&self, access: Option<Access>) {
+        self.share(ItemKind::BrowserProfile, WORK_PROFILE, self.space, access);
+    }
+
+    /// What an agent of `space` gets for `request` in the project.
+    fn asked_from(&self, space: SpaceId, request: Value) -> AgentReply {
+        self.fixture.agent(&AgentCall {
+            space: CallerSpace {
+                space,
+                websites: Vec::new(),
+            },
+            ..self.fixture.call(agent_request(request))
+        })
+    }
+
+    fn asked(&self, request: Value) -> AgentReply {
+        self.asked_from(self.space, request)
+    }
+
+    fn answered(&self, request: Value) -> Value {
+        match self.asked(request) {
+            AgentReply::Ok(answer) => answer,
+            refused => panic!("{refused:?}"),
+        }
+    }
+
+    fn status(&self) -> Value {
+        self.answered(json!({ "action": "status" }))
+    }
+}
+
+#[test]
+fn hidden_profile_equals_missing() {
+    let rig = Rig::over(Fixture::refusing_to_start());
+    let open_in = |name| rig.asked(json!({ "action": "open", "url": PAGE, "profile": name }));
+    let own = profile::auto_name(&rig.fixture.id);
+
+    let status = rig.status();
+    assert_eq!(status["profile"], own);
+    assert_eq!(status["profiles"], json!([]));
+    for name in [WORK_PROFILE, QA_PROFILE] {
+        assert_eq!(open_in(name), AgentReply::Error(NO_SUCH_PROFILE.to_owned()));
+    }
+
+    rig.share_profile(Some(Access::Use));
+
+    let status = rig.status();
+    assert_eq!(status["profile"], WORK_PROFILE);
+    assert_eq!(status["profiles"], json!([WORK_PROFILE]));
+    assert_eq!(
+        open_in(WORK_PROFILE),
+        AgentReply::Error(ROOT_REFUSAL.to_owned())
+    );
+}
+
+#[test]
+fn a_hidden_project_equals_none() {
+    let rig = Rig::over(Fixture::refusing_to_start());
+    let status = || rig.asked_from(GENERAL, json!({ "action": "status" }));
+
+    assert_eq!(status(), AgentReply::Error(NOT_A_PROJECT.to_owned()));
+
+    let project = rig.project.to_string();
+    rig.share(ItemKind::Project, &project, GENERAL, Some(Access::Read));
+
+    assert!(matches!(status(), AgentReply::Ok(_)));
+}
+
+#[test_case(ItemKind::Project ; "a_projects")]
+#[test_case(ItemKind::BrowserProfile ; "a_profiles")]
+fn read_share_cannot_mutate(shared: ItemKind) {
+    let rig = Rig::over(Fixture::refusing_to_start());
+    let (item, reader) = match shared {
+        ItemKind::Project => (rig.project.to_string(), GENERAL),
+        _ => (WORK_PROFILE.to_owned(), rig.space),
+    };
+    rig.share(shared, &item, reader, Some(Access::Read));
+    let refused =
+        |request| rig.asked_from(reader, request) == AgentReply::Error(READ_SHARE.to_owned());
+
+    for request in [
+        json!({ "action": "open", "url": PAGE }),
+        json!({ "action": "navigate", "url": PAGE }),
+        json!({ "action": "evaluate", "expression": BUSY_SCRIPT }),
+        json!({ "action": "handoff", "reason": APPROVAL_REASON }),
+    ] {
+        assert!(refused(request.clone()), "{request}");
+    }
+    for request in [
+        json!({ "action": "status" }),
+        json!({ "action": "observe" }),
+        json!({ "action": "console" }),
+    ] {
+        assert!(!refused(request.clone()), "{request}");
+    }
+}
+
+#[test]
+fn unshare_revokes_all_browser_lookups() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let rig = Rig::over(fixture);
+    rig.share_profile(Some(Access::Use));
+    let open = || rig.asked(json!({ "action": "open", "url": PAGE }));
+    let AgentReply::Ok(opened) = open() else {
+        panic!("the agent could not open a page in the shared profile");
+    };
+    let tab = opened["tab"].as_str().unwrap();
+    let evaluated = json!({ "action": "evaluate", "tab": tab, "expression": DOWNLOADS_A_FILE });
+    rig.answered(evaluated);
+    let mut download = Value::Null;
+    eventually_true(|| {
+        download = rig.status()["downloads"][0].clone();
+        download["state"] == json!(DownloadState::Completed)
+    });
+    let written = rig.answered(json!({ "action": "har", "tab": tab }));
+    let capture = written["capture"].as_str().unwrap();
+    taken_by_the_user(&rig.fixture, tab);
+    let AgentReply::Held(held) = open() else {
+        panic!("the user's hold did not keep the agent from another tab");
+    };
+
+    rig.share_profile(None);
+
+    let left = rig.status();
+    for list in ["tabs", "captures", "downloads", "profiles"] {
+        assert_eq!(left[list], json!([]), "{list}");
+    }
+    assert_eq!(
+        (&left["running"], &left["active"]),
+        (&json!(false), &Value::Null)
+    );
+    let guid = &download["guid"];
+    for (request, missing) in [
+        (
+            json!({ "action": "observe", "tab": tab }),
+            BrowserError::NoTab(tab.to_owned()).to_string(),
+        ),
+        (
+            json!({ "action": "capture_status", "capture": capture }),
+            format!("{NO_CAPTURE}: {capture}"),
+        ),
+        (
+            json!({ "action": "download", "guid": guid }),
+            format!("{NO_DOWNLOAD}: {}", guid.as_str().unwrap()),
+        ),
+    ] {
+        assert_eq!(rig.asked(request), AgentReply::Error(missing));
+    }
+    let awaited = json!({ "action": "await_hand_back", "tab": tab, "hold": held.hold });
+    assert_eq!(rig.answered(awaited), json!(HandBack::closed(tab)));
+    assert!(matches!(open(), AgentReply::Ok(_)));
+}
+
+/// Another session's capture in a browser two spaces share names no session.
+#[test]
+fn a_shared_browser_names_no_session_of_another_space() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let rig = Rig::over(fixture);
+    let project = rig.project.to_string();
+    rig.share_profile(Some(Access::Use));
+    rig.share(ItemKind::Project, &project, GENERAL, Some(Access::Read));
+    let opened = rig.answered(json!({ "action": "open", "url": PAGE }));
+    let written = rig.answered(json!({ "action": "har", "tab": opened["tab"] }));
+    let capture = &written["capture"];
+    let sessions = |space, session: &str| {
+        let ask = |request| {
+            let call = AgentCall {
+                session: Some(session.to_owned()),
+                space: CallerSpace {
+                    space,
+                    websites: Vec::new(),
+                },
+                ..rig.fixture.call(agent_request(request))
+            };
+            match rig.fixture.agent(&call) {
+                AgentReply::Ok(answer) => answer,
+                refused => panic!("{refused:?}"),
+            }
+        };
+        let status = ask(json!({ "action": "status" }));
+        let one = ask(json!({ "action": "capture_status", "capture": capture }));
+        [
+            status["captures"][0]["session"].clone(),
+            one["session"].clone(),
+        ]
+    };
+
+    assert_eq!(sessions(rig.space, SESSION), [SESSION, SESSION]);
+    assert_eq!(sessions(GENERAL, OTHER_SESSION), [Value::Null, Value::Null]);
+}

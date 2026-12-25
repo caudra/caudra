@@ -20,7 +20,7 @@ use caudra_storage::memory_collections::{
 };
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{BindingState, DecidedBy};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind};
+use caudra_storage::spaces::{Access, ItemKind};
 use tracing::warn;
 
 use super::store::{MemoryError, MemoryStore};
@@ -65,18 +65,15 @@ impl ProjectResolver for RecordedProjects<'_> {
     }
 }
 
-/// What a session at `cwd` may do with the notes and the board of its folder.
-/// They follow the project the folder is bound to, and those of a folder
-/// without one are General's.
+/// What a session at `cwd` may do with the notes and the board of its folder,
+/// which follow the project the folder is bound to.
 pub(crate) fn local_access(
     resolver: &dyn ProjectResolver,
     cwd: &Path,
     view: &SpaceView,
 ) -> Option<Access> {
-    match resolver.project_for(cwd, view.space()) {
-        Some(at) => view.access(ItemKind::Project, &at.project.to_string()),
-        None => (view.space() == GENERAL).then_some(Access::Home),
-    }
+    let at = resolver.project_for(cwd, view.space());
+    projects::access_to(at.map(|at| at.project), view)
 }
 
 /// The shared collections a session at `cwd` sees, in [`select`]'s order.
@@ -197,6 +194,7 @@ mod tests {
     use caudra_storage::memory_collections::CollectionDraft;
     use caudra_storage::memory_journal::MemoryJournal;
     use caudra_storage::project_identity::{NoProject, ProjectId, Target};
+    use caudra_storage::spaces::GENERAL;
     use tempfile::tempdir;
     use test_case::test_case;
 

@@ -1785,6 +1785,7 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::spaces::GENERAL;
 
     use super::testing::{installed, installed_answering};
     use super::*;
@@ -1792,7 +1793,8 @@ mod tests {
     use crate::code::hosted::HostedCall;
     use crate::code::module::HostModule;
     use crate::code::tool_module::ToolModule;
-    use crate::tools::test_support::stub_ctx;
+    use crate::spaces::tests::space;
+    use crate::tools::test_support::{stub_ctx, stub_ctx_in};
     use crate::{AgentMode, StoredSession};
 
     const NO_SERVER: &str = "no server runs";
@@ -2818,6 +2820,33 @@ mod tests {
             (fs::read(marks).unwrap(), fs::read(crop).unwrap()),
             (PNG_BYTES.to_vec(), JPEG_BYTES.to_vec())
         );
+    }
+
+    #[test]
+    fn scratch_and_media_are_space_private() {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().join("state"));
+        let [ours, theirs] = [PROFILE, TAB_NAME].map(|name| space(&state, name));
+        let marks = json!({ MIME_FIELD: "image/png", DATA_FIELD: STANDARD.encode(PNG_BYTES) });
+        let observed = AgentReply::Ok(json!({ "tab": TAB, MARKS_FIELD: marks }));
+        let (_fake, _turn) = installed(None, observed);
+        let ctx_in = |space| {
+            let mut ctx = stub_ctx_in(temp.path(), Vec::new());
+            ctx.space = SpaceContext::enter(&state, None, space).unwrap();
+            ctx.permissions.enter(&ctx.space);
+            ctx
+        };
+        let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
+        let mut ctx = ctx_in(ours);
+        ctx.hosted = Some(hosted.clone());
+        let observe = json!({"action": "observe", "marks": true});
+
+        smol::block_on(BrowserTool.parse(&observe).unwrap().execute(&ctx));
+
+        let saved = hosted.take().unwrap();
+        let marks = saved[MARKS_FIELD][PATH_FIELD].as_str().unwrap();
+        let opens = |space| smol::block_on(ctx_in(space).check_open(marks)).is_ok();
+        assert_eq!([ours, theirs, GENERAL].map(opens), [true, false, false]);
     }
 
     /// A one-page PDF that shows `words`.
