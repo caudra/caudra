@@ -239,10 +239,13 @@ impl HostModule for BoardModule {
         let space = ctx.space.clone();
         Prepared::Later(Box::pin(async move {
             let read_only = operation.read_only();
-            let registry = state.clone();
+            let (registry, folder) = (state.clone(), cwd.clone());
             let repository = smol::unblock(move || {
-                check_access(&space, &registry, &cwd, read_only)?;
-                repository_key(&cwd).map_err(|error| runtime(format!("{NO_REPOSITORY}: {error}")))
+                if !read_only {
+                    check_access(&space, &registry, &folder, read_only)?;
+                }
+                repository_key(&folder)
+                    .map_err(|error| runtime(format!("{NO_REPOSITORY}: {error}")))
             })
             .await?;
             let permission = if read_only {
@@ -262,9 +265,10 @@ impl HostModule for BoardModule {
                 row,
                 permission,
                 read_only,
-                run: Box::new(move |_| {
+                run: Box::new(move |ctx| {
                     Box::pin(async move {
                         let value = smol::unblock(move || {
+                            check_access(&ctx.space, &state, &cwd, read_only)?;
                             let database = SessionDatabase::open_state(&state).map_err(runtime)?;
                             database
                                 .local_session_cwd(session)
@@ -273,7 +277,13 @@ impl HostModule for BoardModule {
                             operation.execute(&database, &state, &repository, session)
                         })
                         .await
-                        .map_err(|error| CallFailure::new(ToolFailure::Other, error.message))?;
+                        .map_err(|error| {
+                            let failure = match error.kind {
+                                ScriptErrorKind::Permission => ToolFailure::Denied,
+                                _ => ToolFailure::Other,
+                            };
+                            CallFailure::new(failure, error.message)
+                        })?;
                         Ok((
                             McpOutput {
                                 blocks: vec![McpBlock::Text { text: summary }],
@@ -290,7 +300,8 @@ impl HostModule for BoardModule {
 }
 
 /// Refuses what the agents of `space` may not do with the board of the folder
-/// `cwd`, which follows the folder's project.
+/// `cwd`, which follows the folder's project. A change is checked before the
+/// user is asked about it, and every call once it runs.
 fn check_access(
     space: &SpaceContext,
     state: &StateDir,
@@ -692,14 +703,14 @@ mod tests {
         AgentMode,
         code::{
             gateway::Gateway,
-            module::HostModule,
+            module::{HostModule, Prepared},
             names::BOARD_MODULE,
             runner::{ScriptCall, ScriptErrorKind, ScriptHost, ScriptReply},
         },
         history::tests::seed,
         permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode},
         spaces::tests::Fixture as SpaceFixture,
-        tools::{ToolContext, test_support::stub_ctx_with_permissions},
+        tools::{ToolContext, ToolFailure, test_support::stub_ctx_with_permissions},
     };
 
     const TITLE: &str = "Fix login";
@@ -787,14 +798,21 @@ mod tests {
     /// The replies to a read and a write from a space that has `access` to the
     /// folder's project, which belongs to another one.
     fn from_another_space(access: Option<Access>) -> [ScriptReply; 2] {
+        let (spaces, ctx) = sharing(access);
+        let gateway = gateway(ctx, spaces.state.clone());
+        let card = vec![json!({"title": TITLE})];
+        [(LIST, vec![]), (CREATE, card)].map(|(method, args)| invoke(&gateway, method, args))
+    }
+
+    /// A folder whose project belongs to one space, and a session that works
+    /// there in another space, which has `access` to the project.
+    fn sharing(access: Option<Access>) -> (SpaceFixture, ToolContext) {
         let spaces = SpaceFixture::new(DecidedBy::Operator);
         spaces.share(ItemKind::Project, &spaces.project.to_string(), access);
         let state = spaces.state.path();
         let mut ctx = session_ctx(state, &spaces.cwd, &AgentMode::Build, PermissionMode::Yolo);
         ctx.space = spaces.context(spaces.other);
-        let gateway = gateway(ctx, spaces.state.clone());
-        let card = vec![json!({"title": TITLE})];
-        [(LIST, vec![]), (CREATE, card)].map(|(method, args)| invoke(&gateway, method, args))
+        (spaces, ctx)
     }
 
     fn call(method: &str, args: Vec<Value>) -> ScriptCall {
@@ -910,6 +928,25 @@ mod tests {
         for reply in from_another_space(None) {
             assert_eq!(reply.unwrap_err().message, NO_ACCESS);
         }
+    }
+
+    #[test]
+    fn a_share_withdrawn_before_a_change_runs_stops_it() {
+        let (spaces, ctx) = sharing(Some(Access::Use));
+        let module = BoardModule {
+            state: Some(spaces.state.clone()),
+        };
+        let create = call(CREATE, vec![json!({"title": TITLE})]);
+        let Prepared::Later(preparing) = module.prepare(&ctx, create) else {
+            panic!("the board prepares off the executor");
+        };
+        let plan = smol::block_on(preparing).unwrap();
+        spaces.share(ItemKind::Project, &spaces.project.to_string(), None);
+
+        let refused = smol::block_on((plan.run)(ctx)).err().unwrap();
+
+        assert_eq!(refused.failure, ToolFailure::Denied);
+        assert_eq!(refused.error, NO_ACCESS);
     }
 
     #[test_case((); "stale_revision_is_actionable")]
