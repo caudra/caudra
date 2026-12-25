@@ -413,20 +413,20 @@ impl Computers {
         let state = &computer.lifecycle;
         let id = computer.record.id;
         let saved = self.stored_firewall(id).await?;
+        let policy = saved
+            .as_ref()
+            .and_then(|row| Policy::parse(row.effective_policy()).ok());
         let mut view = json!({
             "id":id, "name":computer.record.name, "boot":state.boot,
             "revision":saved.as_ref().map_or(0, |row| row.revision),
             "profile":saved.as_ref().and_then(|row| row.profile),
-            "policy":null, "status":"unknown",
+            "policy":policy, "status":"unknown",
         });
         if disabled(computer) {
             view["status"] = json!("disabled");
         } else if state.pending.is_some() {
             view["status"] = json!("busy");
         } else if let Some(saved) = saved {
-            if let Ok(policy) = Policy::parse(saved.effective_policy()) {
-                view["policy"] = json!(policy);
-            }
             match self.check_enforcement(computer, &saved).await {
                 Ok(()) if computer.state.is_some_and(|s| s.is_up()) => {
                     view["status"] = json!("live")

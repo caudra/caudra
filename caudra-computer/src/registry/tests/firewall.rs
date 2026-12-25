@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
-use caudra_storage::computers::{ComputerStore, FirewallSource, LifecycleError};
+use caudra_storage::computers::{ComputerStore, FirewallSource, Intent, LifecycleError};
 use caudra_storage::id::HubFirewallProfileId;
 use futures_util::stream;
 use serde_json::{Value, from_value};
@@ -22,6 +22,7 @@ use crate::registry::{
 const PROFILE: &str = "packages";
 const LIVE: &str = "live";
 const UNKNOWN: &str = "unknown";
+const BUSY: &str = "busy";
 const INITIAL: u64 = 1;
 const HUB: &str = "node_hub";
 const TENURE: &str = "tenure";
@@ -78,22 +79,53 @@ fn image_create_installs_a_snapshot_before_boot_and_never_enables_a_disabled_dev
     });
 }
 
+fn denying(policy: Policy) -> Policy {
+    Policy {
+        denied_hosts: vec![DENIED.to_owned()],
+        ..policy
+    }
+}
+
+/// Creates running computer [`NAME`], which reaches the internet but [`DENIED`].
+async fn denied(computers: &Computers) -> Computer {
+    let create = CreateRequest {
+        network: Some(ComputerNetwork::Public),
+        firewall: Some(denying(Policy::internet())),
+        created_by: SESSION.to_owned(),
+        ..request(NAME, IMAGE)
+    };
+    computers.create(create).await.unwrap()
+}
+
+/// An editor opened meanwhile starts from the rules of the computer, not from a guess.
+#[test]
+fn a_busy_computer_still_tells_its_rules() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let computer = denied(&computers).await;
+        computers
+            .begin_operation(&computer.lifecycle, Intent::Stop, None)
+            .await
+            .unwrap();
+
+        let stopping = computers.get(NAME).await.unwrap();
+        let view = computers.network_view(&stopping).await.unwrap();
+
+        assert_eq!(view["status"], BUSY);
+        assert_eq!(
+            from_value::<Policy>(view["policy"].clone()).unwrap(),
+            denying(Policy::internet())
+        );
+    });
+}
+
 #[test]
 fn restart_preserves_denies() {
     let fixture = Fixture::new();
     block_on(async {
-        let denying = |mode| Policy {
-            denied_hosts: vec![DENIED.to_owned()],
-            ..mode
-        };
-        let create = CreateRequest {
-            network: Some(ComputerNetwork::Public),
-            firewall: Some(denying(Policy::internet())),
-            created_by: SESSION.to_owned(),
-            ..request(NAME, IMAGE)
-        };
         let computers = fixture.open().await;
-        computers.create(create).await.unwrap();
+        denied(&computers).await;
         computers.stop(NAME, None).await.unwrap();
 
         let reopened = fixture.open().await;
