@@ -41,6 +41,7 @@ import { Button, buttonVariants } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
 import { InlineVisual, MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
+import { isBySpace } from "@/spaces/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
 import { OPEN_IN_TASKS, TaskLink } from "#web/orchestration/task-link"
 import { CommissionCard } from "#web/watch/commission-card"
@@ -52,6 +53,7 @@ export const BACKGROUND_TASK = "Background task"
 export const COMPACTED = "Context compacted"
 const COMPACTING = "Compacting context…"
 const SignInAction = lazy(() => import("#web/chat/sign-in-action"))
+const RefusalCard = lazy(() => import("#web/spaces/refusal-card"))
 export const EVENT_DETAILS = "Additional event details"
 export const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 export const SECRET_ASK = "Secret"
@@ -175,7 +177,7 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
   const { sessionId, childConversation, sideThread } = useContext(ServicesContext)
   if (item.observation) return <ObservationRow item={item} />
   const Icon = item.ended === "stopped" ? SquareIcon : NOTICE_ICONS[item.ended ?? item.tone ?? "info"]
-  return (
+  const notice = (
     <p className="chat-notice" data-testid="notice" data-ended={item.ended} data-tone={item.tone}>
       <Icon aria-hidden />
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
@@ -184,6 +186,13 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
       )}
       <DecisionChips decisions={item.decisions} />
     </p>
+  )
+  if (item.limitRefused === undefined || !isBySpace(item.limitRefused)) return notice
+  return (
+    <Suspense fallback={notice}>
+      <RefusalCard refusal={item.limitRefused} text={item.text} ended />
+      <DecisionChips decisions={item.decisions} />
+    </Suspense>
   )
 }
 

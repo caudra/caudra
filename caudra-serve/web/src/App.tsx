@@ -18,6 +18,7 @@ import { askingStart } from "@/chat/machine/selectors"
 import { useApp } from "@/store"
 
 const ProjectQuestion = lazy(() => import("#web/composer/project-question"))
+const AllowRefused = lazy(() => import("#web/spaces/refusal-card").then((module) => ({ default: module.AllowRefused })))
 const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }
 
 /** The workspace, which stays mounted behind a fleet page so its tabs, editors and terminals come back as they were.
@@ -44,6 +45,12 @@ export function ProjectQuestionHost() {
   return request === undefined ? null : <Suspense fallback={null}><ProjectQuestion key={request} request={request} /></Suspense>
 }
 
+/** Asks before a card in a chat allows what a space blocked. */
+export function AllowRefusedHost() {
+  const asked = useApp((state) => state.allowing !== null)
+  return asked ? <Suspense fallback={null}><AllowRefused /></Suspense> : null
+}
+
 export function App() {
   useVisualViewport()
   useKeyboardDismissal()
@@ -58,6 +65,7 @@ export function App() {
           <Pages />
           <SessionPickerHost />
           <ProjectQuestionHost />
+          <AllowRefusedHost />
         </Shortcuts>
       </SidebarProvider>
       <Toaster

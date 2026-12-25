@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act, type ReactNode } from "react"
 
+import { TimelineItem } from "#web/chat/timeline-row"
 import { AppSidebar } from "#web/components/app-sidebar"
 import { ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
@@ -10,6 +11,9 @@ import SessionStarter from "#web/sessions/session-starter"
 import { SettingsPage } from "#web/settings/settings-page"
 import { flush, mount, pickFromMenu, testId, testIds, unmount } from "#web/test/spaces"
 import { HOME_TAB } from "@/center/model"
+import { emptySession, reduce } from "@/chat/reducer"
+import { deriveRows } from "@/chat/timeline"
+import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
 import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
@@ -77,6 +81,14 @@ const listed = (space?: SpaceId): Partial<ReturnType<AppStore["getState"]>> => (
   recentFiles: [{ node: SELF_NODE, worktree: "app", path: "docs/plan.md", at: 1 }],
 })
 
+/** A chat whose call and turn both failed. */
+const FAILED = reduce(emptySession(DONE, APP), [
+  { type: "prompt-sent", promptId: "p1", text: "Fix the build" },
+  { type: "turn-started", promptId: "p1" },
+  { type: "update", update: { sessionUpdate: "tool_call", toolCallId: "c1", title: "cargo build", status: "failed", _meta: { caudra: { toolName: "shell", output: { Plain: { text: "no such file" } } } } } },
+  { type: "turn-ended", promptId: "p1", stopReason: null, error: "The provider closed the stream" },
+])
+const CHAT = <TranscriptContext value={fixedTranscript(FAILED)}>{deriveRows(null, FAILED).rows.map((row) => <TimelineItem key={row.key} row={row} />)}</TranscriptContext>
 const SIDEBAR = <SidebarProvider open><ShellContext.Provider value={{} as Shell}><AppSidebar collapsible="none" /></ShellContext.Provider></SidebarProvider>
 const press = (id: string) => act(async () => testId(id)!.click())
 
@@ -103,6 +115,7 @@ test.each<[string, ReactNode, string, (() => Promise<unknown>)?]>([
   ["The starter of a chat", <SessionStarter placement={{ group: "main" }} complete={() => undefined} />, "place-chip"],
   ["The environment", <NodeEnvPage node={SELF_NODE} />, "env-secret-scope"],
   ["The settings", <SettingsPage node={SELF_NODE} section="ui" instances={[]} />, "node-settings"],
+  ["A chat", CHAT, "notice"],
 ])("%s has the same HTML while General is the only space as while there are none", async (_, screen, shows, prepare) => {
   const store = await open(screen)
   await prepare?.()

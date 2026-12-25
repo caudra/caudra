@@ -3,7 +3,7 @@ import type { StoreApi } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
 import { OPTION_UNAVAILABLE, STALE_GOAL_REVISION, type OptionOutcome } from "@/acp/controls"
-import { peerCommission, signInRefusal } from "@/acp/meta"
+import { limitRefusal, peerCommission, signInRefusal } from "@/acp/meta"
 import { projectQuestion } from "@/acp/project-question"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
@@ -109,8 +109,9 @@ export function failure(error: unknown): Failure {
   const kind = kindOf(error.data)
   const details = reason(error.data)
   const signInRefused = signInRefusal(error)
+  const limitRefused = limitRefusal(error)
   const confirmProject = projectQuestion(error.data)
-  return { message: message(error), code: error.code, ...(signInRefused && { signInRefused }), ...(confirmProject && { confirmProject }), ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
+  return { message: message(error), code: error.code, ...(signInRefused && { signInRefused }), ...(limitRefused && { limitRefused }), ...(confirmProject && { confirmProject }), ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
 }
 
 /** A one-time ticket that opens one ACP socket. */

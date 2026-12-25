@@ -19,6 +19,7 @@ import type { NodeId } from "@/lib/node"
 import type { SessionPage } from "@/sessions/meta"
 import type { SocketTarget } from "@/nodes/routing"
 import type { SpaceId } from "@/spaces/api"
+import type { Refusal } from "@/spaces/refusal"
 import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 
 /** What went wrong, as plain data: the message names the server's reason,
@@ -31,6 +32,7 @@ export interface Failure {
   /** The server's reason alone, without the message around it. */
   details?: string
   signInRefused?: SignInRefusal
+  limitRefused?: Refusal
   /** What the server asks before it starts the session. */
   confirmProject?: ProjectQuestion
   signedOut?: boolean
@@ -126,7 +128,7 @@ export type Inbound = Over &
     | { type: "QuestionResolved"; resolved: QuestionResolved }
     | { type: "PermissionResolved"; resolved: Omit<QuestionResolved, "status"> }
     | { type: "TurnStarted"; sessionId: string; promptId: string | null }
-    | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null; signInRefused?: SignInRefusal }
+    | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null; signInRefused?: SignInRefusal; limitRefused?: Refusal }
     | { type: "RunSeen"; sessionId: string; runId: number }
     | { type: "RevertPending"; sessionId: string; pending: boolean }
     | { type: "GoalStateChanged"; sessionId: string; state: GoalState }

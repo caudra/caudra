@@ -402,18 +402,22 @@ test.each([
   expect(final.chatError).toBeNull()
 })
 
-const SIGN_IN_REFUSED = { account: { provider: "anthropic", name: "work", renewable: true } }
-
-test.each<[string, ChatStep]>([
-  ["the tab that sent the prompt", message({ type: "PromptFailed", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, error: { message: REFUSED, signInRefused: SIGN_IN_REFUSED } })],
-  ["every other tab", message({ type: "TurnEnded", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", stopReason: null, error: REFUSED, signInRefused: SIGN_IN_REFUSED })],
-])("a turn a provider refused the sign-in of names the account on its error in %s", (_name, ended) => {
-  chatStory(
-    given(),
-    ...selfReady(),
-    message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1" }),
-    ended,
-    effects.ignore("ScheduleFlush", "EndRun"),
-    model((current) => expect(itemsOf(current.sessions[SESSION]!).at(-1)).toMatchObject({ type: "notice", text: REFUSED, ended: "error", signInRefused: SIGN_IN_REFUSED }))
-  )
+test.each([
+  ["whose sign-in a provider refused names the account", { signInRefused: { account: { provider: "anthropic", name: "work", renewable: true } } }],
+  ["that a limit refused names the limit", { limitRefused: { refusal: "paused", by: { space: { id: "spc_release", name: "Release" } } } }],
+] as const)("a turn %s on its error, in the tab that sent the prompt and in every other", (_name, refused) => {
+  const ends = [
+    message({ type: "PromptFailed", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, error: { message: REFUSED, ...refused } }),
+    message({ type: "TurnEnded", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", stopReason: null, error: REFUSED, ...refused }),
+  ]
+  for (const ended of ends) {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1" }),
+      ended,
+      effects.ignore("ScheduleFlush", "EndRun"),
+      model((current) => expect(itemsOf(current.sessions[SESSION]!).at(-1)).toMatchObject({ type: "notice", text: REFUSED, ended: "error", ...refused }))
+    )
+  }
 })

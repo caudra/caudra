@@ -2,7 +2,7 @@ import { PERMISSIONS_OPTION } from "@/acp/wire"
 import type { LinkedNode } from "@/nodes/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
 import { ALL_SPACES, GENERAL, MODES, type Access, type Allowance, type ItemKind, type ItemRef, type ItemSet, type Limits, type Mode, type SetPart, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import type { BlockedCall, Budget, Refusal } from "@/spaces/refusal"
+import type { BlockedCall, Budget, LevelOwner, Refusal } from "@/spaces/refusal"
 import type { AppState } from "@/store"
 
 /** The tool that runs commands on this machine. */
@@ -88,6 +88,33 @@ export function modeCap({ default_mode }: SpaceView, machine: LinkedNode): Mode 
   if (default_mode === null) return null
   const below = MODES.slice(0, MODES.indexOf(default_mode))
   return below.find((mode) => machine.instances.some(({ policy }) => policy.max_permission_mode === mode)) ?? null
+}
+
+const REFUSED_PARTS = {
+  tool: "tools", website: "websites", provider_account: "provider_accounts", profile: "profiles", skill: "skills", mcp_server: "mcp_servers", connection: "connections", repository: "repositories",
+} as const
+const REFUSED_MODELS = { chat: "models.chat", decision: "models.decisions", embedding: "models.embeddings", image: "models.images" } as const
+
+/** A refusal by the limits of a space, and not by those of a task or an agent. */
+export type SpaceRefusal = Extract<Refusal, { by: LevelOwner }> & { by: Extract<LevelOwner, { space: unknown }> }
+
+export const isBySpace = (refusal: Refusal): refusal is SpaceRefusal => "by" in refusal && "space" in refusal.by
+
+/** Where the space that refused has the limit to change, nowhere in particular for a pause. Null when `allowanceOf` says
+ * what to allow instead. */
+export function limitToOpen(refusal: SpaceRefusal): { edit?: Part } | null {
+  switch (refusal.refusal) {
+    case "unnamed":
+      return { edit: typeof refusal.part === "string" ? REFUSED_PARTS[refusal.part] : REFUSED_MODELS[refusal.part.model] }
+    case "spent":
+    case "unpriced":
+      return { edit: "budget" }
+    case "paused":
+      return {}
+    case "blocked":
+    case "blocked_call":
+      return null
+  }
 }
 
 /** What allows again what `refusal` blocked, and the space that blocked it, as the tree has it now. Null for any other

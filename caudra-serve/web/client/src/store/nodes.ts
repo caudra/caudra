@@ -103,6 +103,14 @@ export function projectNode(state: Pick<NodesState, "nodeListing">, node: NodeId
   return isLocalNode(state, node) ? SELF_NODE : node
 }
 
+/** Whether the spaces of this server hold on `node`. A machine that does not apply them now may have spaces of its own,
+ * whose General has the same id as the server's. */
+export function followsSpaces(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
+  if (projectNode(state, node) === SELF_NODE) return true
+  const machine = listedNode(state, node)
+  return machine !== undefined && machine.online && machine.spaces?.blocked === null
+}
+
 /** The paired machines whose projects the page lists: those linked now. */
 export function linkedMachines(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return remoteMachines(state).filter((node) => node.online)
