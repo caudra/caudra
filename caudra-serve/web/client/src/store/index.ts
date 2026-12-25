@@ -58,6 +58,7 @@ import { createSeenSlice, heardWaiting, lookedSessions, type SeenState } from "@
 import { createSessionHostsSlice, type SessionHostsState } from "@/store/session-hosts"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
+import { createSpacesSlice, type SpacesState } from "@/store/spaces"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
 import { createWatchSlice, type WatchState } from "@/store/watch"
@@ -95,6 +96,7 @@ export * from "@/store/send-targets"
 export * from "@/store/session-hosts"
 export * from "@/store/sessions"
 export * from "@/store/shell"
+export * from "@/store/spaces"
 export * from "@/store/status"
 export * from "@/store/terminals"
 export * from "@/store/watch"
@@ -131,6 +133,7 @@ export type AppState = ShellState &
   ReviewState &
   SendTargetsState &
   SeenState &
+  SpacesState &
   StatusState &
   TerminalsState &
   DevicesState &
@@ -232,6 +235,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createReviewSlice(...slice),
     ...createSendTargetsSlice(deps.storage)(...slice),
     ...createSeenSlice(deps.fetch, deps.storage)(...slice),
+    ...createSpacesSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage, deps.beforeSignOut)(...slice),
@@ -282,7 +286,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
       state.incognito.discardAll()
       state.stopEvents()
       state.clearInboxSummary()
-      store.setState({ appsListing: null, appsError: null, chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, sessionHostsError: null, inboxError: null, search: null })
+      store.setState({ appsListing: null, appsError: null, chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, sessionHostsError: null, spacesError: null, spaceItemsError: null, inboxError: null, search: null })
     }
   })
   return store

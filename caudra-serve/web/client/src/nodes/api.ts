@@ -41,6 +41,10 @@ export const instanceSchema = z.object({
   route: routeSchema.optional().catch(undefined),
 })
 
+/** How far a linked machine follows the hub's spaces: the revision it applied, and why it opens no sessions while it
+ * does not. Null while the hub uses no spaces. */
+export const nodeSpacesSchema = z.object({ confirmed: z.number().nullable(), blocked: z.string().nullable() }).nullable()
+
 export const nodeSchema = z.object({
   id: nodeIdSchema,
   label: z.string(),
@@ -57,6 +61,7 @@ export const nodeSchema = z.object({
   no_manage: z.boolean().optional(),
   /** A process of the node last tried to link speaking another link wire version, so one side needs an update. */
   incompatible: z.boolean().optional(),
+  spaces: nodeSpacesSchema.optional(),
   created_at: millis.nullable(),
   last_seen: millis.nullable(),
   revoked_at: millis.nullable(),

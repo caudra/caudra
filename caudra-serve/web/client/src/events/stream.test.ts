@@ -17,6 +17,7 @@ import {
   RENEW_EVENT,
   SESSIONS_EVENT,
   SNAPSHOT_EVENT,
+  SPACES_EVENT,
   STATUS_EVENT,
   TERMINALS_EVENT,
   type SessionStatus,
@@ -58,6 +59,7 @@ test.each([
   [DEVICES_EVENT, { clock: 4 }, { kind: DEVICES_EVENT, clock: 4 }],
   [COMPUTERS_EVENT, { node: SELF_NODE, clock: 5 }, { kind: COMPUTERS_EVENT, node: SELF_NODE, clock: 5 }],
   [INBOX_EVENT, { version: 6 }, { kind: INBOX_EVENT, version: 6 }],
+  [SPACES_EVENT, { revision: 12 }, { kind: SPACES_EVENT, revision: 12 }],
 ])("a %s event is told", (name, data, told) => {
   expect(parseEvents(frame(name, data)).events).toEqual([told as StreamEvent])
 })

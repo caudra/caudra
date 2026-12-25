@@ -1,0 +1,258 @@
+import { expect, test } from "bun:test"
+
+import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type SpaceEdit, type SpacesView } from "@/spaces/api"
+import { ancestors, countsBySpace, divided, inherited, PARTS, partOf, pausedBy, spentShare, startSpace, within, withPart } from "@/spaces/model"
+import { actorName, affectedText, HOLDS_FOR_OPEN, listText, NOTHING_USED, partWords, placeInSpace, quietText, spendText } from "@/spaces/text"
+import { createAppStore, WORKING_GRACE_MS, type StoreDeps, type TokenStorage } from "@/store"
+import { TEST_PAGE } from "@/test/page"
+import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
+
+const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
+const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+function storeOn(hub: Pick<SpacesHub, "fetch">, extra: Partial<StoreDeps> = {}) {
+  return createAppStore({
+    page: TEST_PAGE,
+    fetch: hub.fetch,
+    storage,
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+    ...extra,
+  })
+}
+
+const status = (session: string, state: SessionStatus["state"], space?: string | null): SessionStatus => ({
+  session, state, subagents: [], more: 0, holder: "server", ...(space !== undefined && { space }),
+})
+
+/** A stream of events whose text the test writes. */
+function stream() {
+  const encoder = new TextEncoder()
+  let opened!: ReadableStreamDefaultController<Uint8Array>
+  const response = new Response(new ReadableStream<Uint8Array>({ start: (controller) => { opened = controller } }))
+  return { response, tell: (event: string, data: unknown) => opened.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) }
+}
+
+test("a limit is inherited from each space around that sets it, the outermost first", () => {
+  expect(names(ancestors(TEST_SPACES, CANARY))).toEqual(["All spaces", "Caudra", "Release"])
+  expect(inherited(TEST_SPACES, CANARY, "tools").map(({ space, value }) => [space.name, value])).toEqual([["Caudra", { except: ["browser"] }], ["Release", { except: ["shell"] }]])
+  expect(names(inherited(TEST_SPACES, RELEASE, "tools").map(({ space }) => space))).toEqual(["Caudra"])
+  expect(names(inherited(TEST_SPACES, CLIENT, "websites").map(({ space }) => space))).toEqual(["All spaces"])
+  expect(inherited(TEST_SPACES, CLIENT, "tools")).toEqual([])
+})
+
+test("a space holds itself and every space in it", () => {
+  expect([...within(TEST_SPACES, CAUDRA)]).toEqual([CAUDRA, RELEASE, CANARY])
+  expect(within(TEST_SPACES, ALL_SPACES).size).toBe(TEST_SPACES.spaces.length)
+})
+
+test("people choose between spaces once there is one besides General", () => {
+  expect(divided(TEST_SPACES)).toBe(true)
+  expect(divided({ ...TEST_SPACES, spaces: TEST_SPACES.spaces.slice(0, 2) })).toBe(false)
+})
+
+test("a pause holds the spaces in it, and a space that is paused itself is named first", () => {
+  const paused = withSpace(TEST_SPACES, CAUDRA, { paused: true })
+  expect(pausedBy(paused, CANARY)?.id).toBe(CAUDRA)
+  expect(pausedBy(withSpace(paused, CANARY, { paused: true }), CANARY)?.id).toBe(CANARY)
+  expect(pausedBy(paused, CLIENT)).toBeNull()
+})
+
+test("a session counts in its space and every space around it, and nowhere while undecided", () => {
+  const statuses = [status("a", "working", RELEASE), status("b", { blocked: "question" }, CAUDRA), status("c", "working", null), status("d", "working"), status("e", "idle", RELEASE)]
+  const counts = countsBySpace(TEST_SPACES, { statuses: Object.fromEntries(statuses.map((each) => [each.session, each])), sessions: {}, unseenSessions: {} })
+  expect(counts).toEqual({
+    [ALL_SPACES]: { running: 2, waiting: 1 },
+    [GENERAL]: { running: 1, waiting: 0 },
+    [CAUDRA]: { running: 1, waiting: 1 },
+    [RELEASE]: { running: 1, waiting: 0 },
+    [CANARY]: { running: 0, waiting: 0 },
+    [CLIENT]: { running: 0, waiting: 0 },
+  })
+})
+
+test("a part goes into the document and out of it without touching the others", () => {
+  const limits: Limits = { tools: { only: ["file_read"] }, models: { chat: { only: ["openai/*"] }, images: { only: [] } } }
+  for (const part of PARTS) expect(partOf(withPart({}, part, partOf(limits, part)), part)).toEqual(partOf(limits, part))
+  expect(withPart(limits, "models.chat", undefined)).toEqual({ tools: { only: ["file_read"] }, models: { images: { only: [] } } })
+  expect(withPart(limits, "effort", "low")).toEqual({ ...limits, effort: "low" })
+})
+
+test("a limit this page does not know stays in the document a change sends back", async () => {
+  const later = { telescopes: { only: ["hubble"] }, models: { speech: { only: [] } } }
+  const hub = spacesHub({ view: withSpace(TEST_SPACES, RELEASE, { limits: later }) })
+  const client = spacesClient(hub.fetch, storage)
+  const { revision, spaces } = await client.spaces()
+  const limits = withPart(spaces.find(({ id }) => id === RELEASE)!.limits, "models.chat", { only: [] })
+  await client.write({ kind: "change", id: RELEASE, patch: { limits } }, { revision, preview: false })
+  expect(hub.sent[0]?.body).toEqual({ limits: { ...later, models: { ...later.models, chat: { only: [] } } } })
+})
+
+test.each<[SpaceEdit, string, string, unknown]>([
+  [{ kind: "create", space: { name: "Client", parent: GENERAL } }, "POST", SPACES_PATH, { name: "Client", parent: GENERAL }],
+  [{ kind: "change", id: CLIENT, patch: { paused: true } }, "PATCH", `${SPACES_PATH}/${CLIENT}`, { paused: true }],
+  [{ kind: "delete", id: CLIENT, into: GENERAL }, "DELETE", `${SPACES_PATH}/${CLIENT}?into=${GENERAL}`, undefined],
+  [{ kind: "hold", id: CLIENT, items: [{ kind: "topic", item: "t" }], access: null }, "PUT", `${SPACES_PATH}/${CLIENT}/items`, { items: [{ kind: "topic", item: "t" }], access: null }],
+  [{ kind: "allow", id: CLIENT, allowance: { part: { model: "chat" }, item: "a/b" } }, "POST", `${SPACES_PATH}/${CLIENT}/allow`, { part: { model: "chat" }, item: "a/b" }],
+  [{ kind: "undo", change: 7 }, "POST", `${SPACES_PATH}/history/7/undo`, undefined],
+])("%j names the revision it was made from, as a preview too", async (edit, method, path, body) => {
+  const hub = spacesHub()
+  const client = spacesClient(hub.fetch, storage)
+  await client.write(edit, { revision: 12, preview: true })
+  await client.write(edit, { revision: 13, preview: false })
+  expect(hub.sent).toEqual([{ method, path, body, revision: '"12"', preview: true }, { method, path, body, revision: '"13"', preview: false }])
+})
+
+test("the whole history is asked for without a space, and older changes before the last one shown", async () => {
+  const hub = spacesHub()
+  const client = spacesClient(hub.fetch, storage)
+  await client.history(null, null)
+  await client.history(CLIENT, 40)
+  expect(hub.read).toEqual([`${SPACES_PATH}/history`, `${SPACES_PATH}/history?space=${CLIENT}&before=40`])
+})
+
+test("a late answer never replaces a newer tree", async () => {
+  const answers: ((view: SpacesView) => void)[] = []
+  const store = storeOn({ fetch: (path) => new Promise((resolve) => { if (path === SPACES_PATH) answers.push((view) => resolve(Response.json(view))) }) })
+  const older = store.getState().refreshSpaces()
+  const newer = store.getState().refreshSpaces()
+  answers[1]!({ ...TEST_SPACES, revision: 14 })
+  await newer
+  answers[0]!({ ...TEST_SPACES, revision: 13 })
+  await older
+  expect(store.getState().spaces?.revision).toBe(14)
+})
+
+test("an earlier answer shows until a later one comes, so a save finds what it wrote", async () => {
+  const answers: ((view: SpacesView) => void)[] = []
+  const store = storeOn({ fetch: (path) => new Promise((resolve) => { if (path === SPACES_PATH) answers.push((view) => resolve(Response.json(view))) }) })
+  const older = store.getState().refreshSpaces()
+  void store.getState().refreshSpaces()
+  answers[0]!({ ...TEST_SPACES, revision: 13 })
+  await older
+  expect(store.getState().spaces?.revision).toBe(13)
+})
+
+test("the spaces are asked for only once the event tells of them, and again only at another revision", async () => {
+  const hub = spacesHub()
+  const events = stream()
+  const store = storeOn({ fetch: (path, init) => (path === EVENTS_PATH ? Promise.resolve(events.response) : hub.fetch(path, init)) })
+  const relisted: string[] = []
+  store.setState({ hearSessions: (node) => void relisted.push(node) })
+  const asked = () => hub.read.filter((path) => path.startsWith(SPACES_PATH))
+  store.getState().followEvents()
+  events.tell(SNAPSHOT_EVENT, [])
+  events.tell(STATUS_EVENT, status("a", "working", RELEASE))
+  events.tell(STATUS_EVENT, status("a", "idle", RELEASE))
+  await settled()
+  expect(store.getState().statusLive).toBe(true)
+  expect([asked(), relisted]).toEqual([[], []])
+
+  for (const revision of [12, 12, 13]) events.tell(SPACES_EVENT, { revision })
+  await settled()
+  expect(asked()).toEqual([SPACES_PATH, SPACES_PATH])
+  expect(relisted).toHaveLength(2)
+  expect(store.getState().spaces?.revision).toBe(TEST_SPACES.revision)
+})
+
+test("a page that shows the spaces reads them again when a session stops working, until it leaves", async () => {
+  const hub = spacesHub()
+  const events = stream()
+  const timers: { run: () => void; ms: number }[] = []
+  const store = storeOn(
+    { fetch: (path, init) => (path === EVENTS_PATH ? Promise.resolve(events.response) : hub.fetch(path, init)) },
+    { setTimeout: (run, ms) => { timers.push({ run, ms }); return () => undefined } },
+  )
+  const work = async (session: string) => {
+    events.tell(STATUS_EVENT, status(session, "working"))
+    events.tell(STATUS_EVENT, status(session, "idle"))
+    await settled()
+    timers.findLast(({ ms }) => ms === WORKING_GRACE_MS)!.run()
+    await settled()
+  }
+  store.getState().followEvents()
+  events.tell(SNAPSHOT_EVENT, [])
+  const leave = store.getState().watchSpaces()
+  await settled()
+  expect(hub.read.filter((path) => path === SPACES_PATH)).toHaveLength(1)
+  await work("a")
+  expect(hub.read.filter((path) => path === SPACES_PATH)).toHaveLength(2)
+  leave()
+  await work("b")
+  expect(hub.read.filter((path) => path === SPACES_PATH)).toHaveLength(2)
+})
+
+test("a chat asks for the picked space where its project may be used there", () => {
+  expect(startSpace(CLIENT, { spaces: [GENERAL, CLIENT] })).toBe(CLIENT)
+  expect(startSpace(CLIENT, null)).toBe(CLIENT)
+  expect(startSpace(CLIENT, { spaces: [GENERAL] })).toBeNull()
+  expect(startSpace(CLIENT, {})).toBeNull()
+  expect(startSpace(null, null)).toBeNull()
+})
+
+test.each<[Parameters<typeof partWords>[0], string]>([
+  [{ except: ["shell"] }, "All except shell"],
+  [{ only: ["file_read", "shell", ...Array.from({ length: 9 }, (_, index) => `tool_${index}`)] }, "Only file_read, shell and 9 more"],
+  [{ only: ["a", "b", "c"] }, "Only a, b and c"],
+  [{ only: [] }, "Nothing"],
+  [{ except: [] }, "Everything"],
+  [[{ tool: "shell", scope: "git push *" }], "shell git push *"],
+  ["medium", "medium"],
+  [{ usd: 20, per: "day" }, "$20 a day"],
+  [{ usd: 7.5, tokens: 5_000_000, per: "week" }, "$7.50 or 5,000,000 tokens a week"],
+])("a limit of %j reads %p", (value, words) => {
+  expect(partWords(value)).toBe(words)
+})
+
+test.each([
+  [{ spent: { usd: 4.6, tokens: 0, per: "day" }, limits: { budget: { usd: 50, per: "day" } } }, "$4.60 of $50 today", 0.092],
+  [{ spent: { usd: 9, tokens: 1_830_000, per: "week" }, limits: { budget: { tokens: 5_000_000, per: "week" } } }, "1,830,000 of 5,000,000 tokens this week", 0.366],
+  [{ spent: { usd: 1, tokens: 90, per: "month" }, limits: { budget: { usd: 10, tokens: 100, per: "month" } } }, "$1.00 of $10, 90 of 100 tokens this month", 0.9],
+  [{ spent: { usd: 3.1, tokens: 12, per: "month" }, limits: {} }, "$3.10 this month", null],
+] as const)("spending of %j reads %p", (space, words, share) => {
+  const view = testSpace(CLIENT, "Client", space)
+  expect(spendText(view)).toBe(words)
+  expect(spentShare(view)).toEqual(share)
+})
+
+test.each([
+  [["a"], "a"],
+  [["a", "b"], "a and b"],
+  [["a", "b", "c"], "a, b and c"],
+  [["a", "b", "c", "d"], "a, b and 2 more"],
+  [[], ""],
+] as const)("%j is listed as %p", (items, words) => {
+  expect(listText([...items])).toBe(words)
+})
+
+test("a session that loses something, stops, or moves into a space still to be made", () => {
+  const { affected } = written({ affected: [{ session: "s", name: "Fix the build", space: RELEASE, stops: false, loses: ["the tool shell", "the model openai/gpt-5"] }] })
+  expect(affectedText(affected[0]!, "Caudra/Release")).toBe("Fix the build in Caudra/Release loses the tool shell and the model openai/gpt-5.")
+  expect(affectedText({ ...affected[0]!, stops: true }, "Caudra/Release")).toBe("Fix the build in Caudra/Release stops.")
+  expect(affectedText({ ...affected[0]!, stops: true })).toBe("Fix the build stops.")
+})
+
+test("only a part whose use sessions record says that none of them used it", () => {
+  expect(PARTS.filter((part) => quietText(part) === NOTHING_USED)).toEqual(["tools", "mcp_servers", "models.chat", "models.decisions", "models.embeddings", "models.images"])
+  expect(quietText("websites")).toBe(HOLDS_FOR_OPEN)
+})
+
+test.each([
+  ["web:Living room laptop", "Living room laptop"],
+  ["cli", "Command line"],
+  ["tui", "Terminal"],
+  ["agent:x", "Caudra"],
+])("the actor %s reads %p", (actor, name) => {
+  expect(actorName(actor)).toBe(name)
+})
+
+test("a place is named after its space, unless that is General or not known", () => {
+  expect(placeInSpace(TEST_SPACES, RELEASE, "caudra")).toBe("Release · caudra")
+  for (const space of [GENERAL, null, undefined, "spc_gone"]) expect(placeInSpace(TEST_SPACES, space, "caudra")).toBe("caudra")
+  expect(placeInSpace(null, RELEASE, "caudra")).toBe("caudra")
+})
