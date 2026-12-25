@@ -19,6 +19,7 @@ import {
   MOVE_SPACE,
   NEW_SPACE_INSIDE,
   NO_LIMIT,
+  notAdded,
   NOT_DOLLARS,
   RENAME,
   SAME_AS_ABOVE,
@@ -138,6 +139,28 @@ test("a typed name joins the list on top and is saved, and the toast offers to u
   expect(testId("space-undo-lines")?.textContent).toBe(LIMITS_CHANGED)
   expect(hub.read.at(-1)).toBe(`${SPACE_HISTORY_PATH}?before=${SAVED_CHANGE + 1}`)
   expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACE_HISTORY_PATH}/${SAVED_CHANGE}/undo`, preview: true })
+})
+
+test("a typed name that is not added is not saved without a word, and a filter keeps Save on", async () => {
+  const hub = spacesHub({ choices: { tools: TOOLS, efforts: [], computers_only: null } })
+  await openSpaces(hub, { space: RELEASE, edit: "tools" })
+  await click(nameBox("file_read"))
+  const typing = async (text: string) => {
+    await type(testId("set-filter"), text)
+    await pause()
+    return [saveButton().disabled, testId("set-waiting")?.textContent]
+  }
+  expect(await typing("browser")).toEqual([false, undefined])
+  expect(await typing("task")).toEqual([true, notAdded("task")])
+  await click(testId("set-add"))
+  await pause()
+  expect([saveButton().disabled, shows("set-waiting")]).toEqual([false, false])
+  expect(hub.sent.at(-1)?.body).toEqual({ limits: { tools: { except: ["file_read", "shell", "task"] } } })
+
+  await typing("later")
+  await click(form("unset"))
+  await pause()
+  expect(saveButton().disabled).toBe(false)
 })
 
 test("a list that does not load leaves a set to typed names", async () => {

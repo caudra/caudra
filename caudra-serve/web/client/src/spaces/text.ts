@@ -74,6 +74,7 @@ export const READING_LIST = "Reading the list…"
 export const LIST_FAILED = "The list could not be loaded."
 export const TYPE_INSTEAD = "You can type names."
 export const addName = (name: string) => `Add ${name}`
+export const notAdded = (name: string) => `"${name}" is not added yet.`
 
 export const TOOL = "Tool"
 export const PATTERN = "Pattern"
