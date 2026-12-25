@@ -111,31 +111,26 @@ impl Process {
 
     /// [`Self::link`] for a process whose hello tells `policy`.
     pub(super) async fn link_under(hub: &Arc<LinkHub>, policy: Policy) -> Self {
-        Self::paired(hub, policy, None).await
+        Self::link_saying(hub, |hello| hello.policy = policy).await
     }
 
     /// [`Self::link`] for a process too old to offer `feature`.
     pub(super) async fn link_older(hub: &Arc<LinkHub>, feature: &str) -> Self {
-        Self::paired(hub, Policy::default(), Some(feature)).await
+        Self::link_saying(hub, |hello| {
+            hello.features.remove(feature);
+        })
+        .await
     }
 
-    async fn paired(hub: &Arc<LinkHub>, policy: Policy, lacking: Option<&str>) -> Self {
+    /// [`Self::link`] for a process whose hello `says` changes.
+    pub(super) async fn link_saying(hub: &Arc<LinkHub>, says: impl FnOnce(&mut Hello)) -> Self {
         let Paired {
             state,
             identity,
             node_session,
             hub_session,
         } = Paired::with(hub).await;
-        Self::started(
-            hub,
-            &identity,
-            node_session,
-            hub_session,
-            Some(state),
-            policy,
-            lacking,
-        )
-        .await
+        Self::started(hub, &identity, node_session, hub_session, Some(state), says).await
     }
 
     /// Links a new process of this paired node, as one that dialed back after
@@ -152,15 +147,9 @@ impl Process {
             hub.accept(hub_frames),
         )
         .unwrap();
-        Self::started(
-            hub,
-            &identity,
-            node_session,
-            hub_session,
-            None,
-            policy,
-            None,
-        )
+        Self::started(hub, &identity, node_session, hub_session, None, |hello| {
+            hello.policy = policy;
+        })
         .await
     }
 
@@ -179,15 +168,9 @@ impl Process {
             hub.accept_local(verified_local(hub_frames)),
         )
         .unwrap();
-        Self::started(
-            hub,
-            &identity,
-            node_session,
-            hub_session,
-            None,
-            policy,
-            None,
-        )
+        Self::started(hub, &identity, node_session, hub_session, None, |hello| {
+            hello.policy = policy;
+        })
         .await
     }
 
@@ -197,18 +180,12 @@ impl Process {
         node_session: Session,
         hub_session: Session,
         state: Option<TempDir>,
-        policy: Policy,
-        lacking: Option<&str>,
+        says: impl FnOnce(&mut Hello),
     ) -> Self {
         tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
         let instance = random_id().unwrap();
-        let mut hello = Hello {
-            policy,
-            ..hello(identity.public(), instance.clone(), ProcessKind::Headless)
-        };
-        if let Some(feature) = lacking {
-            hello.features.remove(feature);
-        }
+        let mut hello = hello(identity.public(), instance.clone(), ProcessKind::Headless);
+        says(&mut hello);
         let options = LinkOptions {
             addresses: Vec::new(),
             hello,

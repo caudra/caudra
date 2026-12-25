@@ -15,7 +15,7 @@ use caudra_agent::memory::sync::{
 };
 use caudra_agent::projects::sync as projects_sync;
 use caudra_config::LinkService;
-use caudra_link::control::{Counter, MEMORY_FEATURE, Policy, ProcessKind};
+use caudra_link::control::{Counter, Hello, MEMORY_FEATURE, Policy, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, OpenHeader};
 use caudra_storage::memory_collections::{
@@ -1170,9 +1170,9 @@ async fn a_revoked_node_loses_its_memory_channel_and_cannot_open_another() {
     assert_eq!(wire.store().file(NAME).unwrap().as_deref(), Some(BODY));
 }
 
-/// A node's link to a server that offers memory sync when `offers`, and
-/// serves nothing on it: the server's end, then the node's.
-async fn bare_link(offers: bool) -> (Link, Link, TempDir) {
+/// A node's link to a server whose hello `says` changes, and that serves
+/// nothing on it: the server's end, then the node's.
+pub(super) async fn bare_link(says: impl FnOnce(&mut Hello)) -> (Link, Link, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     let paired = Paired::with(&hub).await;
@@ -1187,9 +1187,7 @@ async fn bare_link(offers: bool) -> (Link, Link, TempDir) {
         random_id().unwrap(),
         ProcessKind::Server,
     );
-    if !offers {
-        server_hello.features.remove(MEMORY_FEATURE);
-    }
+    says(&mut server_hello);
     let node_hello = hello(
         paired.identity.public(),
         random_id().unwrap(),
@@ -1206,7 +1204,12 @@ async fn bare_link(offers: bool) -> (Link, Link, TempDir) {
 #[test_case(false ; "a_server_without_memory_gets_none")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_opens_a_memory_channel_only_to_a_server_that_offers_memory(offers: bool) {
-    let (server, node, state) = bare_link(offers).await;
+    let (server, node, state) = bare_link(|hello| {
+        if !offers {
+            hello.features.remove(MEMORY_FEATURE);
+        }
+    })
+    .await;
     let policy = parts(
         &state_dir(&state),
         state.path(),

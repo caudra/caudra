@@ -16,10 +16,10 @@ use caudra_config::spaces::SpaceContext;
 use caudra_storage::id::SpaceId;
 use caudra_storage::secrets::{
     delete_remembered_secret, delete_space_secrets, is_remembered_secret, list_remembered_secrets,
-    load_remembered_secret, remembered_path, save_remembered_secret,
+    load_remembered_secret, remembered_path, save_remembered_secret, spaces_with_secrets,
 };
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{GENERAL, ItemKind, SpaceError, scoped, split_scoped};
+use caudra_storage::spaces::{GENERAL, ItemKind, SpaceError, Spaces, scoped, split_scoped};
 use caudra_storage::{StateClass, StateDir};
 use tracing::warn;
 
@@ -379,6 +379,50 @@ pub fn move_all_remembered(
     }
     delete_space_secrets(state_dir, from)?;
     Ok(dropped)
+}
+
+/// A secret of a deleted space that is gone, because the space that has its other things now had
+/// its own under that name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DroppedSecret {
+    pub name: String,
+    pub space: SpaceId,
+    pub heir: SpaceId,
+}
+
+/// Moves what each deleted space still remembers to the space that has its other things now. A
+/// deletion commits before any file moves, so every later call also finishes what a process that
+/// stopped in between left.
+pub fn hand_over_remembered(
+    state_dir: &StateDir,
+    config: &Path,
+    spaces: &Spaces<'_>,
+) -> Result<Vec<DroppedSecret>, SecretError> {
+    let mut dropped = Vec::new();
+    for space in spaces_with_secrets(state_dir)? {
+        let Some(heir) = spaces.resolve(space)?.filter(|heir| *heir != space) else {
+            continue;
+        };
+        let names = move_all_remembered(state_dir, config, space, heir)?;
+        dropped.extend(
+            names
+                .into_iter()
+                .map(|name| DroppedSecret { name, space, heir }),
+        );
+    }
+    Ok(dropped)
+}
+
+/// [`hand_over_remembered`] after a deletion that a hub sent, of which only the log can tell.
+pub fn hand_over_after_hub(database: &SessionDatabase, config: &Path) {
+    match hand_over_remembered(database.state_dir(), config, &database.spaces()) {
+        Ok(dropped) => {
+            for DroppedSecret { name, space, heir } in dropped {
+                warn!(name, %space, %heir, "deleted a secret of a deleted space, whose heir has its own under that name");
+            }
+        }
+        Err(error) => warn!(%error, "could not move the secrets of deleted spaces to their heirs"),
+    }
 }
 
 fn copy_remembered(

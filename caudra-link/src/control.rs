@@ -55,6 +55,9 @@ pub const LIBRARY_FEATURE: &str = "library";
 /// Offered by a process that opens or takes a `projects` channel, which a
 /// process that predates it would close the link over.
 pub const PROJECTS_FEATURE: &str = "projects";
+/// Offered by a process that takes the frames about spaces and what they spent
+/// on a `projects` channel, which a process that predates them cannot read.
+pub const SPACES_FEATURE: &str = "spaces";
 /// Offered by a process that opens or takes a `firewall` channel, which a
 /// process that predates it would close the link over.
 pub const FIREWALL_FEATURE: &str = "firewall";

@@ -573,6 +573,9 @@ pub(crate) struct LinkHub {
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
+    /// What a test has the hub say of itself in place of `hello`.
+    #[cfg(test)]
+    said: OnceLock<Hello>,
 }
 
 impl LinkHub {
@@ -652,6 +655,8 @@ impl LinkHub {
             computer_turns: Mutex::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
+            #[cfg(test)]
+            said: OnceLock::new(),
         };
         hub.take_back_removed();
         hub.mirror_own_library();
@@ -796,6 +801,25 @@ impl LinkHub {
         self.still_clocks.store(true, Ordering::Relaxed);
     }
 
+    /// What the hub says of itself as a link opens.
+    fn hello(&self) -> &Hello {
+        #[cfg(test)]
+        if let Some(said) = self.said.get() {
+            return said;
+        }
+        &self.hello
+    }
+
+    /// Has the hub say `change` of itself on each later link.
+    #[cfg(test)]
+    pub(crate) fn say(&self, change: impl FnOnce(&mut Hello)) {
+        let mut said = self.hello.clone();
+        change(&mut said);
+        self.said
+            .set(said)
+            .expect("a hub changes what it says once");
+    }
+
     fn start_link(
         &self,
         session: Session,
@@ -830,7 +854,7 @@ impl LinkHub {
         let mut addresses = self.addresses.subscribe();
         let options = LinkOptions {
             addresses: advertised_addresses(&addresses.borrow_and_update(), kind),
-            hello: self.hello.clone(),
+            hello: self.hello().clone(),
             link_epoch: Counter(epoch),
             authorize: Arc::new(relay::admit_kind),
         };

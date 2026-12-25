@@ -10,7 +10,7 @@
 use std::pin::pin;
 use std::sync::Arc;
 
-use caudra_link::control::{Control, Message};
+use caudra_link::control::{Control, Message, SPACES_FEATURE};
 use caudra_link::identity::Locator;
 use caudra_link::{Acting, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::id::SessionId;
@@ -74,6 +74,10 @@ impl LinkHub {
         link: &HubLink,
         mail_only: bool,
     ) {
+        let takes_spaces = matches!(
+            link.link.ready().await,
+            Ok(negotiated) if negotiated.peer.features.contains(SPACES_FEATURE)
+        );
         let mut channels = JoinSet::new();
         let mail_slots = Arc::new(Semaphore::new(MAX_MAIL_CHANNELS_PER_LINK));
         let revocations = Arc::new(Semaphore::new(1));
@@ -118,6 +122,7 @@ impl LinkHub {
                 channels.spawn(Arc::clone(self).open_projects(
                     id.to_owned(),
                     kind,
+                    takes_spaces,
                     responder,
                     link.link.control(),
                 ));

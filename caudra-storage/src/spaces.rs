@@ -309,6 +309,7 @@ impl fmt::Display for SpaceSpend {
 
 /// What a space spent on one UTC day, as machines tell each other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaySpend {
     pub space: SpaceId,
     pub day: u64,
@@ -608,6 +609,7 @@ impl SpaceTree {
 
 /// The spaces of a hub, as it sends them to a machine it manages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HubTree {
     /// Every space, and the things the hub decided about. Here a thing that
     /// belongs to General has a row that says so.
@@ -1102,23 +1104,29 @@ impl Spaces<'_> {
     }
 
     /// Gives each thing of `kind` a machine reports the home it has there,
-    /// unless its home or shares ever changed here. The caller leaves out
-    /// projects the machine did not issue, because they had a home here before.
+    /// unless its home or shares ever changed here or it is a computer of this
+    /// machine. The caller leaves out projects the machine did not issue,
+    /// because they had a home here before.
     pub fn take_homes(
         &self,
         kind: ItemKind,
         homes: &BTreeMap<String, SpaceId>,
         actor: &str,
     ) -> Result<(), SpaceError> {
+        if homes.is_empty() {
+            return Ok(());
+        }
         self.write(|connection| {
-            let mut decided = connection.prepare_cached(
-                "SELECT 1 FROM space_revisions WHERE change ->> '$.on' = 'item'
-                 AND change ->> '$.kind' = ?1 AND change ->> '$.item' = ?2",
-            )?;
-            for (item, space) in homes {
-                if !decided.exists(params![kind.as_str(), item])?
-                    && let Some(space) = self.resolve(*space)?
-                {
+            let decided: BTreeSet<String> = connection
+                .prepare_cached(
+                    "SELECT change ->> '$.item' FROM space_revisions
+                     WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = ?1
+                     UNION SELECT computer_id FROM computers WHERE ?1 = 'computer'",
+                )?
+                .query_map(params![kind.as_str()], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            for (item, space) in homes.iter().filter(|(item, _)| !decided.contains(*item)) {
+                if let Some(space) = self.resolve(*space)? {
                     place(connection, kind, item, space, actor)?;
                 }
             }
@@ -1154,7 +1162,8 @@ impl Spaces<'_> {
                 "INSERT INTO space_spend (space, node, day, micros, tokens)
                  SELECT id, ?2, ?3, ?4, ?5 FROM spaces WHERE id = ?1
                  ON CONFLICT(space, node, day) DO UPDATE SET
-                     micros = max(micros, excluded.micros), tokens = max(tokens, excluded.tokens)",
+                     micros = max(micros, excluded.micros), tokens = max(tokens, excluded.tokens)
+                 WHERE excluded.micros > micros OR excluded.tokens > tokens",
             )?;
             for spent in days {
                 raise.execute(params![
@@ -2468,6 +2477,29 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_places_no_computer_of_this_one() {
+        let (_directory, hub) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        hub.connection()
+            .execute(
+                "INSERT INTO computers (computer_id, name, backend, image_ref, created_by,
+                                        created_ms, used_ms, settings)
+                 VALUES (?1, 'own', 'fake', 'image', 'user', 1, 1, '{}')",
+                [OWN_COMPUTER],
+            )
+            .unwrap();
+        let homes = [COMPUTER, OWN_COMPUTER].map(|computer| (computer.to_owned(), caudra));
+        hub.spaces()
+            .take_homes(ItemKind::Computer, &homes.into(), MACHINE)
+            .unwrap();
+        let tree = hub.spaces().tree().unwrap();
+        assert_eq!(
+            [COMPUTER, OWN_COMPUTER].map(|computer| tree.home(ItemKind::Computer, computer)),
+            [caudra, GENERAL]
+        );
+    }
+
+    #[test]
     fn spend_counts_once() {
         let (_hub_directory, hub) = database();
         let (_directory, machine) = database();
@@ -2500,6 +2532,9 @@ mod tests {
             hub.spaces().take_spend(node, days).unwrap();
         }
         assert_eq!(hub.spaces().revision().unwrap(), revision);
+        let written = hub.connection().total_changes();
+        hub.spaces().take_spend(MACHINE, &late).unwrap();
+        assert_eq!(hub.connection().total_changes(), written);
 
         for (node, machine) in machines {
             let told = hub.spaces().spent_for(node, 0).unwrap();
