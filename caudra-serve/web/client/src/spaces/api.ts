@@ -173,13 +173,15 @@ export interface SpacePatch {
 
 export type Allowance = { part: LimitPart; item: string } | { call: BlockedCall }
 
+export type AllowEdit = { kind: "allow"; id: SpaceId; allowance: Allowance }
+
 /** One change of the spaces. A `hold` moves items into the space, shares them with it, or stops sharing them. */
 export type SpaceEdit =
   | { kind: "create"; space: NewSpace }
   | { kind: "change"; id: SpaceId; patch: SpacePatch }
   | { kind: "delete"; id: SpaceId; into: SpaceId }
   | { kind: "hold"; id: SpaceId; items: ItemRef[]; access: "home" | Access | null }
-  | { kind: "allow"; id: SpaceId; allowance: Allowance }
+  | AllowEdit
   | { kind: "undo"; change: number }
 
 export interface SpacesClient {

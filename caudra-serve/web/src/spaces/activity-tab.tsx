@@ -7,7 +7,7 @@ import { Button } from "#web/components/ui/button"
 import { useMachineName } from "#web/computers/held"
 import { useNow } from "#web/hooks/use-now"
 import { BusyIcon } from "#web/memory/busy-icon"
-import { AllowDialog } from "#web/spaces/allow-dialog"
+import { AllowDialog, SPACE_BUTTON } from "#web/spaces/allow-dialog"
 import { Group, LoadFailed } from "#web/spaces/parts"
 import type { Go } from "#web/spaces/search"
 import { SuggestedLimits } from "#web/spaces/suggested-limits"
@@ -175,7 +175,7 @@ function Blocked({ view, entry: { refusal, text, session }, now, allow }: { view
         <p className="text-xs text-muted-foreground"><SessionLink {...session} />, <Ago at={session.at} now={now} /></p>
       </div>
       {allowed && (
-        <Button size="sm" variant="outline" className="relative h-auto min-h-7 max-w-full py-1 whitespace-normal wrap-anywhere pointer-coarse:min-h-11" aria-describedby={id} onClick={allow} data-testid="space-allow-start">
+        <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={allow} data-testid="space-allow-start">
           {allowIn(allowed.space.name)}
         </Button>
       )}

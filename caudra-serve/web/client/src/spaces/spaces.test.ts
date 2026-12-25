@@ -6,8 +6,8 @@ import type { LinkedNode } from "@/nodes/api"
 import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
-import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, holdsComputer, inherited, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
-import { refusalSchema, type LevelOwner, type Refusal } from "@/spaces/refusal"
+import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, holdsComputer, inherited, isBySpace, limitToOpen, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
 import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
@@ -135,6 +135,31 @@ test("nothing else that the limits refused can be allowed in a space", () => {
   expect(new Set(allowed.map(({ refusal }) => refusal))).toEqual(new Set(["blocked", "blocked_call"]))
   for (const by of [{ task: "scout" }, { agent: "reviewer" }, { space: { id: "spc_gone", name: "Release" } }]) expect(allowanceOf(TEST_SPACES, blockedBy(by))).toBeNull()
   expect(allowanceOf({ ...TEST_SPACES, managed_by: "Home hub" }, blockedBy({ space: { id: RELEASE, name: "Release" } }))).toBeNull()
+})
+
+const IN_RELEASE = { space: { id: RELEASE, name: "Release" } }
+const opened = (refusal: Refusal) => (isBySpace(refusal) ? limitToOpen(refusal) : undefined)
+
+test.each<[Refusal, ReturnType<typeof opened>]>([
+  [{ refusal: "unnamed", part: "repository", by: IN_RELEASE }, { edit: "repositories" }],
+  [{ refusal: "unnamed", part: { model: "decision" }, by: IN_RELEASE }, { edit: "models.decisions" }],
+  [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: IN_RELEASE }, { edit: "budget" }],
+  [{ refusal: "unpriced", model: "local/qwen", by: IN_RELEASE }, { edit: "budget" }],
+  [{ refusal: "paused", by: IN_RELEASE }, {}],
+  [blockedBy(IN_RELEASE), null],
+  [{ refusal: "blocked_call", call: PUSH, by: IN_RELEASE }, null],
+  [{ refusal: "paused", by: { task: "scout" } }, undefined],
+  [{ refusal: "gone" }, undefined],
+])("the limit to change after %j is %j", (refusal, limit) => {
+  expect(opened(refusal)).toEqual(limit)
+})
+
+test("every part that holds names has a limit of its own to change", () => {
+  const nameless: Part[] = ["blocked", "effort", "budget"]
+  const [plain, models] = limitPartSchema.options
+  const parts: LimitPart[] = [...plain.options, ...models.shape.model.options.map((model) => ({ model }))]
+  const limits = parts.map((part) => opened({ refusal: "unnamed", part, by: IN_RELEASE })?.edit)
+  expect(new Set(limits)).toEqual(new Set(PARTS.filter((part) => !nameless.includes(part))))
 })
 
 test.each([

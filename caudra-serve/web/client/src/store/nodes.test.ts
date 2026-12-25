@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test"
 
 import { linkedNode } from "@/chat/machine/fixtures"
+import { SELF_NODE } from "@/lib/node"
 import { HUB_PATH, NODES_PATH, type LinkedNode } from "@/nodes/api"
-import { createAppStore, hubName, listedNodes, THIS_SERVER, type AppStore, type ServerInfo, type StoreDeps } from "@/store"
+import { createAppStore, followsSpaces, hubName, listedNodes, THIS_SERVER, type AppStore, type ServerInfo, type StoreDeps } from "@/store"
+import type { NodeListing } from "@/store/nodes"
 import { TEST_PAGE } from "@/test/page"
+import { testMachine } from "@/test/spaces"
 
 const HOST = "build-box"
 const CHOSEN = "Studio"
@@ -94,4 +97,21 @@ test("a name the hub refuses is named in nodesError and changes nothing", async 
 
   expect(app.getState().nodesError).toBe(REFUSAL)
   expect(app.getState().info).toEqual(INFO)
+})
+
+const APPLIED = { confirmed: 12, blocked: null }
+
+test.each<[string, Partial<LinkedNode>, boolean]>([
+  ["a process of this machine", { kind: "local", spaces: null }, true],
+  ["a machine that applies them", { spaces: APPLIED }, true],
+  ["a machine with spaces of its own", { spaces: { confirmed: null, blocked: "gpu has spaces of its own." } }, false],
+  ["a machine that is offline, whatever it applied before", { online: false, spaces: APPLIED }, false],
+  ["a machine that was told of none", { spaces: null }, false],
+])("whether the spaces of this server hold on %s", (_, machine, holds) => {
+  const node = testMachine([], machine)
+  expect(followsSpaces({ nodeListing: { kind: "listed", nodes: [node] } }, node.id)).toBe(holds)
+})
+
+test.each<[NodeListing | null]>([[null], [{ kind: "listed", nodes: [] }]])("the spaces of this server hold on it, and not on a machine missing from %j", (nodeListing) => {
+  expect([followsSpaces({ nodeListing }, SELF_NODE), followsSpaces({ nodeListing }, testMachine([]).id)]).toEqual([true, false])
 })

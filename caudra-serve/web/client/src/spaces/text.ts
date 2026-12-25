@@ -69,6 +69,8 @@ export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 export const ALLOW = "Allow"
 export const FOR_EVERY_SESSION = "This changes the limits for every session in this space and its inner spaces."
 export const allowIn = (space: string) => `${ALLOW} in ${space}`
+export const openNamed = (space: string) => `Open ${space}`
+export const blockedBy = (space: string) => `Blocked by ${space}`
 export const removesEntry = (entry: string) => `This removes the entry ${entry}. Everything it blocked is allowed again.`
 
 export const ONLY_THESE = "Only these"
@@ -262,6 +264,8 @@ function setText(set: ItemSet, most?: number): string {
 }
 
 const callText = ({ tool, scope }: BlockedCall) => `${tool} ${scope}`
+/** One thing a space blocks, as its limits write it: "shell", or "shell git push *". */
+export const thingText = (thing: { item: string } | { call: BlockedCall }) => ("call" in thing ? callText(thing.call) : thing.item)
 
 /** What one part of the limits says, in words. It names at most `most` entries. */
 export function partWords(value: PartValues[Part], most?: number): string {
@@ -311,7 +315,7 @@ export interface ItemWords {
 }
 
 export function allowWords({ name, path }: SpaceView, allowance: Allowance): ItemWords {
-  const item = "call" in allowance ? callText(allowance.call) : allowance.item
+  const item = thingText(allowance)
   return {
     item,
     title: `${ALLOW} ${item} in ${path}?`,

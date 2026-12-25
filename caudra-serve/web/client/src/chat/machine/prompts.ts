@@ -351,7 +351,7 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
         return true
       }
       if (msg.queued) ctx.m.chatError = shown(ctx, msg.error)
-      else enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: null, error: msg.error.message, signInRefused: msg.error.signInRefused })
+      else enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: null, error: msg.error.message, signInRefused: msg.error.signInRefused, limitRefused: msg.error.limitRefused })
       return true
     }
     case "ClickedStop":
