@@ -1127,11 +1127,13 @@ impl MemoryJournal {
         )
     }
 
-    /// When a note of each scope was last read, for the scopes with a read.
+    /// When a note of each shared collection was last read, by scope, for
+    /// those with a read.
     pub fn last_reads(&self) -> Result<HashMap<String, i64>, MemoryJournalError> {
         self.query_rows(
             "SELECT scope, MAX(last_read_ms) FROM memory_access \
-             WHERE last_read_ms IS NOT NULL GROUP BY scope",
+             WHERE last_read_ms IS NOT NULL AND scope IN \
+             (SELECT scope FROM memory_collections WHERE kind = 'shared') GROUP BY scope",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1628,6 +1630,7 @@ mod tests {
         MemoryJournalError, Provenance, StoredNode, body_hash, heading,
     };
     use crate::StateDir;
+    use crate::memory_collections::{Collection, CreatedBy};
 
     const SCOPE: &str = "project-a";
     const READER: &str = "session-a";
@@ -2297,6 +2300,25 @@ mod tests {
         assert_eq!(accesses[OTHER_NAME].recalled, 1);
         assert!(!accesses.contains_key(MISSING_NAME), "{COUNTED_MISSING}");
         assert!(journal.accesses(OTHER_SCOPE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn last_reads_leave_out_the_notes_of_projects() {
+        let (_root, _state, journal) = fixture();
+        let collection = Collection::from_scope(COLLECTION_SCOPE).unwrap();
+        journal
+            .collections()
+            .ensure_shared(&collection, CreatedBy::Operator, None)
+            .unwrap();
+        for scope in [SCOPE, COLLECTION_SCOPE] {
+            append(&journal, scope, note(NAME, BODY));
+            journal.count_read(scope, NAME, READER, NOW_MS).unwrap();
+        }
+
+        assert_eq!(
+            journal.last_reads().unwrap(),
+            HashMap::from([(COLLECTION_SCOPE.to_owned(), NOW_MS)])
+        );
     }
 
     #[test]

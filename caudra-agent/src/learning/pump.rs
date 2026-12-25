@@ -37,6 +37,7 @@ use super::runner::{self, RUN_TIMEOUT, Shown, SpendFiler};
 use super::skills::{self, SkillDraft, SkillGround, SkillItem, SkillRemoval};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
+use crate::agent::sees_learned_instructions;
 use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
@@ -926,14 +927,17 @@ impl Shared {
 
     /// The instruction files of the enabled targets, as they are now. The
     /// local file is ignored by version control before it is first written.
-    /// Only General's learner writes the user's own file, which every space
-    /// reads.
+    /// Only General's learner writes the user's own file, while General reads
+    /// what was learned there.
     async fn files(&self) -> Vec<InstructionFile> {
         let targets: Vec<LearningTarget> = self.deps.targets.clone();
         let root = self.root.clone();
-        let general = self.host.space.held().space() == GENERAL;
-        let config_dir = self.deps.config_dir.clone().filter(|_| general);
+        let space = self.host.space.clone();
+        let config_dir = self.deps.config_dir.clone();
         smol::unblock(move || {
+            let config_dir = config_dir.filter(|_| {
+                space.held().space() == GENERAL && sees_learned_instructions(&space)
+            });
             targets
                 .into_iter()
                 .filter_map(|target| {
@@ -1380,11 +1384,19 @@ mod tests {
     }
 
     #[test]
-    fn only_general_writes_the_global_block() {
+    fn only_general_writes_the_global_block_while_it_reads_it() {
         let fixture = Fixture::new(DecidedBy::Operator);
         let written = |space| smol::block_on(learner(&fixture, space).files()).len();
-
         assert_eq!([GENERAL, fixture.home].map(written), [1, 0]);
+
+        let database = SessionDatabase::open_state(&fixture.state).unwrap();
+        let moved =
+            database
+                .spaces()
+                .set_home(ItemKind::Memory, DEFAULT_COLLECTION, fixture.home, ACTOR);
+        moved.unwrap();
+
+        assert_eq!([GENERAL, fixture.home].map(written), [0, 0]);
     }
 
     /// Where a test run's project notes live.

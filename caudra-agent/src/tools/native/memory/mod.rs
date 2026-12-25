@@ -67,27 +67,20 @@ const FILE_TOOLS: &[&str] = &[
     crate::tools::FILE_APPLY_PATCH_TOOL_NAME,
 ];
 
-/// Key the project's own folder rules are stored under, so a reload replaces
-/// them rather than stacking duplicates.
-pub const RULE_OWNER: &str = "native:memory";
-/// Key the shared collections' folder rules are stored under, apart from the
-/// project's, so a run without global memory can withhold them.
-pub const SHARED_RULE_OWNER: &str = "native:memory-shared";
-
-/// The rules for the folder of the project at `cwd`, which hold until a
-/// session there opens its memory and replaces them with
-/// [`permission_rules`].
-pub fn startup_rules(cwd: &Path) -> Vec<PermissionRule> {
+/// The rules for the folder of the project at `cwd` alone, for a run without
+/// global memory in the project's home space.
+pub fn local_rules(cwd: &Path) -> Vec<PermissionRule> {
     folder_rules(local_dir(cwd).ok().map(|dir| (dir, Access::Home)))
 }
 
-/// The rules for the folders of the `visible` notes, each set with its
-/// owner: the project's own, then the shared collections'.
-pub fn permission_rules(visible: &Collections) -> [(&'static str, Vec<PermissionRule>); 2] {
-    [
-        (RULE_OWNER, folder_rules(visible.local_folder())),
-        (SHARED_RULE_OWNER, folder_rules(visible.shared_folders())),
-    ]
+/// The rules for the folders of the `visible` notes.
+pub fn permission_rules(visible: &Collections) -> Vec<PermissionRule> {
+    folder_rules(
+        visible
+            .local_folder()
+            .into_iter()
+            .chain(visible.shared_folders()),
+    )
 }
 
 /// The rules that let the memory tool work in `folders` without asking, and
@@ -413,6 +406,9 @@ struct MemoryCall {
     /// scoping, mutation targets, and the run itself must agree on whose notes
     /// these are.
     cwd: OnceLock<PathBuf>,
+    /// The folder holding the notes the call acts on, once the preflight
+    /// found that the session sees them.
+    dir: OnceLock<PathBuf>,
     path: Option<String>,
     content: Option<String>,
     query: Option<String>,
@@ -455,6 +451,7 @@ impl MemoryCall {
             command,
             collection: string_field(&input, "collection"),
             cwd: OnceLock::new(),
+            dir: OnceLock::new(),
             path: string_field(&input, "path"),
             content: string_field(&input, "content"),
             query: string_field(&input, "query"),
@@ -536,11 +533,6 @@ impl MemoryCall {
                 .unwrap_or_default(),
             visible,
         })
-    }
-
-    /// The folder holding the notes the call acts on.
-    fn notes_dir(&self, ctx: &ToolContext) -> Option<PathBuf> {
-        Some(self.reach(ctx).ok()?.store.source().dir())
     }
 
     /// Reconciles first, so the call sees notes edited outside the tool. A
@@ -641,14 +633,13 @@ impl ToolInvocation for MemoryCall {
 
     fn permission_scopes<'a>(
         &'a self,
-        ctx: &'a ToolContext,
+        _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async move {
-            self.cwd.get()?;
-            let dir = self.notes_dir(ctx)?;
+            let dir = self.dir.get()?;
             // A call naming a note approves that file; the rest read the whole
             // directory.
-            let scope = self.note_file(&dir).unwrap_or_else(|| dir.join("**"));
+            let scope = self.note_file(dir).unwrap_or_else(|| dir.join("**"));
             Some(PermissionScopes {
                 scopes: vec![scope.to_string_lossy().into_owned()],
                 force_prompt: false,
@@ -657,12 +648,15 @@ impl ToolInvocation for MemoryCall {
         })
     }
 
+    /// Refuses a collection the session does not see before anyone is asked
+    /// to allow the call. An approval can take a while, so the run looks again.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            self.cwd(ctx);
+            let reach = self.reach(ctx)?;
+            self.dir.get_or_init(|| reach.store.source().dir());
             Ok(None)
         })
     }
@@ -676,12 +670,13 @@ impl ToolInvocation for MemoryCall {
         }
     }
 
-    fn mutation_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
+    fn mutation_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
         if self.command.access() == PermissionResourceAccess::Read {
             return Vec::new();
         }
-        self.notes_dir(ctx)
-            .and_then(|dir| self.note_file(&dir))
+        self.dir
+            .get()
+            .and_then(|dir| self.note_file(dir))
             .into_iter()
             .collect()
     }
@@ -1254,6 +1249,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::tool_dispatch::{self, Emit};
     use crate::decisions::memory_placement::tests::{PlacementEngine, SURE, UNSURE};
     use crate::decisions::{DecisionNote, ENGINE_UNREACHABLE, NoteAnchor, NoteOutcome};
     use crate::memory::collections::tests::everywhere_in;
@@ -1269,7 +1265,7 @@ mod tests {
     use crate::tools::native::OWNER;
     use crate::tools::native::tests::tempdir;
     use crate::tools::registry::ToolRegistry;
-    use crate::tools::test_support::stub_ctx;
+    use crate::tools::test_support::{stub_ctx, stub_ctx_in};
     use crate::types::MEMORY_DIRECTORY_LABEL;
     use crate::{AgentEvent, AgentMode, CancelToken, EventSender};
 
@@ -1307,7 +1303,6 @@ mod tests {
     const HIDDEN_COLLECTION: &str = "hidden";
     const SENSITIVE_COLLECTION: &str = "sensitive";
     const INVISIBLE_MSG: &str = "a collection the project cannot see must get no rule";
-    const SHARED_APART_MSG: &str = "a shared folder's rules live under their own owner";
     const AUTHOR_MODEL: &str = "anthropic/claude-test";
     const CALL_REF: &str = "session-a/call-item";
     const READ_ONCE_MSG: &str = "a session's reads of one note count once";
@@ -1484,6 +1479,13 @@ mod tests {
     fn call_at(input: Value, cwd: &Path) -> MemoryCall {
         let call = call(input);
         call.cwd.set(cwd.to_path_buf()).unwrap();
+        call
+    }
+
+    /// A call from `cwd` whose preflight passed.
+    fn checked(input: Value, cwd: &Path, ctx: &ToolContext) -> MemoryCall {
+        let call = call_at(input, cwd);
+        smol::block_on(call.preflight(ctx)).unwrap();
         call
     }
 
@@ -2237,8 +2239,9 @@ mod tests {
     fn a_mutating_call_declares_the_file_it_touches(input: Value, mutates: bool) {
         let cwd = tempdir();
         let dir = local_dir(cwd.path()).unwrap();
+        let ctx = stub_ctx(&AgentMode::Build);
 
-        let targets = call_at(input, cwd.path()).mutation_targets(&stub_ctx(&AgentMode::Build));
+        let targets = checked(input, cwd.path(), &ctx).mutation_targets(&ctx);
 
         let expected: Vec<PathBuf> = mutates.then(|| dir.join(NOTE)).into_iter().collect();
         assert_eq!(targets, expected);
@@ -2273,11 +2276,10 @@ mod tests {
     fn a_call_naming_no_note_asks_for_the_whole_directory(input: Value) {
         let cwd = tempdir();
         let dir = local_dir(cwd.path()).unwrap();
+        let ctx = stub_ctx(&AgentMode::Build);
+        let call = checked(input, cwd.path(), &ctx);
 
-        let scopes = smol::block_on(
-            call_at(input, cwd.path()).permission_scopes(&stub_ctx(&AgentMode::Build)),
-        )
-        .unwrap();
+        let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap();
 
         assert_eq!(
             scopes.scopes,
@@ -2289,9 +2291,11 @@ mod tests {
     fn a_call_naming_a_note_asks_only_for_that_file() {
         let cwd = tempdir();
         let dir = local_dir(cwd.path()).unwrap();
-        let read = call_at(json!({ "command": "read", "path": NOTE }), cwd.path());
+        let ctx = stub_ctx(&AgentMode::Build);
+        let input = json!({ "command": "read", "path": NOTE });
+        let read = checked(input, cwd.path(), &ctx);
 
-        let scopes = smol::block_on(read.permission_scopes(&stub_ctx(&AgentMode::Build))).unwrap();
+        let scopes = smol::block_on(read.permission_scopes(&ctx)).unwrap();
 
         assert_eq!(
             scopes.scopes,
@@ -2336,16 +2340,18 @@ mod tests {
         collection(SENSITIVE_COLLECTION, everywhere(true));
 
         let visible = visible(cwd.path(), &SpaceContext::detached()).unwrap();
-        let [(_, local), (owner, shared)] = permission_rules(&visible);
+        let scopes: Vec<String> = permission_rules(&visible)
+            .into_iter()
+            .filter_map(|rule| rule.scope)
+            .collect();
 
-        let scopes = |rules: &[caudra_config::PermissionRule]| -> Vec<String> {
-            rules.iter().filter_map(|rule| rule.scope.clone()).collect()
-        };
-        let scope = format!("{}/**", shared_dir(DEFAULT_COLLECTION).display());
-        assert_eq!(owner, SHARED_RULE_OWNER);
-        assert!(scopes(&shared).contains(&scope), "{scope}");
-        assert!(!scopes(&local).contains(&scope), "{SHARED_APART_MSG}");
-        let scopes = scopes(&shared);
+        for dir in [
+            local_dir(cwd.path()).unwrap(),
+            shared_dir(DEFAULT_COLLECTION),
+        ] {
+            let scope = format!("{}/**", dir.display());
+            assert!(scopes.contains(&scope), "{scope}");
+        }
         for hidden in [HIDDEN_COLLECTION, SENSITIVE_COLLECTION] {
             assert!(
                 scopes.iter().all(|scope| !scope.contains(hidden)),
@@ -2358,8 +2364,9 @@ mod tests {
     #[test_case(json!({ "command": "write", "path": NOTE, "content": BODY, "collection": LOCAL }) ; "local")]
     fn a_write_goes_to_local_unless_it_names_another_collection(input: Value) {
         let cwd = tempdir();
+        let ctx = stub_ctx(&AgentMode::Build);
 
-        let targets = call_at(input, cwd.path()).mutation_targets(&stub_ctx(&AgentMode::Build));
+        let targets = checked(input, cwd.path(), &ctx).mutation_targets(&ctx);
 
         assert_eq!(targets, [local_dir(cwd.path()).unwrap().join(NOTE)]);
     }
@@ -2369,8 +2376,9 @@ mod tests {
         let cwd = tempdir();
         collection(WORK_COLLECTION, everywhere(false));
         let input = json!({ "command": "write", "path": NOTE, "content": BODY, "collection": WORK_COLLECTION });
+        let ctx = stub_ctx(&AgentMode::Build);
 
-        let targets = call_at(input, cwd.path()).mutation_targets(&stub_ctx(&AgentMode::Build));
+        let targets = checked(input, cwd.path(), &ctx).mutation_targets(&ctx);
 
         assert_eq!(targets, [shared_dir(WORK_COLLECTION).join(NOTE)]);
     }
@@ -2439,19 +2447,44 @@ mod tests {
     }
 
     #[test]
-    fn hidden_and_missing_collections_answer_alike() {
+    fn hidden_and_missing_collections_answer_alike_and_ask_nobody() {
         let spaces = Spaces::new(DecidedBy::Operator);
         everywhere_in(&spaces.state, HIDDEN_COLLECTION, spaces.home);
-        let ctx = ctx_of(&spaces, spaces.other);
+        let mut ctx = stub_ctx_in(&spaces.cwd, Vec::new());
+        ctx.space = spaces.context(spaces.other);
+        crate::tools::native::register(&ctx.registry).unwrap();
 
         let [hidden, missing] = [HIDDEN_COLLECTION, WORK_COLLECTION].map(|name| {
-            let input = json!({ "command": "view", "collection": name });
-            let refused = run_in(&spaces, &ctx, input).output.unwrap_err();
-            refused.replace(name, "")
+            let refused = smol::block_on(tool_dispatch::run(
+                &ctx.registry,
+                None,
+                CALL_ID.to_owned(),
+                MEMORY_TOOL_NAME,
+                &json!({ "command": "view", "collection": name }),
+                &ctx,
+                Emit::Silent,
+            ));
+            refused.output.as_text().replace(name, "")
         });
 
         assert!(hidden.contains(NOT_VISIBLE), "{hidden}");
         assert_eq!(hidden, missing);
+    }
+
+    #[test]
+    fn a_call_is_checked_once_and_judged_again_when_it_runs() {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        everywhere_in(&spaces.state, WORK_COLLECTION, spaces.home);
+        spaces.share(ItemKind::Memory, WORK_COLLECTION, Some(Access::Use));
+        let ctx = ctx_of(&spaces, spaces.other);
+        let input = json!({ "command": "view", "collection": WORK_COLLECTION });
+        let call = Box::new(checked(input, &spaces.cwd, &ctx));
+
+        spaces.share(ItemKind::Memory, WORK_COLLECTION, None);
+
+        assert!(smol::block_on(call.permission_scopes(&ctx)).is_some());
+        let refused = smol::block_on(call.execute(&ctx)).output.unwrap_err();
+        assert!(refused.contains(NOT_VISIBLE), "{refused}");
     }
 
     #[test_case(write_input(NOTE, EDITED) ; "write")]
@@ -2496,13 +2529,10 @@ mod tests {
         let cwd = tempdir();
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.config.no_global_memory = true;
-        let call = call_at(input, cwd.path());
 
-        let refused = call.reach(&ctx).map(|reach| reach.place).unwrap_err();
+        let refused = smol::block_on(call_at(input, cwd.path()).preflight(&ctx)).unwrap_err();
 
         assert_eq!(refused.to_string(), GLOBAL_WITHHELD);
-        assert!(call.notes_dir(&ctx).is_none());
-        assert!(call.mutation_targets(&ctx).is_empty());
     }
 
     #[test]
@@ -2510,9 +2540,8 @@ mod tests {
         let cwd = tempdir();
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.config.no_global_memory = true;
-        let input = json!({ "command": "write", "path": NOTE, "content": BODY });
 
-        let targets = call_at(input, cwd.path()).mutation_targets(&ctx);
+        let targets = checked(write_input(NOTE, BODY), cwd.path(), &ctx).mutation_targets(&ctx);
 
         assert_eq!(targets, [local_dir(cwd.path()).unwrap().join(NOTE)]);
     }
@@ -2544,9 +2573,9 @@ mod tests {
     /// Every note-touching tool needs a rule for every directory notes can
     /// live in, or the model gets a prompt for its own scratchpad.
     #[test]
-    fn startup_rules_cover_each_tool_that_touches_notes() {
+    fn local_rules_cover_each_tool_that_touches_notes() {
         let temp = tempdir();
-        let rules = startup_rules(temp.path());
+        let rules = local_rules(temp.path());
         assert!(!rules.is_empty(), "the state directory always resolves");
         for tool in iter::once(&MEMORY_TOOL_NAME).chain(FILE_TOOLS) {
             assert!(

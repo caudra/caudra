@@ -203,10 +203,7 @@ fn read_project(
     if config.no_global_memory {
         collections = collections.without_shared();
     }
-    let rules = permission_rules(&collections);
-    permissions
-        .rules
-        .extend(rules.into_iter().flat_map(|(_, rules)| rules));
+    permissions.rules.extend(permission_rules(&collections));
     let memory = MemoryBaseline::adopt(collections, None, config.memory.index)
         .view()
         .map(str::to_owned);

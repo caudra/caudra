@@ -449,12 +449,11 @@ impl TurnAssembler {
     }
 
     /// Lets the tools work without asking in the folders of the memory the
-    /// session sees now, in place of what another session of this process,
-    /// or this one before, was granted.
+    /// session sees now, in place of those it saw before.
     fn grant_memory_folders(&self) {
-        for (owner, rules) in permission_rules(self.memory.collections()) {
-            self.base.permissions.replace_plugin_rules(owner, rules);
-        }
+        self.base
+            .permissions
+            .grant_memory(permission_rules(self.memory.collections()));
     }
 
     pub fn mode(&self) -> Arc<AgentMode> {
@@ -698,8 +697,8 @@ impl TurnAssembler {
 
     /// The prefix of the turn whose last input is `inputs`'s, on `route`:
     /// instructions and memory as they stand, the prompt slots collected now,
-    /// and the cached prefix kept unless it went stale or the memory view was
-    /// taken again.
+    /// and the cached prefix kept unless it went stale, the memory view was
+    /// taken again or the session no longer reads what Caudra learned.
     pub async fn prepare(
         &mut self,
         history: &History,
@@ -725,18 +724,19 @@ impl TurnAssembler {
             cwd: self.cwd(),
         };
         let epoch = history.epoch();
-        let rebuild = self.surface.stale(
-            &key,
-            epoch,
-            rebuild_after(
-                history.as_slice(),
-                route
-                    .effective
-                    .provider
-                    .prompt_cache_ttl(&route.effective.model),
-            ),
-            Instant::now(),
-        );
+        let rebuild = self.instructions.unlearns(&current)
+            || self.surface.stale(
+                &key,
+                epoch,
+                rebuild_after(
+                    history.as_slice(),
+                    route
+                        .effective
+                        .provider
+                        .prompt_cache_ttl(&route.effective.model),
+                ),
+                Instant::now(),
+            );
         let origin = self.base.session_id.clone();
         let memory = self
             .memory
@@ -1397,12 +1397,12 @@ fn binds_thinking(history: &[Message]) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::{Path, PathBuf};
+    use std::fs;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use arc_swap::ArcSwap;
     use caudra_config::ToolKey;
-    use caudra_config::spaces::SpaceContext;
     use caudra_providers::{
         ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, Role,
     };
@@ -1415,10 +1415,11 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::{
-        AgentParams, Collections, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots,
-        TurnAssembler, TurnSession, framed_system, model_purpose, permission_rules, rebuild_after,
-        refreshed_environment, restored_notice, tool_names,
+        AgentParams, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots, TurnAssembler,
+        TurnSession, framed_system, model_purpose, rebuild_after, refreshed_environment,
+        restored_notice, tool_names,
     };
+    use crate::editable_queue::input;
     use crate::memory::store::{MemoryStore, collection_dir};
     use crate::spaces::tests::Fixture;
     use crate::template::{self, Vars};
@@ -1440,6 +1441,16 @@ pub(crate) mod tests {
     const SIGNATURE: &str = "signature";
     const REPLY: &str = "reply";
     const ROOT_CALL: &str = "root";
+    const PROMPT: &str = "go on";
+    const INSTRUCTIONS: &str = "AGENTS.md";
+    const FIRST_RULE: &str = "answer in English";
+    const SECOND_RULE: &str = "answer in German";
+    const NOTE_TOOLS: [&str; 4] = [
+        MEMORY_TOOL_NAME,
+        FILE_WRITE_TOOL_NAME,
+        FILE_EDIT_TOOL_NAME,
+        FILE_APPLY_PATCH_TOOL_NAME,
+    ];
 
     /// A session of `space` in the fixture's folder that has read nothing
     /// yet, on the parameters `configure` leaves.
@@ -1483,43 +1494,71 @@ pub(crate) mod tests {
 
     #[test_case(None, &[] ; "hidden_notes")]
     #[test_case(Some(Access::Read), &[MEMORY_TOOL_NAME] ; "notes_it_reads")]
-    #[test_case(Some(Access::Use), &[MEMORY_TOOL_NAME, FILE_WRITE_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME] ; "notes_it_uses")]
-    fn opening_replaces_startup_grants(access: Option<Access>, granted: &[&str]) {
+    #[test_case(Some(Access::Use), &NOTE_TOOLS ; "notes_it_uses")]
+    fn a_session_works_unasked_in_the_folders_it_sees_whatever_another_opens(
+        access: Option<Access>,
+        granted: &[&str],
+    ) {
         let fixture = Fixture::new(DecidedBy::Operator);
         fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
         fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, access);
-        let mut assembler = assembler(&fixture, fixture.other, |_| {});
-        let permissions = Arc::clone(&assembler.base().permissions);
         let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).unwrap();
-        let folders = [
-            local.source().dir().to_owned(),
-            collection_dir(&fixture.state, &Collection::fallback()),
-        ];
-        let everything = Collections::open(
-            &fixture.state,
-            &fixture.cwd,
-            Some(local),
-            &SpaceContext::detached(),
-        );
-        for (owner, rules) in permission_rules(&everything) {
-            permissions.replace_plugin_rules(owner, rules);
-        }
-
-        smol::block_on(assembler.initialize(&mut History::default())).unwrap();
-
-        let rules = permissions.active_policy();
-        let unasked = |folder: &Path| -> Vec<ToolKey> {
-            let scope = format!("{}/**", folder.display());
-            rules
-                .iter()
-                .filter(|active| active.rule.scope.as_ref() == Some(&scope))
-                .map(|active| active.rule.tool.clone())
-                .collect()
+        let local = local.source().dir().to_owned();
+        let shared = collection_dir(&fixture.state, &Collection::fallback());
+        let process = stub_ctx_in(&fixture.cwd, Vec::new()).permissions;
+        let open = |space| {
+            let mut session = assembler(&fixture, space, |base| {
+                base.permissions = Arc::new(process.fork());
+            });
+            smol::block_on(session.initialize(&mut History::default())).unwrap();
+            session
         };
-        let granted: Vec<ToolKey> = granted.iter().map(|tool| ToolKey::native(tool)).collect();
-        for folder in &folders {
-            assert_eq!(unasked(folder), granted, "{}", folder.display());
-        }
+
+        let [owner, guest] = [fixture.home, fixture.other].map(open);
+
+        let unasked = |session: &TurnAssembler| {
+            let rules = session.base().permissions.active_policy();
+            [&local, &shared].map(|folder| -> Vec<ToolKey> {
+                let scope = format!("{}/**", folder.display());
+                rules
+                    .iter()
+                    .filter(|active| active.rule.scope.as_ref() == Some(&scope))
+                    .map(|active| active.rule.tool.clone())
+                    .collect()
+            })
+        };
+        let keys = |tools: &[&str]| -> Vec<ToolKey> {
+            tools.iter().map(|tool| ToolKey::native(tool)).collect()
+        };
+        assert_eq!(unasked(&owner), [keys(&NOTE_TOOLS), Vec::new()]);
+        assert_eq!(unasked(&guest), [keys(granted), keys(granted)]);
+    }
+
+    #[test]
+    fn a_session_that_no_longer_reads_what_was_learned_gets_a_new_prompt() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, Some(Access::Read));
+        let mut session = assembler(&fixture, fixture.other, |base| {
+            base.tool_output_store = None
+        });
+        let mut history = History::default();
+        smol::block_on(session.initialize(&mut history)).unwrap();
+        let mut quotes = |rule: &str| {
+            fs::write(fixture.cwd.join(INSTRUCTIONS), rule).unwrap();
+            let turn = async {
+                let route = session.route(&AgentMode::Build, false).await?;
+                let input = &mut [input(PROMPT)];
+                session.prepare(&history, input, route).await
+            };
+            smol::block_on(turn).unwrap().system.contains(rule)
+        };
+        assert!(quotes(FIRST_RULE));
+        assert!(!quotes(SECOND_RULE));
+
+        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, None);
+
+        assert!(quotes(SECOND_RULE));
+        assert!(!quotes(FIRST_RULE));
     }
 
     fn reply(transport: ReasoningTransport, thought: bool) -> Message {
