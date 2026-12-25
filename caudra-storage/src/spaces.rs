@@ -137,7 +137,7 @@ INSERT INTO spaces (id, parent, name, created_ms) VALUES
     ('spc_00000000000000000000000002', 'spc_00000000000000000000000001', 'General', 0);
 ALTER TABLE sessions ADD COLUMN space_id TEXT;
 UPDATE sessions SET space_id = 'spc_00000000000000000000000002';
-CREATE INDEX sessions_by_space ON sessions(space_id);
+CREATE INDEX sessions_by_space ON sessions(space_id, id);
 ALTER TABLE messages ADD COLUMN space_id TEXT;
 ALTER TABLE deliveries ADD COLUMN space_id TEXT;
 ALTER TABLE agent_revisions ADD COLUMN limits TEXT CHECK(json_valid(limits));
