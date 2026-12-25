@@ -95,7 +95,7 @@ use crate::nudge::Nudge;
 use crate::peers::{PeerClaim, PeerSession};
 use crate::permissions::PermissionManager;
 use crate::prompt::{HOOKS_MARKER, HostContract};
-use crate::restart::is_resume_nudge;
+use crate::restart::{held_end, is_resume_nudge};
 use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
 use crate::session::prompt_submit::{
@@ -1420,6 +1420,13 @@ impl<'h> Agent<'h> {
             .peers
             .as_ref()
             .is_some_and(PeerSession::take_interrupted);
+        // A turn that goes on by itself leaves the wakes on.
+        let held = held_end(
+            &result,
+            self.config.resume_interrupted,
+            self.cancel.is_cancelled(),
+        )
+        .is_some();
         let reason = match result {
             Ok(reason) => reason,
             Err(AgentError::Cancelled) => {
@@ -1491,11 +1498,13 @@ impl<'h> Agent<'h> {
                     });
                 }
                 self.publish_prepared_context();
-                if let Some(background) = &self.background {
+                if !held && let Some(background) = &self.background {
                     background.suppress_wakes();
                 }
                 self.settle_peer_work(None).await;
-                self.suppress_peer_wakes();
+                if !held {
+                    self.suppress_peer_wakes();
+                }
                 self.close_peer_session();
                 return Err(e);
             }

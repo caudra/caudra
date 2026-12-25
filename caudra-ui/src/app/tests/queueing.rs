@@ -574,6 +574,36 @@ fn an_error_with_nothing_to_resume_offers_no_hint() {
     assert!(!message.contains(queue::CONTINUE_HINT), "got: {message}");
 }
 
+/// The session goes on by itself and through the queue, so the tab keeps both.
+#[test]
+fn a_held_end_keeps_the_queue_and_offers_no_continue() {
+    const FAILED_MARKER: &str = "[Run failed: a limit]";
+    let mut app = test_app();
+    app.run_id = 1;
+    app.open_run(false);
+    app.exit_on_done = true;
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+        crate::history_items(&[
+            Message::user(RESUME_PROMPT_TEXT.into()),
+            Message::synthetic(FAILED_MARKER.into()),
+        ]),
+    ))));
+    app.queue_and_notify(queued_msg(REPLACEMENT_PROMPT));
+    let notice = paused_notice();
+
+    app.update(agent_msg(AgentEvent::Error {
+        message: notice.clone(),
+    }));
+
+    assert_eq!(app.status, Status::Idle);
+    assert_eq!(app.status_bar.flash_text(), Some(notice.as_str()));
+    assert_eq!(app.queue.len(), 1);
+    assert!(app.recoverable_queue.is_empty());
+    let open_run = app.state.session.meta.open_run.as_ref();
+    assert!(open_run.is_some_and(|run| run.shut_down_at.is_some()));
+    assert!(matches!(app.exit_request, ExitRequest::Error));
+}
+
 #[test]
 fn continue_command_is_refused_while_streaming() {
     let mut app = test_app();

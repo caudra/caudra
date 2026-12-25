@@ -458,7 +458,9 @@ version = 14
 # a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at
 # once, `ask` offers to, `off` only says what was interrupted. `auto` asks
 # instead when a resume already crashed once, when the work is older than
-# `resume_max_age_hours`, or when automatic wakes are suppressed.
+# `resume_max_age_hours`, or when automatic wakes are suppressed. The same
+# setting decides whether a turn that a paused space or a spent budget stopped
+# goes on by itself.
 # Type: string.
 # resume_interrupted = "auto"
 
