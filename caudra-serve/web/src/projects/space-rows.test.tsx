@@ -6,6 +6,8 @@ import { AppSidebar } from "#web/components/app-sidebar"
 import { ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import Home from "#web/home/home"
+import { ELSEWHERE } from "#web/projects/scope"
+import { activityLabel } from "#web/sessions/activity-mark"
 import { noSessionsIn } from "#web/sessions/session-list"
 import { click, flush, mount, testId, testIds, type, unmount } from "#web/test/spaces"
 import { chatTab, HOME_TAB } from "@/center/model"
@@ -17,6 +19,7 @@ import { GENERAL, type SpaceId } from "@/spaces/api"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, RELEASE, spacesHub, TWO_RELEASES } from "@/test/spaces"
 
 const APP: Project = { id: "app", root: "/work/app", name: "App", worktrees: null, sessions: [], spaces: [CAUDRA] }
+const TOOLS: Project = { id: "tools", root: "/work/tools", name: "Tools", worktrees: null, sessions: [], spaces: [RELEASE] }
 const SITE: Project = { id: "site", root: "/work/site", name: "Site", worktrees: null, sessions: [], spaces: [CLIENT] }
 
 const row = (id: string, { root }: Project, space: SpaceId | null): ListedSession => ({ id, cwd: root, title: id, name: id, space })
@@ -36,7 +39,7 @@ afterEach(() => {
 
 const ChatTab = () => <output data-testid="chat-tab-name">{useTabFace(chatTab(RESTS.id, SELF_NODE)).label}</output>
 
-/** The sidebar, Home and the tab of the chat {@link RESTS} of a hub whose spaces hold {@link APP} and {@link SITE}, each
+/** The sidebar, Home and the tab of the chat {@link RESTS} of a hub whose spaces hold {@link APP}, {@link TOOLS} and {@link SITE}, each
  * space listing `sessions`. Its other `answers` go by the path before the question mark. */
 async function open(sessions: ListedSession[] = [RELEASED], answers: Record<string, unknown> = {}) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise(() => undefined)) as unknown as typeof globalThis.fetch)
@@ -66,7 +69,7 @@ async function open(sessions: ListedSession[] = [RELEASED], answers: Record<stri
     return { sessions, nextCursor: null }
   }
   await act(async () => store.setState({
-    connection: "online", chatConnection: "open", projectTree: [APP, SITE], refreshProjects: async () => undefined, listSessions: list,
+    connection: "online", chatConnection: "open", projectTree: [APP, TOOLS, SITE], refreshProjects: async () => undefined, listSessions: list,
     known: Object.fromEntries([RELEASED, ASKS, UNDECIDED, RESTS].map((session) => [session.id, session])),
     statuses: { [ASKS.id]: status(ASKS, { blocked: "question" }), [UNDECIDED.id]: status(UNDECIDED, "working") },
     workingOrder: [UNDECIDED.id],
@@ -142,6 +145,19 @@ test("a picked space lists its own sessions and projects, and what waits or work
   expect(rows("session-row")).toEqual([ASKS.id, UNDECIDED.id, RELEASED.id])
   expect(testIds("session-place").map(({ textContent }) => textContent)).toEqual(["Client · Site", "Site", "Release · App"])
   expect(["home-needs", "home-working", "home-resume"].map((section) => rows("home-session", testId(section)!))).toEqual([[ASKS.id], [UNDECIDED.id], [RELEASED.id]])
+  expect(testIds("home-place").map(({ dataset }) => dataset.root)).toEqual([APP.root, TOOLS.root])
+})
+
+test("the button of a picked space tells what waits in other spaces, and Home leaves their files out", async () => {
+  const { store } = await open([])
+  await act(async () => store.setState(({ statuses }) => ({
+    statuses: { ...statuses, [RELEASED.id]: status(RELEASED, { blocked: "question" }) },
+    recentFiles: [APP, SITE].map(({ id }) => ({ node: SELF_NODE, worktree: id, path: "notes.md", at: 0 })),
+  })))
+  await pick(CAUDRA)
+
+  expect(testId("scope-switcher")!.title).toEndWith(`${ELSEWHERE}${activityLabel({ pill: "input", count: 1, subagents: 0, shells: 0 })}`)
+  expect(testId("home-summary", testId("home-files")!)!.textContent).toBe("1 file")
 })
 
 test("the rows of a picked project name a space only where it is not the project's own, whether the session is open or rests", async () => {
