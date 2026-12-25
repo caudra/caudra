@@ -15,7 +15,7 @@ use caudra_agent::cancel::CancelToken;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::commission::GuidanceFrom;
 use caudra_agent::peers::hub::{
-    LIMITS_UNREAD, MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview,
+    LIMITS_UNREAD, MAIL_RETENTION, MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview,
 };
 use caudra_agent::peers::setup::{HubReach, SetupReport};
 use caudra_agent::peers::{
@@ -31,7 +31,7 @@ use caudra_storage::chains::DAY_MS;
 use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef, SpaceId};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
-    MessageSender, NewMessage, WorkState, Worker,
+    MessageSender, NewMessage, REQUEST_EXPIRED, WorkState, Worker,
 };
 use caudra_storage::sessions::{OpenSession, PermissionMode, SESSIONS_DB_FILE, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
@@ -141,6 +141,8 @@ const SPACE_PLACEHOLDER: &str = "{space}";
 const DOLLAR: f64 = 1.0;
 const DOLLAR_SPENT: &str = "The space \"Release\" has spent its budget of $1 a day";
 const SPACE_PAUSED: &str = "The space \"Release\" is paused";
+const GENERAL_PAUSED: &str = "The space \"General\" is paused";
+const NEVER_FAILED: &str = "the commission never failed though its request is lost";
 const TESTER: &str = "tester";
 const APPS_DIR: &str = "apps";
 const REVISIONS_TABLE: &str = "space_revisions";
@@ -1757,6 +1759,36 @@ fn an_approved_commission_wakes_its_assignee_which_claims_it_and_leaves_the_inbo
             .collect::<Vec<_>>(),
         [id]
     );
+}
+
+#[test]
+fn a_commission_whose_request_expires_in_a_paused_space_fails_and_mails_its_requester() {
+    let commissioning = Commissioning::new();
+    let commission = commissioning.request().commission;
+    pause_home(&commissioning.rig, &commission.assignee, true);
+    let approved = commissioning.decide(APPROVE_PATH, commission.id, commission.revision, None);
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    noted(&commissioning.rig, &commission.assignee, GENERAL_PAUSED);
+    let hub = &commissioning.rig.hub;
+    let router = hub.server.links().unwrap().mail_router().unwrap();
+
+    router.sweep(now_ms() + MAIL_RETENTION.as_millis() as u64);
+
+    let mut failed = None;
+    eventually(NEVER_FAILED, || {
+        failed = commissioning.failed();
+        failed.is_some()
+    });
+    let failed = failed.unwrap().commission.unwrap().commission;
+    assert_eq!(
+        (failed.id, failed.reason),
+        (
+            commission.id,
+            Some(format!("{REQUEST_EXPIRED}: {GENERAL_PAUSED}"))
+        )
+    );
+    eventually(NEVER_CLAIMED, || commissioning.requester.has_pending());
+    assert!(commissioning.host.opens().is_empty());
 }
 
 #[test]

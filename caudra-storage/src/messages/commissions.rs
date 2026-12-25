@@ -157,6 +157,8 @@ pub const MAX_EXPIRED_PER_SWEEP: usize = 256;
 pub const MAX_COMMISSION_PAGE: usize = 200;
 /// Why a commission past its deadline failed.
 pub const DEADLINE_EXCEEDED: &str = "deadline_exceeded";
+pub const REQUEST_EXPIRED: &str = "The request expired before its assignee took it";
+pub const REQUEST_UNDELIVERED: &str = "The request could not be delivered to its assignee";
 
 const AWAITING_ACCEPTANCE: &str = "Awaiting acceptance";
 const ATTEMPT_CANCELLED: &str = "cancelled";
@@ -196,6 +198,18 @@ const REPORT_WINDOW_MS: u64 = 60_000;
 const NOTE_COLUMNS: &str = "seq, kind, author, body, message_id, interrupt, created_ms";
 /// Delivery statuses of mail the hub or the recipient still holds unread.
 const UNREAD_STATUSES: &str = "('pending', 'queued', 'held', 'unknown')";
+/// The requests that never reached their assignee, as the hub gave up on
+/// their mail, each with ?2 or ?3 and why. One past its deadline ?1 fails
+/// for that.
+const LOST_REQUESTS: &str = "SELECT c.commission_id,
+         CASE o.outcome WHEN 'expired' THEN ?2 ELSE ?3 END || coalesce(': ' || o.reason, '')
+     FROM mail_outcomes o JOIN commissions c ON c.commission_id = CASE
+         WHEN NOT json_valid(o.delivery) THEN NULL
+         WHEN json_extract(o.delivery, '$.commission.guidance') IS NULL
+         THEN json_extract(o.delivery, '$.commission.id') END
+     WHERE o.outcome IN ('expired', 'dead_lettered') AND c.state = 'requested'
+         AND (c.deadline_ms IS NULL OR c.deadline_ms > ?1)
+     GROUP BY c.commission_id";
 /// Delivery statuses of mail the recipient's conversation took in.
 const READ_STATUSES: &str = "('delivered', 'consumed')";
 const HOLDER_QUERY: &str = "SELECT c.commission_id, w.owner_route FROM commissions c
@@ -1287,7 +1301,8 @@ impl Commissions<'_> {
     }
 
     /// Fails unfinished commissions whose deadline passed by `now_ms`, up
-    /// to [`MAX_EXPIRED_PER_SWEEP`], answering them.
+    /// to [`MAX_EXPIRED_PER_SWEEP`], and those whose request the hub gave up
+    /// on, answering them.
     pub fn expire(&mut self, now_ms: u64) -> Result<Vec<Commission>, CommissionError> {
         let now = sql_ms(now_ms)?;
         let transaction = self.immediate()?;
@@ -1306,14 +1321,23 @@ impl Commissions<'_> {
             )?;
             ids.collect::<Result<Vec<_>, _>>()?
         };
-        let mut expired = Vec::with_capacity(overdue.len());
-        for id in overdue {
+        let lost = {
+            let mut statement = transaction.prepare(LOST_REQUESTS)?;
+            let requests = statement
+                .query_map(params![now, REQUEST_EXPIRED, REQUEST_UNDELIVERED], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+            requests.collect::<Result<Vec<(String, String)>, _>>()?
+        };
+        let overdue = (overdue.into_iter()).map(|id| (id, DEADLINE_EXCEEDED.to_owned()));
+        let mut expired = Vec::new();
+        for (id, reason) in overdue.chain(lost) {
             let id = parse_id(&id)?;
             let mut commission =
                 commission_on(&transaction, &id)?.ok_or(CommissionError::Unknown(id))?;
-            fail_item(&transaction, &commission, DEADLINE_EXCEEDED, now)?;
+            fail_item(&transaction, &commission, &reason, now)?;
             commission.state = CommissionState::Failed;
-            commission.reason = Some(DEADLINE_EXCEEDED.to_owned());
+            commission.reason = Some(reason);
             store(&transaction, &mut commission, now_ms, true)?;
             expired.push(commission);
         }
@@ -2004,12 +2028,13 @@ mod tests {
         GUIDANCE_UNREAD, INTERRUPT_UNREAD, KeptRequest, LONG_GUIDANCE, MAX_GUIDANCE,
         MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS,
         MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NO_HELD_MAIL, NewCommission,
-        NewGuidance, NewReport, NoteKind, Placement, REPORT_WINDOW_MS, Replay, ReportKind,
-        Requested, request_digest,
+        NewGuidance, NewReport, NoteKind, Placement, REPORT_WINDOW_MS, REQUEST_EXPIRED,
+        REQUEST_UNDELIVERED, Replay, ReportKind, Requested, request_digest,
     };
     use crate::StateDir;
     use crate::agents::{AgentRegistry, NewAgent};
     use crate::id::{AgentId, CommissionId, SpaceId};
+    use crate::mail::{AgentPin, MailQueue, NewMail};
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
@@ -2055,6 +2080,14 @@ mod tests {
     const ANSWER: &str = "{\"receipt\":\"first\"}";
     const OTHER_ANSWER: &str = "{\"receipt\":\"second\"}";
     const KEPT: &str = "the first commission must still be kept";
+    const ALIAS: &str = "peer_builder";
+    const PROBLEM: &str = "The space is paused";
+    /// Stands for the id of the commission in the mail below.
+    const THE_COMMISSION: &str = "$id";
+    const REQUEST_MAIL: &str = r#"{"commission":{"id":"$id"}}"#;
+    const GUIDANCE_MAIL: &str = r#"{"commission":{"id":"$id","guidance":{"from":"owner"}}}"#;
+    const OTHER_MAIL: &str = r#"{"text":"$id"}"#;
+    const UNREADABLE_MAIL: &str = "$id";
 
     #[derive(Debug, Clone, Copy)]
     enum Stage {
@@ -2234,6 +2267,40 @@ mod tests {
 
         fn current(&mut self, id: &CommissionId) -> Commission {
             self.commissions().commission(id).unwrap().unwrap()
+        }
+
+        /// Queues `delivery` about `id` for the assignee, where [`PROBLEM`]
+        /// holds it until the hub gives up on it.
+        fn lose_mail(&self, id: &CommissionId, delivery: &str, expired: bool) {
+            let mut queue = MailQueue::open(&self.state).unwrap();
+            queue
+                .insert_pin(&AgentPin {
+                    agent: self.assignee,
+                    alias: ALIAS.into(),
+                    node: NODE.into(),
+                    origin_hub: NODE.into(),
+                    generated: false,
+                    created_ms: NOW_MS,
+                    seen_ms: NOW_MS,
+                })
+                .unwrap();
+            let row = queue
+                .enqueue(&NewMail {
+                    agent: self.assignee,
+                    sender_route: ROUTE.into(),
+                    message_id: KEY.into(),
+                    delivery: delivery.replace(THE_COMMISSION, &id.to_string()),
+                    created_ms: NOW_MS,
+                    expires_ms: LAPSED_MS,
+                    chain: None,
+                })
+                .unwrap();
+            if expired {
+                queue.note_problem(row, PROBLEM).unwrap();
+                queue.expire(LAPSED_MS).unwrap();
+            } else {
+                queue.dead_letter(row, PROBLEM, LAPSED_MS).unwrap();
+            }
         }
 
         fn act(
@@ -3346,6 +3413,42 @@ mod tests {
             owed.iter().map(|owed| owed.id).collect::<Vec<_>>(),
             [expiring.id]
         );
+    }
+
+    #[test_case(true, REQUEST_EXPIRED; "expired")]
+    #[test_case(false, REQUEST_UNDELIVERED; "dead_lettered")]
+    fn a_commission_whose_request_is_lost_fails_once_with_the_reason(expired: bool, lost: &str) {
+        let mut fixture = Fixture::new();
+        let requested = fixture.request(false);
+        fixture.lose_mail(&requested.id, REQUEST_MAIL, expired);
+
+        let failed = fixture.commissions().expire(LAPSED_MS).unwrap();
+
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            (failed[0].id, failed[0].state, failed[0].reason.clone()),
+            (
+                requested.id,
+                CommissionState::Failed,
+                Some(format!("{lost}: {PROBLEM}"))
+            )
+        );
+        let owed = fixture.commissions().due_outcomes(PAGE).unwrap();
+        assert_eq!(owed.len(), 1);
+        assert!(fixture.commissions().expire(LAPSED_MS).unwrap().is_empty());
+    }
+
+    #[test_case(Stage::Requested, GUIDANCE_MAIL; "guidance")]
+    #[test_case(Stage::Requested, OTHER_MAIL; "mail_about_no_commission")]
+    #[test_case(Stage::Requested, UNREADABLE_MAIL; "unreadable_mail")]
+    #[test_case(Stage::Accepted, REQUEST_MAIL; "the_request_of_an_accepted_commission")]
+    fn other_lost_mail_fails_no_commission(stage: Stage, delivery: &str) {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(stage);
+        fixture.lose_mail(&commission.id, delivery, true);
+
+        assert!(fixture.commissions().expire(LAPSED_MS).unwrap().is_empty());
+        assert_eq!(fixture.current(&commission.id).state, commission.state);
     }
 
     #[test_case(true, COMMISSION_RETENTION_MS, 0; "finished_within_retention_stays")]

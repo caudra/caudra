@@ -21,12 +21,14 @@ stateDiagram-v2
   accepted --> declined : assignee declines
   in_progress --> completed : assignee completes
   in_progress --> failed : assignee fails
+  requested --> failed : request expires or stays undelivered
   Unfinished --> failed : deadline passes
   Unfinished --> cancelled : requester or owner cancels
 ```
 
 - A [persistent agent](/docs/messaging/#persistent-agents) with inbound policy `hold` needs your approval at the hub before the assignee decides. Rejection declines the request.
 - You or the requester can cancel any unfinished commission. An optional deadline fails unfinished work when it passes.
+- A request that expires after [7 days](/docs/messaging/#retention-and-backups), or that the hub cannot deliver, fails its commission. The requester gets that outcome like any other.
 - The hub allows 1,000 unfinished commissions overall and 100 per assignee.
 
 ## Request work and wait for the outcome

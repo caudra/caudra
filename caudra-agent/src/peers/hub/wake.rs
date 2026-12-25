@@ -247,6 +247,9 @@ impl<S: MailStore> RouterState<S> {
         }
         match self.store.dead_letter_chain(chain, reason, now_ms) {
             Ok(rows) => {
+                if !rows.is_empty() {
+                    self.deadlines.notify(usize::MAX);
+                }
                 for row in rows {
                     self.waiters.remove(&row);
                     self.offered.remove(&row);

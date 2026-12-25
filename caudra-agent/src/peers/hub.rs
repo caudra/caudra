@@ -881,8 +881,9 @@ struct Router<S> {
     options: RouterOptions,
     history: Option<HubHistory>,
     state: Mutex<RouterState<S>>,
-    /// Notified when a commission gains a deadline, or the router goes.
-    deadlines: Event,
+    /// Notified when a commission gains a deadline or may have lost its
+    /// request, or the router goes.
+    deadlines: Arc<Event>,
 }
 
 impl<S> Drop for Router<S> {
@@ -893,6 +894,8 @@ impl<S> Drop for Router<S> {
 
 struct RouterState<S> {
     store: S,
+    /// The router's own.
+    deadlines: Arc<Event>,
     /// The space tree as last read, current while the store names its revision.
     tree: Arc<SpaceTree>,
     endpoints: BTreeMap<u64, Endpoint>,
@@ -1121,13 +1124,15 @@ impl<S: MailStore> MailRouter<S> {
             false
         });
         let watches = history.is_some();
+        let deadlines = Arc::new(Event::new());
         let router = Arc::new(Router {
             hub,
             options,
             history,
-            deadlines: Event::new(),
+            deadlines: Arc::clone(&deadlines),
             state: Mutex::new(RouterState {
                 store,
+                deadlines,
                 tree: Arc::default(),
                 endpoints: BTreeMap::new(),
                 next_endpoint: 0,
@@ -2645,6 +2650,7 @@ impl<S: MailStore> RouterState<S> {
                         .is_ok_and(|outcome| outcome.is_none())
                 });
                 warn!(expired, "undelivered mail expired after 7 days");
+                self.deadlines.notify(usize::MAX);
             }
             Err(error) => warn!(%error, "expired mail not dropped"),
         }
@@ -2657,6 +2663,7 @@ impl<S: MailStore> RouterState<S> {
             .inspect_err(|error| warn!(%error, row, "dead letter not stored"))
             .ok()?;
         self.waiters.remove(&row);
+        self.deadlines.notify(usize::MAX);
         Some(())
     }
 
