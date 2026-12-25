@@ -34,7 +34,7 @@ private const val GENERAL = "spc_00000000000000000000000002"
 private const val STALE = 412
 private const val UNCONFIRMED = "Could not confirm the change. Refresh the spaces before you try again."
 
-internal enum class Period(val now: String) { DAY("today"), WEEK("this week"), MONTH("this month") }
+internal enum class Period(val now: String, val each: String) { DAY("today", "a day"), WEEK("this week", "a week"), MONTH("this month", "a month") }
 
 internal data class Budget(val usd: Double?, val tokens: Long?)
 
@@ -55,6 +55,9 @@ internal data class SpaceTree(val revision: Long, val used: Boolean, val spaces:
 
     /** The space whose pause holds `space`: itself, or the innermost one around it. */
     fun pausedBy(space: Space): Space? = generateSequence(space) { get(it.parent) }.firstOrNull(Space::paused)
+
+    /** Whether there is work to pause in `space`. The outermost one only holds limits, and the hub refuses to pause it. */
+    fun canPause(space: Space): Boolean = space.parent != null && pausedBy(space) == null
 }
 
 /** One thing a space blocks, and the `body` that allows it there. */
@@ -92,7 +95,7 @@ internal fun spaceBlock(refusal: JSONObject?): SpaceBlock? {
 
 private fun cents(usd: Double) = String.format(Locale.US, "$%,.2f", usd)
 private fun dollars(usd: Double) = cents(usd).removeSuffix(".00")
-private fun count(tokens: Long) = String.format(Locale.US, "%,d", tokens)
+internal fun count(tokens: Long) = String.format(Locale.US, "%,d", tokens)
 
 internal fun spendText(space: Space): String {
     val (usd, tokens, per) = space.spent
@@ -106,11 +109,34 @@ internal fun spendText(space: Space): String {
 internal fun pauseText(tree: SpaceTree, space: Space): String? =
     tree.pausedBy(space)?.let { if (it.id == space.id) "Paused" else "Paused by ${it.name}" }
 
+/** `usd` as its field starts with it, exact and without the dollar sign. */
+internal fun plainDollars(usd: Double): String = usd.toBigDecimal().stripTrailingZeros().toPlainString()
+internal fun dollarsIn(text: String): Double? = text.trim().toDoubleOrNull()?.takeIf(Double::isFinite)
+internal fun tokensIn(text: String): Long? = text.filterNot { it == ',' || it.isWhitespace() }.toLongOrNull()
+
+/** Whether a raise may put `new` in the place of `now`. An amount the budget does not have stays out of it. */
+private fun <T : Comparable<T>> fits(now: T?, spent: T, new: T?) = if (now == null) new == null else new != null && new >= now && new > spent
+
+/** The limits of `space` with `raised` as the amounts of its budget, null while that does not raise them above what was spent. */
+internal fun raisedLimits(space: Space, raised: Budget): JSONObject? {
+    val budget = space.budget
+    if (budget == null || raised == budget) return null
+    if (!fits(budget.usd, space.spent.usd, raised.usd) || !fits(budget.tokens, space.spent.tokens, raised.tokens)) return null
+    return JSONObject(space.limits.toString()).apply { getJSONObject("budget").putOpt("usd", raised.usd).putOpt("tokens", raised.tokens) }
+}
+
 internal class SpacesApi(private val client: ServerClient, private val server: Server) {
     suspend fun tree(): SpaceTree = withContext(Dispatchers.Default) { parseSpaces(client.request(server, "GET", PATH)) }
 
     suspend fun allow(block: SpaceBlock, revision: Long, preview: Boolean = false): Written =
         write("POST", "${block.space}/allow${if (preview) "?preview=true" else ""}", JSONObject(block.body), revision)
+
+    suspend fun pause(space: String, paused: Boolean, revision: Long): Written =
+        write("PATCH", space, JSONObject().put("paused", paused), revision)
+
+    /** Replaces all limits of `space`. */
+    suspend fun limit(space: String, limits: JSONObject, revision: Long): Written =
+        write("PATCH", space, JSONObject().put("limits", limits), revision)
 
     private suspend fun write(method: String, path: String, body: JSONObject, revision: Long): Written = withContext(Dispatchers.Default) {
         JSONObject(client.request(server, method, "$PATH/$path", body, ifMatch = revision))

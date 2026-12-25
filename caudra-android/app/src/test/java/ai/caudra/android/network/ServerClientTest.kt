@@ -659,6 +659,11 @@ class ServerClientTest {
         hubAt(5)
         assertEquals(5, spaces.change { allow(block, 5) }.revision)
         assertEquals(listOf(allow(5), read), asked())
+
+        fun patch(body: String) = """PATCH /api/spaces/spc_a "5" $body"""
+        spaces.change { pause("spc_a", true, 5) }
+        spaces.change { limit("spc_a", JSONObject("""{"effort":"low"}"""), 5) }
+        assertEquals(listOf(patch("""{"paused":true}"""), read, patch("""{"limits":{"effort":"low"}}"""), read), asked())
     }
 
     @Test fun aCallMayBoundHowLongTheServerStaysSilent() = runBlocking {

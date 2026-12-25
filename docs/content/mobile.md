@@ -292,7 +292,7 @@ Open `Archived sessions` to find sessions you archived.
 
 ### Spaces
 
-Once the hub has [spaces](/docs/spaces/), `Spaces` in the hub menu shows what each one spent. When a space blocks a tool, the card has a button that allows it. A chat works in the space of its folder's project.
+Once the hub has [spaces](/docs/spaces/), `Spaces` in the hub menu shows what each one spent. You can pause or resume a space and raise its budget there. When a space blocks a tool, the card has a button that allows it. A chat works in the space of its folder's project.
 
 ### Approve a call
 
