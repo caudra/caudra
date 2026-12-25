@@ -313,6 +313,12 @@ pub fn split_scoped(key: &str) -> (SpaceId, &str) {
         .unwrap_or((GENERAL, key))
 }
 
+/// The space of a session as clients are told it: left out for General, and
+/// `null` while nobody decided it.
+pub fn told_space(space: Option<SpaceId>) -> Option<Option<SpaceId>> {
+    (space != Some(GENERAL)).then_some(space)
+}
+
 text_enum!(Access as "space item access" {
     Home = "home",
     Use = "use",
@@ -759,13 +765,23 @@ impl SpaceTree {
 }
 
 /// The spaces of a hub, as it sends them to a machine it manages.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HubTree {
     /// Every space, and the things the hub decided about. Here a thing that
     /// belongs to General has a row that says so.
     pub tree: SpaceTree,
     /// Each space that is gone, with the one that now has what it held.
     pub gone: BTreeMap<SpaceId, SpaceId>,
+}
+
+impl HubTree {
+    /// As [`Spaces::resolve`] answers it.
+    pub fn resolve(&self, space: SpaceId) -> Option<SpaceId> {
+        match self.tree.get(space) {
+            Some(space) => Some(space.id),
+            None => self.gone.get(&space).copied(),
+        }
+    }
 }
 
 /// A space to create.

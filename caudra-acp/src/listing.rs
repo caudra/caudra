@@ -3,16 +3,19 @@ use std::path::Path;
 use agent_client_protocol_schema::v1::{
     Error as AcpError, ListSessionsRequest, ListSessionsResponse, Meta, SessionId, SessionInfo,
 };
+use caudra_agent::spaces;
 use caudra_storage::StateDir;
-use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
+use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef, SpaceId};
 use caudra_storage::sessions::{
     ListingKey, SessionDatabase, SessionListing, SessionPreview, private_sessions,
 };
+use caudra_storage::spaces::{SpaceError, SpaceTree, told_space};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::errors::{internal, invalid_params};
+use crate::lifecycle::{META_SPACE, requested_space};
 use crate::translate::META_NAMESPACE;
 
 const PAGE_SIZE: usize = 100;
@@ -28,8 +31,9 @@ const META_ARCHIVED: &str = "archived";
 
 /// The local sessions a client may load, a page at a time: the pinned ones
 /// first in their order, then the rest newest first, the archived ones only
-/// when `_meta.caudra.archived` asks for them alone. Only sessions with an
-/// absolute cwd are listed, as the TUI's picker does.
+/// when `_meta.caudra.archived` asks for them alone, and only those of one
+/// space and the spaces inside it when `_meta.caudra.space` names one. Only
+/// sessions with an absolute cwd are listed, as the TUI's picker does.
 pub(crate) fn list_sessions(
     storage: &StateDir,
     request: &ListSessionsRequest,
@@ -39,6 +43,7 @@ pub(crate) fn list_sessions(
         cwd => cwd.map(Path::to_string_lossy),
     };
     let archived = archived_only(request.meta.as_ref())?;
+    let space = requested_space(request.meta.as_ref())?;
     let mut after = request
         .cursor
         .as_deref()
@@ -50,6 +55,17 @@ pub(crate) fn list_sessions(
         .transpose()?;
     let database = SessionDatabase::open_state(storage).map_err(|error| internal(&error))?;
     let private = private_sessions(storage).map_err(|error| internal(&error))?;
+    let tree = spaces::open(storage)
+        .map_err(SpaceError::from)
+        .and_then(|database| database.spaces().tree())
+        .map_err(|error| internal(&error))?;
+    let within = space.map(|space| tree.within(space));
+    let listed = |row: &SessionListing| {
+        !private.contains(&row.id)
+            && within
+                .as_ref()
+                .is_none_or(|within| row.space.is_some_and(|space| within.contains(&space)))
+    };
     let mut page = Vec::new();
     loop {
         let rows = database
@@ -57,7 +73,7 @@ pub(crate) fn list_sessions(
             .map_err(|error| internal(&error))?;
         let last_page = rows.len() <= PAGE_SIZE;
         after = rows.last().map(SessionListing::key);
-        page.extend(rows.into_iter().filter(|row| !private.contains(&row.id)));
+        page.extend(rows.into_iter().filter(&listed));
         if last_page || page.len() > PAGE_SIZE {
             break;
         }
@@ -71,18 +87,18 @@ pub(crate) fn list_sessions(
     let sessions = page
         .into_iter()
         .filter(|row| Path::new(&row.cwd).is_absolute())
-        .map(|row| session_info(&database, row))
+        .map(|row| session_info(&database, &tree, row))
         .collect();
     Ok(ListSessionsResponse::new(sessions).next_cursor(next_cursor))
 }
 
 /// A session as listed. A history that cannot be read previews nothing
 /// rather than failing the page.
-fn session_info(database: &SessionDatabase, row: SessionListing) -> SessionInfo {
+fn session_info(database: &SessionDatabase, tree: &SpaceTree, row: SessionListing) -> SessionInfo {
     let preview = previewed(database, row.id);
     let updated_at = rfc3339(row.updated_at);
     let pin_order = row.arrangement.pin_order;
-    let meta = Meta::from_iter([(
+    let mut meta = Meta::from_iter([(
         META_NAMESPACE.to_owned(),
         json!({
             "model": row.model,
@@ -94,6 +110,7 @@ fn session_info(database: &SessionDatabase, row: SessionListing) -> SessionInfo 
             "archivedAt": row.arrangement.archived_at.and_then(rfc3339),
         }),
     )]);
+    name_space(&mut meta, tree, row.space);
     SessionInfo::new(
         SessionId::from(SessionRef::from(row.id).to_string()),
         row.cwd,
@@ -101,6 +118,14 @@ fn session_info(database: &SessionDatabase, row: SessionListing) -> SessionInfo 
     .title(listed_title(&row.title))
     .updated_at(updated_at)
     .meta(meta)
+}
+
+/// Names the space of a listed session in its `meta` as clients are told it, while anyone uses
+/// spaces.
+pub(crate) fn name_space(meta: &mut Meta, tree: &SpaceTree, space: Option<SpaceId>) {
+    if let Some(space) = told_space(space).filter(|_| tree.is_used()) {
+        meta.entry(META_NAMESPACE).or_insert_with(|| json!({}))[META_SPACE] = json!(space);
+    }
 }
 
 /// The title a listing shows for a session named `title`.
@@ -182,9 +207,14 @@ mod tests {
 
     use caudra_storage::id::SessionId as CaudraSessionId;
     use caudra_storage::sessions::{Pin, SessionArrangement, SessionLease, hold_lease_catalog};
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
 
     use super::*;
-    use crate::test_support::{FIXTURE_SESSION_ID, FRAME_TIMEOUT, OFFLINE_SPEC, web_fixture};
+    use crate::lifecycle::SPACE_NOT_AN_ID;
+    use crate::test_support::{
+        ACTOR, CLIENT_SPACE, FIXTURE_SESSION_ID, FRAME_TIMEOUT, OFFLINE_SPEC, web_fixture,
+    };
 
     const PROJECT: &str = "/project";
     const ELSEWHERE: &str = "/elsewhere";
@@ -198,6 +228,12 @@ mod tests {
     const ARCHIVED: &str = "archived";
     const PIN_PLACE: i64 = 2;
     const CURSOR_SEPARATOR: char = '.';
+    const FIXTURE_SPACE: &str = "spc_01kd0000000000000000000001";
+    const IN_GENERAL: &str = "ses_01kd0000000000000000000004";
+    const IN_SPACE: &str = "ses_01kd0000000000000000000005";
+    const UNDECIDED: &str = "ses_01kd0000000000000000000006";
+    /// A listed session as clients read it before there were spaces.
+    const WITHOUT_SPACES: &str = r#"{"sessions":[{"sessionId":"ses_0vkjvr2phecyyz4a0pmkzqbyq8","cwd":"/project","title":"rename foo to bar","updatedAt":"2023-11-14T22:13:20Z","_meta":{"caudra":{"model":"openai/gpt-5","firstPrompt":null,"lastPrompt":null,"lastReply":null,"pinned":false,"pinOrder":null,"archivedAt":null}}}]}"#;
 
     fn save(storage: &StateDir, cwd: &str, updated_at: u64, title: &str) -> SessionId {
         save_with(storage, cwd, updated_at, title, &[])
@@ -250,11 +286,31 @@ mod tests {
         database.set_archived(id, archived).unwrap();
     }
 
-    fn asking_archived(archived: Value) -> ListSessionsRequest {
+    fn asking(field: &str, value: Value) -> ListSessionsRequest {
         ListSessionsRequest::new().meta(Meta::from_iter([(
             META_NAMESPACE.to_owned(),
-            json!({ META_ARCHIVED: archived }),
+            json!({ field: value }),
         )]))
+    }
+
+    fn asking_archived(archived: Value) -> ListSessionsRequest {
+        asking(META_ARCHIVED, archived)
+    }
+
+    /// A pinned session with nothing said in it, archived since.
+    fn row(id: &str, space: Option<SpaceId>) -> SessionListing {
+        SessionListing {
+            id: id.parse::<SessionRef>().unwrap().id(),
+            title: TITLE.to_owned(),
+            cwd: PROJECT.to_owned(),
+            model: OFFLINE_SPEC.to_owned(),
+            updated_at: UPDATED_AT,
+            arrangement: SessionArrangement {
+                pin_order: Some(PIN_PLACE),
+                archived_at: Some(UPDATED_AT),
+            },
+            space,
+        }
     }
 
     /// The pinned session lists ahead of a newer one, and the archived one
@@ -319,21 +375,11 @@ mod tests {
         let request = asking_archived(json!(true))
             .cwd(PathBuf::from(PROJECT))
             .cursor(cursor_at(UPDATED_AT));
-        let row = SessionListing {
-            id: FIXTURE_SESSION_ID.parse::<SessionRef>().unwrap().id(),
-            title: TITLE.to_owned(),
-            cwd: PROJECT.to_owned(),
-            model: OFFLINE_SPEC.to_owned(),
-            updated_at: UPDATED_AT,
-            arrangement: SessionArrangement {
-                pin_order: Some(PIN_PLACE),
-                archived_at: Some(UPDATED_AT),
-            },
-        };
+        let row = row(FIXTURE_SESSION_ID, None);
         let next_cursor = row.key().to_string();
         let database = SessionDatabase::open_state(&storage).unwrap();
-        let page = ListSessionsResponse::new(vec![session_info(&database, row)])
-            .next_cursor(Some(next_cursor.clone()));
+        let row = session_info(&database, &SpaceTree::default(), row);
+        let page = ListSessionsResponse::new(vec![row]).next_cursor(Some(next_cursor.clone()));
 
         web_fixture(
             "session-list-request",
@@ -343,6 +389,60 @@ mod tests {
 
         assert!(list_sessions(&storage, &request).is_ok());
         assert!(next_cursor.parse::<ListingKey>().is_ok());
+    }
+
+    /// What the web client parses once spaces are used: a listing of one space
+    /// it asks for, and a session of each kind.
+    #[test]
+    fn a_list_names_spaces_as_the_web_client_reads_them() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let database = SessionDatabase::open_state(&storage).unwrap();
+        let used = NewSpace {
+            name: CLIENT_SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        database.spaces().create(used, ACTOR).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        let space = FIXTURE_SPACE.parse().unwrap();
+        let request = asking(META_SPACE, json!(FIXTURE_SPACE));
+        let sessions = [
+            (IN_GENERAL, Some(GENERAL)),
+            (IN_SPACE, Some(space)),
+            (UNDECIDED, None),
+        ]
+        .map(|(id, space)| session_info(&database, &tree, row(id, space)));
+
+        web_fixture(
+            "session-list-space-request",
+            &json!({ "_meta": request.meta }),
+        );
+        web_fixture(
+            "session-list-space",
+            &json!(ListSessionsResponse::new(sessions.into())),
+        );
+
+        assert!(list_sessions(&storage, &request).is_ok());
+    }
+
+    #[test_case(Some(GENERAL); "in_general")]
+    #[test_case(None; "undecided")]
+    fn a_session_is_listed_as_before_while_nobody_uses_spaces(space: Option<SpaceId>) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let mut session = StoredSession::new(OFFLINE_SPEC, PROJECT);
+        session.id = FIXTURE_SESSION_ID.parse::<SessionRef>().unwrap().id();
+        session.set_title(TITLE.to_owned());
+        session.set_space(space);
+        session.updated_at = UPDATED_AT;
+        let mut database = SessionDatabase::open(&storage).unwrap();
+        database.save(&session, None).unwrap();
+
+        let listed = listed(&storage, ListSessionsRequest::new());
+
+        assert_eq!(serde_json::to_string(&listed).unwrap(), WITHOUT_SPACES);
     }
 
     #[test]
@@ -525,6 +625,7 @@ mod tests {
     #[test_case(ListSessionsRequest::new().cursor(format!("first{}", cursor_at(UPDATED_AT))), INVALID_CURSOR ; "cursor_with_a_malformed_pin_place")]
     #[test_case(asking_archived(json!("yes")), ARCHIVED_NOT_BOOLEAN ; "archived_not_a_boolean")]
     #[test_case(asking_archived(Value::Null), ARCHIVED_NOT_BOOLEAN ; "archived_null")]
+    #[test_case(asking(META_SPACE, json!(CLIENT_SPACE)), SPACE_NOT_AN_ID ; "space_not_an_id")]
     fn a_malformed_request_is_invalid_params(request: ListSessionsRequest, detail: &str) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());

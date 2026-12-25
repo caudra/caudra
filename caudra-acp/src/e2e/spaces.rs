@@ -1,32 +1,41 @@
-//! The space a `session/new` works in: the one its client named, else General.
+//! The space a `session/new` works in: the one its client named, else General. And the sessions of
+//! a space that a `session/list` answers.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use caudra_agent::{StoredSession, projects};
 use caudra_config::limits::{Blocked, LevelOwner, LimitPart, ModelUse, Refusal};
 use caudra_providers::timing::timed_for_tests;
 use caudra_storage::StateDir;
 use caudra_storage::id::SpaceId;
+use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::methods::SESSION_NEW;
+use super::methods::{SESSION_LIST, SESSION_NEW};
 use super::{Client, Host, Models, Reply, ScriptedModel, isolated, params, runtime_for};
-use crate::errors::{DATA_DETAILS, DATA_KIND, DATA_REFUSAL, LIMIT_REFUSED_KIND};
+use crate::errors::{
+    CONFIRM_PROJECT_KIND, DATA_DETAILS, DATA_KIND, DATA_REFUSAL, LIMIT_REFUSED_KIND,
+};
 use crate::lifecycle::{META_MODEL, META_SPACE, SPACE_NOT_AN_ID};
 use crate::methods::{PERMISSIONS_CONFIG_ID, permission_mode_id};
 use crate::observe::SESSION_OBSERVE;
 use crate::outbound::TURN_ENDED_METHOD;
 use crate::server::CONNECTION_BUDGET_BYTES;
-use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC};
+use crate::test_support::{CLIENT_SPACE, OFFLINE_SPEC, SELECTED_SPEC, client_space};
 use crate::translate::META_NAMESPACE;
 use crate::{AcpParams, AcpRuntime, locked};
 
 const PROJECT: &str = "spaces";
+const STORED_CWD: &str = "/project";
 const SPACE: &str = "Release";
+/// A space inside [`SPACE`].
+const INNER: &str = "Hotfix";
 const ACTOR: &str = "test";
 const MODEL_CATEGORY: &str = "model";
 const PROMPT: &str = "Say hello.";
@@ -43,13 +52,25 @@ fn only(model: &str) -> Limits {
 
 /// A space whose agents may chat with `model` alone.
 fn space_with(model: &str) -> SpaceId {
+    create(SPACE, ALL_SPACES, only(model))
+}
+
+fn create(name: &str, parent: SpaceId, limits: Limits) -> SpaceId {
     let space = NewSpace {
-        name: SPACE.to_owned(),
-        parent: ALL_SPACES,
-        limits: only(model),
+        name: name.to_owned(),
+        parent,
+        limits,
         default_mode: None,
     };
     database().spaces().create(space, ACTOR).unwrap().id
+}
+
+/// A session of `cwd` stored in `space`.
+fn stored(space: Option<SpaceId>, cwd: &str) -> String {
+    let mut session = StoredSession::new(OFFLINE_SPEC, cwd);
+    session.set_space(space);
+    database().save(&session, None).unwrap();
+    session.id.to_string()
 }
 
 /// Params whose sessions ask their space before each request, as they do of every real provider.
@@ -78,6 +99,21 @@ fn start(client: &mut Client, cwd: &Path, meta: Value) -> Value {
         json!({"cwd": cwd, "mcpServers": [], "_meta": {META_NAMESPACE: meta}}),
     );
     client.response(id)
+}
+
+/// The sessions that a `session/list` asked with `meta` answers, each with what it says of its
+/// space.
+fn listed(client: &mut Client, meta: Value) -> BTreeMap<String, Option<Value>> {
+    let id = client.request(SESSION_LIST, json!({"_meta": {META_NAMESPACE: meta}}));
+    let answer = client.response(id);
+    let rows = answer["result"]["sessions"].as_array().unwrap();
+    rows.iter()
+        .map(|row| {
+            let space = row["_meta"][META_NAMESPACE].get(META_SPACE);
+            let id = row["sessionId"].as_str().unwrap();
+            (id.to_owned(), space.cloned())
+        })
+        .collect()
 }
 
 /// The option of the session just `started` whose `key` is `named`.
@@ -195,6 +231,73 @@ fn a_start_its_space_cannot_take_is_refused(meta: fn(SpaceId) -> Value, reason: 
         let refused = start(&mut client, &cwd, meta(space));
 
         assert_eq!(refused["error"]["data"], reason, "{refused}");
+    });
+}
+
+/// A folder whose project Caudra only guessed starts nothing until the user says whether it is
+/// that project. The answer names what the web page needs to ask, and the folder as the machine
+/// knows it.
+#[test_case(|client, cwd| start(client, cwd, json!({})); "a_new_session")]
+#[test_case(
+    |client, cwd| client.load(&json!(stored(None, &cwd.to_string_lossy())), cwd).pop().unwrap();
+    "a_stored_session_nobody_decided_the_space_of"
+)]
+fn an_unconfirmed_folder_answers_what_to_ask(open: fn(&mut Client, &Path) -> Value) {
+    isolated(|| {
+        let state = StateDir::resolve().unwrap();
+        let mut client = Client::start();
+        client.initialize();
+        let (cwd, _script) = client.project(PROJECT);
+        let space = client_space(&state, &cwd);
+        let folder = database().project_registry().bindings().unwrap().remove(0);
+        let project = folder.decision.project.unwrap();
+        projects::bind(&state, &cwd, project, DecidedBy::Auto).unwrap();
+
+        let refused = open(&mut client, &cwd);
+
+        let error = &refused["error"];
+        assert_eq!(
+            error["data"],
+            json!({
+                DATA_DETAILS: error["message"],
+                DATA_KIND: CONFIRM_PROJECT_KIND,
+                "folder": folder.root,
+                "localId": folder.local_id,
+                "project": { "id": project, "name": CLIENT_SPACE },
+                "space": { "id": space, "path": CLIENT_SPACE },
+            }),
+            "{refused}"
+        );
+    });
+}
+
+#[test]
+fn a_list_of_a_space_holds_its_inner_spaces() {
+    isolated(|| {
+        let outer = create(SPACE, ALL_SPACES, Limits::default());
+        let inner = create(INNER, outer, Limits::default());
+        let saved = |space| stored(space, STORED_CWD);
+        let in_outer = (saved(Some(outer)), Some(json!(outer)));
+        let in_inner = (saved(Some(inner)), Some(json!(inner)));
+        let in_general = (saved(Some(GENERAL)), None);
+        let undecided = (saved(None), Some(Value::Null));
+        let mut client = Client::start();
+        client.initialize();
+
+        let everywhere = listed(&mut client, json!({}));
+        let [of_outer, of_inner, of_general] =
+            [outer, inner, GENERAL].map(|space| listed(&mut client, json!({META_SPACE: space})));
+
+        assert_eq!(of_inner, BTreeMap::from([in_inner.clone()]));
+        assert_eq!(
+            of_outer,
+            BTreeMap::from([in_outer.clone(), in_inner.clone()])
+        );
+        assert_eq!(of_general, BTreeMap::from([in_general.clone()]));
+        assert_eq!(
+            everywhere,
+            BTreeMap::from([in_outer, in_inner, in_general, undecided])
+        );
     });
 }
 

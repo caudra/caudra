@@ -466,6 +466,22 @@ pub struct InventorySession {
     /// The holder's tenure of the session, which a Move names as its
     /// expected epoch.
     pub epoch: Counter,
+    /// The space the session works in, `null` while nobody decided it. Absent
+    /// for General, and from a node that has no spaces or is too old to tell.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub space: Option<Option<String>>,
+}
+
+/// Reads a field that is there, where `null` tells something else than the
+/// field left out.
+fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// A subagent a session runs, as a status tells it.

@@ -86,9 +86,13 @@ pub enum EnterError {
 #[derive(Debug)]
 pub struct Guess {
     pub folder: PathBuf,
+    /// What this machine binds the folder under.
+    pub local_id: String,
     pub project: ProjectId,
     pub name: String,
-    /// The path of the space the project belongs to.
+    /// The space the project belongs to.
+    pub space: SpaceId,
+    /// The path of that space.
     pub home: String,
 }
 
@@ -191,19 +195,24 @@ fn space_for(
         return Ok(asked.unwrap_or(home));
     }
     let name = project_name(database, project)?;
-    let home = tree.path(home);
+    let path = tree.path(home);
     Err(match asked {
         Some(asked) if confirmed => EnterError::NotShared {
             project: name,
-            home,
+            home: path,
             asked: tree.path(asked),
         },
-        _ => EnterError::Unconfirmed(Box::new(Guess {
-            folder: projects::checkout_of(cwd).0,
-            project,
-            name,
-            home,
-        })),
+        _ => {
+            let (folder, local_id) = projects::checkout_of(cwd);
+            EnterError::Unconfirmed(Box::new(Guess {
+                folder,
+                local_id,
+                project,
+                name,
+                space: home,
+                home: path,
+            }))
+        }
     })
 }
 

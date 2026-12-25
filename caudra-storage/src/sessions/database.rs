@@ -5697,8 +5697,9 @@ impl SessionDatabase {
         ])?;
         let mut listings = Vec::new();
         while let Some(row) = rows.next()? {
+            let id = id_from_row(row, 0)?;
             listings.push(SessionListing {
-                id: id_from_row(row, 0)?,
+                id,
                 title: row.get(1)?,
                 cwd: row.get(2)?,
                 model: row.get(3)?,
@@ -5710,6 +5711,7 @@ impl SessionDatabase {
                         .map(|at| from_i64(at, "sessions.archived_at"))
                         .transpose()?,
                 },
+                space: session_space(&self.connection, id)?,
             });
         }
         Ok(listings)

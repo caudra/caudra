@@ -3056,8 +3056,10 @@ mod tests {
     fn only_yes_or_no_settles_a_folder(typed: &str, answer: Option<bool>, questions: usize) {
         let guess = Guess {
             folder: TEST_CWD.into(),
+            local_id: String::new(),
             project: ProjectId::generate(),
             name: PROJECT.to_owned(),
+            space: SpaceId::generate(),
             home: OTHER_SPACE.to_owned(),
         };
         let mut shown = Vec::new();
