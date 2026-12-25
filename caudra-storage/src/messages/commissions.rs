@@ -1994,6 +1994,7 @@ fn live_row(row: &Row<'_>) -> Result<Option<CommissionLive>, SessionError> {
 mod tests {
     use std::slice;
 
+    use serde_json::Value;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -2007,13 +2008,18 @@ mod tests {
         Requested, request_digest,
     };
     use crate::StateDir;
-    use crate::id::{AgentId, CommissionId};
+    use crate::agents::{AgentRegistry, NewAgent};
+    use crate::id::{AgentId, CommissionId, SpaceId};
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
         MessageSender, NewMessage, PENDING, Retention, WorkRefusal, Worker,
     };
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{self, ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
 
+    const PRIVATE_NAME: &str = "Private";
+    const USER: &str = "user";
     const NOW_MS: u64 = 1_800_000_000_000;
     const LAPSED_MS: u64 = NOW_MS + LEASE_MS + 1;
     const KEY: &str = "review-42";
@@ -2126,6 +2132,7 @@ mod tests {
                     session: ASSIGNEE_ADDRESS.into(),
                     name: None,
                     handle: None,
+                    space: None,
                 },
                 request: NewMessage {
                     message_id: key.into(),
@@ -2144,6 +2151,7 @@ mod tests {
                         token: None,
                         node_label: None,
                         hold: false,
+                        space: None,
                     },
                     text: text.into(),
                     reply_to: None,
@@ -2527,6 +2535,100 @@ mod tests {
             })
             .collect();
         assert_eq!(revisions, [1, 2]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Requester {
+        Session,
+        Agent,
+        SharedAgent,
+    }
+
+    #[test_case(true, Requester::Session, [true, true]; "a_session_of_this_space")]
+    #[test_case(true, Requester::Agent, [true, true]; "an_agent_of_this_space")]
+    #[test_case(false, Requester::Session, [false, false]; "a_session_of_another_space")]
+    #[test_case(false, Requester::Agent, [false, false]; "an_agent_of_another_space")]
+    #[test_case(false, Requester::SharedAgent, [true, false]; "a_shared_agent_of_another_space")]
+    fn an_event_names_the_requester_where_it_is_known(
+        neighbours: bool,
+        requester: Requester,
+        [named, located]: [bool; 2],
+    ) {
+        let mut fixture = Fixture::new();
+        let mut registry = AgentRegistry::open(&fixture.state).unwrap();
+        let private = NewSpace {
+            name: PRIVATE_NAME.into(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let private = registry.spaces().create(private, USER).unwrap().id;
+        let home = if neighbours { GENERAL } else { private };
+        let mut register = |id: AgentId, space: SpaceId, persistent: bool| {
+            let agent = NewAgent {
+                id,
+                node: NODE.into(),
+                origin_hub: NODE.into(),
+                generated: false,
+                created_ms: NOW_MS,
+            };
+            registry.register(&agent).unwrap();
+            let (id, db) = (id.to_string(), fixture.log.database.connection());
+            db.execute(
+                "INSERT INTO agent_aliases (alias, generation, agent_id, requires_agent_id, bound_ms)
+                 VALUES (?1, 1, ?2, 0, 0)",
+                [scoped(space, &id.to_lowercase()), id.clone()],
+            )
+            .unwrap();
+            if persistent {
+                db.execute(
+                    "UPDATE agents SET persistent = 1 WHERE agent_id = ?1",
+                    [&id],
+                )
+                .unwrap();
+                spaces::place(db, ItemKind::Agent, &id, space, USER).unwrap();
+            }
+        };
+        register(fixture.assignee, GENERAL, false);
+        register(
+            fixture.requester,
+            home,
+            !matches!(requester, Requester::Session),
+        );
+        if matches!(requester, Requester::SharedAgent) {
+            registry
+                .spaces()
+                .share(
+                    ItemKind::Agent,
+                    &fixture.requester.to_string(),
+                    GENERAL,
+                    Some(Access::Use),
+                    USER,
+                )
+                .unwrap();
+        }
+        let (commission, _) = fixture.reach(Stage::Accepted);
+        let author = Some(fixture.requester);
+        fixture
+            .commissions()
+            .guide(&commission.id, None, &guidance(author, false), NOW_MS)
+            .unwrap();
+
+        let events = MailEvents::open(&fixture.state).unwrap();
+        let (_, shown) = events.after_in(GENERAL, 0, usize::MAX).unwrap();
+        assert_eq!(shown.len(), events.after(0, usize::MAX).unwrap().len());
+        for logged in shown {
+            let body: Value = serde_json::from_str(&logged.event.body).unwrap();
+            if logged.event.kind == EventKind::CommissionNote {
+                assert_eq!(body.get("author").is_some(), named);
+                continue;
+            }
+            assert_eq!(body.get("requester").is_some(), named);
+            assert_eq!(body.get("requester_route").is_some(), located);
+        }
+        if !neighbours {
+            assert_eq!(events.after_in(private, 0, usize::MAX).unwrap().1, []);
+        }
     }
 
     #[test]
@@ -2975,6 +3077,7 @@ mod tests {
                 session: ASSIGNEE_ADDRESS.into(),
                 name: None,
                 handle: None,
+                space: None,
             };
             self.log
                 .record(&message, slice::from_ref(&recipient))

@@ -1637,6 +1637,7 @@ impl Sender {
                 .cloned(),
             node_label: self.node.as_ref().map(|node| node.label.clone()),
             hold: self.external_hold,
+            space: None,
         }
     }
 

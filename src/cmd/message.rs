@@ -1339,6 +1339,7 @@ mod tests {
                     token: None,
                     node_label: None,
                     hold: false,
+                    space: None,
                 },
                 text: text.into(),
                 reply_to: None,
@@ -1358,6 +1359,7 @@ mod tests {
             status: HELD.into(),
             reason: Some(REASON.into()),
             updated_ms: SENT_MS,
+            space: None,
         }
     }
 

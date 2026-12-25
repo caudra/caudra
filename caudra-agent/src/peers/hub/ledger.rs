@@ -155,6 +155,7 @@ impl Destination {
             session: self.session.clone(),
             name: Some(self.title.clone()),
             handle: self.handle.clone(),
+            space: None,
         }
     }
 
@@ -280,6 +281,7 @@ impl HubHistory {
                             session: queued.unwrap_or(session),
                             name: (!name.is_empty()).then_some(name),
                             handle,
+                            space: None,
                         },
                         Some(&node),
                         &status,
@@ -953,6 +955,7 @@ impl<S: MailStore> MailConnection<S> {
                     session: session.clone(),
                     name: None,
                     handle: None,
+                    space: None,
                 };
                 match future::block_on(ledger.record_direct(
                     delivery.history_entry(now),
@@ -1105,6 +1108,7 @@ impl<S: MailStore> MailConnection<S> {
             session: session.clone(),
             name: None,
             handle: None,
+            space: None,
         };
         let recorded = future::block_on(ledger.history.query({
             let (request, run) = (request.clone(), Arc::clone(&run));
@@ -1665,6 +1669,7 @@ impl<S: MailStore> MailRouter<S> {
                 entry.sender.token = None;
             }
         }
+        entry.sender.space = Some(space);
         let max_work = ledger.max_fanout.saturating_sub(chosen.len());
         let author = place.as_ref().and_then(|place| place.author.clone());
         let plan = Plan {
@@ -1687,8 +1692,7 @@ impl<S: MailStore> MailRouter<S> {
                         } else {
                             recipients
                         };
-                        let recorded = match log.record_in(
-                            space,
+                        let recorded = match log.record_routed_fan_out(
                             &entry,
                             principal.as_deref(),
                             recipients

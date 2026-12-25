@@ -542,6 +542,7 @@ fn assignee_recipient(address: &str) -> MessageRecipient {
         session: address.to_owned(),
         name: None,
         handle: None,
+        space: None,
     }
 }
 
@@ -1415,6 +1416,7 @@ impl<S: MailStore> Router<S> {
             session: target.to_owned(),
             name: None,
             handle: None,
+            space: None,
         };
         let entry = delivery.history_entry((self.options.clock)());
         if let Err(error) = ledger.history.record(entry, vec![recipient]).await {
@@ -2144,6 +2146,7 @@ mod tests {
                     session: address,
                     name: None,
                     handle: None,
+                    space: None,
                 },
                 deadline_ms: None,
                 held_mail: None,

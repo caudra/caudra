@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::StateDir;
 use crate::agents::agent_id;
@@ -18,7 +18,7 @@ use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{AgentId, CommissionId, MailTokenId, SpaceId, SubscriptionId};
 use crate::mail_ingress::{ScopeKind, TokenScopes};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
-use crate::spaces::{self, ItemKind, split_scoped};
+use crate::spaces::{self, GENERAL, ItemKind, SpaceTree, split_scoped};
 
 /// Schema 58.
 pub(crate) const TABLES: &str = r#"
@@ -55,6 +55,9 @@ pub const MAX_EVENT_PAGE: usize = 256;
 pub const MAX_EVENTS: usize = 100_000;
 /// How long an event every subscription acknowledged is kept.
 pub const EVENT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Where the body of an event names an agent besides the one it is filed under.
+const PARTY_FIELDS: [&str; 2] = ["requester", "author"];
 
 const EVENT_COLUMNS: &str = "seq, kind, topic, agent_id, commission_id, chain_id, body, created_ms";
 const SUBSCRIPTION_COLUMNS: &str =
@@ -194,7 +197,8 @@ impl MailEvents {
         Ok(events)
     }
 
-    /// The last sequence examined and the events this space may read.
+    /// The last sequence examined and the events `space` may read, without
+    /// what they say about senders and agents it cannot know of.
     pub fn after_in(
         &self,
         space: SpaceId,
@@ -203,48 +207,34 @@ impl MailEvents {
     ) -> Result<(Option<u64>, Vec<MailEvent>), MailEventError> {
         let events = self.after(after, limit)?;
         let last = events.last().map(|event| event.seq);
-        let mut shown = Vec::new();
         let db = self.database.connection();
         let tree = spaces::tree(db)?;
+        if !tree.is_divided() {
+            return Ok((last, events));
+        }
+        let mut shown = Vec::new();
         for mut logged in events {
             let event = &mut logged.event;
+            let Ok(mut body) = serde_json::from_str::<Map<String, Value>>(&event.body) else {
+                continue;
+            };
             if let Some(topic) = &mut event.topic {
                 if tree.access(space, ItemKind::Topic, topic).is_none() {
                     continue;
                 }
-                let (home, name) = split_scoped(topic);
-                *topic = name.to_owned();
-                if home != space {
-                    let Ok(mut body) = serde_json::from_str::<Value>(&event.body) else {
-                        continue;
-                    };
-                    if let Some(fields) = body.as_object_mut() {
-                        fields.remove("sender");
-                    }
-                    event.body = body.to_string();
+                *topic = split_scoped(topic).1.to_owned();
+                if sent_from(db, &body)? != Some(space) {
+                    body.remove("sender");
                 }
-            } else if let Some(id) = event.agent {
-                let agent = id.to_string();
-                let registered = db.prepare_cached(
-                    "SELECT persistent, alias FROM agents LEFT JOIN agent_aliases USING(agent_id)
-                     WHERE agent_id = ?1 ORDER BY generation DESC LIMIT 1",
-                )?.query_row([&agent], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?))).optional()?;
-                let Some((persistent, alias)) = registered else {
-                    continue;
-                };
-                let home = if persistent {
-                    tree.home(ItemKind::Agent, &agent)
-                } else if let Some(alias) = alias {
-                    split_scoped(&alias).0
-                } else {
-                    continue;
-                };
-                if space != home {
+            } else if let Some(assignee) = event.agent {
+                if works_in(db, &tree, &assignee.to_string())?.0 != Some(space) {
                     continue;
                 }
+                hide_parties(db, &tree, space, &mut body)?;
             } else {
                 continue;
             }
+            event.body = Value::Object(body).to_string();
             shown.push(logged);
         }
         Ok((last, shown))
@@ -496,6 +486,73 @@ pub(crate) fn append(connection: &Connection, event: &NewMailEvent) -> Result<u6
 
 /// The newest sequence number ever handed out, kept by AUTOINCREMENT even
 /// once its event is pruned.
+/// The space the topic message an event reports was sent from, unless
+/// retention dropped it.
+fn sent_from(
+    connection: &Connection,
+    body: &Map<String, Value>,
+) -> Result<Option<SpaceId>, SessionError> {
+    connection
+        .prepare_cached("SELECT coalesce(space_id, ?2) FROM messages WHERE seq = ?1")?
+        .query_row(
+            params![
+                body.get("message").and_then(Value::as_i64),
+                GENERAL.to_string()
+            ],
+            |row| Ok(parsed(row, 0)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// The space `agent` works in, and whether it is persistent, so that another
+/// space may share it. A name of an agent that is no longer known has none.
+fn works_in(
+    connection: &Connection,
+    tree: &SpaceTree,
+    agent: &str,
+) -> Result<(Option<SpaceId>, bool), SessionError> {
+    let known = connection
+        .prepare_cached(
+            "SELECT persistent, alias FROM agents LEFT JOIN agent_aliases USING(agent_id)
+             WHERE agent_id = ?1 ORDER BY generation DESC LIMIT 1",
+        )?
+        .query_row([agent], |row| {
+            Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?;
+    Ok(match known {
+        Some((true, _)) => (Some(tree.home(ItemKind::Agent, agent)), true),
+        Some((false, alias)) => (alias.map(|alias| split_scoped(&alias).0), false),
+        None => (None, false),
+    })
+}
+
+/// Drops from the `body` of an event about a commission the agents `space`
+/// cannot know of, and where a request from another space came from.
+fn hide_parties(
+    connection: &Connection,
+    tree: &SpaceTree,
+    space: SpaceId,
+    body: &mut Map<String, Value>,
+) -> Result<(), SessionError> {
+    for field in PARTY_FIELDS {
+        let Some(agent) = body.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        let (home, persistent) = works_in(connection, tree, agent)?;
+        if home == Some(space) {
+            continue;
+        }
+        let shared = persistent && tree.access(space, ItemKind::Agent, agent).is_some();
+        if !shared {
+            body.remove(field);
+        }
+        body.remove("requester_route");
+    }
+    Ok(())
+}
+
 fn last_seq(connection: &Connection) -> Result<u64, MailEventError> {
     let last: i64 = connection.query_row(
         "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'mail_events'), 0)",

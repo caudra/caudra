@@ -262,6 +262,7 @@ impl<S: MailStore> MailRouter<S> {
                 .filter(|_| local)
                 .map(|peer| peer.name.clone()),
             handle: destination.handle.clone(),
+            space: None,
         };
         let stamp = root(&delivery);
         let entry = delivery.history_entry(now);

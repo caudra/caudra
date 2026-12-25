@@ -799,6 +799,7 @@ fn paused_work(rig: &Rig, count: usize) {
                 token: None,
                 node_label: None,
                 hold: false,
+                space: None,
             },
             text: TEXT.to_owned(),
             reply_to: None,
