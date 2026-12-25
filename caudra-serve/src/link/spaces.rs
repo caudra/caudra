@@ -1,6 +1,7 @@
 //! Which linked machines may hold sessions while the hub's spaces are in use:
 //! only those that apply the spaces, as each says on its `projects` channel.
-//! What opens a session on a machine asks its [`MachineGate`].
+//! What opens a session on a machine asks its [`MachineGate`], and so does
+//! mail for a conversation that is open there.
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -129,6 +130,12 @@ impl MachineSpaces {
         self.reported = None;
     }
 
+    /// Notes a link that carries no channels, over which a machine says only
+    /// whether its version knows spaces.
+    pub(super) fn introduced(&mut self, known: bool) {
+        self.known |= known;
+    }
+
     /// Takes what the machine says. A report that names neither a revision nor
     /// a refusal says nothing new.
     fn hear(&mut self, report: &SpacesReport) {
@@ -252,6 +259,11 @@ impl LinkHub {
             .collect()
     }
 
+    /// Why machine `id` may hold no session now.
+    pub(super) fn blocked(&self, id: &str) -> Option<String> {
+        self.gate(self.linked().get(id)?).blocked()
+    }
+
     /// Notes what machine `id` says became of the hub's spaces there, and
     /// offers it the mail that waited until it applied them.
     pub(super) fn note_spaces(&self, id: &str, report: &SpacesReport) {
@@ -285,6 +297,15 @@ struct Guarded {
 }
 
 impl MachineGate {
+    /// Why the machine may hold no session, as far as the hub knows without
+    /// looking again.
+    fn blocked(&self) -> Option<String> {
+        let guarded = self.0.as_ref()?;
+        let used = *guarded.used.borrow();
+        let state = *guarded.state.borrow();
+        used.then(|| state.blocked(&guarded.name)).flatten()
+    }
+
     /// Fails with why the machine may hold no session. Gives one that linked
     /// just now up to [`POLICY_WAIT`] to say that it applied the spaces.
     pub(super) async fn ready(&self) -> Result<(), String> {

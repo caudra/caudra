@@ -793,6 +793,20 @@ async fn a_machine_its_hub_no_longer_manages_loses_its_chats() {
     assert_eq!(machine.listed().await, Some(unmanaged));
 }
 
+/// Waits until `hub` counts `links` of the machine `id`.
+async fn until_linked(hub: &LinkHub, id: &str, links: usize) {
+    let counted = || {
+        let linked = hub.linked();
+        linked.get(id).map_or(0, |machine| machine.instances.len())
+    };
+    let linked = async {
+        while counted() < links {
+            time::sleep(POLL).await;
+        }
+    };
+    time::timeout(WAIT, linked).await.expect(NEVER_FOUND);
+}
+
 /// Neither the first space nor an edit that the machine has not applied yet
 /// nor a second process that links for mail alone, which reports nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -810,13 +824,7 @@ async fn an_edit_elsewhere_interrupts_nothing() {
         hello.policy = mail_only_policy();
     });
     let _mail = relinked.await;
-    let links = || machine.hub.linked()[&machine.process.key].instances.len();
-    let linked = async {
-        while links() < 2 {
-            time::sleep(POLL).await;
-        }
-    };
-    time::timeout(WAIT, linked).await.expect(NEVER_FOUND);
+    until_linked(&machine.hub, &machine.process.key, 2).await;
 
     let applied = SpacesView {
         confirmed: Some(REVISION),
@@ -828,6 +836,24 @@ async fn an_edit_elsewhere_interrupts_nothing() {
     let hearing = time::timeout(WAIT, chat.read_exact(&mut heard));
     hearing.await.expect(NEVER_HEARD).unwrap();
     assert_eq!(heard, SAID);
+}
+
+/// It reports nothing over such a link, and its mail says why it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_linked_for_mail_alone_is_not_called_outdated() {
+    let (hub, _own, _state) = hub_hosting(SessionId::generate());
+    hub.say(knows_spaces);
+    let machine = Process::link_saying(&hub, |hello| {
+        machine_says(true, true)(hello);
+        hello.policy = mail_only_policy();
+    });
+    let machine = machine.await;
+    until_linked(&hub, &machine.key, 1).await;
+    let database = SessionDatabase::open_state(&hub.store).unwrap();
+    space(&database, NAME, ALL_SPACES, Limits::default());
+    assert!(hub.spaces().look());
+
+    assert_eq!(hub.blocked(&machine.key).as_deref(), Some(WAITING));
 }
 
 #[tokio::test(flavor = "multi_thread")]

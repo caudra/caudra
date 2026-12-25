@@ -40,7 +40,7 @@ use http::{Method, StatusCode};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use test_case::test_case;
+use test_case::{test_case, test_matrix};
 use tokio::task::spawn_blocking;
 
 use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
@@ -168,6 +168,12 @@ impl AgentHost {
     fn session(&self) -> PeerSession {
         eventually(NEVER_WOKEN, || !self.opened().sessions.is_empty());
         self.opened().sessions.last().unwrap().clone()
+    }
+
+    /// How much mail the last conversation holds for its owner's review.
+    fn held(&self) -> usize {
+        let opened = self.opened();
+        opened.sessions.last().map_or(0, |last| last.held().len())
     }
 
     /// Ends every conversation, as a host restart does.
@@ -686,10 +692,18 @@ fn mail_queued_while_its_agents_node_was_stopped_wakes_the_agent_once_the_node_l
     eventually(NEVER_DELIVERED, || woken.has_pending());
 }
 
-/// The wake that found the machine without the spaces backs off longer than
-/// [`super::WAIT`], so only the machine applying them wakes the agent in time.
-#[test]
-fn mail_for_an_agent_waits_until_its_machine_applied_the_spaces() {
+/// What lets a machine that did not apply the spaces hold sessions again.
+#[derive(Clone, Copy)]
+enum Unblocked {
+    Applied,
+    Unused,
+}
+
+/// A wake that found the machine blocked backs off longer than
+/// [`super::WAIT`], and so does a drain that an open conversation could not
+/// take, so only what unblocks the machine delivers the mail in time.
+#[test_matrix([false, true], [Unblocked::Applied, Unblocked::Unused])]
+fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unblocked: Unblocked) {
     let rig = routing_mail(None);
     let links = rig.hub.server.links().unwrap();
     links.say(knows_spaces);
@@ -697,10 +711,15 @@ fn mail_for_an_agent_waits_until_its_machine_applied_the_spaces() {
     let host = AgentHost::new(machine.peers.clone());
     let _node = machine.start(&host);
     rig.until_online(&machine.id, true);
-    let agent = machine.agent(&rig, Some(ALIAS));
+    let agent = machine.holding_agent(&rig, Some(ALIAS));
     let sender = Machine::linked(&rig);
+    let before = usize::from(open);
+    if open {
+        mail(&sender, ALIAS);
+        eventually(NEVER_DELIVERED, || host.held() == before);
+    }
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    space(&database, SPACE_NAME, ALL_SPACES, Limits::default());
+    let space = space(&database, SPACE_NAME, ALL_SPACES, Limits::default());
     assert!(links.spaces().look());
 
     mail(&sender, ALIAS);
@@ -708,27 +727,32 @@ fn mail_for_an_agent_waits_until_its_machine_applied_the_spaces() {
     let listed = rig.node(&machine.id).unwrap();
     let blocked = listed[SPACES_FIELD][BLOCKED_FIELD].as_str().unwrap();
     noted(&rig, &agent.agent.id, blocked);
-    assert!(host.opens().is_empty());
+    assert_eq!([host.opens().len(), host.held()], [before; 2]);
 
-    if let Some(linked) = links.linked().get_mut(&machine.id) {
-        linked.spaces.relinked(true);
-        linked.management = Management::Managing;
+    let delivered = move || eventually(NEVER_DELIVERED, || host.held() > before);
+    match unblocked {
+        Unblocked::Applied => {
+            if let Some(linked) = links.linked().get_mut(&machine.id) {
+                linked.spaces.relinked(true);
+                linked.management = Management::Managing;
+            }
+            let applied = SpacesReport {
+                applied: Some(1),
+                ..SpacesReport::default()
+            };
+            // The wake runs on this runtime, which only `block_on` drives.
+            rig.hub
+                .block_on(async {
+                    links.note_spaces(&machine.id, &applied);
+                    spawn_blocking(delivered).await
+                })
+                .unwrap();
+        }
+        Unblocked::Unused => {
+            database.spaces().delete(space, GENERAL, TESTER).unwrap();
+            delivered();
+        }
     }
-    let applied = SpacesReport {
-        applied: Some(1),
-        ..SpacesReport::default()
-    };
-    // The wake runs on this runtime, which only `block_on` drives.
-    rig.hub
-        .block_on(async {
-            links.note_spaces(&machine.id, &applied);
-            spawn_blocking(move || {
-                let woken = host.session();
-                eventually(NEVER_DELIVERED, || woken.has_pending());
-            })
-            .await
-        })
-        .unwrap();
 }
 
 #[test]
