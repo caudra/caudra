@@ -8,10 +8,10 @@ import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
 import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
-import { activityPath, CANARY, CAUDRA, CLIENT, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { activityPath, CANARY, CAUDRA, CLIENT, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
 const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
@@ -182,6 +182,11 @@ test.each<[Allowance, string]>([
   const item = "call" in allowance ? named : allowance.item
   const warning = named === "shell" ? SHELL_GETS_AROUND : undefined
   expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning, saved: `Release allows ${named} now.` })
+})
+
+test("a space goes by its name, and by its path while another has the same name", () => {
+  expect([RELEASE, CANARY, CLIENT].map((id) => spaceLabel(TWO_RELEASES, id))).toEqual(["Caudra/Release", "Caudra/Release/Release", "Client"])
+  expect(spaceLabel(TEST_SPACES, RELEASE)).toBe("Release")
 })
 
 test("a part goes into the document and out of it without touching the others", () => {

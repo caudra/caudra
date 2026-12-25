@@ -5,10 +5,11 @@ import { buttonNamed, changeElsewhere, click, flush, openSpaces, openTab, pause,
 import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type SetPart, type SpaceActivity, type SpaceChange } from "@/spaces/api"
 import fixture from "@/spaces/fixtures/activity.json"
 import { andMore, CANCEL, CHANGE_FAILED, CHANGES_FAILED, INSIDE_COMPUTERS, LATEST_COMMANDS, NOTHING_BLOCKED, NOTHING_USED_YET, PAGES_OPENED, TRY_AGAIN, UNDID, USED_FAILED } from "@/spaces/text"
-import { activityPath, CAUDRA, CLIENT, NOTHING_DONE, OUT_OF_REACH, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, type SpacesHub } from "@/test/spaces"
+import { activityPath, CANARY, CAUDRA, CLIENT, NOTHING_DONE, OUT_OF_REACH, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, TWO_RELEASES, withSpace, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
 const MINUTE_MS = 60_000
+const HOUR_MS = 60 * MINUTE_MS
 const CHANGED_AGAIN = "Caudra/Release changed again after that, so this can no longer be undone."
 const OF_RELEASE = `${SPACE_HISTORY_PATH}?space=${RELEASE}`
 
@@ -27,6 +28,7 @@ const activityReads = (hub: SpacesHub) => hub.read.filter((path) => path.endsWit
 const entry = (change: number, extra: Partial<SpaceChange> = {}): SpaceChange => ({ change, at_ms: 0, actor: "cli", lines: [`change ${change}`], undo: true, ...extra })
 const shown = () => testIds("space-change").map(({ dataset }) => Number(dataset.change))
 const lastRead = (hub: SpacesHub) => hub.read.findLast((path) => path.startsWith(SPACE_HISTORY_PATH))
+const describes = (element: HTMLElement) => document.getElementById(element.getAttribute("aria-describedby")!)?.textContent
 const undoOf = (change: number) => testId("space-change-undo", document.querySelector(`[data-testid="space-change"][data-change="${change}"]`)!)
 
 afterEach(unmount)
@@ -56,7 +58,7 @@ test("ten names of a part show until all are asked for, and the focus goes to th
   const names = Array.from({ length: 12 }, (_, index) => `tool_${index}`)
   await openSpaces(spacesHub({ activity: { ...NOTHING_DONE, used: names.map((name) => used("tools", name)) } }), { space: RELEASE, tab: "activity" })
   const all = testId("space-uses-all")!
-  expect([usedItems(), all.textContent]).toEqual([names.slice(0, 10), "Show all 12"])
+  expect([usedItems(), all.textContent, describes(all)]).toEqual([names.slice(0, 10), "Show all 12", "Tools"])
   act(() => all.focus())
   await click(all)
   expect([usedItems(), shows("space-uses-all"), document.activeElement === openTab()]).toEqual([names, false, true])
@@ -130,13 +132,24 @@ test("what was blocked is allowed in the space that refused it, by the name that
   })
   await openSpaces(hub, { space: CAUDRA, tab: "activity" })
   const allow = testId("space-allow-start")!
-  expect([allow.textContent, document.getElementById(allow.getAttribute("aria-describedby")!)?.textContent]).toEqual(["Allow in Launch", BLOCKED.text])
+  expect([allow.textContent, describes(allow)]).toEqual(["Allow in Launch", BLOCKED.text])
   expect([testId("space-session")?.textContent, testId("space-session")?.getAttribute("href")]).toEqual(["Untitled session", "/sessions/ses_2"])
   act(() => allow.focus())
   await click(allow)
   await click(saveButton())
   expect(hub.sent.at(-1)).toEqual({ method: "POST", path: `${SPACES_PATH}/${RELEASE}/allow`, revision: '"12"', preview: false, body: { part: "tool", item: "browser:open" } })
   expect([shows("space-allow"), shows("space-blocked"), document.activeElement === openTab()]).toEqual([false, false, true])
+})
+
+test("what was blocked tells how long ago its session was active, which can be after the block", async () => {
+  const session = { ...BLOCKED.session, at: Date.now() - HOUR_MS }
+  await openSpaces(spacesHub({ activity: { ...NOTHING_DONE, blocked: [{ ...BLOCKED, session }] } }), { space: RELEASE, tab: "activity" })
+  expect(testId("space-session")?.parentElement?.textContent).toBe("Untitled session, last active 1 hour ago")
+})
+
+test("the offer and the button that allows something tell two spaces of one name apart", async () => {
+  await openSpaces(spacesHub({ view: TWO_RELEASES, activity: { ...NOTHING_DONE, blocked: [BLOCKED], offer: { tools: ["shell"] } } }), { space: CANARY, tab: "activity" })
+  expect([testId("space-offer")?.querySelector("h3")?.textContent, testId("space-allow-start")?.textContent]).toEqual(["Limit Caudra/Release/Release to the tools it used?", "Allow in Caudra/Release"])
 })
 
 test.each(OUT_OF_REACH)("the question about a space that %s stays open and says why, and the focus goes to the tab once it closes", async (_, view, write, why) => {
@@ -167,7 +180,7 @@ test("a change is undone after a look at what that does, unless it has no way ba
   const hub = spacesHub({ history: { changes: [entry(9), entry(8, { undo: false })], more: false }, write: saves(null) })
   await openSpaces(hub, { space: RELEASE, tab: "activity" })
   expect([9, 8].map((change) => undoOf(change) !== null)).toEqual([true, false])
-  expect(document.getElementById(undoOf(9)!.getAttribute("aria-describedby")!)?.textContent).toBe("change 9")
+  expect(describes(undoOf(9)!)).toBe("change 9")
 
   await click(undoOf(9))
   await pause()

@@ -28,6 +28,7 @@ import {
   COMMANDS_NEVER_LIMIT,
   FIRST_USED_IN,
   INSIDE_COMPUTERS,
+  LAST_ACTIVE,
   LATEST_COMMANDS,
   NO_CHANGES,
   notCounted,
@@ -40,6 +41,7 @@ import {
   sessionsText,
   SHOW_OLDER,
   showAll,
+  spaceLabel,
   UNDO,
   USED_FAILED,
   USED_SO_FAR,
@@ -141,12 +143,13 @@ function SessionLink({ id, title }: { id: string; title: string }) {
 
 /** What sessions used of one part of the limits, the first ten until all are asked for. */
 function Uses({ part, uses }: { part: Part; uses: SpaceActivity["used"] }) {
+  const id = useId()
   const [whole, setWhole] = useState(false)
   const keepFocus = useKeptFocus()
   const shown = whole ? uses : uses.slice(0, MOST_USES)
   return (
     <li className="grid gap-x-3 py-2 sm:grid-cols-[9.5rem_minmax(0,1fr)]" onFocus={keepFocus} data-testid="space-uses" data-part={part}>
-      <h4 className="py-1 font-medium">{partTitle(part)}</h4>
+      <h4 id={id} className="py-1 font-medium">{partTitle(part)}</h4>
       <div className="flex min-w-0 flex-col items-start gap-1">
         {part === "websites" && <p className="py-1 text-xs text-muted-foreground">{PAGES_OPENED}</p>}
         <ul className="w-full">
@@ -158,7 +161,7 @@ function Uses({ part, uses }: { part: Part; uses: SpaceActivity["used"] }) {
             </li>
           ))}
         </ul>
-        {shown.length < uses.length && <Button size="sm" variant="outline" className="relative pointer-coarse:min-h-11" onClick={() => setWhole(true)} data-testid="space-uses-all">{showAll(uses.length)}</Button>}
+        {shown.length < uses.length && <Button size="sm" variant="outline" className="relative pointer-coarse:min-h-11" aria-describedby={id} onClick={() => setWhole(true)} data-testid="space-uses-all">{showAll(uses.length)}</Button>}
       </div>
     </li>
   )
@@ -171,11 +174,11 @@ function Blocked({ view, entry: { refusal, text, session }, now, allow }: { view
     <li className="flex flex-wrap items-start gap-x-3 gap-y-2 py-2.5" data-testid="space-blocked">
       <div className="flex min-w-0 flex-1 basis-60 flex-col gap-0.5">
         <p id={id} className="wrap-anywhere">{text}</p>
-        <p className="text-xs text-muted-foreground"><SessionLink {...session} />, <Ago at={session.at} now={now} /></p>
+        <p className="text-xs text-muted-foreground"><SessionLink {...session} />, {LAST_ACTIVE} <Ago at={session.at} now={now} /></p>
       </div>
       {allowed && (
         <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={allow} data-testid="space-allow-start">
-          {allowIn(allowed.space.name)}
+          {allowIn(spaceLabel(view, allowed.space.id))}
         </Button>
       )}
     </li>

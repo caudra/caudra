@@ -11,7 +11,7 @@ import { ServicesContext } from "@/chat/transcript"
 import { SEND_AGAIN } from "@/hub-provider-accounts/text"
 import type { AllowEdit } from "@/spaces/api"
 import { allowanceOf, limitToOpen, spaceOf, type SpaceRefusal } from "@/spaces/model"
-import { allowIn, allowWords, blockedBy, openNamed, thingText } from "@/spaces/text"
+import { allowIn, allowWords, blockedBy, openNamed, spaceLabel, thingText } from "@/spaces/text"
 import { followsSpaces, useApp } from "@/store"
 
 /** Gives a link the height that `timeline.css` gives the buttons of the chat, and their centered text. */
@@ -44,8 +44,8 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
         id={id}
         tone={said === null ? "warning" : "info"}
         action={
-          space && said === null && (edit && words ? (
-            <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">{allowIn(space.name)}</Button>
+          view && space && said === null && (edit && words ? (
+            <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">{allowIn(spaceLabel(view, space.id))}</Button>
           ) : opens && (
             <Button asChild size="sm" variant="outline" className={OPEN_LINK}><Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} aria-describedby={id} data-testid="refusal-open">{openNamed(space.name)}</Link></Button>
           ))

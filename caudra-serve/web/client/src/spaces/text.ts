@@ -187,6 +187,8 @@ export const LATEST_COMMANDS = "Latest shell commands"
 export const COMMANDS_NEVER_LIMIT = "These commands are shown for information. They never become a limit."
 export const BLOCKED_LATELY = "Blocked lately"
 export const NOTHING_BLOCKED = "No recent call is blocked here."
+/** Stands before how long ago that was. */
+export const LAST_ACTIVE = "last active"
 
 export const REVIEW_LIMITS = "Review limits"
 export const NOT_NOW = "Not now"
@@ -357,6 +359,13 @@ const ACTORS: Record<string, string> = { cli: "Command line", tui: "Terminal" }
 /** Who changed the spaces: a signed-in browser by its name, the user's own terminal, or Caudra itself. */
 export function actorName(actor: string): string {
   return actor.startsWith(WEB_ACTOR) ? actor.slice(WEB_ACTOR.length) : (ACTORS[actor] ?? "Caudra")
+}
+
+/** What to call the space `id` where nothing else shows which spaces it is in: its name, or its path when another space has
+ * the same name. */
+export function spaceLabel(view: SpacesView, id: SpaceId): string {
+  const { name, path } = spaceOf(view, id)!
+  return view.spaces.some((other) => other.id !== id && other.name === name) ? path : name
 }
 
 /** `place` after the name of the space `space`, unless that is General or not known. */

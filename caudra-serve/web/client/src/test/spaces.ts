@@ -47,6 +47,9 @@ export const withSpace = (view: SpacesView, id: string, change: Partial<SpaceVie
   spaces: view.spaces.map((space) => (space.id === id ? { ...space, revision: view.revision + 1, ...change } : space)),
 })
 
+/** The spaces where Canary has the name Release too. */
+export const TWO_RELEASES = withSpace(TEST_SPACES, CANARY, { name: "Release", path: "Caudra/Release/Release" })
+
 /** An item that belongs to General and is shared with no space, but for `extra`. */
 export const testItem = (kind: ItemKind, item: string, name: string, extra: Partial<SpaceItem> = {}): SpaceItem => ({ kind, item, name, detail: "", home: GENERAL, shared: [], ...extra })
 

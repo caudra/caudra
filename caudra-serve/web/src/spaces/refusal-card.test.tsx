@@ -16,7 +16,7 @@ import { SPACES_PATH, type SpacesView } from "@/spaces/api"
 import type { SpaceRefusal } from "@/spaces/model"
 import type { Refusal } from "@/spaces/refusal"
 import { CANCEL, removesEntry } from "@/spaces/text"
-import { CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const SESSION = "s1"
 const REASON = "The limits refused this."
@@ -80,6 +80,11 @@ test.each<[SpaceRefusal, string, string | null]>([
   const offered = testId("refusal-card")!.querySelector("button, a")!
   expect([cards(), offered.textContent, offered.getAttribute("href")]).toEqual([[["Blocked by Release", REASON]], action, search === null ? null : `${SPACES_PAGE}?space=${RELEASE}${search}`])
   expect(testId("refusal-card")!.closest('[data-testid="tool-card"]') === null).toBe(true)
+})
+
+test("the button of the card tells two spaces of one name apart", async () => {
+  await chat(spacesHub({ view: TWO_RELEASES }), [refusedCall(SHELL)])
+  expect(testId("refusal-allow")?.textContent).toBe("Allow in Caudra/Release")
 })
 
 test.each<[Refusal]>([
