@@ -295,6 +295,7 @@ export const LOADING_NODES = "Loading nodes…"
 export const NO_NODES = "No node is paired with this server yet."
 export const NO_GRANT_DETAIL = "This server does not grant it the memory scope. Change its scopes on the Nodes page."
 export const WHEN_ONLINE = "Offline now. It gets the change when it links."
+export const GENERAL_ELSEWHERE = "On a node that does not follow this hub's spaces, the collection belongs to General."
 export const adds = (labels: readonly string[]) => `Adds: ${labels.join(", ")}`
 export const removes = (labels: readonly string[]) => `Removes: ${labels.join(", ")}`
 export const syncsExisting = (count: number, labels: readonly string[]) =>

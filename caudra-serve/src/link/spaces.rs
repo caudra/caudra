@@ -3,6 +3,7 @@
 //! What opens a session on a machine asks its [`MachineGate`], and so does
 //! mail for a conversation that is open there.
 
+use std::collections::BTreeSet;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +11,6 @@ use std::time::Duration;
 
 use caudra_agent::projects::sync::{SpacesReport, TreeRefusal, tell_changed};
 use caudra_config::spaces::SpaceContext;
-use caudra_link::control::SPACES_FEATURE;
 use caudra_link::{CloseCode, Management};
 use caudra_storage::StateDir;
 use caudra_storage::spaces::GENERAL;
@@ -185,6 +185,15 @@ impl MachineSpaces {
     }
 }
 
+/// A linked machine that may hold no session while the hub's spaces are in
+/// use.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct Unfit {
+    node: String,
+    /// Why, as the page is told.
+    blocked: String,
+}
+
 /// Where a machine stands with the hub's spaces, as the page is told.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SpacesView {
@@ -194,22 +203,24 @@ pub(crate) struct SpacesView {
     pub blocked: Option<String>,
 }
 
+impl Linked {
+    /// Why it may hold no session while the hub's spaces are in use, as long
+    /// as it is linked.
+    fn unfit(&self) -> Option<String> {
+        self.serving().next()?;
+        self.spaces.state.borrow().blocked(&self.label)
+    }
+}
+
 impl LinkHub {
     pub(crate) fn spaces(&self) -> &Arc<HubSpaces> {
         &self.spaces
     }
 
-    /// Whether this hub tells machines of its spaces, and so holds them to
-    /// them.
-    fn shares_spaces(&self) -> bool {
-        self.hello().features.contains(SPACES_FEATURE)
-    }
-
     /// What guards `machine`. Nothing guards a process of this machine, which
     /// reads the hub's own spaces.
     pub(super) fn gate(&self, machine: &Linked) -> MachineGate {
-        let guarded = machine.kind == NodeKind::Remote && self.shares_spaces();
-        MachineGate(guarded.then(|| Guarded {
+        MachineGate((machine.kind == NodeKind::Remote).then(|| Guarded {
             name: machine.label.clone(),
             spaces: Arc::clone(&self.spaces),
             used: self.spaces.used.subscribe(),
@@ -221,21 +232,33 @@ impl LinkHub {
     /// stands with the hub's spaces. `None` while they are not in use, and for
     /// a process of this machine.
     pub(super) fn spaces_on(&self, machine: Option<&Linked>) -> Option<SpacesView> {
-        if !self.shares_spaces() || !*self.spaces.used.borrow() {
+        if !*self.spaces.used.borrow() {
             return None;
         }
         let Some(machine) = machine else {
             return Some(SpacesView::default());
         };
-        if machine.kind == NodeKind::Local {
-            return None;
-        }
-        let state = *machine.spaces.state.borrow();
-        let online = machine.serving().next().is_some();
-        Some(SpacesView {
+        (machine.kind == NodeKind::Remote).then(|| SpacesView {
             confirmed: machine.spaces.confirmed,
-            blocked: online.then(|| state.blocked(&machine.label)).flatten(),
+            blocked: machine.unfit(),
         })
+    }
+
+    /// The linked machines that hold no more sessions once the spaces are in
+    /// use.
+    pub(crate) fn unfit(&self) -> BTreeSet<Unfit> {
+        let linked = self.linked();
+        let remote = linked
+            .iter()
+            .filter(|(_, machine)| machine.kind == NodeKind::Remote);
+        remote
+            .filter_map(|(node, machine)| {
+                Some(Unfit {
+                    blocked: machine.unfit()?,
+                    node: node.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Tells the linked machines of spaces that another process changed, and
@@ -249,7 +272,7 @@ impl LinkHub {
             tokio::select! {
                 () = self.stop.cancelled() => return,
                 _ = looks.tick() => {
-                    if self.shares_spaces() && !self.linked_machines().is_empty() {
+                    if !self.linked_machines().is_empty() {
                         self.spaces.in_use().await;
                     }
                 }

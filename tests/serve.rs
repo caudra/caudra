@@ -15,6 +15,8 @@ mod session_holders;
 mod space_hub;
 #[path = "serve/space_limits.rs"]
 mod space_limits;
+#[path = "serve/space_machine.rs"]
+mod space_machine;
 #[path = "serve/spaces.rs"]
 mod spaces;
 

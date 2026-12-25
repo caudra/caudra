@@ -30,7 +30,8 @@ use super::{
 
 const HOSTS: &str = "/api/session-hosts";
 const ACP_TICKET: &str = "/api/acp/ticket";
-const LOCAL_ACP: &str = "/api/acp?node=self";
+const NODE_ACP: &str = "/api/acp?node=";
+const SELF_NODE: &str = "self";
 const ACP_PROTOCOL: &str = "caudra.acp";
 const INITIALIZE: u64 = 1;
 const OPEN: u64 = 2;
@@ -273,7 +274,17 @@ impl<'a> Acp<'a> {
     }
 
     pub(super) fn signed_in(runtime: &'a Runtime, browser: &Browser) -> Self {
-        let socket = browser.socket(runtime, ACP_TICKET, LOCAL_ACP, ACP_PROTOCOL);
+        Self::on(runtime, browser, SELF_NODE)
+    }
+
+    /// Chats with the machine `node` through the server that `browser` is signed in to.
+    pub(super) fn on(runtime: &'a Runtime, browser: &Browser, node: &str) -> Self {
+        let socket = browser.socket(
+            runtime,
+            ACP_TICKET,
+            &format!("{NODE_ACP}{node}"),
+            ACP_PROTOCOL,
+        );
         let mut acp = Self {
             runtime,
             socket,
@@ -327,11 +338,20 @@ impl<'a> Acp<'a> {
 
     /// Prompts the session and waits for how the turn ends, which may be an error.
     pub(super) fn turn(&mut self, session: &str, text: &str) -> Value {
+        self.begin(session, text);
+        self.ended()
+    }
+
+    pub(super) fn begin(&mut self, session: &str, text: &str) {
         self.send(
             TURN,
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
         );
+    }
+
+    /// Waits for how the turn that began ends, which may be an error.
+    pub(super) fn ended(&mut self) -> Value {
         self.until(|frame, _| frame["id"] == TURN)
     }
 
@@ -460,11 +480,7 @@ fn active_turn_survives_serve(restart: Restart) {
     let mut original = Acp::connect(&runtime, &chats);
     let session = original.create(chats.home.0.path());
     let idle = Acp::connect(&runtime, &chats).create(chats.home.0.path());
-    original.send(
-        TURN,
-        "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
-    );
+    original.begin(&session, PROMPT);
     let stream = begin_answer(&runtime, listener);
     original.until(|_, answer| answer == BEFORE);
     let active_host = chats.running(&session, true);
@@ -587,11 +603,7 @@ fn migration_consent_cannot_interrupt_a_busy_chat_or_drain_its_idle_peer() {
     let mut viewer = Acp::connect(&runtime, &chats);
     let session = viewer.create(chats.home.0.path());
     let idle = Acp::connect(&runtime, &chats).create(chats.home.0.path());
-    viewer.send(
-        TURN,
-        "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
-    );
+    viewer.begin(&session, PROMPT);
     let stream = begin_answer(&runtime, listener);
     viewer.until(|_, answer| answer == BEFORE);
     let original = chats.running(&session, true);
@@ -786,11 +798,7 @@ fn deleting_a_working_host_stops_it_before_removing_the_session() {
     let chats = Chats::new(&listener, true);
     let mut viewer = Acp::connect(&runtime, &chats);
     let session = viewer.create(chats.home.0.path());
-    viewer.send(
-        TURN,
-        "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
-    );
+    viewer.begin(&session, PROMPT);
     let _stream = begin_answer(&runtime, listener);
     viewer.until(|_, answer| answer == BEFORE);
     chats.running(&session, true);

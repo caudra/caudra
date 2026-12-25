@@ -44,7 +44,6 @@ use caudra_storage::thinking::EFFORT_LEVELS;
 use http::StatusCode;
 use http::request::Parts;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::task;
 
 use crate::auth::Principal;
@@ -52,6 +51,7 @@ use crate::devices::{DeviceId, off_workers};
 use crate::lifetime::Lifetime;
 #[cfg(caudra_computers)]
 use crate::link::Selection;
+use crate::link::Unfit;
 use crate::manage::settings::NO_CONFIG_DIRECTORY;
 use crate::memory_admin::{INVALID_BODY_KIND, INVALID_KIND};
 #[cfg(caudra_computers)]
@@ -205,10 +205,9 @@ impl FromRequestParts<Arc<AppState>> for Write {
 struct Changed {
     #[serde(flatten)]
     written: Written,
-    /// The linked machines that open no more sessions once spaces are in use,
-    /// each as `{"node", "blocked"}`, in a preview while they are not. Empty as
-    /// long as the server keeps no record of what a machine makes of the tree.
-    machines: Vec<Value>,
+    /// The linked machines that hold no more sessions, when this change is the
+    /// one that brings spaces into use.
+    machines: BTreeSet<Unfit>,
 }
 
 impl Write {
@@ -232,25 +231,26 @@ impl Write {
             let actor = format!("{DEVICE_ACTOR}{device}");
             let written = owner::edit(&state.state_dir, config, expected, edit, &actor, !preview)
                 .map_err(|error| fields.refusal(&error))?;
+            let links = state.nodes.links();
             if written.change.is_some() {
                 state.triggers.wake();
-                if let Ok(links) = state.nodes.links() {
+                if let Ok(links) = links {
                     links.spaces().look();
                 }
             }
-            Ok(written)
+            let machines = match links {
+                Ok(links) if written.first_use => links.unfit(),
+                _ => BTreeSet::new(),
+            };
+            Ok(Changed { written, machines })
         });
-        let written = made.await.map_err(Refusal::unreadable)??;
+        let changed = made.await.map_err(Refusal::unreadable)??;
         let status = if creates && !preview {
             StatusCode::CREATED
         } else {
             StatusCode::OK
         };
-        let revision = written.revision.to_string();
-        let changed = Changed {
-            written,
-            machines: Vec::new(),
-        };
+        let revision = changed.written.revision.to_string();
         Ok(with_etag(&revision, (status, Json(changed))))
     }
 }
@@ -712,7 +712,7 @@ mod tests {
     use futures_util::FutureExt;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 

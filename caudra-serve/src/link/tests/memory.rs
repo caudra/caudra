@@ -43,7 +43,7 @@ use tokio::{task, time};
 use super::headless::{parts, state_dir};
 use super::hub_assignments::hold;
 use super::relay::{Paired, Process, refusal};
-use super::spaces::{ACTOR, database, space};
+use super::spaces::{ACTOR, NEVER_APPLIED, database, space};
 use super::{FIRST_EPOCH, HUB_LABEL, Rig, TestNode, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
@@ -1440,16 +1440,11 @@ fn divided() -> (Rig, Node, SpaceId) {
     let rig = sharing_hub();
     let space = made_space(&rig.hub_state(), TEAM);
     let node = Node::paired(&rig);
-    divide(&rig, &node);
+    eventually(NEVER_APPLIED, || {
+        let spaces = node.journal().spaces().tree().unwrap();
+        spaces.get(space).is_some()
+    });
     (rig, node, space)
-}
-
-/// Gives `node` the spaces the hub has now.
-fn divide(rig: &Rig, node: &Node) {
-    let links = rig.hub.server.links().unwrap();
-    let hub = links.acceptor.identity().node_id().to_string();
-    let sent = rig.hub_journal().spaces().tree_for(&node.id).unwrap();
-    node.journal().spaces().install(&hub, &sent).unwrap();
 }
 
 #[test]
@@ -1477,17 +1472,13 @@ fn a_shared_collection_arrives_in_its_space() {
 }
 
 #[test]
-fn a_collection_that_comes_before_its_space_waits_while_the_others_sync() {
+fn a_collection_that_comes_before_its_space_arrives_in_it() {
     let (rig, node, _) = divided();
     let space = made_space(&rig.hub_state(), TRAIL);
     place(&rig, TEAM, space);
     written(&rig.hub_store(TEAM), NAME, BODY);
-    rig.share(TEAM, &node);
-    joined(&rig, &node, &[TRAIL]);
-    assert!(!node.mirrors(TEAM));
 
-    divide(&rig, &node);
-    tell_changed();
+    joined(&rig, &node, &[TEAM]);
 
     holds(&node, TEAM, NAME, Some(BODY));
     assert_eq!(home(&node.journal(), TEAM), space);
@@ -1503,12 +1494,13 @@ fn a_reconnect_keeps_the_mirror_and_unsent_notes() {
     node.unlink(&rig);
     written(&node.store(TEAM), OTHER, FIRST_EDIT);
 
-    place(&rig, TEAM, made_space(&rig.hub_state(), TRAIL));
+    let moved = made_space(&rig.hub_state(), TRAIL);
+    place(&rig, TEAM, moved);
     node.link(&rig);
 
     hub_holds(&rig, TEAM, OTHER, Some(FIRST_EDIT));
+    eventually(NEVER_APPLIED, || home(&node.journal(), TEAM) == moved);
     assert_eq!(node.file(TEAM, NAME).as_deref(), Some(BODY));
-    assert_eq!(home(&node.journal(), TEAM), space);
 }
 
 #[test_case(true ; "online")]

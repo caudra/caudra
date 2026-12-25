@@ -579,6 +579,7 @@ These routes pair, list, and remove nodes, and manage the memory collections the
 | An instance's `pid` | For display, not identity |
 | An instance's `policy` | Its own, from its first appearance online |
 | `created_at`, `last_seen` | `null` for local processes |
+| `spaces` | How the node follows the hub's [spaces](/docs/spaces/#spaces-on-linked-machines), such as `{"confirmed": 12, "blocked": null}`: the last revision it applied, and why no session opens there. `null` while spaces are not in use |
 
 ### Invite a node
 

@@ -215,7 +215,7 @@ pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
 use registry::{Grant, NodeRecord, NodeRegistry};
 pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT};
-pub(crate) use spaces::{HubSpaces, SpacesView};
+pub(crate) use spaces::{HubSpaces, SpacesView, Unfit};
 use spaces::{MachineGate, MachineSpaces};
 #[cfg(unix)]
 pub(crate) use tui_links::TuiLinks;
@@ -2524,6 +2524,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             MEMORY_FEATURE.to_owned(),
             LIBRARY_FEATURE.to_owned(),
             PROJECTS_FEATURE.to_owned(),
+            SPACES_FEATURE.to_owned(),
             #[cfg(caudra_computers)]
             FIREWALL_FEATURE.to_owned(),
             MAIL_ACTOR_FEATURE.to_owned(),

@@ -96,7 +96,7 @@ An unlinked machine assigns its own project IDs. Each node still identifies fold
 
 A match in another space still counts if the node has the project in `General` and both repositories hold the same root commit.
 
-The node sends project names, remotes, root commits, folder bindings, and full paths. `Projects` shows those paths. The hub returns only the projects and aliases the node needs, never another node's evidence. A node with spaces of its own tells its hub only about the projects in `General`.
+The node sends project names, remotes, root commits, folder bindings, and full paths. `Projects` shows those paths. The hub returns only the projects and aliases the node needs, never another node's evidence. A node with spaces of its own tells its hub only about the projects in `General`. Once it takes the hub's spaces, the hub hears about the others at once.
 
 ## The command line
 

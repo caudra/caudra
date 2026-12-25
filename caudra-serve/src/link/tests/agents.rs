@@ -23,12 +23,10 @@ use caudra_agent::peers::{
     HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
     STATUS_HELD, STATUS_UNAVAILABLE, handle_address, history_retention,
 };
-use caudra_agent::projects::sync::SpacesReport;
 use caudra_agent::projects::{self, operator};
 use caudra_agent::spaces::{EnterError, reenter};
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
-use caudra_link::Management;
 use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, Lifecycle, WakeLimits};
@@ -57,14 +55,12 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::{test_case, test_matrix};
-use tokio::task::spawn_blocking;
 
 use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::hub_provider_accounts::manage;
 use super::mail::{Machine, REQUEST, TEXT, listed, listing, messaging, routing_mail};
 use super::spaces::{
-    BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, knows_spaces, project,
-    space,
+    BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, project, space,
 };
 use super::{
     HUB_LABEL, INSTANCES_FIELD, Linked, MODEL, PAUSED_FIELD, POLICY_FIELD, Rig, Showing,
@@ -90,7 +86,7 @@ use crate::inbox::{
 use crate::link::mail::attach_mail;
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{HOST_REFUSED, NO_AGENT_HOST, NODE_REVOKED, NODE_STOPPED};
-use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
+use crate::link::{LinkStore, LiveNodePolicy, NodeParts, manage_hub, node_path, pair_hub};
 use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
@@ -722,7 +718,6 @@ struct AgentFolder {
 impl AgentFolder {
     fn synced() -> Self {
         let rig = routing_mail(None);
-        rig.hub.server.links().unwrap().say(knows_spaces);
         let peers_dir = private_dir();
         let peers = PeerHost::unlinked_in(peers_dir.path().canonicalize().unwrap(), Arc::default())
             .unwrap();
@@ -737,7 +732,7 @@ impl AgentFolder {
         let project = project(&database(node.root()));
         let machine = StateDir::from_path(node.root().to_owned());
         projects::bind(&machine, &cwd, project, DecidedBy::Operator).unwrap();
-        let linked = Linked::around(rig, node.with_store().saying(knows_spaces));
+        let linked = Linked::around(rig, node.with_store());
         manage(&linked.rig, &linked.node, &linked.open);
         let runtime = &linked.node.runtime;
         let attaching = attach_mail(&linked.open.link, &peers, SESSION_NAME.into(), None);
@@ -967,22 +962,25 @@ fn mail_queued_while_its_agents_node_was_stopped_wakes_the_agent_once_the_node_l
     eventually(NEVER_DELIVERED, || woken.has_pending());
 }
 
-/// What lets a machine that did not apply the spaces hold sessions again.
+/// What lets a machine that its hub does not manage hold sessions again.
 #[derive(Clone, Copy)]
 enum Unblocked {
-    Applied,
+    Managed,
     Unused,
 }
 
 /// A wake that found the machine blocked backs off longer than
 /// [`super::WAIT`], and so does a drain that an open conversation could not
-/// take, so only what unblocks the machine delivers the mail in time.
-#[test_matrix([false, true], [Unblocked::Applied, Unblocked::Unused])]
+/// take. A pass of the triggers offers the mail once for each change of the
+/// spaces, here while the machine is still blocked. So only what unblocks the
+/// machine delivers the mail in time.
+#[test_matrix([false, true], [Unblocked::Managed, Unblocked::Unused])]
 fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unblocked: Unblocked) {
     let rig = routing_mail(None);
     let links = rig.hub.server.links().unwrap();
-    links.say(knows_spaces);
     let machine = AgentMachine::paired(&rig);
+    let trust = LinkStore::open(machine.state.path()).unwrap();
+    manage_hub(&trust, None).unwrap();
     let host = AgentHost::new(machine.peers.clone());
     let _node = machine.start(&host);
     rig.until_online(&machine.id, true);
@@ -1004,30 +1002,12 @@ fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unb
     noted(&rig, &agent.agent.id, blocked);
     assert_eq!([host.opens().len(), host.held()], [before; 2]);
 
-    let delivered = move || eventually(NEVER_DELIVERED, || host.held() > before);
     match unblocked {
-        Unblocked::Applied => {
-            if let Some(linked) = links.linked().get_mut(&machine.id) {
-                linked.spaces.relinked(true);
-                linked.management = Management::Managing;
-            }
-            let applied = SpacesReport {
-                applied: Some(1),
-                ..SpacesReport::default()
-            };
-            // The wake runs on this runtime, which only `block_on` drives.
-            rig.hub
-                .block_on(async {
-                    links.note_spaces(&machine.id, &applied);
-                    spawn_blocking(delivered).await
-                })
-                .unwrap();
-        }
-        Unblocked::Unused => {
-            database.spaces().delete(space, GENERAL, TESTER).unwrap();
-            delivered();
-        }
+        Unblocked::Managed => drop(manage_hub(&trust, Some(HUB_LABEL)).unwrap()),
+        Unblocked::Unused => database.spaces().delete(space, GENERAL, TESTER).unwrap(),
     }
+    pass(&rig, now_ms());
+    eventually(NEVER_DELIVERED, || host.held() > before);
 }
 
 /// Nothing queues mail to the own address of a session.
@@ -1035,7 +1015,6 @@ fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unb
 fn mail_to_a_session_is_refused_while_its_machine_may_hold_none() {
     let rig = routing_mail(None);
     let links = rig.hub.server.links().unwrap();
-    links.say(knows_spaces);
     let [sender, recipient] = [(); 2].map(|()| Machine::linked(&rig));
     let [from, to] = [&sender, &recipient].map(|machine| machine.register(None));
     let target = listed(&from, to.session_id()).target;

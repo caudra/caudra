@@ -43,10 +43,11 @@ use tokio::sync::Notify;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::spaces::{NEVER_APPLIED, database, knows_spaces, managed_node_saying};
+use super::hub_provider_accounts::managed;
+use super::spaces::{NEVER_APPLIED, database, knows_no_spaces};
 use super::{
-    ID_FIELD, LinkStore, Linked, MODEL, NEVER_ECHOED, POLL, Rig, StatusStream, TICKET_FIELD,
-    TestNode, WAIT, echoes, eventually, link_hub,
+    ID_FIELD, LinkStore, Linked, MODEL, NEVER_ECHOED, POLL, StatusStream, TICKET_FIELD, TestNode,
+    WAIT, echoes, eventually, link_hub,
 };
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::auth::UNKNOWN_SPACE;
@@ -392,7 +393,7 @@ fn space_in(state: &StateDir) -> SpaceId {
 /// A machine with computers that has the spaces of its hub, and one of them.
 fn following() -> (Linked, SpaceId) {
     let (node, _) = computing_node();
-    let linked = managed_node_saying(node, knows_spaces, knows_spaces);
+    let linked = managed(node.with_store());
     let space = hub_space(&linked);
     let machine = database(linked.node.root());
     eventually(NEVER_APPLIED, || {
@@ -824,10 +825,8 @@ enum Unfit {
 #[test_case(Unfit::Target; "as_the_target")]
 #[test_case(Unfit::OwnSpace; "with_a_space_only_it_knows")]
 fn a_machine_that_cannot_enforce_is_skipped(unfit: Unfit) {
-    let rig = Rig::start();
-    rig.hub.server.links().unwrap().say(knows_spaces);
     let (node, _) = computing_node();
-    let linked = Linked::around(rig, node);
+    let linked = Linked::start_with(node.saying(knows_no_spaces));
     let label = linked.rig.node(&linked.id).unwrap()["label"].clone();
     let label = label.as_str().unwrap();
     let there = unfit != Unfit::Target;

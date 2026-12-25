@@ -477,6 +477,7 @@ Run `caudra message check` on the affected machine. Check the [inbox](/docs/mess
 | `Messaging needs a running hub` | Start `caudra serve` locally or pair with a hub using `caudra link`. |
 | `This machine links to several hubs` | Set `[link] mail_hub` to the hub that holds this machine's mail. |
 | Persistent agent mail stays `queued` | Check `/peers` for [wake restrictions](#when-a-persistent-agent-stays-asleep) and the inbox for [spent budgets](#chains-and-budgets). |
+| `The recipient's machine takes no mail now` | Do what the rest of the message says. The machine does not apply the [spaces of its hub](/docs/spaces/#spaces-on-linked-machines) yet. |
 | `The hub's owner paused mail` | Run `caudra message resume` on the hub's machine. |
 | `This messaging name was retired` | Pick another agent or run `caudra agents reclaim`. |
 | `This messaging name was reclaimed` | Address the current holder as `@name#agt_…`. |
