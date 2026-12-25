@@ -525,7 +525,6 @@ function ArchivedSessions() {
 export function SessionList() {
   const listed = useApp((state) => state.listed)
   const scope = useApp((state) => state.group?.sessions ?? state.space ?? "all")
-  const spacePicked = useApp((state) => state.space !== null)
   const space = useApp(pickedName)
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
@@ -543,7 +542,7 @@ export function SessionList() {
           <Note text={LISTING} />
         ) : (
           <>
-            {(!empty || spacePicked) && <OrganizedSessions />}
+            {(!empty || space !== null) && <OrganizedSessions />}
             {empty && (space === null ? <Note text={NO_SESSIONS} /> : <div className="mt-3"><Note text={noSessionsIn(space)} /></div>)}
           </>
         )}

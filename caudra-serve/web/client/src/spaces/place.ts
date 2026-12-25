@@ -5,7 +5,7 @@ import type { Candidate } from "@/sessions/send-to"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { divided } from "@/spaces/model"
 import { sessionSpace } from "@/spaces/scope"
-import { placeInSpace, spaceBefore, spaceLabel } from "@/spaces/text"
+import { PICKED_SPACE, placeInSpace, spaceBefore, spaceLabel } from "@/spaces/text"
 import { machineLabel, projectNode, projectsOf, type AppState } from "@/store"
 
 const ITS_SPACE = "its space"
@@ -42,12 +42,13 @@ export function sharingSpace({ spaces, statuses, known }: Pick<AppState, "spaces
   return (session && spaceLabel(spaces, session.space ?? GENERAL)) ?? ITS_SPACE
 }
 
-/** What the picked space is called, or null while none is picked or the spaces are not read yet. */
+/** What the picked space is called, or null while none is picked. */
 export function pickedName({ space, spaces }: Pick<AppState, "space" | "spaces">): string | null {
-  return (space !== null && spaces !== null && spaceLabel(spaces, space)) || null
+  return space && ((spaces && spaceLabel(spaces, space)) ?? PICKED_SPACE)
 }
 
-/** `text` with the space of each scoped name in it by its label, as {@link placeInSpace} puts it. */
+/** `text` with the space of each scoped name in it by its label, as {@link placeInSpace} puts it. A space without one
+ * keeps its ID, which tells its names from the same ones elsewhere. */
 export function readNames(spaces: SpacesView | null, text: string): string {
-  return text.replace(SPACE_BEFORE_NAME, (_, space: SpaceId) => placeInSpace(spaces, space, ""))
+  return text.replace(SPACE_BEFORE_NAME, (scope, space: SpaceId) => placeInSpace(spaces, space, "") || scope)
 }

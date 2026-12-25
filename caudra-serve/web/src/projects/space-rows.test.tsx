@@ -16,6 +16,7 @@ import { SELF_NODE } from "@/lib/node"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { heldPath, searchPath, type ListedSession, type SessionMatch, type SessionPage } from "@/sessions/api"
 import { GENERAL, type SpaceId } from "@/spaces/api"
+import { PICKED_SPACE } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, RELEASE, spacesHub, TWO_RELEASES } from "@/test/spaces"
 
 const APP: Project = { id: "app", root: "/work/app", name: "App", worktrees: null, sessions: [], spaces: [CAUDRA] }
@@ -136,6 +137,14 @@ test("a picked space names itself in the switcher and asks for its sessions, unt
   await act(async () => store.getState().pickProject(null))
   await flush()
   expect(testId("scope-label")).toBeNull()
+})
+
+test("the switcher and Home say that a space is picked while its name is not known", async () => {
+  const { store } = await open()
+  await pick(CAUDRA)
+  await act(async () => store.setState({ spaces: null }))
+
+  expect(["scope-label", "home-heading"].map((id) => testId(id)?.textContent)).toEqual([PICKED_SPACE, PICKED_SPACE])
 })
 
 test("a picked space lists its own sessions and projects, and what waits or works in every space with its name", async () => {

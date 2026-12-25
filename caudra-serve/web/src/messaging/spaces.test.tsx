@@ -245,18 +245,21 @@ test("the form of a broadcast says that it stays in General while there are othe
   expect(await htmlWith(store, TEST_SPACES)).toContain(BROADCAST_SPACE)
 })
 
-test("a message goes to the topic whose name it shows, also where another space has the same name", async () => {
+test.each<[string, SpacesView | null, string[]]>([
+  ["another space has the same name", TWO_RELEASES, [`Caudra/Release · ${TOPIC}`, `Client/Release · ${TOPIC}`]],
+  ["the spaces are not read", null, [`${RELEASE}/${TOPIC}`, `${NEW_SPACE}/${TOPIC}`]],
+])("a message goes to the topic whose name it shows, also while %s", async (_, spaces, elsewhere) => {
   const { sent, store } = await open({ view: "topics" }, RELEASE, NEW_SPACE)
-  await act(async () => store.setState({ spaces: TWO_RELEASES }))
+  await act(async () => store.setState({ spaces }))
   await click(testId("messaging-compose"))
   const audience = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
   await act(async () => {
     audience.value = "topic"
     audience.dispatchEvent(new Event("change", { bubbles: true }))
   })
-  expect([...document.querySelectorAll<HTMLOptionElement>("#compose-topics option")].map(({ value }) => value)).toEqual([TOPIC, `Caudra/Release · ${TOPIC}`, `Client/Release · ${TOPIC}`])
+  expect([...document.querySelectorAll<HTMLOptionElement>("#compose-topics option")].map(({ value }) => value)).toEqual([TOPIC, ...elsewhere])
 
-  await type(document.querySelector('input[list="compose-topics"]'), `Client/Release · ${TOPIC}`)
+  await type(document.querySelector('input[list="compose-topics"]'), elsewhere[1]!)
   await type(document.querySelector('[role="dialog"] textarea'), MESSAGE)
   await click(button("Preview delivery"))
 

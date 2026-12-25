@@ -38,6 +38,8 @@ export const managedBy = (hub: string) => `Managed by ${hub}`
 export const TAB_NAMES = { limits: "Limits", contents: "Contents", activity: "Activity" }
 export const DETAILS = "Details"
 export const CHOOSE_SPACE = "Choose a space"
+/** Stands for the name of the picked space while the page does not hold it. */
+export const PICKED_SPACE = "Picked space"
 export const moreFor = (name: string) => `More actions for ${name}`
 
 export const PAUSE = "Pause"
