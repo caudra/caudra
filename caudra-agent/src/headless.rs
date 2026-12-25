@@ -6023,6 +6023,7 @@ mod tests {
 
         let stored = StoredSession::load(session, &state_dir).unwrap();
         assert_eq!((stored.cwd.as_str(), stored.space()), (CWD, Some(GENERAL)));
+        assert_eq!(write_version(&temp), 0);
         let outputs = ToolOutputStore::new(state_dir);
         let output = outputs.put(session, CHANGE_PROMPT).unwrap();
         assert_eq!(
