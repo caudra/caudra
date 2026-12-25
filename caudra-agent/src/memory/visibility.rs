@@ -64,9 +64,9 @@ impl ProjectResolver for RecordedProjects<'_> {
     }
 }
 
-/// What a session at `cwd` may do with the notes of its folder. They follow
-/// the project the folder is bound to, and those of a folder without one are
-/// General's.
+/// What a session at `cwd` may do with the notes and the board of its folder.
+/// They follow the project the folder is bound to, and those of a folder
+/// without one are General's.
 pub(crate) fn local_access(
     resolver: &dyn ProjectResolver,
     cwd: &Path,

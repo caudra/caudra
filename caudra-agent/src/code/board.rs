@@ -4,13 +4,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use caudra_config::ToolKey;
+use caudra_config::{ToolKey, spaces::SpaceContext};
 use caudra_storage::{
     StateDir,
     board::{Board, BoardCard, BoardError, BoardLane, CardEdit, LinkKind, NewCard, Placement},
     id::{Card, CardId, LaneId, SessionId},
     origin_spool::OriginSpool,
     sessions::{SessionDatabase, private_sessions},
+    spaces::Access,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -27,6 +28,7 @@ use super::{
 };
 use crate::{
     mcp::output::{McpBlock, McpOutput},
+    memory::visibility::{local_access, session_resolver},
     permissions::{
         BOARD_RESOURCE, PermissionExecutorKind, PermissionResource, PermissionResourceAccess,
         PermissionResourceKind, PermissionRisk, PermissionSubject,
@@ -48,6 +50,10 @@ const ID: &str = "id";
 const OPTIONS: &str = "options";
 const UNSAVED: &str = "board is unavailable: this session has no stored conversation";
 const NO_REPOSITORY: &str = "board is unavailable: cannot resolve repository";
+const NO_ACCESS: &str =
+    "board is unavailable: this folder belongs to no project this space may use";
+const READ_SHARE: &str =
+    "this space may only read this folder's project, so it cannot change the board";
 const BOTH_PLACEMENTS: &str = "board.move() accepts before or after, not both";
 const LANE_DESCRIPTION: &str = "Lane id or name, matched case-insensitively.";
 const CARD_PARAM: Param = Param::required(ID, Type::Str, "Card id from this repository's board.");
@@ -230,11 +236,15 @@ impl HostModule for BoardModule {
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let cwd = ctx.permissions.project_cwd();
+        let space = ctx.space.clone();
         Prepared::Later(Box::pin(async move {
-            let repository = smol::unblock(move || repository_key(&cwd))
-                .await
-                .map_err(|error| runtime(format!("{NO_REPOSITORY}: {error}")))?;
             let read_only = operation.read_only();
+            let registry = state.clone();
+            let repository = smol::unblock(move || {
+                check_access(&space, &registry, &cwd, read_only)?;
+                repository_key(&cwd).map_err(|error| runtime(format!("{NO_REPOSITORY}: {error}")))
+            })
+            .await?;
             let permission = if read_only {
                 Permission::none()
             } else {
@@ -276,6 +286,23 @@ impl HostModule for BoardModule {
                 }),
             }))
         }))
+    }
+}
+
+/// Refuses what the agents of `space` may not do with the board of the folder
+/// `cwd`, which follows the folder's project.
+fn check_access(
+    space: &SpaceContext,
+    state: &StateDir,
+    cwd: &Path,
+    read_only: bool,
+) -> Result<(), ScriptError> {
+    let refused = |reason| Err(ScriptError::new(ScriptErrorKind::Permission, reason));
+    let view = space.current()?;
+    match local_access(&*session_resolver(state), cwd, &view) {
+        None => refused(NO_ACCESS),
+        Some(Access::Read) if !read_only => refused(READ_SHARE),
+        Some(_) => Ok(()),
     }
 }
 
@@ -637,7 +664,11 @@ fn value_error(message: impl ToString) -> ScriptError {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, process::Command, sync::Arc};
+    use std::{
+        path::{Path, PathBuf},
+        process::Command,
+        sync::Arc,
+    };
 
     use caudra_config::PermissionsConfig;
     use caudra_storage::{
@@ -645,15 +676,17 @@ mod tests {
         board::{CardRef, LinkKind, NewCard, RefKind},
         id::{CardId, SessionId, SessionRef},
         origin_spool::{OriginSpool, SpoolEvent},
+        project_registry::DecidedBy,
         sessions::{SessionDatabase, SessionLease},
+        spaces::{Access, ItemKind},
     };
     use serde_json::{Map, Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        BOTH_PLACEMENTS, BoardModule, CREATE, ID, LINK, LIST, MOVE, Operation, READ, UNLINK,
-        UNSAVED, UPDATE, repository_key, resolve_lane,
+        BOTH_PLACEMENTS, BoardModule, CREATE, ID, LINK, LIST, MOVE, NO_ACCESS, Operation, READ,
+        READ_SHARE, UNLINK, UNSAVED, UPDATE, repository_key, resolve_lane,
     };
     use crate::{
         AgentMode,
@@ -665,6 +698,7 @@ mod tests {
         },
         history::tests::seed,
         permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode},
+        spaces::tests::Fixture as SpaceFixture,
         tools::{ToolContext, test_support::stub_ctx_with_permissions},
     };
 
@@ -693,15 +727,7 @@ mod tests {
         fn new(mode: AgentMode, permission_mode: PermissionMode) -> Self {
             let project = TempDir::new().unwrap();
             let state = TempDir::new().unwrap();
-            let session = seed(state.path(), &project.path().to_string_lossy(), &[]);
-            let permissions = Arc::new(PermissionManager::new_nonpersistent(
-                PermissionsConfig::default(),
-                project.path().to_owned(),
-                Arc::default(),
-            ));
-            permissions.set_session_mode(Some(permission_mode));
-            let mut ctx = stub_ctx_with_permissions(&mode, permissions);
-            ctx.session_id = Some(SessionRef::from_id(session));
+            let ctx = session_ctx(state.path(), project.path(), &mode, permission_mode);
             Self {
                 project,
                 state,
@@ -718,12 +744,7 @@ mod tests {
         }
 
         fn gateway(&self) -> Gateway {
-            Gateway::new(
-                self.ctx.clone(),
-                vec![Arc::new(BoardModule {
-                    state: Some(self.state_dir()),
-                })],
-            )
+            gateway(self.ctx.clone(), self.state_dir())
         }
 
         fn card(&self) -> CardId {
@@ -738,6 +759,42 @@ mod tests {
                 .unwrap()
                 .id
         }
+    }
+
+    /// What a session stored in `state` that works in `folder` runs calls with.
+    fn session_ctx(
+        state: &Path,
+        folder: &Path,
+        mode: &AgentMode,
+        permission_mode: PermissionMode,
+    ) -> ToolContext {
+        let session = seed(state, &folder.to_string_lossy(), &[]);
+        let permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig::default(),
+            folder.to_owned(),
+            Arc::default(),
+        ));
+        permissions.set_session_mode(Some(permission_mode));
+        let mut ctx = stub_ctx_with_permissions(mode, permissions);
+        ctx.session_id = Some(SessionRef::from_id(session));
+        ctx
+    }
+
+    fn gateway(ctx: ToolContext, state: StateDir) -> Gateway {
+        Gateway::new(ctx, vec![Arc::new(BoardModule { state: Some(state) })])
+    }
+
+    /// The replies to a read and a write from a space that has `access` to the
+    /// folder's project, which belongs to another one.
+    fn from_another_space(access: Option<Access>) -> [ScriptReply; 2] {
+        let spaces = SpaceFixture::new(DecidedBy::Operator);
+        spaces.share(ItemKind::Project, &spaces.project.to_string(), access);
+        let state = spaces.state.path();
+        let mut ctx = session_ctx(state, &spaces.cwd, &AgentMode::Build, PermissionMode::Yolo);
+        ctx.space = spaces.context(spaces.other);
+        let gateway = gateway(ctx, spaces.state.clone());
+        let card = vec![json!({"title": TITLE})];
+        [(LIST, vec![]), (CREATE, card)].map(|(method, args)| invoke(&gateway, method, args))
     }
 
     fn call(method: &str, args: Vec<Value>) -> ScriptCall {
@@ -834,6 +891,25 @@ mod tests {
                 .cards
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_read_share_refuses_board_writes() {
+        let [read, written] = from_another_space(Some(Access::Read));
+        assert!(read.is_ok());
+        assert_eq!(written.unwrap_err().message, READ_SHARE);
+        assert!(
+            from_another_space(Some(Access::Use))
+                .iter()
+                .all(Result::is_ok)
+        );
+    }
+
+    #[test]
+    fn an_unshared_project_is_refused() {
+        for reply in from_another_space(None) {
+            assert_eq!(reply.unwrap_err().message, NO_ACCESS);
+        }
     }
 
     #[test_case((); "stale_revision_is_actionable")]
