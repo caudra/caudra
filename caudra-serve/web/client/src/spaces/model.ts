@@ -126,10 +126,12 @@ export function allowanceOf(view: SpacesView, refusal: Refusal): { space: SpaceV
   return { space, allowance: refusal.refusal === "blocked" ? { part: refusal.part, item: refusal.item } : { call: refusal.call } }
 }
 
-/** Whether a computer belongs to `id` or a space in it, or is shared with one of them. */
-export function holdsComputer(view: SpacesView, id: SpaceId, items: SpaceItem[]): boolean {
+/** Whether a computer belongs to `id` or a space in it, or is shared with one of them. Nobody can rule that out while the
+ * items cannot be read. */
+export function mayHoldComputer(view: SpacesView, id: SpaceId, { spaceItems, spaceItemsError }: Pick<AppState, "spaceItems" | "spaceItemsError">): boolean {
   const held = within(view, id)
-  return items.some(({ kind, home, shared }) => kind === "computer" && (held.has(home) || shared.some(({ space }) => held.has(space))))
+  const holds = ({ kind, home, shared }: SpaceItem) => kind === "computer" && (held.has(home) || shared.some(({ space }) => held.has(space)))
+  return spaceItemsError !== null || (spaceItems?.items.some(holds) ?? false)
 }
 
 /** The space of the chat `session`, while the chat asks before it uses a tool and the space sets no tools itself. Null

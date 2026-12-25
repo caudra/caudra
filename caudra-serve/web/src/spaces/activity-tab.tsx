@@ -16,7 +16,7 @@ import { relativeTime } from "@/apps/text"
 import { formatTime } from "@/devices/text"
 import { UNTITLED } from "@/sessions/send-to"
 import { ALL_SPACES, type SpaceActivity, type SpaceChange, type SpaceHistory, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { allowanceOf, holdsComputer, PARTS, type Part } from "@/spaces/model"
+import { allowanceOf, mayHoldComputer, PARTS, type Part } from "@/spaces/model"
 import type { Refusal } from "@/spaces/refusal"
 import {
   actorName,
@@ -188,7 +188,7 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
   const now = useNow()
   const nameOf = useMachineName()
   const client = useApp((state) => state.spacesClient)
-  const items = useApp((state) => state.spaceItems)
+  const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const [activity, setActivity] = useState<SpaceActivity | null>(null)
   const { failed, retry } = useReadAgain(() => client.activity(space.id), setActivity, [client, space.id])
   const [refusal, setRefusal] = useState<Refusal | null>(null)
@@ -202,7 +202,7 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
           <SuggestedLimits view={view} space={space} tools={activity.offer?.tools ?? null} />
           <Group title={USED_SO_FAR}>
             {activity.nodes.length > 0 && <p className="pt-2 text-xs text-muted-foreground" data-testid="space-not-counted">{notCounted(activity.nodes.map((node) => nameOf(node)))}</p>}
-            {items !== null && holdsComputer(view, space.id, items.items) && <p className="pt-2 text-xs text-muted-foreground" data-testid="space-computers">{INSIDE_COMPUTERS}</p>}
+            {computers && <p className="pt-2 text-xs text-muted-foreground" data-testid="space-computers">{INSIDE_COMPUTERS}</p>}
             {activity.used.length === 0 && <p className="py-2 text-muted-foreground">{NOTHING_USED_YET}</p>}
             <ul className="flex flex-col divide-y">
               {PARTS.map((part) => {

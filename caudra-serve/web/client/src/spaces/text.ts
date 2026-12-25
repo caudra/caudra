@@ -192,8 +192,9 @@ export const REVIEW_LIMITS = "Review limits"
 export const NOT_NOW = "Not now"
 export const limitToUsed = (space: string) => `Limit ${space} to the tools it used?`
 export const noNewTool = (space: string) => `The last five sessions in ${space} needed no new tool.`
-export const ALSO_CAUDRAS_TOOLS = "The list also holds the tools Caudra needs to find other tools and to learn from your sessions."
-export const REST_STAYS_OPEN = "Websites, models, accounts and connections stay open. You can limit them in Limits."
+/** `count` is never one, as Caudra's own tools are among them. */
+export const suggestedTools = (count: number) => `Caudra suggests the first ${countText(count)} tools in the list. They include the tools Caudra needs to find other tools and to learn from your sessions.`
+export const LIMITS_ONLY_TOOLS = "The list limits only tools. Other limits stay as they are. You can change them in Limits."
 export const STOP_ASKING = "Stop asking (YOLO)"
 export const stopAskingDetail = (space: string) => `New sessions in ${space} start in YOLO and use these tools without asking. Open sessions keep their mode.`
 

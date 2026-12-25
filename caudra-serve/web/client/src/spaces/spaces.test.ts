@@ -3,10 +3,10 @@ import { expect, test } from "bun:test"
 import { PERMISSIONS_OPTION } from "@/acp/wire"
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
-import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, holdsComputer, inherited, isBySpace, limitToOpen, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
 import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
@@ -104,7 +104,12 @@ test.each<[Partial<SpaceItem>, boolean]>([
   [{ home: CAUDRA, shared: [{ space: CLIENT, access: "use" }] }, false],
   [{ home: CANARY, kind: "project" }, false],
 ])("that Release or a space in it holds a computer, given %j, is %p", (item, held) => {
-  expect(holdsComputer(TEST_SPACES, RELEASE, [testItem("computer", "c", "build-box", item)])).toBe(held)
+  expect(mayHoldComputer(TEST_SPACES, RELEASE, { spaceItems: { revision: 12, items: [testItem("computer", "c", "build-box", item)] }, spaceItemsError: null })).toBe(held)
+})
+
+test("a space may hold a computer once the items could not be read, and does not count as one while they are being read", () => {
+  const may = (spaceItems: SpaceItems | null, spaceItemsError: string | null) => mayHoldComputer(TEST_SPACES, RELEASE, { spaceItems, spaceItemsError })
+  expect([may(null, null), may(null, "down"), may({ revision: 12, items: [] }, "down")]).toEqual([false, true, true])
 })
 
 test("only a chat that asks before a tool can hear of an offer, for a space that sets no tools itself", () => {

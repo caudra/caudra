@@ -1,4 +1,4 @@
-import { useContext, useEffect, useId, useState, type ComponentType } from "react"
+import { useContext, useEffect, useId, useState, type ComponentType, type ReactNode } from "react"
 import { PlusIcon, XIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
@@ -13,12 +13,12 @@ import { useSaidSaved } from "#web/spaces/saved"
 import { SetEditor, type Choices } from "#web/spaces/set-editor"
 import type { SetPart, SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { holdsComputer, inherited, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
+import { inherited, mayHoldComputer, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall } from "@/spaces/refusal"
 import {
   ADD_PATTERN,
-  ALSO_CAUDRAS_TOOLS,
   INSIDE_COMPUTERS,
+  LIMITS_ONLY_TOOLS,
   limitsSaved,
   LIST_FAILED,
   NO_LIMIT,
@@ -30,7 +30,6 @@ import {
   PATTERNS_WORK,
   quietText,
   REMOVE_PATTERN,
-  REST_STAYS_OPEN,
   SAME_AS_ABOVE,
   SAVE,
   setBy,
@@ -39,6 +38,7 @@ import {
   spellingText,
   STOP_ASKING,
   stopAskingDetail,
+  suggestedTools,
   TOOL,
 } from "@/spaces/text"
 import { remoteMachines, StoreContext, useApp } from "@/store"
@@ -51,11 +51,15 @@ interface EditorProps<P extends Part> {
   part: P
   /** Undefined for a space that sets nothing itself. */
   value: PartValues[P] | undefined
-  /** Takes null for what is no value yet, such as a budget with a letter in it. */
-  onChange: (value: PartValues[P] | undefined | null) => void
+  /** `unfinished` says that what the user wrote is no value yet, such as a budget with a letter in it. */
+  onChange: (value: PartValues[P] | undefined, unfinished?: boolean) => void
   /** What setting nothing means here. */
   unset: { label: string; detail?: string }
   problem: string | null
+  /** The names to show before all others. */
+  offer?: string[]
+  /** What to say of them. */
+  children?: ReactNode
 }
 
 function useChoices(part: Part): Choices {
@@ -74,8 +78,10 @@ function useChoices(part: Part): Choices {
 
 const namesOf = (choices: Choices) => (Array.isArray(choices) ? choices.flatMap(({ names }) => names) : [])
 
-function SetPartEditor({ part, ...props }: EditorProps<SetPart>) {
-  return <SetEditor label={partTitle(part)} groups={useChoices(part)} spelling={spellingText(part)} {...props} />
+function SetPartEditor({ part, offer = [], ...props }: EditorProps<SetPart>) {
+  const choices = useChoices(part)
+  const others = Array.isArray(choices) ? choices.map(({ group, names }) => ({ group, names: names.filter((name) => !offer.includes(name)) })) : choices
+  return <SetEditor label={partTitle(part)} groups={others} spelling={spellingText(part)} {...props} />
 }
 
 function BlockedEditor({ part, value = [], onChange, problem }: EditorProps<"blocked">) {
@@ -159,7 +165,7 @@ function BudgetEditor({ value, onChange, problem }: EditorProps<"budget">) {
   const linked = useApp((state) => remoteMachines(state).length > 0)
   return (
     <div className="flex flex-col gap-3">
-      <BudgetFields value={value} onChange={onChange} problem={problem} />
+      <BudgetFields value={value} onChange={(budget) => onChange(budget ?? undefined, budget === null)} problem={problem} />
       <p className="text-xs text-muted-foreground">{linked ? OFFLINE_SPENDING : SLIGHTLY_OVER}</p>
     </div>
   )
@@ -171,13 +177,15 @@ const EDITORS: { [P in Exclude<Part, SetPart>]: ComponentType<EditorProps<P>> } 
  * names to propose as the only ones of `part`, and lets new sessions use them without asking. */
 export function LimitDialog({ view, space, part, offer, close }: { view: SpacesView; space: SpaceView; part: Part; offer?: string[]; close: () => void }) {
   const said = useSaidSaved()
-  const items = useApp((state) => state.spaceItems)
+  const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const own = partOf(space.limits, part)
-  const [draft, setDraft] = useState<PartValues[Part] | undefined | null>(offer ? { only: offer } : own)
+  const [{ value, unfinished }, setDraft] = useState<{ value: PartValues[Part] | undefined; unfinished?: boolean }>({ value: offer ? { only: offer } : own })
   const [stopAsking, setStopAsking] = useState(false)
-  const unchanged = draft === null || JSON.stringify(draft) === JSON.stringify(own)
+  const unchanged = unfinished || JSON.stringify(value) === JSON.stringify(own)
+  // What an offer would allow, null once another choice than "Only these" is made.
+  const offered = offer && typeof value === "object" && "only" in value ? value.only : null
   const review = useReviewedEdit(
-    unchanged ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, draft), ...(stopAsking && { default_mode: "yolo" }) } },
+    unchanged ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, value), ...(offered && stopAsking && { default_mode: "yolo" }) } },
     ({ change }) => said(limitsSaved(space.name), change),
     close,
     own,
@@ -185,7 +193,6 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
   const field = `limits.${part}`
   const around = inherited(view, space.id, part).map((outer) => setBy(outer.space, outer.value))
   const unset = space.parent === null ? { label: NO_LIMIT } : { label: SAME_AS_ABOVE, detail: around.join(" · ") || undefined }
-  const holdsShell = typeof draft === "object" && draft !== null && "only" in draft && draft.only.includes(SHELL)
   const Editor = (Object.hasOwn(EDITORS, part) ? EDITORS[part as keyof typeof EDITORS] : SetPartEditor) as ComponentType<EditorProps<Part>>
   return (
     <ReviewedDialog
@@ -195,23 +202,24 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
       quiet={quietText(part)}
       fields={[field]}
       fill
-      below={offer && (
+      below={offered && (
         <>
-          {holdsShell && <Notice tone="warning" data-testid="space-offer-shell">{SHELL_GETS_AROUND}</Notice>}
+          {offered.includes(SHELL) && <Notice tone="warning" data-testid="space-offer-shell">{SHELL_GETS_AROUND}</Notice>}
           <Option label={STOP_ASKING} detail={stopAskingDetail(space.name)} on={stopAsking} turn={setStopAsking} testId="space-stop-asking" />
         </>
       )}
       close={close}
       testId="space-limit"
     >
-      {offer && (
-        <div className="flex flex-col gap-1 text-xs text-muted-foreground" data-testid="space-offer-notes">
-          <p>{ALSO_CAUDRAS_TOOLS}</p>
-          <p>{REST_STAYS_OPEN}</p>
-          {items !== null && holdsComputer(view, space.id, items.items) && <p>{INSIDE_COMPUTERS}</p>}
-        </div>
-      )}
-      <Editor part={part} value={draft ?? undefined} onChange={setDraft} unset={unset} problem={problemAt(review, field)} />
+      <Editor part={part} value={value} onChange={(value, unfinished) => setDraft({ value, unfinished })} unset={unset} problem={problemAt(review, field)} offer={offer}>
+        {offer && offered && (
+          <div className="flex flex-col gap-1 text-xs text-muted-foreground" data-testid="space-offer-notes">
+            <p>{suggestedTools(offer.length)}</p>
+            <p>{LIMITS_ONLY_TOOLS}</p>
+            {computers && <p>{INSIDE_COMPUTERS}</p>}
+          </div>
+        )}
+      </Editor>
     </ReviewedDialog>
   )
 }
