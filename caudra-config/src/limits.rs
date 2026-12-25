@@ -175,6 +175,12 @@ impl Refusal {
             error: error.to_string(),
         }
     }
+
+    /// Whether the same work is let through once the space is resumed or the
+    /// budget starts over, so it waits instead of failing.
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Self::Paused { .. } | Self::Spent { .. })
+    }
 }
 
 #[derive(Debug, Error)]
@@ -558,6 +564,36 @@ mod tests {
             Some("medium")
         );
         assert_eq!(chain("{}", "{}").max_effort(), None);
+    }
+
+    #[test]
+    fn only_a_pause_and_a_spent_budget_pass_by_themselves() {
+        let by = || LevelOwner::Task(OUTER.into());
+        let part = LimitPart::Model(ModelUse::Chat);
+        let temporary = [
+            Refusal::Paused { by: by() },
+            Refusal::Spent {
+                by: by(),
+                budget: from_value(json!({"tokens": 10, "per": "day"})).unwrap(),
+                next: Date::constant(2026, 12, 25),
+            },
+        ];
+        let lasting = [
+            Refusal::Blocked(Blocked {
+                part,
+                item: String::new(),
+                by: by(),
+            }),
+            Refusal::Unnamed { part, by: by() },
+            Refusal::Unpriced {
+                by: by(),
+                model: String::new(),
+            },
+            Refusal::Gone,
+            Refusal::unreadable(""),
+        ];
+        assert!(temporary.iter().all(Refusal::is_temporary));
+        assert!(!lasting.iter().any(Refusal::is_temporary));
     }
 
     #[test]

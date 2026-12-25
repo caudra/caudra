@@ -34,6 +34,31 @@ pub enum Price {
     Unknown,
 }
 
+/// A budget that is used up until its next period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentBudget {
+    pub space: SpaceId,
+    pub name: String,
+    pub budget: Budget,
+    pub spent: SpaceSpend,
+    /// The UTC date the next period starts on.
+    pub next: Date,
+}
+
+impl SpentBudget {
+    /// What a request that costs money is refused with meanwhile.
+    pub fn refusal(&self) -> Refusal {
+        Refusal::Spent {
+            by: LevelOwner::Space {
+                id: self.space,
+                name: self.name.clone(),
+            },
+            budget: self.budget.clone(),
+            next: self.next,
+        }
+    }
+}
+
 /// The tree, and the space a session is stored under.
 type Reading = (Arc<SpaceTree>, Option<SpaceId>);
 
@@ -431,6 +456,34 @@ impl SpaceContext {
         Ok(view)
     }
 
+    /// The budgets of the whole tree that are spent now, whichever space this
+    /// context is in. Only spaces with a budget are summed.
+    pub fn spent_budgets(&self) -> Result<Vec<SpentBudget>, Refusal> {
+        let view = self.current()?;
+        let Some(live) = &self.live else {
+            return Ok(Vec::new());
+        };
+        let today = day_of(now_millis());
+        let mut spent_budgets = Vec::new();
+        for space in view.tree.spaces() {
+            let Some(budget) = &space.limits.budget else {
+                continue;
+            };
+            let period = budget.per.around(today);
+            let spent = live.spent(&view.tree.within(space.id), period.start)?;
+            if is_spent(budget, spent, Price::Known) {
+                spent_budgets.push(SpentBudget {
+                    space: space.id,
+                    name: space.name.clone(),
+                    budget: budget.clone(),
+                    spent,
+                    next: date_of(period.end),
+                });
+            }
+        }
+        Ok(spent_budgets)
+    }
+
     /// Charges what a request spent to the space and to every agent on the
     /// way to this one that has limits of its own. Blocks on storage.
     pub fn charge(&self, spend: SpaceSpend) -> Result<(), Refusal> {
@@ -466,17 +519,13 @@ fn check_budget(
     price: Price,
     next: Date,
 ) -> Result<(), Refusal> {
-    let dollars_spent = match (budget.micros(), price) {
-        (None, _) | (_, Price::Free) => false,
-        (Some(_), Price::Unknown) => {
-            return Err(Refusal::Unpriced {
-                by: by.clone(),
-                model: model.to_owned(),
-            });
-        }
-        (Some(most), Price::Known) => spent.micros >= most,
-    };
-    if dollars_spent || budget.tokens.is_some_and(|most| spent.tokens >= most) {
+    if price == Price::Unknown && budget.usd.is_some() {
+        return Err(Refusal::Unpriced {
+            by: by.clone(),
+            model: model.to_owned(),
+        });
+    }
+    if is_spent(budget, spent, price) {
         return Err(Refusal::Spent {
             by: by.clone(),
             budget: budget.clone(),
@@ -486,10 +535,18 @@ fn check_budget(
     Ok(())
 }
 
+/// Whether `spent` leaves nothing of `budget` for a request that costs `price`.
+fn is_spent(budget: &Budget, spent: SpaceSpend, price: Price) -> bool {
+    let reached = |spent, most: Option<u64>| most.is_some_and(|most| spent >= most);
+    (price != Price::Free && reached(spent.micros, budget.micros()))
+        || reached(spent.tokens, budget.tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use caudra_storage::id::MessageId;
     use caudra_storage::sessions::{Session, TitleSource};
+    use caudra_storage::spaces::limits::BudgetPeriod;
     use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -504,6 +561,7 @@ mod tests {
     const NO_SHELL: &str = r#"{"tools":{"except":["shell"]}}"#;
     const ONE_DOLLAR: &str = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
     const TEN_TOKENS: &str = r#"{"budget":{"tokens":10,"per":"day"}}"#;
+    const TEN_TOKENS_A_MONTH: &str = r#"{"budget":{"tokens":10,"per":"month"}}"#;
     const HALF_DOLLAR: SpaceSpend = SpaceSpend {
         micros: 500_000,
         tokens: 10,
@@ -763,6 +821,55 @@ mod tests {
 
         edit(&state, outer, |space| space.limits = Limits::default());
         ask(&inside, price).unwrap();
+    }
+
+    #[test]
+    fn every_spent_budget_is_listed_with_its_period() {
+        let (_directory, state) = state();
+        let outer = create(&state, "Caudra", ALL_SPACES);
+        let inner = create(&state, "Release", outer);
+        let beside = create(&state, "Client", ALL_SPACES);
+        for (space, budget) in [
+            (ALL_SPACES, TEN_TOKENS_A_MONTH),
+            (outer, ONE_DOLLAR),
+            (beside, TEN_TOKENS),
+        ] {
+            edit(&state, space, |space| space.limits = limits(budget));
+        }
+        let inside = SpaceContext::enter(&state, None, inner).unwrap();
+        let elsewhere = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let next = |per: BudgetPeriod| date_of(per.around(day_of(now_millis())).end);
+        let listed = || {
+            let spent = elsewhere.spent_budgets().unwrap();
+            spent
+                .iter()
+                .map(|found| (found.space, found.spent, found.next))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(), []);
+
+        inside.charge(HALF_DOLLAR).unwrap();
+        assert_eq!(
+            listed(),
+            [(ALL_SPACES, HALF_DOLLAR, next(BudgetPeriod::Month))]
+        );
+        assert_eq!(
+            ask(&inside, Price::Known),
+            Err(elsewhere.spent_budgets().unwrap()[0].refusal())
+        );
+
+        inside.charge(HALF_DOLLAR).unwrap();
+        let both = SpaceSpend {
+            micros: 2 * HALF_DOLLAR.micros,
+            tokens: 2 * HALF_DOLLAR.tokens,
+        };
+        assert_eq!(
+            listed(),
+            [
+                (ALL_SPACES, both, next(BudgetPeriod::Month)),
+                (outer, both, next(BudgetPeriod::Day)),
+            ]
+        );
     }
 
     #[test]
