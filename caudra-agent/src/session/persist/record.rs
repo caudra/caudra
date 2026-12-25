@@ -378,11 +378,11 @@ pub fn turn_usage(event: &AgentEvent, cwd: &str) -> Option<TurnUsage> {
 /// call of its own and takes its share of the tokens the model read of the
 /// whole answer, the batch keeping the remainder, so the rows still add up to
 /// what the context window was charged. A code run's own calls follow it.
-/// A call with no accounting never reached the dispatch site that fills it
-/// in, such as a synthetic cancellation, so it has no rows: a zero would
-/// invent activity.
+/// A call with no source never reached the dispatch site that fills it in,
+/// such as a synthetic cancellation, so it has no rows: a zero would invent
+/// activity. One without an outcome went on in the background and counts as ok.
 pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
-    let (Some(outcome), Some(source)) = (done.accounting.outcome, &done.accounting.source) else {
+    let Some(source) = &done.accounting.source else {
         return Vec::new();
     };
     let mut calls = Vec::new();
@@ -390,7 +390,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
     if let ToolOutput::Batch { entries, .. } = &done.output {
         for entry in entries {
             let accounting = &entry.accounting;
-            let (Some(outcome), Some(source)) = (accounting.outcome, &accounting.source) else {
+            let Some(source) = &accounting.source else {
                 continue;
             };
             let child_tokens = accounting.model_tokens.min(tokens);
@@ -399,7 +399,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
                 tool: entry.tool.clone(),
                 source: source.to_string(),
                 cwd: cwd.to_owned(),
-                outcome,
+                outcome: accounting.outcome.unwrap_or(ToolOutcome::Ok),
                 duration_ms: accounting.duration_ms,
                 tokens: child_tokens,
             });
@@ -412,7 +412,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
         tool: done.tool.to_string(),
         source: source.to_string(),
         cwd: cwd.to_owned(),
-        outcome,
+        outcome: done.accounting.outcome.unwrap_or(ToolOutcome::Ok),
         duration_ms: done.accounting.duration_ms,
         tokens,
     });

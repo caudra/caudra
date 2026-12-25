@@ -733,12 +733,12 @@ pub(crate) async fn run_screened(
     } else {
         input
     };
-    if !admitted {
-        let took = started.elapsed();
-        account(&mut done, &source, took, ctx.token_scale());
-        if !ctx.is_incognito() {
-            report(&done, canonical, &source, logged_input, took);
-        }
+    let took = started.elapsed();
+    account(&mut done, &source, took, ctx.token_scale());
+    if admitted {
+        done.accounting.outcome = None;
+    } else if !ctx.is_incognito() {
+        report(&done, canonical, &source, logged_input, took);
     }
     (done, screened)
 }
@@ -2698,6 +2698,7 @@ mod tests {
         PermissionManager, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
         PermissionRisk,
     };
+    use crate::session::persist::tool_calls;
     use crate::shell_eta::MIN_TRAINING_RUNS;
     use crate::tools::native;
     use crate::tools::native::batch::BatchTool;
@@ -4050,6 +4051,25 @@ mod tests {
                     .is_some_and(|task| task.task_id == card.task_id)
             }));
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// The receipt is all a session hears of the call, and only the job knows how long it took.
+    #[test_case(background_input(); "asked_for_the_background")]
+    #[test_case(json!({"command": SHELL_COMMAND}); "moved_there")]
+    fn a_shell_in_the_background_counts_as_one_untimed_call(input: Value) {
+        smol::block_on(async {
+            let mut fixture = ShellDispatchFixture::named(None, Effect::Allow, SHELL_TOOL).await;
+            fixture.ctx.config.shell_foreground_limit_secs = 0;
+
+            let receipt = fixture.dispatch_input(SHELL_TOOL, &input).await;
+
+            fixture.tasks.shutdown().await.unwrap();
+            assert!(matches!(receipt.output, ToolOutput::Tasks(_)));
+            assert_eq!(receipt.timed_ms(), None);
+            let calls = tool_calls(&receipt, RECORDED_ROOT);
+            let calls = calls.iter().map(|call| (call.tool.as_str(), call.outcome));
+            assert_eq!(calls.collect::<Vec<_>>(), [(SHELL_TOOL, LedgerOutcome::Ok)]);
         });
     }
 
