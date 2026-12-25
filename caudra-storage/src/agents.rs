@@ -548,17 +548,7 @@ impl AgentRegistry {
 
     /// Up to `limit` of the kept revisions, newest first.
     pub fn history(&self, id: &AgentId, limit: usize) -> Result<Vec<Revision>, AgentError> {
-        let mut statement = self.database.connection().prepare_cached(&format!(
-            "SELECT {REVISION_COLUMNS} FROM agent_revisions
-             WHERE agent_id = ?1 ORDER BY revision DESC LIMIT ?2"
-        ))?;
-        let limit = u32::try_from(limit).map_or(MAX_REVISIONS, |limit| limit.min(MAX_REVISIONS));
-        let mut rows = statement.query(params![id.to_string(), limit])?;
-        let mut revisions = Vec::new();
-        while let Some(row) = rows.next()? {
-            revisions.push(revision_row(row)?);
-        }
-        Ok(revisions)
+        Ok(revisions(self.database.connection(), id, limit)?)
     }
 
     /// Binds a never-used alias. A live or retired alias refuses.
@@ -907,6 +897,25 @@ fn promote_on(
     insert_revision(connection, id, 1, definition, now_ms)
 }
 
+/// Up to `limit` of the kept revisions of agent `id`, newest first.
+pub(crate) fn revisions(
+    connection: &Connection,
+    id: &AgentId,
+    limit: usize,
+) -> Result<Vec<Revision>, SessionError> {
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT {REVISION_COLUMNS} FROM agent_revisions
+         WHERE agent_id = ?1 ORDER BY revision DESC LIMIT ?2"
+    ))?;
+    let limit = u32::try_from(limit).map_or(MAX_REVISIONS, |limit| limit.min(MAX_REVISIONS));
+    let mut rows = statement.query(params![id.to_string(), limit])?;
+    let mut revisions = Vec::new();
+    while let Some(row) = rows.next()? {
+        revisions.push(revision_row(row)?);
+    }
+    Ok(revisions)
+}
+
 fn current_revision(connection: &Connection, id: &AgentId) -> Result<Option<u32>, AgentError> {
     Ok(connection.query_row(
         "SELECT max(revision) FROM agent_revisions WHERE agent_id = ?1",
@@ -1130,6 +1139,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::id::{AgentId, PeerName, SessionId, SpaceId, canonical_slug};
+    use crate::mail_journal::{MailJournal, WokenAgent};
     use crate::sessions::Session;
     use crate::spaces::limits::{Budget, BudgetPeriod, Limits};
     use crate::spaces::{self, Access, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
@@ -1726,6 +1736,31 @@ mod tests {
         });
 
         assert_eq!(held, [Some((agent.to_string(), limits(EFFORT))), None]);
+    }
+
+    #[test]
+    fn a_wake_older_than_the_definition_does_not_loosen_the_limits() {
+        let (_temp, state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        let limited = AgentDefinition {
+            limits: limits(EFFORT),
+            ..definition()
+        };
+        registry.update(&agent, 1, &limited, NOW).unwrap();
+        let session = SessionId::generate();
+        let woken = WokenAgent {
+            id: &agent,
+            generation: 1,
+            name: ALIAS,
+            space: GENERAL,
+            limits: &definition().limits,
+        };
+
+        let mut journal = MailJournal::open(&state).unwrap();
+        journal.bind_session(&woken, &session, NOW).unwrap();
+
+        let held = registry.spaces().agent_limits(session).unwrap();
+        assert_eq!(held, Some((ALIAS.to_owned(), limits(EFFORT))));
     }
 
     #[test]

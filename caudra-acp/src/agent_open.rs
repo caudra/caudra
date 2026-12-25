@@ -177,10 +177,10 @@ impl AgentOpen {
 
     /// Binds the agent to `session` under its generation, unless a newer
     /// generation or another conversation holds it, before anything opens.
-    /// From then on the limits of the revision hold there, also while the
-    /// conversation runs. Binding the same conversation under the same
-    /// generation again changes nothing, so a retried open answers as the
-    /// first did. Blocks on storage.
+    /// From then on the agent's limits hold there, also while the conversation
+    /// runs. Binding the same conversation under the same generation again
+    /// changes nothing, so a retried open answers as the first did. Blocks on
+    /// storage.
     pub(crate) fn bind(&self, storage: &StateDir, session: &SessionRef) -> Result<(), AcpError> {
         spaces::enter(
             storage,
