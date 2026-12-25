@@ -2226,7 +2226,7 @@ mod tests {
             let journal = store.journal();
             let rows = journal.collections();
             let row = rows.get(store.scope()).unwrap().unwrap();
-            rows.retire(&row.scope, row.revision).unwrap();
+            rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
             let draft = CollectionDraft::default();
             rows.create(&collection(), &draft, CreatedBy::Operator, other)
                 .unwrap();

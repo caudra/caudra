@@ -450,6 +450,8 @@ pub enum MemoryJournalError {
     StaleAudience,
     #[error("memory collection {0} is being deleted")]
     Deleting(String),
+    #[error("memory collection {0} is gone")]
+    Gone(String),
     #[error("memory note {name} already exists in {scope}")]
     Taken { scope: String, name: String },
 }
@@ -1287,15 +1289,28 @@ pub(crate) fn blank(
     Ok(ForgetReport { entries, nodes })
 }
 
+/// Refuses to change the notes of a shared collection that is gone, whose
+/// folder would come back as General's.
 pub(crate) fn writable(connection: &Connection, scope: &str) -> Result<(), MemoryJournalError> {
-    if connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memory_collections WHERE scope=?1 AND deleting=1)",
-        [scope],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(MemoryJournalError::Deleting(scope.to_owned()));
+    match stands(connection, scope)? || Collection::from_scope(scope).is_none() {
+        true => Ok(()),
+        false => Err(MemoryJournalError::Gone(scope.to_owned())),
     }
-    Ok(())
+}
+
+/// Whether `scope` has a row, refused while its collection is being deleted.
+pub(crate) fn stands(connection: &Connection, scope: &str) -> Result<bool, MemoryJournalError> {
+    let deleting = connection
+        .query_row(
+            "SELECT deleting FROM memory_collections WHERE scope = ?1",
+            [scope],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    match deleting {
+        Some(true) => Err(MemoryJournalError::Deleting(scope.to_owned())),
+        row => Ok(row.is_some()),
+    }
 }
 
 pub(crate) fn purge_scope(
@@ -1679,6 +1694,7 @@ mod tests {
     fn activity_pairs_placement_by_sequence_and_skips_forgotten_history(filter: Option<&str>) {
         let (_root, _, journal) = fixture();
         let scopes = [SCOPE.to_owned(), OTHER_SCOPE.to_owned()];
+        add_collection(&journal);
         placement_guard(&journal);
         append(&journal, SCOPE, note(NAME, BODY));
         append(&journal, SCOPE, note(NAME, EDITED_BODY));
@@ -1896,6 +1912,15 @@ mod tests {
         (root, state, journal)
     }
 
+    /// Gives [`COLLECTION_SCOPE`] its row, as opening its notes does.
+    fn add_collection(journal: &MemoryJournal) {
+        let collection = Collection::from_scope(COLLECTION_SCOPE).unwrap();
+        journal
+            .collections()
+            .ensure_shared(&collection, CreatedBy::System, None)
+            .unwrap();
+    }
+
     fn origin() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
     }
@@ -2066,6 +2091,7 @@ mod tests {
     #[test_case(true ; "intermediate_mirror_purged")]
     fn forget_erases_the_history_of_every_scope_the_note_moved_through(purged: bool) {
         let (_root, _state, journal) = fixture();
+        add_collection(&journal);
         append(&journal, SCOPE, note(NAME, BODY));
         append(&journal, SCOPE, note(NAME, EDITED_BODY));
         for (from, to) in [(SCOPE, COLLECTION_SCOPE), (COLLECTION_SCOPE, OTHER_SCOPE)] {
