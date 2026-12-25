@@ -25,11 +25,11 @@ use serde::{Deserialize, Serialize};
 use crate::id::SpaceId;
 use crate::memory_collections::{
     Collection, CollectionMeta, CollectionStoreError, CreateRefusal, CreatedBy, insert_shared,
-    upsert_row,
+    place_new, read_row, upsert_row,
 };
 use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64, stands};
 use crate::private_file::PrivateFile;
-use crate::spaces::{self, HUB_ACTOR, ItemKind};
+use crate::spaces::{self, GENERAL, HUB_ACTOR, ItemKind};
 
 pub const HUB_PINS_FILE: &str = "link/hubs.json";
 pub const HUB_PINS_LIMIT: usize = 1024 * 1024;
@@ -1357,7 +1357,8 @@ impl MemoryJournal {
     /// only when this hub acknowledged its create for this membership. A
     /// mirrored collection is the hub's to place, so one this machine
     /// stopped using is used here again. One it accepts for the first time
-    /// from the hub that manages it goes to `space`, where the hub has it.
+    /// from the hub that manages it goes to `space`, where the hub has it. One
+    /// that is new here from another hub goes to General.
     pub fn adopt_collection(
         &self,
         row: &CollectionMeta,
@@ -1397,19 +1398,18 @@ impl MemoryJournal {
                 transaction.commit()?;
                 return Ok(Membership::OtherRole);
             }
+            let managed = spaces::managed_by(&transaction)?.as_deref() == Some(hub);
+            if read_row(&transaction, &row.scope)?.is_none() {
+                let space = if managed { space } else { GENERAL };
+                place_new(&transaction, &collection, space, HUB_ACTOR)?;
+            } else if managed {
+                let name = collection.as_str();
+                spaces::place(&transaction, ItemKind::Memory, name, space, HUB_ACTOR)?;
+            }
         }
         let membership = accept(&transaction, collection.as_str(), hub, now_ms)?;
         if membership == Membership::OtherRole {
             return Ok(membership);
-        }
-        if accepted.is_none() && spaces::managed_by(&transaction)?.as_deref() == Some(hub) {
-            spaces::place(
-                &transaction,
-                ItemKind::Memory,
-                collection.as_str(),
-                space,
-                HUB_ACTOR,
-            )?;
         }
         transaction.execute(
             "UPDATE memory_sync_accepted SET epoch = ?2 WHERE collection = ?1",
@@ -2105,7 +2105,7 @@ mod tests {
     };
     use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, Provenance, body_hash};
     use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, GENERAL, NewSpace, SpaceError};
+    use crate::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace, SpaceError};
 
     const COLLECTION: &str = "team";
     const OTHER_COLLECTION: &str = "work";
@@ -2463,6 +2463,49 @@ mod tests {
             manages
         );
         assert_eq!(journal.acceptance(COLLECTION).unwrap().is_none(), manages);
+    }
+
+    /// The view tells of old entries, and an agent can read them whole.
+    #[test_case(HUB, true, true ; "from_general_to_a_space")]
+    #[test_case(HUB, false, false ; "in_one_space")]
+    #[test_case(OTHER_HUB, false, true ; "from_a_space_to_general")]
+    fn a_mirror_starts_without_what_a_retired_collection_left(
+        hub: &str,
+        retired_from_general: bool,
+        starts_empty: bool,
+    ) {
+        let (_root, journal, space) = managed();
+        let collection = Collection::new(COLLECTION).unwrap();
+        let former = if retired_from_general { GENERAL } else { space };
+        let draft = CollectionDraft::default();
+        let rows = journal.collections();
+        let retired = rows
+            .create(&collection, &draft, CreatedBy::Operator, former)
+            .unwrap();
+        let (name, created_ms) = (NAME.to_owned(), 0);
+        for change in [
+            JournalChange::Note {
+                name: name.clone(),
+                body: BODY.to_owned(),
+                created_ms,
+                provenance: Provenance::default(),
+            },
+            JournalChange::Delete { name, created_ms },
+        ] {
+            journal
+                .append(SCOPE, change, &EntryOrigin::External, || Ok(()))
+                .unwrap();
+        }
+        rows.retire(SCOPE, retired.revision, || Ok(())).unwrap();
+
+        journal
+            .adopt_collection(&hub_row(None), space, hub, VERSION, 0)
+            .unwrap();
+
+        assert_eq!(journal.len(SCOPE).unwrap() == 0, starts_empty);
+        let tree = journal.spaces().tree().unwrap();
+        let home = if hub == HUB { space } else { GENERAL };
+        assert_eq!(tree.home(ItemKind::Memory, COLLECTION), home);
     }
 
     #[test]
