@@ -147,7 +147,7 @@ The [Spaces page](/docs/spaces/web/) shows every space with its limits, its cont
 ## Move or delete a space
 
 - `caudra space set Release --in Client` moves a space into another one, and `--name` renames it.
-- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included. If the other space already has a saved secret of the same name, it keeps its own and the other one is deleted.
+- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included. If the other space already has a saved secret of the same name, it keeps its own and the other one is deleted. Caudra also stops sharing the saved secrets of the deleted space with other spaces.
 - `caudra space history` lists who changed what and when. The [Spaces page](/docs/spaces/web/#see-who-changed-a-space) can also undo a change.
 
 `General` and the baseline of all spaces cannot be moved, renamed or deleted.

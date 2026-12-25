@@ -5,12 +5,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_agent::StoredSession;
 use caudra_agent::tools::test_support::GUARDED_TOOL_NAME;
+use caudra_agent::{StoredSession, projects};
 use caudra_providers::{ContentBlock, Message};
 use caudra_storage::StateDir;
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail_journal::{MailJournal, WokenAgent};
+use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{SessionDatabase, StoredOpenRun};
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
 use serde_json::{Value, json};
@@ -20,11 +21,12 @@ use test_case::test_case;
 use super::methods::{SESSION_LOAD, SESSION_RESUME, SESSION_SET_CONFIG_OPTION};
 use super::{Client, FRAME_TIMEOUT, Host, Reply, Script, isolated, params, script_for};
 use crate::agent_open::{
-    AGENT_OPEN, NOT_THIS_AGENT, STALE_GENERATION, UNATTESTED_CONTROLLER, UNTRUSTED_CONNECTION,
+    AGENT_OPEN, FOLDER_NOT_OPEN, NOT_THIS_AGENT, STALE_GENERATION, UNATTESTED_CONTROLLER,
+    UNTRUSTED_CONNECTION,
 };
 use crate::methods::MODEL_CONFIG_ID;
 use crate::ownership::TABS_OPEN_NO_AGENTS;
-use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC, history_items};
+use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC, client_space, history_items};
 
 const PROJECT: &str = "agents";
 const CONTROLLER: &str = "mail:deployer";
@@ -184,6 +186,28 @@ fn a_stored_conversation_opens_in_the_space_it_is_in() {
 
         let stored = database.spaces().session_space(moved.id).unwrap();
         assert_eq!(stored, Some(space));
+    });
+}
+
+/// Whoever wrote to the agent reads why it did not open, and gets no name of
+/// another space from it.
+#[test_case(DecidedBy::Operator; "of_another_space")]
+#[test_case(DecidedBy::Auto; "that_looks_like_one_of_another_space")]
+fn an_agent_opens_in_no_folder(decided_by: DecidedBy) {
+    isolated(|| {
+        let agent = Agent::new();
+        let host = Host::start();
+        let mut client = host.connect_agent_host(CONTROLLER);
+        let (cwd, _script) = client.project(PROJECT);
+        let state = StateDir::resolve().unwrap();
+        client_space(&state, &cwd);
+        let folder = projects::status(&state, &cwd).unwrap().unwrap();
+        let project = folder.decision.project.unwrap();
+        projects::bind(&state, &cwd, project, decided_by).unwrap();
+
+        let refused = agent.open(&mut client, GENERATION, &cwd);
+
+        assert_eq!(refused["error"]["data"], FOLDER_NOT_OPEN, "{refused}");
     });
 }
 

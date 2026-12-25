@@ -5254,8 +5254,8 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Holds the tabs [`tabs_moving_with_cd`] picks still off the loop, for
-    /// [`Self::land_cd`] to move the process and them to `cwd`, unless the space of one may
-    /// not work there; a refusal is flashed.
+    /// [`Self::land_cd`] to move the process and them to `cwd`, unless the space of one that
+    /// runs in this process may not work there; a refusal is flashed.
     fn change_working_directory(&mut self, idx: usize, cwd: PathBuf) {
         let moving = tabs_moving_with_cd(
             self.sessions
@@ -5270,7 +5270,9 @@ impl<'t> EventLoop<'t> {
         }
         let tab_spaces: Vec<_> = moving
             .iter()
-            .filter_map(|&index| self.sessions[index].app.permissions.space())
+            .map(|&index| &self.sessions[index])
+            .filter(|runtime| runtime.remote.is_none())
+            .filter_map(|runtime| runtime.app.permissions.space())
             .collect();
         let held =
             SessionTransition::reserve_all(moving.iter().map(|&index| &self.sessions[index]));
@@ -7047,7 +7049,7 @@ mod tests {
     }
 
     /// A space that is home to the project kept in `folder`.
-    fn client_space(storage: &StateDir, folder: &Path) -> SpaceId {
+    pub(super) fn client_space(storage: &StateDir, folder: &Path) -> SpaceId {
         run_in_process();
         let database = SessionDatabase::open_state(storage).unwrap();
         let project = database

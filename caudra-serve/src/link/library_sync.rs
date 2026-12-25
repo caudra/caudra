@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use caudra_agent::secrets::scope::hand_over_after_hub;
+use caudra_agent::secrets::scope::hand_over_leftovers;
 use caudra_config::global_config_path;
 use caudra_link::control::{Control, LIBRARY_FEATURE, Message};
 use caudra_link::identity::{Locator, random_id};
@@ -814,7 +814,7 @@ fn settle_locked(
                     tracing::warn!(%error, "could not release the spaces of a hub that no longer manages this machine");
                 }
                 if let Some(config) = global_config_path() {
-                    hand_over_after_hub(&database, &config);
+                    hand_over_leftovers(&database, &config);
                 }
             }
             Err(error) => {

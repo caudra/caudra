@@ -399,7 +399,8 @@ fn begin_answer(runtime: &Runtime, provider: TcpListener) -> TcpStream {
         .expect("accept");
     let mut stream = stream.into_std().expect("mock stream");
     stream.set_nonblocking(false).expect("blocking");
-    assert!(completion(&mut stream).contains(PROMPT));
+    let request = completion(&mut stream).expect("a request body");
+    assert!(request.contains(PROMPT));
     chunk(
         &mut stream,
         json!({"role": "assistant", "content": BEFORE}),
@@ -408,8 +409,10 @@ fn begin_answer(runtime: &Runtime, provider: TcpListener) -> TcpStream {
     stream
 }
 
-/// Reads the completion `stream` asks for, and starts the answer to it.
-pub(super) fn completion(stream: &mut TcpStream) -> String {
+/// Reads the completion `stream` asks for, and starts the answer to it. A
+/// request without a body, such as one that looks for open ports, asks for
+/// none.
+pub(super) fn completion(stream: &mut TcpStream) -> Option<String> {
     stream.set_read_timeout(Some(WAIT)).expect("timeout");
     let mut reader = BufReader::new(&*stream);
     let mut length = None;
@@ -424,14 +427,14 @@ pub(super) fn completion(stream: &mut TcpStream) -> String {
             length = Some(value.trim().parse().expect("request length"));
         }
     }
-    let mut body = vec![0; length.expect("content length")];
+    let mut body = vec![0; length?];
     reader.read_exact(&mut body).expect("completion");
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     )
     .expect("SSE headers");
-    String::from_utf8(body).expect("JSON")
+    Some(String::from_utf8(body).expect("JSON"))
 }
 
 pub(super) fn chunk(stream: &mut TcpStream, delta: Value, finish: Option<&str>) {
