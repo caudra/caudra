@@ -550,7 +550,7 @@ jobs:
           TMPDIR=$(mktemp -d /private/tmp/ct.XXXXXXXX)
           export TMPDIR
           trap 'rm -rf "$TMPDIR"' EXIT
-          cargo test --locked -p caudra-computer --lib
+          cargo nextest run --locked --no-fail-fast -p caudra-computer --lib
           cargo nextest run --locked --no-fail-fast -p caudra-serve --features caudra-serve/web-ui --lib computer
       - run: make build ARGS=--locked
       - run: python3 scripts/sign-macos.py --verify target/debug/caudra

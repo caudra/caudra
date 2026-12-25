@@ -1,5 +1,6 @@
 use std::fs::{self, DirBuilder, File, Metadata};
 use std::io::{self, BufReader, ErrorKind};
+use std::ops::Deref;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -146,7 +147,7 @@ impl Homes {
                 .create_new(true)
                 .mode(PRIVATE_FILE)
                 .open(&partial)?;
-            file.try_lock()?;
+            let file = DiskLock::take(file)?;
             check_locked(&partial, &file)?;
             drop(directory);
             let result = write(&partial, &file).and_then(|()| file.sync_all());
@@ -236,12 +237,37 @@ pub(super) fn private_disk(path: &Path) -> io::Result<Metadata> {
     Ok(file)
 }
 
-fn lock_disk(path: &Path) -> io::Result<File> {
+/// A locked disk. A child process forked meanwhile shares the lock until it runs its own
+/// program, so closing the file alone would leave the disk locked.
+struct DiskLock(File);
+
+impl DiskLock {
+    fn take(file: File) -> io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Deref for DiskLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for DiskLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_disk(path: &Path) -> io::Result<DiskLock> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    file.try_lock()?;
+    let file = DiskLock::take(file)?;
     check_locked(path, &file)?;
     Ok(file)
 }
@@ -268,11 +294,14 @@ mod tests {
     use std::fs::{self, File, Permissions};
     use std::io::{self, ErrorKind};
     use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
+    use std::sync::mpsc;
 
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{GIB, Homes, OTHER_ACCESS, OWNER_ONLY, PARTIAL, PRIVATE_FILE, STAT_BLOCK_BYTES};
+    use super::{
+        GIB, Homes, OTHER_ACCESS, OWNER_ONLY, PARTIAL, PRIVATE_FILE, STAT_BLOCK_BYTES, lock_disk,
+    };
 
     const SOURCE: &str = "source-04";
     const TARGET: &str = "target-15";
@@ -422,6 +451,27 @@ mod tests {
         let mut bytes = [0; 2];
         copy.read_exact_at(&mut bytes, MAGIC_OFFSET).unwrap();
         assert_eq!(bytes, EXT4_MAGIC);
+    }
+
+    #[tokio::test]
+    async fn a_released_disk_is_free_while_a_child_still_has_its_file() {
+        let root = TempDir::new().unwrap();
+        let homes = Homes::new(root.path());
+        let (inherit, inherited) = mpsc::channel();
+        homes
+            .install(SOURCE, move |_, file| {
+                inherit.send(file.try_clone()?).map_err(io::Error::other)?;
+                file.write_all_at(&EXT4_MAGIC, 0)
+            })
+            .await
+            .unwrap();
+        let _installed = inherited.recv().unwrap();
+
+        let lock = lock_disk(&homes.existing(SOURCE).unwrap()).unwrap();
+        let _locked = lock.try_clone().unwrap();
+        drop(lock);
+
+        homes.remove(SOURCE).unwrap();
     }
 
     #[tokio::test]
