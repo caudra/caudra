@@ -40,7 +40,8 @@ const RENAMED: &str = "Build box";
 const HUB_ADDRESS: &str = "127.0.0.1:1";
 const HELD_THE_RUNTIME: &str = "a stalled registry call held the hub's only worker";
 const NEVER_ADMITTED: &str = "the hub never finished admitting the link";
-const LINKED_REVOKED: &str = "the hub linked a node it revoked";
+const LINKED_REFUSED: &str = "the hub added a link it should refuse";
+const LATER_EPOCH: u64 = FIRST_EPOCH + 1;
 const PINS_ON_THE_WORKER: &str = "a node read or wrote its pins on its runtime's only worker";
 
 /// Every read of the registry's file waits here until the test releases
@@ -370,11 +371,12 @@ async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> Hub
     HubLink::new(Link::start(session, options).unwrap().0, loopback())
 }
 
-/// A revoke that lands after the hub admitted a node's link, and saved the
-/// name the node gave itself, but before the hub adds the link, refuses
-/// it: the test polls the link's attach by hand, so the revoke lands there.
-#[test]
-fn a_revoke_while_a_link_is_admitted_refuses_it() {
+/// Runs `meanwhile` once the hub admitted a node's link, and saved the name the
+/// node gave itself, but before the hub adds the link, which it then refuses:
+/// the link's attach is polled by hand. Answers the hub and the node's id.
+fn refused_after(
+    meanwhile: impl AsyncFnOnce(&Arc<LinkHub>, &str, &Hello, &HubLink),
+) -> (Arc<LinkHub>, String) {
     let (hub_state, node_state) = (private_dir(), private_dir());
     let hub = Arc::new(link_hub(&hub_state.path().canonicalize().unwrap()));
     let node = NodeIdentity::generate().unwrap();
@@ -411,10 +413,35 @@ fn a_revoke_while_a_link_is_admitted_refuses_it() {
     assert!(attaching.as_mut().poll(&mut context).is_pending());
     disk.release();
     assert!(woken.waited(), "{NEVER_ADMITTED}");
-    assert!(runtime.block_on(hub.revoke(&id)).unwrap());
+    runtime.block_on(meanwhile(&hub, &id, &hello, &link));
     let attached = attaching.as_mut().poll(&mut context);
 
-    assert_eq!(attached, Poll::Ready(false), "{LINKED_REVOKED}");
-    assert!(!hub.linked().contains_key(&id), "{LINKED_REVOKED}");
+    assert_eq!(attached, Poll::Ready(false), "{LINKED_REFUSED}");
+    (Arc::clone(&hub), id.clone())
+}
+
+#[test]
+fn a_revoke_while_a_link_is_admitted_refuses_it() {
+    let (hub, id) = refused_after(async |hub, id, _, _| {
+        assert!(hub.revoke(id).await.unwrap());
+    });
+
+    assert!(!hub.linked().contains_key(&id), "{LINKED_REFUSED}");
     assert!(hub.presences()[&id].revoked);
+}
+
+/// The node uses the later link by then, and would lose it.
+#[test]
+fn a_link_admitted_late_never_takes_the_place_of_a_later_one() {
+    let (hub, id) = refused_after(async |hub, id, hello, link| {
+        let remote = NodeKind::Remote;
+        let attached = hub.attach(id, remote, LATER_EPOCH, hello, link, Carries::Channels);
+        assert!(attached.await);
+    });
+
+    let linked = hub.linked();
+    let epochs: Vec<_> = (linked[&id].instances.iter())
+        .map(|attached| attached.epoch)
+        .collect();
+    assert_eq!(epochs, [LATER_EPOCH]);
 }

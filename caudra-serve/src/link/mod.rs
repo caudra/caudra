@@ -1689,7 +1689,8 @@ impl LinkHub {
     /// registered with the process, and `carries` says what its link
     /// carries. False when the node was revoked meanwhile: a revoke that
     /// lands after [`Self::admit`] is seen under `linked`, the lock it
-    /// closes links in.
+    /// closes links in. False too when a later link took its place while it
+    /// was admitted.
     async fn attach(
         &self,
         id: &str,
@@ -1732,6 +1733,18 @@ impl LinkHub {
                 return false;
             }
         };
+        let single = kind == NodeKind::Remote && carries == Carries::Channels;
+        let same_place = |attached: &Attached| {
+            attached.instance == hello.instance || (single && attached.carries == Carries::Channels)
+        };
+        let later = |attached: &Attached| attached.epoch > epoch && same_place(attached);
+        let replaced = linked
+            .get(id)
+            .is_some_and(|node| node.instances.iter().any(later));
+        if replaced {
+            link.close(CloseCode::Superseded);
+            return false;
+        }
         let node = linked.entry(id.to_owned()).or_insert_with(|| Linked {
             kind,
             label: String::new(),
@@ -1752,10 +1765,8 @@ impl LinkHub {
             node.spaces.introduced(knows_spaces);
         }
         node.spaces.settle(management);
-        let single = kind == NodeKind::Remote && carries == Carries::Channels;
         node.instances.retain(|attached| {
-            let superseded = attached.instance == hello.instance
-                || (single && attached.carries == Carries::Channels);
+            let superseded = same_place(attached);
             if superseded {
                 attached.link.close(CloseCode::Superseded);
             }
