@@ -128,6 +128,8 @@ export interface SessionMatch extends Partial<SessionArrangement> {
   snippet: Segment[]
   /** The node that found it, the server's own when absent. */
   node?: NodeId
+  /** The space it works in, as {@link ListedSession} has it. */
+  space?: SpaceId | null
 }
 
 /** What a search found, and whether the server's message index was still
@@ -150,7 +152,8 @@ export interface SessionsApi {
   /** A page of the sessions a project's or a worktree's row groups, newest
    * first, from where `cursor` says the last one ended. */
   grouped: (path: string, cursor?: string, archived?: boolean) => Promise<SessionPage>
-  search: (words: string, project: string | null, archived?: boolean) => Promise<SessionSearch>
+  /** The sessions that hold `words`, in one project where it is named, and in a space and those in it where that is. */
+  search: (words: string, project: string | null, archived?: boolean, space?: SpaceId | null) => Promise<SessionSearch>
   patch: (id: string, patch: SessionPatch) => Promise<SessionPlacement>
   /** Asks the terminal holding a session to let go of it as `when` says,
    * and waits until the server may load it. */
@@ -179,12 +182,13 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
       const page = await get<SessionPage>(`${path}${query.size ? `?${query}` : ""}`)
       return { ...page, sessions: placed(page.sessions) }
     },
-    search: async (words, project, archived = false) => {
+    search: async (words, project, archived = false, space = null) => {
       const query = new URLSearchParams({ q: words })
       if (project !== null) {
         query.set("project", project)
       }
       if (archived) query.set("archived", "true")
+      if (space !== null) query.set("space", space)
       const answer = await get<SessionSearch>(`${searchPath(node)}?${query}`)
       return { ...answer, matches: placed(answer.matches) }
     },

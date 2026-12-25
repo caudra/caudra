@@ -1,5 +1,5 @@
 import { nodeOf } from "@/lib/node"
-import { placeLabel } from "@/projects/api"
+import { groupProject, placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import type { Candidate } from "@/sessions/send-to"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
@@ -17,15 +17,21 @@ export interface PlaceInSpace {
   place: string
 }
 
-/** Where `session` works. */
-export function sessionPlace(state: AppState, session: Pick<ListedSession, "id" | "cwd" | "node" | "space">): PlaceInSpace {
-  return { space: spaceBefore(state.spaces, sessionSpace(state, session)), place: placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []) }
+/** The home of the picked project, which a list of its sessions leaves unnamed, or General while none is picked. */
+export function pickedHome(state: AppState): SpaceId {
+  const { group } = state
+  return (group && groupProject(group, projectsOf(state, nodeOf(group)) ?? [])?.spaces?.[0]) ?? GENERAL
+}
+
+/** Where `session` works, in a list that leaves the space `unnamed` out. */
+export function sessionPlace(state: AppState, session: Pick<ListedSession, "id" | "cwd" | "node" | "space">, unnamed?: SpaceId): PlaceInSpace {
+  return { space: spaceBefore(state.spaces, sessionSpace(state, session), unnamed), place: placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []) }
 }
 
 /** Where a candidate works and on which machine, which is null on a server that links none. */
-export function candidatePlace(state: AppState, { id, cwd, node }: Candidate): PlaceInSpace & { machine: string | null } {
-  const on = projectNode(state, node)
-  return { ...sessionPlace(state, { id, cwd, node: on, space: state.known[id]?.space }), machine: machineLabel(state, on) }
+export function candidatePlace(state: AppState, candidate: Candidate): PlaceInSpace & { machine: string | null } {
+  const node = projectNode(state, candidate.node)
+  return { ...sessionPlace(state, { ...candidate, node }), machine: machineLabel(state, node) }
 }
 
 /** How a label names the space whose sessions share what the session `id` keeps for them all, or null while every session

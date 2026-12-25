@@ -645,7 +645,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           // until one is complete or a newer search or a clear replaces it.
           let indexing = true
           while (indexing) {
-            const answer = await api().search(trimmed, get().group?.root ?? null)
+            const { group, space } = get()
+            const answer = await api().search(trimmed, group?.root ?? null, false, space)
             if (attempt !== searching) return
             indexing = answer.indexing
             set({ search: { words: trimmed, ...answer, error: null } })

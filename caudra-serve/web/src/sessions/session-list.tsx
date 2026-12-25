@@ -1,6 +1,7 @@
 import { CheckCheckIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { Fragment, lazy, Suspense, useCallback, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -28,7 +29,8 @@ import {
 import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { useOrganized } from "@/sessions/use-organized"
 import { inScope } from "#web/home/model"
-import { pickedName } from "@/spaces/place"
+import { SpaceLine } from "#web/spaces/space-line"
+import { pickedHome, pickedName, sessionPlace } from "@/spaces/place"
 import { useApp } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))
@@ -126,6 +128,7 @@ export function Snippet({ segments }: { segments: Segment[] }) {
 function MatchRow({ match }: { match: SessionMatch }) {
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === match.id)
+  const { space, place } = useApp(useShallow((state) => sessionPlace(state, match, state.space ?? pickedHome(state))))
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -136,6 +139,7 @@ function MatchRow({ match }: { match: SessionMatch }) {
         data-session-id={match.id}
       >
         <span className="w-full truncate">{match.title}</span>
+        {space !== null && <SpaceLine space={space} rest={place} className="w-full text-xs text-muted-foreground" data-testid="match-place" />}
         <Snippet segments={match.snippet} />
       </SidebarMenuButton>
     </SidebarMenuItem>

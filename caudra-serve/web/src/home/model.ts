@@ -63,6 +63,7 @@ function projectRows(projects: Project[]): ListedSession[] {
         title: session.title || null,
         name: session.title || session.id,
         updatedAt: new Date(session.updated_at * MS_PER_SECOND).toISOString(),
+        space: session.space,
         ...(project.node === undefined ? {} : { node: project.node }),
       }))
     )

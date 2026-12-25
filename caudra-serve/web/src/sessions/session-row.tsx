@@ -67,7 +67,7 @@ import {
   useSubagents,
 } from "#web/status/session-status"
 import { SpaceLine } from "#web/spaces/space-line"
-import { sessionPlace } from "@/spaces/place"
+import { pickedHome, sessionPlace } from "@/spaces/place"
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionMenu = lazy(() => import("#web/sessions/session-actions"))
@@ -283,7 +283,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const stopping = useApp(
     (state) => Object.hasOwn(state.statuses, session.id) && state.statuses[session.id]!.stopping === true
   )
-  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session)))
+  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session, pickedHome(state))))
   const scope = useApp((state) =>
     state.group !== null && nodeOf(state.group) === nodeOf(session)
       ? placeLabel(state.group.root, projectsOf(state, nodeOf(session)) ?? [])

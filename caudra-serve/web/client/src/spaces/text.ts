@@ -350,9 +350,9 @@ export function spaceLabel(view: SpacesView, id: SpaceId): string | undefined {
   return space && (view.spaces.some((other) => other.id !== id && other.name === space.name) ? space.path : space.name)
 }
 
-/** What stands before a place in the space `space`: its label, or null for General and for a space that is not known. */
-export function spaceBefore(view: SpacesView | null, space: SpaceId | null | undefined): string | null {
-  return (view !== null && space && space !== GENERAL && spaceLabel(view, space)) || null
+/** What stands before a place in the space `space`: its label, or null for `unnamed` and for a space that is not known. */
+export function spaceBefore(view: SpacesView | null, space: SpaceId | null | undefined, unnamed: SpaceId = GENERAL): string | null {
+  return (view !== null && space && space !== unnamed && spaceLabel(view, space)) || null
 }
 
 /** `place` after the label of its space, as {@link spaceBefore} has it. */
