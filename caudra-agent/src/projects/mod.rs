@@ -297,12 +297,10 @@ pub fn adopt_checkout_state(state: &StateDir, cwd: &Path) -> Result<AdoptReport,
     let Some(linked) = checkout::discover(cwd).filter(Checkout::is_linked) else {
         return Ok(AdoptReport::default());
     };
-    let tree = open(state)?
-        .spaces()
-        .tree()
-        .map_err(ProjectRegistryError::from)?;
+    let database = open(state)?;
+    let read = || BoundFolders::read(&database.project_registry());
+    let (folders, tree) = BoundFolders::with_spaces(&database.spaces(), read)?;
     if tree.is_divided() {
-        let folders = bound_folders(state)?;
         let home = |local_id: &str, place: &Path| {
             keeper_home(&tree, folders.keeper(local_id, Some(place)))
         };
@@ -975,6 +973,31 @@ mod tests {
         let split = operator::project_for_node_folder(&fixture.state, MACHINE, PLAIN).unwrap();
 
         assert_eq!(fixture.home_of(split.id), space);
+    }
+
+    /// A session of another space makes a project while the folders are read.
+    #[test]
+    fn the_spaces_know_every_project_a_folder_is_bound_to() {
+        let fixture = Fixture::new();
+        let folder = fixture.repository(FIRST);
+        let other = space(&fixture.state, NAME);
+        let database = open(&fixture.state).unwrap();
+        let read = || {
+            resolve_session(&fixture.state, &ProjectsConfig::default(), &folder, other);
+            BoundFolders::read(&database.project_registry())
+        };
+
+        let (folders, tree) = BoundFolders::with_spaces(&database.spaces(), read).unwrap();
+
+        let keeper = folders.keeper(&local_project_id(&folder), None);
+        assert_eq!(keeper_home(&tree, keeper), other);
+    }
+
+    #[test]
+    fn nobody_reads_the_folders_while_general_is_alone() {
+        let fixture = Fixture::new();
+        let database = open(&fixture.state).unwrap();
+        BoundFolders::with_spaces(&database.spaces(), || unreachable!()).unwrap();
     }
 
     #[test]

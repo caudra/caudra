@@ -14,7 +14,7 @@ use caudra_storage::paths::{canonicalize_clean, home};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{DecidedBy, ProjectRegistry, ProjectRegistryError};
 use caudra_storage::projects::{local_project_id, state_root};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceTree};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceTree, Spaces};
 
 use super::{GIT_MARKER, ProjectsError};
 
@@ -50,20 +50,24 @@ pub struct BoundFolders {
 }
 
 impl BoundFolders {
-    /// [`Self::read`], or none while General is the only space in `tree`, as
-    /// everything is General's then.
-    pub fn among(
-        tree: &SpaceTree,
-        registry: &ProjectRegistry<'_>,
-    ) -> Result<Self, ProjectRegistryError> {
-        match tree.is_divided() {
-            true => Self::read(registry),
-            false => Ok(Self::default()),
+    /// The folders that `read` finds, and the spaces as they stand after it.
+    /// No folders while General is the only space, as everything is General's
+    /// then.
+    pub fn with_spaces(
+        spaces: &Spaces<'_>,
+        read: impl FnOnce() -> Result<Self, ProjectRegistryError>,
+    ) -> Result<(Self, SpaceTree), ProjectRegistryError> {
+        let tree = spaces.tree()?;
+        if !tree.is_divided() {
+            return Ok((Self::default(), tree));
         }
+        let folders = read()?;
+        // Read again, or a project that another space makes in between counts as General's.
+        Ok((folders, spaces.tree()?))
     }
 
     /// The folders as they are stored, without deciding anything.
-    pub(crate) fn read(registry: &ProjectRegistry<'_>) -> Result<Self, ProjectRegistryError> {
+    pub fn read(registry: &ProjectRegistry<'_>) -> Result<Self, ProjectRegistryError> {
         let aliases: HashMap<_, _> = registry.aliases()?.into_iter().collect();
         let mut folders = Self {
             home: home().map(|home| canonicalize_clean(&home)),
@@ -153,6 +157,9 @@ impl BoundFolders {
     /// `local_id`. While that is not the id of `cwd`, the files there say
     /// nothing about these notes: an agent can write them.
     pub fn keeper_at(&self, cwd: &Path, local_id: &str) -> Option<ProjectId> {
+        if self.bound.is_empty() {
+            return None;
+        }
         if local_project_id(cwd) != local_id {
             return self.keeper(local_id, None);
         }

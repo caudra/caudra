@@ -542,11 +542,8 @@ pub(super) fn undo(
             Ok(true)
         }
         (Some(before), None, None) => {
-            let tree = journal
-                .spaces()
-                .tree()
-                .map_err(CollectionStoreError::from)?;
-            let folders = BoundFolders::among(&tree, &journal.project_registry())
+            let read = || BoundFolders::read(&journal.project_registry());
+            let (folders, tree) = BoundFolders::with_spaces(&journal.spaces(), read)
                 .map_err(CollectionStoreError::from)?;
             let keeper = local_id_of_scope(project.scope()).and_then(|id| folders.keeper(id, None));
             let space = keeper_home(&tree, keeper);
