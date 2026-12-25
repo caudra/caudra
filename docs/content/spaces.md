@@ -122,7 +122,7 @@ A session takes the mode when it starts or is opened again. An inner space does 
 
 ## Pause a space
 
-Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves, except [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space). A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
+Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves, unless you set [`resume_interrupted`](/docs/sessions/#agent-resume-interrupted) to `ask` or `off`. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) never goes on by itself. Subagents and background commands do not start again. Their agent is told that they stopped. A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
 
 `caudra space pause Acme` pauses a space and every space inside it, and `caudra space resume Acme` lets them work again.
 

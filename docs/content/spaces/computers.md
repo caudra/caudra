@@ -28,7 +28,7 @@ If a firewall cannot hold the list, the agent can only create computers without 
 
 Computers you create yourself and computers that exist already keep the firewall they have. Change it after you move such a computer to the space or change the list:
 
-- On the **Computers** page you set the websites a computer may reach. The page also lists the websites its firewall blocks, but you cannot change them there. If you choose a firewall profile, the blocked websites are dropped. The page shows this before you save.
+- On the **Computers** page you set the websites a computer may reach. The page also lists the websites its firewall blocks, but you cannot change them there. If you choose a firewall profile, the blocked websites are dropped, unless the profile blocks them too. The page shows this before you save.
 - A policy you set with [`caudra computer firewall`](/docs/cli/subcommands/#computer-firewalls) replaces the whole list. To keep websites blocked, name them under `denied_hosts` in the JSON policy.
 
 ## Sessions in a computer of a space
@@ -47,4 +47,6 @@ The profile of a project belongs to the space of the project. If you share the p
 
 A named profile belongs to `General` until you move it, as in `caudra space move browser_profile work Acme`.
 
-If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared or service workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Signing in with a passkey or with FedCM, the browser's own sign-in through another website, does not work there while an agent uses the page. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.
+If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections, start shared or service workers, or send requests with `fetchLater`, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Signing in with a passkey or with FedCM, the browser's own sign-in through another website, does not work there while an agent uses the page. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.
+
+The agents of such a space cannot use the headless shell, because it loads pages ahead of a visit and Caudra cannot check them. Use the full Chrome for Testing, or set [`[browser] executable`](/docs/serve/browser/#find-or-download-a-browser) to your own Chrome or Chromium.
