@@ -15,6 +15,7 @@ mod resolve;
 pub mod sync;
 
 use std::collections::HashMap;
+use std::iter;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -32,7 +33,7 @@ use caudra_storage::project_registry::{
 };
 use caudra_storage::projects::{local_project_id, project_root, state_root};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
-use caudra_storage::{StateClass, StateDir};
+use caudra_storage::{StateClass, StateDir, checkout};
 use thiserror::Error;
 use tracing::warn;
 
@@ -57,7 +58,7 @@ const PRUNE_AFTER_MS: u64 = 90 * 24 * HOUR_MS;
 const MARKER_ISSUER: &str = "marker";
 /// The revision of a project taken under an id issued elsewhere.
 const ADOPTED_REVISION: u64 = 1;
-const GIT_MARKER: &str = ".git";
+pub(crate) const GIT_MARKER: &str = ".git";
 const UNKNOWN_NAME: &str = "no project named";
 const AMBIGUOUS_NAME: &str = "more than one project is named";
 const CHOOSE_ID: &str = "choose an id";
@@ -222,6 +223,17 @@ pub(crate) struct BoundFolder {
     /// Whether the user bound it. Files that an agent can write bring about
     /// every other binding.
     pub(crate) confirmed: bool,
+}
+
+impl BoundFolder {
+    /// Its root and that of every checkout of the repository there.
+    pub(crate) fn places(&self) -> impl Iterator<Item = PathBuf> + use<> {
+        let checkouts = checkout::discover(&self.root)
+            .map(|checkout| checkout.repository)
+            .or_else(|| checkout::bare_repository(&self.root))
+            .map_or_else(Vec::new, |repository| checkout::members(&repository));
+        iter::once(self.root.clone()).chain(checkouts.into_iter().map(|member| member.root))
+    }
 }
 
 /// Every folder of this machine that is bound to a project, without deciding

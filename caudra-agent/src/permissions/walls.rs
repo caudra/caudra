@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io;
-use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,7 +23,7 @@ use caudra_storage::project_identity::ProjectId;
 use caudra_storage::projects::{PROJECTS_DIR, local_project_id, project_document_dirs};
 use caudra_storage::secrets::REMEMBERED_SECRETS_DIR;
 use caudra_storage::spaces::{Access, GENERAL, ItemKind};
-use caudra_storage::{SKILL_REFERENCES_DIR, checkout, ephemeral_root_of, ephemeral_roots_below};
+use caudra_storage::{SKILL_REFERENCES_DIR, ephemeral_root_of, ephemeral_roots_below};
 use caudra_typst::templates::TEMPLATES_SUBDIR;
 use thiserror::Error;
 
@@ -33,7 +32,9 @@ use super::{
     PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, normalize_scope_path,
 };
-use crate::projects::{BoundFolder, ProjectsError, bound_folders, checkouts_around};
+use crate::projects::{
+    BoundFolder, GIT_MARKER, MARKER_PATH, ProjectsError, bound_folders, checkouts_around,
+};
 use crate::tools::native::skill::SKILLS_SUBDIR;
 use crate::tools::resolve_path;
 
@@ -59,6 +60,12 @@ enum WallError {
         .0.display()
     )]
     HoldsClosed(PathBuf),
+    #[error(
+        "{} holds a folder that is not open to the agents of this space, so they may not make it \
+         a repository or a project",
+        .0.display()
+    )]
+    Claims(PathBuf),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error("the projects of this machine could not be read: {0}")]
@@ -181,7 +188,12 @@ impl Walls {
         if !alone && self.holds_closed(path, reading) {
             return Err(WallError::HoldsClosed(path.to_path_buf()));
         }
-        Ok(())
+        match claimed_by(path) {
+            Some(folder) if !reading && !self.closed_projects(folder, reading).is_empty() => {
+                Err(WallError::Claims(folder.to_path_buf()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// What the agent may do with `path`. The nearest project folder decides,
@@ -281,12 +293,6 @@ impl Walls {
 
     /// Whether something below `path` is closed to the agent.
     fn holds_closed(&self, path: &Path, reading: bool) -> bool {
-        let closed = |root: &Path| {
-            root != path
-                && root.starts_with(path)
-                && root.exists()
-                && !lets(self.access(root), reading)
-        };
         let entries = self
             .per_space
             .iter()
@@ -294,29 +300,34 @@ impl Walls {
             .filter(|shelf| shelf.starts_with(path))
             .flat_map(|shelf| fs::read_dir(shelf).into_iter().flatten().flatten())
             .map(|entry| entry.path());
-        if self
-            .caudras
+        self.caudras
             .iter()
             .cloned()
             .chain(entries)
             .chain(ephemeral_roots_below(path))
-            .any(|root| closed(&root))
-        {
-            return true;
-        }
-        if self.view.space() == GENERAL
+            .filter(|root| self.is_closed_below(path, root, reading))
+            .chain(self.closed_projects(path, reading))
+            .any(|root| root.exists())
+    }
+
+    /// The project folders below `path` that are closed to the agent, also
+    /// those that are absent now.
+    fn closed_projects(&self, path: &Path, reading: bool) -> Vec<PathBuf> {
+        let open_whole = self.view.space() == GENERAL
             || self
                 .projects(path)
                 .iter()
-                .any(|holder| holder.confirmed && lets(holder.access, reading))
-        {
-            return false;
-        }
+                .any(|holder| holder.confirmed && lets(holder.access, reading));
         self.folders
             .iter()
-            .filter(|folder| !lets(self.project_access(folder.project), reading))
-            .flat_map(|folder| iter::once(folder.root.clone()).chain(checkouts(&folder.root)))
-            .any(|root| closed(&root))
+            .filter(|folder| !open_whole && !lets(self.project_access(folder.project), reading))
+            .flat_map(BoundFolder::places)
+            .filter(|root| self.is_closed_below(path, root, reading))
+            .collect()
+    }
+
+    fn is_closed_below(&self, path: &Path, root: &Path, reading: bool) -> bool {
+        root != path && root.starts_with(path) && !lets(self.access(root), reading)
     }
 }
 
@@ -326,6 +337,18 @@ fn lets(access: Option<Access>, reading: bool) -> bool {
         Some(Access::Read) => reading,
         None => false,
     }
+}
+
+/// The outermost folder that a file at `path` makes a repository or a project,
+/// which folders in it then belong to: the one whose `.git` or marker it is in.
+fn claimed_by(path: &Path) -> Option<&Path> {
+    let claims = |folder: &&Path| {
+        path.strip_prefix(folder).is_ok_and(|entry| {
+            let entry = PathBuf::from(entry.as_os_str().to_ascii_lowercase());
+            entry.starts_with(GIT_MARKER) || entry.starts_with(MARKER_PATH)
+        })
+    };
+    path.ancestors().filter(claims).last()
 }
 
 /// Where `named` leads by its text and where on disk, which differ when a `..`
@@ -347,19 +370,6 @@ fn entry(shelf: &Path, path: &Path) -> Option<(PathBuf, String)> {
         shelf.join(name),
         name.as_os_str().to_string_lossy().into_owned(),
     ))
-}
-
-/// Every checkout of the repository at `root`.
-fn checkouts(root: &Path) -> Vec<PathBuf> {
-    checkout::discover(root)
-        .map(|checkout| checkout.repository)
-        .or_else(|| checkout::bare_repository(root))
-        .map_or_else(Vec::new, |repository| {
-            checkout::members(&repository)
-                .into_iter()
-                .map(|member| member.root)
-                .collect()
-        })
 }
 
 #[cfg(test)]
@@ -642,6 +652,23 @@ mod tests {
             read(&client, &work.join(NOTE)),
             Err(WallError::Closed(_))
         ));
+    }
+
+    #[test_case("work/.git", false; "a_link_to_a_repository")]
+    #[test_case("work/.git/HEAD", false; "a_repository")]
+    #[test_case("work/client/.GIT/config", false; "a_repository_in_other_letters")]
+    #[test_case("work/.caudra/project.toml", false; "a_marker")]
+    #[test_case("work/.caudra/caudra.toml", true; "a_configuration")]
+    #[test_case("work/.gitignore", true; "what_git_ignores")]
+    #[test_case("work/notes/.git/HEAD", true; "a_repository_beside_it")]
+    fn an_agent_claims_no_folder_above_one_that_is_closed(file: &str, open: bool) {
+        let fixture = Fixture::new();
+        let file = fixture.base.join(file);
+        fs::remove_dir_all(fixture.base.join("work/client/api")).unwrap();
+        let written = write(&fixture.walls(fixture.caudra), &file);
+        assert!(written.is_ok() == open && !matches!(written, Err(WallError::Closed(_))));
+        read(&fixture.walls(fixture.caudra), &file).unwrap();
+        write(&fixture.walls(GENERAL), &file).unwrap();
     }
 
     #[test]
