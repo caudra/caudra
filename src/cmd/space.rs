@@ -423,6 +423,9 @@ fn described(change: &Change, tree: &SpaceTree) -> String {
         Change::Sessions { sessions, after } => {
             format!("{} sessions moved to {}", sessions.len(), tree.path(*after))
         }
+        Change::AgentLimits { agent } => {
+            format!("Changed the limits of the agent \"{agent}\"")
+        }
         Change::Hub { hub, managing } => {
             let manages = if *managing { "now" } else { "no longer" };
             format!("the hub {hub} {manages} manages this machine")

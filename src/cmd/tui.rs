@@ -2354,7 +2354,8 @@ mod tests {
     };
     use caudra_config::RawConfig;
     use caudra_providers::{HistoryItem, HistoryItemKind};
-    use caudra_storage::id::{ItemId, MessageId};
+    use caudra_storage::id::{AgentId, ItemId, MessageId};
+    use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::permission_patterns::{
         ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
         SlotCombinations,
@@ -3002,6 +3003,16 @@ mod tests {
             }
         }
 
+        /// Saves a session of `space` in the folder, as of `saved_at`.
+        fn save_session(&self, space: SpaceId, saved_at: u64) -> SessionId {
+            let mut session = AppSession::new(TEST_MODEL, &self.folder.to_string_lossy());
+            session.set_space(Some(space));
+            session.updated_at = saved_at;
+            let mut database = SessionDatabase::open_state(&self.storage).unwrap();
+            database.save(&session, None).unwrap();
+            session.id
+        }
+
         /// The space a session the user starts in the folder works in.
         fn started(&self, ask: impl FnOnce(&Guess) -> io::Result<Option<bool>>) -> Result<SpaceId> {
             settled_space(None, None, &self.storage, None, &self.folder, ask)
@@ -3051,6 +3062,39 @@ mod tests {
         let second = spaces.started(|_| panic!("{ASKED_AGAIN}")).unwrap();
 
         assert_eq!([first, second], [expected; 2]);
+    }
+
+    #[test]
+    fn a_session_opened_by_hand_is_held_to_the_limits_of_its_agent() {
+        const EFFORT: &str = "low";
+        let spaces = Divided::new(DecidedBy::Operator);
+        let session = spaces.save_session(spaces.outer, 1);
+        let woken = WokenAgent {
+            id: &AgentId::generate(),
+            generation: 1,
+            name: PROJECT,
+            space: spaces.outer,
+            limits: &Limits {
+                effort: Some(EFFORT.to_owned()),
+                ..Limits::default()
+            },
+        };
+        MailJournal::open(&spaces.storage)
+            .and_then(|mut journal| journal.bind_session(&woken, &session, 0))
+            .unwrap();
+
+        let ask = |_: &Guess| Ok(None);
+        let opened = settled_space(
+            None,
+            None,
+            &spaces.storage,
+            Some(session),
+            &spaces.folder,
+            ask,
+        )
+        .unwrap();
+
+        assert_eq!(opened.held().limits().max_effort(), Some(EFFORT));
     }
 
     #[test_case("\nmaybe\ny\n", Some(true), 3; "only_a_word_that_answers_counts")]

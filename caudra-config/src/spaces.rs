@@ -34,8 +34,13 @@ pub enum Price {
     Unknown,
 }
 
-/// The tree, and the space a session is stored under.
-type Reading = (Arc<SpaceTree>, Option<SpaceId>);
+/// The tree with what is stored for one session.
+struct Reading {
+    tree: Arc<SpaceTree>,
+    space: Option<SpaceId>,
+    /// The limits of the persistent agent whose conversation the session is.
+    agent: Option<Arc<Level>>,
+}
 
 /// The tree of one state directory, read again when its revision moved.
 struct LiveTree {
@@ -84,19 +89,29 @@ impl LiveTree {
             return Ok(None);
         }
         let last = Arc::clone(&self.tree.read().unwrap_or_else(PoisonError::into_inner));
-        let (tree, stored) = spaces
+        let (tree, space, agent) = spaces
             .at_once(|spaces| {
                 let tree = if last.revision() == spaces.revision()? {
                     last
                 } else {
                     Arc::new(spaces.tree()?)
                 };
-                let stored = session.map(|session| spaces.session_space(session));
-                Ok((tree, stored.transpose()?.flatten()))
+                let space = session.map(|session| spaces.session_space(session));
+                let agent = session.map(|session| spaces.agent_limits(session));
+                Ok((
+                    tree,
+                    space.transpose()?.flatten(),
+                    agent.transpose()?.flatten(),
+                ))
             })
             .map_err(Refusal::unreadable)?;
         *self.tree.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&tree);
-        Ok(Some((tree, stored)))
+        let level = |(name, limits)| Level::new(LevelOwner::Agent(name), limits).map(Arc::new);
+        Ok(Some(Reading {
+            tree,
+            space,
+            agent: agent.map(level).transpose().map_err(Refusal::unreadable)?,
+        }))
     }
 
     fn spent(&self, spaces: &BTreeSet<SpaceId>, from_day: u64) -> Result<SpaceSpend, Refusal> {
@@ -112,7 +127,7 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What holds for an agent as of one revision of the tree.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SpaceView {
     space: SpaceId,
     tree: Arc<SpaceTree>,
@@ -121,11 +136,13 @@ pub struct SpaceView {
 }
 
 impl SpaceView {
-    /// What holds in `space`, with the spaces the items in `through` belong to
-    /// and with the agent's `own` levels.
+    /// What holds in `space`, with the spaces the items in `through` belong to,
+    /// with the level of the persistent `agent` that works there and with the
+    /// `own` levels of a task.
     fn new(
         space: SpaceId,
         tree: Arc<SpaceTree>,
+        agent: Option<Arc<Level>>,
         through: &[(ItemKind, String)],
         own: &[OwnLevel],
     ) -> Result<Self, Refusal> {
@@ -149,6 +166,7 @@ impl SpaceView {
                 levels.push(Arc::new(level));
             }
         }
+        levels.extend(agent);
         levels.extend(own.iter().map(|own| Arc::clone(&own.level)));
         Ok(Self {
             space,
@@ -170,6 +188,10 @@ impl SpaceView {
         &self.limits
     }
 
+    fn agent(&self) -> Option<&Arc<Level>> {
+        self.limits.levels().iter().find(|level| is_agents(level))
+    }
+
     /// Whether the agent may know of `item` and use it.
     pub fn access(&self, kind: ItemKind, item: &str) -> Option<Access> {
         self.tree.access(self.space, kind, item)
@@ -186,6 +208,10 @@ impl SpaceView {
             None => Ok(()),
         }
     }
+}
+
+fn is_agents(level: &Level) -> bool {
+    matches!(level.owner(), LevelOwner::Agent(_))
 }
 
 /// Limits given to one agent alone, with what it and its children spent
@@ -250,16 +276,17 @@ impl SpaceContext {
         space: SpaceId,
     ) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
-        let (tree, stored) = live.read(session, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(stored.unwrap_or(space), tree, &[], &[])?;
+        let stored = live.read(session, None)?.ok_or(Refusal::Gone)?;
+        let space = stored.space.unwrap_or(space);
+        let view = SpaceView::new(space, stored.tree, stored.agent, &[], &[])?;
         Ok(Self::holding(Some(live), session, view))
     }
 
     /// Enters the space `item` belongs to.
     pub fn enter_home(state: &StateDir, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
-        let (tree, _) = live.read(None, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(tree.home(kind, item), tree, &[], &[])?;
+        let tree = live.read(None, None)?.ok_or(Refusal::Gone)?.tree;
+        let view = SpaceView::new(tree.home(kind, item), tree, None, &[], &[])?;
         Ok(Self::holding(Some(live), None, view))
     }
 
@@ -285,17 +312,13 @@ impl SpaceContext {
         }
     }
 
-    /// This context for a child that `name`s limits of its own.
+    /// This context for a child that `name`s limits of its own, which only add
+    /// to the ones that already hold.
     pub fn with_limits(&self, name: &str, limits: Limits) -> Result<Self, Refusal> {
-        self.with_level(LevelOwner::Task(name.to_owned()), limits)
-    }
-
-    /// This context with the `limits` of `owner`, which only add to the ones
-    /// that already hold.
-    pub fn with_level(&self, owner: LevelOwner, limits: Limits) -> Result<Self, Refusal> {
         if limits.is_empty() {
             return Ok(self.clone());
         }
+        let owner = LevelOwner::Task(name.to_owned());
         let level = Level::new(owner, limits).map_err(Refusal::unreadable)?;
         let mut own = self.own.clone();
         own.push(OwnLevel {
@@ -318,7 +341,8 @@ impl SpaceContext {
     fn under(&self, through: Vec<(ItemKind, String)>, own: Vec<OwnLevel>) -> Result<Self, Refusal> {
         let current = self.current()?;
         let tree = Arc::clone(&current.tree);
-        let view = SpaceView::new(current.space, tree, &through, &own)?;
+        let agent = current.agent().cloned();
+        let view = SpaceView::new(current.space, tree, agent, &through, &own)?;
         Ok(Self {
             through,
             own,
@@ -327,11 +351,22 @@ impl SpaceContext {
     }
 
     /// This context for what several agents of the space share. It stays in the
-    /// space when the session moves to another.
+    /// space when the session moves to another, and the limits of a persistent
+    /// agent do not hold there.
     pub fn without_session(&self) -> Self {
+        let view = self.held();
+        let levels = view
+            .limits
+            .levels()
+            .iter()
+            .filter(|level| !is_agents(level));
+        let view = SpaceView {
+            limits: EffectiveLimits::new(levels.cloned().collect()),
+            ..(*view).clone()
+        };
         Self {
             session: None,
-            view: Arc::new(RwLock::new(self.held())),
+            view: Arc::new(RwLock::new(Arc::new(view))),
             ..self.clone()
         }
     }
@@ -347,11 +382,16 @@ impl SpaceContext {
         let Some(live) = &self.live else {
             return Ok(last);
         };
-        let Some((tree, stored)) = live.read(self.session, Some(last.tree.revision()))? else {
+        let Some(stored) = live.read(self.session, Some(last.tree.revision()))? else {
             return Ok(last);
         };
-        let space = stored.unwrap_or(last.space);
-        let view = Arc::new(SpaceView::new(space, tree, &self.through, &self.own)?);
+        let view = Arc::new(SpaceView::new(
+            stored.space.unwrap_or(last.space),
+            stored.tree,
+            stored.agent,
+            &self.through,
+            &self.own,
+        )?);
         let mut held = self.view.write().unwrap_or_else(PoisonError::into_inner);
         if held.tree.revision() < view.tree.revision() {
             *held = Arc::clone(&view);
@@ -488,7 +528,8 @@ fn check_budget(
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::MessageId;
+    use caudra_storage::id::{AgentId, MessageId};
+    use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::sessions::{Session, TitleSource};
     use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
     use serde::{Deserialize, Serialize};
@@ -614,6 +655,46 @@ mod tests {
                 .limits()
                 .allows(LimitPart::Tool, "write")
         );
+    }
+
+    #[test]
+    fn the_limits_of_an_agent_hold_wherever_its_conversation_runs() {
+        let (_directory, state) = state();
+        let (agent, session) = (AgentId::generate(), SessionId::generate());
+        let wake = |generation, text| {
+            let woken = WokenAgent {
+                id: &agent,
+                generation,
+                name: "release",
+                space: GENERAL,
+                limits: &limits(text),
+            };
+            MailJournal::open(&state)
+                .unwrap()
+                .bind_session(&woken, &session, 0)
+                .unwrap();
+        };
+        let enter = |session| SpaceContext::enter(&state, Some(session), GENERAL).unwrap();
+        let child = |of: &SpaceContext| {
+            let own = limits(r#"{"effort":"low"}"#);
+            of.with_limits("scout", own).unwrap()
+        };
+        let running = enter(session);
+        let task = child(&running);
+        assert!(may_shell(&running) && may_shell(&task));
+
+        wake(1, NO_SHELL);
+
+        for held in [&running, &task, &child(&running), &enter(session)] {
+            assert!(!may_shell(held));
+        }
+        for free in [running.without_session(), enter(SessionId::generate())] {
+            assert!(may_shell(&free));
+        }
+
+        wake(2, "{}");
+
+        assert!(may_shell(&running) && may_shell(&task));
     }
 
     #[test]
