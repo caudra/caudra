@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
     self, AgentRequest, Caller, DownloadedFile, NO_DOWNLOAD, NO_MATCH, ONE_CONDITION, PageHtml,
-    SCHEME_REFUSED, Until, Waited,
+    SCHEME_REFUSED, SHELL_PASSES_LIMITS, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::busy::{BUSY_AFTER, Busy, PAUSE_DEADLINE, PROBE_DEADLINE};
@@ -5913,6 +5913,35 @@ async fn the_headless_shell_refuses_to_start_a_profile_with_extensions() {
         "{refused}"
     );
     assert!(supervisor.current().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_with_a_policy_opens_nothing_in_the_headless_shell() {
+    let state = TempDir::new().unwrap();
+    let shell = Found {
+        path: state.path().join(SHELL_LAYOUT),
+        source: Source::Config,
+        flavor: Flavor::HeadlessShell,
+    };
+    let supervisor = supervisor(shell, state.path(), PROFILE);
+    let opening = |policy: Option<Arc<dyn RequestPolicy>>| {
+        let session = Some(SESSION);
+        let request = AgentRequest::Open {
+            url: BLANK.to_owned(),
+            profile: None,
+            incognito: false,
+            name: None,
+            wait_for: None,
+        };
+        agent::run(&supervisor, PROJECT, Caller { session, policy }, request)
+    };
+
+    let limited = opening(Some(Arc::new(|_: &Paused<'_>| Verdict::Allow))).await;
+    let free = opening(None).await;
+
+    let refused = Err(BrowserError::Refused(SHELL_PASSES_LIMITS.to_owned()));
+    assert_eq!(limited, refused);
+    assert_ne!(free, refused);
 }
 
 const AGENT_PATH: &str = "/agent";

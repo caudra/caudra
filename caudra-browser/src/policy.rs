@@ -4,9 +4,10 @@
 //! Chromium pauses no WebSocket, WebTransport or WebRTC connection, no request of a shared or
 //! service worker itself, and not every `fetchLater` request, so the agent's policy also takes those
 //! from the tab's documents and dedicated workers ([`NO_SOCKETS`]). Nor does it pause what it loads
-//! ahead of a visit, so each start of the browser turns that off. A connection opened before the
-//! policy stays open. A ctrl+clicked link's page closes before it loads, but a service worker the
-//! profile already has for its site still gets the request.
+//! ahead of a visit, so each start of the browser turns that off. The headless shell has no setting
+//! for it, so an agent with a policy may not use it. A connection opened before the policy stays
+//! open. A ctrl+clicked link's page closes before it loads, but a service worker the profile
+//! already has for its site still gets the request.
 
 use std::borrow::Cow;
 
