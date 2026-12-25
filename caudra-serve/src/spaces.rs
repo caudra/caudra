@@ -343,6 +343,8 @@ struct SpaceRow {
     limits: Limits,
     default_mode: Option<PermissionMode>,
     paused: bool,
+    /// The revision of the tree that last changed this space.
+    revision: u64,
     /// Whether its limits and those of the spaces around it allow commands on
     /// this machine.
     shell: bool,
@@ -370,6 +372,7 @@ fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
             limits: space.limits.clone(),
             default_mode: space.default_mode.clone(),
             paused: space.paused,
+            revision: space.revision,
             shell: view.is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
             spent: owner::spent(&spaces, &tree, space.id)?,
         });

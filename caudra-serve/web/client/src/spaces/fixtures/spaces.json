@@ -12,6 +12,7 @@
       "limits": {},
       "default_mode": null,
       "paused": false,
+      "revision": 0,
       "shell": true,
       "spent": {
         "usd": 1.5,
@@ -28,6 +29,7 @@
       "limits": {},
       "default_mode": null,
       "paused": false,
+      "revision": 0,
       "shell": true,
       "spent": {
         "usd": 0.0,
@@ -49,6 +51,7 @@
       },
       "default_mode": "yolo",
       "paused": false,
+      "revision": 7,
       "shell": true,
       "spent": {
         "usd": 1.5,
@@ -65,6 +68,7 @@
       "limits": {},
       "default_mode": null,
       "paused": true,
+      "revision": 5,
       "shell": true,
       "spent": {
         "usd": 1.5,

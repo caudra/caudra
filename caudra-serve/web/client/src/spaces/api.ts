@@ -66,6 +66,8 @@ const spaceSchema = z.object({
   limits: limitsSchema,
   default_mode: modeSchema.nullable(),
   paused: z.boolean(),
+  /** The revision that last changed this space. */
+  revision: z.number(),
   /** Whether all levels together allow the tool `shell` here. */
   shell: z.boolean(),
   /** What the space and every space in it spent in the period of its budget, or this month without one. */

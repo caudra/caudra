@@ -15,7 +15,7 @@ const JSON_TYPE = "application/json"
 
 /** A space right in All spaces that limits nothing, but for `extra`. */
 export const testSpace = (id: string, name: string, extra: Partial<SpaceView> = {}): SpaceView => ({
-  id, parent: ALL_SPACES, name, path: name, depth: 1, limits: {}, default_mode: "yolo", paused: false, shell: true, spent: { usd: 0, tokens: 0, per: "month" }, ...extra,
+  id, parent: ALL_SPACES, name, path: name, depth: 1, limits: {}, default_mode: "yolo", paused: false, revision: REVISION, shell: true, spent: { usd: 0, tokens: 0, per: "month" }, ...extra,
 })
 
 /** All spaces, General, Caudra with Release and Release with Canary in it, and Client. */
@@ -37,7 +37,7 @@ export const TEST_SPACES: SpacesView = {
 export const withSpace = (view: SpacesView, id: string, change: Partial<SpaceView>): SpacesView => ({
   ...view,
   revision: view.revision + 1,
-  spaces: view.spaces.map((space) => (space.id === id ? { ...space, ...change } : space)),
+  spaces: view.spaces.map((space) => (space.id === id ? { ...space, revision: view.revision + 1, ...change } : space)),
 })
 
 /** An item that belongs to General and is shared with no space, but for `extra`. */

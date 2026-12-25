@@ -271,9 +271,10 @@ export function affectedText({ name, loses, stops }: AffectedSession, path?: str
  * it has not heard of. */
 export function machineNotes(view: SpacesView, id: SpaceId, { label, online, spaces }: LinkedNode): string[] {
   if (!spaces) return []
-  const pausing = online ? `Caudra is pausing this space. ${label} has not confirmed revision ${view.revision} yet.` : `${label} is offline. It pauses this space when it connects.`
-  const unheard = pausedBy(view, id) !== null && (spaces.confirmed ?? 0) < view.revision
-  return [...(spaces.blocked === null ? [] : [spaces.blocked]), ...(unheard ? [pausing] : [])]
+  const notes = spaces.blocked === null ? [] : [spaces.blocked]
+  const paused = pausedBy(view, id)
+  if (paused === null || (spaces.confirmed ?? 0) >= paused.revision) return notes
+  return [...notes, online ? `Caudra is pausing this space. ${label} has not confirmed revision ${paused.revision} yet.` : `${label} is offline. It pauses this space when it connects.`]
 }
 
 const WEB_ACTOR = "web:"

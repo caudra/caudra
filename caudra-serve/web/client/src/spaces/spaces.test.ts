@@ -270,7 +270,7 @@ test.each([
 })
 
 test("a machine that does not follow the spaces says why, and one that has not heard of a pause that it still works", () => {
-  const paused = withSpace(TEST_SPACES, CAUDRA, { paused: true })
+  const paused = withSpace(withSpace(TEST_SPACES, CAUDRA, { paused: true }), CLIENT, { name: "Shop" })
   const notes = (extra: Partial<LinkedNode>, space = RELEASE) => machineNotes(paused, space, testMachine([], extra))
   expect(notes({ spaces: { confirmed: null, blocked: "Update Caudra on gpu." } }, CLIENT)).toEqual(["Update Caudra on gpu."])
   expect(notes({ spaces: { confirmed: 12, blocked: null } })).toEqual(["Caudra is pausing this space. gpu has not confirmed revision 13 yet."])
