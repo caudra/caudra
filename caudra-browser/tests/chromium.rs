@@ -568,6 +568,10 @@ const OVERHEAD_RUNS: usize = 9;
 const OVERHEAD_DECISIONS: u32 = 10_000;
 /// The load time of the page in its own clock, in milliseconds.
 const LOAD_MILLIS: &str = "performance.getEntriesByType('navigation')[0].duration";
+const AHEAD: &str = "/ahead";
+/// Has Chromium connect to [`OTHER_SITE`] and load its second page ahead of a visit.
+const AHEAD_PAGE: &str = r#"<!doctype html><title>Ahead</title><link rel="preconnect" href="{other}">
+<script type="speculationrules">{ "prefetch": [{ "urls": ["{other}/second"] }], "prerender": [{ "urls": ["{other}/second"] }] }</script>"#;
 const SCRIPTED: &str = "/scripted";
 /// A story only the page's script writes, long enough to read as the page's content.
 const SCRIPTED_PAGE: &str = r#"<!doctype html><title>Scripted</title><main id="main"></main>
@@ -5109,6 +5113,22 @@ async fn a_navigation_a_policy_stops_says_why_and_leaves_the_agent_its_tab(path:
     );
     assert!(left.is_ok(), "{left:?}");
     assert!(site.heads_for(SECOND).is_empty());
+}
+
+/// Interception sees nothing Chromium does ahead of a visit.
+#[tokio::test(flavor = "multi_thread")]
+async fn chromium_never_connects_to_a_site_ahead_of_a_visit_the_policy_blocks() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let ahead = html(&AHEAD_PAGE.replace(OTHER_SITE, &other.site));
+    let site = Recorder::new(vec![(AHEAD, ahead)]);
+    lab.block(SECOND);
+    let tab = open_url(&lab, format!("{}{AHEAD}", site.site)).await;
+
+    let visited = run(&lab, navigating(&tab, &format!("{}{SECOND}", other.site))).await;
+
+    assert!(visited.is_err(), "{visited:?}");
+    assert_eq!(other.connections(), 0, "{:?}", other.paths());
 }
 
 /// One the tab opened before the policy held it, or shows again without asking for it.

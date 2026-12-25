@@ -3,8 +3,10 @@
 //! one policy. A tab an agent uses may carry one more, which holds unless the user controls the tab.
 //! Chromium pauses no WebSocket, WebTransport or WebRTC connection and no request of a shared or
 //! service worker itself, so the agent's policy also takes those from the tab's documents and
-//! dedicated workers ([`NO_SOCKETS`]). A connection opened before the policy stays open, and no
-//! policy sees a page Chromium loads ahead for a speculation rule.
+//! dedicated workers ([`NO_SOCKETS`]). Nor does it pause what it loads ahead of a visit, so each
+//! start of the browser turns that off. A connection opened before the policy stays open. A
+//! ctrl+clicked link's page closes before it loads, but a service worker the profile already has
+//! for its site still gets the request.
 
 use std::borrow::Cow;
 
