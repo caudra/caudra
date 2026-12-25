@@ -12,8 +12,8 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
-    Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit,
-    ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
+    Binding, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit, ProjectKind,
+    ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, SpaceError};
@@ -21,8 +21,8 @@ use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, Spac
 use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{
-    BoundFolder, BoundFolders, Folder, ProjectsError, bound, open, project_kind, refused,
-    sweep_registry,
+    BoundFolder, BoundFolders, Folder, ProjectsError, bound, keeper_home, open, project_kind,
+    refused, sweep_registry,
 };
 use crate::secrets::scope::hand_over_after_hub;
 
@@ -162,9 +162,10 @@ pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(),
 /// Moves `project` to `space`, with the sessions of its former space that
 /// worked in its folders on this machine, and returns how many moved. Those of
 /// a space it was only shared with stay there. A folder that was matched to the
-/// project counts as confirmed from then on, so nothing asks about it again,
-/// unless it holds a folder of a third space, which that would open. Blocks on
-/// storage and on git.
+/// project counts as confirmed from then on, so nothing asks about it again.
+/// One that holds a folder of a third space, which that would open, is
+/// confirmed only where a folder around it that the user bound would keep it
+/// open to another space. Blocks on storage and on git.
 pub fn move_to_space(
     state: &StateDir,
     project: ProjectId,
@@ -256,24 +257,25 @@ pub(crate) fn bring_along(
 ) -> Result<usize, ProjectRegistryError> {
     let registry = database.project_registry();
     let tree = database.spaces().tree()?;
-    let elsewhere: Vec<_> = BoundFolders::read(&registry)?
+    let folders = BoundFolders::read(&registry)?;
+    let home = |folder: &BoundFolder| keeper_home(&tree, Some(folder.project));
+    let elsewhere: Vec<_> = folders
         .iter()
-        .filter(|folder| {
-            let home = tree.home(ItemKind::Project, &folder.project.to_string());
-            home != GENERAL && home != space
-        })
+        .filter(|folder| ![GENERAL, space].contains(&home(folder)))
         .flat_map(BoundFolder::places)
         .collect();
     for folder in registry.bindings()? {
-        if folder.decision.project != Some(project) || folder.decision.state != BindingState::Bound
-        {
+        if folder.decision.project != Some(project) {
             continue;
         }
-        let holds_others = elsewhere
-            .iter()
-            .any(|place| place.starts_with(&folder.root));
-        if !holds_others {
-            let confirmed = bound(project, DecidedBy::Operator);
+        let root = Path::new(&folder.root);
+        let holds_others = elsewhere.iter().any(|place| place.starts_with(root));
+        let around = folders.bound_by_user(root);
+        if !holds_others || around.is_some_and(|around| home(&around) != space) {
+            let confirmed = Decision {
+                decided_by: Some(DecidedBy::Operator),
+                ..folder.decision
+            };
             registry.set_state(&folder.local_id, &confirmed, now_millis())?;
         }
     }

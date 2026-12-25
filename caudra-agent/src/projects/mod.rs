@@ -485,6 +485,7 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::code::board::repository_key;
+    use crate::spaces::check_folder;
     use crate::spaces::tests::space;
 
     const ACTOR: &str = "test";
@@ -893,6 +894,54 @@ mod tests {
 
         assert_eq!(apart, Some(DecidedBy::Marker));
         assert_eq!(together, Some(DecidedBy::Operator));
+    }
+
+    /// Binds `folder` to a new project of `space`, as Caudra matches one.
+    fn matched(fixture: &Fixture, folder: &Path, space: SpaceId) -> ProjectId {
+        let project = fixture.create_project();
+        let database = open(&fixture.state).unwrap();
+        database.project_registry().place(project, space).unwrap();
+        bind(&fixture.state, folder, project, DecidedBy::Auto).unwrap();
+        project
+    }
+
+    #[test_case(BindingState::Bound, false ; "that_holds_no_other")]
+    #[test_case(BindingState::Bound, true ; "that_holds_one_of_that_space")]
+    #[test_case(BindingState::Stale, false ; "whose_files_say_otherwise")]
+    fn a_move_closes_a_matched_folder_to_the_space_around_it(state: BindingState, holds: bool) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(PLAIN).join(SOURCE);
+        let inside = folder.join(NESTED);
+        fs::create_dir_all(&inside).unwrap();
+        let owner = bind_around(&fixture, &folder);
+        let project = matched(&fixture, &folder, owner);
+        if holds {
+            matched(&fixture, &inside, owner);
+        }
+        let Binding {
+            local_id, decision, ..
+        } = fixture.binding(&folder);
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        let decision = Decision { state, ..decision };
+        registry.set_state(&local_id, &decision, START).unwrap();
+        let space = space(&fixture.state, NAME);
+
+        operator::move_to_space(&fixture.state, project, space, ACTOR).unwrap();
+
+        let decision = fixture.binding(&folder).decision;
+        assert_eq!(
+            (decision.state, decision.decided_by),
+            (state, Some(DecidedBy::Operator))
+        );
+        let open_to = |folder: &Path| {
+            [owner, space].map(|space| {
+                let space = SpaceContext::enter(&fixture.state, None, space).unwrap();
+                check_folder(&space, folder).is_ok()
+            })
+        };
+        assert_eq!(open_to(&folder), [false, true]);
+        assert_eq!(open_to(&inside), [holds, true]);
     }
 
     #[test]
