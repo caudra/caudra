@@ -41,8 +41,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
-    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, RENDERS, RETRY_TOLD_FROM_MS, TAIL_LINES,
-    bounded, bounded_output, handle, page, preview, request_delay, request_wait_later,
+    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, REFUSALS, RENDERS, RETRY_TOLD_FROM_MS,
+    TAIL_LINES, bounded, bounded_output, handle, page, preview, request_delay, request_wait_later,
     stored_output,
 };
 use crate::asks::ClientProfile;
@@ -346,7 +346,7 @@ fn structured_output_shape_contract(name: &str, sample: Value) {
 #[test_case(
     "refused",
     SHELL,
-    |refusal| ToolOutput::Plain(TextOutput::refused(refusal.to_string(), &refusal));
+    |refusal| refused_output(&refusal);
     "a_call"
 )]
 #[test_case(
@@ -369,15 +369,23 @@ fn structured_output_shape_contract(name: &str, sample: Value) {
     "a_call_in_code"
 )]
 fn structured_refusal_contract(name: &str, tool: &str, refused: fn(Refusal) -> ToolOutput) {
-    let output = refused(Refusal::Blocked(Blocked {
+    let output = refused(blocked(tool));
+    transports(|wire| golden(wire, name, json!({"output": output})));
+}
+
+fn blocked(tool: &str) -> Refusal {
+    Refusal::Blocked(Blocked {
         part: LimitPart::Tool,
         item: tool.into(),
         by: LevelOwner::Space {
             id: GENERAL,
             name: SPACE.into(),
         },
-    }));
-    transports(|wire| golden(wire, name, json!({"output": output})));
+    })
+}
+
+fn refused_output(refusal: &Refusal) -> ToolOutput {
+    ToolOutput::Plain(TextOutput::refused(refusal.to_string(), refusal))
 }
 
 #[test_case((); "every_preview_field")]
@@ -934,6 +942,39 @@ fn deferred_output_lists_the_renders_it_holds(_: ()) {
         stub[RENDERS],
         json!([{"path": [1, 0], "output": svg_render()}, {"path": [1, 2], "output": html}])
     );
+}
+
+/// The refused calls of a batch and of a `code` run inside it, which a client offers to lift before
+/// it reads the pages. The last call shares its refusal with the tool behind it.
+#[test_case((); "nested_refusals")]
+fn deferred_output_lists_the_refusals_it_holds(_: ()) {
+    let (shell, module) = (blocked(SHELL), blocked(MODULE_CALL));
+    let output: ToolOutput = serde_json::from_value(json!({"Batch": {"text": BODY, "entries": [
+        {"tool": SHELL, "summary": BODY, "status": "Success", "effect": "read_only", "output": {"Plain": {"text": UNICODE.repeat(INLINE_BYTES)}}},
+        {"tool": SHELL, "summary": BODY, "status": "Error", "effect": "mutating", "output": refused_output(&shell)},
+        {"tool": "code", "summary": SNIPPET, "status": "Success", "effect": "isolated", "output": {"Code": {"code": SNIPPET, "outcome": {"status": "completed"}, "calls": [
+            {"server": MODULE, "tool": "help", "input": {}, "status": "success"},
+            {"server": MODULE, "tool": MODULE_TOOL, "input": {}, "status": "refused", "refusal": module},
+            {"server": MODULE, "tool": MODULE_TOOL, "input": {}, "status": "error", "refusal": module, "hosted": {"tool": MODULE, "effect": "mutating", "output": refused_output(&module)}}
+        ]}}}
+    ]}}))
+    .unwrap();
+
+    let (stub, _) = bounded_output(&output).unwrap();
+
+    assert_eq!(
+        stub[REFUSALS],
+        json!([{"path": [1], "refusal": shell}, {"path": [2, 1], "refusal": module}, {"path": [2, 2], "refusal": module}])
+    );
+    transports(|wire| golden(wire, "deferred-refused", json!({"output": stub})));
+}
+
+#[test_case((); "its_own_refusal")]
+fn deferred_output_lists_what_refused_it(_: ()) {
+    let refusal = blocked(SHELL);
+    let long = TextOutput::refused(UNICODE.repeat(INLINE_BYTES), &refusal);
+    let (stub, _) = bounded_output(&ToolOutput::Plain(long)).unwrap();
+    assert_eq!(stub[REFUSALS], json!([{"path": [], "refusal": refusal}]));
 }
 
 #[test_case((); "small_output")]

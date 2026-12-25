@@ -203,6 +203,7 @@ export const toolOutputSchema = z.union([
 export const deferredOutputSchema = z.strictObject({
   deferred: z.literal(true), bytes: count, handle: z.string(),
   renders: z.array(z.strictObject({ path: z.array(count), output: renderOutput })).optional(),
+  refusals: z.array(z.strictObject({ path: z.array(count), refusal: refusalSchema })).optional().catch(undefined),
 })
 const verbsSchema = z.strictObject({ plain: z.string(), present: z.string(), past: z.string() })
 export const cardHintsSchema = z.strictObject({
