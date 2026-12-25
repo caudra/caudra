@@ -42,6 +42,8 @@ Session alerts cover the server and its [linked processes](/docs/serve/nodes/). 
 
 `Waits for your review` means the hub's [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) has a new item, such as a held message, a commission to approve, or group work that content screening paused. The alert names the agent or group, or counts the items, without showing the text. Tap it to open the app's [inbox](/docs/mobile/#inbox).
 
+A spent [budget](/docs/spaces/limits/#set-a-budget) also waits in the inbox. Its alert names the space and says when the budget starts over. Raise the budget for good, or let the work wait until the budget starts over.
+
 - When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it.
 - If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 - The server skips session alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.

@@ -1310,6 +1310,7 @@ pub(crate) mod tests {
     use crate::events::EVENTS_PATH;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::hub_name::HUB_PATH;
+    use crate::inbox::PUT_OFF_PATH;
     use crate::instance::SERVE_DIRECTORY;
     use crate::integrations::{
         APPROVE_WORKFLOWS_PATH, AUTO_MERGE_PATH, BRANCH_PATH, CHANGE_LABELS_PATH,
@@ -1391,7 +1392,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 93] = [
+    const HUB_ROUTES: [(Method, &str); 94] = [
         (Method::GET, ADDRESSES_PATH),
         (Method::POST, DIRECT_PUNCH_PATH),
         (Method::POST, DIRECT_GATHER_PATH),
@@ -1485,6 +1486,7 @@ pub(crate) mod tests {
         (Method::GET, HISTORY_PATH),
         (Method::POST, UNDO_PATH),
         (Method::GET, CHOICES_PATH),
+        (Method::POST, PUT_OFF_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 33] = [

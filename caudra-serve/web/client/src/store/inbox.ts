@@ -91,6 +91,9 @@ export interface InboxState {
   /** The owner retries or cancels paused group work as the page read it,
    * then the inbox again. Throws what the hub said. */
   reviewWork: (work: PausedWork, action: WorkAction) => Promise<void>
+  /** The owner lets the work of `space` wait until its budget starts over,
+   * then the inbox again. Throws what the hub said. */
+  putOffBudget: (space: string) => Promise<void>
   /** Reads the inbox, or only `kind`'s queue, again each time the hub says it may have changed, until the returned
    * function stops it. */
   followInbox: (kind?: ItemKind) => () => void
@@ -368,6 +371,13 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       reviewWork: async (work, action) => {
         try {
           await api.reviewWork(work, action)
+        } finally {
+          decided()
+        }
+      },
+      putOffBudget: async (space) => {
+        try {
+          await api.putOffBudget(space)
         } finally {
           decided()
         }

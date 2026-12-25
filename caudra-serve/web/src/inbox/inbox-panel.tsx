@@ -1,4 +1,4 @@
-import { ArrowLeftIcon, BanIcon, ClockIcon, HandIcon, HandshakeIcon, InboxIcon, MailWarningIcon, MailXIcon, MessagesSquareIcon, NavigationIcon, ShieldAlertIcon, UsersIcon, XIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, BanIcon, ClockIcon, CoinsIcon, HandIcon, HandshakeIcon, InboxIcon, MailWarningIcon, MailXIcon, MessagesSquareIcon, NavigationIcon, ShieldAlertIcon, UsersIcon, XIcon, type LucideIcon } from "lucide-react"
 import { useEffect, useState, type ComponentProps } from "react"
 
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
@@ -15,8 +15,8 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
-import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionState, type CommissionView, type Decision, type HeldReview, type InboxItem, type InboxSummary, type ItemKind, type PausedWork, type WorkAction } from "@/inbox/api"
-import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, isActionKind, itemKey, latestNote, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, SECTIONS, sections, senderKind, senderName, STATE_LABELS, summaryCount, threadContext, watchable, why } from "@/inbox/model"
+import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionState, type CommissionView, type Decision, type HeldReview, type InboxItem, type InboxSummary, type ItemKind, type PausedWork, type SpentBudget, type WorkAction } from "@/inbox/api"
+import { awaitsApproval, BUDGET_PUT_OFF, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, isActionKind, itemKey, latestNote, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, NO_PAUSED_WORK, PUT_OFF, WORK_REVIEWED, parties, recipient, SECTIONS, sections, senderKind, senderName, STATE_LABELS, summaryCount, threadContext, watchable, why } from "@/inbox/model"
 import { failureText, useApp } from "@/store"
 import { blockedSessions } from "@/store/inbox"
 import { CommissionGuide } from "#web/watch/commission-guide"
@@ -44,6 +44,7 @@ const COMMISSION_TONES: Record<CommissionState, PillTone> = {
 }
 const ITEM_ICONS: Record<ItemKind, LucideIcon> = {
   approval: HandIcon,
+  budget: CoinsIcon,
   commission: HandshakeIcon,
   commission_failed: HandshakeIcon,
   work_review: UsersIcon,
@@ -286,10 +287,10 @@ function CommissionCard({ commission, now, busy, onReview, onCancel, onDismiss }
   )
 }
 
-type ItemActions = { busy: boolean; onReview: (item: InboxItem) => void; onWork: (work: PausedWork, action: WorkAction) => void }
+type ItemActions = { busy: boolean; onReview: (item: InboxItem) => void; onWork: (work: PausedWork, action: WorkAction) => void; onPutOff: (budget: SpentBudget) => void }
 
-function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now: number } & ItemActions) {
-  const work = item.work
+function ItemCard({ item, now, busy, onReview, onWork, onPutOff }: { item: InboxItem; now: number } & ItemActions) {
+  const { work, budget } = item
   const reason = why(item)
   const sender = item.sender && [`From ${senderName(item.sender)}`, senderKind(item.sender), item.sender.sender_machine?.label].filter(Boolean).join(" · ")
   const thread = item.sender && threadContext(item.sender)
@@ -300,15 +301,17 @@ function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now:
       data-testid="inbox-item"
       data-kind={item.kind}
       meta={
-        <>
-          <Age ms={item.created_ms} now={now} />
-          {sender && (
-            <>
-              <Dot />
-              <span className="break-all" data-testid="inbox-sender">{sender}</span>
-            </>
-          )}
-        </>
+        !budget && (
+          <>
+            <Age ms={item.created_ms} now={now} />
+            {sender && (
+              <>
+                <Dot />
+                <span className="break-all" data-testid="inbox-sender">{sender}</span>
+              </>
+            )}
+          </>
+        )
       }
       menu={work && <RowMenu label={`Actions for ${recipient(item)}`} actions={[{ label: "Cancel", icon: BanIcon, destructive: true, disabled: busy, onSelect: () => onWork(work, "cancel"), testId: "cancel-work" }]} />}
     >
@@ -331,6 +334,11 @@ function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now:
       {work && (
         <PrimaryAction disabled={busy} onClick={() => onWork(work, "retry")} testId="retry-work">
           Retry
+        </PrimaryAction>
+      )}
+      {budget && (
+        <PrimaryAction variant="outline" disabled={busy} onClick={() => onPutOff(budget)} testId="put-off-budget">
+          {PUT_OFF[budget.per]}
         </PrimaryAction>
       )}
     </ListCard>
@@ -383,6 +391,7 @@ export function InboxReview({ kind, onKind }: { kind: ItemKind | null; onKind: (
   const refreshCommissions = useApp((state) => state.refreshCommissions)
   const decideCommission = useApp((state) => state.decideCommission)
   const reviewWork = useApp((state) => state.reviewWork)
+  const putOffBudget = useApp((state) => state.putOffBudget)
   const dismissCommission = useApp((state) => state.dismissCommission)
   const refresh = useApp((state) => state.refresh)
   const [reviewing, setReviewing] = useState<InboxItem | null>(null)
@@ -473,7 +482,7 @@ export function InboxReview({ kind, onKind }: { kind: ItemKind | null; onKind: (
             <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{section.title}</h3>
             <ul className="flex flex-col gap-2">
               {section.items.map((item) =>
-                item.commission ? commissionCard(item.commission, item.kind === "commission_failed") : <ItemCard key={itemKey(item)} item={item} now={now} busy={busy} onReview={setReviewing} onWork={(paused, action) => void run(() => reviewWork(paused, action), WORK_REVIEWED[action])} />,
+                item.commission ? commissionCard(item.commission, item.kind === "commission_failed") : <ItemCard key={itemKey(item)} item={item} now={now} busy={busy} onReview={setReviewing} onWork={(paused, action) => void run(() => reviewWork(paused, action), WORK_REVIEWED[action])} onPutOff={(budget) => void run(() => putOffBudget(budget.space), BUDGET_PUT_OFF)} />,
               )}
             </ul>
             {section.unlisted && (

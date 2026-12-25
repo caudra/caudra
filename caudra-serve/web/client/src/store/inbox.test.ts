@@ -172,7 +172,7 @@ test("a hub that routes no mail leaves the cards quiet", async () => {
 })
 
 const SESSION = "ses_waiting"
-const SUMMARY: InboxSummary = { held: 0, commission: 0, commission_failed: 0, work_review: 0, approvals: [] }
+const SUMMARY: InboxSummary = { held: 0, commission: 0, commission_failed: 0, work_review: 0, budget: 0, approvals: [] }
 
 /** A hub whose summary answers each read with the number of reads so far as `held`, held back while `gate` is
  * pending. */

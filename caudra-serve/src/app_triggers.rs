@@ -8,7 +8,8 @@
 //! leases waiting occurrences, and runs each handler as the trigger, with the grants its publish
 //! approved, recording what fell due again between handlers. A deny or an ask of the user's global
 //! permission rules refuses the handler, since no one is there to answer, and the ledger says
-//! which rule. While the space of an app is paused, its occurrences settle as skipped. One app or
+//! which rule. While the space of an app is paused, its occurrences settle as skipped. A pass also
+//! tells the inbox when the budgets that are spent changed. One app or
 //! trigger that fails is logged and the others go on. Stopping the server
 //! cancels the run in progress; an occurrence it leased and never started is leased again by the
 //! next server.
@@ -887,6 +888,11 @@ impl Triggers {
             tracing::warn!(%error, "could not prune the apps' settled occurrences");
         }
         self.release_on_change(&apps, clock());
+        if let Some(mail) = &self.mail
+            && let Err(error) = mail.budgets.tell()
+        {
+            tracing::warn!(%error, "could not read the spent budgets for the inbox");
+        }
         let dependencies = Dependencies::read(&self.state_dir);
         let claim = match apps.claim(&self.holder, clock(), &policy, CLAIM_BATCH) {
             Ok(claim) => claim,

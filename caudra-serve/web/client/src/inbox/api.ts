@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
+import { periodSchema } from "@/spaces/refusal"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const INBOX_PATH = "/api/inbox"
@@ -25,6 +26,7 @@ export const GONE_TEXT = "The message is no longer held. Someone may have decide
 export const UNREACHABLE_TEXT = "The machine holding the message is not linked to the hub. Try again once it is."
 export const WORK_CHANGED_TEXT = "The work changed since you read it. Look at it again."
 export const WORK_GONE_TEXT = "The hub no longer has this work."
+export const SPACE_GONE_TEXT = "The hub no longer has this space."
 const REASONS: Record<string, string> = {
   [ITEM_NOT_FOUND]: GONE_TEXT,
   [STALE_REVIEW]: STALE_TEXT,
@@ -44,10 +46,11 @@ const WORK_REASONS: Record<string, string> = {
   [ITEM_NOT_FOUND]: WORK_GONE_TEXT,
   [STALE_REVIEW]: WORK_CHANGED_TEXT,
 }
+const BUDGET_REASONS: Record<string, string> = { ...REASONS, [ITEM_NOT_FOUND]: SPACE_GONE_TEXT }
 
 const millis = z.number().int().nonnegative()
 
-export const itemKindSchema = z.enum(["held", "queue_problem", "expired", "dead_lettered", "approval", "commission", "commission_failed", "work_review"])
+export const itemKindSchema = z.enum(["held", "queue_problem", "expired", "dead_lettered", "approval", "commission", "commission_failed", "work_review", "budget"])
 
 const senderSchema = z.object({
   sender_name: z.string(),
@@ -118,6 +121,9 @@ const pausedWorkSchema = z.object({
   revision: z.number().int().nonnegative(),
 })
 
+/** The space whose budget is spent, and for what period. */
+const spentBudgetSchema = z.object({ space: z.string(), name: z.string(), per: periodSchema })
+
 const itemSchema = z.object({
   kind: itemKindSchema,
   row: z.number().int().nullable(),
@@ -134,6 +140,7 @@ const itemSchema = z.object({
   block: z.enum(["permission", "question", "auth", "plan", "secret"]).nullable(),
   commission: commissionSchema.nullable(),
   work: pausedWorkSchema.nullable(),
+  budget: spentBudgetSchema.nullable(),
 })
 
 /** How many items of each kind the list stops at a cap wait beyond it. */
@@ -157,6 +164,7 @@ const summarySchema = z.object({
   commission: tally,
   commission_failed: tally,
   work_review: tally,
+  budget: tally,
   approvals: z.array(z.object({ node: z.string(), session: z.string(), block: z.string() })),
 })
 
@@ -220,6 +228,7 @@ export type CommissionAction = "approve" | "reject" | "cancel"
 export type PausedWork = z.infer<typeof pausedWorkSchema>
 /** What the owner does with paused work: hand it to the group again, or give up on it. */
 export type WorkAction = "retry" | "cancel"
+export type SpentBudget = z.infer<typeof spentBudgetSchema>
 
 export class MessagingUnavailable extends Error {}
 
@@ -249,6 +258,8 @@ export interface InboxApi {
   /** Takes a failed or declined commission out of the inbox. */
   dismissCommission: (id: string) => Promise<void>
   reviewWork: (work: PausedWork, action: WorkAction) => Promise<void>
+  /** Takes the spent budget of `space` out of the inbox until it starts over. */
+  putOffBudget: (space: string) => Promise<void>
 }
 
 export function itemPath(row: number, action: "review" | "decision"): string {
@@ -262,6 +273,10 @@ export function commissionPath(id: string, action?: CommissionAction | "guide" |
 
 export function workPath(name: string): string {
   return `${INBOX_PATH}/work/${encodeURIComponent(name)}`
+}
+
+export function budgetPath(space: string): string {
+  return `${INBOX_PATH}/budget/${encodeURIComponent(space)}/later`
 }
 
 const reasonSchema = z.object({ reason: z.string(), detail: z.string().optional() })
@@ -329,6 +344,9 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
     reviewWork: async (work, action) => {
       const body = JSON.stringify({ action, revision: work.revision })
       workReviewedSchema.parse(await (await send(workPath(work.name), { method: "POST", headers: { "Content-Type": "application/json" }, body }, false, WORK_REASONS)).json())
+    },
+    putOffBudget: async (space) => {
+      await send(budgetPath(space), { method: "POST" }, false, BUDGET_REASONS)
     },
   }
 }

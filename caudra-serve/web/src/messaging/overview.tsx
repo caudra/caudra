@@ -20,6 +20,8 @@ import type { Activity, Machine, Participant, Snapshot } from "@/store/messaging
 export const NEEDS_YOU = "Needs you"
 export const NOTHING_WAITS = "Nothing waits on you."
 export const TO_REVIEW = "To review"
+export const REVIEWS = "Held messages, approvals, commissions and paused work"
+export const REVIEWS_AND_BUDGETS = "Spent budgets, held messages, approvals, commissions and paused work"
 export const UNREAD_REPLIES = "Unread replies"
 export const NOT_DELIVERED = "Not delivered"
 export const FAILED_COMMISSIONS = "Failed commissions"
@@ -68,7 +70,7 @@ const PROBLEM_LABELS: Record<(typeof PROBLEM_STATUSES)[number], string> = {
   failed: "Failed work",
 }
 /** The inbox kinds the owner decides. */
-const DECISION_KINDS: ActionKind[] = ["approval", "commission", "held", "work_review"]
+const DECISION_KINDS: ActionKind[] = ["approval", "budget", "commission", "held", "work_review"]
 const FAILED_KINDS: ActionKind[] = ["commission_failed"]
 /** The inbox kinds that record mail the hub could not deliver, which no decision clears. */
 const PROBLEM_KINDS: ItemKind[] = ["queue_problem", "expired", "dead_lettered"]
@@ -169,12 +171,13 @@ function Row({ icon: Icon, label, detail, count, tone = "muted", aside, onOpen, 
 }
 
 function NeedsYou({ unread, messages, go }: { unread: number; messages: Activity[] } & Pick<MessagingProps, "go">) {
-  const counts = inboxCounts(useApp((state) => state.inboxListing), useApp((state) => state.inboxSummary))
+  const summary = useApp((state) => state.inboxSummary)
+  const counts = inboxCounts(useApp((state) => state.inboxListing), summary)
   const [decisions, failed, undelivered] = [counts.decisions, counts.failed, counts.problems].map(tallyText)
   const problems = problemCounts(messages)
   const rows = [
     decisions && (
-      <Row key="review" icon={InboxIcon} tone="warn" label={TO_REVIEW} detail="Held messages, approvals, commissions and paused work" count={decisions} onOpen={() => go({ view: "inbox" })} testId="overview-review" />
+      <Row key="review" icon={InboxIcon} tone="warn" label={TO_REVIEW} detail={summary?.budget ? REVIEWS_AND_BUDGETS : REVIEWS} count={decisions} onOpen={() => go({ view: "inbox" })} testId="overview-review" />
     ),
     failed && (
       <Row key="failed" icon={CircleAlertIcon} tone="error" label={FAILED_COMMISSIONS} detail="Failed or declined, until you dismiss them" count={failed} onOpen={() => go({ view: "inbox", kind: "commission_failed" })} testId="overview-failed" />

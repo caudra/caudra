@@ -5,6 +5,7 @@
 //! inbox lists, and pushes to subscribed browsers and apps without an open
 //! ACP socket.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future;
@@ -163,7 +164,7 @@ pub(super) struct Payload {
     pub(super) title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) name: Option<String>,
-    pub(super) body: &'static str,
+    pub(super) body: Cow<'static, str>,
     pub(super) url: String,
     /// Shown without sound or a heads-up banner.
     #[serde(skip_serializing_if = "Not::not")]
@@ -847,7 +848,7 @@ impl Notifier {
             reviews.skip();
             return;
         };
-        let Some(title) = reviews.read(waiting) else {
+        let Some(notice) = reviews.read(waiting) else {
             if reviews.nothing_waits() {
                 self.settle(&Subject::Review, Wait::Answer);
             }
@@ -864,7 +865,7 @@ impl Notifier {
             Subject::Review,
             Alert::Review,
             &raised,
-            move |stamp, _| reviews::payload(&title, stamp),
+            move |stamp, _| reviews::payload(&notice, stamp),
             Topic::of(REVIEW_ID),
         );
     }
@@ -1408,7 +1409,7 @@ pub(super) fn payload(
         id: session.to_string(),
         title: shortened(title, MAX_TITLE_CHARS),
         name: name.map(|name| shortened(name, MAX_TITLE_CHARS)),
-        body: alert.body(),
+        body: alert.body().into(),
         url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
         quiet,
         seq: stamp.seq,

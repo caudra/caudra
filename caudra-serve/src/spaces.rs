@@ -37,7 +37,7 @@ use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::spaces::limits::{BlockedCall, BudgetPeriod, ItemSet, Limits};
-use caudra_storage::spaces::{Access, ItemKind, SpaceError};
+use caudra_storage::spaces::{Access, ItemKind, SpaceError, SpaceSpend};
 use caudra_storage::thinking::EFFORT_LEVELS;
 use http::StatusCode;
 use http::request::Parts;
@@ -349,11 +349,22 @@ struct SpaceRow {
     spent: SpentView,
 }
 
-#[derive(Serialize)]
-struct SpentView {
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct SpentView {
     usd: f64,
     tokens: u64,
     per: BudgetPeriod,
+}
+
+impl SpentView {
+    pub(crate) fn new(amount: SpaceSpend, per: BudgetPeriod) -> Self {
+        Self {
+            usd: amount.usd(),
+            tokens: amount.tokens,
+            per,
+        }
+    }
 }
 
 async fn spaces(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
@@ -379,11 +390,7 @@ fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
             default_mode: space.default_mode.clone(),
             paused: space.paused,
             shell: view.is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
-            spent: SpentView {
-                usd: spent.amount.usd(),
-                tokens: spent.amount.tokens,
-                per: spent.per,
-            },
+            spent: SpentView::new(spent.amount, spent.per),
         });
     }
     Ok(SpacesView {
@@ -676,7 +683,7 @@ mod tests {
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
     use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, SpaceSpend};
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL};
     use caudra_storage::tool_ledger::ToolOutcome;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};

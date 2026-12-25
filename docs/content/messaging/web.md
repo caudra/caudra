@@ -114,6 +114,7 @@ Each entry shows recipient, age, sender, and reason. Labels after the sender ide
 | Section | What to check or do |
 | --- | --- |
 | `Waiting for you` | A persistent agent needs a permission decision, answer, or sign-in. |
+| `Spent budgets` | A [budget](/docs/spaces/limits/#set-a-budget) is spent. Raise the budget for good, or select `Continue tomorrow`, `Continue next week`, or `Continue next month` to let the work wait until the budget starts over. |
 | `Commissions to approve` | Select `Review` on `Needs approval` to read the full request, requester, assignee, and due date. Choose `Approve` or `Reject…`. The requester sees the required rejection reason. |
 | `Failed commissions` | Read the reason for failure or an assignee's decline. Select `Dismiss` under `⋯` to remove it. Requests you rejected stay out of this list. |
 | `Paused group work` | Check the group, publisher, message opening, and pause reason. `Retry` restores all attempts. `Cancel` under `⋯` gives up on the item, as in [group commands](/docs/messaging/topics/#join-and-manage-groups). Filter with `Paused`. |
@@ -131,8 +132,9 @@ Turn on [push notifications](/docs/mobile/push/) to alert phones and browsers wh
 - Messages held by screening or inbound policy.
 - Commissions awaiting approval.
 - Group work paused by screening.
+- Spent budgets.
 
-Alerts name the agent or group for one item or give a count for several. They omit message text and screening findings. A burst produces one alert, and a new alert replaces the previous one.
+Alerts name the agent, group, or space for one item or give a count for several. They omit message text and screening findings. A burst produces one alert, and a new alert replaces the previous one.
 
 Items already waiting at server startup or resolved before notification trigger no alert. New items still trigger alerts beyond 100 of one kind.
 
@@ -158,16 +160,17 @@ Use these routes for inbox items:
 | `GET /api/inbox/<row>/review` | Held message `text`, `summary`, `revision`, and `token` |
 | `POST /api/inbox/<row>/decision` | Send `decision` set to `approve` or `reject` with the review's `token` and `revision`. |
 | `POST /api/inbox/work/<work>` | Send `action` set to `retry` or `cancel` with `revision` from the listed `work`. |
+| `POST /api/inbox/budget/<space>/later` | Let the work of a space wait until its spent budget starts over. Success returns `204`. |
 | `POST /api/commissions/<id>/dismiss` | Remove a failed or declined commission. Success returns `204`. |
 
 To learn when the inbox may have changed, follow the `inbox` event on [`GET /api/events`](/docs/serve/events/#opening-events).
 
-Set `kinds` to a comma-separated list of `held`, `queue_problem`, `expired`, `dead_lettered`, `approval`, `commission`, `commission_failed`, and `work_review`. The first page caps commissions at 200 per kind and work at 100. `more` counts excess items by `commission`, `commission_failed`, and `work_review`.
+Set `kinds` to a comma-separated list of `held`, `queue_problem`, `expired`, `dead_lettered`, `approval`, `budget`, `commission`, `commission_failed`, and `work_review`. The first page caps commissions at 200 per kind and work at 100. `more` counts excess items by `commission`, `commission_failed`, and `work_review`.
 
 | Error | What to check |
 | --- | --- |
 | `404 commission_not_found` | The commission is absent from the inbox. |
-| `404 inbox_item_not_found` | The message is no longer held or the work item is missing. |
+| `404 inbox_item_not_found` | The message is no longer held, the work item is missing, or the hub has no such space. |
 | `409 stale_review` | Review the changed message or item again. Check that work is still paused. |
 | `409 holder_unreachable` | Reconnect the machine holding the message. |
 | `409 decision_refused` | Check that machine's inbound policy. |

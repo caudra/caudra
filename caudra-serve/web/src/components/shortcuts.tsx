@@ -472,7 +472,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!signedIn) setSheet(null)
   }, [signedIn])
-  const reviewKind = sheet === "held" || sheet === "commission" || sheet === "commission_failed" || sheet === "work_review" ? sheet : undefined
+  const reviewKind = sheet === "budget" || sheet === "held" || sheet === "commission" || sheet === "commission_failed" || sheet === "work_review" ? sheet : undefined
   return (
     <ShellContext.Provider value={shell}>
       <AttentionProvider show={group => { setFilter(group ?? null); setSheet("attention") }} close={() => setSheet(null)} review={setSheet}>
