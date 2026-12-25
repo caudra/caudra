@@ -504,7 +504,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
     if (tab == Tab.Home && selected == null && !menu && state.link == null && !state.offline && state.sessions != null) {
         NotificationSetup(model.push, name) { overlay = Overlay.Notifications }
     }
-    val start: (String?) -> Unit = { destinationKey = it; begin = null; selected = "" }
+    val start: (String?) -> Unit = { destinationKey = it; begin = null; selected = ""; draftGeneration++ }
     val select: (Tab) -> Unit = { tab = it; selected = null; fromInbox = false }
     BackHandler(tab != Tab.Home || conversation != null) {
         if (conversation != null) close() else select(Tab.Home)

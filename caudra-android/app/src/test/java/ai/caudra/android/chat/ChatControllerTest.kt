@@ -1593,6 +1593,17 @@ class ChatControllerTest {
         followed.close()
     }
 
+    @Test fun aLastSessionWhoseProjectIsGonePassesNothingOn() = runTest {
+        val choices = memoryChoices()
+        val ran = memoryChoices().apply { choose("self", null, PERMISSIONS_OPTION, "yolo") }
+        choices.used("self", "self/gone", ran.controls("self", ModelCatalog.parse(catalog("b/two"))))
+        val repeat = choices.like("self/gone")
+        assertTrue(repeat.controls("self", null).elevated)
+        val chat = starting(repeat)
+        assertFalse(chat.state.value.start!!.elevated)
+        chat.close()
+    }
+
     @Test fun aChangedCatalogUpdatesTheStartChoices() = runTest {
         val chat = starting()
         chat.configure(MODEL_OPTION, "b/two")

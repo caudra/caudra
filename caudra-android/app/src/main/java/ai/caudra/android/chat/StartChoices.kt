@@ -31,7 +31,11 @@ internal data class ModelCatalog(val models: List<CatalogModel>, val default: Ca
     }
 }
 
-internal class StartChoices(private val read: (String) -> String?, private val write: (String, String?) -> Unit) {
+internal class StartChoices(
+    private val read: (String) -> String?, private val write: (String, String?) -> Unit,
+    /** Goes back to the usual choices, for when a session [like] the last one cannot start in its project. */
+    val forgetLast: () -> Unit = {},
+) {
     private constructor(store: SharedPreferences) : this({ store.getString(it, null) }, { key, value -> store.edit { putString(key, value) } })
     constructor(context: Context, server: Server) : this(store(context, server))
 
@@ -69,10 +73,14 @@ internal class StartChoices(private val read: (String) -> String?, private val w
 
     /** These choices, but starting from what [session] ran with if it is the last one [used]. */
     fun like(session: String?): StartChoices {
-        val last = read(LAST)?.let(::JSONObject)?.takeIf { session != null && it.text(LAST_SESSION) == session } ?: return this
-        return StartChoices({ last.text(it) ?: read(it) }) { key, value ->
-            last.put(key, value)
+        var last = read(LAST)?.let(::JSONObject)?.takeIf { session != null && it.text(LAST_SESSION) == session }
+        if (last == null) return this
+        return StartChoices({ last?.text(it) ?: read(it) }, { key, value ->
             write(key, value)
+            last?.let { write(LAST, it.put(key, value).toString()) }
+        }) {
+            last = null
+            write(LAST, null)
         }
     }
 

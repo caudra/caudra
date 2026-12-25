@@ -34,6 +34,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 private val FOLLOW_AGAIN = 72.dp
+private val TURN_BACK = 8.dp
 
 internal val LocalStickyPlace = compositionLocalOf<StickyPlace?> { null }
 
@@ -43,6 +44,8 @@ internal class StickyPlace(val viewport: StickyViewport, val top: () -> Int = { 
 internal class StickyViewport(private val list: LazyListState) : RemeasurementModifier {
     var coordinates: LayoutCoordinates? = null
     private var remeasurement: Remeasurement? = null
+    private var newest: Any? = null
+    private var fromEnd = 0
     val height get() = coordinates?.size?.height ?: 0
 
     fun position(card: LayoutCoordinates): Int? = coordinates?.takeIf { it.isAttached && card.isAttached }?.localPositionOf(card, Offset.Zero)?.y?.roundToInt()
@@ -56,9 +59,22 @@ internal class StickyViewport(private val list: LazyListState) : RemeasurementMo
     }
 
     /** Leaves what the reader sees in place when a row at the end gets [grown] pixels taller, unless the list follows its end. */
-    fun grow(grown: Int) {
-        if (grown <= 0 || !list.canScrollBackward) return
-        list.dispatchRawDelta(grown.toFloat())
+    fun grow(grown: Int) = shift(maxOf(grown, 0))
+
+    /** Does the same when rows arrive or change below the newest row the reader sees, which the list would anchor to its end. */
+    fun settle() {
+        val rows = list.layoutInfo.visibleItemsInfo
+        val end = rows.firstOrNull()?.takeIf { it.index == 0 }
+        val pushed = if (end == null) 0 else rows.find { it.key == newest }?.let { it.offset - end.offset - fromEnd } ?: 0
+        val next = rows.getOrNull(1)?.takeIf { end != null }
+        newest = next?.key
+        fromEnd = if (next != null && end != null) next.offset - end.offset else 0
+        shift(pushed)
+    }
+
+    private fun shift(pixels: Int) {
+        if (pixels == 0 || !list.canScrollBackward) return
+        list.dispatchRawDelta(pixels.toFloat())
         remeasurement?.forceRemeasure()
     }
 
@@ -72,19 +88,21 @@ internal class StickyViewport(private val list: LazyListState) : RemeasurementMo
 internal fun rememberFollowAgain(list: LazyListState, running: Boolean): NestedScrollConnection {
     val scope = rememberCoroutineScope()
     val near = with(LocalDensity.current) { FOLLOW_AGAIN.roundToPx() }
+    val slip = with(LocalDensity.current) { TURN_BACK.toPx() }
     val live by rememberUpdatedState(running)
-    return remember(list, near) {
+    return remember(list, near, slip) {
         object : NestedScrollConnection {
-            private var towardEnd = false
+            private var towardEnd = 0f
 
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (available.y != 0f) towardEnd = available.y < 0
+                towardEnd = (towardEnd - available.y).coerceIn(-slip, slip)
                 return Offset.Zero
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                 val close = list.firstVisibleItemIndex == 0 || list.firstVisibleItemIndex == 1 && list.firstVisibleItemScrollOffset <= near
-                if (live && towardEnd && close && list.canScrollBackward) scope.launch { list.animateScrollToItem(0) }
+                if (live && towardEnd > 0 && close && list.canScrollBackward) scope.launch { list.animateScrollToItem(0) }
+                towardEnd = 0f
                 return Velocity.Zero
             }
         }

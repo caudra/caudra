@@ -22,6 +22,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.abs
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -36,6 +37,7 @@ private const val STEP = 12f
 class FollowTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val paragraphs = mutableIntStateOf(30)
+    private val later = mutableIntStateOf(0)
     private val tops = CopyOnWriteArrayList<Float>()
     private lateinit var scenario: ActivityScenario<ComponentActivity>
     private lateinit var list: LazyListState
@@ -65,8 +67,9 @@ class FollowTest {
             drawContent()
         }) {
             ConversationList(list, true, { Text("Working") }) {
-                items(listOf(Message("live", Role.Agent, text)), key = { it.key }) {
-                    Box(Modifier.onPlaced { reply = it }) { EntryRow(it, { emptyList() }, false, {}, {}, streaming = true) }
+                val newer = (later.intValue downTo 1).map { Message("later$it", Role.Agent, "Row $it") }
+                items(newer + Message("live", Role.Agent, text), key = { it.key }) { entry ->
+                    Box(if (entry.key == "live") Modifier.onPlaced { reply = it } else Modifier) { EntryRow(entry, { emptyList() }, false, {}, {}, streaming = entry.key == "live") }
                 }
             }
         }
@@ -134,5 +137,25 @@ class FollowTest {
         onMain { paragraphs.intValue += 3 }
         Thread.sleep(200)
         assertTrue("Follows the end", !list.canScrollBackward)
+    }
+
+    @Test fun newRowsLeaveAReaderJustOffTheEndInPlace() {
+        onMain { list.dispatchRawDelta(20f) }
+        await("the list to scroll") { list.canScrollBackward }
+        Thread.sleep(200)
+        assertEquals(0, list.firstVisibleItemIndex)
+        tops.clear()
+        repeat(3) { onMain { later.intValue++ }; Thread.sleep(100) }
+        assertTrue("Jumped: ${moves()}", tops.isNotEmpty() && moves().all { abs(it) <= 1f })
+        assertTrue("Still let go", list.canScrollBackward)
+    }
+
+    @Test fun aFingerThatSlipsBackStaysLetGo() {
+        drag(800f, STEP, 8, grow = false)
+        y -= 2f
+        touch(MotionEvent.ACTION_MOVE)
+        touch(MotionEvent.ACTION_UP)
+        Thread.sleep(500)
+        assertTrue("Still let go", list.canScrollBackward)
     }
 }

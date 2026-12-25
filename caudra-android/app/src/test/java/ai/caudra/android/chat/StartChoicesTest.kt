@@ -67,6 +67,13 @@ class StartChoicesTest {
         like.choose(HOME, catalog, PERMISSIONS_OPTION, NODE_DEFAULT)
         like.choose(HOME, catalog, MODEL_OPTION, "a/one")
         assertEquals("one · low · Permissions: Default", like.controls(HOME, catalog).startSummary)
+        assertEquals("one · low · Permissions: Default", choices.like("self/1").controls(HOME, catalog).startSummary)
+
+        choices.used(HOME, "self/1", ran.controls(HOME, catalog))
+        val lost = choices.like("self/1")
+        lost.forgetLast()
+        assertEquals("one · low · Permissions: Default", lost.controls(HOME, catalog).startSummary)
+        assertEquals("one · low · Permissions: Default", choices.like("self/1").controls(HOME, catalog).startSummary)
     }
 
     @Test fun aMissingModelFallsBackAndReturnsWithTheCatalog() {

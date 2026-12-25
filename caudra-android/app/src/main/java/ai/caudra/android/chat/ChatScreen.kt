@@ -102,6 +102,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -561,7 +562,7 @@ internal fun Chat(
                         files = files,
                         side = side,
                         onSend = {
-                            if (controller.send(draft.text, draft.files) { onDraft(Draft()) }) list.requestScrollToItem(0)
+                            if (controller.send(draft.text, draft.files) { onDraft(Draft()) } && sideCommand(draft.text) == null) list.requestScrollToItem(0)
                         },
                         onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
                         onStop = controller::stop,
@@ -699,7 +700,8 @@ internal fun ConversationList(list: LazyListState, running: Boolean, working: @C
         val sticky = remember(list) { StickyPlace(StickyViewport(list)) }
         CompositionLocalProvider(LocalStickyPlace provides sticky) {
             LazyColumn(
-                Modifier.fillMaxSize().nestedScroll(rememberFollowAgain(list, running)).then(sticky.viewport).onPlaced { sticky.viewport.coordinates = it },
+                Modifier.fillMaxSize().nestedScroll(rememberFollowAgain(list, running)).then(sticky.viewport).onPlaced { sticky.viewport.coordinates = it }
+                    .onGloballyPositioned { sticky.viewport.settle() },
                 state = list,
                 reverseLayout = true,
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),

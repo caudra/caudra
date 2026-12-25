@@ -430,7 +430,7 @@ On Android, the `Ask Caudra` widget starts a chat from the home screen.
 The widget has three buttons:
 
 - `Ask Caudra` opens a new session with the keyboard ready. It uses the model, effort, and permissions you last chose for a new session.
-- The two arrows open a new session like the last one you opened, with the model, effort, and permissions that session ran with. This includes YOLO, which shows above the composer before you send anything. Plan mode does not carry over.
+- The two arrows open a new session like the last one you opened. It starts with the model, effort, and permissions that session had when you last viewed it on this phone. This includes YOLO, which shows above the composer before you send anything. Plan mode does not carry over. If the project is gone, the new session uses your usual settings.
 - The crossed-out eye opens a new [incognito](/docs/sessions/#incognito-sessions) chat, or returns to the one you have open.
 
 All three use the selected hub and the project of the last session you opened. If App lock is on, unlock the app first.
