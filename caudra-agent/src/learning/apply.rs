@@ -1583,7 +1583,7 @@ mod tests {
         let (elsewhere, _) = bound_folder(&state, &folders, ELSEWHERE);
         let resolver = visibility::session_resolver(&state);
         let memory = MemoryStore::for_cwd(&state, &here).unwrap();
-        let shared = ground(&state, &[], resolver.project_for(&here));
+        let shared = ground(&state, &[], resolver.project_for(&here, GENERAL));
         let (evidence, refs) = evidence();
         let plan = validate(
             &targeted_collection_report(&refs, false, false),

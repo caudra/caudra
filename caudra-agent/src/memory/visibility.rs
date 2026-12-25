@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use caudra_config::spaces::SpaceView;
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{
     Collection, CollectionKind, CollectionMeta, CreatedBy, GLOBAL_DIR,
 };
@@ -42,7 +43,7 @@ pub fn session_resolver(state: &StateDir) -> Arc<dyn ProjectResolver> {
 pub(super) struct RecordedProjects<'a>(pub &'a MemoryStore);
 
 impl ProjectResolver for RecordedProjects<'_> {
-    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch> {
+    fn project_for(&self, cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
         let (key, subpath) = projects::binding_location(cwd);
         let journal = self.0.journal();
         let registry = journal.project_registry();
@@ -72,7 +73,7 @@ pub(crate) fn local_access(
     cwd: &Path,
     view: &SpaceView,
 ) -> Option<Access> {
-    match resolver.project_for(cwd) {
+    match resolver.project_for(cwd, view.space()) {
         Some(at) => view.access(ItemKind::Project, &at.project.to_string()),
         None => (view.space() == GENERAL).then_some(Access::Home),
     }
@@ -118,7 +119,7 @@ pub fn select(
     rows: Vec<CollectionMeta>,
     last_reads: &HashMap<String, i64>,
 ) -> Vec<CollectionMeta> {
-    let at = resolver.project_for(cwd);
+    let at = resolver.project_for(cwd, view.space());
     let mut reached: Vec<(Reach, CollectionMeta)> = rows
         .into_iter()
         .filter(|meta| meta.kind == CollectionKind::Shared && meta.used_here)
@@ -229,7 +230,7 @@ mod tests {
     }
 
     impl ProjectResolver for Fake {
-        fn project_for(&self, _cwd: &Path) -> Option<ProjectMatch> {
+        fn project_for(&self, _cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
             self.at.clone()
         }
 

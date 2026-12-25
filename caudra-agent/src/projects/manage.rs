@@ -9,6 +9,7 @@ use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, ProjectEdit, ProjectKind, ProjectRecord, ProjectRegistry,
     ProjectRegistryError,
 };
+use caudra_storage::spaces::GENERAL;
 use serde::Serialize;
 
 use super::{Folder, ProjectsError, bind_with_marker, open, resolve::resolve, sweep_registry};
@@ -74,7 +75,7 @@ pub fn show(
     let folder = Folder::of(cwd);
     let now = now_millis();
     sweep_registry(&registry, now)?;
-    resolve(&registry, &folder, config.auto_bind, now)?;
+    resolve(&registry, &folder, GENERAL, config.auto_bind, now)?;
     registry.atomically(|registry| {
         let binding = registry
             .binding(&folder.local_id)?

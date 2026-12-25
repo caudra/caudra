@@ -71,7 +71,7 @@ pub fn reviewed(
     cwd: &Path,
     rows: Vec<CollectionMeta>,
 ) -> Vec<CollectionMeta> {
-    let space = resolver.project_for(cwd).map_or(GENERAL, |at| {
+    let space = resolver.project_for(cwd, GENERAL).map_or(GENERAL, |at| {
         tree.home(ItemKind::Project, &at.project.to_string())
     });
     let every_space = SpaceContext::detached().held();

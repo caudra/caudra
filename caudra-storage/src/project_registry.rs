@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::now_millis;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::id::SpaceId;
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
@@ -24,8 +25,8 @@ use crate::spaces::{self, ItemKind, SpaceError};
 /// The node an issuer or reporter is when it is this machine.
 pub const LOCAL_NODE: &str = "self";
 const FIRST_REVISION: u64 = 1;
-/// Who the history of a space names when a project was deleted or became
-/// another one.
+/// Who the history of a space names when a project was created, deleted or
+/// became another one.
 const SPACE_ACTOR: &str = "projects";
 const PROJECT_ID_FIELD: &str = "projects.id";
 const PROJECT_KIND_FIELD: &str = "projects.kind";
@@ -468,6 +469,17 @@ impl ProjectRegistry<'_> {
     /// anything was written; an id merged into another is never stored again.
     pub fn insert(&self, record: &ProjectRecord) -> Result<bool, ProjectRegistryError> {
         self.store(ADOPT_PROJECT, record)
+    }
+
+    /// Makes `project`, which was just stored here, belong to `space`.
+    pub fn place(&self, project: ProjectId, space: SpaceId) -> Result<(), ProjectRegistryError> {
+        Ok(spaces::place(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+            space,
+            SPACE_ACTOR,
+        )?)
     }
 
     /// Stores a project as the registry that owns it holds it: its name,
@@ -1076,7 +1088,6 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
-    use crate::id::SpaceId;
     use crate::spaces::limits::Limits;
     use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace};
 

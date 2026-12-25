@@ -15,7 +15,7 @@ use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::{ProjectId, ProjectMatch};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::spaces::limits::{ItemSet, Limits};
-use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError, SpaceTree};
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError};
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 
@@ -36,7 +36,7 @@ pub enum EnterError {
     #[error("this session works in {stored:?}; start a new session to work in {asked:?}")]
     Elsewhere { stored: String, asked: String },
     #[error(
-        "the project {project:?} belongs to {home:?}; share it with {asked:?} to work on it there"
+        "the project {project:?} belongs to {home:?}; to work on it in {asked:?}, share it with that space or move it there"
     )]
     NotShared {
         project: String,
@@ -44,7 +44,7 @@ pub enum EnterError {
         asked: String,
     },
     #[error(
-        "this folder looks like the project {:?} in {:?}; start with `--space {:?}` to work there, or run `caudra project unbind` if it is another project",
+        "this folder looks like the project {:?} in {:?}; start a session with `--space {:?}` to work there, or run `caudra project unbind` if it is another project",
         .0.name, .0.home, .0.home
     )]
     Unconfirmed(Box<Guess>),
@@ -79,20 +79,20 @@ pub fn enter(
         return Err(SpaceError::Baseline.into());
     }
     let database = open(state)?;
-    let tree = database.spaces().tree()?;
     let stored = match session {
         Some(session) => database.spaces().session_space(session)?,
         None => None,
     };
     let space = match (stored, asked) {
         (Some(stored), Some(asked)) if stored != asked => {
+            let tree = database.spaces().tree()?;
             return Err(EnterError::Elsewhere {
                 stored: tree.path(stored),
                 asked: tree.path(asked),
             });
         }
         (Some(stored), _) => stored,
-        (None, asked) => space_for(state, &database, &tree, asked, cwd)?,
+        (None, asked) => space_for(state, &database, asked, cwd)?,
     };
     Ok(SpaceContext::enter(state, session, space)?)
 }
@@ -125,27 +125,31 @@ pub fn of_session(
 pub fn check_folder(space: &SpaceContext, cwd: &Path) -> Result<(), EnterError> {
     let view = space.current()?;
     if let Some(state) = space.state_dir() {
-        space_for(state, &open(state)?, view.tree(), Some(view.space()), cwd)?;
+        space_for(state, &open(state)?, Some(view.space()), cwd)?;
     }
     Ok(())
 }
 
+/// The space a new session in `cwd` works in. A project that is created for the
+/// folder belongs to that space.
 fn space_for(
     state: &StateDir,
     database: &SessionDatabase,
-    tree: &SpaceTree,
     asked: Option<SpaceId>,
     cwd: &Path,
 ) -> Result<SpaceId, EnterError> {
-    if !tree.is_used() {
-        return Ok(asked.unwrap_or(GENERAL));
+    let spaces = database.spaces();
+    let wanted = asked.unwrap_or(GENERAL);
+    if !spaces.tree()?.is_used() {
+        return Ok(wanted);
     }
     let Some(ProjectMatch {
         project, confirmed, ..
-    }) = projects::find(state, cwd)?
+    }) = projects::find(state, cwd, wanted)?
     else {
-        return Ok(asked.unwrap_or(GENERAL));
+        return Ok(wanted);
     };
+    let tree = spaces.tree()?;
     let item = project.to_string();
     let home = tree.home(ItemKind::Project, &item);
     let open = match asked {
@@ -247,6 +251,7 @@ pub(crate) mod tests {
     const OUTER: &str = "Caudra";
     const OTHER: &str = "Client";
     const PROJECT: &str = "api";
+    const NEW_FOLDER: &str = "website";
     const MODEL: &str = "test/model";
 
     pub(crate) struct Fixture {
@@ -407,6 +412,27 @@ pub(crate) mod tests {
             Err(EnterError::NotShared { home, asked, .. }) if home == OUTER && asked == OTHER
         ));
         check_folder(&SpaceContext::detached(), &fixture.cwd).unwrap();
+    }
+
+    #[test_case(|state, space, folder| enter(state, None, Some(space), folder).map(drop); "a_session_starts")]
+    #[test_case(|state, space, folder| check_folder(&SpaceContext::enter(state, None, space)?, folder); "a_session_moves")]
+    fn a_folder_new_to_caudra_belongs_to_the_space_that_comes_first(
+        open_in: fn(&StateDir, SpaceId, &Path) -> Result<(), EnterError>,
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let folder = fixture.cwd.with_file_name(NEW_FOLDER);
+        fs::create_dir(&folder).unwrap();
+        projects::write_marker(&folder, ProjectId::generate(), false).unwrap();
+
+        open_in(&fixture.state, fixture.other, &folder).unwrap();
+
+        open_in(&fixture.state, fixture.other, &folder).unwrap();
+        for later in [None, Some(fixture.home)] {
+            assert!(matches!(
+                enter(&fixture.state, None, later, &folder),
+                Err(EnterError::Unconfirmed(guess)) if guess.home == OTHER
+            ));
+        }
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub(crate) struct Audience {
 
 impl Audience {
     pub(crate) fn read(state: &StateDir, cwd: &Path, view: &SpaceView) -> Self {
-        let at = session_resolver(state).project_for(cwd);
+        let at = session_resolver(state).project_for(cwd, view.space());
         let (projects, aliases): (HashMap<ProjectId, ProjectRecord>, _) =
             SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
                 .ok()

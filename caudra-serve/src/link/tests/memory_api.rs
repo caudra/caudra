@@ -518,7 +518,7 @@ fn placement_review_requires_current_tab_and_can_replace_legacy_job_without_work
         (&hub, hub.hub_state(), collection_path(TEAM))
     };
     let dir = tempfile::tempdir().unwrap();
-    caudra_agent::memory::visibility::session_resolver(&state).project_for(dir.path());
+    caudra_agent::memory::visibility::session_resolver(&state).project_for(dir.path(), GENERAL);
     let path = format!("{detail}/placement-review");
     let revision = parsed::<CollectionDetail>(&rig.send(Method::GET, &detail, None))
         .collection
@@ -572,7 +572,7 @@ fn placement_review_selects_one_visible_project_and_does_not_apply_its_draft() {
     let second = tempfile::tempdir().unwrap();
     let resolver = caudra_agent::memory::visibility::session_resolver(&state);
     for dir in [&first, &second] {
-        resolver.project_for(dir.path());
+        resolver.project_for(dir.path(), GENERAL);
     }
     let created = create(
         &rig,
@@ -662,7 +662,7 @@ fn placement_review_keeps_first_edit_diff_separate_from_incremental_work() {
     let state = rig.hub_state();
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();
-    caudra_agent::memory::visibility::session_resolver(&state).project_for(dir.path());
+    caudra_agent::memory::visibility::session_resolver(&state).project_for(dir.path(), GENERAL);
     let created = create(
         &rig,
         json!({"name":FRESH,"description":DESCRIPTION,"everywhere":true}),

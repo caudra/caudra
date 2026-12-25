@@ -787,6 +787,7 @@ mod tests {
     use caudra_storage::project_identity::ProjectResolver;
     use caudra_storage::project_registry::ProjectEdit;
     use caudra_storage::projects::local_project_id;
+    use caudra_storage::spaces::GENERAL;
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::TempDir;
@@ -1073,9 +1074,9 @@ mod tests {
 
         node.take(fixture.hub.bind(&local_id, project).unwrap(), NOW)
             .unwrap();
-        let bound = resolver.project_at(&folder, NOW).unwrap();
+        let bound = resolver.project_at(&folder, GENERAL, NOW).unwrap();
         node.take(ProjectsFrame::Unbind { local_id }, NOW).unwrap();
-        let unbound = resolver.project_at(&folder, NOW);
+        let unbound = resolver.project_at(&folder, GENERAL, NOW);
 
         assert_eq!((bound.project, bound.confirmed), (project, true));
         assert_eq!(unbound, None);

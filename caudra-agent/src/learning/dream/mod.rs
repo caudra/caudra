@@ -226,7 +226,7 @@ pub fn reach(
     }
     reach.catalog = visible.placement(false);
     reach.collections.creatable = true;
-    reach.collections.project = session_resolver(state).project_for(cwd);
+    reach.collections.project = session_resolver(state).project_for(cwd, space.held().space());
     reach
 }
 

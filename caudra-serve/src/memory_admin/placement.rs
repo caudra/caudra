@@ -3,6 +3,7 @@ use axum::{body::Bytes, response::Response};
 use caudra_agent::learning::dream::placement::{Catalog, Row, catalog, reviewed};
 use caudra_agent::memory::store::project_scope;
 use caudra_agent::projects::binding_location;
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{Collection, CollectionPatch, check};
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::memory_placement::{ReviewSpec, StartError, UNATTENDED_POLICY};
@@ -68,7 +69,7 @@ impl Persisted {
 }
 
 impl ProjectResolver for Persisted {
-    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch> {
+    fn project_for(&self, cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
         let (key, subpath) = binding_location(cwd);
         let decision = self.bindings.get(&key)?;
         if !matches!(decision.state, BindingState::Bound | BindingState::Stale) {

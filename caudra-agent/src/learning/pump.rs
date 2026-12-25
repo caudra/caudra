@@ -1068,12 +1068,13 @@ fn shared_ground(
     for shared in &stores {
         names.insert(shared.collection.clone(), apply::note_names(&shared.store)?);
     }
+    let space = space.held().space();
     Ok(Some(SharedGround {
         state: state.clone(),
         stores,
         names,
-        project: session_resolver(state).project_for(cwd),
-        space: space.held().space(),
+        project: session_resolver(state).project_for(cwd, space),
+        space,
     }))
 }
 

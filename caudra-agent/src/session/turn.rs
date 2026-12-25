@@ -1035,8 +1035,11 @@ impl TurnAssembler {
             return;
         };
         let config = self.base.config.projects;
-        let cwd = PathBuf::from(self.cwd());
-        smol::unblock(move || projects::resolve_session(&state, &config, &cwd)).await;
+        let (cwd, space) = (PathBuf::from(self.cwd()), self.base.space.clone());
+        smol::unblock(move || {
+            projects::resolve_session(&state, &config, &cwd, space.shown().space())
+        })
+        .await;
     }
 
     async fn open_memory(&self, history: &History) -> MemoryBaseline {
