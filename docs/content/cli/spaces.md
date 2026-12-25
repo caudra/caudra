@@ -22,6 +22,7 @@ caudra space show Release
 | `new <NAME>` | Create a space |
 | `set <SPACE>` | Change a space. `--name` renames it |
 | `allow <SPACE> <PART> <ITEM>` | [Allow something the space blocks](#allow-what-a-space-blocks) |
+| `block <SPACE> <PART> <ITEM>` | [Block something in the space](#block-something-in-a-space) |
 | `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes its sessions along |
 | `share <KIND> <ITEM> <SPACE>` | [Let another space use something](/docs/spaces/#share-something-with-another-space), or only read it |
 | `pause <SPACE>`, `resume <SPACE>` | Stop the work in a space and in every space inside it, then let agents work there again |
@@ -57,6 +58,19 @@ caudra space allow Release blocked "shell git push *"
 - Under `blocked`, name the whole entry in one argument.
 - If a pattern such as `anthropic/*` blocks the item, the whole pattern goes. Caudra then says that everything it blocked is allowed now.
 - Only the limits of the space you name change. When a space around it blocks the item too, allow it there as well.
+
+### Block something in a space
+
+`caudra space block` adds one item to what a space blocks and leaves its other limits as they are:
+
+```bash
+caudra space block Release tools shell
+caudra space block Release websites example.com
+```
+
+- `<PART>` is one of the parts `allow` takes, except `blocked`.
+- If the space lists the only items it allows, the command takes the item off that list. When a broader entry still allows it, as `computer` does for `computer:exec`, Caudra names the entry and changes nothing.
+- The limit holds at once for every session in the space and in the spaces inside it.
 
 ### Copy spaces with a file
 

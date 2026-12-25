@@ -170,6 +170,14 @@ fn perform(
             }
             Some(space)
         }
+        SpaceAction::Block { space, part, item } => {
+            let space = tree.find(&space)?;
+            let written = make(Edit::Block { space, part, item })?;
+            if written.change.is_none() {
+                eprintln!("note: {} blocked this already", tree.path(space));
+            }
+            Some(space)
+        }
         SpaceAction::Move { item, space } => {
             let space = tree.find(&space)?;
             let key = item_key(state, &tree, &item)?;

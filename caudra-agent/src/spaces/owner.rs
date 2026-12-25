@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::limits::{
-    Allowance, Blocked, Level, LevelError, LevelOwner, LimitPart, ModelUse, Refusal, allow,
+    Allowance, Blocked, Level, LevelError, LevelOwner, LimitPart, ModelUse, Refusal, allow, block,
 };
 use caudra_config::spaces::{Price, SpaceView};
 use caudra_providers::provider_accounts::check_provider;
@@ -138,6 +138,12 @@ pub enum Edit {
     Allow {
         space: SpaceId,
         what: Allowance,
+    },
+    /// Blocks `item` in the limits of `space`.
+    Block {
+        space: SpaceId,
+        part: LimitPart,
+        item: String,
     },
     /// Takes back the change of this number in the history.
     Undo {
@@ -363,7 +369,7 @@ impl<'a> Editor<'a> {
         }
         Ok(Self {
             items: match edit {
-                Edit::Change { .. } | Edit::Allow { .. } => Vec::new(),
+                Edit::Change { .. } | Edit::Allow { .. } | Edit::Block { .. } => Vec::new(),
                 _ => items(state)?,
             },
             installed: InstalledNames::read(database, config).map_err(unreadable)?,
@@ -492,6 +498,13 @@ impl<'a> Editor<'a> {
                 Level::check(&limits)?;
                 spaces.update(space, None, self.actor, |space| space.limits = limits)?;
                 removed = entries;
+                space
+            }
+            Edit::Block { space, part, item } => {
+                let held = before.get(space).ok_or(SpaceError::NotFound(space))?;
+                let limits = block(&held.limits, part, &item)?;
+                Level::check(&limits)?;
+                spaces.update(space, None, self.actor, |space| space.limits = limits)?;
                 space
             }
             Edit::Undo { change } => {
@@ -1260,7 +1273,7 @@ mod tests {
         }
     }
 
-    fn every_edit(fixture: &Fixture) -> [Edit; 6] {
+    fn every_edit(fixture: &Fixture) -> [Edit; 7] {
         let space = fixture.home;
         [
             Edit::Create {
@@ -1283,6 +1296,11 @@ mod tests {
                     part: LimitPart::Tool,
                     item: "shell".to_owned(),
                 },
+            },
+            Edit::Block {
+                space,
+                part: LimitPart::Tool,
+                item: "shell".to_owned(),
             },
             Edit::Undo {
                 change: SECOND_CHANGE,

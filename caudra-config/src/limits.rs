@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::mem;
 use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobSet};
@@ -233,6 +232,21 @@ pub enum LevelError {
         "limits name a website by its host alone, such as example.com, which covers everything below it, not {0:?}"
     )]
     Website(String),
+    #[error("{}", still_allowed(.item, .entries))]
+    StillAllowed {
+        part: LimitPart,
+        item: String,
+        /// The entries that allow more than `item`.
+        entries: Vec<String>,
+    },
+}
+
+fn still_allowed(item: &str, entries: &[String]) -> String {
+    let named = entries.join(", ");
+    match entries.len() {
+        1 => format!("the entry {named} still allows {item}. Change that entry in the limits"),
+        _ => format!("the entries {named} still allow {item}. Change those entries in the limits"),
+    }
 }
 
 impl LevelError {
@@ -240,7 +254,7 @@ impl LevelError {
     pub fn field(&self) -> String {
         let part = match self {
             Self::Limits(error) => error.part(),
-            Self::Pattern { part, .. } => Some(part.path()),
+            Self::Pattern { part, .. } | Self::StillAllowed { part, .. } => Some(part.path()),
             Self::BlockedTool(_) => Some(BLOCKED),
             Self::Website(_) => Some(LimitPart::Website.path()),
         };
@@ -276,14 +290,8 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
                     }
                 }
                 Some(ItemSet::Except(items)) => {
-                    for entry in mem::take(items) {
-                        let alone = [entry.clone()].into();
-                        if Matcher::new(*part, &alone)?.matches(item) {
-                            removed.push(entry);
-                        } else {
-                            items.insert(entry);
-                        }
-                    }
+                    removed = covering(*part, items, item)?;
+                    items.retain(|entry| !removed.contains(entry));
                     if items.is_empty() {
                         *set = None;
                     }
@@ -292,6 +300,51 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
         }
     }
     Ok((limits, removed))
+}
+
+/// `limits` with `item` blocked, and what is below it. A list of the only ones
+/// loses the entries for them, and every other list gains one. An entry that
+/// allows more than `item` stays, so the error names it. Limits that block
+/// `item` already stay as they are.
+pub fn block(limits: &Limits, part: LimitPart, item: &str) -> Result<Limits, LevelError> {
+    let mut limits = limits.clone();
+    let entry = literal(part, item);
+    let set = part.set_mut(&mut limits);
+    match set.get_or_insert_with(|| ItemSet::Except(BTreeSet::new())) {
+        ItemSet::Only(items) => {
+            let named = Matcher::new(part, &[entry.clone()].into())?;
+            items.retain(|known| *known != entry && !named.matches(known));
+            let entries = covering(part, items, item)?;
+            if !entries.is_empty() {
+                return Err(LevelError::StillAllowed {
+                    part,
+                    item: item.to_owned(),
+                    entries,
+                });
+            }
+        }
+        ItemSet::Except(items) => {
+            if !Matcher::new(part, items)?.matches(item) {
+                items.insert(entry);
+            }
+        }
+    }
+    Ok(limits)
+}
+
+/// The entries of `items` that cover `item`.
+fn covering(
+    part: LimitPart,
+    items: &BTreeSet<String>,
+    item: &str,
+) -> Result<Vec<String>, LevelError> {
+    let mut covering = Vec::new();
+    for entry in items {
+        if Matcher::new(part, &[entry.clone()].into())?.matches(item) {
+            covering.push(entry.clone());
+        }
+    }
+    Ok(covering)
 }
 
 /// The entry that names `item`, whatever characters a pattern reads otherwise.
@@ -765,6 +818,71 @@ mod tests {
         if let Allowance::Item { part, item } = what {
             assert!(chain(&after.to_string(), "{}").allows(part, &item));
         }
+    }
+
+    #[test_case(
+        json!({"skills": {"only": []}}),
+        LimitPart::Tool, "shell",
+        json!({"tools": {"except": ["shell"]}, "skills": {"only": []}});
+        "starts_a_list"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["browser"]}}),
+        LimitPart::Tool, "lab*",
+        json!({"tools": {"except": ["browser", "lab[*]"]}});
+        "joins_the_exceptions"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["computer"]}}),
+        LimitPart::Tool, "computer:exec",
+        json!({"tools": {"except": ["computer"]}});
+        "below_an_exception_already"
+    )]
+    #[test_case(
+        json!({"tools": {"only": ["file_read", "lab[*]"]}}),
+        LimitPart::Tool, "lab*",
+        json!({"tools": {"only": ["file_read"]}});
+        "leaves_the_only_ones"
+    )]
+    #[test_case(
+        json!({"websites": {"only": ["API.GitHub.com", "GitHub.com", "docs.rs"]}}),
+        LimitPart::Website, "github.com",
+        json!({"websites": {"only": ["docs.rs"]}});
+        "takes_along_what_is_below_it"
+    )]
+    #[test_case(
+        json!({"tools": {"only": ["file_read"]}}),
+        LimitPart::Tool, "shell",
+        json!({"tools": {"only": ["file_read"]}});
+        "never_among_the_only_ones"
+    )]
+    fn blocking_an_item_keeps_the_other_entries(
+        before: Value,
+        part: LimitPart,
+        item: &str,
+        after: Value,
+    ) {
+        let limits = block(&from_value(before).unwrap(), part, item).unwrap();
+        assert_eq!(serde_json::to_value(&limits).unwrap(), after);
+        assert!(!chain(&after.to_string(), "{}").allows(part, item));
+    }
+
+    #[test_case(
+        &["computer"],
+        "the entry computer still allows computer:exec. Change that entry in the limits";
+        "alone"
+    )]
+    #[test_case(
+        &["comp*", "computer"],
+        "the entries comp*, computer still allow computer:exec. Change those entries in the limits";
+        "among_others"
+    )]
+    fn a_broader_entry_is_named(broader: &[&str], says: &str) {
+        let only = [broader, &["computer:exec", "shell"]].concat();
+        let limits = from_value(json!({"tools": {"only": only}})).unwrap();
+        let error = block(&limits, LimitPart::Tool, "computer:exec").unwrap_err();
+        assert_eq!(error.field(), "limits.tools");
+        assert_eq!(error.to_string(), says);
     }
 
     #[test]
