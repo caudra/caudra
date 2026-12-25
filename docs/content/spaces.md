@@ -100,7 +100,7 @@ A session works in the space of its folder's project. A folder without a project
 - `caudra --space Acme` picks a space for a folder that has no project, or whose project is shared with that space.
 - A repository that is new to Caudra becomes a project of the space where a session first opens it. `caudra --space Acme` puts it into `Acme`, and `caudra` alone into `General`. Inside a project folder that you bound, it joins the space of that project instead.
 - A folder that already has notes or board cards in `General` stays there.
-- When a folder matches a project of another space only by its remote or its marker, Caudra asks you once whether it belongs to that project. A headless run stops with an error instead.
+- When a folder matches a project of another space only by its remote or its marker, Caudra [asks you once](/docs/projects/#the-space-of-a-project) whether it belongs to that project. A headless run stops with an error instead.
 - Forks, subagents, sessions that agents start and fresh sessions that implement a plan stay in the space they came from.
 - `/cd` moves a session only into folders its space may use.
 - A `caudra` that an agent starts in its shell works in the space of that agent.
@@ -133,6 +133,16 @@ Pausing a space stops its running turns, subagents and background commands withi
 - For everything else, such as limits and budgets, use [`caudra space`](/docs/cli/spaces/).
 
 The status bar names the space of your session after the mode, as `[Release]`. A paused space shows as `[Release: paused]`. Hover over the name for the full path and for the space that is paused. Click it to open the list. The name appears once you create a second space, set a limit or pause a space. A tab you opened with [`/attach`](/docs/commands/) shows none.
+
+## In the web UI
+
+The [Spaces page](/docs/spaces/web/) shows every space with its limits, its contents and what it spent. Once you have a second space, the sidebar and the chats show spaces too:
+
+- Select the name beside `Graph` in the sidebar. The list that opens holds your spaces above the projects. Pick a space to see [only its sessions](/docs/serve/chat/#pick-a-project-or-worktree).
+- A session outside `General` shows the name of its space before its project.
+- `Needs you` and `Working` hold the sessions of every space, whichever one you picked.
+- A new chat works in the space you picked if that space may use the project of the folder, or if the folder has no project. Otherwise it works in the space of the project.
+- When a space blocks something, the chat names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
 
 ## Move or delete a space
 

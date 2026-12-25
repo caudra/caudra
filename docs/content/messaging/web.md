@@ -75,6 +75,8 @@ Check the preview for:
 2. Preview the full audience, including recipients outside the page filter. Check possible wakes, groups that would queue work, limits, and skipped recipients. Previewing sends nothing and wakes nobody.
 3. Confirm broadcasts and sends that could start many paid turns. If the audience changes, `Compose` asks again.
 
+Once you have a second [space](/docs/messaging/#messaging-and-spaces), a broadcast from this page reaches only the sessions in `General`, and a topic you create here belongs to `General`. The page puts the name of a space other than `General` before its agents, sessions and topics.
+
 Delivery still depends on inbound policy, [screening](/docs/permissions/#screening-received-messages), budgets, and wake limits. Normal queues, rate limits, and [chain rules](/docs/messaging/#chains-and-budgets) apply. A timeout never resends your message as a new one.
 
 | Reply | Where it goes |

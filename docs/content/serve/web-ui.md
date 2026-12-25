@@ -10,7 +10,7 @@ The web UI has a sidebar for projects and sessions, [center tabs](#center-tabs) 
 On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the right panel show side by side.
 
 - The sidebar's first row has the sidebar toggle, `Search everything`, and `New session`.
-- The sidebar opens on your [sessions](/docs/serve/chat/#sessions-in-the-sidebar). Select the name beside `Graph` to switch [projects or worktrees](/docs/serve/projects/#the-projects-list). Select `Sessions` or press `Esc` to go back without switching.
+- The sidebar opens on your [sessions](/docs/serve/chat/#sessions-in-the-sidebar). Select the name beside `Graph` to switch [projects or worktrees](/docs/serve/projects/#the-projects-list), or [spaces](/docs/spaces/#in-the-web-ui) once you have a second one. Select `Sessions` or press `Esc` to go back without switching.
 - With the switcher focused, the left arrow opens the project list and the right arrow returns to sessions. `Graph` stays beside the switcher. `Overview` and the `Apps` launcher sit beside `Settings` at the bottom.
 - The button at the end of the tab bar, in the top right pane when the tabs are split, opens and closes the right panel.
 
