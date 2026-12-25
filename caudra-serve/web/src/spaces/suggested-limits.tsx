@@ -7,9 +7,9 @@ import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import type { SpacesView, SpaceView } from "@/spaces/api"
 import { limitToUsed, noNewTool, REVIEW_LIMITS, spaceLabel } from "@/spaces/text"
 
-/** Offers `tools` as the only ones of `space`, null for no offer. One that was read before the space limited its tools, or
- * before a hub took over, counts no more. The dialog keeps the list it was opened with, and the card stays until the dialog
- * gives it back the focus. */
+/** Offers `tools` as the only ones of `space`, null for no offer. An offer that was read before the space limited its tools,
+ * or before a hub took over, does not show. The dialog keeps the list it was opened with, and the card stays until the
+ * dialog gives it back the focus. */
 export function SuggestedLimits({ view, space, tools }: { view: SpacesView; space: SpaceView; tools: string[] | null }) {
   const [reviewed, setReviewed] = useState<string[] | null>(null)
   const keepFocus = useKeptFocus()
