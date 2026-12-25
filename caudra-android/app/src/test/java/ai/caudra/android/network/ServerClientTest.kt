@@ -1,9 +1,13 @@
 package ai.caudra.android.network
 
+import ai.caudra.android.review.failure
+import ai.caudra.android.spaces.SpaceBlock
 import ai.caudra.android.spaces.SpacesApi
 import ai.caudra.android.spaces.SpacesModel
+import ai.caudra.android.spaces.Written
 import java.io.IOException
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
@@ -612,6 +616,49 @@ class ServerClientTest {
         assertEquals(2, spaceReads.get())
         follow(spaces, "", used = false) { revision.value == 0L }
         assertEquals(2, spaceReads.get())
+    }
+
+    @Test fun aSpaceChangeSendsItsRevisionOnce() = runBlocking {
+        client.pair(link)
+        val spaces = SpacesModel(SpacesApi(client, server), client.spacesRevision(server))
+        val block = SpaceBlock("spc_a", "shell", """{"item":"shell"}""")
+        val sent = CopyOnWriteArrayList<String>()
+        fun asked() = sent.toList().also { sent.clear() }
+        fun hub(reply: (RecordedRequest) -> MockResponse) {
+            answer = {
+                sent += listOfNotNull(it.method, it.path, it.getHeader("If-Match"), it.body.clone().readUtf8()).joinToString(" ").trim()
+                reply(it)
+            }
+        }
+        fun hubAt(revision: Int) = hub {
+            when {
+                it.method == "GET" -> MockResponse().setBody("""{"revision":$revision,"used":true,"spaces":[]}""")
+                it.getHeader("If-Match") == "\"$revision\"" -> MockResponse().setBody("""{"revision":$revision,"change":null,"removed":["browser:*"]}""")
+                else -> MockResponse().setResponseCode(412).setBody("""{"error":"This space changed.","kind":"stale_revision"}""")
+            }
+        }
+        val read = "GET /api/spaces"
+        fun allow(revision: Int, query: String = "") = """POST /api/spaces/spc_a/allow$query "$revision" {"item":"shell"}"""
+
+        hubAt(4)
+        val preview = spaces.preview(block)
+        assertEquals(Written(4, null, listOf("browser:*")), preview)
+        assertEquals(listOf(read, allow(4, "?preview=true")), asked())
+
+        hubAt(5)
+        val stale = runCatching { spaces.change { allow(block, preview.revision) } }.exceptionOrNull()!!
+        assertEquals("This space changed.", failure(stale))
+        assertEquals(listOf(allow(4), read), asked())
+        assertEquals(5L, spaces.tree?.revision)
+
+        hub { MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) }
+        val lost = runCatching { spaces.change { allow(block, 5) } }.exceptionOrNull()!!
+        assertEquals("Could not confirm the change. Refresh the spaces before you try again.", failure(lost))
+        assertEquals(listOf(allow(5)), asked())
+
+        hubAt(5)
+        assertEquals(5, spaces.change { allow(block, 5) }.revision)
+        assertEquals(listOf(allow(5), read), asked())
     }
 
     @Test fun aCallMayBoundHowLongTheServerStaysSilent() = runBlocking {

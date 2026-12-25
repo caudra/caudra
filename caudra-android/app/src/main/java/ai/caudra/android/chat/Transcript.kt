@@ -1,6 +1,7 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.TodoProgress
+import ai.caudra.android.spaces.SpaceBlock
 import java.net.URLDecoder
 import java.util.TreeMap
 import org.json.JSONObject
@@ -74,6 +75,7 @@ internal data class ToolCall(
     val body: ToolBody? = null,
     val scriptPreview: Boolean = false,
     val liveLines: Int? = null,
+    val refusal: SpaceBlock? = null,
 ) : Entry
 
 internal fun blockText(block: JSONObject?): String = when (block?.text("type")) {
@@ -346,18 +348,18 @@ internal class Transcript(private val page: String = "", private val stored: Boo
         }
     }
 
-    fun notice(key: String, text: String, tone: NoticeTone = NoticeTone.Info, observation: Boolean = false) {
+    fun notice(key: String, text: String, tone: NoticeTone = NoticeTone.Info, observation: Boolean = false, refusal: SpaceBlock? = null) {
         if (text.isBlank()) return
-        val notice = Notices(key, listOf(SystemNotice(text, tone, observation)))
+        val notice = Notices(key, listOf(SystemNotice(text, tone, observation, refusal)))
         val position = positions[key]
         if (position == null) put(notice) else replace(position, notice)
     }
 
-    fun turnEnded(promptId: String?, stopReason: String?, error: String?) {
+    fun turnEnded(promptId: String?, stopReason: String?, error: String?, refusal: SpaceBlock? = null) {
         compacting?.let { open -> remove { it.key == open } }
         compacting = null
         val key = "$TURN_NOTICE${promptId ?: "$page${minted++}"}"
-        if (error != null) notice(key, error, NoticeTone.Error)
+        if (error != null) notice(key, error, NoticeTone.Error, refusal = refusal)
         else if (stopReason == CANCELLED) notice(key, STOPPED)
     }
 
@@ -553,6 +555,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
                 structured.opt("deferred") == true -> null
                 else -> toolBody(structured)
             },
+            refusal = if (structured != null) outputRefusal(structured) else existing?.refusal,
         )
         if (position == null) put(call) else replace(position, call)
         val chars = ((call.body as? ToolBody.Media)?.image as? ToolImage.Inline)?.data?.length

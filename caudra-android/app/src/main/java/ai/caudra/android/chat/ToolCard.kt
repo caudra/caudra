@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.spaces.AllowInSpace
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -253,6 +254,7 @@ internal fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSe
                 call.output != null && call.narrativeOutput() -> Prose(remember(call.output) { proseOf(jsonOrProse(call.output)) })
                 call.output != null -> SelectionContainer { TextLines(remember(call.output) { clipOf(call.output) }, mono = true) }
             }
+            call.refusal?.let { AllowInSpace(it) }
         }
     }
 }
@@ -612,7 +614,7 @@ private fun NestedRow(call: NestedCall) {
     val expandable = call.body != null || call.script != null || call.error != null
     var choice by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val artifact = call.body.hasArtifact()
-    val open = choice ?: call.inlinePreview()
+    val open = choice ?: (call.inlinePreview() || call.refusal != null)
     val shown = expandable && open
     fun tap(fold: () -> Unit) = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) {
         if (shown) fold()
@@ -647,6 +649,7 @@ private fun NestedRow(call: NestedCall) {
             }
             call.body?.let { BodyView(it, call.script) }
             call.error?.let { Muted(it, colors.error) }
+            call.refusal?.let { AllowInSpace(it) }
         }
     }
 }

@@ -1,9 +1,11 @@
 package ai.caudra.android.spaces
 
 import ai.caudra.android.chat.objects
+import ai.caudra.android.chat.strings
 import ai.caudra.android.chat.text
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
+import ai.caudra.android.network.ServerError
 import ai.caudra.android.review.Load
 import ai.caudra.android.review.load
 import ai.caudra.android.review.value
@@ -15,7 +17,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import java.io.IOException
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -27,6 +31,8 @@ import org.json.JSONObject
 private const val PATH = "/api/spaces"
 /** The space of everything that was put in no other. */
 private const val GENERAL = "spc_00000000000000000000000002"
+private const val STALE = 412
+private const val UNCONFIRMED = "Could not confirm the change. Refresh the spaces before you try again."
 
 internal enum class Period(val now: String) { DAY("today"), WEEK("this week"), MONTH("this month") }
 
@@ -51,6 +57,12 @@ internal data class SpaceTree(val revision: Long, val used: Boolean, val spaces:
     fun pausedBy(space: Space): Space? = generateSequence(space) { get(it.parent) }.firstOrNull(Space::paused)
 }
 
+/** One thing a space blocks, and the `body` that allows it there. */
+internal data class SpaceBlock(val space: String, val item: String, val body: String, val shell: Boolean = false)
+
+/** The answer to a change or to its preview. `change` is null while nothing changed, and `removed` are the entries that go. */
+internal data class Written(val revision: Long, val change: Long?, val removed: List<String>)
+
 /** The spaces of the open hub, null while nobody uses spaces there. */
 internal val LocalSpaces = compositionLocalOf<SpaceTree?> { null }
 
@@ -62,6 +74,21 @@ private fun JSONObject.space(): Space {
 
 internal fun parseSpaces(text: String): SpaceTree =
     JSONObject(text).run { SpaceTree(getLong("revision"), getBoolean("used"), objects("spaces").map { it.space() }) }
+
+/** What a refusal offers to allow. That is only what a space blocks, not a limit of a task, a pause or a spent budget. */
+internal fun spaceBlock(refusal: JSONObject?): SpaceBlock? {
+    val space = refusal?.optJSONObject("by")?.optJSONObject("space")?.text("id") ?: return null
+    return when (refusal.text("refusal")) {
+        "blocked" -> refusal.text("item")?.let { item ->
+            val part = refusal.opt("part")
+            SpaceBlock(space, item, JSONObject().put("part", part).put("item", item).toString(), shell = part == "tool" && item == "shell")
+        }
+        "blocked_call" -> refusal.optJSONObject("call")?.let {
+            SpaceBlock(space, "${it.text("tool")} ${it.text("scope")}", JSONObject().put("call", it).toString())
+        }
+        else -> null
+    }
+}
 
 private fun cents(usd: Double) = String.format(Locale.US, "$%,.2f", usd)
 private fun dollars(usd: Double) = cents(usd).removeSuffix(".00")
@@ -81,6 +108,14 @@ internal fun pauseText(tree: SpaceTree, space: Space): String? =
 
 internal class SpacesApi(private val client: ServerClient, private val server: Server) {
     suspend fun tree(): SpaceTree = withContext(Dispatchers.Default) { parseSpaces(client.request(server, "GET", PATH)) }
+
+    suspend fun allow(block: SpaceBlock, revision: Long, preview: Boolean = false): Written =
+        write("POST", "${block.space}/allow${if (preview) "?preview=true" else ""}", JSONObject(block.body), revision)
+
+    private suspend fun write(method: String, path: String, body: JSONObject, revision: Long): Written = withContext(Dispatchers.Default) {
+        JSONObject(client.request(server, method, "$PATH/$path", body, ifMatch = revision))
+            .run { Written(getLong("revision"), (opt("change") as? Number)?.toLong(), strings("removed")) }
+    }
 }
 
 /** The spaces of a hub as last read. */
@@ -111,12 +146,39 @@ internal class SpacesModel(private val api: SpacesApi, private val revisions: St
             reading = false
         }
     }
+
+    /** What allowing `block` would change in the spaces as they are now. */
+    suspend fun preview(block: SpaceBlock): Written {
+        read()
+        return api.allow(block, tree!!.revision, preview = true)
+    }
+
+    /** Makes one change and reads the spaces again, also when they changed first. A change whose answer got lost is not sent again. */
+    suspend fun change(write: suspend SpacesApi.() -> Written): Written {
+        val written = try {
+            api.write()
+        } catch (refused: ServerError) {
+            if (refused.status == STALE) read()
+            throw refused
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw IOException(UNCONFIRMED)
+        }
+        read()
+        return written
+    }
 }
 
-/** Follows the spaces of `server` for `content`. */
+/** Follows the spaces of `server` for `content`, and asks when a card there wants one to allow something. */
 @Composable
 internal fun WithSpaces(client: ServerClient, server: Server, content: @Composable (SpacesModel) -> Unit) {
     val spaces = remember(server) { SpacesModel(SpacesApi(client, server), client.spacesRevision(server)) }
+    var asking by remember(server) { mutableStateOf<Pair<Space, SpaceBlock>?>(null) }
     LaunchedEffect(spaces) { spaces.watch() }
-    CompositionLocalProvider(LocalSpaces provides spaces.tree?.takeIf(SpaceTree::used)) { content(spaces) }
+    CompositionLocalProvider(
+        LocalSpaces provides spaces.tree?.takeIf(SpaceTree::used),
+        LocalAllowInSpace provides { space, block -> asking = space to block },
+    ) { content(spaces) }
+    asking?.let { (space, block) -> AllowDialog(spaces, space, block) { asking = null } }
 }

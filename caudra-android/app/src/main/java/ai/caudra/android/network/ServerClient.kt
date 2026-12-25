@@ -253,13 +253,13 @@ class ServerClient internal constructor(private val store: ServerStore, private 
 
     private suspend fun <T> authorized(
         epoch: Generation, server: Server, method: String, path: String, body: JSONObject? = null,
-        expectedOrigin: String? = null, binary: RequestBody? = null, readSeconds: Long? = null, read: (Response) -> T,
+        expectedOrigin: String? = null, binary: RequestBody? = null, readSeconds: Long? = null, ifMatch: Long? = null, read: (Response) -> T,
     ): T = withContext(Dispatchers.IO) {
         val pair = credentials(server)
         val route = pick(epoch, pair, expectedOrigin)
         val payload = binary ?: body?.payload() ?: if (method in listOf("POST", "PUT", "PATCH")) "".toRequestBody() else null
         val request = requestAt(route.origin, path).header("Authorization", "Bearer ${pair.token}")
-            .method(method, payload).build()
+            .apply { if (ifMatch != null) header("If-Match", "\"$ifMatch\"") }.method(method, payload).build()
         val http = readSeconds?.let { route.client.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: route.client
         try {
             http.send(request, read)
@@ -296,16 +296,17 @@ class ServerClient internal constructor(private val store: ServerStore, private 
             response.text()
         }
 
-    /** `readSeconds` is how long the server may stay silent, for a call it answers late. */
+    /** `readSeconds` is how long the server may stay silent, for a call it answers late, and `ifMatch` the revision a change was made from. */
     suspend fun request(
         server: Server, method: String, path: String, body: JSONObject? = null, expectedOrigin: String? = null, readSeconds: Long? = null,
-    ): String = request(generation, server, method, path, body, expectedOrigin, readSeconds)
+        ifMatch: Long? = null,
+    ): String = request(generation, server, method, path, body, expectedOrigin, readSeconds, ifMatch)
 
     private suspend fun request(
         epoch: Generation, server: Server, method: String, path: String, body: JSONObject? = null, expectedOrigin: String? = null,
-        readSeconds: Long? = null,
+        readSeconds: Long? = null, ifMatch: Long? = null,
     ): String {
-        return authorized(epoch, server, method, path, body, expectedOrigin, readSeconds = readSeconds) { response ->
+        return authorized(epoch, server, method, path, body, expectedOrigin, readSeconds = readSeconds, ifMatch = ifMatch) { response ->
             val text = response.text()
             val route = response.request.url.encodedPath
             if (method == "POST" && (route == "/api/acp/ticket" || nodeTicket.matches(route))) {

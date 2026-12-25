@@ -5,6 +5,7 @@ import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import ai.caudra.android.network.SessionStates
 import ai.caudra.android.spaces.parseSpaces
+import ai.caudra.android.spaces.spaceFixtures
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -73,9 +74,8 @@ class HomeTest {
     }
 
     @Test fun aSessionNamesItsSpace() {
-        val fixtures = File("../../caudra-serve/web/client/src/spaces/fixtures")
-        val spaces = parseSpaces(File(fixtures, "spaces.json").readText())
-        val statuses = JSONObject(File(fixtures, "events.json").readText()).getJSONArray("snapshot")
+        val spaces = parseSpaces(File(spaceFixtures, "spaces.json").readText())
+        val statuses = JSONObject(File(spaceFixtures, "events.json").readText()).getJSONArray("snapshot")
         val states = SessionStates().apply { accept("snapshot", statuses.toString()) }
         val row = last.copy(project = "app", machine = "Studio", node = "other")
         val open = states.applyTo(List(statuses.length()) { last.copy(id = statuses.getJSONObject(it).getString("session"), project = "app") })
