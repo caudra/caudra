@@ -27,7 +27,6 @@ use caudra_providers::{
     CacheKey, HistoryItem, Message, ThinkingConfig, TokenUsage, add_cost, expand_message,
 };
 use caudra_storage::{
-    StateDir,
     background::JobOwner,
     decision_log::DecisionEffect,
     id::SessionId,
@@ -53,8 +52,7 @@ use crate::decisions::{
     DecisionFeature, DecisionReceipt, DecisionState, Decisions, NoteDraft, NoteOutcome,
     redacted_excerpt,
 };
-use crate::memory::collections::{Collections, SharedStore};
-use crate::memory::store::MemoryStore;
+use crate::memory::collections::Collections;
 use crate::permissions::PassiveDecisionRevision;
 use crate::prompt::profile::SystemPromptProfile;
 use crate::prompt::{HostContract, PromptId};
@@ -571,8 +569,7 @@ pub struct Subagent {
     report_ready: Option<Arc<AtomicBool>>,
     terminal_report: Option<Arc<AtomicBool>>,
     /// Recalled from on every prompt, with no memory view in its prompt.
-    memory_store: Option<Arc<MemoryStore>>,
-    recall_collections: Vec<SharedStore>,
+    collections: Collections,
     /// The launching context's, so a run held to a number of calls holds
     /// its launched agent to them too.
     call_allowance: CallAllowance,
@@ -987,8 +984,7 @@ impl Subagent {
                 event_tx: self.sub_event_tx.clone(),
                 tools: self.tools.clone(),
                 tools_fixed: false,
-                memory_store: self.memory_store.clone(),
-                recall_collections: self.recall_collections.clone(),
+                collections: self.collections.clone(),
             },
         )
         .with_answers(Arc::clone(&self.answer_rx))
@@ -1293,8 +1289,11 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         "{task_system_prompt_profiles}",
         bindings.task_tool_summary(BUILTIN_TASK_PROFILE_DESCRIPTION),
     );
-    let cwd = vars.apply("{cwd}").into_owned();
-    let instructions = smol::unblock(move || crate::agent::load_instruction_text(&cwd)).await;
+    let (cwd, space) = (vars.apply("{cwd}").into_owned(), ctx.space.clone());
+    let instructions = smol::unblock(move || {
+        crate::agent::load_instruction_text(&cwd, crate::agent::sees_learned_instructions(&space))
+    })
+    .await;
     let mut routed = match spec.model {
         Some(_) => None,
         None => {
@@ -2107,11 +2106,7 @@ fn build(
         .insert(resolved.task_id.clone(), child_trigger);
 
     info!(name = %name, model = %resolved.model.id, "subagent session opened");
-    let memory_store = recall_store(ctx, &tool_filter);
-    let recall_collections = memory_store
-        .as_ref()
-        .map(|_| recall_collections(ctx))
-        .unwrap_or_default();
+    let collections = recall_collections(ctx, &tool_filter);
     let context_publisher = ctx
         .context_publisher
         .as_ref()
@@ -2195,16 +2190,15 @@ fn build(
         usage_rx,
         start: Instant::now(),
         closed: false,
-        memory_store,
-        recall_collections,
+        collections,
         call_allowance: ctx.call_allowance.clone(),
     })
 }
 
-/// The notes a child recalls from: the ones its memory tool would read,
-/// opened only while recall is on and the child may use that tool. Never a
+/// The memory a child recalls from: what its memory tool would read, opened
+/// only while recall is on and the child may use that tool. Never a
 /// learner's.
-fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<MemoryStore>> {
+fn recall_collections(ctx: &ToolContext, tool_filter: &ToolFilter) -> Collections {
     let recalls = !ctx.config.no_memory_recall
         && tool_filter.matches(MEMORY_TOOL_NAME)
         && ctx
@@ -2212,26 +2206,11 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
             .decisions()
             .is_some_and(|decisions| decisions.enabled(&DecisionFeature::MemoryRecall));
     if !recalls {
-        return None;
+        return Collections::default();
     }
-    memory::open_store(&ctx.permissions.project_cwd())
+    memory::collections(ctx, &ctx.permissions.project_cwd())
         .inspect_err(|error| warn!(%error, "subagent memory recall unavailable"))
-        .ok()
-}
-
-/// The shared collections a child pools with its project's notes: those
-/// its parent sees from the same folder, when the run may read them at all.
-fn recall_collections(ctx: &ToolContext) -> Vec<SharedStore> {
-    if ctx.config.no_global_memory {
-        return Vec::new();
-    }
-    let Ok(state) = StateDir::resolve() else {
-        return Vec::new();
-    };
-    Collections::open(&state, &ctx.permissions.project_cwd(), None)
-        .for_decisions()
-        .cloned()
-        .collect()
+        .unwrap_or_default()
 }
 
 fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
@@ -2245,7 +2224,6 @@ fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
 #[cfg(test)]
 mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
-    use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
 
@@ -2257,8 +2235,9 @@ mod tests {
     use caudra_providers::{ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionLabel, DecisionLog};
-    use caudra_storage::memory_collections::Collection;
     use caudra_storage::now_epoch;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, ItemKind};
     use serde_json::json;
 
     use super::*;
@@ -2272,16 +2251,18 @@ mod tests {
         ContextUsage, ContextWindow,
     };
     use crate::decisions::NoteAnchor;
-    use crate::memory::store::collection_dir;
-    use crate::memory::visibility;
+    use crate::memory::collections::LOCAL;
+    use crate::memory::collections::tests::everywhere_in;
+    use crate::memory::relevance::tests::{NoteEngine, note_decisions};
     use crate::permissions::{PermissionManager, PermissionMode, PermissionRequest};
     use crate::prompt::EFFICIENT_TOOLS_LABEL;
+    use crate::spaces::tests::Fixture as Spaces;
     use crate::subagent_history::{DeferredTask, testing};
     use crate::tools::BATCH_TOOL_NAME;
     use crate::tools::DEADLINE_EXCEEDED;
     use crate::tools::native::plan::{NAME as PLAN_TOOL, PlanTool, WRITE_DENIED};
     use crate::tools::registry::Tool;
-    use crate::tools::test_support::NamedMock;
+    use crate::tools::test_support::{NamedMock, stub_ctx, stub_ctx_in};
     use crate::tools::{FILE_GREP_TOOL_NAME, TASK_TOOL_NAME};
     use crate::tools::{ToolEffect, audited_local_tool};
     use crate::{AgentEvent, CancelToken, EventSender, ToolDoneEvent, TurnCompleteEvent};
@@ -2294,6 +2275,7 @@ mod tests {
     use test_case::test_case;
 
     const RUN_ID: u64 = 7;
+    const TEAM: &str = "team";
     const ROUTING_BASE_URL: &str = "http://127.0.0.1:1";
     const ROUTING_TASK: &str = "Rename a variable";
     const ROUTING_BASELINE: &str = "anthropic/claude-sonnet-4-6";
@@ -4778,34 +4760,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_run_without_global_memory_recalls_no_collection() {
-        let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
-        ctx.config.no_global_memory = true;
-
-        assert!(recall_collections(&ctx).is_empty());
+    /// What a child started from `ctx` recalls from while recall is on.
+    fn recalled(ctx: &ToolContext) -> Vec<String> {
+        let log = TempDir::new().unwrap();
+        ctx.permissions.set_decisions(Some(note_decisions(
+            log.path(),
+            |features| features.memory_recall = FeatureMode::Advise,
+            NoteEngine::scoring(&[]),
+        )));
+        recall_collections(ctx, &ToolFilter::All)
+            .names()
+            .map(str::to_owned)
+            .collect()
     }
 
     #[test]
-    fn a_child_recalls_from_the_collections_its_parent_sees() {
-        let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
-        let state = StateDir::resolve().unwrap();
-        let fallback = Collection::fallback();
-        fs::create_dir_all(collection_dir(&state, &fallback)).unwrap();
+    fn a_run_without_global_memory_recalls_no_collection() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.config.no_global_memory = true;
 
-        let recalled: Vec<String> = recall_collections(&ctx)
-            .iter()
-            .map(|shared| shared.collection.scope())
-            .collect();
+        assert_eq!(recalled(&ctx), [LOCAL]);
+    }
 
-        let visible: Vec<String> = visibility::visible(&state, &ctx.permissions.project_cwd())
-            .into_iter()
-            .map(|meta| meta.scope)
-            .collect();
-        assert!(recalled.contains(&fallback.scope()), "{recalled:?}");
-        assert!(
-            recalled.iter().all(|scope| visible.contains(scope)),
-            "{recalled:?} {visible:?}"
-        );
+    #[test]
+    fn child_recall_follows_the_space() {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        everywhere_in(&spaces.state, TEAM, spaces.home);
+        let recalled_in = |space| {
+            let mut ctx = stub_ctx_in(&spaces.cwd, Vec::new());
+            ctx.space = spaces.context(space);
+            recalled(&ctx)
+        };
+
+        assert_eq!(recalled_in(spaces.home), [LOCAL, TEAM]);
+        assert!(recalled_in(spaces.other).is_empty());
+        spaces.share(ItemKind::Memory, TEAM, Some(Access::Read));
+        assert_eq!(recalled_in(spaces.other), [TEAM]);
     }
 }

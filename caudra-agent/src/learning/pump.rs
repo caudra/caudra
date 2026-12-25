@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::LearningTarget;
 use caudra_config::decisions::FeatureMode;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
@@ -21,6 +22,7 @@ pub use caudra_storage::learning::SKIPPED;
 use caudra_storage::learning::{
     FinishedRun, LEARN, LearningEdit, LearningProject, LearningRun, LearningStore, RunCap,
 };
+use caudra_storage::spaces::{Access, GENERAL};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -40,7 +42,7 @@ use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::{MemoryError, MemoryStore, now_ms};
-use crate::memory::visibility::session_resolver;
+use crate::memory::visibility::{local_access, session_resolver};
 use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
 
@@ -139,6 +141,14 @@ pub fn waiting(
     };
     let recent = last.is_some_and(|run| now_ms - run.started_ms < millis(spacing));
     (recent && !forced).then_some(TOO_SOON)
+}
+
+/// Whether the project at `cwd` belongs to `space`, whose learner alone works
+/// on it. Blocks on storage and on git.
+pub(crate) fn owns_project(state: &StateDir, cwd: &Path, space: &SpaceContext) -> bool {
+    space
+        .current()
+        .is_ok_and(|view| local_access(&*session_resolver(state), cwd, &view) == Some(Access::Home))
 }
 
 /// What a runtime gives its learner.
@@ -333,6 +343,12 @@ impl Shared {
                     grace = None;
                     continue;
                 }
+                _ if !self.may_run().await => {
+                    catching_up = false;
+                    grace = None;
+                    placement_delay = placement::POLL;
+                    continue;
+                }
                 Some(Ok(Wake::Dream)) => DreamCue::Asked,
                 Some(Ok(Wake::Placement)) => {
                     let more = self
@@ -357,6 +373,24 @@ impl Shared {
                 .unwrap_or(false);
             grace = catching_up.then_some(Duration::ZERO);
         }
+    }
+
+    /// Whether the session's space runs and still owns the project, which a
+    /// pause or a move may have changed since the last wake.
+    async fn may_run(&self) -> bool {
+        let (state, cwd, space) = (
+            self.deps.state.clone(),
+            self.deps.cwd.clone(),
+            self.host.space.clone(),
+        );
+        smol::unblock(move || space.check_running().is_ok() && owns_project(&state, &cwd, &space))
+            .await
+    }
+
+    /// The history runs read and cite: the project's sessions in the
+    /// learner's space.
+    fn history_scope(&self) -> HistoryScope {
+        HistoryScope::Project(self.project.scope.clone()).within(self.host.space.held().space())
     }
 
     /// Runs the learner when it is due, and says how soon a dream may follow.
@@ -404,7 +438,7 @@ impl Shared {
             debug!(%project, reason, "continual learning waits");
             return Ok(false);
         }
-        let scope = HistoryScope::Project(self.project.scope.clone());
+        let scope = self.history_scope();
         let history = HistoryStore::new(self.deps.state.clone());
         if let Err(error) = history.catch_up(scope.clone()).await {
             warn!(%project, %error, "history index could not catch up before learning");
@@ -564,11 +598,18 @@ impl Shared {
             Some(memory) => {
                 let memory = Arc::clone(memory);
                 let shared = self.deps.targets.contains(&LearningTarget::Global);
-                let (state, cwd) = (self.deps.state.clone(), self.deps.cwd.clone());
+                let (state, cwd, space) = (
+                    self.deps.state.clone(),
+                    self.deps.cwd.clone(),
+                    self.host.space.clone(),
+                );
                 smol::unblock(move || {
                     let view = memory.view().map(|view| view.render()).ok();
-                    let collections = shared
-                        .then(|| Collections::open(&state, &cwd, Some(memory)).placement(true));
+                    let collections = shared.then(|| {
+                        Collections::open(&state, &cwd, Some(memory), &space)
+                            .own()
+                            .placement(true)
+                    });
                     (view, collections)
                 })
                 .await
@@ -714,15 +755,16 @@ impl Shared {
         let evidence = self.evidence(report.cited(), scope).await?;
         let (notes, shared) = {
             let memory = memory.clone();
-            let (targets, state, cwd) = (
+            let (targets, state, cwd, space) = (
                 self.deps.targets.clone(),
                 self.deps.state.clone(),
                 self.deps.cwd.clone(),
+                self.host.space.clone(),
             );
             smol::unblock(move || {
                 Ok::<_, LearnError>((
                     memory.as_deref().map(apply::note_names).transpose()?,
-                    shared_ground(&targets, memory, &state, &cwd)?,
+                    shared_ground(&targets, memory, &state, &cwd, &space)?,
                 ))
             })
             .await?
@@ -884,10 +926,13 @@ impl Shared {
 
     /// The instruction files of the enabled targets, as they are now. The
     /// local file is ignored by version control before it is first written.
+    /// Only General's learner writes the user's own file, which every space
+    /// reads.
     async fn files(&self) -> Vec<InstructionFile> {
         let targets: Vec<LearningTarget> = self.deps.targets.clone();
         let root = self.root.clone();
-        let config_dir = self.deps.config_dir.clone();
+        let general = self.host.space.held().space() == GENERAL;
+        let config_dir = self.deps.config_dir.clone().filter(|_| general);
         smol::unblock(move || {
             targets
                 .into_iter()
@@ -1000,19 +1045,21 @@ struct Recorded {
     evidence: Evidence,
 }
 
-/// The shared collections a run at `cwd` writes notes to: those the project
-/// sees whose folder is there, when the global and memory targets are both
-/// on.
+/// The shared collections a run at `cwd` writes notes to: those of `space`
+/// the project sees whose folder is there, when the global and memory
+/// targets are both on.
 fn shared_ground(
     targets: &[LearningTarget],
     memory: Option<Arc<MemoryStore>>,
     state: &StateDir,
     cwd: &Path,
+    space: &SpaceContext,
 ) -> Result<Option<SharedGround>, MemoryError> {
     if !targets.contains(&LearningTarget::Global) || memory.is_none() {
         return Ok(None);
     }
-    let stores: Vec<SharedStore> = Collections::open(state, cwd, memory)
+    let stores: Vec<SharedStore> = Collections::open(state, cwd, memory, space)
+        .own()
         .shared()
         .filter(|shared| shared.store.available())
         .cloned()
@@ -1026,6 +1073,7 @@ fn shared_ground(
         stores,
         names,
         project: session_resolver(state).project_for(cwd),
+        space: space.held().space(),
     }))
 }
 
@@ -1091,23 +1139,33 @@ mod tests {
     use async_trait::async_trait;
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_storage::history_search::HistoryStream;
-    use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::id::{ItemId, SessionId, SpaceId};
     use caudra_storage::learning::DREAM;
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use caudra_storage::project_identity::{ProjectId, Target};
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{Access, ItemKind};
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::task_runner::ModelResolver;
+    use crate::cancel::CancelMap;
     use crate::decisions::learning_salience::tests::enforced;
     use crate::learning::apply::CollectionItem;
     use crate::learning::digest::Signal;
+    use crate::memory::collections::tests::everywhere_in;
     use crate::projects::write_marker;
+    use crate::spaces::tests::Fixture;
+    use crate::tools::test_support::stub_ctx_in;
+    use crate::{AgentMode, Envelope, EventSender};
 
     const NOW_MS: i64 = 1_767_225_600_000;
     const DOCUMENT_PROJECT: &str = "learned-project";
     const OWNER: &str = "this-process";
     const ITEMS: usize = 2 * MAX_MISSES;
     const SHORT_SCREEN: Duration = Duration::from_millis(20);
+    const ACTOR: &str = "test";
     const STATE_FOLDER: &str = "state";
     const NEW_COLLECTION: &str = "team-notes";
 
@@ -1251,6 +1309,83 @@ mod tests {
         min_user_messages(empty_memory, runs_today)
     }
 
+    /// The learner a session of `space` starts in the fixture's folder.
+    fn learner(fixture: &Fixture, space: SpaceId) -> Shared {
+        let mut ctx = stub_ctx_in(&fixture.cwd, Vec::new());
+        ctx.space = fixture.context(space);
+        let model: ModelResolver = Arc::new({
+            let (provider, model) = (Arc::clone(&ctx.provider), Arc::clone(&ctx.model));
+            move || (Arc::clone(&provider), Arc::clone(&model))
+        });
+        Shared::new(LearnerDeps {
+            state: fixture.state.clone(),
+            cwd: fixture.cwd.clone(),
+            config_dir: Some(fixture.cwd.clone()),
+            host: TaskHostContext::from_tool_context(
+                &ctx,
+                model,
+                Arc::new(|| AgentMode::Build),
+                Arc::new(CancelMap::new()),
+            ),
+            memory: None,
+            targets: vec![LearningTarget::Global],
+            spend: SpendFiler {
+                events: EventSender::new(flume::unbounded::<Envelope>().0, 0),
+                ledger: None,
+            },
+        })
+    }
+
+    /// Asks `learner` for a run, and says how many it has on record.
+    fn runs_after_asking(learner: &Arc<Shared>) -> usize {
+        let (wake, woken) = flume::unbounded();
+        wake.send(Wake::Now).unwrap();
+        drop(wake);
+        smol::block_on(Arc::clone(learner).run(woken));
+        let store = LearningStore::open(&learner.deps.state).unwrap();
+        store.runs(&learner.project.label, ITEMS).unwrap().len()
+    }
+
+    #[test]
+    fn paused_space_records_no_run() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let learner = Arc::new(learner(&fixture, fixture.home));
+        let pause = |paused| {
+            let database = SessionDatabase::open_state(&fixture.state).unwrap();
+            let edited = database
+                .spaces()
+                .update(fixture.home, None, ACTOR, |space| space.paused = paused);
+            edited.unwrap();
+        };
+
+        pause(true);
+        assert_eq!(runs_after_asking(&learner), 0);
+        pause(false);
+        assert_eq!(runs_after_asking(&learner), 1);
+    }
+
+    #[test]
+    fn moved_project_records_no_run() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let learner = Arc::new(learner(&fixture, fixture.home));
+        let project = fixture.project.to_string();
+        let database = SessionDatabase::open_state(&fixture.state).unwrap();
+        let moved = database
+            .spaces()
+            .set_home(ItemKind::Project, &project, fixture.other, ACTOR);
+        moved.unwrap();
+
+        assert_eq!(runs_after_asking(&learner), 0);
+    }
+
+    #[test]
+    fn only_general_writes_the_global_block() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let written = |space| smol::block_on(learner(&fixture, space).files()).len();
+
+        assert_eq!([GENERAL, fixture.home].map(written), [1, 0]);
+    }
+
     /// Where a test run's project notes live.
     enum Notes {
         Off,
@@ -1271,7 +1406,8 @@ mod tests {
             Notes::Local => Some(MemoryStore::for_cwd(&state, root.path()).unwrap()),
         };
 
-        let ground = shared_ground(targets, memory, &state, root.path()).unwrap()?;
+        let space = SpaceContext::detached();
+        let ground = shared_ground(targets, memory, &state, root.path(), &space).unwrap()?;
 
         assert!(ground.project.is_none());
         Some(
@@ -1281,6 +1417,22 @@ mod tests {
                 .map(|shared| shared.collection.to_string())
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_learner_writes_to_no_collection_its_space_borrows() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        everywhere_in(&fixture.state, NEW_COLLECTION, fixture.home);
+        fixture.share(ItemKind::Memory, NEW_COLLECTION, Some(Access::Use));
+        let written = |space| {
+            let targets = [LearningTarget::Memory, LearningTarget::Global];
+            let memory = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).ok();
+            let space = fixture.context(space);
+            let ground = shared_ground(&targets, memory, &fixture.state, &fixture.cwd, &space);
+            ground.unwrap().unwrap().stores.len()
+        };
+
+        assert_eq!([fixture.home, fixture.other].map(written), [1, 0]);
     }
 
     #[test]
@@ -1305,6 +1457,7 @@ mod tests {
             Some(memory),
             &state,
             root.path(),
+            &SpaceContext::detached(),
         )
         .unwrap()
         .unwrap();

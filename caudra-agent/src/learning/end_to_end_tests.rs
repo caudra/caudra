@@ -17,7 +17,7 @@ use caudra_providers::{
     Role, StopReason, StreamResponse, TokenUsage,
 };
 use caudra_storage::StateDir;
-use caudra_storage::history_search::{HistoryQuery, HistoryScope, TimelineItem};
+use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope, TimelineItem};
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::learning::{DREAM, FinishedRun, LEARN, LearningRun, LearningStore, Proposal};
 use caudra_storage::memory_journal::EntryOrigin;
@@ -55,6 +55,7 @@ use crate::memory::compactor::Ledger;
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::permissions::{PermissionManager, PermissionMode};
 use crate::session::control::LearnerControl;
+use crate::spaces::tests::space;
 use crate::tools::native::skill::{SKILL_FILE, project_skill_dir};
 use crate::tools::test_support::stub_ctx_with_permissions;
 use crate::tools::{MEMORY_TOOL_NAME, native};
@@ -1348,6 +1349,65 @@ fn a_dream_that_looks_nothing_up_is_sent_back_once() {
         })
         .count();
     assert_eq!(nudges, 1);
+}
+
+const RETIRED: &str = "alder.md";
+const KEPT: &str = "birch.md";
+const ELSEWHERE: &str = "Elsewhere";
+const ACTOR: &str = "test";
+
+/// A learner that keeps a note for each cited session, then a dream that retires a note for each.
+fn both_sessions_script(evidence: &[String]) -> Script {
+    let mut responses = Vec::from(reported(json!({
+        "memory": [
+            {"name": NOTE, "content": NOTE_BODY, "evidence": &evidence[..1]},
+            {"name": NEW_NOTE, "content": NEW_BODY, "evidence": &evidence[1..]},
+        ],
+        "summary": SUMMARY,
+    })));
+    responses.extend(reported(json!({
+        "ops": [
+            {"op": "retire", "name": RETIRED, "evidence": &evidence[..1]},
+            {"op": "retire", "name": KEPT, "evidence": &evidence[1..]},
+        ],
+        "summary": CHECKED,
+    })));
+    Script {
+        responses,
+        ..Script::default()
+    }
+}
+
+/// A session of the project that belongs to another space is neither shown to the learner nor
+/// evidence for what it or a dream reports.
+#[test]
+fn learning_reads_only_its_own_sessions() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "learning_reads_only_its_own_sessions",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(both_sessions_script, None);
+    fixture.plant_gone_notes();
+    let foreign: HistoryRef = fixture.cited[1].parse().unwrap();
+    let moved = SessionDatabase::open_state(&fixture.state)
+        .unwrap()
+        .spaces()
+        .move_sessions(&[foreign.session], space(&fixture.state, ELSEWHERE), ACTOR);
+    assert_eq!(moved.unwrap(), 1);
+
+    fixture.finish(RUNS_WITH_A_DREAM);
+
+    let requests = serde_json::to_string(&*fixture.requests.lock().unwrap()).unwrap();
+    let [own_text, foreign_text] = [0, SEEDED_MESSAGES / 2].map(|index| seeded_text(QUERY, index));
+    assert!(requests.contains(&own_text));
+    assert!(!requests.contains(&foreign_text));
+    assert!(fixture.body(NOTE).is_some());
+    assert_eq!(fixture.body(NEW_NOTE), None);
+    assert_eq!(fixture.body(RETIRED), None);
+    assert!(fixture.body(KEPT).is_some());
 }
 
 const PROBLEM_NOTE: &str = "flaky-upload.md";

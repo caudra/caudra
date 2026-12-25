@@ -17,16 +17,18 @@ use std::sync::OnceLock;
 use std::{fmt, io};
 
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::id::SpaceId;
 use crate::memory_groups::RunLedger;
-use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError};
+use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, purge_scope};
 use crate::project_identity::Target;
 use crate::project_registry::ProjectRegistryError;
 use crate::sessions::{SessionError, from_i64, from_i64_usize};
+use crate::spaces::{self, GENERAL, ItemKind, SpaceError};
 
 pub const GLOBAL_DIR: &str = "global";
 /// The collection a project sees when no rule maps it to another.
@@ -58,6 +60,8 @@ const CREATE_OPERATION: &str = "memory collection create";
 const UPDATE_OPERATION: &str = "memory collection update";
 const DELETE_OPERATION: &str = "memory collection delete";
 const USE_OPERATION: &str = "memory collection use";
+/// Who the history of a space names when a collection was made or deleted.
+const SPACE_ACTOR: &str = "memory";
 const META_COLUMNS: &str = "scope, kind, description, belongs, excludes, sensitive, everywhere, \
      targets, created_by, origin_node, created_ms, updated_ms, operator_edited_ms, revision, \
      used_here";
@@ -249,6 +253,8 @@ pub enum CollectionStoreError {
     Project(#[from] ProjectRegistryError),
     #[error(transparent)]
     Journal(#[from] MemoryJournalError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error("memory collection storage operation failed: {0}")]
     Session(#[from] SessionError),
     #[error("memory collection database operation failed: {0}")]
@@ -500,12 +506,13 @@ impl CollectionStore<'_> {
         Ok(added)
     }
 
+    /// Creates `collection` in `space`, which it belongs to from then on.
     pub fn create(
         &self,
         collection: &Collection,
         draft: &CollectionDraft,
         created_by: CreatedBy,
-        origin_node: Option<&str>,
+        space: SpaceId,
     ) -> Result<CollectionMeta, CollectionStoreError> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
         let created = insert_created(
@@ -513,7 +520,8 @@ impl CollectionStore<'_> {
             collection,
             draft,
             created_by,
-            origin_node,
+            space,
+            None,
             now_ms(),
         )?;
         transaction.commit()?;
@@ -559,6 +567,7 @@ impl CollectionStore<'_> {
             collection,
             &draft,
             created_by,
+            GENERAL,
             Some(node),
             now_ms(),
         )?;
@@ -573,16 +582,25 @@ impl CollectionStore<'_> {
         Ok(from_i64(epoch, REVISION_FIELD)?)
     }
 
-    /// Creates `collection` on this node and queues the ask that a hub
-    /// create it too, which the first hub to sync takes on.
+    /// Creates `collection` on this node in `space` and queues the ask that a
+    /// hub create it too, which the first hub to sync takes on.
     pub fn request(
         &self,
         collection: &Collection,
         draft: &CollectionDraft,
         created_by: CreatedBy,
+        space: SpaceId,
     ) -> Result<CollectionMeta, CollectionStoreError> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
-        let created = insert_created(&transaction, collection, draft, created_by, None, now_ms())?;
+        let created = insert_created(
+            &transaction,
+            collection,
+            draft,
+            created_by,
+            space,
+            None,
+            now_ms(),
+        )?;
         queue_request(&transaction, collection, created.created_ms)?;
         transaction.commit()?;
         Ok(created)
@@ -595,6 +613,7 @@ impl CollectionStore<'_> {
         collection: &Collection,
         draft: &CollectionDraft,
         created_by: CreatedBy,
+        space: SpaceId,
         request: bool,
         run: &RunLedger<'_>,
     ) -> Result<Option<CollectionMeta>, CollectionStoreError> {
@@ -607,6 +626,7 @@ impl CollectionStore<'_> {
             collection,
             draft,
             created_by,
+            space,
             None,
             run.now_ms,
         )?;
@@ -757,7 +777,8 @@ impl CollectionStore<'_> {
             }
             result => result.map_err(MemoryJournalError::Io)?,
         }
-        crate::memory_journal::purge_scope(&tx, &scope)?;
+        purge_scope(&tx, &scope)?;
+        spaces::forget(&tx, ItemKind::Memory, collection.as_str(), SPACE_ACTOR)?;
         for table in [
             "memory_sync_heads",
             "memory_sync_notes",
@@ -895,21 +916,24 @@ pub(crate) fn insert_shared(
 }
 
 /// Adds the row of shared `collection` as `draft` describes it, refused
-/// when the name is taken or [`MAX_SHARED_COLLECTIONS`] exist.
+/// when the name is taken or [`MAX_SHARED_COLLECTIONS`] exist. A retired
+/// collection of the name comes back with its history and its shares, unless
+/// it belonged to another space than `space`.
 fn insert_created(
-    connection: &Connection,
+    transaction: &Transaction<'_>,
     collection: &Collection,
     draft: &CollectionDraft,
     created_by: CreatedBy,
+    space: SpaceId,
     origin_node: Option<&str>,
     created_ms: i64,
 ) -> Result<CollectionMeta, CollectionStoreError> {
     check(CollectionKind::Shared, draft)?;
     let scope = collection.scope();
-    if read_row(connection, &scope)?.is_some() {
+    if read_row(transaction, &scope)?.is_some() {
         return Err(CollectionStoreError::NameTaken(collection.to_string()));
     }
-    let shared = connection.query_row_and_then(
+    let shared = transaction.query_row_and_then(
         "SELECT count(*) FROM memory_collections WHERE kind = 'shared'",
         [],
         |row| from_i64_usize(row.get(0)?, COUNT_FIELD),
@@ -917,7 +941,13 @@ fn insert_created(
     if shared >= MAX_SHARED_COLLECTIONS {
         return Err(CollectionStoreError::CapReached);
     }
-    connection.query_row_and_then(
+    let name = collection.as_str();
+    if spaces::home(transaction, ItemKind::Memory, name)? != space {
+        purge_scope(transaction, &scope)?;
+        spaces::forget(transaction, ItemKind::Memory, name, SPACE_ACTOR)?;
+        spaces::place(transaction, ItemKind::Memory, name, space, SPACE_ACTOR)?;
+    }
+    transaction.query_row_and_then(
         &format!(
             "INSERT INTO memory_collections (scope, kind, description, belongs, excludes, \
              sensitive, everywhere, targets, created_by, origin_node, created_ms, updated_ms) \
@@ -1209,8 +1239,11 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::memory_journal::{EntryOrigin, JournalChange, Provenance};
     use crate::project_identity::ProjectId;
     use crate::sessions::COLLECTION_GENERATIONS_DOWNGRADE;
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{ALL_SPACES, Access, NewSpace, SpaceTree};
 
     const PROJECT_SCOPE: &str = "projects/abc";
     const WORK: &str = "work";
@@ -1218,6 +1251,9 @@ mod tests {
     const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
     const DESCRIPTION: &str = "Release habits of the team";
     const SUBPATH: &str = "services/billing/";
+    const NOTE: &str = "guide.md";
+    const OWNER: &str = "Owner";
+    const OTHER: &str = "Other";
     const ADDED_ONCE: &str = "ensuring a row must add it once and leave it after";
     const STALE_REFUSED: &str = "a change naming an old revision must be refused";
     const ROUND_TRIP: &str = "targets must read back exactly as they were stored";
@@ -1290,8 +1326,70 @@ mod tests {
     fn create(journal: &MemoryJournal, name: &str, draft: &CollectionDraft) -> CollectionMeta {
         journal
             .collections()
-            .create(&collection(name), draft, CreatedBy::Operator, None)
+            .create(&collection(name), draft, CreatedBy::Operator, GENERAL)
             .unwrap()
+    }
+
+    fn write_note(journal: &MemoryJournal, scope: &str) {
+        let note = JournalChange::Note {
+            name: NOTE.to_owned(),
+            body: DESCRIPTION.to_owned(),
+            created_ms: 1,
+            provenance: Provenance::default(),
+        };
+        journal
+            .append(scope, note, &EntryOrigin::External, || Ok(()))
+            .unwrap();
+    }
+
+    fn space(journal: &MemoryJournal, name: &str) -> SpaceId {
+        let space = NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        journal.spaces().create(space, SPACE_ACTOR).unwrap().id
+    }
+
+    fn create_in(journal: &MemoryJournal, space: SpaceId) -> CollectionMeta {
+        let draft = CollectionDraft::default();
+        journal
+            .collections()
+            .create(&collection(WORK), &draft, CreatedBy::Dreamer, space)
+            .unwrap()
+    }
+
+    /// Makes [`WORK`] in `owner`, shares it with General, writes and deletes
+    /// a note of it, and retires it.
+    fn retire_from(journal: &MemoryJournal, owner: SpaceId) -> CollectionMeta {
+        let row = create_in(journal, owner);
+        journal
+            .spaces()
+            .share(
+                ItemKind::Memory,
+                WORK,
+                GENERAL,
+                Some(Access::Read),
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        write_note(journal, &row.scope);
+        let delete = JournalChange::Delete {
+            name: NOTE.to_owned(),
+            created_ms: 2,
+        };
+        journal
+            .append(&row.scope, delete, &EntryOrigin::External, || Ok(()))
+            .unwrap();
+        journal
+            .collections()
+            .retire(&row.scope, row.revision)
+            .unwrap()
+    }
+
+    fn accesses(tree: &SpaceTree, spaces: [SpaceId; 3]) -> [Option<Access>; 3] {
+        spaces.map(|space| tree.access(space, ItemKind::Memory, WORK))
     }
 
     fn sensitive() -> CollectionDraft {
@@ -1397,7 +1495,7 @@ mod tests {
             &collection(WORK),
             &CollectionDraft::default(),
             CreatedBy::Agent,
-            None,
+            GENERAL,
         );
 
         assert!(matches!(created, Err(CollectionStoreError::NameTaken(name)) if name == WORK));
@@ -1414,7 +1512,7 @@ mod tests {
             &collection(WORK),
             &CollectionDraft::default(),
             CreatedBy::Operator,
-            None,
+            GENERAL,
         );
 
         assert!(matches!(created, Err(CollectionStoreError::CapReached)));
@@ -1559,7 +1657,7 @@ mod tests {
         let created =
             journal
                 .collections()
-                .create(&collection(WORK), &draft, CreatedBy::Operator, None);
+                .create(&collection(WORK), &draft, CreatedBy::Operator, GENERAL);
 
         assert_eq!(created.unwrap_err().to_string(), expected.to_string());
         assert!(journal.collections().list().unwrap().is_empty());
@@ -1682,21 +1780,11 @@ mod tests {
     #[test_case(false; "new_delete")]
     #[test_case(true; "previous_destructive_claim")]
     fn empty_only_delete_refuses_live_journal_notes_even_without_files(claimed: bool) {
-        use crate::memory_journal::{EntryOrigin, JournalChange, Provenance};
-
         let (_root, journal) = fixture();
         let row = create(&journal, WORK, &sensitive());
         let key = collection(WORK);
         let store = journal.collections();
-        let note = JournalChange::Note {
-            name: "guide.md".into(),
-            body: DESCRIPTION.into(),
-            created_ms: 1,
-            provenance: Provenance::default(),
-        };
-        journal
-            .append(&row.scope, note, &EntryOrigin::External, || Ok(()))
-            .unwrap();
+        write_note(&journal, &row.scope);
         journal.add_sync_member(WORK, NODE).unwrap();
         if claimed {
             assert!(
@@ -1711,8 +1799,57 @@ mod tests {
             panic!("a live note must prevent cleanup")
         });
         assert!(matches!(result, Err(CollectionStoreError::HoldsNotes(_))));
-        assert!(journal.live(&row.scope, "guide.md").unwrap().is_some());
+        assert!(journal.live(&row.scope, NOTE).unwrap().is_some());
         assert_eq!(journal.sync_members(WORK).unwrap().is_empty(), claimed);
+    }
+
+    #[test]
+    fn reuse_by_another_space_starts_empty() {
+        let (_root, journal) = fixture();
+        let [owner, other] = [OWNER, OTHER].map(|name| space(&journal, name));
+        let retired = retire_from(&journal, owner);
+
+        create_in(&journal, other);
+
+        assert_eq!(journal.len(&retired.scope).unwrap(), 0);
+        let tree = journal.spaces().tree().unwrap();
+        assert_eq!(
+            accesses(&tree, [other, owner, GENERAL]),
+            [Some(Access::Home), None, None]
+        );
+    }
+
+    #[test]
+    fn reuse_by_the_same_space_keeps_the_journal() {
+        let (_root, journal) = fixture();
+        let owner = space(&journal, OWNER);
+        let retired = retire_from(&journal, owner);
+        let entries = journal.len(&retired.scope).unwrap();
+
+        create_in(&journal, owner);
+
+        assert!(entries > 0);
+        assert_eq!(journal.len(&retired.scope).unwrap(), entries);
+        let tree = journal.spaces().tree().unwrap();
+        assert_eq!(
+            accesses(&tree, [owner, GENERAL, ALL_SPACES]),
+            [Some(Access::Home), Some(Access::Read), None]
+        );
+    }
+
+    #[test]
+    fn delete_forgets_the_home() {
+        let (_root, journal) = fixture();
+        let owner = space(&journal, OWNER);
+        let row = create_in(&journal, owner);
+
+        journal
+            .collections()
+            .delete_shared(&collection(WORK), row.revision, true, || Ok(()))
+            .unwrap();
+
+        let tree = journal.spaces().tree().unwrap();
+        assert_eq!(tree.items().count(), 0);
     }
 
     #[test]

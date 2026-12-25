@@ -1,15 +1,21 @@
 //! The same working-directory context is used by the operator's selector and
 //! the worker. A project ID alone cannot distinguish targeted subdirectories.
 
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::learning::LearningStore;
-use caudra_storage::memory_collections::{Collection, CollectionMeta, LOCAL_COLLECTION};
+use caudra_storage::memory_collections::{
+    Collection, CollectionMeta, CollectionStoreError, LOCAL_COLLECTION,
+};
 use caudra_storage::memory_journal::MemoryJournal;
+use caudra_storage::project_identity::ProjectResolver;
+use caudra_storage::spaces::{GENERAL, ItemKind, SpaceTree};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::Place;
+use crate::memory::collections::Collections;
 use crate::memory::store::{MemoryError, MemoryStore};
 use crate::memory::visibility;
 
@@ -40,15 +46,41 @@ impl Row {
 pub type Catalog = BTreeMap<String, Row>;
 
 /// A repository-wide learning feed cannot grant access to placement bodies:
-/// another linked checkout or subpath may have a different audience.
+/// another linked checkout or subpath may have a different audience. Which
+/// space the project is in by now does not matter to its owner.
 pub fn may_inspect(state: &StateDir, cwd: &Path, learning: &LearningStore, run: i64) -> bool {
     match learning.placement_context(run) {
         Ok(None) => true,
         Ok(Some((project, scopes))) if cwd == Path::new(&project) && !scopes.is_empty() => {
-            catalog(state, cwd).is_ok_and(|rows| scopes.iter().all(|s| rows.contains_key(s)))
+            let local = MemoryStore::for_cwd(state, cwd).ok();
+            let seen = Collections::open(state, cwd, local, &SpaceContext::detached());
+            scopes
+                .iter()
+                .all(|scope| seen.stores().any(|store| store.scope() == scope))
         }
         _ => false,
     }
+}
+
+/// Those of the shared `rows` a review at `cwd` covers: the ones the folder
+/// sees that belong to its project's space, as only that space's dreamer
+/// moves its notes. The selector and the worker both read this.
+pub fn reviewed(
+    tree: &SpaceTree,
+    resolver: &dyn ProjectResolver,
+    cwd: &Path,
+    rows: Vec<CollectionMeta>,
+) -> Vec<CollectionMeta> {
+    let space = resolver.project_for(cwd).map_or(GENERAL, |at| {
+        tree.home(ItemKind::Project, &at.project.to_string())
+    });
+    let every_space = SpaceContext::detached().held();
+    let mut rows = visibility::select(resolver, cwd, &every_space, rows, &HashMap::new());
+    rows.retain(|meta| {
+        Collection::from_scope(&meta.scope)
+            .is_some_and(|collection| tree.home(ItemKind::Memory, collection.as_str()) == space)
+    });
+    rows
 }
 
 pub fn catalog(state: &StateDir, cwd: &Path) -> Result<Catalog, MemoryError> {
@@ -65,7 +97,12 @@ pub fn catalog(state: &StateDir, cwd: &Path) -> Result<Catalog, MemoryError> {
             },
         );
     }
-    for meta in visibility::shared_rows(state, cwd)? {
+    let (rows, _) = visibility::shared_rows(state)?;
+    let tree = journal
+        .spaces()
+        .tree()
+        .map_err(CollectionStoreError::from)?;
+    for meta in reviewed(&tree, &*visibility::session_resolver(state), cwd, rows) {
         let Some(collection) = Collection::from_scope(&meta.scope) else {
             continue;
         };

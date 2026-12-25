@@ -12,8 +12,7 @@ use super::run::{host_contract_notice, mode_switch_notice_with_tools, relocation
 use super::{History, LoadedInstructions, favorites, space_notice, standing_notice};
 use crate::mcp::McpSession;
 use crate::mcp::code::catalog;
-use crate::memory::collections::SharedStore;
-use crate::memory::store::MemoryStore;
+use crate::memory::collections::Collections;
 use crate::prompt::{self, HostContract};
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
@@ -40,8 +39,7 @@ pub struct RefreshedContext {
     pub tool_filter: ToolFilter,
     pub loaded_instructions: LoadedInstructions,
     pub task_environment: Vars,
-    pub memory_store: Option<Arc<MemoryStore>>,
-    pub recall_collections: Vec<SharedStore>,
+    pub collections: Collections,
 }
 
 pub trait ContextRefresh: Send + Sync {

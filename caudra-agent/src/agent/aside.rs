@@ -19,6 +19,7 @@ use crate::background::JobView;
 use crate::cancel::CancelTrigger;
 use crate::commits::CommitRef;
 use crate::context::RequestPrefix;
+use crate::memory::collections::Collections;
 use crate::mentions::Mention;
 use crate::prompt::HostContract;
 use crate::tools::profile_policy::PLAN_TOOL_NAME;
@@ -212,8 +213,7 @@ pub(crate) async fn run_read_only(
             event_tx: ctx.event_tx.rebind(agent_tx),
             tools: prefix.tools.clone(),
             tools_fixed: true,
-            memory_store: None,
-            recall_collections: Vec::new(),
+            collections: Collections::default(),
         },
     )
     .with_mcp(ctx.mcp.clone())

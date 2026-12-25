@@ -12,6 +12,7 @@ use caudra_agent::learning::dream::placement::catalog as placement_catalog;
 use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
 use caudra_agent::memory::visibility;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::tokens::estimate_tokens;
 use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
@@ -23,6 +24,7 @@ use caudra_storage::memory_placement::UNATTENDED_POLICY;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectEdit, ProjectKind};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
 use http::{Method, StatusCode};
@@ -993,7 +995,7 @@ fn a_collection_past_the_cap_is_refused() {
             &collection(&format!("{FULL}{made}")),
             &CollectionDraft::default(),
             CreatedBy::Operator,
-            None,
+            GENERAL,
         ) {
             Ok(_) => {}
             Err(CollectionStoreError::CapReached) => break,
@@ -1019,7 +1021,7 @@ fn the_operator_clears_what_an_agent_marked_sensitive() {
                 ..CollectionDraft::default()
             },
             CreatedBy::Agent,
-            None,
+            GENERAL,
         )
         .unwrap();
 
@@ -1304,7 +1306,8 @@ fn the_hub_itself_holds_a_collection_as_self_until_it_stops_using_it() {
     let again = rig.assign(TEAM, SELF_NODE, false);
     let held_hidden = assigned_to(&rig, TEAM, SELF_NODE);
     let listed_hidden = listed_json(&rig, ID_FIELD, TEAM)[USED_HERE_FIELD].clone();
-    let seen = visibility::visible(&rig.hub_state(), Path::new(SESSION_CWD));
+    let every_space = SpaceContext::detached().held();
+    let seen = visibility::visible(&rig.hub_state(), Path::new(SESSION_CWD), &every_space);
     let added = rig.assign(TEAM, SELF_NODE, true);
 
     assert_eq!(

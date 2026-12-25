@@ -32,6 +32,7 @@ use crate::context::{
     ContextSnapshot, ContextStore, MainPrefix, RequestPrefix,
 };
 use crate::efficiency::judge::{Judge, JudgeDeps};
+use crate::learning::pump::owns_project;
 use crate::learning::runner::SpendFiler;
 use crate::learning::{Learner, LearnerDeps, LearnerHandle};
 use crate::mcp::{McpSession, McpSnapshot};
@@ -327,8 +328,9 @@ impl SessionSidecars {
         self.restart_judge(assembler);
     }
 
-    /// One pump per memory, the project's and each visible collection's: a
-    /// memory that stayed keeps its pump, and one that changed replaces it.
+    /// One pump per memory of the session's space, the project's and each
+    /// visible collection's: a memory that stayed keeps its pump, and one
+    /// that changed replaces it. Another space summarizes what it shares.
     pub fn on_memory_changed(&mut self, assembler: &TurnAssembler) {
         let base = assembler.base();
         if !base.config.summarize_memory {
@@ -336,8 +338,8 @@ impl SessionSidecars {
             return;
         }
         let mut kept = mem::take(&mut self.memory_pumps);
-        self.memory_pumps = assembler
-            .memory_collections()
+        let own = assembler.memory_collections().clone().own();
+        self.memory_pumps = own
             .stores()
             .map(|store| {
                 match kept
@@ -460,6 +462,17 @@ impl SessionSidecars {
         if !base.config.continual_learning || base.session_id.is_none() {
             return;
         }
+        let at_home = {
+            let (state, cwd, space) = (
+                state.clone(),
+                PathBuf::from(assembler.cwd()),
+                base.space.clone(),
+            );
+            smol::unblock(move || owns_project(&state, &cwd, &space)).await
+        };
+        if !at_home {
+            return;
+        }
         let host = task_host(assembler, None, Arc::clone(&self.tasks)).await;
         let learner = Learner::start(LearnerDeps {
             state: state.clone(),
@@ -539,7 +552,7 @@ pub async fn task_host(
         ToolFilter::ceiling_from_config(&base.config, assembler.excluded_tools()),
     );
     let loaded_instructions =
-        agent::load_instructions(&params.task_environment.apply(CWD_VAR)).loaded;
+        agent::load_instructions(&params.task_environment.apply(CWD_VAR), true).loaded;
     TaskHostContext::from_agent_params(
         &params,
         HostExtras {
@@ -787,8 +800,14 @@ impl ToolsPreviewSource {
 #[cfg(test)]
 mod tests {
     use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 
     use super::*;
+    use crate::Envelope;
+    use crate::session::turn::tests::assembler;
+    use crate::spaces::tests::Fixture;
     use crate::tools::NullProvider;
 
     const MODEL_SPEC: &str = "anthropic/claude-test";
@@ -801,6 +820,61 @@ mod tests {
             provider: Arc::new(NullProvider),
             home: None,
         }
+    }
+
+    fn sidecars(assembler: &TurnAssembler) -> SessionSidecars {
+        let model = slot_resolver(assembler.model_slot());
+        let deps = SidecarDeps {
+            events: flume::unbounded::<Envelope>().0.into(),
+            chat: Arc::clone(&model),
+            tasks: model,
+            prefix: PrefixPublisher::new(&slot(), None),
+            context: ContextStore::default(),
+        };
+        SessionSidecars::new(deps, assembler)
+    }
+
+    #[test]
+    fn borrowed_project_starts_no_learner() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(
+            ItemKind::Project,
+            &fixture.project.to_string(),
+            Some(Access::Use),
+        );
+        let learns = |space| {
+            let assembler = assembler(&fixture, space, |base| {
+                base.config.continual_learning = true;
+            });
+            let mut sidecars = sidecars(&assembler);
+            smol::block_on(sidecars.on_relocated(&assembler));
+            sidecars.learner_handle().load().is_some()
+        };
+
+        assert_eq!([fixture.home, fixture.other].map(learns), [true, false]);
+    }
+
+    #[test]
+    fn borrowed_memory_is_summarized_by_its_own_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        for (kind, item) in [
+            (ItemKind::Project, fixture.project.to_string()),
+            (ItemKind::Memory, DEFAULT_COLLECTION.to_owned()),
+        ] {
+            fixture.share(kind, &item, Some(Access::Use));
+        }
+        let pumps = |space| {
+            let mut assembler = assembler(&fixture, space, |base| {
+                base.config.summarize_memory = true;
+            });
+            smol::block_on(assembler.initialize(&mut History::default())).unwrap();
+            let mut sidecars = sidecars(&assembler);
+            sidecars.on_memory_changed(&assembler);
+            sidecars.memory_pumps.len()
+        };
+
+        let spaces = [GENERAL, fixture.home, fixture.other];
+        assert_eq!(spaces.map(pumps), [1, 1, 0]);
     }
 
     #[test]

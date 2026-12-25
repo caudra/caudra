@@ -347,11 +347,11 @@ pub struct ContextMemoryInventory {
 }
 
 impl ContextMemoryInventory {
-    /// The notes of the project memory `cwd` works in and of the global
-    /// collections it sees, as they stand on disk.
-    pub fn at(cwd: &Path) -> Self {
-        memory::inventory(cwd).map_or_else(Self::default, |found| Self {
-            directory: Some(found.directory),
+    /// The notes an agent of `space` sees at `cwd`, the project's and those of
+    /// shared collections, as they stand on disk.
+    pub fn at(cwd: &Path, space: &SpaceContext) -> Self {
+        memory::inventory(cwd, space).map_or_else(Self::default, |found| Self {
+            directory: found.directory,
             files: found
                 .notes
                 .into_iter()
@@ -575,30 +575,7 @@ impl BuiltinToolsInput<'_> {
 }
 
 impl ContextInventory {
-    pub fn collect(
-        cwd: &Path,
-        registry: &ToolRegistry,
-        profiles: &PromptProfileCatalog,
-        task_profiles: &TaskProfileBindings,
-        active_profile: Option<&str>,
-        builtins: Option<&BuiltinToolsInput<'_>>,
-        mcp: Option<&McpSession>,
-    ) -> Self {
-        Self {
-            memory: ContextMemoryInventory::at(cwd),
-            ..Self::configured(
-                registry,
-                profiles,
-                task_profiles,
-                active_profile,
-                builtins,
-                mcp,
-            )
-        }
-    }
-
-    /// [`Self::collect`] without the project's memory, the one part read
-    /// from disk.
+    /// Everything but the project's memory, the one part read from disk.
     pub fn configured(
         registry: &ToolRegistry,
         profiles: &PromptProfileCatalog,
@@ -1253,7 +1230,6 @@ mod tests {
     const PDF_PAGES: usize = 3;
     const SMALL_CALL_COUNT: usize = 192;
     const LOAD_CALL_ID: &str = "load-call";
-    const MISSING_INVENTORY_DIR: &str = "/nonexistent/caudra-context-inventory";
     const SKILL_NAME: &str = "deploy";
     const CROWDED_ROWS: u32 = 60;
     const CROWDED_ROW_TOKENS: u32 = 20;
@@ -1394,8 +1370,7 @@ mod tests {
             &caudra_config::ModelPolicy::default(),
             caudra_providers::Timeouts::default(),
         );
-        let inventory = ContextInventory::collect(
-            Path::new(MISSING_INVENTORY_DIR),
+        let inventory = ContextInventory::configured(
             &ToolRegistry::new(),
             &profiles,
             &task_profiles,

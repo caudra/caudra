@@ -64,6 +64,7 @@ use caudra_agent::scratch;
 use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::browser;
+use caudra_agent::tools::native::memory::{RULE_OWNER, startup_rules};
 use caudra_agent::tools::native::skill::{
     BuiltinSkill, host_skill, install_builtin_skill, remove_builtin_skill,
 };
@@ -472,16 +473,14 @@ fn resolve_config(
 }
 
 /// Notes live outside the project, where every effectful tool would otherwise
-/// prompt. Registered under reserved owners so a plugin reload replaces these
-/// rules rather than stacking duplicates, and a run without global memory can
-/// withhold the shared collections' ones.
+/// prompt. Registered under a reserved owner so a plugin reload replaces these
+/// rules rather than stacking duplicates. A session grants its shared
+/// collections itself once it knows its space.
 fn install_native_permission_rules(
     plugin_rules: &caudra_agent::permissions::PluginRuleStore,
     cwd: &Path,
 ) {
-    for (owner, rules) in caudra_agent::tools::native::memory::permission_rules(cwd) {
-        plugin_rules.replace(owner, rules);
-    }
+    plugin_rules.replace(RULE_OWNER, startup_rules(cwd));
 }
 
 /// A linked worktree's one-time import of the notes and plans it kept before

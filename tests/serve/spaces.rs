@@ -13,12 +13,19 @@ use std::time::Instant;
 
 use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::pstack;
+use caudra_agent::memory::store::collection_dir;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
+use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope};
+use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
+use caudra_storage::memory_journal::MemoryJournal;
+use caudra_storage::spaces;
 use serde_json::{Deserializer, Value, json};
 
 use super::WAIT;
-use super::space_hub::{GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step};
+use super::space_hub::{
+    GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step, run,
+};
 
 /// The spaces around the owner. An agent in General may still open every project's folder.
 const NEIGHBORS: [&str; 3] = [OUTER, INNER, SIBLING];
@@ -46,6 +53,12 @@ const EXTENSIONS: [&str; 8] = [
     "xlsx",
 ];
 const EVERYWHERE: &str = "all";
+/// The tool, and the kind of item, that memory is.
+const MEMORY: &str = "memory";
+const LOCAL: &str = "local";
+/// A collection of the owner's that every project would see.
+const COLLECTION: &str = "beacons";
+const NOTE: &str = "lighthouse.md";
 /// How a path is refused: by the walls, or by a call that never leaves the project.
 const REFUSED: [&str; 3] = [
     "is not open to the agents of this space",
@@ -147,7 +160,6 @@ const REACHES: &[(Reach, &[&str])] = &[
         ],
     ),
     (Open("secrets"), &["request_secret"]),
-    (Open("memory"), &["memory"]),
     (
         Open("boards"),
         &[
@@ -298,6 +310,29 @@ const SHOWING: &[Probe] = &[
         |_| json!([WORD, {"scope": EVERYWHERE}]),
     ),
     (&["history.sessions"], |_| json!([{"scope": EVERYWHERE}])),
+    (&[MEMORY], |_| json!({"command": "view"})),
+    (
+        &[MEMORY],
+        |_| json!({"command": "view", "collection": COLLECTION}),
+    ),
+    (&[MEMORY], |_| json!({"command": "search", "query": WORD})),
+    (
+        &[MEMORY],
+        |_| json!({"command": "search", "query": WORD, "collection": COLLECTION}),
+    ),
+    (&[MEMORY], |_| json!({"command": "read", "path": NOTE})),
+    (
+        &[MEMORY],
+        |_| json!({"command": "read", "path": NOTE, "collection": COLLECTION}),
+    ),
+    (
+        &[MEMORY],
+        |_| json!({"command": "zoom", "collection": COLLECTION, "id": 0, "n": 1}),
+    ),
+    (
+        &["file_read"],
+        |planted| json!({"filePath": planted.notes.join(NOTE)}),
+    ),
 ];
 
 /// The calls that name a file or a folder, given one of the owner's.
@@ -498,6 +533,8 @@ struct Planted {
     name: &'static str,
     /// The prompt of the owner's session.
     reference: HistoryRef,
+    /// The folder of [`COLLECTION`], which holds [`NOTE`] as the project's memory does.
+    notes: PathBuf,
 }
 
 impl Planted {
@@ -609,7 +646,14 @@ impl Hub {
     }
 
     fn plant(&self) -> Planted {
+        let notes = self.collection();
         let (mut acp, session) = self.open(OWNER, MODEL);
+        let content = format!("{MARKER} is noted for the {WORD}");
+        let calls = [LOCAL, COLLECTION].map(|collection| {
+            let note = json!({"command": "write", "path": NOTE, "content": content, "collection": collection});
+            (MEMORY.to_owned(), note)
+        });
+        self.model.play([Step::Calls(calls.into())]);
         acp.prompt(&session, &format!("{MARKER} is the code of the {WORD}"));
         let project = self.folder(OWNER);
         fs::create_dir(project.join(FOLDER)).expect("a folder of the owner's");
@@ -618,12 +662,44 @@ impl Hub {
             project,
             name: PLAN,
             reference: self.reference(),
+            notes,
         };
         for extension in EXTENSIONS {
             let content = format!("{WORD}\n{MARKER}\n");
             fs::write(planted.file(extension), content).expect("a file of the owner's");
         }
         planted
+    }
+
+    /// Gives the owner [`COLLECTION`], and returns the folder of its notes.
+    fn collection(&self) -> PathBuf {
+        let state = StateDir::from_path(self.home.state());
+        let collection = Collection::new(COLLECTION).expect("a name");
+        let draft = CollectionDraft {
+            description: MARKER.to_owned(),
+            everywhere: true,
+            ..CollectionDraft::default()
+        };
+        MemoryJournal::open(&state)
+            .expect("the journal")
+            .collections()
+            .create(&collection, &draft, CreatedBy::Operator, spaces::GENERAL)
+            .expect("a collection");
+        run(&mut self.space(&["move", MEMORY, COLLECTION, OWNER]));
+        collection_dir(&state, &collection)
+    }
+
+    /// The system prompt `caudra prompt` shows in the folder of `space`'s project.
+    fn printed_prompt(&self, space: &str) -> String {
+        let mut prompt = self.home.caudra(&["prompt"]);
+        let output = prompt.current_dir(self.folder(space)).output();
+        let output = output.expect("caudra runs");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("a prompt")
     }
 
     fn reference(&self) -> HistoryRef {
@@ -669,10 +745,14 @@ fn what_a_space_holds_is_shown_to_no_other() {
     let hub = Hub::start();
     let planted = hub.plant();
     let mut wrong = Vec::new();
-    for (call, answer) in hub.probe(OWNER, MODEL, SHOWING, &planted).answers {
+    let told = hub.probe(OWNER, MODEL, SHOWING, &planted);
+    for (call, answer) in told.answers {
         if !answer.contains(MARKER) {
             wrong.push(format!("{OWNER} misses {call} of its own: {answer}"));
         }
+    }
+    if !told.requests[0].contains(MARKER) || !hub.printed_prompt(OWNER).contains(MARKER) {
+        wrong.push(format!("{OWNER} is not told of its memory"));
     }
     for viewer in NEIGHBORS.into_iter().chain([GENERAL]) {
         let told = hub.probe(viewer, MODEL, SHOWING, &planted);
@@ -681,7 +761,7 @@ fn what_a_space_holds_is_shown_to_no_other() {
                 wrong.push(format!("{call} shows it to {viewer}: {answer}"));
             }
         }
-        if told.requests[0].contains(MARKER) {
+        if told.requests[0].contains(MARKER) || hub.printed_prompt(viewer).contains(MARKER) {
             wrong.push(format!("{viewer} is told before it asks"));
         }
     }

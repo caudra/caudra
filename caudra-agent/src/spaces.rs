@@ -211,7 +211,7 @@ fn project_name(database: &SessionDatabase, project: ProjectId) -> Result<String
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::path::PathBuf;
 
@@ -230,19 +230,31 @@ mod tests {
     const PROJECT: &str = "api";
     const MODEL: &str = "test/model";
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         _directory: TempDir,
-        state: StateDir,
-        cwd: PathBuf,
-        project: ProjectId,
-        home: SpaceId,
-        other: SpaceId,
+        pub(crate) state: StateDir,
+        pub(crate) cwd: PathBuf,
+        pub(crate) project: ProjectId,
+        pub(crate) home: SpaceId,
+        pub(crate) other: SpaceId,
+    }
+
+    /// Creates the space `name`.
+    pub(crate) fn space(state: &StateDir, name: &str) -> SpaceId {
+        let space = NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = open(state).unwrap();
+        database.spaces().create(space, ACTOR).unwrap().id
     }
 
     impl Fixture {
         /// Two spaces, one of them home to the project `decided_by` bound the
         /// working folder to.
-        fn new(decided_by: DecidedBy) -> Self {
+        pub(crate) fn new(decided_by: DecidedBy) -> Self {
             crate::engine::run_in_process();
             let directory = tempdir().unwrap();
             let state = StateDir::from_path(directory.path().join("state"));
@@ -255,15 +267,7 @@ mod tests {
                 .unwrap()
                 .id;
             projects::bind(&state, &cwd, project, decided_by).unwrap();
-            let [home, other] = [OUTER, OTHER].map(|name| {
-                let space = NewSpace {
-                    name: name.to_owned(),
-                    parent: ALL_SPACES,
-                    limits: Limits::default(),
-                    default_mode: None,
-                };
-                database.spaces().create(space, ACTOR).unwrap().id
-            });
+            let [home, other] = [OUTER, OTHER].map(|name| space(&state, name));
             database
                 .spaces()
                 .set_home(ItemKind::Project, &project.to_string(), home, ACTOR)
@@ -276,6 +280,18 @@ mod tests {
                 home,
                 other,
             }
+        }
+
+        /// What an agent of `space` works in.
+        pub(crate) fn context(&self, space: SpaceId) -> SpaceContext {
+            SpaceContext::enter(&self.state, None, space).unwrap()
+        }
+
+        /// Gives `other` access to `item`, or takes it back.
+        pub(crate) fn share(&self, kind: ItemKind, item: &str, access: Option<Access>) {
+            let database = open(&self.state).unwrap();
+            let spaces = database.spaces();
+            spaces.share(kind, item, self.other, access, ACTOR).unwrap();
         }
 
         fn enter(&self, asked: Option<SpaceId>) -> Result<SpaceId, EnterError> {

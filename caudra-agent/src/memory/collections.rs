@@ -2,28 +2,30 @@
 //! prompt carries.
 //!
 //! A session sees its project's own `local` collection, then the shared
-//! ones [`visibility`] picks, and may write to each. Collections it cannot
-//! see are never opened for it, so their notes cannot reach its view,
-//! recall or reranker.
+//! ones [`visibility`] picks, and may write to those its space may change.
+//! Notes it cannot see never reach its view, recall or reranker.
 
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::iter;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
     Collection, CollectionMeta, LOCAL_COLLECTION, LOCAL_DESCRIPTION,
 };
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::projects::project_subdir;
+use caudra_storage::spaces::{Access, ItemKind};
 use tracing::warn;
 
 use super::audience::Audience;
 use super::store::{MemoryError, MemoryStore};
 use super::tree::{Block, VIEW};
-use super::visibility::{self, RecordedProjects, session_resolver};
+use super::visibility::{self, RecordedProjects, local_access, session_resolver};
 use crate::decisions::memory_placement::{Choice, Placement};
 
 /// What the agent calls its project's own collection.
@@ -45,6 +47,7 @@ const FOLDER_MISSING: &str =
     "(This collection's folder is missing, so its notes are left out until it returns.)\n";
 const LOCAL_KIND: &str = "local";
 const SHARED_KIND: &str = "shared";
+const READ_ONLY: &str = ", read-only";
 const ROW_PREFIX: &str = "- ";
 const DESCRIPTION_SEPARATOR: &str = ": ";
 const CLIPPED: &str = "…";
@@ -73,53 +76,86 @@ pub struct SharedStore {
 #[derive(Clone)]
 struct Visible {
     meta: CollectionMeta,
+    access: Access,
     shared: SharedStore,
 }
 
-/// Where a session that sees shared collections runs.
+impl Visible {
+    /// The collection `meta` describes, for a session `view` holds for, on
+    /// the store `open` finds.
+    fn new(
+        view: &SpaceView,
+        meta: CollectionMeta,
+        open: impl FnOnce(&Collection) -> Option<Arc<MemoryStore>>,
+    ) -> Option<Self> {
+        let collection = Collection::from_scope(&meta.scope)?;
+        Some(Self {
+            access: view.access(ItemKind::Memory, collection.as_str())?,
+            meta,
+            shared: SharedStore {
+                store: open(&collection)?,
+                collection,
+            },
+        })
+    }
+}
+
+/// Where a session that sees shared collections runs, and for which space.
 #[derive(Clone)]
 struct Seat {
     state: StateDir,
     cwd: PathBuf,
+    space: SpaceContext,
+}
+
+impl Seat {
+    /// What holds in the space now. `None` when that cannot be told, which
+    /// hides every collection.
+    fn view(&self) -> Option<Arc<SpaceView>> {
+        self.space
+            .current()
+            .inspect_err(|error| warn!(%error, "no memory is visible"))
+            .ok()
+    }
 }
 
 /// The project's own memory, then the shared collections it sees in
-/// visibility order. Holds no shared collection for a remote session,
-/// which never reads them.
+/// visibility order, each with what its space may do with it. Holds no
+/// shared collection for a remote session, which never reads them.
 #[derive(Clone, Default)]
 pub struct Collections {
+    /// Kept while the session does not see it, for when it does again.
     local: Option<Arc<MemoryStore>>,
+    /// What the session may do with `local`, `None` while it does not see it.
+    access: Option<Access>,
     visible: Vec<Visible>,
     seat: Option<Seat>,
 }
 
 impl Collections {
-    pub fn open_read_only(state: &StateDir, cwd: &Path, no_global_memory: bool) -> Self {
-        Self::try_open_read_only(state, cwd, no_global_memory).unwrap_or_default()
+    pub fn open_read_only(state: &StateDir, cwd: &Path, space: &SpaceContext) -> Self {
+        Self::try_open_read_only(state, cwd, space).unwrap_or_default()
     }
 
     pub(crate) fn try_open_read_only(
         state: &StateDir,
         cwd: &Path,
-        no_global_memory: bool,
+        space: &SpaceContext,
     ) -> Result<Self, MemoryError> {
+        let Ok(view) = space.current() else {
+            return Ok(Self::default());
+        };
         let journal = Arc::new(Mutex::new(MemoryJournal::open_read_only(state)?));
-        let local = MemoryStore::read_only(state, project_subdir(cwd), Arc::clone(&journal));
-        let mut visible = Vec::new();
-        if !no_global_memory {
-            let (rows, reads) = rows_now(&local)?;
-            for meta in visibility::select(&RecordedProjects(&local), cwd, rows, &reads) {
-                if let Some(collection) = Collection::from_scope(&meta.scope) {
-                    let store =
-                        MemoryStore::read_only(state, collection.subdir(), Arc::clone(&journal));
-                    visible.push(Visible {
-                        meta,
-                        shared: SharedStore { collection, store },
-                    });
-                }
-            }
-        }
+        let read = |subdir: PathBuf| MemoryStore::read_only(state, subdir, Arc::clone(&journal));
+        let local = read(project_subdir(cwd));
+        let projects = RecordedProjects(&local);
+        let (rows, reads) = rows_now(&local)?;
+        let visible = visibility::select(&projects, cwd, &view, rows, &reads)
+            .into_iter()
+            .filter_map(|meta| Visible::new(&view, meta, |own| Some(read(own.subdir()))))
+            .collect();
         Ok(Self {
+            access: local_access(&projects, cwd, &view),
             local: Some(local),
             visible,
             seat: None,
@@ -127,94 +163,169 @@ impl Collections {
     }
 
     /// Only the project's own memory.
-    pub fn local_only(local: Option<Arc<MemoryStore>>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn local_only(local: Arc<MemoryStore>) -> Self {
+        Self {
+            local: Some(local),
+            access: Some(Access::Home),
+            ..Self::default()
+        }
+    }
+
+    /// `local`, then the shared collections, as a session of `space` at
+    /// `cwd` sees them. A collection whose store cannot open is logged and
+    /// left out.
+    pub fn open(
+        state: &StateDir,
+        cwd: &Path,
+        local: Option<Arc<MemoryStore>>,
+        space: &SpaceContext,
+    ) -> Self {
+        let seat = Seat {
+            state: state.clone(),
+            cwd: cwd.to_path_buf(),
+            space: space.clone(),
+        };
+        let (access, visible) = match seat.view() {
+            Some(view) => {
+                let store = |collection: &Collection| {
+                    MemoryStore::global(state, collection)
+                        .inspect_err(
+                            |error| warn!(%collection, %error, "memory collection unavailable"),
+                        )
+                        .ok()
+                };
+                let visible = visibility::visible(state, cwd, &view)
+                    .into_iter()
+                    .filter_map(|meta| Visible::new(&view, meta, store))
+                    .collect();
+                (local_access(&*session_resolver(state), cwd, &view), visible)
+            }
+            None => (None, Vec::new()),
+        };
         Self {
             local,
+            access,
+            visible,
+            seat: Some(seat),
+        }
+    }
+
+    /// Only the project's own memory, for a run that must not read what
+    /// other projects share.
+    pub fn without_shared(self) -> Self {
+        Self {
             visible: Vec::new(),
             seat: None,
+            ..self
         }
     }
 
-    /// `local`, then the shared collections a session at `cwd` sees. A
-    /// collection whose store cannot open is logged and left out.
-    pub fn open(state: &StateDir, cwd: &Path, local: Option<Arc<MemoryStore>>) -> Self {
-        let visible = visibility::visible(state, cwd)
-            .into_iter()
-            .filter_map(|meta| {
-                let collection = Collection::from_scope(&meta.scope)?;
-                MemoryStore::global(state, &collection)
-                    .inspect_err(
-                        |error| warn!(%collection, %error, "memory collection unavailable"),
-                    )
-                    .ok()
-                    .map(|store| Visible {
-                        meta,
-                        shared: SharedStore { collection, store },
-                    })
-            })
-            .collect();
-        Self {
-            local,
-            visible,
-            seat: Some(Seat {
-                state: state.clone(),
-                cwd: cwd.to_path_buf(),
-            }),
-        }
+    /// Only the collections that belong to the session's space, which are
+    /// the ones its learner and dreamer work on.
+    pub fn own(mut self) -> Self {
+        self.access = self.access.filter(|access| *access == Access::Home);
+        self.visible
+            .retain(|visible| visible.access == Access::Home);
+        self
     }
 
-    /// These collections opened again, so a shared one the session has come
-    /// to see joins and one it no longer sees goes. Only the project's own
-    /// memory stays as it is when they were opened without shared ones.
+    /// These collections opened again, so one the session has come to see
+    /// joins and one it no longer sees goes. Those opened without a space
+    /// stay as they are.
     pub fn reopened(self) -> Self {
         match self.seat {
-            Some(seat) => Self::open(&seat.state, &seat.cwd, self.local),
+            Some(seat) => Self::open(&seat.state, &seat.cwd, self.local, &seat.space),
             None => self,
         }
     }
 
-    /// Drops each shared collection the session no longer sees, as the rows
-    /// say now, say a collection made sensitive since, and takes the rows of
-    /// the rest. Never adds one: that waits for [`Self::reopened`]. Reads
-    /// the database. Whether one was dropped.
+    /// Drops each collection the session no longer sees, as the rows and
+    /// its space say now, say one made sensitive or no longer shared, and
+    /// takes the rows of the rest and what the session may do with each.
+    /// Never adds a shared one: that waits for [`Self::reopened`]. Reads the
+    /// database. Whether the session may do anything else than before.
     pub fn revisit(&mut self) -> bool {
-        let (Some(seat), Some(first)) = (&self.seat, self.visible.first()) else {
+        let Some(seat) = &self.seat else {
             return false;
         };
-        let selected = match rows_now(&first.shared.store) {
-            Ok((rows, reads)) => {
-                visibility::select(&*session_resolver(&seat.state), &seat.cwd, rows, &reads)
-            }
-            Err(error) => {
-                warn!(%error, "memory collections unreadable, every shared one is left out");
-                Vec::new()
-            }
+        let before = self.accesses();
+        let view = seat.view();
+        let resolver = session_resolver(&seat.state);
+        self.access = view
+            .as_ref()
+            .and_then(|view| local_access(&*resolver, &seat.cwd, view));
+        let selected = match (&view, self.visible.first()) {
+            (Some(view), Some(first)) => rows_now(&first.shared.store)
+                .map(|(rows, reads)| visibility::select(&*resolver, &seat.cwd, view, rows, &reads))
+                .unwrap_or_else(|error| {
+                    warn!(%error, "memory collections unreadable, every shared one is left out");
+                    Vec::new()
+                }),
+            _ => Vec::new(),
         };
-        let before = self.visible.len();
         self.visible.retain_mut(|visible| {
-            match selected
+            let meta = selected
                 .iter()
-                .find(|meta| meta.scope == visible.meta.scope)
-            {
-                Some(meta) => {
+                .find(|meta| meta.scope == visible.meta.scope);
+            let access = view
+                .as_ref()
+                .and_then(|view| view.access(ItemKind::Memory, visible.shared.collection.as_str()));
+            match meta.zip(access) {
+                Some((meta, access)) => {
                     visible.meta = meta.clone();
+                    visible.access = access;
                     true
                 }
                 None => false,
             }
         });
-        self.visible.len() < before
+        self.accesses() != before
     }
 
-    /// The folders of the visible shared collections.
-    pub fn shared_dirs(&self) -> Vec<PathBuf> {
-        self.shared()
-            .map(|shared| shared.store.source().dir())
+    /// What the session may do with the project's memory, then with each
+    /// visible shared collection.
+    fn accesses(&self) -> Vec<Option<Access>> {
+        iter::once(self.access)
+            .chain(self.visible.iter().map(|visible| Some(visible.access)))
             .collect()
     }
 
+    /// The folder of the project's notes, and what the session may do there.
+    pub fn local_folder(&self) -> Option<(PathBuf, Access)> {
+        Some((self.local()?.source().dir(), self.access?))
+    }
+
+    /// The same for each visible shared collection.
+    pub fn shared_folders(&self) -> impl Iterator<Item = (PathBuf, Access)> {
+        self.visible
+            .iter()
+            .map(|visible| (visible.shared.store.source().dir(), visible.access))
+    }
+
+    /// The collection a call names `name`, and what the session may do with
+    /// it. `None` when it sees none of that name.
+    pub fn named(&self, name: &str) -> Option<(&Arc<MemoryStore>, Access)> {
+        if name == LOCAL {
+            return self.local().zip(self.access);
+        }
+        self.visible
+            .iter()
+            .find(|visible| visible.shared.collection.as_str() == name)
+            .map(|visible| (&visible.shared.store, visible.access))
+    }
+
+    /// The names of the visible collections, `local` first.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.local()
+            .map(|_| LOCAL)
+            .into_iter()
+            .chain(self.shared().map(|shared| shared.collection.as_str()))
+    }
+
+    /// The project's own memory, while the session sees it.
     pub fn local(&self) -> Option<&Arc<MemoryStore>> {
-        self.local.as_ref()
+        self.local.as_ref().filter(|_| self.access.is_some())
     }
 
     /// Every visible shared collection, in visibility order.
@@ -231,31 +342,28 @@ impl Collections {
 
     /// The project's store, then each shared collection's.
     pub fn stores(&self) -> impl Iterator<Item = &Arc<MemoryStore>> {
-        self.local
-            .iter()
+        self.local()
+            .into_iter()
             .chain(self.shared().map(|shared| &shared.store))
     }
 
-    /// The shared collections the decision engine may read: never one whose
-    /// folder is missing.
-    pub fn for_decisions(&self) -> impl Iterator<Item = &SharedStore> {
-        self.shared().filter(|shared| shared.store.available())
-    }
-
-    /// The project's store, then each shared one [`Self::for_decisions`]
-    /// yields, with its collection: what a search, a duplicate check and a
+    /// The project's store, then each shared one whose folder is not
+    /// missing, with its collection: what a search, a duplicate check and a
     /// recall read.
     pub fn tagged(&self) -> impl Iterator<Item = (Option<&Collection>, &Arc<MemoryStore>)> {
-        self.local.iter().map(|store| (None, store)).chain(
-            self.for_decisions()
-                .map(|shared| (Some(&shared.collection), &shared.store)),
-        )
+        let shared = self.shared().filter(|shared| shared.store.available());
+        self.local()
+            .into_iter()
+            .map(|store| (None, store))
+            .chain(shared.map(|shared| (Some(&shared.collection), &shared.store)))
     }
 
-    /// Each collection a note may be written to, local first, as its
+    /// Each collection the session may write a note to, local first, as its
     /// metadata describes it. Reads the database.
     pub fn choices(&self) -> Vec<Choice> {
-        let local = self.local.iter().map(|store| {
+        let writable = |access: Access| access != Access::Read;
+        let local = self.local().filter(|_| self.access.is_some_and(writable));
+        let local = local.into_iter().map(|store| {
             let (description, belongs, excludes) = local_meta(store)
                 .map(|meta| (meta.description, meta.belongs, meta.excludes))
                 .unwrap_or_default();
@@ -266,7 +374,11 @@ impl Collections {
                 excludes,
             }
         });
-        let shared = self.visible.iter().map(|visible| Choice {
+        let shared = self
+            .visible
+            .iter()
+            .filter(|visible| writable(visible.access));
+        let shared = shared.map(|visible| Choice {
             placement: Placement::Collection(visible.shared.collection.clone()),
             description: visible.meta.description.clone(),
             belongs: visible.meta.belongs.clone(),
@@ -276,32 +388,38 @@ impl Collections {
     }
 
     /// One row per collection, local first, within `cap` bytes: its name,
-    /// kind, live notes and the first line of its description. Descriptions
-    /// share the room; rows past it are counted instead. Reads the database.
+    /// kind, whether the session may only read it, live notes and the first
+    /// line of its description. Descriptions share the room; rows past it
+    /// are counted instead. Reads the database.
     pub fn catalog(&self, cap: usize) -> Vec<String> {
-        let local = self.local.iter().map(|store| {
-            let description = local_meta(store)
-                .map_or_else(|| LOCAL_DESCRIPTION.to_owned(), |meta| meta.description);
-            (LOCAL, LOCAL_KIND, store, description)
+        let row = |name: &str, kind, access, store, description: &str| {
+            let limit = if access == Some(Access::Read) {
+                READ_ONLY
+            } else {
+                ""
+            };
+            (
+                format!("{ROW_PREFIX}{name} ({kind}{limit}, {})", note_count(store)),
+                description.lines().next().unwrap_or_default().to_owned(),
+            )
+        };
+        let local = self.local().map(|store| {
+            let meta = local_meta(store);
+            let description = meta
+                .as_ref()
+                .map_or(LOCAL_DESCRIPTION, |meta| &meta.description);
+            row(LOCAL, LOCAL_KIND, self.access, store, description)
         });
         let shared = self.visible.iter().map(|visible| {
-            (
+            row(
                 visible.shared.collection.as_str(),
                 SHARED_KIND,
+                Some(visible.access),
                 &visible.shared.store,
-                visible.meta.description.clone(),
+                &visible.meta.description,
             )
         });
-        let rows: Vec<(String, String)> = local
-            .chain(shared)
-            .map(|(name, kind, store, description)| {
-                (
-                    format!("{ROW_PREFIX}{name} ({kind}, {})", note_count(store)),
-                    description.lines().next().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect();
-        fit(rows, cap)
+        fit(local.into_iter().chain(shared).collect(), cap)
     }
 
     /// One entry per collection a learner or dreamer may place notes in,
@@ -312,7 +430,7 @@ impl Collections {
     /// Reads the database.
     pub fn placement(&self, notes: bool) -> String {
         let mut out = String::new();
-        if let Some(store) = &self.local {
+        if let Some(store) = self.local() {
             let meta = local_meta(store);
             let description = meta
                 .as_ref()
@@ -330,7 +448,7 @@ impl Collections {
         let audience = self
             .seat
             .as_ref()
-            .map(|seat| Audience::read(&seat.state, &seat.cwd))
+            .and_then(|seat| Some(Audience::read(&seat.state, &seat.cwd, &*seat.view()?)))
             .unwrap_or_default();
         for visible in &self.visible {
             let (meta, store) = (&visible.meta, &visible.shared.store);
@@ -388,7 +506,7 @@ impl Collections {
     pub fn view(&self, index: bool) -> View {
         let (catalog, sections) = self.shared_part();
         let room = local_room(&catalog, &sections);
-        let local = self.local.as_deref().and_then(|store| {
+        let local = self.local().and_then(|store| {
             match index {
                 true => store.view_indexed(room),
                 false => store.view_within(room),
@@ -596,17 +714,20 @@ fn clip(text: &str, max: usize) -> String {
 pub struct View {
     /// The catalog's rows; none while no shared collection is visible.
     pub catalog: Vec<String>,
-    /// The project's lines; `None` without its memory.
+    /// The project's lines; `None` while the session does not see them.
     pub local: Option<Block>,
     /// Each shared collection's part, in visibility order.
     pub sections: Vec<Section>,
 }
 
 impl View {
-    /// The catalog, the project's block and the shared part. `None` without
-    /// the project's memory.
+    /// The catalog, the project's block, which stays empty for a session
+    /// that sees shared collections alone, and the shared part. `None` when
+    /// it sees no collection.
     pub fn render(&self) -> Option<String> {
-        let local = self.local.as_ref()?;
+        if self.local.is_none() && self.catalog.is_empty() {
+            return None;
+        }
         let mut out = String::new();
         if !self.catalog.is_empty() {
             out.push_str(CATALOG_DOC);
@@ -617,7 +738,8 @@ impl View {
             }
             out.push_str(CATALOG_CLOSE);
         }
-        out.push_str(&local.render());
+        let empty = Block::default();
+        out.push_str(&self.local.as_ref().unwrap_or(&empty).render());
         out.extend(render_sections(&self.sections));
         Some(out)
     }
@@ -696,15 +818,19 @@ fn extent(text: &str) -> usize {
 pub(crate) mod tests {
     use std::fs;
 
+    use caudra_storage::id::SpaceId;
     use caudra_storage::memory_collections::{
         CollectionDraft, CreatedBy, DEFAULT_COLLECTION, DEFAULT_DESCRIPTION,
     };
     use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::memory::store::{Source, collection_dir};
+    use crate::spaces::tests::space;
 
     const WORK: &str = "work";
     pub(crate) const PRIVATE: &str = "private";
@@ -726,6 +852,22 @@ pub(crate) mod tests {
     const OPENED_EVERYWHERE: &str = "a project must open every collection seen everywhere \
          by name, and a folder without a row as one";
 
+    /// Creates `name` in `owner`, whose projects all see it.
+    pub(crate) fn everywhere_in(state: &StateDir, name: &str, owner: SpaceId) -> Arc<MemoryStore> {
+        let collection = Collection::new(name).unwrap();
+        let draft = CollectionDraft {
+            everywhere: true,
+            ..CollectionDraft::default()
+        };
+        MemoryJournal::open(state)
+            .unwrap()
+            .collections()
+            .create(&collection, &draft, CreatedBy::Operator, owner)
+            .unwrap();
+        fs::create_dir_all(collection_dir(state, &collection)).unwrap();
+        MemoryStore::global(state, &collection).unwrap()
+    }
+
     /// Gives `name` a row that no project sees.
     fn hidden(state: &StateDir, name: &str) {
         MemoryJournal::open(state)
@@ -735,7 +877,7 @@ pub(crate) mod tests {
                 &Collection::new(name).unwrap(),
                 &CollectionDraft::default(),
                 CreatedBy::Operator,
-                None,
+                GENERAL,
             )
             .unwrap();
     }
@@ -747,7 +889,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn open(state: &StateDir) -> Collections {
-        Collections::open(state, Path::new(CWD), None)
+        Collections::open(state, Path::new(CWD), None, &SpaceContext::detached())
     }
 
     fn local_store(state: &StateDir, dir: &Path) -> Arc<MemoryStore> {
@@ -758,6 +900,15 @@ pub(crate) mod tests {
                 Source::Local(dir.join(LOCAL_SCOPE)),
             )
             .unwrap(),
+        )
+    }
+
+    pub(crate) fn open_with(state: &StateDir, local: Arc<MemoryStore>) -> Collections {
+        Collections::open(
+            state,
+            Path::new(CWD),
+            Some(local),
+            &SpaceContext::detached(),
         )
     }
 
@@ -813,7 +964,10 @@ pub(crate) mod tests {
         let shared = MemoryStore::global(&state, &team).unwrap();
         write_note(&shared, SHARED_NAME);
         fs::create_dir_all(collection_dir(&state, &Collection::new(WORK).unwrap())).unwrap();
-        let snapshot = Collections::open_read_only(&state, cwd, local_only);
+        let mut snapshot = Collections::open_read_only(&state, cwd, &SpaceContext::detached());
+        if local_only {
+            snapshot = snapshot.without_shared();
+        }
         let rendered = snapshot.view(false).render().unwrap();
         assert!(rendered.contains(LAST_NOTE));
         assert!(!rendered.contains(PRIVATE_TEXT));
@@ -876,7 +1030,7 @@ pub(crate) mod tests {
         let (dir, state) = state();
         let local = local_store(&state, dir.path());
         write_note(&local, LAST_NOTE);
-        let collections = Collections::open(&state, Path::new(CWD), Some(local));
+        let collections = open_with(&state, local);
 
         let catalog = collections.catalog(CATALOG);
 
@@ -923,7 +1077,7 @@ pub(crate) mod tests {
             write_note(&work, &format!("note-{index}.md"));
         }
         write_note(&team, LAST_NOTE);
-        let collections = Collections::open(&state, Path::new(CWD), Some(local));
+        let collections = open_with(&state, local);
 
         let view = collections.view(false);
 
@@ -949,11 +1103,7 @@ pub(crate) mod tests {
     #[test]
     fn the_whole_view_renders_and_is_found_again() {
         let (dir, state) = state();
-        let collections = Collections::open(
-            &state,
-            Path::new(CWD),
-            Some(local_store(&state, dir.path())),
-        );
+        let collections = open_with(&state, local_store(&state, dir.path()));
         write_note(&collections.shared().next().unwrap().store, LAST_NOTE);
         let rendered = collections.view(false).render().unwrap();
         let system = format!("{BEFORE}{rendered}{AFTER}");
@@ -970,11 +1120,7 @@ pub(crate) mod tests {
     #[test]
     fn a_missing_folder_shows_a_status_line_instead_of_notes() {
         let (dir, state) = state();
-        let collections = Collections::open(
-            &state,
-            Path::new(CWD),
-            Some(local_store(&state, dir.path())),
-        );
+        let collections = open_with(&state, local_store(&state, dir.path()));
         let shared = collections.shared().next().unwrap();
         write_note(&shared.store, LAST_NOTE);
         fs::remove_dir_all(collection_dir(&state, &shared.collection)).unwrap();
@@ -990,11 +1136,7 @@ pub(crate) mod tests {
     #[test]
     fn collections_without_notes_show_in_the_catalog_alone() {
         let (dir, state) = state();
-        let collections = Collections::open(
-            &state,
-            Path::new(CWD),
-            Some(local_store(&state, dir.path())),
-        );
+        let collections = open_with(&state, local_store(&state, dir.path()));
 
         let rendered = collections.view(false).render().unwrap();
 
@@ -1003,11 +1145,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shared_memory_renders_without_local_notes() {
+        let (dir, state) = state();
+        let owner = space(&state, WORK);
+        write_note(&everywhere_in(&state, TEAM, owner), SHARED_NAME);
+        let local = local_store(&state, dir.path());
+        write_note(&local, LAST_NOTE);
+        let space = SpaceContext::enter(&state, None, owner).unwrap();
+        let collections = Collections::open(&state, Path::new(CWD), Some(local), &space);
+
+        let rendered = collections.view(false).render().unwrap();
+
+        assert!(rendered.contains(SHARED_NAME));
+        assert!(!rendered.contains(LAST_NOTE));
+        assert_eq!(view_range(&rendered), Some(0..rendered.len()));
+        assert_eq!(collections.names().collect::<Vec<_>>(), [TEAM]);
+    }
+
+    #[test_case(Access::Home, "", true, true ; "its_own")]
+    #[test_case(Access::Use, "", true, false ; "one_shared_for_use")]
+    #[test_case(Access::Read, READ_ONLY, false, false ; "one_shared_to_read")]
+    fn a_session_changes_and_learns_from_what_its_space_may(
+        access: Access,
+        marked: &str,
+        written: bool,
+        own: bool,
+    ) {
+        let (_dir, state) = state();
+        let [owner, reader] = [WORK, PRIVATE].map(|name| space(&state, name));
+        everywhere_in(&state, TEAM, owner);
+        let session = if access == Access::Home {
+            owner
+        } else {
+            reader
+        };
+        if session == reader {
+            SessionDatabase::open_state(&state)
+                .unwrap()
+                .spaces()
+                .share(ItemKind::Memory, TEAM, reader, Some(access), WORK)
+                .unwrap();
+        }
+        let space = SpaceContext::enter(&state, None, session).unwrap();
+        let collections = Collections::open(&state, Path::new(CWD), None, &space);
+
+        let row = format!("- {TEAM} (shared{marked}, 0 notes)");
+        assert_eq!(collections.catalog(CATALOG), [row]);
+        assert_eq!(!collections.choices().is_empty(), written);
+        assert_eq!(!names(&collections.own()).is_empty(), own);
+    }
+
+    #[test]
     fn without_shared_collections_the_view_is_the_local_block() {
         let (dir, state) = state();
         let local = local_store(&state, dir.path());
         write_note(&local, LAST_NOTE);
-        let collections = Collections::local_only(Some(local));
+        let collections = Collections::local_only(local);
 
         let view = collections.view(false);
 
