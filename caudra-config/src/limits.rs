@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobSet};
@@ -14,7 +15,7 @@ use url::{Host, Url};
 
 use caudra_storage::id::SpaceId;
 use caudra_storage::spaces::ALL_SPACES;
-use caudra_storage::spaces::limits::{BlockedCall, Budget, ItemSet, Limits, LimitsError};
+use caudra_storage::spaces::limits::{BLOCKED, BlockedCall, Budget, ItemSet, Limits, LimitsError};
 use caudra_storage::thinking::effort_rank;
 
 use crate::{Effect, PermissionRule, ToolKey, ToolKeyParseError};
@@ -30,6 +31,9 @@ const BELOW_A_TOOL: [&str; 2] = [":*", ".*"];
 
 /// Starts the name of an MCP server's tool, `mcp:github.list_issues`.
 pub const MCP_TOOL_PREFIX: &str = "mcp:";
+
+/// What an edit of a space calls the document of its limits.
+const LIMITS: &str = "limits";
 
 /// Which kind of model a spec is asked for as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,22 +77,49 @@ impl LimitPart {
         Self::Repository,
     ];
 
-    fn set(self, limits: &Limits) -> Option<&ItemSet> {
+    /// Its name in a document of limits, such as `tools` or `models.chat`.
+    pub const fn path(self) -> &'static str {
         match self {
-            Self::Tool => &limits.tools,
-            Self::Website => &limits.websites,
-            Self::Model(ModelUse::Chat) => &limits.models.chat,
-            Self::Model(ModelUse::Decision) => &limits.models.decisions,
-            Self::Model(ModelUse::Embedding) => &limits.models.embeddings,
-            Self::Model(ModelUse::Image) => &limits.models.images,
-            Self::ProviderAccount => &limits.provider_accounts,
-            Self::Profile => &limits.profiles,
-            Self::Skill => &limits.skills,
-            Self::McpServer => &limits.mcp_servers,
-            Self::Connection => &limits.connections,
-            Self::Repository => &limits.repositories,
+            Self::Tool => "tools",
+            Self::Website => "websites",
+            Self::Model(ModelUse::Chat) => "models.chat",
+            Self::Model(ModelUse::Decision) => "models.decisions",
+            Self::Model(ModelUse::Embedding) => "models.embeddings",
+            Self::Model(ModelUse::Image) => "models.images",
+            Self::ProviderAccount => "provider_accounts",
+            Self::Profile => "profiles",
+            Self::Skill => "skills",
+            Self::McpServer => "mcp_servers",
+            Self::Connection => "connections",
+            Self::Repository => "repositories",
         }
-        .as_ref()
+    }
+
+    pub fn from_path(path: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|part| part.path() == path)
+    }
+
+    fn set(self, limits: &Limits) -> Option<&ItemSet> {
+        limits
+            .sets()
+            .find_map(|(path, set)| (path == self.path()).then_some(set))
+    }
+
+    fn set_mut(self, limits: &mut Limits) -> &mut Option<ItemSet> {
+        match self {
+            Self::Tool => &mut limits.tools,
+            Self::Website => &mut limits.websites,
+            Self::Model(ModelUse::Chat) => &mut limits.models.chat,
+            Self::Model(ModelUse::Decision) => &mut limits.models.decisions,
+            Self::Model(ModelUse::Embedding) => &mut limits.models.embeddings,
+            Self::Model(ModelUse::Image) => &mut limits.models.images,
+            Self::ProviderAccount => &mut limits.provider_accounts,
+            Self::Profile => &mut limits.profiles,
+            Self::Skill => &mut limits.skills,
+            Self::McpServer => &mut limits.mcp_servers,
+            Self::Connection => &mut limits.connections,
+            Self::Repository => &mut limits.repositories,
+        }
     }
 
     const fn noun(self) -> &'static str {
@@ -181,14 +212,85 @@ impl Refusal {
 pub enum LevelError {
     #[error(transparent)]
     Limits(#[from] LimitsError),
-    #[error("invalid pattern in limits: {0}")]
-    Pattern(#[from] globset::Error),
+    #[error("invalid pattern in limits: {error}")]
+    Pattern {
+        part: LimitPart,
+        #[source]
+        error: globset::Error,
+    },
     #[error("limits block calls of no tool: {0}")]
     BlockedTool(#[from] ToolKeyParseError),
     #[error(
         "limits name a website by its host alone, such as example.com, which covers everything below it, not {0:?}"
     )]
     Website(String),
+}
+
+impl LevelError {
+    /// Where in an edit of a space the mistake is, such as `limits.tools`.
+    pub fn field(&self) -> String {
+        let part = match self {
+            Self::Limits(error) => error.part(),
+            Self::Pattern { part, .. } => Some(part.path()),
+            Self::BlockedTool(_) => Some(BLOCKED),
+            Self::Website(_) => Some(LimitPart::Website.path()),
+        };
+        part.map_or_else(|| LIMITS.into(), |part| format!("{LIMITS}.{part}"))
+    }
+}
+
+/// What the limits of a space block and the user wants allowed again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Allowance {
+    Item { part: LimitPart, item: String },
+    Call(BlockedCall),
+}
+
+/// `limits` with `what` allowed, and the entries that had to go for it. An
+/// entry with a pattern goes as a whole. Limits that allow it already stay as
+/// they are.
+pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>), LevelError> {
+    let mut limits = limits.clone();
+    let mut removed = Vec::new();
+    match what {
+        Allowance::Call(call) => {
+            let gone = limits.blocked.extract_if(.., |blocked| blocked == call);
+            removed.extend(gone.map(|call| call.to_string()));
+        }
+        Allowance::Item { part, item } => {
+            let set = part.set_mut(&mut limits);
+            match set {
+                None => {}
+                Some(ItemSet::Only(items)) => {
+                    if !Matcher::new(*part, items)?.matches(item) {
+                        items.insert(literal(*part, item));
+                    }
+                }
+                Some(ItemSet::Except(items)) => {
+                    for entry in mem::take(items) {
+                        let alone = [entry.clone()].into();
+                        if Matcher::new(*part, &alone)?.matches(item) {
+                            removed.push(entry);
+                        } else {
+                            items.insert(entry);
+                        }
+                    }
+                    if items.is_empty() {
+                        *set = None;
+                    }
+                }
+            }
+        }
+    }
+    Ok((limits, removed))
+}
+
+/// The entry that names `item`, whatever characters a pattern reads otherwise.
+fn literal(part: LimitPart, item: &str) -> String {
+    match part {
+        LimitPart::Website => host(item).unwrap_or_else(|| item.to_owned()),
+        _ => globset::escape(item),
+    }
 }
 
 #[derive(Debug)]
@@ -209,10 +311,12 @@ impl Matcher {
             });
             return Ok(Self::Hosts(hosts.collect::<Result<_, _>>()?));
         }
+        let invalid = |error| LevelError::Pattern { part, error };
         let glob = |name: &str| {
             GlobBuilder::new(name)
                 .case_insensitive(part == LimitPart::Repository)
                 .build()
+                .map_err(invalid)
         };
         let mut names = GlobSet::builder();
         for item in items {
@@ -223,7 +327,7 @@ impl Matcher {
                 }
             }
         }
-        Ok(Self::Names(names.build()?))
+        Ok(Self::Names(names.build().map_err(invalid)?))
     }
 
     fn matches(&self, item: &str) -> bool {
@@ -519,13 +623,98 @@ mod tests {
         limits.check_url(&Url::parse(url).unwrap()).unwrap_err();
     }
 
-    #[test_case(json!({"websites": {"only": ["https://github.com"]}}); "a_url")]
-    #[test_case(json!({"websites": {"only": ["github.com/caudra"]}}); "a_page")]
-    #[test_case(json!({"websites": {"except": ["*.github.com"]}}); "a_pattern_of_hosts")]
-    #[test_case(json!({"blocked": [{"tool": "mcp:github", "scope": "*"}]}); "a_blocked_tool_that_does_not_exist")]
-    #[test_case(json!({"tools": {"only": ["[shell"]}}); "a_broken_pattern")]
-    fn limits_that_hold_nothing_are_refused(limits: Value) {
-        Level::check(&from_value(limits).unwrap()).unwrap_err();
+    #[test_case(json!({"websites": {"only": ["https://github.com"]}}), "limits.websites"; "a_url")]
+    #[test_case(json!({"websites": {"only": ["github.com/caudra"]}}), "limits.websites"; "a_page")]
+    #[test_case(json!({"websites": {"except": ["*.github.com"]}}), "limits.websites"; "a_pattern_of_hosts")]
+    #[test_case(json!({"blocked": [{"tool": "mcp:github", "scope": "*"}]}), "limits.blocked"; "a_blocked_tool_that_does_not_exist")]
+    #[test_case(json!({"blocked": [{"tool": "shell", "scope": ""}]}), "limits.blocked"; "a_blocked_call_of_nothing")]
+    #[test_case(json!({"tools": {"only": ["[shell"]}}), "limits.tools"; "a_broken_pattern")]
+    #[test_case(json!({"models": {"chat": {"except": ["lab/{a"]}}}), "limits.models.chat"; "a_broken_pattern_of_models")]
+    #[test_case(json!({"skills": {"only": [" "]}}), "limits.skills"; "a_blank_name")]
+    #[test_case(json!({"effort": "huge"}), "limits.effort"; "an_unknown_effort")]
+    #[test_case(json!({"budget": {"per": "day"}}), "limits.budget"; "an_empty_budget")]
+    #[test_case(json!({"skills": {"only": ["s".repeat(1 << 20)]}}), "limits"; "too_much_of_all")]
+    fn a_bad_entry_names_its_part(limits: Value, field: &str) {
+        let error = Level::check(&from_value(limits).unwrap()).unwrap_err();
+        assert_eq!(error.field(), field);
+    }
+
+    #[test]
+    fn part_names_match_the_document() {
+        for part in LimitPart::ALL {
+            let path = part.path();
+            let set = json!({"only": [path]});
+            let document = path.rsplit('.').fold(set, |inner, key| json!({key: inner}));
+            let mut limits: Limits = from_value(document).unwrap();
+            let mut expected = Some(ItemSet::Only([path.to_owned()].into()));
+            assert_eq!(part.set(&limits), expected.as_ref());
+            assert_eq!(part.set_mut(&mut limits), &mut expected);
+            assert_eq!(LimitPart::from_path(path), Some(part));
+        }
+        assert_eq!(LimitPart::from_path(BLOCKED), None);
+    }
+
+    fn item(part: LimitPart, item: &str) -> Allowance {
+        Allowance::Item {
+            part,
+            item: item.into(),
+        }
+    }
+
+    #[test_case(
+        json!({"tools": {"only": ["file_read"]}, "skills": {"only": []}}),
+        item(LimitPart::Tool, "shell"),
+        json!({"tools": {"only": ["file_read", "shell"]}, "skills": {"only": []}}), &[];
+        "joins_the_only_ones"
+    )]
+    #[test_case(
+        json!({"mcp_servers": {"only": []}}),
+        item(LimitPart::McpServer, "lab*"),
+        json!({"mcp_servers": {"only": ["lab[*]"]}}), &[];
+        "a_name_that_reads_as_a_pattern"
+    )]
+    #[test_case(
+        json!({"websites": {"only": []}}),
+        item(LimitPart::Website, "API.GitHub.com."),
+        json!({"websites": {"only": ["api.github.com"]}}), &[];
+        "a_website"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["browser:*", "shell"]}, "effort": "low"}),
+        item(LimitPart::Tool, "browser:open"),
+        json!({"tools": {"except": ["shell"]}, "effort": "low"}), &["browser:*"];
+        "takes_a_whole_pattern_out"
+    )]
+    #[test_case(
+        json!({"models": {"chat": {"except": ["lab/*"]}, "images": {"except": ["lab/*"]}}}),
+        item(LimitPart::Model(ModelUse::Chat), "lab/large"),
+        json!({"models": {"images": {"except": ["lab/*"]}}}), &["lab/*"];
+        "takes_the_last_exception_out"
+    )]
+    #[test_case(
+        json!({"tools": {"only": ["browser"]}}),
+        item(LimitPart::Tool, "browser:open"),
+        json!({"tools": {"only": ["browser"]}}), &[];
+        "allowed_already"
+    )]
+    #[test_case(
+        json!({"blocked": [{"tool": "shell", "scope": "git push *"}, {"tool": "shell", "scope": "rm *"}]}),
+        Allowance::Call(BlockedCall { tool: "shell".into(), scope: "git push *".into() }),
+        json!({"blocked": [{"tool": "shell", "scope": "rm *"}]}), &["shell git push *"];
+        "a_blocked_call"
+    )]
+    fn allowing_an_item_changes_only_its_part(
+        before: Value,
+        what: Allowance,
+        after: Value,
+        gone: &[&str],
+    ) {
+        let (limits, removed) = allow(&from_value(before).unwrap(), &what).unwrap();
+        assert_eq!(serde_json::to_value(&limits).unwrap(), after);
+        assert_eq!(removed, gone);
+        if let Allowance::Item { part, item } = what {
+            assert!(chain(&after.to_string(), "{}").allows(part, &item));
+        }
     }
 
     #[test]

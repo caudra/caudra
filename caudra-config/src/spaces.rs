@@ -18,7 +18,7 @@ use caudra_storage::chains::day_of;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, Limits, date_of};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree, Spaces};
 use caudra_storage::{StateClass, StateDir};
 
 use crate::limits::{EffectiveLimits, Level, LevelOwner, LimitPart, ModelUse, Refusal};
@@ -98,13 +98,6 @@ impl LiveTree {
         *self.tree.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&tree);
         Ok(Some((tree, stored)))
     }
-
-    fn spent(&self, spaces: &BTreeSet<SpaceId>, from_day: u64) -> Result<SpaceSpend, Refusal> {
-        held(&self.database)
-            .spaces()
-            .spend(spaces, from_day)
-            .map_err(Refusal::unreadable)
-    }
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -121,6 +114,11 @@ pub struct SpaceView {
 }
 
 impl SpaceView {
+    /// What `tree` lets every agent of `space` do.
+    pub fn of(space: SpaceId, tree: Arc<SpaceTree>) -> Result<Self, Refusal> {
+        Self::new(space, tree, &[], &[])
+    }
+
     /// What holds in `space`, with the spaces the items in `through` belong to
     /// and with the agent's `own` levels.
     fn new(
@@ -185,6 +183,28 @@ impl SpaceView {
             Some(by) => Err(Refusal::Paused { by: by.clone() }),
             None => Ok(()),
         }
+    }
+
+    /// Refuses `model`, which costs `price`, once a budget of the space or of
+    /// one above it is spent.
+    pub fn check_budgets(
+        &self,
+        spaces: &Spaces<'_>,
+        model: &str,
+        price: Price,
+    ) -> Result<(), Refusal> {
+        let today = day_of(now_millis());
+        for (owner, budget) in self.limits.budgets() {
+            if let LevelOwner::Space { id, .. } = owner {
+                let period = budget.per.around(today);
+                let spent = spaces
+                    .spend(&self.tree.within(*id), period.start)
+                    .map_err(Refusal::unreadable)?;
+                let next = date_of(period.end);
+                check_budget(owner, budget, spent, model, price, next)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -251,7 +271,7 @@ impl SpaceContext {
     ) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
         let (tree, stored) = live.read(session, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(stored.unwrap_or(space), tree, &[], &[])?;
+        let view = SpaceView::of(stored.unwrap_or(space), tree)?;
         Ok(Self::holding(Some(live), session, view))
     }
 
@@ -259,7 +279,7 @@ impl SpaceContext {
     pub fn enter_home(state: &StateDir, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
         let (tree, _) = live.read(None, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(tree.home(kind, item), tree, &[], &[])?;
+        let view = SpaceView::of(tree.home(kind, item), tree)?;
         Ok(Self::holding(Some(live), None, view))
     }
 
@@ -417,16 +437,8 @@ impl SpaceContext {
                 check_budget(own.level.owner(), budget, spent, model, price, next)?;
             }
         }
-        let Some(live) = &self.live else {
-            return Ok(view);
-        };
-        for (owner, budget) in view.limits.budgets() {
-            if let LevelOwner::Space { id, .. } = owner {
-                let period = budget.per.around(today);
-                let spent = live.spent(&view.tree.within(*id), period.start)?;
-                let next = date_of(period.end);
-                check_budget(owner, budget, spent, model, price, next)?;
-            }
+        if let Some(live) = &self.live {
+            view.check_budgets(&held(&live.database).spaces(), model, price)?;
         }
         Ok(view)
     }
