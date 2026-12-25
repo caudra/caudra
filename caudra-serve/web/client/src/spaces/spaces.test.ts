@@ -6,7 +6,7 @@ import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode,
 import { choicesFor } from "@/spaces/choices"
 import { ancestors, countsBySpace, divided, inherited, modeCap, PARTS, partOf, pausedBy, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { actorName, affectedText, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, spaceSummary, spendText } from "@/spaces/text"
-import { createAppStore, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
+import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
 import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
 
@@ -37,7 +37,7 @@ function stream() {
   const encoder = new TextEncoder()
   let opened!: ReadableStreamDefaultController<Uint8Array>
   const response = new Response(new ReadableStream<Uint8Array>({ start: (controller) => { opened = controller } }))
-  return { response, tell: (event: string, data: unknown) => opened.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) }
+  return { response, tell: (event: string, data: unknown) => opened.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)), end: () => opened.close() }
 }
 
 test("a limit is inherited from each space around that sets it, the outermost first", () => {
@@ -172,6 +172,33 @@ test("the spaces are asked for only once the event tells of them, and again only
   expect(store.getState().spaces?.revision).toBe(TEST_SPACES.revision)
 })
 
+test.each([
+  [true, 2],
+  [false, 1],
+])("spaces last seen as used: %p are read %p times once the next stream tells nothing of them", async (used, reads) => {
+  const hub = spacesHub({ view: { ...TEST_SPACES, used } })
+  const [first, second] = [stream(), stream()]
+  const responses = [first.response, second.response]
+  const timers: { run: () => void; ms: number }[] = []
+  const store = storeOn(
+    { fetch: (path, init) => (path === EVENTS_PATH ? Promise.resolve(responses.shift()!) : hub.fetch(path, init)) },
+    { setTimeout: (run, ms) => { timers.push({ run, ms }); return () => undefined } },
+  )
+  store.getState().followEvents()
+  first.tell(SNAPSHOT_EVENT, [])
+  first.tell(SPACES_EVENT, { revision: TEST_SPACES.revision })
+  await settled()
+  first.end()
+  await settled()
+  expect(store.getState().statusLive).toBe(false)
+
+  timers.findLast(({ ms }) => ms === STATUS_RETRY_FIRST_MS)!.run()
+  second.tell(SNAPSHOT_EVENT, [])
+  await settled()
+  expect(store.getState().statusLive).toBe(true)
+  expect(hub.read.filter((path) => path === SPACES_PATH)).toHaveLength(reads)
+})
+
 test("a page that shows the spaces reads them again when a session stops working, until it leaves", async () => {
   const hub = spacesHub()
   const events = stream()
@@ -189,6 +216,7 @@ test("a page that shows the spaces reads them again when a session stops working
   }
   store.getState().followEvents()
   events.tell(SNAPSHOT_EVENT, [])
+  await settled()
   const leave = store.getState().watchSpaces()
   await settled()
   expect(hub.read.filter((path) => path === SPACES_PATH)).toHaveLength(1)
