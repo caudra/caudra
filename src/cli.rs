@@ -1874,7 +1874,7 @@ pub struct AgentDefinitionArgs {
     /// How many wakes of the agent may start in an hour
     #[arg(long, value_name = "N")]
     pub per_hour: Option<NonZeroU32>,
-    /// Hold the agent to the limits in this TOML file as well as to those of its space, or in standard input for -
+    /// Hold the agent to the limits in this TOML file, or in standard input for -, as well as to those of its space. An empty file is refused; `edit --no-limits` removes the limits
     #[arg(long, value_name = "FILE")]
     pub limits: Option<PathBuf>,
 }
@@ -2715,9 +2715,9 @@ pub struct SpaceEdit {
     /// The mode new sessions start in: ask, auto, or yolo; none for the mode this machine uses
     #[arg(long, value_name = "MODE", value_parser = parse_space_mode)]
     pub mode: Option<OrNone<PermissionMode>>,
-    /// Replace the limits with the ones in this TOML file, or in standard input for -
-    #[arg(long, value_name = "FILE")]
-    pub limits: Option<PathBuf>,
+    /// Replace the limits with the ones in this TOML file, or in standard input for -; none for no limits. An empty file is refused
+    #[arg(long, value_name = "FILE", value_parser = parse_limits_file)]
+    pub limits: Option<OrNone<PathBuf>>,
     /// The most its agents may spend, such as 20/day in dollars at list price or "5000000 tokens/week"; none for no budget
     #[arg(long, value_name = "BUDGET", value_parser = parse_budget)]
     pub budget: Option<OrNone<Budget>>,
@@ -2736,6 +2736,10 @@ impl<T> OrNone<T> {
 
 fn parse_space_mode(value: &str) -> Result<OrNone<PermissionMode>, String> {
     OrNone::parse(value, parse_permission_mode)
+}
+
+fn parse_limits_file(value: &str) -> Result<OrNone<PathBuf>, String> {
+    OrNone::parse(value, |file| Ok(file.into()))
 }
 
 fn parse_budget(value: &str) -> Result<OrNone<Budget>, String> {

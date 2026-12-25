@@ -259,7 +259,13 @@ fn key_of(database: &SessionDatabase, item: &str) -> Result<String> {
 }
 
 fn read_limits(edit: &SpaceEdit) -> Result<Option<Limits>> {
-    edit.limits.as_deref().map(limits::read).transpose()
+    let Some(OrNone(file)) = &edit.limits else {
+        return Ok(None);
+    };
+    Ok(Some(match file {
+        Some(file) => limits::read(file)?,
+        None => Limits::default(),
+    }))
 }
 
 fn print_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
@@ -581,6 +587,22 @@ mod tests {
         let cleared = ran(&state, &cleared).unwrap();
         assert!(cleared.ends_with("tools: all except shell\neffort: at most high\n"));
         assert!(!cleared.contains("mode"));
+    }
+
+    #[test]
+    fn a_space_loses_its_limits_to_none_but_not_to_an_empty_file() {
+        let (directory, state) = nested();
+        let empty = directory.path().join("empty.toml");
+        fs::write(&empty, "").unwrap();
+        let before = ran(&state, &["show", OUTER]).unwrap();
+
+        let refused = ran(&state, &["set", OUTER, "--limits", empty.to_str().unwrap()]);
+        let kept = ran(&state, &["show", OUTER]).unwrap();
+        let cleared = ran(&state, &["set", OUTER, "--limits", "none"]).unwrap();
+
+        assert_eq!(refused.unwrap_err().to_string(), limits::NO_LIMITS);
+        assert_eq!(kept, before);
+        assert!(cleared.ends_with(")\nmode: yolo\n"), "{cleared}");
     }
 
     #[test_case(&["pause", INNER], "paused\n" ; "pause")]

@@ -94,7 +94,9 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
                 node,
                 definition: new_definition(cwd, definition, !disabled)?,
             };
-            (create_agent(state, &request)?, json)
+            let saved = create_agent(state, &request)?;
+            check_saved(&saved, &request.definition.limits)?;
+            (saved, json)
         }
         AgentAction::Edit {
             target,
@@ -130,7 +132,9 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
                 revision: revision.unwrap_or(current.revision),
                 definition: changed,
             };
-            (edit_agent(state, &target.agent, &request)?, target.json)
+            let saved = edit_agent(state, &target.agent, &request)?;
+            check_saved(&saved, &request.definition.limits)?;
+            (saved, target.json)
         }
         AgentAction::Pause(target) => lifecycle(state, target, LifecycleChange::Pause)?,
         AgentAction::Resume(target) => lifecycle(state, target, LifecycleChange::Resume)?,
@@ -146,6 +150,19 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
         }
     };
     write_agents(state, &[view], json, out)
+}
+
+/// Fails when the answer `view` lacks the limits that were `sent`, because a
+/// server older than limits saves an agent without them.
+fn check_saved(view: &AgentView, sent: &Limits) -> Result<()> {
+    let id = view.agent.id;
+    ensure!(
+        view.revision
+            .as_ref()
+            .is_some_and(|revision| revision.definition.limits == *sent),
+        "Agent {id} was saved without its limits, because the running Caudra server is older than this command. Restart the server with `caudra serve restart`, then set the limits with `caudra agents edit {id} --limits FILE`."
+    );
+    Ok(())
 }
 
 fn lifecycle(
@@ -279,7 +296,7 @@ mod tests {
 
     use caudra_serve::agents::AgentView;
     use caudra_storage::StateDir;
-    use caudra_storage::agents::{Agent, AliasBinding, Lifecycle};
+    use caudra_storage::agents::{Agent, AliasBinding, Lifecycle, Revision};
     use caudra_storage::id::{AgentId, SpaceId};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
@@ -288,8 +305,10 @@ mod tests {
     use tempfile::tempdir;
     use test_case::test_case;
 
-    use super::{BUILD_MODE, DEFAULT_PER_HOUR, edited, name, new_definition, write_agents};
-    use crate::cli::{AgentAction, CeilingArg, Cli, Command, InboundArg};
+    use super::{
+        BUILD_MODE, DEFAULT_PER_HOUR, check_saved, edited, name, new_definition, write_agents,
+    };
+    use crate::cli::{AgentAction, AgentDefinitionArgs, CeilingArg, Cli, Command, InboundArg};
 
     const NODE: &str = "hub";
     const ALIAS: &str = "peer_deployer";
@@ -369,18 +388,19 @@ mod tests {
         );
     }
 
+    fn edit(flags: &[&str]) -> AgentDefinitionArgs {
+        let command = ["caudra", "agents", "edit", "deployer"];
+        match parsed(&[&command, flags].concat()) {
+            Some(AgentAction::Edit { definition, .. }) => definition,
+            _ => panic!("edit did not parse"),
+        }
+    }
+
     #[test]
     fn an_edit_takes_its_limits_from_a_file_and_keeps_them_without_one() {
         let directory = tempdir().unwrap();
         let file = directory.path().join("limits.toml");
         fs::write(&file, LIMITS).unwrap();
-        let edit = |flags: &[&str]| {
-            let command = ["caudra", "agents", "edit", "deployer"];
-            match parsed(&[&command, flags].concat()) {
-                Some(AgentAction::Edit { definition, .. }) => definition,
-                _ => panic!("edit did not parse"),
-            }
-        };
         let limited = new_definition(
             CWD.to_owned(),
             edit(&["--limits", file.to_str().unwrap()]),
@@ -418,6 +438,25 @@ mod tests {
             revision: None,
             conversation: None,
         }
+    }
+
+    #[test_case(LIMITS, true; "kept")]
+    #[test_case("", false; "ignored")]
+    fn limits_an_older_server_ignored_fail_the_command(saved: &str, accepted: bool) {
+        let mut view = agent_in(GENERAL);
+        let mut definition =
+            new_definition(CWD.to_owned(), edit(&["--model", MODEL]), true).unwrap();
+        definition.limits = toml::from_str(saved).unwrap();
+        view.revision = Some(Revision {
+            agent: view.agent.id,
+            revision: 1,
+            definition,
+            created_ms: 0,
+        });
+
+        let checked = check_saved(&view, &toml::from_str(LIMITS).unwrap());
+
+        assert_eq!(checked.is_ok(), accepted);
     }
 
     #[test]
