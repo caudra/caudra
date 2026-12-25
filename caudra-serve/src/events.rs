@@ -51,7 +51,7 @@ use crate::auth::{Principal, unauthorized};
 use crate::browser::BrowserState;
 use crate::device_routes::OpenRoute;
 use crate::lifetime::{Hold, Lifetime};
-use crate::link::{InstanceView, LinkHub};
+use crate::link::{InstanceView, LinkHub, SpacesView};
 #[cfg(test)]
 use crate::manage::mcp::present;
 use crate::node::{ChangeCounts, SELF_NODE, SessionsClock};
@@ -417,8 +417,8 @@ pub(crate) struct SessionStatus {
 }
 
 /// Whether a node has a process linked now, whether the server revoked it,
-/// each linked instance's policy, and whether it lets the server manage it,
-/// as a stream tells it.
+/// each linked instance's policy, whether it lets the server manage it, and
+/// where it stands with the server's spaces, as a stream tells it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct NodePresence {
     pub node: String,
@@ -435,6 +435,10 @@ pub(crate) struct NodePresence {
     /// version, so one of the two machines needs a Caudra update.
     #[serde(skip_serializing_if = "Not::not")]
     pub incompatible: bool,
+    /// `None` while the spaces are not in use, and for a process of this
+    /// machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spaces: Option<SpacesView>,
 }
 
 /// What the streams were told: every session open anywhere, each node
@@ -2926,6 +2930,7 @@ mod tests {
                         instances: Vec::new(),
                         management: None,
                         incompatible: false,
+                        spaces: None,
                     };
                     (node.clone(), presence)
                 })

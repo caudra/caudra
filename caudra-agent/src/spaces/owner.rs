@@ -936,7 +936,7 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
         .and_then(|space| space.limits.budget.as_ref());
     let per = budget.map_or(BudgetPeriod::Month, |budget| budget.per);
     let period = per.around(day_of(now_millis()));
-    let amount = spaces.spend(&tree.within(space), period.start)?;
+    let amount = spaces.spend(&tree.within(space), period)?;
     Ok(Spent { amount, per })
 }
 

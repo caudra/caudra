@@ -20,9 +20,7 @@ use std::time::Duration;
 use caudra_computer::registry::{HubProfile, MirrorOutcome, MirrorReport, UnreadHubProfile};
 use caudra_link::control::{Control, FIREWALL_FEATURE};
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::{
-    Channel, ChannelKind, CloseCode, Link, LinkError, Management, OpenHeader, Responder,
-};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use serde::{Deserialize, Serialize};
@@ -313,11 +311,7 @@ impl LinkHub {
         if kind == NodeKind::Local {
             return Err(SHARES_STATE);
         }
-        let managed = self
-            .linked()
-            .get(id)
-            .is_some_and(|node| node.management == Management::Managing);
-        if !managed {
+        if !self.manages(id) {
             return Err(NOT_MANAGED);
         }
         if !self.firewall.syncing().insert(id.to_owned()) {

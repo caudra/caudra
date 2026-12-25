@@ -128,7 +128,7 @@ pub(super) fn resolve(
     let decision = &binding.decision;
     match (decision.state, decision.project, decision.decided_by) {
         (BindingState::Bound | BindingState::Stale, Some(project), _) => {
-            serve(registry, folder, binding, project, now)
+            serve(registry, folder, space, binding, project, now)
         }
         (BindingState::Refused, ..) => Ok(None),
         (BindingState::Absent, None, Some(DecidedBy::Operator)) => {
@@ -143,7 +143,7 @@ pub(super) fn resolve(
             Ok(None)
         }
         (BindingState::Absent, Some(project), Some(_)) => {
-            refresh(registry, folder, binding, project, now)
+            refresh(registry, folder, space, binding, project, now)
         }
         (BindingState::Suggested | BindingState::Pending, ..)
             if now.saturating_sub(binding.fingerprinted_ms) < RECHECK_AFTER_MS =>
@@ -158,12 +158,13 @@ pub(super) fn resolve(
 fn serve(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
+    space: SpaceId,
     binding: Binding,
     project: ProjectId,
     now: u64,
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
     if now.saturating_sub(binding.fingerprinted_ms) >= RECHECK_AFTER_MS {
-        return refresh(registry, folder, binding, project, now);
+        return refresh(registry, folder, space, binding, project, now);
     }
     if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS
         && let Err(error) = registry.touch(&folder.local_id, now)
@@ -181,12 +182,14 @@ fn serve(
 }
 
 /// Fingerprints a folder bound to `project` again. Roots that contradict the
-/// project's make the binding stale, else the folder's evidence is recorded
-/// for it, such as a remote renamed since. Never binds it elsewhere. A
-/// decision stored while the fingerprint was taken, such as an unbind, wins.
+/// project's make the binding stale, else the folder's evidence, such as a
+/// remote renamed since, is recorded for it where the binding [`vouches`].
+/// Never binds it elsewhere. A decision stored while the fingerprint was
+/// taken, such as an unbind, wins.
 fn refresh(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
+    space: SpaceId,
     binding: Binding,
     project: ProjectId,
     now: u64,
@@ -205,7 +208,7 @@ fn refresh(
         let state = match contradicted(registry, project, &fingerprint)? {
             true => BindingState::Stale,
             false => {
-                if vouches(binding.decision.decided_by) {
+                if vouches(registry, project, binding.decision.decided_by, space)? {
                     registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
                 }
                 BindingState::Bound
@@ -255,11 +258,22 @@ pub(super) fn current_match(
     }
 }
 
-/// Whether a binding made by `decided_by` makes the folder's evidence the
-/// project's. A marker can ship with any repository, so its remotes and
-/// roots never teach the registry what the project looks like.
-fn vouches(decided_by: Option<DecidedBy>) -> bool {
-    matches!(decided_by, Some(DecidedBy::Auto | DecidedBy::Operator))
+/// Whether the evidence of a folder of `space` becomes that of `project`, to
+/// which `decided_by` bound it. A marker can ship with any
+/// repository, so its remotes and roots never teach the registry what the
+/// project looks like. A guess does so only in the project's own space, as any
+/// agent there can give the project the remote of another repository.
+fn vouches(
+    registry: &ProjectRegistry<'_>,
+    project: ProjectId,
+    decided_by: Option<DecidedBy>,
+    space: SpaceId,
+) -> Result<bool, ProjectsError> {
+    Ok(match decided_by {
+        Some(DecidedBy::Operator) => true,
+        Some(DecidedBy::Auto) => registry.home(project)? == space,
+        Some(DecidedBy::Marker) | None => false,
+    })
 }
 
 /// Whether the folder's root commits rule out `project`'s.
@@ -334,7 +348,7 @@ fn decide(
             .project
             .filter(|_| decision.state == BindingState::Bound);
         if let Some(project) = project
-            && vouches(decision.decided_by)
+            && vouches(registry, project, decision.decided_by, home)?
         {
             registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
         }

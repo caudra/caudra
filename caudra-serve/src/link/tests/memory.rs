@@ -15,9 +15,10 @@ use caudra_agent::memory::sync::{
 };
 use caudra_agent::projects::sync as projects_sync;
 use caudra_config::LinkService;
-use caudra_link::control::{Counter, MEMORY_FEATURE, Policy, ProcessKind};
+use caudra_link::control::{Counter, Hello, MEMORY_FEATURE, Policy, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, OpenHeader};
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionMeta, CollectionPatch, CollectionStoreError,
     CreateRefusal, CreatedBy,
@@ -27,7 +28,8 @@ use caudra_storage::memory_sync::Queued;
 use caudra_storage::project_identity::Target;
 use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind};
 use caudra_storage::{StateClass, StateDir};
 use futures_lite::io::AsyncWriteExt;
 use http::header::IF_MATCH;
@@ -41,6 +43,7 @@ use tokio::{task, time};
 use super::headless::{parts, state_dir};
 use super::hub_assignments::hold;
 use super::relay::{Paired, Process, refusal};
+use super::spaces::{ACTOR, database, space};
 use super::{FIRST_EPOCH, HUB_LABEL, Rig, TestNode, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
@@ -256,13 +259,13 @@ impl Node {
         self.journal().mirrors(name).unwrap()
     }
 
-    fn create(&self, name: &str) {
+    fn create(&self, name: &str, space: SpaceId) {
         create_collection(
             &self.state(),
             &collection(name),
             &CollectionDraft::default(),
             CreatedBy::Agent,
-            GENERAL,
+            space,
         )
         .unwrap();
     }
@@ -1169,9 +1172,9 @@ async fn a_revoked_node_loses_its_memory_channel_and_cannot_open_another() {
     assert_eq!(wire.store().file(NAME).unwrap().as_deref(), Some(BODY));
 }
 
-/// A node's link to a server that offers memory sync when `offers`, and
-/// serves nothing on it: the server's end, then the node's.
-async fn bare_link(offers: bool) -> (Link, Link, TempDir) {
+/// A node's link to a server whose hello `says` changes, and that serves
+/// nothing on it: the server's end, then the node's.
+pub(super) async fn bare_link(says: impl FnOnce(&mut Hello)) -> (Link, Link, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     let paired = Paired::with(&hub).await;
@@ -1186,9 +1189,7 @@ async fn bare_link(offers: bool) -> (Link, Link, TempDir) {
         random_id().unwrap(),
         ProcessKind::Server,
     );
-    if !offers {
-        server_hello.features.remove(MEMORY_FEATURE);
-    }
+    says(&mut server_hello);
     let node_hello = hello(
         paired.identity.public(),
         random_id().unwrap(),
@@ -1205,7 +1206,12 @@ async fn bare_link(offers: bool) -> (Link, Link, TempDir) {
 #[test_case(false ; "a_server_without_memory_gets_none")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_opens_a_memory_channel_only_to_a_server_that_offers_memory(offers: bool) {
-    let (server, node, state) = bare_link(offers).await;
+    let (server, node, state) = bare_link(|hello| {
+        if !offers {
+            hello.features.remove(MEMORY_FEATURE);
+        }
+    })
+    .await;
     let policy = parts(
         &state_dir(&state),
         state.path(),
@@ -1287,6 +1293,7 @@ pub(super) fn asked(name: &str) -> SharedMeta {
         created_ms: 0,
         updated_ms: 0,
         revision: 0,
+        space: None,
     }
 }
 
@@ -1351,15 +1358,17 @@ async fn a_collection_a_node_asks_for_is_created_and_shared_with_it_alone() {
     );
 }
 
-#[test_case(true ; "a_name_the_hub_holds")]
-#[test_case(false ; "a_hub_at_its_cap")]
+#[test_case(CreateRefusal::NameTaken ; "a_name_the_hub_holds")]
+#[test_case(CreateRefusal::UnknownProject ; "a_space_of_a_hub_that_does_not_manage_the_node")]
+#[test_case(CreateRefusal::CapReached ; "a_hub_at_its_cap")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_create_the_hub_cannot_take_is_refused_with_why(taken: bool) {
+async fn a_create_the_hub_cannot_take_is_refused_with_why(reason: CreateRefusal) {
     let (mut wire, _) = Wire::hello(false).await;
     let journal = wire.journal();
     let rows = journal.collections();
-    let reason = match taken {
-        true => {
+    let mut asked = asked(FRESH);
+    match reason {
+        CreateRefusal::NameTaken => {
             rows.create(
                 &collection(FRESH),
                 &CollectionDraft::default(),
@@ -1367,9 +1376,11 @@ async fn a_create_the_hub_cannot_take_is_refused_with_why(taken: bool) {
                 GENERAL,
             )
             .unwrap();
-            CreateRefusal::NameTaken
         }
-        false => {
+        CreateRefusal::UnknownProject => {
+            asked.space = Some(made_space(&wire.state(), TEAM));
+        }
+        _ => {
             for made in 0.. {
                 let name = collection(&format!("{FULL}{made}"));
                 match rows.create(
@@ -1383,15 +1394,10 @@ async fn a_create_the_hub_cannot_take_is_refused_with_why(taken: bool) {
                     Err(error) => panic!("{error}"),
                 }
             }
-            CreateRefusal::CapReached
         }
-    };
+    }
 
-    let answer = wire
-        .ask(&SyncFrame::Create {
-            collection: asked(FRESH),
-        })
-        .await;
+    let answer = wire.ask(&SyncFrame::Create { collection: asked }).await;
 
     assert_eq!(
         answer,
@@ -1403,6 +1409,94 @@ async fn a_create_the_hub_cannot_take_is_refused_with_why(taken: bool) {
     assert!(journal.sync_members(FRESH).unwrap().is_empty());
 }
 
+/// Space `name`, made in the state directory `state`.
+fn made_space(state: &StateDir, name: &str) -> SpaceId {
+    space(
+        &database(state.persistent_path()),
+        name,
+        ALL_SPACES,
+        Limits::default(),
+    )
+}
+
+fn home(journal: &MemoryJournal, name: &str) -> SpaceId {
+    let spaces = journal.spaces().tree().unwrap();
+    spaces.home(ItemKind::Memory, name)
+}
+
+/// Puts the hub's collection `name` into `space`.
+fn place(rig: &Rig, name: &str, space: SpaceId) {
+    rig.hub_store(name);
+    let journal = rig.hub_journal();
+    journal
+        .spaces()
+        .set_home(ItemKind::Memory, name, space, ACTOR)
+        .unwrap();
+}
+
+/// A node with the spaces of the hub that manages it, and one of them.
+fn divided() -> (Rig, Node, SpaceId) {
+    let rig = sharing_hub();
+    let space = made_space(&rig.hub_state(), TEAM);
+    let node = Node::paired(&rig);
+    let hub = rig
+        .hub
+        .server
+        .links()
+        .unwrap()
+        .acceptor
+        .identity()
+        .node_id();
+    let sent = rig.hub_journal().spaces().tree_for(&node.id).unwrap();
+    node.journal()
+        .spaces()
+        .install(&hub.to_string(), &sent)
+        .unwrap();
+    (rig, node, space)
+}
+
+#[test]
+fn a_collection_made_in_a_space_stays_in_it_on_the_hub() {
+    let (rig, node, space) = divided();
+
+    node.create(FRESH, space);
+    eventually(NEVER_MIRRORED, || node.mirrors(FRESH));
+
+    assert_eq!(home(&rig.hub_journal(), FRESH), space);
+    assert_eq!(home(&node.journal(), FRESH), space);
+}
+
+#[test]
+fn a_shared_collection_arrives_in_its_space() {
+    let (rig, node, space) = divided();
+    place(&rig, TEAM, space);
+
+    joined(&rig, &node, &[TEAM]);
+    assert_eq!(home(&node.journal(), TEAM), space);
+
+    rig.unshare(TEAM, &node);
+    eventually(NEVER_REMOVED, || !node.mirrors(TEAM));
+    assert_eq!(home(&node.journal(), TEAM), GENERAL);
+}
+
+#[test]
+fn a_reconnect_keeps_the_mirror_and_unsent_notes() {
+    let (rig, mut node, space) = divided();
+    place(&rig, TEAM, space);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    joined(&rig, &node, &[TEAM]);
+    holds(&node, TEAM, NAME, Some(BODY));
+    node.unlink(&rig);
+    written(&node.store(TEAM), OTHER, FIRST_EDIT);
+
+    place(&rig, TEAM, made_space(&rig.hub_state(), TRAIL));
+    node.link(&rig);
+
+    hub_holds(&rig, TEAM, OTHER, Some(FIRST_EDIT));
+    assert_eq!(node.file(TEAM, NAME).as_deref(), Some(BODY));
+    assert_eq!(home(&node.journal(), TEAM), space);
+}
+
 #[test_case(true ; "online")]
 #[test_case(false ; "offline")]
 fn a_collection_a_node_creates_reaches_the_hub_before_its_notes(online: bool) {
@@ -1412,7 +1506,7 @@ fn a_collection_a_node_creates_reaches_the_hub_before_its_notes(online: bool) {
         node.unlink(&rig);
     }
 
-    node.create(FRESH);
+    node.create(FRESH, GENERAL);
     written(&node.store(FRESH), NAME, BODY);
     if !online {
         node.link(&rig);
@@ -1538,7 +1632,7 @@ fn a_node_whose_create_the_hub_refuses_keeps_its_notes_and_never_asks_again() {
         )
         .unwrap();
 
-    node.create(FRESH);
+    node.create(FRESH, GENERAL);
     written(&node.store(FRESH), NAME, BODY);
     eventually(NEVER_REFUSED, || {
         !node.journal().refused_creates().unwrap().is_empty()
