@@ -21,7 +21,7 @@ use caudra_storage::paths::{
 };
 use caudra_storage::permission_state::{BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE};
 use caudra_storage::project_identity::ProjectId;
-use caudra_storage::projects::{PROJECTS_DIR, project_document_dirs};
+use caudra_storage::projects::{PROJECTS_DIR, local_project_id, project_document_dirs};
 use caudra_storage::secrets::REMEMBERED_SECRETS_DIR;
 use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use caudra_storage::{SKILL_REFERENCES_DIR, checkout, ephemeral_root_of, ephemeral_roots_below};
@@ -74,7 +74,7 @@ impl PermissionManager {
         };
         let cwd = self.project().cwd.clone();
         let check = || {
-            let Some(walls) = Walls::around(&space, &cwd)? else {
+            let Some(walls) = Walls::around(&space, &self.project_cwd())? else {
                 return Ok(());
             };
             paths
@@ -90,8 +90,11 @@ struct Walls {
     view: Arc<SpaceView>,
     /// The folders of this machine that are bound to a project.
     folders: Vec<BoundFolder>,
-    /// The id of the folder the agent works in, which its plans are kept under.
+    /// The id the plans and notes of the folder the agent works in are kept
+    /// under, which is its own even below a marked folder.
     own: String,
+    /// The project of that folder.
+    own_project: Option<ProjectId>,
     /// The notes of that folder while it has no project, which are General's.
     unbound_notes: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -109,25 +112,29 @@ struct Walls {
 }
 
 impl Walls {
-    /// The walls around an agent of `space` that works in `cwd`. `None` while
-    /// no other space holds anything.
+    /// The walls around an agent of `space` that works in the canonical
+    /// `cwd`. `None` while no other space holds anything.
     fn around(space: &SpaceContext, cwd: &Path) -> Result<Option<Self>, WallError> {
         let view = space.current()?;
         let Some(state) = space.state_dir().filter(|_| view.tree().is_divided()) else {
             return Ok(None);
         };
         let folders = bound_folders(state)?;
-        let own = checkout_of(cwd).1;
+        let bound_as = checkout_of(cwd).1;
+        let own_project = folders
+            .iter()
+            .find(|folder| folder.local_id == bound_as)
+            .map(|folder| folder.project);
         let [_, notes] = project_document_dirs(state, cwd);
-        let bound = folders.iter().any(|folder| folder.local_id == own);
         let state = resolved(state.persistent_path());
         let config = resolved(&config_dir_path()?);
         let scratch = resolved(&scratch_root_path()?);
         Ok(Some(Self {
             view,
             folders,
-            own,
-            unbound_notes: (!bound).then(|| resolved(&notes)),
+            own: local_project_id(cwd),
+            own_project,
+            unbound_notes: own_project.is_none().then(|| resolved(&notes)),
             home: home().map(|home| resolved(&home)),
             notes: state.join(PROJECTS_DIR),
             collections: state.join(GLOBAL_DIR),
@@ -263,12 +270,17 @@ impl Walls {
         self.view.access(ItemKind::Project, &project.to_string())
     }
 
-    /// What is kept for a folder without a project is General's, but for the
-    /// plans of the folder the agent works in.
+    /// What is kept for a folder follows its project. Without one it is
+    /// General's, but for the plans of the folder the agent works in.
     fn notes_access(&self, local_id: &str) -> Option<Access> {
-        match self.folder(local_id) {
-            Some(folder) => self.project_access(folder.project),
-            None => (local_id == self.own || self.view.space() == GENERAL).then_some(Access::Home),
+        let own = local_id == self.own;
+        let project = match own {
+            true => self.own_project,
+            false => self.folder(local_id).map(|folder| folder.project),
+        };
+        match project {
+            Some(project) => self.project_access(project),
+            None => (own || self.view.space() == GENERAL).then_some(Access::Home),
         }
     }
 
@@ -365,7 +377,6 @@ mod tests {
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
-    use caudra_storage::projects::local_project_id;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, NewSpace};
@@ -584,6 +595,49 @@ mod tests {
             Err(WallError::HoldsClosed(_))
         ));
         read(&fixture.walls_in("plain", GENERAL), &notes.join(NOTE)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_link_has_the_notes_of_the_one_it_leads_to() {
+        let fixture = Fixture::new();
+        let link = fixture.base.join("link");
+        std::os::unix::fs::symlink(fixture.base.join("plain"), &link).unwrap();
+        let manager = mgr_with(PermissionsConfig::default(), link);
+        let [_, notes] = project_document_dirs(&fixture.state, &manager.project_cwd());
+        let note = [resource(
+            PermissionResourceKind::File,
+            &notes.join(NOTE),
+            PermissionResourceAccess::Read,
+        )];
+        let open = |space| {
+            manager.enter(&SpaceContext::enter(&fixture.state, None, space).unwrap());
+            manager.check_walls(&note).is_ok()
+        };
+
+        assert_eq!([fixture.caudra, GENERAL].map(open), [false, true]);
+    }
+
+    #[test]
+    fn a_folder_below_a_marked_one_keeps_its_notes_with_the_project() {
+        const BELOW: &str = "plain/docs";
+        let fixture = Fixture::new();
+        let folder = fixture.base.join(BELOW);
+        fs::create_dir_all(&folder).unwrap();
+        projects::write_marker(&fixture.base.join("plain"), fixture.theirs, false).unwrap();
+        projects::bind(&fixture.state, &folder, fixture.theirs, DecidedBy::Operator).unwrap();
+        let documents = project_document_dirs(&fixture.state, &folder);
+        let open = |space| {
+            let walls = fixture.walls_in(BELOW, space);
+            documents
+                .each_ref()
+                .map(|directory| write(&walls, &directory.join(NOTE)).is_ok())
+        };
+
+        assert_eq!(
+            [fixture.client, fixture.caudra, GENERAL].map(open),
+            [[true; 2], [false; 2], [false; 2]]
+        );
     }
 
     #[test_case(SKILLS_SUBDIR, "review/SKILL.md"; "skills")]
