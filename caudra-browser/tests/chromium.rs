@@ -818,15 +818,19 @@ if (top === self) {
 </script>"#;
 const REALMS_WORKER_BODY: &str =
     "onmessage = async ({ data, ports: [port] }) => port.postMessage(await eval(data));";
-/// Names what a realm can start whose requests interception never sees.
-const START_UNSEEN: &str = "(async () => { const started = []; const starts = { WebSocket: () => new WebSocket('{other}'.replace('http', 'ws')), RTCPeerConnection: () => new RTCPeerConnection(), SharedWorker: () => new SharedWorker('data:text/javascript,'), ServiceWorker: () => navigator.serviceWorker.register('/workers-sw.js') }; for (const [name, start] of Object.entries(starts)) { try { await start(); started.push(name); } catch {} } return started; })()";
-const UNSEEN_IN_A_DOCUMENT: [&str; 4] = [
+/// Names what a realm can start whose requests interception can miss.
+const START_UNSEEN: &str = "(async () => { const started = []; const starts = { WebSocket: () => new WebSocket('{other}'.replace('http', 'ws')), WebSocketStream: () => new WebSocketStream('{other}'.replace('http', 'ws')), WebTransport: () => new WebTransport('{other}'.replace('http', 'https')), RTCPeerConnection: () => new RTCPeerConnection(), webkitRTCPeerConnection: () => new webkitRTCPeerConnection(), SharedWorker: () => new SharedWorker('data:text/javascript,'), ServiceWorker: () => navigator.serviceWorker.register('/workers-sw.js'), fetchLater: () => fetchLater('{other}', { activateAfter: 0 }) }; for (const [name, start] of Object.entries(starts)) { try { await start(); started.push(name); } catch {} } return started; })()";
+const UNSEEN_IN_A_DOCUMENT: [&str; 8] = [
     "WebSocket",
+    "WebSocketStream",
+    "WebTransport",
     "RTCPeerConnection",
+    "webkitRTCPeerConnection",
     "SharedWorker",
     "ServiceWorker",
+    "fetchLater",
 ];
-const UNSEEN_IN_A_WORKER: [&str; 1] = ["WebSocket"];
+const UNSEEN_IN_A_WORKER: [&str; 3] = ["WebSocket", "WebSocketStream", "WebTransport"];
 /// Runs `{code}` in a blank popup as soon as it opened it, then loads `/second` and `/asked` in
 /// frames of the popup.
 const THROUGH_A_POPUP: &str = "(async () => { const popup = open('about:blank'); const started = popup.eval({code}); for (const path of ['/second', '/asked']) { const frame = popup.document.createElement('iframe'); const loaded = new Promise(done => frame.onload = done); frame.src = location.origin + path; popup.document.body.append(frame); await loaded; } return started; })()";
