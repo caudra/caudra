@@ -398,7 +398,7 @@ mod tests {
 
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_storage::id::SessionId;
-    use caudra_storage::project_registry::ProjectRecord;
+    use caudra_storage::project_registry::{EvidenceKind, ProjectRecord};
     use caudra_storage::secrets::{
         list_remembered_secrets, load_remembered_secret, save_remembered_secret,
     };
@@ -419,9 +419,11 @@ mod tests {
     const MACHINE: &str = "node_machine";
     const MODEL: &str = "test/model";
     const REMOTE_URL: &str = "https://github.com/owner/repo.git";
+    const RENAMED_URL: &str = "https://github.com/owner/renamed.git";
     const STATE: &str = "state";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
+    const THIRD: &str = "third";
     const WORKTREE: &str = "worktree";
     const REMOVED: &str = "removed";
     const PLAIN: &str = "plain";
@@ -477,11 +479,17 @@ mod tests {
             path
         }
 
-        fn repository(&self, name: &str) -> PathBuf {
+        /// A repository with a remote and no commit.
+        fn unborn(&self, name: &str) -> PathBuf {
             let root = self.folder(name);
             git(&root, &["init", "-q"]);
-            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
             git(&root, &["remote", "add", "origin", REMOTE_URL]);
+            root
+        }
+
+        fn repository(&self, name: &str) -> PathBuf {
+            let root = self.unborn(name);
+            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
             root
         }
 
@@ -546,6 +554,18 @@ mod tests {
                 .project_registry()
                 .list()
                 .unwrap()
+        }
+
+        /// How many root commits and remotes `project` is known by.
+        fn known_by(&self, project: ProjectId) -> [usize; 2] {
+            let database = open(&self.state).unwrap();
+            let known = database.project_registry().evidence(project).unwrap();
+            [EvidenceKind::Root, EvidenceKind::Remote].map(|kind| {
+                known
+                    .iter()
+                    .filter(|record| record.evidence.kind == kind)
+                    .count()
+            })
         }
 
         fn create_project(&self) -> ProjectId {
@@ -921,6 +941,66 @@ mod tests {
         let tree = open(&fixture.state).unwrap().spaces().tree().unwrap();
         let project = made.project.to_string();
         assert_eq!(tree.home(ItemKind::Project, &project), space);
+    }
+
+    /// The remote is all that the project has, as when an agent of its space
+    /// set it in an empty repository.
+    #[test_case(false, false, [[0, 1], [0, 1]] ; "guessed_from_another_space")]
+    #[test_case(true, false, [[1, 1], [1, 2]] ; "guessed_from_its_own_space")]
+    #[test_case(false, true, [[1, 1], [1, 2]] ; "confirmed_by_the_user")]
+    fn a_project_learns_from_a_folder_of_its_space_or_by_the_users_yes(
+        own: bool,
+        confirmed: bool,
+        learned: [[usize; 2]; 2],
+    ) {
+        let fixture = Fixture::new();
+        let theirs = space(&fixture.state, NAME);
+        let resolver = fixture.resolver(true);
+        let made = resolver.project_at(&fixture.unborn(FIRST), theirs, START);
+        let project = made.unwrap().project;
+        let folder = fixture.repository(SECOND);
+        let opened_in = if own { theirs } else { GENERAL };
+
+        let found = resolver.project_at(&folder, opened_in, START).unwrap();
+        assert_eq!(found.project, project, "{SAME_PROJECT}");
+        if confirmed {
+            bind(&fixture.state, &folder, project, DecidedBy::Operator).unwrap();
+        }
+        let at_first = fixture.known_by(project);
+        git(&folder, &["remote", "set-url", "origin", RENAMED_URL]);
+        resolver.project_at(&folder, opened_in, START + RECHECK_AFTER_MS);
+
+        assert_eq!([at_first, fixture.known_by(project)], learned);
+    }
+
+    /// The user opened a clone on the hub too, in General, where it looks like
+    /// the project of another space that has its remote.
+    #[test]
+    fn a_guess_on_the_hub_takes_no_project_of_a_machine() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let theirs = space(&hub_state, NAME);
+        let on_the_hub = Resolver::new(hub_state.clone(), true);
+        let made = on_the_hub.project_at(&fixture.unborn(FIRST), theirs, START);
+        let clone = fixture.repository(SECOND);
+        let guessed = on_the_hub.project_at(&clone, GENERAL, START);
+        assert_eq!(guessed, made, "{SAME_PROJECT}");
+        let on_the_machine = fixture.clone_of(&clone, THIRD);
+        let resolver = fixture.resolver(true);
+        let own = resolver
+            .project_at(&on_the_machine, GENERAL, START)
+            .unwrap();
+
+        let hub = HubProjects::open(&hub_state).unwrap();
+        let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
+        let offered = node.offer(&BTreeSet::new()).unwrap();
+        hub.offer(MACHINE, &offered, &BTreeMap::new(), START)
+            .unwrap();
+
+        let database = open(&hub_state).unwrap();
+        let registry = database.project_registry();
+        assert_eq!(registry.canonical(own.project).unwrap(), own.project);
+        assert_eq!(registry.home(own.project).unwrap(), GENERAL);
     }
 
     #[test_case(true, BindingState::Bound ; "auto_bind_binds")]
