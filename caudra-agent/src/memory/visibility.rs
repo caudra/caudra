@@ -480,6 +480,7 @@ mod tests {
         let fixture = Fixture::new(DecidedBy::Operator);
         let folder = fixture.cwd.with_file_name(NEAR);
         fs::create_dir(&folder).unwrap();
+        projects::write_marker(&folder, ProjectId::generate(), false).unwrap();
         let general = fixture.context(GENERAL);
         let folders = || {
             let config = ProjectsConfig::default();
