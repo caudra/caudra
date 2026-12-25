@@ -2,4 +2,7 @@
     <color name="launch_surface">#131219</color>
     <color name="launch_ink">#F5F5F2</color>
     <color name="launch_grid">#292831</color>
+    <color name="widget_surface">#302D3A</color>
+    <color name="widget_ink">#C6C2D3</color>
+    <color name="widget_ripple">#45434F</color>
 </resources>
