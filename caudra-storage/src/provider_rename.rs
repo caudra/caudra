@@ -19,6 +19,7 @@ use crate::provider_accounts::{
     ACTIVE_PROVIDER_ACCOUNT_SELECTIONS, merge_usage, provider_accounts_root, validate_provider_slug,
 };
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
+use crate::spaces::rewrite_limits;
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
 use crate::thinking::SELECTED_BY_MODEL;
 use crate::{StateClass, StateDir, StorageError, atomic_write_permissions, sync_parent_dir};
@@ -33,6 +34,8 @@ const LOG_OPERATION: &str = "provider_rename_log";
 const READ_OPERATION: &str = "provider_history_read";
 const MOVE_OPERATION: &str = "provider_rename";
 const SPEC_SEPARATOR: &str = "/";
+/// Who changed the limits that name a renamed provider or account.
+pub(crate) const RENAME_ACTOR: &str = "providers";
 /// Each slug a rename gave up, and the slug that took its place.
 pub const RENAMED: StateKey = StateKey {
     name: "providers.renamed",
@@ -326,6 +329,9 @@ fn move_rows(
             params![old, new],
         )?;
     }
+    moved.rows += rewrite_limits(transaction, RENAME_ACTOR, |limits| {
+        limits.rename_provider(from, to)
+    })?;
     for key in SPEC_STATE {
         moved.state_rows += rewrite_state(transaction, key, |value| respec(value, &old, &new))?;
     }
@@ -488,6 +494,8 @@ mod tests {
 
     use super::*;
     use crate::sessions::{SESSIONS_DB_FILE, Session};
+    use crate::spaces::GENERAL;
+    use crate::spaces::limits::ItemSet;
     use crate::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 
     const FROM: &str = "ninfer-4090";
@@ -543,8 +551,8 @@ mod tests {
         format!("{provider}/{MODEL}")
     }
 
-    /// One session, one usage bucket, one calibration and one stored choice
-    /// of each kind for every provider.
+    /// One session, one usage bucket, one calibration, one stored choice of
+    /// each kind and one blocked model for every provider.
     fn record(dir: &StateDir, providers: &[&str]) {
         let mut database = SessionDatabase::open(dir).unwrap();
         let ledger = UsageLedger::open(dir).unwrap();
@@ -577,6 +585,12 @@ mod tests {
                 .unwrap();
         }
         let specs: Vec<String> = providers.iter().map(|provider| spec(provider)).collect();
+        database
+            .spaces()
+            .update(GENERAL, None, RENAME_ACTOR, |general| {
+                general.limits.models.chat = Some(ItemSet::Except(specs.iter().cloned().collect()));
+            })
+            .unwrap();
         state::set(dir, SCOPE_GLOBAL, FAVORITES, &specs).unwrap();
         state::set(
             dir,
@@ -612,6 +626,10 @@ mod tests {
             ("sessions", "SELECT model FROM sessions"),
             ("usage", "SELECT provider FROM usage_ledger"),
             ("calibration", "SELECT provider FROM token_calibration"),
+            (
+                "limits",
+                "SELECT value FROM spaces, json_each(limits, '$.models.chat.except')",
+            ),
         ] {
             let mut statement = connection.prepare(sql).unwrap();
             for value in statement

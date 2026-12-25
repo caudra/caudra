@@ -158,15 +158,17 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use caudra_config::{ProfileToolDefault, ProfileToolPolicy};
+    use caudra_storage::StateDir;
     use caudra_storage::memory_journal::EntryOrigin;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::json;
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
-    use super::{entries, memory, register, skill, static_description};
+    use super::{entries, register, skill, static_description};
     use crate::AgentMode;
     use crate::agent::tool_dispatch::{Emit, run};
+    use crate::memory::store::MemoryStore;
     use crate::permissions::PermissionMode;
     use crate::template::Vars;
     use crate::tools::registry::{Tool, ToolEffect, ToolSource};
@@ -204,7 +206,7 @@ pub(crate) mod tests {
     #[test_case(true ; "batch")]
     fn incognito_yolo_allows_memory_reads_but_never_writes(batch: bool) {
         let cwd = tempdir();
-        let store = memory::open_store(cwd.path()).unwrap();
+        let store = MemoryStore::for_cwd(&StateDir::resolve().unwrap(), cwd.path()).unwrap();
         store.write(NOTE, ORIGINAL, &EntryOrigin::External).unwrap();
         let mut ctx = stub_ctx_in(cwd.path(), Vec::new());
         ctx.mode = AgentMode::ReadOnly;

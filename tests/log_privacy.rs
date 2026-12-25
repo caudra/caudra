@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use caudra_agent::memory::collections::Collections;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
@@ -434,8 +435,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
             event_tx: EventSender::new(raw_tx, 0),
             tools: json!([]),
             tools_fixed: false,
-            memory_store: None,
-            recall_collections: Vec::new(),
+            collections: Collections::default(),
         },
     )
     .with_answers(Arc::clone(&answers));

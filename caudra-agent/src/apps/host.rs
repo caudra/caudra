@@ -1,7 +1,7 @@
-//! What an app's tool reaches from an agent session: the system clock, the secrets the session's
-//! shell commands receive, requests through the installed transport under `[apps]`'s network
-//! policy, the user's connections, decision engine and MCP servers. A session's cancellation
-//! stops the call.
+//! What an app's tool reaches from an agent session: the system clock, the secrets of the app's
+//! own space, requests through the installed transport under `[apps]`'s network policy, the
+//! user's connections, decision engine and MCP servers, all within the limits of the space the
+//! call runs in. A session's cancellation stops the call.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use caudra_apps::{
     HostFailure, HttpAnswer, McpAnswer, McpCall, McpFailure, OutboundRequest, Secret,
 };
 use caudra_config::global_env_value;
-use caudra_config::shell_env::ShellEnvConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_integrations::cutoff::Cutoff;
 use caudra_integrations::transport::Method;
 use caudra_storage::StateDir;
@@ -21,10 +21,12 @@ use serde_json::Value;
 use smol::{Task, Timer};
 use workcell_js_runtime::StopHandle;
 
+use super::held::SpaceConnections;
 use super::mcp::{self, McpPool};
-use super::{AppTransport, Connections, decisions, settings};
+use super::{AppTransport, Connections, decisions, refused, settings};
 use crate::cancel::CancelToken;
 use crate::secrets::SessionSecrets;
+use crate::secrets::scope::SpaceShellEnv;
 
 pub const UNSET_SECRET: &str = "is not set: save it with request_secret, or in /secrets";
 pub const NO_TRANSPORT: &str = "HTTP is unavailable in this process";
@@ -32,20 +34,23 @@ pub const CANCELLED: &str = "the call was cancelled";
 pub const CONNECTION_TIMED_OUT: &str = "the connection call took longer than its timeout";
 pub const UNKNOWN_OUTCOME: &str = "the request may already have reached the service";
 
-/// Where a session's secrets come from, in the order a name is looked up.
+/// Where an app's secrets come from, in the order a name is looked up.
 #[derive(Clone, Default)]
 pub struct SecretSources {
+    /// Those of the session that calls the app, unless it works in another space than the app's.
     pub session: Option<SessionSecrets>,
-    pub shell_env: ShellEnvConfig,
+    pub shell_env: SpaceShellEnv,
 }
 
 /// One call's host. Each call gets its own, and the session's cancellation stops the call
 /// until the host is dropped.
 pub struct AgentAppHost {
+    /// Whose limits hold for the call, and which pays for it.
+    space: SpaceContext,
     secrets: SecretSources,
     transport: Option<Arc<dyn AppTransport>>,
     allow_private_network: bool,
-    connections: Option<Arc<dyn Connections>>,
+    connections: Option<Arc<SpaceConnections>>,
     /// Where the decision engine's service, log and spend live.
     state: Option<StateDir>,
     mcp: Option<Arc<McpPool>>,
@@ -55,6 +60,7 @@ pub struct AgentAppHost {
 
 impl AgentAppHost {
     pub fn new(
+        space: SpaceContext,
         secrets: SecretSources,
         connections: Option<Arc<dyn Connections>>,
         cancel: CancelToken,
@@ -64,7 +70,9 @@ impl AgentAppHost {
             secrets,
             transport: settings.transport,
             allow_private_network: settings.config.allow_private_network,
-            connections,
+            connections: connections
+                .map(|saved| Arc::new(SpaceConnections::new(saved, space.clone()))),
+            space,
             state: None,
             mcp: None,
             cancel,
@@ -82,6 +90,11 @@ impl AgentAppHost {
         }
     }
 
+    /// The space whose limits hold for the call.
+    pub fn space(&self) -> &SpaceContext {
+        &self.space
+    }
+
     fn lookup(&self, name: &str) -> Option<String> {
         let session = self.secrets.session.as_ref().and_then(|secrets| {
             secrets
@@ -91,7 +104,7 @@ impl AgentAppHost {
                 .and_then(|(_, value)| value.into_string().ok())
         });
         session
-            .or_else(|| self.secrets.shell_env.set.get(name).cloned())
+            .or_else(|| self.secrets.shell_env.config.set.get(name).cloned())
             .or_else(|| global_env_value(name).ok().flatten())
             .filter(|value| !value.is_empty())
     }
@@ -116,6 +129,7 @@ impl AppHost for AgentAppHost {
         let Some(transport) = &self.transport else {
             return Err(HostFailure::new(FailureKind::Unavailable, NO_TRANSPORT));
         };
+        self.space.check_url(&request.url).map_err(refused)?;
         let sending = transport.send(request, self.allow_private_network);
         let cancelled = async {
             self.cancel.cancelled().await;
@@ -164,7 +178,7 @@ impl AppHost for AgentAppHost {
     /// Asks no permission: the app declared `decisions`, and the user approved that at publish.
     fn decide(&self, call: DecisionCall) -> Result<Value, DecisionFailure> {
         let state = self.state.as_ref().ok_or_else(decisions::stateless)?;
-        decisions::decide(state, call, &self.cancel)
+        decisions::decide(state, &self.space, call, &self.cancel)
     }
 
     /// Asks no permission: the user granted the tools at publish or bind.
@@ -173,7 +187,7 @@ impl AppHost for AgentAppHost {
             .mcp
             .as_ref()
             .ok_or_else(|| HostFailure::new(FailureKind::Unavailable, NO_MCP))?;
-        pool.call(call, &self.cancel)
+        pool.call(&self.space, call, &self.cancel)
     }
 
     fn watch(&self, stop: StopHandle) {
@@ -188,39 +202,35 @@ impl AppHost for AgentAppHost {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::future::ready;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
     use std::time::Duration;
 
+    use caudra_apps::Method as AppMethod;
     use caudra_apps::bindings::Available;
     use caudra_apps::host::MAX_HTTP_TIMEOUT;
     use caudra_integrations::api::ApiRequest;
     use caudra_integrations::transport::MAX_JSON_BYTES;
+    use serde_json::json;
     use test_case::test_case;
 
     use super::*;
-    use crate::apps::Connections;
+    use crate::apps::{Connections, Sending};
 
     const NAME: &str = "CAUDRA_TEST_APP_HOST_TOKEN";
     const CONFIGURED: &str = "from-shell-env";
+    const OPEN_SITE: &str = "https://open.example.com/";
+    const BLOCKED_SITE: &str = "https://blocked.example.com/";
+    const OK: u16 = 200;
 
     fn host(set: &[(&str, &str)]) -> AgentAppHost {
-        let shell_env = ShellEnvConfig {
-            set: set
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect::<BTreeMap<_, _>>(),
-            ..ShellEnvConfig::default()
-        };
-        AgentAppHost::new(
-            SecretSources {
-                session: None,
-                shell_env,
-            },
-            None,
-            CancelToken::none(),
-        )
+        let mut secrets = SecretSources::default();
+        for (name, value) in set {
+            let set = &mut secrets.shell_env.config.set;
+            set.insert((*name).to_owned(), (*value).to_owned());
+        }
+        AgentAppHost::new(SpaceContext::detached(), secrets, None, CancelToken::none())
     }
 
     #[test]
@@ -247,9 +257,18 @@ mod tests {
         claimed_after: Sender<bool>,
     }
 
+    fn saved() -> Vec<Available> {
+        vec![Available {
+            id: NAME.to_owned(),
+            service: String::new(),
+            label: String::new(),
+            identity: String::new(),
+        }]
+    }
+
     impl Connections for Held {
         fn available(&self) -> Result<Vec<Available>, String> {
-            Ok(Vec::new())
+            Ok(saved())
         }
 
         fn call(&self, _call: ConnectionCall, cutoff: Arc<Cutoff>) -> ConnectionAnswer {
@@ -276,6 +295,7 @@ mod tests {
                 max_body: MAX_JSON_BYTES,
             }),
             timeout: MAX_HTTP_TIMEOUT,
+            follows_redirects: true,
         }
     }
 
@@ -297,7 +317,8 @@ mod tests {
             claimed_after,
         });
         let (trigger, cancel) = CancelToken::new();
-        let host = AgentAppHost::new(SecretSources::default(), Some(held), cancel);
+        let space = SpaceContext::detached();
+        let host = AgentAppHost::new(space, SecretSources::default(), Some(held), cancel);
 
         let answer = thread::scope(|scope| {
             let calling = scope.spawn(|| host.connection(request(method)));
@@ -311,6 +332,65 @@ mod tests {
         assert_eq!(
             claims_after.recv_timeout(Duration::from_secs(60)),
             Ok(false)
+        );
+    }
+
+    /// Answers every request, and has a connection nothing may call.
+    struct Outside;
+
+    impl AppTransport for Outside {
+        fn send(&self, _request: OutboundRequest, _allow_private_network: bool) -> Sending {
+            Box::pin(ready(Ok(HttpAnswer {
+                status: OK,
+                headers: Vec::new(),
+                body: Vec::new(),
+                truncated: false,
+            })))
+        }
+    }
+
+    impl Connections for Outside {
+        fn available(&self) -> Result<Vec<Available>, String> {
+            Ok(saved())
+        }
+
+        fn call(&self, _call: ConnectionCall, _cutoff: Arc<Cutoff>) -> ConnectionAnswer {
+            unreachable!("the space blocks it")
+        }
+    }
+
+    fn held_to(limits: Value) -> AgentAppHost {
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached().with_limits(NAME, limits).unwrap();
+        let saved = Some(Arc::new(Outside) as Arc<dyn Connections>);
+        AgentAppHost {
+            transport: Some(Arc::new(Outside)),
+            ..AgentAppHost::new(space, SecretSources::default(), saved, CancelToken::none())
+        }
+    }
+
+    #[test_case(OPEN_SITE, true; "an_open_one")]
+    #[test_case(BLOCKED_SITE, false; "a_blocked_one")]
+    fn a_request_goes_only_to_a_website_of_the_space(url: &str, sent: bool) {
+        let host = held_to(json!({"websites": {"except": ["blocked.example.com"]}}));
+        let answer = host.send(OutboundRequest {
+            method: AppMethod::Get,
+            url: url.parse().unwrap(),
+            headers: Vec::new(),
+            body: None,
+            timeout: MAX_HTTP_TIMEOUT,
+            max_response_bytes: MAX_JSON_BYTES,
+        });
+        assert_eq!(answer.is_ok(), sent, "{answer:?}");
+    }
+
+    #[test]
+    fn a_connection_the_space_blocks_is_not_called() {
+        let host = held_to(json!({"connections": {"only": ["github:*"]}}));
+        let answer = host.connection(request(Method::Get));
+        assert_eq!(
+            answer.reply.err().map(|failure| failure.kind),
+            Some(FailureKind::Refused)
         );
     }
 }

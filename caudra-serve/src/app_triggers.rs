@@ -18,10 +18,12 @@
 //! delivery turned away for any reason of the webhook answers the same 404, so the route tells no
 //! one which apps and triggers exist; one that verified and could not be recorded answers 503.
 //!
-//! A commissioned session opens on this server's own ACP host as a page's would, in the
-//! canonical form of a directory under one of the roots the app declares, titled for the app and
-//! the trigger, in Ask mode whatever the default mode, with the handler's prompt as its first user
-//! message. The handler gets the session's id once the prompt went in. When the session's first
+//! A commissioned session opens on this server's own ACP host as a page's would, in the space the
+//! app belongs to and the canonical form of a directory under one of the roots the app declares,
+//! titled for the app and the trigger, in Ask mode whatever the default mode, with the handler's
+//! prompt as its first user message. When that space may not work in the directory, the handler
+//! learns only that no session opened, and the server's log says why. The handler gets the
+//! session's id once the prompt went in. When the session's first
 //! turn ends, the app's `on_commission_finished` runs with how it ended and the text of its last
 //! reply; a commission whose end this server did not see, because it stopped or lost the
 //! session's connection, is recorded as cancelled when the next server starts. A session that
@@ -35,7 +37,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,9 +50,10 @@ use axum::routing::post;
 use axum::{Json, Router};
 use caudra_agent::apps::health::{Dependencies, DependencyStamp};
 use caudra_agent::apps::host::AgentAppHost;
-use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
+use caudra_agent::apps::{home_host, shared, trigger_policy};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
+use caudra_agent::spaces::check_folder;
 use caudra_apps::health::preflight;
 use caudra_apps::host::StopHandle;
 use caudra_apps::meta::AppMeta;
@@ -64,6 +67,7 @@ use caudra_apps::{
     Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::apps::AppBinding;
 use caudra_storage::id::SessionId;
@@ -234,20 +238,25 @@ impl Commissioner {
         }
     }
 
-    /// Opens the session `request` asks for on behalf of `app`'s `trigger`, and answers its id
-    /// once the prompt went in, recorded in `apps` so the end of its first turn runs the app's
-    /// `on_commission_finished`. Gives up once the request's time is up or `cancel` fires; one
-    /// given up on after `session/new` was sent fails as an unknown outcome. Blocks; never call
-    /// it on the runtime.
+    /// Opens the session `request` asks for on behalf of `app`'s `trigger`, in the app's own
+    /// `space`, and answers its id once the prompt went in, recorded in `apps` so the end of its
+    /// first turn runs the app's `on_commission_finished`. Gives up once the request's time is up
+    /// or `cancel` fires; one given up on after `session/new` was sent fails as an unknown
+    /// outcome. Blocks; never call it on the runtime.
     fn commission(
         &self,
         app: &str,
         trigger: &str,
+        space: &SpaceContext,
         request: CommissionRequest,
         cancel: &CancelToken,
         apps: &Arc<Apps>,
     ) -> Result<String, CommissionFailure> {
         let cwd = admitted_cwd(&request.cwd, &request.roots)?;
+        if let Err(error) = check_folder(space, &cwd) {
+            tracing::info!(%app, %trigger, cwd = %cwd.display(), %error, "the space of an app refused the session it commissioned");
+            return Err(HostFailure::new(FailureKind::Refused, NOT_OPENED).into());
+        }
         let slot = Working::take(&self.working).ok_or_else(|| {
             HostFailure::new(
                 FailureKind::Unavailable,
@@ -274,12 +283,20 @@ impl Commissioner {
         let mut stage = Stage::Unsent;
         let deadline = OPEN_TIMEOUT.min(request.timeout);
         let prompt = framed_prompt(&request.prompt, &request.attach);
+        let mut new = json!({
+            "cwd": cwd,
+            "mcpServers": [],
+            "_meta": { "caudra": { "space": space.held().space() } },
+        });
+        if let Some(model) = &request.model {
+            new["_meta"]["caudra"]["model"] = json!(model);
+        }
         let record = |session: &str| {
             apps.commissioned(app, trigger, session)
                 .map_err(|error| error.to_string())
         };
         let opened = self.runtime.block_on(async {
-            let opening = client.open(&prompt, &request.model, &cwd, &title, record, &mut stage);
+            let opening = client.open(new, &title, &prompt, record, &mut stage);
             tokio::select! {
                 opened = tokio::time::timeout(deadline, opening) => {
                     opened.unwrap_or(Err(Stopped::TimedOut))
@@ -446,15 +463,14 @@ struct Client {
 }
 
 impl Client {
-    /// Opens the session in `cwd`, switches it to Ask, names it, has `record` keep its commission,
-    /// and sends the prompt without waiting for its turn, telling `stage` how far it got. A
-    /// session `record` refused never gets its prompt.
+    /// Opens the session `new` asks for, switches it to Ask, names it, has `record` keep its
+    /// commission, and sends the prompt without waiting for its turn, telling `stage` how far it
+    /// got. A session `record` refused never gets its prompt.
     async fn open(
         &mut self,
-        prompt: &str,
-        model: &Option<String>,
-        cwd: &Path,
+        new: Value,
         title: &str,
+        prompt: &str,
         record: impl FnOnce(&str) -> Result<(), String>,
         stage: &mut Stage,
     ) -> Result<String, Stopped> {
@@ -468,10 +484,6 @@ impl Client {
                     format!("{HOST_GONE}: {refusal}"),
                 ))
             })?;
-        let mut new = json!({ "cwd": cwd, "mcpServers": [] });
-        if let Some(model) = model {
-            new["_meta"] = json!({ "caudra": { "model": model } });
-        }
         *stage = Stage::Opening;
         let opened = self
             .call(NEW_ID, SESSION_NEW, new)
@@ -622,8 +634,15 @@ impl AppHost for TriggerHost<'_> {
     }
 
     fn commission(&self, request: CommissionRequest) -> Result<String, CommissionFailure> {
-        self.commissioner
-            .commission(self.app, self.trigger, request, &self.cancel, self.apps)
+        let space = self.host.space();
+        self.commissioner.commission(
+            self.app,
+            self.trigger,
+            space,
+            request,
+            &self.cancel,
+            self.apps,
+        )
     }
 
     fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
@@ -864,20 +883,22 @@ impl Triggers {
             if cancel.is_cancelled() {
                 break;
             }
-            let host = TriggerHost {
-                host: AgentAppHost::new(
-                    web_secrets(),
-                    Some(connections(&self.state_dir)),
-                    cancel.clone(),
-                )
-                .serving_in(Some(self.state_dir.clone())),
-                apps: &apps,
-                commissioner: &self.commissioner,
-                mail: self.mail.as_deref(),
-                notices: self.notices.as_ref(),
-                cancel: cancel.clone(),
-                app: &occurrence.app,
-                trigger: &occurrence.trigger,
+            let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
+            let host = match home_host(&self.state_dir, app, cancel.clone()) {
+                Ok(host) => TriggerHost {
+                    host,
+                    apps: &apps,
+                    commissioner: &self.commissioner,
+                    mail: self.mail.as_deref(),
+                    notices: self.notices.as_ref(),
+                    cancel: cancel.clone(),
+                    app,
+                    trigger,
+                },
+                Err(error) => {
+                    tracing::warn!(%app, %trigger, occurrence = %key, %error, "the space of an app did not open for its trigger");
+                    continue;
+                }
             };
             let denied = |spec: &ToolSpec, event: &Value| {
                 trigger_refusal(load_global_permissions(), &occurrence.app, spec, event)
@@ -886,7 +907,6 @@ impl Triggers {
                 let context = dependencies.context(clock(), apps.stalled_after());
                 preflight(meta, revision, bindings, &context)
             };
-            let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
             match apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready) {
                 Ok(Fired::Ran(invocation)) => {
                     tracing::info!(%app, %trigger, occurrence = %key, run = %invocation.run, "an app's trigger ran");
@@ -1016,7 +1036,9 @@ impl Triggers {
         let apps = shared(&self.state_dir)
             .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the apps did not open for a webhook"))
             .ok()?;
-        let host = AgentAppHost::new(web_secrets(), None, CancelToken::none());
+        let host = home_host(&self.state_dir, app, CancelToken::none())
+            .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the space of an app did not open for its webhook"))
+            .ok()?;
         Some(apps.receive_webhook(app, trigger, delivery, &trigger_policy(), &host))
     }
 }
@@ -1158,7 +1180,9 @@ mod tests {
     use caudra_agent::apps::shared;
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::apps::TRIGGER_ASKED;
+    use caudra_agent::engine::run_in_process;
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
+    use caudra_agent::projects;
     use caudra_apps::bindings::{Holder, mcp_binding, session_binding};
     use caudra_apps::meta::McpRole;
     use caudra_apps::sessions::framed_prompt;
@@ -1170,10 +1194,17 @@ mod tests {
     use caudra_apps::{Apps, Bundle, CommissionFailure, CommissionRequest, FailureKind};
     use caudra_config::InboundPolicy;
     use caudra_config::global_config_dir;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::apps::{Principal, RunRecord, RunStatus};
-    use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
+    use caudra_storage::id::{SessionId, SpaceId};
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::secrets::save_remembered_secret;
+    use caudra_storage::sessions::{
+        PermissionMode, SessionDatabase, StoredInboundPolicy, StoredPeerControls,
+    };
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace, scoped};
     use caudra_terminal_host::status::PaneState;
     use futures_lite::future;
     use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1203,6 +1234,9 @@ mod tests {
     const APP: &str = "ticker";
     const OPENER: &str = "opener";
     const APP_FILE: &str = "app.ts";
+    const HOME: &str = "Company";
+    const PROJECT: &str = "api";
+    const ACTOR: &str = "test";
     const HOURLY: &str = "hourly";
     const PUSHED: &str = "pushed";
     const HUB: &str = "hub";
@@ -1576,8 +1610,26 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
     }
 
     fn commission(fake: &Fake, request: CommissionRequest) -> Result<String, CommissionFailure> {
+        let home = SpaceContext::enter_home(&fake.state_dir(), ItemKind::App, APP).unwrap();
+        let cancel = CancelToken::none();
         fake.commissioner
-            .commission(APP, HOURLY, request, &CancelToken::none(), &fake.apps)
+            .commission(APP, HOURLY, &home, request, &cancel, &fake.apps)
+    }
+
+    /// Moves the app [`APP`] from General to a new space.
+    fn move_out(state: &StateDir) -> SpaceId {
+        run_in_process();
+        let database = SessionDatabase::open_state(state).unwrap();
+        let spaces = database.spaces();
+        let space = NewSpace {
+            name: HOME.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let home = spaces.create(space, ACTOR).unwrap().id;
+        spaces.set_home(ItemKind::App, APP, home, ACTOR).unwrap();
+        home
     }
 
     /// The next `count` requests the host heard, or a failed test once it hears no more.
@@ -1640,7 +1692,10 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             unreachable!();
         };
         assert_eq!(new["params"]["cwd"], json!(fs::canonicalize(&cwd).unwrap()));
-        assert_eq!(new["params"]["_meta"]["caudra"]["model"], MODEL);
+        assert_eq!(
+            new["params"]["_meta"]["caudra"],
+            json!({ "space": GENERAL, "model": MODEL })
+        );
         assert_eq!(mode["params"]["configId"], PERMISSIONS_OPTION);
         assert_eq!(mode["params"]["value"], ASK_MODE);
         assert_eq!(rename["params"]["title"], format!("{APP} · {HOURLY}"));
@@ -1651,6 +1706,43 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         for request in [mode, rename, prompt] {
             assert_eq!(request["params"]["sessionId"], session);
         }
+    }
+
+    #[test]
+    fn a_commission_opens_in_the_apps_home() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(&runtime, Script::default());
+        let home = move_out(&fake.state_dir());
+
+        commission(&fake, request(&cwd, root.path(), None)).unwrap();
+
+        let opened = &requests(&fake.hearing, 2)[1];
+        assert_eq!(
+            opened["params"]["_meta"]["caudra"],
+            json!({ "space": home })
+        );
+    }
+
+    #[test]
+    fn a_refused_commission_names_no_project_or_space() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(&runtime, Script::default());
+        let state = fake.state_dir();
+        move_out(&state);
+        let project = SessionDatabase::open_state(&state)
+            .unwrap()
+            .project_registry()
+            .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        projects::bind(&state, &cwd, project, DecidedBy::Operator).unwrap();
+
+        let refused = commission(&fake, request(&cwd, root.path(), None)).unwrap_err();
+
+        assert_eq!(refused.failure.kind, FailureKind::Refused);
+        assert_eq!(refused.failure.message, NOT_OPENED);
     }
 
     /// Where a commission asks a session to open, beside its root.
@@ -1742,6 +1834,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             .commission(
                 UNINSTALLED,
                 HOURLY,
+                &SpaceContext::detached(),
                 request(&cwd, root.path(), None),
                 &CancelToken::none(),
                 &fake.apps,
@@ -1840,6 +1933,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
                 let commissioned = fake.commissioner.commission(
                     APP,
                     HOURLY,
+                    &SpaceContext::detached(),
                     CommissionRequest {
                         timeout,
                         ..request(&cwd, root.path(), None)
@@ -2013,6 +2107,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         install(&state_dir, Arc::clone(&pool));
         let server = pool
             .server(
+                &SpaceContext::detached(),
                 LINEAR,
                 Instant::now() + DISCOVERY_TIMEOUT,
                 &CancelToken::none(),
@@ -2425,6 +2520,20 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         assert_eq!(first.get("duplicate"), None);
         assert_eq!(again["duplicate"], true);
         println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_webhook_verifies_with_the_homes_secret() {
+        let server = hooked();
+        let path = format!("/apps/webhooks/{APP}/{PUSHED}");
+        let status = || deliver(&server, &path, Signing::Caudra(SECRET_VALUE)).0;
+        assert_eq!(status(), StatusCode::NOT_FOUND);
+
+        let home = move_out(&server.state_dir);
+        let secret = scoped(home, SECRET_NAME);
+        save_remembered_secret(&server.state_dir, &secret, SECRET_VALUE).unwrap();
+
+        assert_eq!(status(), StatusCode::ACCEPTED);
     }
 
     #[test_case("/apps/webhooks/nobody/pushed", Signing::Caudra(SECRET_VALUE) ; "unknown_app")]

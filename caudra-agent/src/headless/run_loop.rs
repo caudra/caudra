@@ -3869,6 +3869,7 @@ mod tests {
         StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
         StoredQueuedPrompt, StoredSeenVersions, StoredSubagent, StoredSubagentOutcome,
     };
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
     use caudra_storage::{StateDir, StorageError, now_epoch};
@@ -4891,6 +4892,7 @@ mod tests {
                 mode: None,
                 profile: None,
                 model: Default::default(),
+                limits: None,
                 output_schema: None,
             },
             false,
@@ -10573,7 +10575,7 @@ mod tests {
             };
             journal
                 .collections()
-                .create(&team, &draft, CreatedBy::Operator, None)
+                .create(&team, &draft, CreatedBy::Operator, GENERAL)
                 .unwrap();
             let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();

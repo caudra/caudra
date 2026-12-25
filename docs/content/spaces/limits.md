@@ -1,0 +1,173 @@
+---
+title: "Limits"
+description: "What a space can limit, how the limits of several levels combine, and what an agent sees when something is blocked."
+---
+
+Limits say what the agents of a [space](/docs/spaces/) may use and what they may spend. A limit only takes something away. It never grants what a setting or a [permission rule](/docs/permissions/) refuses.
+
+## How limits combine
+
+Something is allowed only if every level above the agent allows it. The baseline of all spaces comes first and a single agent last.
+
+```mermaid
+flowchart TD
+  A[Baseline of all spaces] --> B[Space]
+  B --> C[Inner space]
+  C --> D[Persistent agent or subagent with limits of its own]
+```
+
+- An inner space can tighten what the space around it allows. It cannot loosen it.
+- The baseline holds for every space, `General` included.
+- A change applies at once. A turn that is already running follows it from its next tool call and its next model request.
+
+Only you change limits. An agent that runs `caudra space set` in its shell is refused.
+
+## Write limits in a file
+
+`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format.
+
+```toml
+effort = "high"
+blocked = [
+  { tool = "shell", scope = "git push *" },
+  { tool = "shell", scope = "npm publish *" },
+]
+
+[tools]
+except = ["browser", "image:generate"]
+
+[websites]
+only = ["docs.rs", "github.com"]
+
+[models.chat]
+only = ["anthropic/*"]
+
+[budget]
+usd = 20
+per = "day"
+```
+
+Most parts hold a list of names, in one of two forms:
+
+- `only` allows the names in the list. Everything else is blocked, including what is added later.
+- `except` blocks the names in the list. Everything else is allowed.
+
+A part you leave out adds no limit at this level. Caudra refuses a file with a part it does not know, so a misspelt limit is never ignored.
+
+| Part | Names | Example |
+| --- | --- | --- |
+| `tools` | [Tools](/docs/tools/), calls of the `code` tool, MCP servers and apps | `webfetch`, `computer:exec`, `mcp:github` |
+| `websites` | Hosts | `docs.rs` |
+| `models.chat`, `models.decisions`, `models.images` | Models, with `*` for any text | `anthropic/*` |
+| `provider_accounts` | Provider and account name | `anthropic:work` |
+| `profiles` | [System prompt profiles](/docs/system-prompts/), with `builtin` for the one Caudra comes with | `review` |
+| `skills` | [Skills](/docs/skills/) | `pstack` |
+| `mcp_servers` | [MCP servers](/docs/mcp/) | `github` |
+| `connections` | [Integrations](/docs/integrations/) you connected | `github:alice on github.com` |
+| `repositories` | Repositories and Jira projects | `caudra/*`, `PROJ` |
+
+Three parts are not lists: [`blocked`](#block-single-commands-and-files), [`effort`](#limit-models-and-effort) and [`budget`](#set-a-budget).
+
+## Limit tools
+
+The name of a tool covers everything below it. `computer` covers `computer:exec`, and `mcp:github` covers every tool of that MCP server. Agents are not told about tools that are blocked for them.
+
+- A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module.
+- `batch`, `code` and `tool_output` only carry other calls. They are always available, and the calls inside them are checked one by one.
+- With a list under `only`, an MCP tool needs its server in the list too, such as `mcp:github`. Reading the resources of a server also needs `mcp:read_resource`.
+- A tool that a plugin adds later is blocked under `only` and allowed under `except`.
+- `caudra space set` warns about a name that no tool has.
+
+## Block single commands and files
+
+`blocked` refuses calls of a tool that match a scope. Tool and scope are written as in a [permission rule](/docs/permissions/patterns/), and no mode and no approval lets such a call through.
+
+- A scope for `shell` also holds for commands that run in a computer, and for a program named by its path. `rm *` covers `/bin/rm`.
+- A scope for a file tool also holds for other tools that read or write the same files. A search that starts in a folder above them still finds them.
+- An agent that may run a shell can often reach the same result with another command. Block the `shell` tool where that matters.
+
+## Limit websites
+
+A host covers itself and all its subdomains, so `github.com` covers `api.github.com`. Write the host alone, without `https://`, a path, a port or `*.`.
+
+The limit holds for `webfetch` with every redirect it follows, for pages in the browser, for the requests of apps, and for packages that Typst downloads. New computers of the space get the list as their firewall.
+
+`websearch` sends the query to a search service and is not covered. Add it to `tools` to block it.
+
+## Limit models and effort
+
+`models.chat` covers every request an agent sends to a chat model, including titles, compaction and side questions. `models.decisions` and `models.images` cover decision models and image generation. `effort` is the highest reasoning effort, such as `medium`. A request that asks for more goes out with that level.
+
+- A session that has no model of its own starts on the first model its space allows.
+- A blocked helper model never stops a session. Caudra uses the session's model for that work, or turns the feature off.
+- A blocked decision model turns off the features that need it, such as [Auto mode](/docs/permissions/auto-mode/).
+
+## Limit provider accounts
+
+`provider_accounts` names accounts as `provider:name`. When the account Caudra would use is blocked, it takes another allowed account of that provider. Without one, requests to that provider are refused.
+
+A key that only [image generation](/docs/tools/) uses has the account name `images`, such as `openai:images` or `fal:images`.
+
+## Limit skills, prompt profiles and MCP servers
+
+- A blocked skill is neither offered nor loaded. The files of the skill stay readable for agents that may read their folder.
+- A session whose default prompt profile is blocked starts on the first allowed one. A session that was set to a blocked profile is refused until you choose another. A profile you block during a turn is refused from the next turn on.
+- A blocked MCP server does not start for the space, and its tools, prompts and resources are not offered. After you allow it again, reconnect it in `/mcp` or start a new session.
+
+## Limit connections and repositories
+
+`connections` limits which connected services agents and their apps may use. A connection is named `service:label` as on the `Integrations` page, and `github:*` covers all connections of a service. `repositories` limits what they reach there.
+
+While repositories are limited, a request has to name one:
+
+| Service | Allowed form |
+| --- | --- |
+| GitHub, Gitea, Forgejo, Codeberg | Requests under `repos/<owner>/<name>/` |
+| Jira | Requests for an issue, whose key names the project |
+| GitLab | None. Every request is refused. |
+
+GraphQL and searches over all repositories are refused, because their answers can hold any repository. So are requests that name a repository by its number, or by a name it had before it moved. Case does not matter in names.
+
+These two limits do not cover MCP servers, or `git` and `gh` in a shell.
+
+## Set a budget
+
+A budget is the most that a space and every space inside it may spend in a day, a week or a month. It is an amount in US dollars, a number of tokens, or both. Days start at midnight UTC, weeks on Monday.
+
+```bash
+caudra space set Release --budget 20/day
+caudra space set Release --budget "5000000 tokens/week"
+```
+
+- Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, decision models and images.
+- Dollars are list prices, also when a subscription covers the request.
+- An image whose provider names no tokens counts with an estimate from its size.
+- Caudra checks the budget before each request. Replies that are already running finish, so spending can pass the amount by what they cost.
+- Under a budget in dollars, a model without a known price is refused. For a chat model on your own hardware, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/). A decision model on your own network counts as free without that.
+- A reply that was stopped counts with an estimate once the provider started to answer.
+
+## Limit one subagent
+
+An agent can pass `limits` to the [`task` tool](/docs/tools/). They hold for that subagent and for the subagents it starts, on top of everything the space says. A budget given this way counts from the start of the run, and starts over with its period while the run goes on.
+
+## Limit one persistent agent
+
+The definition of a [persistent agent](/docs/messaging/#persistent-agents) can hold limits of its own, on top of everything its space says. They are written in the same file format:
+
+```bash
+caudra agents edit release --limits release.toml
+```
+
+New limits hold from the next time mail wakes the agent. `caudra agents edit release --no-limits` removes them. Caudra refuses a `budget` in this file. Set `daily_usd` in the [definition](/docs/messaging/#chains-and-budgets) instead, or give the space of the agent a budget.
+
+## What an agent sees
+
+Agents are told the name of their space and its limits at the start of a session, and again when the limits change. A refused call names what was refused and who refuses it:
+
+| Message | What to do |
+| --- | --- |
+| `The space "Release" blocks the tool webfetch` | Allow the tool in the space named there. |
+| `The space "Release" has spent its budget of $20 a day` | Raise the budget, or wait until it starts over. |
+| `The space "Release" is paused` | Resume the space. |
+| `The space "Release" does not allow every repository, and this call does not say which one it uses` | Name a repository in the request, or lift the limit. |
+| `The baseline of all spaces blocks ...` | Change the baseline. It applies to every space. |

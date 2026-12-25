@@ -3,9 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use caudra_config::LearningTarget;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model::Model;
+use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+use caudra_storage::spaces::ItemKind;
 
 use crate::command::find_project_ancestor_dirs;
+use crate::learning::targets;
 use crate::prompt::profile::SystemPromptProfile;
 use crate::template::Vars;
 
@@ -257,13 +262,25 @@ fn collect_instruction_files(cwd: &str, loaded: &LoadedInstructions) -> Vec<Inst
 
 fn global_instruction_file(
     xdg_config: Option<&Path>,
+    learned: bool,
     loaded: &LoadedInstructions,
 ) -> Option<InstructionFile> {
     let path = caudra_storage::paths::user_config_dir(xdg_config, "AGENTS.md")?;
     let (canonical, content) = read_instruction(&path, loaded)?;
+    let shown = canonical.display().to_string();
+    let content = if learned {
+        content
+    } else {
+        targets::InstructionFile {
+            target: LearningTarget::Global,
+            path: canonical,
+            content: Some(content),
+        }
+        .rewritten(&[])
+    };
     Some(InstructionFile {
         scope: InstructionScope::Global,
-        path: canonical.display().to_string(),
+        path: shown,
         content,
     })
 }
@@ -271,29 +288,45 @@ fn global_instruction_file(
 fn local_instruction_files(
     cwd: &str,
     xdg_config: Option<&Path>,
+    learned: bool,
     loaded: &LoadedInstructions,
 ) -> Vec<InstructionFile> {
     let mut files = collect_instruction_files(cwd, loaded);
-    files.extend(global_instruction_file(xdg_config, loaded));
+    files.extend(global_instruction_file(xdg_config, learned, loaded));
     files
 }
 
-pub fn load_instruction_text(cwd: &str) -> String {
-    load_instruction_text_in(cwd, caudra_storage::paths::config_dir().ok().as_deref())
+/// Whether an agent of `space` reads what Caudra learned about the user
+/// beside what the user wrote. It is kept with the `default` collection.
+pub fn sees_learned_instructions(space: &SpaceContext) -> bool {
+    space
+        .current()
+        .is_ok_and(|view| view.sees(ItemKind::Memory, DEFAULT_COLLECTION))
 }
 
-pub(crate) fn load_instruction_text_in(cwd: &str, xdg_config: Option<&Path>) -> String {
-    let loaded = LoadedInstructions::new();
-    render(local_instruction_files(cwd, xdg_config, &loaded))
+/// The instructions a session in `cwd` reads. The user's own file leaves out
+/// what Caudra learned unless `learned`.
+pub fn load_instruction_text(cwd: &str, learned: bool) -> String {
+    load_instructions(cwd, learned).text
 }
 
-pub fn load_instructions(cwd: &str) -> Instructions {
-    load_instructions_in(cwd, caudra_storage::paths::config_dir().ok().as_deref())
+/// [`load_instruction_text`], with the files it came from.
+pub fn load_instructions(cwd: &str, learned: bool) -> Instructions {
+    load_instructions_in(
+        cwd,
+        caudra_storage::paths::config_dir().ok().as_deref(),
+        learned,
+    )
 }
 
-pub(crate) fn load_instructions_in(cwd: &str, xdg_config: Option<&Path>) -> Instructions {
+fn load_instructions_in(cwd: &str, xdg_config: Option<&Path>, learned: bool) -> Instructions {
     let mut instr = Instructions::default();
-    instr.text = render(local_instruction_files(cwd, xdg_config, &instr.loaded));
+    instr.text = render(local_instruction_files(
+        cwd,
+        xdg_config,
+        learned,
+        &instr.loaded,
+    ));
     instr
 }
 
@@ -333,9 +366,13 @@ pub fn find_subdirectory_instructions(
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::Access;
     use test_case::test_case;
 
     use super::*;
+    use crate::spaces::tests::Fixture;
 
     const PLAN_PATH: &str = ".caudra/plans/123.md";
     const BASELINE_TEXT: &str = "# Code guidelines\n";
@@ -456,7 +493,7 @@ mod tests {
         fs::write(dir.path().join("AGENTS.md"), "team rules").unwrap();
         fs::write(dir.path().join("AGENTS.local.md"), "my preferences").unwrap();
 
-        let text = &load_instructions_in(dir.path().to_str().unwrap(), None).text;
+        let text = &load_instructions_in(dir.path().to_str().unwrap(), None, true).text;
         assert!(text.contains("team rules"));
         assert!(text.contains("my preferences"));
         assert!(
@@ -474,7 +511,7 @@ mod tests {
         fs::write(dir.path().join(file), "# Code guidelines\nbe brief\n").unwrap();
         let path = dir.path().join(file).canonicalize().unwrap();
 
-        let text = load_instructions_in(dir.path().to_str().unwrap(), None).text;
+        let text = load_instructions_in(dir.path().to_str().unwrap(), None, true).text;
         assert_eq!(
             text.trim(),
             format!(
@@ -697,7 +734,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("AGENTS.local.md"), "solo preferences").unwrap();
         assert!(
-            load_instructions_in(dir.path().to_str().unwrap(), None)
+            load_instructions_in(dir.path().to_str().unwrap(), None, true)
                 .text
                 .contains("solo preferences")
         );
@@ -707,7 +744,7 @@ mod tests {
     fn load_instructions_empty_when_no_files() {
         let dir = tempfile::tempdir().unwrap();
         assert!(
-            load_instructions_in(dir.path().to_str().unwrap(), None)
+            load_instructions_in(dir.path().to_str().unwrap(), None, true)
                 .text
                 .is_empty()
         );
@@ -718,7 +755,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         assert!(
-            load_instructions_in(cwd.path().to_str().unwrap(), Some(config.path()))
+            load_instructions_in(cwd.path().to_str().unwrap(), Some(config.path()), true)
                 .text
                 .is_empty()
         );
@@ -730,8 +767,32 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         fs::write(config.path().join("AGENTS.md"), "global rules").unwrap();
 
-        let text = load_instructions_in(cwd.path().to_str().unwrap(), Some(config.path())).text;
+        let text =
+            load_instructions_in(cwd.path().to_str().unwrap(), Some(config.path()), true).text;
         assert!(text.contains("global rules"));
+    }
+
+    #[test_case(None, false ; "a_space_without_the_default_collection")]
+    #[test_case(Some(Access::Read), true ; "a_space_that_reads_it")]
+    fn learned_block_follows_the_default_collection(access: Option<Access>, shown: bool) {
+        const WRITTEN: &str = "answer in English";
+        const LEARNED: &str = "the user deploys on Fridays";
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, access);
+        let config = tempfile::tempdir().unwrap();
+        let file = targets::InstructionFile {
+            target: LearningTarget::Global,
+            path: config.path().join("AGENTS.md"),
+            content: Some(WRITTEN.to_owned()),
+        };
+        fs::write(&file.path, file.rewritten(&[LEARNED.to_owned()])).unwrap();
+
+        let learned = sees_learned_instructions(&fixture.context(fixture.other));
+        let cwd = fixture.cwd.to_str().unwrap();
+        let text = load_instructions_in(cwd, Some(config.path()), learned).text;
+
+        assert!(text.contains(WRITTEN));
+        assert_eq!(text.contains(LEARNED), shown);
     }
 
     #[test]
@@ -745,7 +806,7 @@ mod tests {
         fs::write(dir.path().join("AGENTS.md"), "root rules").unwrap();
         fs::write(sub.join("AGENTS.md"), "crate rules").unwrap();
 
-        let text = load_instructions_in(sub.to_str().unwrap(), None).text;
+        let text = load_instructions_in(sub.to_str().unwrap(), None, true).text;
         assert!(
             text.contains("crate rules"),
             "should load instructions from cwd"
@@ -815,7 +876,7 @@ mod tests {
         let agents_path = dir.path().join("AGENTS.md");
         fs::write(&agents_path, "content").unwrap();
 
-        let instr = load_instructions_in(dir.path().to_str().unwrap(), None);
+        let instr = load_instructions_in(dir.path().to_str().unwrap(), None, true);
         assert!(
             instr
                 .loaded

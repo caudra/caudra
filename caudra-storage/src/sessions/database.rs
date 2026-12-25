@@ -18196,6 +18196,33 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn sessions_from_before_spaces_belong_to_general() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.push_message(TestMessage(ARTIFACT_NAME.into()));
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(spaces_downgrade!())
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", COMPUTER_HISTORY_VERSION)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.space(), Some(spaces::GENERAL));
+        assert_eq!(
+            kept.messages(),
+            session.messages(),
+            "{MIGRATION_KEEPS_TRANSCRIPTS}"
+        );
+    }
+
     #[test_case(0; "completed")]
     #[test_case(1; "timed_out")]
     #[test_case(2; "stopped")]

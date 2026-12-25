@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::mem;
 use std::ops::Range;
 
 use jiff::ToSpan;
@@ -13,6 +14,10 @@ use crate::thinking::effort_rank;
 
 const MAX_LIMITS_BYTES: usize = 256 * 1024;
 const BLOCKED: &str = "blocked";
+/// Between the provider and the model of `anthropic/claude-opus-5`.
+const MODEL_SEPARATOR: char = '/';
+/// Between the provider and the account of `anthropic:work`.
+const ACCOUNT_SEPARATOR: char = ':';
 pub(super) const MICROS_PER_USD: f64 = 1_000_000.0;
 const EPOCH: Date = Date::constant(1970, 1, 1);
 const DAYS_PER_WEEK: u64 = 7;
@@ -47,6 +52,24 @@ impl ItemSet {
         match self {
             Self::Only(items) | Self::Except(items) => items,
         }
+    }
+
+    /// Gives the items that `renamed` has another name for that name, and
+    /// tells whether there was one.
+    fn rename(&mut self, renamed: impl Fn(&str) -> Option<String>) -> bool {
+        let (Self::Only(items) | Self::Except(items)) = self;
+        let mut changed = false;
+        *items = mem::take(items)
+            .into_iter()
+            .map(|item| match renamed(&item) {
+                Some(name) => {
+                    changed = true;
+                    name
+                }
+                None => item,
+            })
+            .collect();
+        changed
     }
 }
 
@@ -153,6 +176,9 @@ pub struct Budget {
     pub per: BudgetPeriod,
 }
 
+/// [`Limits::validate`] refuses an amount that is not a number.
+impl Eq for Budget {}
+
 impl Budget {
     /// The dollar amount in millionths.
     pub fn micros(&self) -> Option<u64> {
@@ -179,7 +205,7 @@ impl fmt::Display for Budget {
 /// One level's limits. A missing part adds nothing to what the levels above
 /// already say. Unknown parts fail to parse, so a build that cannot enforce a
 /// limit never drops it silently.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,6 +292,37 @@ impl Limits {
         .filter_map(|(part, set)| Some((part, set.as_ref()?)))
     }
 
+    /// Follows the provider `from`, which is called `to` now, and tells
+    /// whether a model or an account of it is named.
+    pub(crate) fn rename_provider(&mut self, from: &str, to: &str) -> bool {
+        let models = &mut self.models;
+        [
+            (&mut models.chat, MODEL_SEPARATOR),
+            (&mut models.decisions, MODEL_SEPARATOR),
+            (&mut models.embeddings, MODEL_SEPARATOR),
+            (&mut models.images, MODEL_SEPARATOR),
+            (&mut self.provider_accounts, ACCOUNT_SEPARATOR),
+        ]
+        .into_iter()
+        .fold(false, |changed, (set, separator)| {
+            let renamed = |item: &str| {
+                let (provider, rest) = item.split_once(separator)?;
+                (provider == from).then(|| format!("{to}{separator}{rest}"))
+            };
+            set.as_mut().is_some_and(|set| set.rename(renamed)) | changed
+        })
+    }
+
+    /// Follows the account `from` of `provider`, which is called `to` now, and
+    /// tells whether it is named.
+    pub(crate) fn rename_provider_account(&mut self, provider: &str, from: &str, to: &str) -> bool {
+        let account = |name: &str| format!("{provider}{ACCOUNT_SEPARATOR}{name}");
+        let from = account(from);
+        self.provider_accounts
+            .as_mut()
+            .is_some_and(|set| set.rename(|item| (item == from).then(|| account(to))))
+    }
+
     /// Every part that says something, by its name, in words.
     pub fn parts(&self) -> Vec<(&'static str, String)> {
         let mut parts: Vec<_> = self
@@ -326,6 +383,38 @@ mod tests {
     fn a_set_reads_as_a_phrase(text: &str, expected: &str) {
         let set: ItemSet = serde_json::from_str(text).unwrap();
         assert_eq!(set.to_string(), expected);
+    }
+
+    #[test_case(
+        r#"{"models":{"chat":{"only":["work/*","work/a","workshop/a"]}}}"#,
+        r#"{"models":{"chat":{"only":["team/*","team/a","workshop/a"]}}}"#;
+        "models"
+    )]
+    #[test_case(
+        r#"{"models":{"images":{"except":["work/a"]}},"provider_accounts":{"only":["work:*","other:work"]}}"#,
+        r#"{"models":{"images":{"except":["team/a"]}},"provider_accounts":{"only":["other:work","team:*"]}}"#;
+        "accounts"
+    )]
+    #[test_case(r#"{"tools":{"except":["work/a"]}}"#, r#"{"tools":{"except":["work/a"]}}"#; "no_model")]
+    fn limits_follow_a_renamed_provider(before: &str, after: &str) {
+        let mut limits: Limits = serde_json::from_str(before).unwrap();
+        assert_eq!(limits.rename_provider("work", "team"), before != after);
+        assert_eq!(serde_json::to_string(&limits).unwrap(), after);
+        assert!(!limits.rename_provider("work", "team"));
+    }
+
+    #[test_case("openai:work", "openai:team"; "named")]
+    #[test_case("openai:workshop", "openai:workshop"; "longer_name")]
+    #[test_case("anthropic:work", "anthropic:work"; "other_provider")]
+    #[test_case("openai:*", "openai:*"; "every_account")]
+    fn limits_follow_a_renamed_account(before: &str, after: &str) {
+        let accounts = |name: &str| Limits {
+            provider_accounts: Some(ItemSet::Except([name.to_owned()].into())),
+            ..Limits::default()
+        };
+        let mut limits = accounts(before);
+        let renamed = limits.rename_provider_account("openai", "work", "team");
+        assert_eq!((limits, renamed), (accounts(after), before != after));
     }
 
     #[test_case(r#"{"unknown":1}"#; "part")]

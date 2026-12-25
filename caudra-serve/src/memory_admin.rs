@@ -55,6 +55,7 @@ use caudra_storage::memory_placement::ActiveReview;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateClass, StateDir};
 use http::header::IF_NONE_MATCH;
 use http::{HeaderMap, StatusCode};
@@ -700,9 +701,10 @@ impl MemoryAdmin {
             targets: self.known(targets(asked.targets)?, asked.everywhere, &[])?,
         };
         let journal = self.journal()?;
-        let meta = journal
-            .collections()
-            .create(&collection, &draft, CreatedBy::Operator, None)?;
+        let meta =
+            journal
+                .collections()
+                .create(&collection, &draft, CreatedBy::Operator, GENERAL)?;
         self.counted(&journal, &Address::Shared(collection), meta, nodes)
     }
 

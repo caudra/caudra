@@ -195,6 +195,7 @@ async fn compact(
     });
     let reminders = StandingState {
         environment: refreshed.environment.as_deref(),
+        space: &base.space.shown(),
         instructions: refreshed.instructions.as_deref(),
         memory: refreshed.memory.as_deref(),
         configuration: refreshed.configuration.as_deref(),

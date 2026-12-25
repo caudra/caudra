@@ -49,6 +49,7 @@ use crate::agent::{
 };
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::{McpHandle, McpSession};
+use crate::memory::collections::Collections;
 use crate::permissions::{PermissionAnswer, PermissionManager, PermissionRequest};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
@@ -448,8 +449,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
             event_tx: EventSender::new(agent_tx, RUN_ID),
             tools,
             tools_fixed: false,
-            memory_store: None,
-            recall_collections: Vec::new(),
+            collections: Collections::default(),
         },
     )
     .with_mcp(mcp)

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -61,8 +62,8 @@ use caudra_providers::{
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::sessions::{
-    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation, SessionMeta,
-    StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
+    SessionArrangement, SessionDatabase, SessionLease, SessionLocation, SessionMeta, StoredImage,
+    StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
     StoredSubagentOutcome, StoredSubagentTaskSpec, private_sessions,
 };
 use caudra_storage::worktrees::{self, CheckoutSessions};
@@ -225,7 +226,7 @@ pub(crate) struct PreparedLoad {
     conversation_permissions: ConversationPermissions,
 }
 
-fn reserve_failed(error: SessionError) -> String {
+fn reserve_failed(error: impl Display) -> String {
     format!("Failed to reserve new session: {error}")
 }
 
@@ -1460,8 +1461,8 @@ impl App {
         self.prepared_reset(session, lease, true)
     }
 
-    /// The fresh session a reset puts in place, refused while a change that
-    /// a reset would cut short is under way.
+    /// The fresh session a reset puts in place, in the space of this one,
+    /// refused while a change that a reset would cut short is under way.
     fn replacement_session(&self) -> Result<AppSession, String> {
         if self.being_removed {
             return Err(BEING_REMOVED.into());
@@ -1472,10 +1473,12 @@ impl App {
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
-        Ok(AppSession::new(
-            &self.state.session.model,
-            &self.state.session.cwd,
-        ))
+        let current = &self.state.session;
+        let space = spaces::of_session(&self.storage, current.id, current.space())
+            .map_err(reserve_failed)?;
+        let mut session = AppSession::new(&current.model, &current.cwd);
+        session.set_space(space);
+        Ok(session)
     }
 
     fn prepared_reset(

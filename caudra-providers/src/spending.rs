@@ -8,8 +8,8 @@ use caudra_config::limits::ModelUse;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{Price, SpaceContext, SpaceView};
 use caudra_storage::spaces::SpaceSpend;
+use flume::Receiver;
 use serde_json::Value;
-use smol::Task;
 use tracing::warn;
 
 use crate::model::{Model, TokenUsage};
@@ -21,9 +21,21 @@ use crate::{AgentError, ContentBlock, Message, RequestOptions};
 const NO_SPACE: &str = "a model request needs a space to be sent for";
 const BYTES_PER_TOKEN: u64 = 4;
 
+/// A charge on its way to a space, which arrives whether or not anyone waits
+/// for it.
+pub struct Charge(Receiver<()>);
+
+impl Charge {
+    /// Waits until the charge counts for the next request.
+    pub async fn settled(self) {
+        let _ = self.0.recv_async().await;
+    }
+}
+
 /// Charges `spend` to `space`, off the executor.
-pub fn charge(space: &SpaceContext, spend: SpaceSpend) -> Task<()> {
+pub fn charge(space: &SpaceContext, spend: SpaceSpend) -> Charge {
     let space = space.clone();
+    let (settle, settled) = flume::bounded(1);
     smol::unblock(move || {
         if let Err(error) = space.charge(spend) {
             warn!(
@@ -34,7 +46,10 @@ pub fn charge(space: &SpaceContext, spend: SpaceSpend) -> Task<()> {
                 "a space was not charged for a model request"
             );
         }
+        let _ = settle.send(());
     })
+    .detach();
+    Charge(settled)
 }
 
 /// `opts` with the reasoning held to what the limits in `view` allow.
@@ -134,15 +149,15 @@ impl<'a> Bill<'a> {
         })
     }
 
-    pub(crate) fn charge(&self, usage: &TokenUsage) -> Task<()> {
+    pub(crate) fn charge(&self, usage: &TokenUsage) -> Charge {
         charge(&self.space, spend(self.model, usage, self.fast))
     }
 
-    /// Charges a reply that ended early, of which `streamed` bytes had
-    /// arrived. No provider says what it bills for one, so this is an
-    /// estimate, with the prompt read from the cache where the model has a
+    /// Charges a reply of which `streamed` bytes arrived and whose provider
+    /// did not say what it used, because it ended early or never says. The
+    /// estimate takes the prompt as read from the cache where the model has a
     /// price for that.
-    pub(crate) fn charge_unfinished(&self, streamed: u64) -> Task<()> {
+    pub(crate) fn charge_estimate(&self, streamed: u64) -> Charge {
         let prompt = self.prompt_bytes() / BYTES_PER_TOKEN;
         let cached = self.model.pricing.cache_read > 0.0;
         self.charge(&TokenUsage {
@@ -202,7 +217,9 @@ impl CacheWarm for ChargedWarm {
             let (space, opts) = admit(&self.model, &self.opts).await?;
             let usage = self.inner.warm().await?;
             let fast = opts.clamped(&self.model).fast;
-            charge(&space, spend(&self.model, &usage, fast)).await;
+            charge(&space, spend(&self.model, &usage, fast))
+                .settled()
+                .await;
             Ok(usage)
         })
     }
@@ -241,10 +258,17 @@ mod tests {
         reasoning: 0,
     };
 
-    /// Answers every request with [`USAGE`], or begins to answer and hangs.
+    /// How a [`Fake`] answers.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Uses(TokenUsage),
+        /// Begins to answer and hangs.
+        Hangs,
+    }
+
     struct Fake {
         sent: Arc<Mutex<Vec<RequestOptions>>>,
-        hangs: bool,
+        reply: Reply,
     }
 
     impl Provider for Fake {
@@ -260,14 +284,16 @@ mod tests {
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 self.sent.lock().unwrap().push(opts);
-                if self.hangs {
-                    event_tx.send(ProviderEvent::ResponseHead)?;
-                    future::pending::<()>().await;
+                match self.reply {
+                    Reply::Uses(usage) => Ok(StreamResponse {
+                        usage,
+                        ..StreamResponse::default()
+                    }),
+                    Reply::Hangs => {
+                        event_tx.send(ProviderEvent::ResponseHead)?;
+                        future::pending().await
+                    }
                 }
-                Ok(StreamResponse {
-                    usage: USAGE,
-                    ..StreamResponse::default()
-                })
             })
         }
 
@@ -284,7 +310,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(limits: &str, hangs: bool) -> Self {
+        fn new(limits: &str, reply: Reply) -> Self {
             let directory = tempdir().unwrap();
             let state = StateDir::from_path(directory.path().to_path_buf());
             let limits: Limits = serde_json::from_str(limits).unwrap();
@@ -296,7 +322,7 @@ mod tests {
             let sent = Arc::<Mutex<Vec<_>>>::default();
             let fake = Fake {
                 sent: Arc::clone(&sent),
-                hangs,
+                reply,
             };
             Self {
                 _directory: directory,
@@ -337,9 +363,13 @@ mod tests {
         }
     }
 
+    fn prompt_estimate() -> u64 {
+        (PROMPT.len() + Value::Null.to_string().len()) as u64 / BYTES_PER_TOKEN
+    }
+
     #[test]
     fn a_request_without_a_space_is_never_sent() {
-        let fixture = Fixture::new("{}", false);
+        let fixture = Fixture::new("{}", Reply::Uses(USAGE));
         let refused = smol::block_on(fixture.send(RequestOptions::default()));
         assert!(matches!(refused, Err(AgentError::Config { message }) if message == NO_SPACE));
         assert!(fixture.sent.lock().unwrap().is_empty());
@@ -347,7 +377,8 @@ mod tests {
 
     #[test]
     fn a_reply_is_charged_what_it_cost_before_the_next_request() {
-        let fixture = Fixture::new(r#"{"budget":{"tokens":1100,"per":"day"}}"#, false);
+        let budget = r#"{"budget":{"tokens":1100,"per":"day"}}"#;
+        let fixture = Fixture::new(budget, Reply::Uses(USAGE));
         smol::block_on(fixture.send(fixture.opts())).unwrap();
         let cost = Model::from_spec(SPEC)
             .unwrap()
@@ -365,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_reply_that_is_given_up_is_charged_an_estimate() {
-        let fixture = Fixture::new("{}", true);
+        let fixture = Fixture::new("{}", Reply::Hangs);
         smol::block_on(async {
             let mut reply = Box::pin(fixture.send(fixture.opts()));
             while fixture.sent.lock().unwrap().is_empty() {
@@ -378,13 +409,19 @@ mod tests {
                 future::yield_now().await;
             }
         });
-        let prompt = (PROMPT.len() + Value::Null.to_string().len()) as u64;
-        assert_eq!(fixture.spent().tokens, prompt / BYTES_PER_TOKEN);
+        assert_eq!(fixture.spent().tokens, prompt_estimate());
+    }
+
+    #[test]
+    fn a_reply_whose_usage_nobody_tells_is_charged_an_estimate() {
+        let fixture = Fixture::new("{}", Reply::Uses(TokenUsage::default()));
+        smol::block_on(fixture.send(fixture.opts())).unwrap();
+        assert_eq!(fixture.spent().tokens, prompt_estimate());
     }
 
     #[test]
     fn reasoning_goes_no_deeper_than_the_space_allows() {
-        let fixture = Fixture::new(r#"{"effort":"low"}"#, false);
+        let fixture = Fixture::new(r#"{"effort":"low"}"#, Reply::Uses(USAGE));
         smol::block_on(fixture.send(fixture.opts())).unwrap();
         let model = Model::from_spec(SPEC).unwrap();
         let low = ThinkingConfig::Effort("low".into());

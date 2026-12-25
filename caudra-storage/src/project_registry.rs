@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::now_millis;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::id::SpaceId;
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
@@ -24,8 +25,8 @@ use crate::spaces::{self, ItemKind, SpaceError};
 /// The node an issuer or reporter is when it is this machine.
 pub const LOCAL_NODE: &str = "self";
 const FIRST_REVISION: u64 = 1;
-/// Who the history of a space names when a project was deleted or became
-/// another one.
+/// Who the history of a space names when a project was created, deleted or
+/// became another one.
 const SPACE_ACTOR: &str = "projects";
 const PROJECT_ID_FIELD: &str = "projects.id";
 const PROJECT_KIND_FIELD: &str = "projects.kind";
@@ -470,6 +471,17 @@ impl ProjectRegistry<'_> {
         self.store(ADOPT_PROJECT, record)
     }
 
+    /// Makes `project`, which was just stored here, belong to `space`.
+    pub fn place(&self, project: ProjectId, space: SpaceId) -> Result<(), ProjectRegistryError> {
+        Ok(spaces::place(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+            space,
+            SPACE_ACTOR,
+        )?)
+    }
+
     /// Stores a project as the registry that owns it holds it: its name,
     /// description, kind and revision replace the stored ones whatever
     /// revision those are at. An id merged into another is never stored
@@ -590,7 +602,8 @@ impl ProjectRegistry<'_> {
     }
 
     /// Merges `from` into `into`: `into` takes its evidence, bindings and
-    /// candidacies, and `from` becomes an alias of it.
+    /// candidacies, and `from` becomes an alias of it. `into` stays shared with
+    /// the spaces it was shared with before.
     pub fn merge(&self, from: ProjectId, into: ProjectId) -> Result<(), ProjectRegistryError> {
         let transaction = self.transaction()?;
         let from = canonical(&transaction, from)?;
@@ -607,13 +620,21 @@ impl ProjectRegistry<'_> {
         if home(from)? != home(into)? {
             return Err(ProjectRegistryError::Apart { from, into });
         }
+        spaces::forget(
+            &transaction,
+            ItemKind::Project,
+            &from.to_string(),
+            SPACE_ACTOR,
+        )?;
         fold(&transaction, from, into)?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Records that `alias` now resolves to `project`, as when this machine
-    /// adopts a hub's id. A project stored under `alias` merges into it.
+    /// adopts a hub's id. A project stored under `alias` merges into it and
+    /// hands over its space, unless a hub manages this machine. Then only the
+    /// hub says where `project` belongs.
     pub fn add_alias(
         &self,
         alias: ProjectId,
@@ -626,6 +647,14 @@ impl ProjectRegistry<'_> {
         }
         if exists(&transaction, alias)? && !exists(&transaction, project)? {
             return Err(ProjectRegistryError::NotFound(project));
+        }
+        if spaces::managed_by(&transaction)?.is_some() {
+            spaces::forget(
+                &transaction,
+                ItemKind::Project,
+                &alias.to_string(),
+                SPACE_ACTOR,
+            )?;
         }
         fold(&transaction, alias, project)?;
         transaction.commit()?;
@@ -1069,9 +1098,8 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
-    use crate::id::SpaceId;
     use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace};
 
     const NAME: &str = "caudra";
     const OTHER_NAME: &str = "workcell";
@@ -1483,11 +1511,55 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_shares_the_project_with_no_further_space() {
+        let (_temp, database) = open();
+        let ([_, from], space) = apart(&database);
+        let registry = database.project_registry();
+        let into = registry
+            .create(NAME, ProjectKind::Git, HUB_NODE, false)
+            .unwrap()
+            .id;
+        database
+            .spaces()
+            .share(
+                ItemKind::Project,
+                &from.to_string(),
+                space,
+                Some(Access::Use),
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        registry.merge(from, into).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        for project in [from, into] {
+            assert_eq!(
+                tree.access(space, ItemKind::Project, &project.to_string()),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn a_project_keeps_its_space_under_the_id_it_adopts() {
         let (_temp, database) = open();
         let ([local, hub], space) = apart(&database);
         database.project_registry().add_alias(local, hub).unwrap();
         assert_eq!(home_of(&database, hub), space);
+    }
+
+    #[test]
+    fn a_managed_machine_leaves_the_space_of_an_adopted_id_to_its_hub() {
+        let (_hub_temp, hub) = open();
+        let ([local, _], space) = apart(&hub);
+        let (_temp, machine) = open();
+        let tree = hub.spaces().tree_for(LOCAL_NODE).unwrap();
+        machine.spaces().install(HUB_NODE, &tree).unwrap();
+        assert_eq!(home_of(&machine, local), space);
+
+        let registry = machine.project_registry();
+        let adopted = registry.create(NAME, ProjectKind::Git, HUB_NODE, true);
+        registry.add_alias(local, adopted.unwrap().id).unwrap();
+        assert_eq!(machine.spaces().tree().unwrap().items().count(), 0);
     }
 
     #[test]

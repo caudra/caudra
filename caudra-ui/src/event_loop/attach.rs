@@ -942,6 +942,8 @@ mod tests {
     #[cfg(unix)]
     use caudra_storage::sessions::{SessionLease, StoredMode};
     #[cfg(unix)]
+    use caudra_storage::spaces::GENERAL;
+    #[cfg(unix)]
     use caudra_storage::version::UpdateChannel;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
@@ -965,7 +967,7 @@ mod tests {
     use crate::app::App;
     use crate::app::Msg;
     #[cfg(unix)]
-    use crate::app::tests::{PendingProvider, plan_app, test_app};
+    use crate::app::tests::{PendingProvider, plan_app, rendered, test_app};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
     use crate::components::commission_watch::{
@@ -974,12 +976,14 @@ mod tests {
     };
     #[cfg(unix)]
     use crate::components::commission_watch::{UNKNOWN_MACHINE, UNTRUSTED, WHOLE_SESSION};
+    #[cfg(unix)]
+    use crate::components::status_bar::StatusBarHitTarget;
     use crate::components::{Action, key};
     #[cfg(unix)]
     use crate::components::{ExitRequest, PlanHandoff, Status, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     #[cfg(unix)]
-    use crate::event_loop::tests::{captured_plan_action, plan_spawn_context};
+    use crate::event_loop::tests::{captured_plan_action, change_general, plan_spawn_context};
     use crate::event_loop::tests::{
         drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
@@ -1206,6 +1210,34 @@ mod tests {
                 Hosted::transcript(&hosted.app)
             );
             assert!(Hosted::transcript(&hosted.app).contains(HOSTED_PROMPT));
+        });
+        hosted.stop();
+    }
+
+    /// The permissions a remote tab starts from are in a space of this process, and its session
+    /// works in one of its host.
+    #[cfg(unix)]
+    #[test]
+    fn an_attached_tab_names_no_space() {
+        let hosted = Hosted::start();
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            change_general(&storage, |general| general.paused = true);
+            let space = SpaceContext::enter(&storage, None, GENERAL).unwrap();
+            event_loop.ctx.permissions.enter(&space);
+            attach(event_loop, &hosted.address());
+
+            let named = [0, 1].map(|index| {
+                event_loop.focused = index;
+                let _ = event_loop.tick();
+                let app = &mut event_loop.sessions[index].app;
+                let _ = rendered(app);
+                app.status_hits
+                    .iter()
+                    .any(|hit| hit.target == StatusBarHitTarget::Space)
+            });
+
+            assert_eq!(named, [true, false]);
         });
         hosted.stop();
     }

@@ -53,6 +53,7 @@ use caudra_providers::copilot_decisions::{
     decision_account, decision_headers, enterprise_decision_base_url,
 };
 use caudra_providers::decision_pricing::decision_cost;
+use caudra_providers::provider_accounts::ResolvedProviderAccount;
 use caudra_providers::spending;
 use caudra_storage::decision_log::{
     DecisionEffect, DecisionLabel, DecisionLog, DecisionLogError, DecisionRecord, EndpointKind,
@@ -598,12 +599,7 @@ pub struct Decisions(Arc<Inner>, Option<SpaceContext>);
 struct Inner {
     config: DecisionsConfig,
     engine: Option<Arc<dyn DecisionEngine>>,
-    /// Where the active endpoint's credential came from, if it has one.
-    key_source: Option<KeySource>,
-    /// What the key the engine was built with hashes to, `Some(None)` when it
-    /// was built with none. Unset for an engine no key change replaces: one
-    /// handed in, or a Copilot sign-in, which renews its own token.
-    built_key: Option<Option<KeyDigest>>,
+    credential: Credential,
     /// The session every row this service logs belongs to.
     session: Option<SessionId>,
     /// What the usage ledger files this service's spend under.
@@ -623,6 +619,19 @@ struct Inner {
     status: Mutex<DecisionStatus>,
     /// Features whose latest call failed.
     failing: Mutex<HashSet<DecisionFeature>>,
+}
+
+/// What the engine was built to sign its calls with.
+#[derive(Clone, Default)]
+struct Credential {
+    /// Where it came from, if there is one.
+    source: Option<KeySource>,
+    /// What the key hashes to, `Some(None)` without a key. Unset for an engine
+    /// no key change replaces: one handed in, or a Copilot sign-in, which
+    /// renews its own token.
+    key: Option<Option<KeyDigest>>,
+    /// The Copilot account this machine signs with.
+    account: Option<ResolvedProviderAccount>,
 }
 
 type KeyDigest = [u8; 32];
@@ -682,16 +691,21 @@ impl Decisions {
     /// endpoint means no engine, and every feature stays off.
     pub fn new(config: DecisionsConfig, state_dir: &StateDir) -> Result<Self, DecisionsError> {
         config.validate()?;
-        let (engine, key_source, built_key) = match &config.endpoint {
+        let (engine, credential) = match &config.endpoint {
             Some(endpoint) => {
                 let api_key = endpoint_api_key(endpoint, state_dir)?;
                 let client = http_client(endpoint, api_key.as_ref().map(|key| key.value.as_str()))?
                     .with_images(endpoint.takes_images());
                 let cached = Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
                     as Arc<dyn DecisionEngine>;
-                let source = api_key.as_ref().map(|key| key.source);
-                let built_key = (endpoint.protocol != DecisionProtocol::Copilot)
-                    .then(|| api_key.as_ref().map(|key| key_digest(&key.value)));
+                let copilot = endpoint.protocol == DecisionProtocol::Copilot;
+                let credential = Credential {
+                    source: api_key.as_ref().map(|key| key.source),
+                    key: (!copilot).then(|| api_key.as_ref().map(|key| key_digest(&key.value))),
+                    account: (copilot && !endpoint.lent)
+                        .then(|| decision_account(&endpoint.base_url))
+                        .flatten(),
+                };
                 let engine = if endpoint.lent {
                     Arc::new(LentEngine::new(
                         endpoint.clone(),
@@ -701,9 +715,9 @@ impl Decisions {
                 } else {
                     cached
                 };
-                (Some(engine), source, built_key)
+                (Some(engine), credential)
             }
-            None => (None, None, None),
+            None => (None, Credential::default()),
         };
         let questions = if engine.is_some()
             && (config.features.permission_advice != FeatureMode::Off
@@ -717,7 +731,7 @@ impl Decisions {
             config,
             state_dir,
             engine,
-            (key_source, built_key),
+            credential,
             None,
             LedgerPurpose::Decision,
             questions,
@@ -741,7 +755,7 @@ impl Decisions {
             config,
             state_dir,
             engine,
-            (None, None),
+            Credential::default(),
             None,
             LedgerPurpose::Decision,
             Self::permission_questions()?,
@@ -755,7 +769,7 @@ impl Decisions {
         config: DecisionsConfig,
         state_dir: &StateDir,
         engine: Option<Arc<dyn DecisionEngine>>,
-        (key_source, built_key): (Option<KeySource>, Option<Option<KeyDigest>>),
+        credential: Credential,
         session: Option<SessionId>,
         purpose: LedgerPurpose,
         permission_questions: QuestionSet,
@@ -765,8 +779,7 @@ impl Decisions {
         let inner = Arc::new(Inner {
             config,
             engine,
-            key_source,
-            built_key,
+            credential,
             session,
             purpose,
             state_dir: state_dir.clone(),
@@ -799,7 +812,7 @@ impl Decisions {
     }
 
     pub fn key_source(&self) -> Option<KeySource> {
-        self.0.key_source
+        self.0.credential.source
     }
 
     fn model(&self) -> &str {
@@ -807,14 +820,10 @@ impl Decisions {
             .map_or("", |endpoint| endpoint.model.as_str())
     }
 
-    fn key(&self) -> (Option<KeySource>, Option<Option<KeyDigest>>) {
-        (self.0.key_source, self.0.built_key)
-    }
-
     /// Whether the active endpoint's key reads otherwise now than when the
     /// engine was built, such as once the hub lends another.
     fn key_changed(&self) -> bool {
-        let (Some(built), Some(endpoint)) = (self.0.built_key, self.endpoint()) else {
+        let (Some(built), Some(endpoint)) = (self.0.credential.key, self.endpoint()) else {
             return false;
         };
         let now = endpoint_api_key(endpoint, &self.0.state_dir)
@@ -830,7 +839,7 @@ impl Decisions {
             self.0.config.clone(),
             &self.0.state_dir,
             self.0.engine.clone(),
-            self.key(),
+            self.0.credential.clone(),
             Some(session),
             self.0.purpose,
             self.0.permission_questions.clone(),
@@ -847,7 +856,7 @@ impl Decisions {
             self.0.config.clone(),
             &self.0.state_dir,
             self.0.engine.clone(),
-            self.key(),
+            self.0.credential.clone(),
             self.0.session,
             self.0.purpose,
             self.0.permission_questions.clone(),
@@ -863,7 +872,7 @@ impl Decisions {
             self.0.config.clone(),
             &self.0.state_dir,
             self.0.engine.clone(),
-            self.key(),
+            self.0.credential.clone(),
             None,
             LedgerPurpose::App,
             self.0.permission_questions.clone(),
@@ -1260,11 +1269,8 @@ impl Decisions {
         smol::unblock(move || {
             let (spec, price) = (service.spec(&model), service.price(&model));
             let view = space.check_request(ModelUse::Decision, &spec, price)?;
-            match service
-                .endpoint()
-                .and_then(|endpoint| decision_account(&endpoint.base_url))
-            {
-                Some(account) => Ok(view.limits().check(LimitPart::ProviderAccount, &account)?),
+            match &service.0.credential.account {
+                Some(account) => Ok(account.check(view.limits())?),
                 None => Ok(()),
             }
         })
@@ -1538,7 +1544,7 @@ impl Decisions {
         for (usage, cost) in spent {
             if let Some(space) = &self.1 {
                 let spend = SpaceSpend::new(cost.unwrap_or_default(), usage.context_tokens());
-                spending::charge(space, spend).await;
+                spending::charge(space, spend).settled().await;
             }
             self.spend().add(&provider, model, usage, cost);
         }
@@ -1724,6 +1730,9 @@ mod tests {
     };
     use caudra_providers::decision_pricing::EntryPricePeriod;
     use caudra_providers::pricing::{Period, price_at};
+    use caudra_providers::provider_accounts::{
+        CredentialSource, ProviderAccountSecret, ResolvedProviderAccount,
+    };
     use caudra_providers::{ModelPricing, TokenUsage};
     use caudra_storage::chains::day_of;
     use caudra_storage::decision_log::{
@@ -1731,6 +1740,9 @@ mod tests {
     };
     use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::id::SessionId;
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName,
+    };
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -3718,6 +3730,31 @@ mod tests {
         assert_eq!(
             smol::block_on(ask_advice(&service)),
             Some(Err(DecisionError::Rejected(NO_SPACE)))
+        );
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test_case("work", CredentialSource::Stored; "its_own")]
+    #[test_case("work-hub", CredentialSource::Hub { hub: "hub".into(), provider_account: ProviderAccountName::new("work").unwrap() }; "one_a_hub_lends")]
+    fn a_call_is_held_to_the_account_that_signs_it(name: &str, source: CredentialSource) {
+        const SIGNED_BY: &str = "copilot:work";
+        let root = tempfile::tempdir().unwrap();
+        let (mut service, requests) = answering(root.path());
+        let account = ResolvedProviderAccount {
+            id: ProviderAccountId::new("copilot", ProviderAccountName::new(name).unwrap()),
+            secret: ProviderAccountSecret::Keyless,
+            source,
+            identity: AccountIdentity::default(),
+        };
+        Arc::get_mut(&mut service.0).unwrap().credential.account = Some(account);
+        let limits = json!({"provider_accounts": {"except": [SIGNED_BY]}});
+        let space = SpaceContext::detached()
+            .with_limits(ENDPOINT_NAME, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let answer = smol::block_on(ask_advice(&service.in_space(&space)));
+        assert!(
+            matches!(&answer, Some(Err(DecisionError::Blocked(reason))) if reason.ends_with(SIGNED_BY)),
+            "{answer:?}"
         );
         assert!(requests.lock().unwrap().is_empty());
     }

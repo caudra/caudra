@@ -1,14 +1,16 @@
 //! Operator placement reviews. Draft metadata is input to a review, not a patch.
 use axum::{body::Bytes, response::Response};
-use caudra_agent::learning::dream::placement::{Catalog, Row, catalog};
-use caudra_agent::memory::{store::project_scope, visibility::select};
+use caudra_agent::learning::dream::placement::{Catalog, Row, catalog, reviewed};
+use caudra_agent::memory::store::project_scope;
 use caudra_agent::projects::binding_location;
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{Collection, CollectionPatch, check};
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::memory_placement::{ReviewSpec, StartError, UNATTENDED_POLICY};
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{BindingState, DecidedBy, Decision};
 use caudra_storage::projects::local_project_id;
+use caudra_storage::spaces::SpaceTree;
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -57,36 +59,38 @@ fn invalid(field: &'static str, message: &str) -> AdminError {
 struct Persisted {
     bindings: BTreeMap<String, Decision>,
     aliases: HashMap<ProjectId, ProjectId>,
+    tree: SpaceTree,
+}
+
+impl Persisted {
+    fn canonical(&self, project: ProjectId) -> ProjectId {
+        self.aliases.get(&project).copied().unwrap_or(project)
+    }
 }
 
 impl ProjectResolver for Persisted {
-    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch> {
+    fn project_for(&self, cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
         let (key, subpath) = binding_location(cwd);
         let decision = self.bindings.get(&key)?;
         if !matches!(decision.state, BindingState::Bound | BindingState::Stale) {
             return None;
         }
         Some(ProjectMatch {
-            project: decision.project?,
+            project: self.canonical(decision.project?),
             subpath,
             confirmed: decision.decided_by == Some(DecidedBy::Operator),
         })
     }
 
     fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
-        self.aliases.get(a).unwrap_or(a) == self.aliases.get(b).unwrap_or(b)
+        self.canonical(*a) == self.canonical(*b)
     }
 }
 
 impl Persisted {
     fn catalog(&self, journal: &MemoryJournal, cwd: &Path) -> Result<Catalog, AdminError> {
         let mut rows = Catalog::new();
-        for meta in select(
-            self,
-            cwd,
-            journal.collections().list_shared()?,
-            &Default::default(),
-        ) {
+        for meta in reviewed(&self.tree, self, cwd, journal.collections().list_shared()?) {
             if let Some(collection) = Collection::from_scope(&meta.scope) {
                 rows.insert(
                     meta.scope.clone(),
@@ -143,6 +147,10 @@ impl MemoryAdmin {
                 .map_err(|e| AdminError::Storage(e.to_string()))?
                 .into_iter()
                 .collect(),
+            tree: journal
+                .spaces()
+                .tree()
+                .map_err(|e| AdminError::Storage(e.to_string()))?,
         };
         let row = journal
             .collections()
@@ -155,7 +163,7 @@ impl MemoryAdmin {
                 && match address {
                     Address::Local(id) => *id == local_project_id(path),
                     Address::Shared(_) => {
-                        !select(&resolver, path, vec![row.clone()], &Default::default()).is_empty()
+                        !reviewed(&resolver.tree, &resolver, path, vec![row.clone()]).is_empty()
                     }
                 }
         });

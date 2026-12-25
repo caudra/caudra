@@ -2640,9 +2640,12 @@ pub enum SpaceAction {
         #[command(flatten)]
         item: SpaceItemArgs,
         space: String,
-        /// Let it read only
+        /// Let it read only, which is the default for memory
         #[arg(long)]
         read: bool,
+        /// Let it change the notes of a memory collection as well
+        #[arg(long = "use", conflicts_with_all = ["read", "stop"])]
+        write: bool,
         /// Stop sharing it with that space
         #[arg(long, conflicts_with = "read")]
         stop: bool,
@@ -2677,7 +2680,7 @@ pub struct SpaceItemArgs {
     /// What to move or share: project, memory, computer, browser_profile, agent, topic, app, or secret
     #[arg(value_name = "KIND")]
     pub kind: ItemKind,
-    /// Its name or id
+    /// Its name or id. A secret saved in a space other than General is SPACE/NAME, such as Caudra/Release/GH_TOKEN
     #[arg(value_name = "ITEM")]
     pub item: String,
 }

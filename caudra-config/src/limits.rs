@@ -149,12 +149,12 @@ pub enum Refusal {
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
     Paused { by: LevelOwner },
-    #[error("{by} has spent its budget of {budget}{}", starts_over(*.next))]
+    #[error("{by} has spent its budget of {budget}; it starts over on {next} (UTC)")]
     Spent {
         by: LevelOwner,
         budget: Budget,
-        /// The UTC date the next period starts on, for a budget that has one.
-        next: Option<Date>,
+        /// The UTC date the next period starts on.
+        next: Date,
     },
     #[error(
         "{by} has a budget in dollars, and the price of {model} is unknown; use a model with a known price, or set the budget in tokens"
@@ -172,12 +172,6 @@ impl Refusal {
             error: error.to_string(),
         }
     }
-}
-
-fn starts_over(next: Option<Date>) -> String {
-    next.map_or_else(String::new, |next| {
-        format!("; it starts over on {next} (UTC)")
-    })
 }
 
 #[derive(Debug, Error)]
@@ -315,9 +309,11 @@ impl Level {
         self.sets.iter().find(|set| set.part == part)
     }
 
-    fn allows(&self, part: LimitPart, item: &str) -> bool {
-        self.set(part)
-            .is_none_or(|set| set.items.matches(item) == set.only)
+    fn allows(&self, part: LimitPart, item: &str, alias: Option<&str>) -> bool {
+        self.set(part).is_none_or(|set| {
+            let named = |name: &str| set.items.matches(name);
+            (named(item) || alias.is_some_and(named)) == set.only
+        })
     }
 }
 
@@ -354,7 +350,19 @@ impl EffectiveLimits {
                 self.check(LimitPart::McpServer, server)?;
             }
         }
-        match self.levels.iter().find(|level| !level.allows(part, item)) {
+        self.check_either(part, item, None)
+    }
+
+    /// Whether every level allows `item`, which a level may also know as
+    /// `alias`. A refusal names `item`.
+    pub fn check_either(
+        &self,
+        part: LimitPart,
+        item: &str,
+        alias: Option<&str>,
+    ) -> Result<(), Blocked> {
+        let refuses = |level: &&Arc<Level>| !level.allows(part, item, alias);
+        match self.levels.iter().find(refuses) {
             None => Ok(()),
             Some(level) => Err(Blocked {
                 part,
@@ -515,6 +523,21 @@ mod tests {
     #[test_case(json!({"tools": {"only": ["[shell"]}}); "a_broken_pattern")]
     fn limits_that_hold_nothing_are_refused(limits: Value) {
         Level::check(&from_value(limits).unwrap()).unwrap_err();
+    }
+
+    #[test]
+    fn each_level_may_know_an_account_by_either_name() {
+        let limits = chain(
+            r#"{"provider_accounts":{"only":["anthropic:work"]}}"#,
+            r#"{"provider_accounts":{"only":["anthropic:work-hub"]}}"#,
+        );
+        limits
+            .check_either(
+                LimitPart::ProviderAccount,
+                "anthropic:work",
+                Some("anthropic:work-hub"),
+            )
+            .unwrap();
     }
 
     #[test]

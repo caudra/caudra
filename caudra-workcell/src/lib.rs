@@ -893,6 +893,25 @@ impl Input {
         }
     }
 
+    /// The files and folders Workcell looks at before the call asks for them.
+    fn paths(&self) -> Vec<&str> {
+        match self {
+            Self::FileRead(input) => vec![input.file_path.as_str()],
+            Self::FileGlob(input) => input.path.as_deref().into_iter().collect(),
+            Self::FileGrep(input) => input.path.as_deref().into_iter().collect(),
+            Self::FileWrite(input) => vec![input.file_path.as_str()],
+            Self::FileEdit(input) => vec![input.file_path.as_str()],
+            Self::FileApplyPatch(input) => patch::paths(&input.patch_text),
+            Self::Index(input) => vec![input.path.as_str()],
+            Self::Websearch(_)
+            | Self::Webfetch(_)
+            | Self::Shell(_)
+            | Self::SourceCodeContext(_)
+            | Self::SourceCodeRefs(_)
+            | Self::Environment => Vec::new(),
+        }
+    }
+
     fn parse(kind: ToolKind, input: Value) -> Result<Self, String> {
         match kind {
             ToolKind::FileRead => parse_input("file_read", input).map(Self::FileRead),
@@ -966,6 +985,9 @@ impl WorkcellInvocation {
             .as_ref()
         {
             return Ok(prepared.intent.clone());
+        }
+        for path in self.input.paths() {
+            ctx.check_open(path).await?;
         }
         let project = ctx.permissions.project_cwd();
         let prepared = match &self.input {
@@ -1224,9 +1246,7 @@ impl WorkcellInvocation {
                 let cwd = project.clone();
                 let input = input.clone();
                 let output_filter = ctx.config.shell_output_filter;
-                let LocalShell { overlay, redactor } =
-                    LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref())
-                        .within(ctx.space.shown().space());
+                let LocalShell { overlay, redactor } = LocalShell::capture(ctx);
                 let environment = local_shell_environment(
                     overlay,
                     ctx.session_id.as_ref().map(SessionRef::id),
@@ -2034,13 +2054,7 @@ impl WorkcellInvocation {
                     })
                     .await
                 {
-                    Ok(Ok(result)) => environment_result(
-                        result,
-                        Some(forwarded_summary(
-                            &ctx.config.shell_env,
-                            ctx.secrets.as_ref(),
-                        )),
-                    ),
+                    Ok(Ok(result)) => environment_result(result, Some(forwarded_summary(ctx))),
                     Ok(Err(error)) => failed(environment_error(error)),
                     Err(error) => failed(error),
                 }
@@ -3673,6 +3687,7 @@ mod tests {
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
     };
     use caudra_config::shell_env::ShellEnvConfig;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         AgentConfig, DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey,
     };
@@ -3689,6 +3704,7 @@ mod tests {
         permission_state::PermissionState,
         secrets::save_remembered_secret,
         sessions::SessionDatabase,
+        spaces::GENERAL,
         tool_outputs::ToolOutputStore,
     };
     use caudra_terminal_host::PANE_ENVIRONMENT;
@@ -7112,6 +7128,7 @@ mod tests {
                 EnvPattern::Exact(SHELL_ENV_OVERRIDDEN.0.into()),
             ],
             set: BTreeMap::from([(SHELL_ENV_OVERRIDDEN.0.into(), SHELL_ENV_CONFIGURED.into())]),
+            ..ShellEnvConfig::default()
         };
         let names = [
             SHELL_ENV_EXACT.0,
@@ -9785,6 +9802,7 @@ mod tests {
         save_remembered_secret(&state, REMEMBERED_NAME, REMEMBERED_VALUE)
             .expect("remembered secret");
         let mut ctx = context(root, registry, cancel);
+        ctx.space = SpaceContext::enter(&state, None, GENERAL).expect("space");
         ctx.config.shell_env = ShellEnvConfig {
             set: BTreeMap::from([
                 (SECRET_NAME.into(), SECRET_CONFIGURED.into()),

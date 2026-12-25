@@ -1777,6 +1777,7 @@ mod tests {
             let tools = crate::tools::ToolFilter::Only(Vec::new());
             let state = crate::agent::StandingState {
                 environment: Some(FRESH_ENVIRONMENT),
+                space: &SpaceContext::detached().held(),
                 instructions: None,
                 memory: None,
                 configuration: None,

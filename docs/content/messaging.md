@@ -135,7 +135,7 @@ caudra agents create --alias release --cwd /home/me/src/app
 The hub assigns a permanent ID, such as `agt_01m7c3q9v0e5k8s2t4w6y8z0ab`. Another agent, fork, or replacement session cannot inherit it.
 
 - The first wake creates the conversation in `--cwd`. Later wakes reopen it with its saved model. It stays open until you stop it.
-- Each wake applies the current definition's inbound policy and permission ceiling. Mail goes through normal review, never as a prompt. Held messages survive process restarts.
+- Each wake applies the current definition's inbound policy, permission ceiling, and [limits](/docs/spaces/limits/#limit-one-persistent-agent). Mail goes through normal review, never as a prompt. Held messages survive process restarts.
 - `caudra agents retire` permanently retires the agent. Mail fails with `This messaging name was retired`.
 - To reuse the name, run `caudra agents reclaim` with both IDs. Senders must include the new ID as `@name#agt_…`. The hub still refuses plain `@name`.
 

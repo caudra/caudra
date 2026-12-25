@@ -24,7 +24,7 @@ use url::{Host, Url};
 use super::{Call, Encoder, Event, Failure, Refusal, Request, Selected};
 use crate::model_data::current;
 use crate::provider::{Provider, ProviderKind, built_in_specs};
-use crate::provider_accounts::registry::{local_accounts, pinned_local_account};
+use crate::provider_accounts::registry::{check_account, local_accounts, pinned_local_account};
 use crate::provider_accounts::{RoutedProviderAccount, SelectionMode};
 use crate::providers::anthropic::shared::{LONG_CONTEXT_WINDOW, strip_long_context};
 use crate::providers::anthropic::{Anthropic, bedrock};
@@ -383,9 +383,10 @@ impl Route {
         let computer = scope.machine.computer.to_string();
         let space = SpaceContext::enter_home(&scope.state, ItemKind::Computer, &computer)
             .map_err(|_| DENIED)?;
-        space
+        let view = space
             .check_request(ModelUse::Chat, &self.model.spec(), price(&self.model))
             .map_err(|_| DENIED)?;
+        check_account(view.limits(), &self.slug, &self.account, None).map_err(|_| DENIED)?;
         self.maximum()?;
         let images = request.image_count() as u64;
         self.model.max_output_tokens = Some(self.output_cap);
@@ -609,7 +610,7 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::{CallId, ComputerId, NodeId, RequestId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::spaces::{GENERAL, Space};
     use caudra_storage::usage_ledger::inference::{
         Amounts, Attempt, Limits, Machine, Outcome, Quota, Receipt,
     };
@@ -935,13 +936,17 @@ mod tests {
         assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn a_computer_in_a_paused_space_sends_nothing() {
+    #[test_case(|general| general.paused = true ; "a_paused_space")]
+    #[test_case(|general| general.limits = serde_json::from_value(json!({
+        "provider_accounts": {"except": [format!("{SLUG}:{ACCOUNT}")]}
+    }))
+    .unwrap() ; "a_blocked_account")]
+    fn a_computer_sends_nothing_its_space_refuses(edit: fn(&mut Space)) {
         let fixture = Fixture::new(Reply::Success);
         SessionDatabase::open_state(&fixture.scope.state)
             .unwrap()
             .spaces()
-            .update(GENERAL, None, ACCOUNT, |space| space.paused = true)
+            .update(GENERAL, None, ACCOUNT, edit)
             .unwrap();
         assert_eq!(smol::block_on(fixture.run()).0, Err(DENIED));
         assert!(fixture.receipt().is_none());

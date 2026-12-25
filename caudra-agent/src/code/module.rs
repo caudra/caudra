@@ -17,7 +17,7 @@ use super::runner::{
 };
 use super::types::{NamedType, Param, Side, TS_INDENT, TS_MEMBER_INDENT, Type, doc_comment};
 use crate::mcp::output::{McpInteraction, McpOutput};
-use crate::tools::registry::BoxFuture;
+use crate::tools::registry::{BoxFuture, ToolError};
 use crate::tools::{ToolContext, ToolFailure};
 
 /// The interface a module's namespace is typed as, inside the namespace's own declarations.
@@ -495,6 +495,12 @@ impl CallFailure {
             interactions,
             ..self
         }
+    }
+}
+
+impl From<ToolError> for CallFailure {
+    fn from(error: ToolError) -> Self {
+        Self::new(error.failure, error.message)
     }
 }
 

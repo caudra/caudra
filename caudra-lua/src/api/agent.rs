@@ -139,7 +139,8 @@ async fn system_prompt(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Table,
 ) -> LuaResult<Pair<String>> {
-    let slots = Arc::clone(&try_pair!(dispatch_ctx(&ctx, "system_prompt")).prompt_slots);
+    let agent = try_pair!(dispatch_ctx(&ctx, "system_prompt"));
+    let (slots, space) = (Arc::clone(&agent.prompt_slots), agent.space.clone());
     // Nothing may hold the ctx borrow across the wait: a cancel hook firing
     // meanwhile needs `ctx:finish`, which takes it mutably.
     drop(ctx);
@@ -156,7 +157,11 @@ async fn system_prompt(
     let instructions = match instructions_val {
         LuaValue::Boolean(true) => {
             let cwd = vars.apply("{cwd}").into_owned();
-            smol::unblock(move || caudra_agent::agent::load_instruction_text(&cwd)).await
+            smol::unblock(move || {
+                let learned = caudra_agent::agent::sees_learned_instructions(&space);
+                caudra_agent::agent::load_instruction_text(&cwd, learned)
+            })
+            .await
         }
         LuaValue::Boolean(false) | LuaValue::Nil => String::new(),
         LuaValue::String(s) => s.to_str()?.to_owned(),
@@ -489,6 +494,7 @@ async fn open_lua_task(
             profile: opts.get("profile").map_err(lua_err)?,
             mode,
             model: Default::default(),
+            limits: None,
             routing_prompt: None,
             local_definitions,
             local_tools,

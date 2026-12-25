@@ -64,7 +64,8 @@ Caudra picks the permission mode at startup in this order:
 
 1. A mode on the command line.
 2. The explicit mode choice saved with the root conversation.
-3. Global `always_auto = true`. If global `always_yolo` is also on, YOLO wins.
+3. The mode of the [space](/docs/spaces/#permission-mode-of-a-space) the session works in.
+4. Global `always_auto = true`. If global `always_yolo` is also on, YOLO wins.
 
 Projects cannot set `always_auto` or `always_yolo`.
 

@@ -1,5 +1,6 @@
 use std::fmt;
 
+use caudra_config::limits::{Blocked, EffectiveLimits};
 use caudra_storage::StateDir;
 use caudra_storage::auth::OAuthTokens;
 use caudra_storage::provider_accounts::{
@@ -7,6 +8,7 @@ use caudra_storage::provider_accounts::{
 };
 use sha2::{Digest, Sha256};
 
+use super::registry::check_account;
 use crate::AgentError;
 use crate::model::Billing;
 use crate::providers::copilot::auth::CopilotIdentity;
@@ -118,6 +120,17 @@ impl ResolvedProviderAccount {
         Billing::from_oauth(
             self.is_oauth() || CopilotIdentity::from_slug(&self.id.provider).is_some(),
         )
+    }
+
+    /// Refuses this account when `limits` block it.
+    pub fn check(&self, limits: &EffectiveLimits) -> Result<(), Blocked> {
+        let lent = match &self.source {
+            CredentialSource::Hub {
+                provider_account, ..
+            } => Some(provider_account),
+            _ => None,
+        };
+        check_account(limits, &self.id.provider, &self.id.name, lent)
     }
 
     pub fn is_oauth(&self) -> bool {

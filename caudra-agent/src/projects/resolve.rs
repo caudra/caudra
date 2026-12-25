@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use caudra_files::scm::fingerprint::{Fingerprint, fingerprint};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
+use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, Matches, ProjectRecord,
@@ -65,17 +66,19 @@ impl Resolver {
         self.database.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn project_at(&self, cwd: &Path, now: u64) -> Option<ProjectMatch> {
+    pub(super) fn find(
+        &self,
+        folder: &Folder,
+        space: SpaceId,
+        now: u64,
+    ) -> Result<Option<ProjectMatch>, ProjectsError> {
+        let auto_bind = self.auto_bind.load(Ordering::Relaxed);
+        self.with_registry(|registry| resolve(registry, folder, space, auto_bind, now))
+    }
+
+    pub(super) fn project_at(&self, cwd: &Path, space: SpaceId, now: u64) -> Option<ProjectMatch> {
         let folder = Folder::of(cwd);
-        self.with_registry(|registry| {
-            resolve(
-                registry,
-                &folder,
-                self.auto_bind.load(Ordering::Relaxed),
-                now,
-            )
-        })
-        .unwrap_or_else(|error| {
+        self.find(&folder, space, now).unwrap_or_else(|error| {
             warn!(
                 local_id = folder.local_id,
                 cwd = %cwd.display(),
@@ -88,8 +91,8 @@ impl Resolver {
 }
 
 impl ProjectResolver for Resolver {
-    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch> {
-        self.project_at(cwd, now_millis())
+    fn project_for(&self, cwd: &Path, space: SpaceId) -> Option<ProjectMatch> {
+        self.project_at(cwd, space, now_millis())
     }
 
     fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
@@ -104,11 +107,12 @@ impl ProjectResolver for Resolver {
 pub(super) fn resolve(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
+    space: SpaceId,
     auto_bind: bool,
     now: u64,
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
     let Some(binding) = registry.binding(&folder.local_id)? else {
-        return decide(registry, folder, auto_bind, now);
+        return decide(registry, folder, space, auto_bind, now);
     };
     let decision = &binding.decision;
     match (decision.state, decision.project, decision.decided_by) {
@@ -135,7 +139,7 @@ pub(super) fn resolve(
         {
             Ok(None)
         }
-        _ => decide(registry, folder, auto_bind, now),
+        _ => decide(registry, folder, space, auto_bind, now),
     }
 }
 
@@ -150,8 +154,14 @@ fn serve(
     if now.saturating_sub(binding.fingerprinted_ms) >= RECHECK_AFTER_MS {
         return refresh(registry, folder, binding, project, now);
     }
-    if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS {
-        registry.touch(&folder.local_id, now)?;
+    if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS
+        && let Err(error) = registry.touch(&folder.local_id, now)
+    {
+        warn!(
+            local_id = folder.local_id,
+            %error,
+            "cannot record that the folder was seen"
+        );
     }
     Ok(Some(folder.matched(
         registry.canonical(project)?,
@@ -269,10 +279,12 @@ fn contradicted(
 
 /// Decides a folder without a settled binding. The fingerprint is taken
 /// first, then the decision is made and stored in one transaction, so two
-/// sessions meeting a new folder at once create one project between them.
+/// sessions meeting a new folder at once create one project between them. It
+/// belongs to the `space` of the first.
 fn decide(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
+    space: SpaceId,
     auto_bind: bool,
     now: u64,
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
@@ -289,8 +301,8 @@ fn decide(
             return current_match(registry, folder, current);
         }
         let decision = match marked {
-            Some(project) => by_marker(registry, project, &fingerprint, auto_bind, now)?,
-            None => by_evidence(registry, &fingerprint, auto_bind)?,
+            Some(project) => by_marker(registry, project, &fingerprint, space, auto_bind, now)?,
+            None => by_evidence(registry, &fingerprint, space, auto_bind)?,
         };
         let project = decision
             .project
@@ -318,6 +330,7 @@ fn decide(
 fn by_evidence(
     registry: &ProjectRegistry<'_>,
     fingerprint: &Fingerprint,
+    space: SpaceId,
     auto_bind: bool,
 ) -> Result<Decision, ProjectsError> {
     let matches = registry.matches(&evidence(fingerprint))?;
@@ -336,6 +349,7 @@ fn by_evidence(
                 LOCAL_NODE,
                 false,
             )?;
+            registry.place(created.id, space)?;
             bound(created.id, DecidedBy::Auto)
         }
         Verdict::Unbound => Decision {
@@ -356,6 +370,7 @@ fn by_marker(
     registry: &ProjectRegistry<'_>,
     project: ProjectId,
     fingerprint: &Fingerprint,
+    space: SpaceId,
     auto_bind: bool,
     now: u64,
 ) -> Result<Decision, ProjectsError> {
@@ -379,6 +394,7 @@ fn by_marker(
             revision: ADOPTED_REVISION,
             synced: false,
         })?;
+        registry.place(project, space)?;
     }
     let project = registry.canonical(project)?;
     let binds = auto_bind && fingerprint.trusted && !contradicted(registry, project, fingerprint)?;

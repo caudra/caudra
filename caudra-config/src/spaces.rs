@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::iter;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
@@ -15,7 +16,7 @@ use url::Url;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
 use caudra_storage::id::{SessionId, SpaceId};
-use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, Limits, date_of};
 use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree};
 use caudra_storage::{StateClass, StateDir};
@@ -83,18 +84,18 @@ impl LiveTree {
             return Ok(None);
         }
         let last = Arc::clone(&self.tree.read().unwrap_or_else(PoisonError::into_inner));
-        let tree = if last.revision() == revision {
-            last
-        } else {
-            let tree = Arc::new(spaces.tree().map_err(Refusal::unreadable)?);
-            *self.tree.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&tree);
-            tree
-        };
-        let stored = session
-            .map(|session| spaces.session_space(session))
-            .transpose()
-            .map_err(Refusal::unreadable)?
-            .flatten();
+        let (tree, stored) = spaces
+            .at_once(|spaces| {
+                let tree = if last.revision() == spaces.revision()? {
+                    last
+                } else {
+                    Arc::new(spaces.tree()?)
+                };
+                let stored = session.map(|session| spaces.session_space(session));
+                Ok((tree, stored.transpose()?.flatten()))
+            })
+            .map_err(Refusal::unreadable)?;
+        *self.tree.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&tree);
         Ok(Some((tree, stored)))
     }
 
@@ -120,20 +121,33 @@ pub struct SpaceView {
 }
 
 impl SpaceView {
-    fn new(space: SpaceId, tree: Arc<SpaceTree>, own: &[OwnLevel]) -> Result<Self, Refusal> {
-        let chain = tree.chain(space).ok_or(Refusal::Gone)?;
-        let mut levels = Vec::with_capacity(chain.len() + own.len());
+    /// What holds in `space`, with the spaces the items in `through` belong to
+    /// and with the agent's `own` levels.
+    fn new(
+        space: SpaceId,
+        tree: Arc<SpaceTree>,
+        through: &[(ItemKind, String)],
+        own: &[OwnLevel],
+    ) -> Result<Self, Refusal> {
+        let homes = through.iter().map(|(kind, item)| tree.home(*kind, item));
+        let mut held = BTreeSet::new();
+        let mut levels = Vec::new();
         let mut paused_by = None;
-        for level in chain {
-            let owner = LevelOwner::Space {
-                id: level.id,
-                name: level.name.clone(),
-            };
-            if level.paused {
-                paused_by.get_or_insert_with(|| owner.clone());
+        for space in iter::once(space).chain(homes) {
+            for level in tree.chain(space).ok_or(Refusal::Gone)? {
+                if !held.insert(level.id) {
+                    continue;
+                }
+                let owner = LevelOwner::Space {
+                    id: level.id,
+                    name: level.name.clone(),
+                };
+                if level.paused {
+                    paused_by.get_or_insert_with(|| owner.clone());
+                }
+                let level = Level::new(owner, level.limits.clone()).map_err(Refusal::unreadable)?;
+                levels.push(Arc::new(level));
             }
-            let level = Level::new(owner, level.limits.clone()).map_err(Refusal::unreadable)?;
-            levels.push(Arc::new(level));
         }
         levels.extend(own.iter().map(|own| Arc::clone(&own.level)));
         Ok(Self {
@@ -179,7 +193,20 @@ impl SpaceView {
 #[derive(Clone)]
 struct OwnLevel {
     level: Arc<Level>,
-    spent: Arc<Mutex<SpaceSpend>>,
+    /// Counted since the day beside it, when the current period of the budget
+    /// began.
+    spent: Arc<Mutex<(u64, SpaceSpend)>>,
+}
+
+impl OwnLevel {
+    /// What was spent in the period that began on day `start`.
+    fn spent(&self, start: u64) -> MutexGuard<'_, (u64, SpaceSpend)> {
+        let mut spent = held(&self.spent);
+        if spent.0 != start {
+            *spent = (start, SpaceSpend::default());
+        }
+        spent
+    }
 }
 
 /// The space an agent works in, with the limits given to it alone.
@@ -188,6 +215,8 @@ pub struct SpaceContext {
     /// `None` for a context nothing limits, see [`Self::detached`].
     live: Option<Arc<LiveTree>>,
     session: Option<SessionId>,
+    /// What the agent acts through, see [`Self::through`].
+    through: Vec<(ItemKind, String)>,
     own: Vec<OwnLevel>,
     view: Arc<RwLock<Arc<SpaceView>>>,
 }
@@ -222,16 +251,16 @@ impl SpaceContext {
     ) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
         let (tree, stored) = live.read(session, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(stored.unwrap_or(space), tree, &[])?;
-        Ok(Self::holding(Some(live), session, Vec::new(), view))
+        let view = SpaceView::new(stored.unwrap_or(space), tree, &[], &[])?;
+        Ok(Self::holding(Some(live), session, view))
     }
 
     /// Enters the space `item` belongs to.
     pub fn enter_home(state: &StateDir, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
         let (tree, _) = live.read(None, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(tree.home(kind, item), tree, &[])?;
-        Ok(Self::holding(Some(live), None, Vec::new(), view))
+        let view = SpaceView::new(tree.home(kind, item), tree, &[], &[])?;
+        Ok(Self::holding(Some(live), None, view))
     }
 
     /// A context in General that nothing limits, now or later, for calls the
@@ -243,19 +272,15 @@ impl SpaceContext {
             limits: EffectiveLimits::default(),
             paused_by: None,
         };
-        Self::holding(None, None, Vec::new(), view)
+        Self::holding(None, None, view)
     }
 
-    fn holding(
-        live: Option<Arc<LiveTree>>,
-        session: Option<SessionId>,
-        own: Vec<OwnLevel>,
-        view: SpaceView,
-    ) -> Self {
+    fn holding(live: Option<Arc<LiveTree>>, session: Option<SessionId>, view: SpaceView) -> Self {
         Self {
             live,
             session,
-            own,
+            through: Vec::new(),
+            own: Vec::new(),
             view: Arc::new(RwLock::new(Arc::new(view))),
         }
     }
@@ -268,42 +293,42 @@ impl SpaceContext {
         }
         let level =
             Level::new(LevelOwner::Task(name.to_owned()), limits).map_err(Refusal::unreadable)?;
-        self.under([Arc::new(level)])
+        let mut own = self.own.clone();
+        own.push(OwnLevel {
+            level: Arc::new(level),
+            spent: Arc::default(),
+        });
+        self.under(self.through.clone(), own)
     }
 
     /// This context for what `item` does on the agent's behalf: the limits of
-    /// both their spaces hold, and the agent's space pays. The limits of the
-    /// item's space stay as they are now.
+    /// both their spaces hold, and the agent's space pays.
     pub fn through(&self, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
-        let current = self.current()?;
-        let home = current.tree.home(kind, item);
-        if home == current.space {
-            return Ok(self.clone());
-        }
-        let home = SpaceView::new(home, Arc::clone(&current.tree), &[])?;
-        home.check_running()?;
-        self.under(home.limits.levels().iter().cloned())
+        let mut through = self.through.clone();
+        through.push((kind, item.to_owned()));
+        let context = self.under(through, self.own.clone())?;
+        context.held().check_running()?;
+        Ok(context)
     }
 
-    fn under(&self, levels: impl IntoIterator<Item = Arc<Level>>) -> Result<Self, Refusal> {
-        let mut own = self.own.clone();
-        own.extend(levels.into_iter().map(|level| OwnLevel {
-            level,
-            spent: Arc::default(),
-        }));
+    fn under(&self, through: Vec<(ItemKind, String)>, own: Vec<OwnLevel>) -> Result<Self, Refusal> {
         let current = self.current()?;
-        let view = SpaceView::new(current.space, Arc::clone(&current.tree), &own)?;
-        Ok(Self::holding(self.live.clone(), self.session, own, view))
+        let tree = Arc::clone(&current.tree);
+        let view = SpaceView::new(current.space, tree, &through, &own)?;
+        Ok(Self {
+            through,
+            own,
+            ..Self::holding(self.live.clone(), self.session, view)
+        })
     }
 
     /// This context for what several agents of the space share. It stays in the
     /// space when the session moves to another.
     pub fn without_session(&self) -> Self {
         Self {
-            live: self.live.clone(),
             session: None,
-            own: self.own.clone(),
             view: Arc::new(RwLock::new(self.held())),
+            ..self.clone()
         }
     }
 
@@ -321,9 +346,12 @@ impl SpaceContext {
         let Some((tree, stored)) = live.read(self.session, Some(last.tree.revision()))? else {
             return Ok(last);
         };
-        let view = SpaceView::new(stored.unwrap_or(last.space), tree, &self.own)?;
-        let view = Arc::new(view);
-        *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&view);
+        let space = stored.unwrap_or(last.space);
+        let view = Arc::new(SpaceView::new(space, tree, &self.through, &self.own)?);
+        let mut held = self.view.write().unwrap_or_else(PoisonError::into_inner);
+        if held.tree.revision() < view.tree.revision() {
+            *held = Arc::clone(&view);
+        }
         Ok(view)
     }
 
@@ -335,6 +363,12 @@ impl SpaceContext {
     /// What holds now, or the view last read when that fails, for showing.
     pub fn shown(&self) -> Arc<SpaceView> {
         self.current().unwrap_or_else(|_| self.held())
+    }
+
+    /// The mode sessions of the space start in, when the space sets one.
+    pub fn default_mode(&self) -> Option<PermissionMode> {
+        let view = self.shown();
+        view.tree.get(view.space)?.default_mode.clone()
     }
 
     /// Refuses while the space, or one above it, is paused.
@@ -370,21 +404,23 @@ impl SpaceContext {
         let view = self.current()?;
         view.check_running()?;
         view.limits.check(LimitPart::Model(kind), model)?;
-        for OwnLevel { level, spent } in &self.own {
-            if let (LevelOwner::Task(_), Some(budget)) = (level.owner(), &level.limits().budget) {
-                let spent = *held(spent);
-                check_budget(level.owner(), budget, spent, model, price, None)?;
+        let today = day_of(now_millis());
+        for own in &self.own {
+            if let Some(budget) = &own.level.limits().budget {
+                let period = budget.per.around(today);
+                let (_, spent) = *own.spent(period.start);
+                let next = date_of(period.end);
+                check_budget(own.level.owner(), budget, spent, model, price, next)?;
             }
         }
         let Some(live) = &self.live else {
             return Ok(view);
         };
-        let today = day_of(now_millis());
         for (owner, budget) in view.limits.budgets() {
             if let LevelOwner::Space { id, .. } = owner {
                 let period = budget.per.around(today);
                 let spent = live.spent(&view.tree.within(*id), period.start)?;
-                let next = Some(date_of(period.end));
+                let next = date_of(period.end);
                 check_budget(owner, budget, spent, model, price, next)?;
             }
         }
@@ -397,10 +433,13 @@ impl SpaceContext {
         if spend == SpaceSpend::default() {
             return Ok(());
         }
-        for OwnLevel { spent, .. } in &self.own {
-            let mut spent = held(spent);
-            spent.micros = spent.micros.saturating_add(spend.micros);
-            spent.tokens = spent.tokens.saturating_add(spend.tokens);
+        let today = day_of(now_millis());
+        for own in &self.own {
+            if let Some(budget) = &own.level.limits().budget {
+                let mut spent = own.spent(budget.per.around(today).start);
+                spent.1.micros = spent.1.micros.saturating_add(spend.micros);
+                spent.1.tokens = spent.1.tokens.saturating_add(spend.tokens);
+            }
         }
         let Some(live) = &self.live else {
             return Ok(());
@@ -421,7 +460,7 @@ fn check_budget(
     spent: SpaceSpend,
     model: &str,
     price: Price,
-    next: Option<Date>,
+    next: Date,
 ) -> Result<(), Refusal> {
     let dollars_spent = match (budget.micros(), price) {
         (None, _) | (_, Price::Free) => false,
@@ -611,8 +650,9 @@ mod tests {
     fn through_applies_both_spaces_limits() {
         let (_directory, state) = state();
         let (home, caller, session) = lent_app(&state);
-        edit(&state, home, |space| space.limits = limits(NO_SHELL));
         let app = session.through(ItemKind::App, APP).unwrap();
+        assert!(may_shell(&app));
+        edit(&state, home, |space| space.limits = limits(NO_SHELL));
         assert!(may_shell(&session) && !may_shell(&app));
         assert_eq!(app.current().unwrap().space(), caller);
 
@@ -658,11 +698,15 @@ mod tests {
     fn through_refuses_a_paused_home() {
         let (_directory, state) = state();
         let (home, _, session) = lent_app(&state);
+        let app = session.through(ItemKind::App, APP).unwrap();
+        app.check_running().unwrap();
         edit(&state, home, |space| space.paused = true);
-        assert!(matches!(
-            session.through(ItemKind::App, APP),
-            Err(Refusal::Paused { .. })
-        ));
+        for refused in [
+            app.check_running(),
+            session.through(ItemKind::App, APP).map(drop),
+        ] {
+            assert!(matches!(refused, Err(Refusal::Paused { .. })));
+        }
         session.check_running().unwrap();
     }
 
@@ -779,6 +823,19 @@ mod tests {
         grandchild.charge(HALF_DOLLAR).unwrap();
         assert!(ask(&child, Price::Known).is_err());
         ask(&session, Price::Known).unwrap();
+    }
+
+    #[test]
+    fn a_childs_own_budget_starts_over_with_its_period() {
+        let level = OwnLevel {
+            level: Arc::new(
+                Level::new(LevelOwner::Task("scout".into()), limits(TEN_TOKENS)).unwrap(),
+            ),
+            spent: Arc::default(),
+        };
+        level.spent(1).1 = HALF_DOLLAR;
+        assert_eq!(level.spent(1).1, HALF_DOLLAR);
+        assert_eq!(level.spent(2).1, SpaceSpend::default());
     }
 
     #[test]

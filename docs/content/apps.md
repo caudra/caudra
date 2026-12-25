@@ -155,6 +155,22 @@ Each app tool call asks permission under the `code` tool, scoped to `app:<app>.<
 - Plan mode and read-only sessions run only `read_only` app tools. They refuse publishing, rolling back, and every other app tool.
 - A snippet calls each app at the revision it saw when it started, and the prompt names that revision. If the app is published again or rolled back while the snippet runs, or before a resumed snippet continues, the call fails without running.
 
+## Apps and spaces
+
+Every app belongs to one [space](/docs/spaces/), the one of the agent that published it first. Agents of other spaces do not know of it until you share it.
+
+| The agent works in | What it may do with the app |
+| --- | --- |
+| The space of the app | Everything: call, change, publish, roll back and bind it |
+| A space the app is shared with | Call it, open its UI, check out its source and read its logs |
+| A space the app is shared with for reading | Check out its source and read its logs |
+| Any other space | Nothing. An app published there under the same name is refused because the name is taken. |
+
+- A call keeps to the [limits](/docs/spaces/limits/) of the app's space and to those of the caller. The caller's space pays for it.
+- An app uses the secrets of its own space, whoever calls it.
+- The app's UI, triggers and webhooks run in the app's space. A session that a trigger starts works there too, and opens only in a folder that the space may use.
+- `caudra space share app <name> <space>` shares an app, and `caudra space move app <name> <space>` moves it.
+
 ## Secrets and the network
 
 An app reaches only the origins its header lists under `uses.http`.
@@ -167,7 +183,7 @@ An app can send a secret it declares under `uses.secrets` in a request header, b
 
 | Caller | Where Caudra looks |
 | --- | --- |
-| A session | The session's [secrets](/docs/secrets/), then `[agent.shell_env] set`, then the environment Caudra started in |
+| A session | The session's [secrets](/docs/secrets/) if it works in the app's space, then `[agent.shell_env] set` and the secrets remembered there, then the environment Caudra started in |
 | The app's UI | `[agent.shell_env] set` of your global config, then the environment `caudra serve` started in |
 | `apps.try` | Nowhere. It never sends secrets. |
 

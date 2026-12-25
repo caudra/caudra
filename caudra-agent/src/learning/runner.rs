@@ -419,6 +419,7 @@ fn request(job: &Job, prompt: Option<String>, task: TaskIdentity, call_id: Strin
             job: Some(job.purpose),
             ..TaskModel::default()
         },
+        limits: None,
         output_schema: Some(Value::clone(job.schema)),
         call_id,
     }

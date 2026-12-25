@@ -13,7 +13,7 @@ A deny on any resource blocks the whole call, even in [YOLO mode](#yolo-mode).
 
 ```mermaid
 flowchart TD
-  Guards{Tool guards} -->|pass| Limits{Mode and executor}
+  Guards{Tool guards} -->|pass| Limits{Space, mode and executor}
   Guards -->|deny| Block[Deny]
   Limits -->|blocked| Block
   Limits -->|permitted| Rules{Matching deny?}
@@ -31,7 +31,7 @@ flowchart TD
   Auto -->|no| Ask[Ask]
 ```
 
-[Tool guards](/docs/permissions/rules/#tool-guards) come from experimental Lua plugins. Mode restrictions include [Plan mode](#plan-mode) limits on writes.
+[Tool guards](/docs/permissions/rules/#tool-guards) come from experimental Lua plugins. The [limits of a space](/docs/spaces/limits/) block tools, websites and single calls for all its agents, and no rule, approval or permission mode lifts them. Mode restrictions include [Plan mode](#plan-mode) limits on writes.
 
 Caudra checks each resource separately. For example, separate grants for `git diff *` and `git status *` can cover one shell line that runs both commands.
 
@@ -418,7 +418,7 @@ Caudra limits where you can set `read_only`.
 
 ## YOLO mode
 
-YOLO approves each call once without saving a rule, after hard restrictions and explicit deny rules pass.
+YOLO approves each call once without saving a rule, after hard restrictions, the [limits of the space](/docs/spaces/limits/) and explicit deny rules pass. To let agents work in YOLO within bounds, put their projects into a [space](/docs/spaces/) and limit what it may use and spend.
 
 | Control | Effect |
 | --- | --- |

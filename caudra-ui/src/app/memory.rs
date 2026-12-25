@@ -15,6 +15,7 @@ use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::MemorySnapshot;
 use caudra_agent::memory::store::{MemoryStore, collection_dir, note_name};
 use caudra_agent::memory::visibility;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::EntryOrigin;
@@ -126,7 +127,8 @@ impl MemoryReads {
 impl App {
     pub(super) fn open_memory_inspector(&mut self) -> Vec<Action> {
         let cwd = PathBuf::from(&self.state.session.cwd);
-        let collections = visibility::visible(&self.storage, &cwd)
+        let every_space = SpaceContext::detached().held();
+        let collections = visibility::visible(&self.storage, &cwd, &every_space)
             .into_iter()
             .filter_map(|meta| Collection::from_scope(&meta.scope))
             .map(|collection| MemoryPlace::Collection(self.storage.clone(), collection));
@@ -322,7 +324,8 @@ impl App {
             let read = name.clone();
             let (text, choices) = smol::unblock(move || {
                 let local = MemoryStore::for_cwd(&state, &cwd).ok();
-                let choices = Collections::open(&state, &cwd, local).choices();
+                let every_space = SpaceContext::detached();
+                let choices = Collections::open(&state, &cwd, local, &every_space).choices();
                 (live_body(&place, &read), choices)
             })
             .await;

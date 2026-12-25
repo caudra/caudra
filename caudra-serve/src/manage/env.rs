@@ -22,12 +22,14 @@ use caudra_agent::secrets::scope::{
     save_remembered_against,
 };
 use caudra_agent::secrets::{SecretError, SecretValue, SecretVaults};
+use caudra_agent::spaces::of_session;
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::secrets::list_session_secrets;
+use caudra_storage::spaces::{GENERAL, scoped};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -303,7 +305,10 @@ fn secret_refusal(error: SecretError) -> Response {
         SecretError::Expired(_) => (StatusCode::CONFLICT, EXPIRED, EXPIRED_KIND),
         SecretError::ForeignEntry(_) => (StatusCode::CONFLICT, FOREIGN_ENTRY, FOREIGN_ENTRY_KIND),
         SecretError::Config(error) => return Refusal::from(error).into_response(),
-        error @ (SecretError::UnreferenceablePath(_) | SecretError::Storage(_)) => {
+        error @ (SecretError::Taken(_)
+        | SecretError::UnreferenceablePath(_)
+        | SecretError::Storage(_)
+        | SecretError::Space(_)) => {
             tracing::error!(%error, "a secret for the hub was not saved");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -771,8 +776,9 @@ async fn move_secret(
         &name,
         true,
         move |file, state_dir| {
+            let space = of_session(state_dir, session, None)?.unwrap_or(GENERAL);
             let secrets = SecretVaults::for_session(state_dir, session);
-            remember_against(&secrets, file, &moving, foreign(replace))
+            remember_against(&secrets, file, &scoped(space, &moving), foreign(replace))
         },
     )
     .await
@@ -811,9 +817,11 @@ mod tests {
     use std::env;
     use std::fs;
 
+    use caudra_agent::StoredSession;
     use caudra_agent::secrets::scope::{remembered_reference, save_remembered};
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
-    use caudra_storage::secrets::remembered_path;
+    use caudra_storage::id::SpaceId;
+    use caudra_storage::secrets::{is_remembered_secret, remembered_path};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::{Value, json};
@@ -829,6 +837,7 @@ mod tests {
     };
 
     const MODULE: &str = "manage::env::tests::";
+    const MODEL: &str = "test/model";
     const LITERAL_NAME: &str = "AWS_PROFILE";
     const LITERAL: &str = "literal-canary-6b1e";
     const REFERENCE_NAME: &str = "DOCKER_HOST";
@@ -910,10 +919,25 @@ mod tests {
         /// A new session holding the secret `SESSION_NAME`.
         fn session(&self) -> SessionId {
             let session = SessionId::generate();
+            self.hold(session);
+            session
+        }
+
+        /// Gives `session` the secret `SESSION_NAME`.
+        fn hold(&self, session: SessionId) {
             SecretVaults::for_session(self.state(), session)
                 .set(SESSION_NAME, SecretValue::new(SESSION.to_owned()))
                 .unwrap();
-            session
+        }
+
+        /// Moves the secret of `session` to every session.
+        fn remember(&self, session: SessionId) -> Reply {
+            self.send(
+                Method::POST,
+                MOVE_PATH,
+                Some(&self.revision()),
+                json!({ "name": SESSION_NAME, "scope": { "session": session.to_string() } }),
+            )
         }
 
         fn send(&self, method: Method, path: &str, revision: Option<&str>, body: Value) -> Reply {
@@ -1377,12 +1401,7 @@ mod tests {
         let node = Node::serving();
         let session = node.session();
 
-        let moved = node.send(
-            Method::POST,
-            MOVE_PATH,
-            Some(&node.revision()),
-            json!({ "name": SESSION_NAME, "scope": { "session": session.to_string() } }),
-        );
+        let moved = node.remember(session);
 
         assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
         assert_eq!(node.session_expiry(session), None);
@@ -1390,6 +1409,23 @@ mod tests {
             node.set().get(SESSION_NAME),
             Some(&remembered_reference(node.state(), SESSION_NAME).unwrap())
         );
+    }
+
+    #[test]
+    fn a_session_outside_general_moves_its_secret_to_its_own_space() {
+        let node = Node::serving();
+        let space = SpaceId::generate();
+        let mut session = StoredSession::new(MODEL, env!("CARGO_MANIFEST_DIR"));
+        session.set_space(Some(space));
+        session.save(node.state()).unwrap();
+        node.hold(session.id);
+
+        let moved = node.remember(session.id);
+
+        assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+        assert!(!node.set().contains_key(SESSION_NAME));
+        let key = scoped(space, SESSION_NAME);
+        assert!(is_remembered_secret(node.state(), &key));
     }
 
     #[test_case(MOVE_PATH, NOT_MOVABLE_KIND ; "move")]

@@ -147,6 +147,7 @@ pub(crate) fn subscription_standing(
         .iter()
         .filter(|slot| slot.billing().is_subscription())
         .filter(|slot| pinned.is_none_or(|name| slot.name == *name))
+        .filter(|slot| limits.is_none_or(|limits| slot.check(limits, &state.slug).is_ok()))
         .collect();
     if subscriptions.is_empty() {
         return None;

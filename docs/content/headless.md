@@ -51,7 +51,7 @@ The `--print` exit code reports success or failure in every output format.
 | Code | When |
 | --- | --- |
 | `0` | The run succeeded. |
-| `1` | The run failed (`is_error: true`), for example because a provider refused the request or a goal was impossible. |
+| `1` | The run failed (`is_error: true`), for example because a provider refused the request, a goal was impossible, or the [space](#spaces-in-headless-runs) has spent its budget. |
 
 ### Autopilot in headless runs
 
@@ -65,6 +65,14 @@ With `--autopilot`, [autopilot](/docs/autopilot/#headless-and-ci) answers the ru
 - `end` is absent while autopilot is still engaged. [Autopilot events](/docs/headless/sdk/#autopilot-events) lists its shapes.
 - An end for a spent budget or an error makes the run an error, as an impossible goal already does. A stall that autopilot recovered from does not.
 - `json` with `--verbose` and `stream-json` include each autopilot event as an SDK `system` message. Without `--verbose` or `stream-json`, [caveats](/docs/headless/sdk/#caveats) go to stderr.
+
+### Spaces in headless runs
+
+A headless run works in the [space](/docs/spaces/) of its folder's project and stays within the limits there.
+
+- `--space <name>` picks the space when the folder has no project, or when its project is shared with that space.
+- Caudra may have matched the folder with a project of another space [by evidence alone](/docs/projects/#the-space-of-a-project). The run then fails and names both. Pass `--space`, or confirm the project once with `caudra project bind`.
+- In a script that an agent runs, a headless run always works in the space of that agent.
 
 ## Claude Code compatibility
 

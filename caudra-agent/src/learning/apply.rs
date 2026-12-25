@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 use caudra_config::LearningTarget;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionStoreError, CreatedBy, GLOBAL_DIR, LOCAL_COLLECTION,
@@ -225,6 +225,8 @@ pub struct SharedGround {
     /// The project the run's folder belongs to, which a new collection may
     /// target instead of showing everywhere.
     pub project: Option<ProjectMatch>,
+    /// The run's space, where a collection it creates belongs.
+    pub space: SpaceId,
 }
 
 /// `None` leaves a target's block as it is.
@@ -792,7 +794,7 @@ pub fn apply(
         let Some(shared) = shared else {
             continue;
         };
-        match create(&shared.state, planned) {
+        match create(shared, planned) {
             Ok(store) => {
                 applied.counts.applied += 1;
                 created.insert(&planned.collection, store);
@@ -921,14 +923,18 @@ fn add_note(
 }
 
 /// Creates the collection `planned` names as the learner's, and opens it.
-fn create(state: &StateDir, planned: &CollectionPlan) -> Result<Arc<MemoryStore>, &'static str> {
+fn create(
+    shared: &SharedGround,
+    planned: &CollectionPlan,
+) -> Result<Arc<MemoryStore>, &'static str> {
     sync::create_collection(
-        state,
+        &shared.state,
         &planned.collection,
         &planned.draft,
         CreatedBy::Learner,
+        shared.space,
     )
-    .and_then(|_| Ok(MemoryStore::global(state, &planned.collection)?))
+    .and_then(|_| Ok(MemoryStore::global(&shared.state, &planned.collection)?))
     .map_err(|error| {
         let reason = refusal(&error);
         warn!(collection = %planned.collection, %error, reason, "learned collection not created");
@@ -1054,6 +1060,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateClass;
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::id::ItemId;
@@ -1062,6 +1069,7 @@ mod tests {
     use caudra_storage::project_identity::{ProjectId, Subpath};
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{GENERAL, ItemKind};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1070,6 +1078,7 @@ mod tests {
     use crate::memory::store::collection_dir;
     use crate::memory::visibility;
     use crate::projects;
+    use crate::spaces::tests::space;
 
     const RULE: &str = "Run cargo nextest, never cargo test";
     const OTHER_RULE: &str = "Regenerate docs with make gen-docs";
@@ -1379,6 +1388,7 @@ mod tests {
             stores,
             names,
             project,
+            space: GENERAL,
         }
     }
 
@@ -1573,7 +1583,7 @@ mod tests {
         let (elsewhere, _) = bound_folder(&state, &folders, ELSEWHERE);
         let resolver = visibility::session_resolver(&state);
         let memory = MemoryStore::for_cwd(&state, &here).unwrap();
-        let shared = ground(&state, &[], resolver.project_for(&here));
+        let shared = ground(&state, &[], resolver.project_for(&here, GENERAL));
         let (evidence, refs) = evidence();
         let plan = validate(
             &targeted_collection_report(&refs, false, false),
@@ -1602,7 +1612,8 @@ mod tests {
             }]
         );
         let seen = |cwd: &Path| {
-            visibility::select(&*resolver, cwd, rows.clone(), &HashMap::new())
+            let view = SpaceContext::detached().held();
+            visibility::select(&*resolver, cwd, &view, rows.clone(), &HashMap::new())
                 .iter()
                 .any(|row| row.scope == created)
         };
@@ -1645,6 +1656,31 @@ mod tests {
                 .iter()
                 .all(|edit| global_note(&edit.path).is_some_and(|(at, _)| at == collection))
         );
+    }
+
+    #[test]
+    fn created_collection_gets_the_runs_space() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let memory = MemoryStore::for_cwd(&state, Path::new(PROJECT)).unwrap();
+        let space = space(&state, ELSEWHERE);
+        let shared = SharedGround {
+            space,
+            ..ground(&state, &[], None)
+        };
+        let (evidence, refs) = evidence();
+        let plan = validate(
+            &new_collection_report(&refs, false),
+            &[],
+            Some(&HashSet::new()),
+            Some(&shared),
+            &evidence,
+        );
+
+        apply(&plan, &[], Some(&memory), Some(&shared), 7, MODEL).unwrap();
+
+        let tree = memory.journal().spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Memory, NEW_COLLECTION), space);
     }
 
     #[test]
@@ -1750,7 +1786,7 @@ mod tests {
                 &Collection::new(&name).unwrap(),
                 &draft,
                 CreatedBy::Operator,
-                None,
+                GENERAL,
             );
         }
 

@@ -18,8 +18,9 @@ use serde_json::json;
 
 use crate::auth::now_millis;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{AppId, AppRunId};
+use crate::id::{AppId, AppRunId, SpaceId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 const CLOCK_FIELD: &str = "app clock";
 const STATE_VERSION_FIELD: &str = "app_installations.state_version";
@@ -53,6 +54,7 @@ pub const LEASES_EXHAUSTED: &str =
 const CONFLICT_ERROR: &str = "state_conflict";
 const LIMIT_ERROR: &str = "state_limit";
 const STATE_VERSION_ERROR: &str = "state_version";
+const SPACE_ACTOR: &str = "apps";
 
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE app_installations (
@@ -204,7 +206,7 @@ macro_rules! installation_columns {
 }
 const SELECT_INSTALLATION: &str = concat!(installation_columns!(), " WHERE name = ?1");
 const SELECT_INSTALLATIONS: &str = concat!(installation_columns!(), " ORDER BY name");
-const UNINSTALL: &str = "DELETE FROM app_installations WHERE id = ?1";
+const UNINSTALL: &str = "DELETE FROM app_installations WHERE id = ?1 RETURNING name";
 const UNINSTALL_NAMED: &str = "DELETE FROM app_installations WHERE name = ?1";
 const INSTALL_NEW: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
      VALUES (?1, ?2, ?3, ?3)";
@@ -896,6 +898,8 @@ pub struct AppBinding {
 pub enum AppError {
     #[error(transparent)]
     Storage(#[from] SessionError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error("an app named {0:?} is already installed")]
     NameTaken(String),
     #[error("app {0} is not installed")]
@@ -934,21 +938,27 @@ impl SessionDatabase {
         Ok(id)
     }
 
-    /// Installs the app `name` afresh, in one transaction with removing any installation of
-    /// the name left behind, with its state, runs, bindings, occurrences and pauses.
-    pub fn reinstall_app(&self, name: &str) -> Result<AppId, AppError> {
+    /// Installs the app `name` afresh in `space`, in one transaction with removing any
+    /// installation of the name left behind, with its state, runs, bindings, occurrences,
+    /// pauses and shares. A name an app of another space has is taken.
+    pub fn reinstall_app(&self, name: &str, space: SpaceId) -> Result<AppId, AppError> {
         let id = AppId::generate();
         let now = now()?;
         let transaction =
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
-        transaction
+        let removed = transaction
             .prepare_cached(UNINSTALL_NAMED)?
             .execute([name])?;
+        if removed > 0 && spaces::home(&transaction, ItemKind::App, name)? != space {
+            return Err(AppError::NameTaken(name.to_owned()));
+        }
         transaction.prepare_cached(INSTALL_NEW)?.execute(params![
             id.as_bytes().as_slice(),
             name,
             now
         ])?;
+        spaces::forget(&transaction, ItemKind::App, name, SPACE_ACTOR)?;
+        spaces::place(&transaction, ItemKind::App, name, space, SPACE_ACTOR)?;
         transaction.commit()?;
         Ok(id)
     }
@@ -970,15 +980,17 @@ impl SessionDatabase {
         Ok(installations)
     }
 
-    /// Removes the app with its state and its run ledger.
+    /// Removes the app with its state and its run ledger, and forgets which spaces had it.
     pub fn uninstall_app(&self, app: AppId) -> Result<(), AppError> {
-        let deleted = self
-            .connection()
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let name: String = transaction
             .prepare_cached(UNINSTALL)?
-            .execute([app.as_bytes().as_slice()])?;
-        if deleted == 0 {
-            return Err(AppError::NotInstalled(app));
-        }
+            .query_row([app.as_bytes().as_slice()], |row| row.get(0))
+            .optional()?
+            .ok_or(AppError::NotInstalled(app))?;
+        spaces::forget(&transaction, ItemKind::App, &name, SPACE_ACTOR)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2133,9 +2145,13 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace};
 
     const NAME: &str = "weather";
     const OTHER_NAME: &str = "notes";
+    const HOME: &str = "Home";
+    const GUEST: &str = "Guest";
     const REVISION: &str = "sha256:0123";
     const OTHER_REVISION: &str = "sha256:4567";
     const TOOL: &str = "forecast";
@@ -3877,7 +3893,7 @@ mod tests {
             .unwrap();
         database.raise_app_state_version(app, 2).unwrap();
 
-        let fresh = database.reinstall_app(NAME).unwrap();
+        let fresh = database.reinstall_app(NAME, GENERAL).unwrap();
 
         let installation = database.app_installation(NAME).unwrap().unwrap();
         assert_ne!(fresh, app, "{FRESH_INSTALL}");
@@ -3895,6 +3911,70 @@ mod tests {
             database.app_activity(None, 0).unwrap().is_empty(),
             "{FRESH_INSTALL}"
         );
+    }
+
+    /// Installs [`NAME`] in the first of two new spaces and shares it with the second.
+    fn installed_in_a_space() -> (TempDir, SessionDatabase, AppId, [SpaceId; 2]) {
+        let temp = TempDir::new().unwrap();
+        let database = open(&temp);
+        let spaces = [HOME, GUEST].map(|name| {
+            let space = NewSpace {
+                name: name.to_owned(),
+                parent: ALL_SPACES,
+                limits: Limits::default(),
+                default_mode: None,
+            };
+            database.spaces().create(space, SPACE_ACTOR).unwrap().id
+        });
+        let app = database.reinstall_app(NAME, spaces[0]).unwrap();
+        database
+            .spaces()
+            .share(
+                ItemKind::App,
+                NAME,
+                spaces[1],
+                Some(Access::Use),
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        (temp, database, app, spaces)
+    }
+
+    fn accesses(database: &SessionDatabase, spaces: [SpaceId; 2]) -> [Option<Access>; 2] {
+        let tree = database.spaces().tree().unwrap();
+        spaces.map(|space| tree.access(space, ItemKind::App, NAME))
+    }
+
+    #[test]
+    fn a_name_installed_in_another_space_is_taken() {
+        let (_temp, database, app, spaces) = installed_in_a_space();
+
+        let error = database.reinstall_app(NAME, spaces[1]).unwrap_err();
+
+        assert!(
+            matches!(&error, AppError::NameTaken(name) if name == NAME),
+            "{error}"
+        );
+        let installation = database.app_installation(NAME).unwrap().unwrap();
+        assert_eq!(installation.id, app);
+        assert_eq!(
+            accesses(&database, spaces),
+            [Some(Access::Home), Some(Access::Use)]
+        );
+
+        assert_ne!(database.reinstall_app(NAME, spaces[0]).unwrap(), app);
+        assert_eq!(accesses(&database, spaces), [Some(Access::Home), None]);
+    }
+
+    #[test]
+    fn uninstalling_forgets_home_and_shares() {
+        let (_temp, database, app, spaces) = installed_in_a_space();
+
+        database.uninstall_app(app).unwrap();
+
+        assert_eq!(accesses(&database, spaces), [None, None]);
+        database.reinstall_app(NAME, spaces[1]).unwrap();
+        assert_eq!(accesses(&database, spaces), [None, Some(Access::Home)]);
     }
 
     #[test]

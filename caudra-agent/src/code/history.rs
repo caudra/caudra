@@ -618,10 +618,11 @@ impl ReadCall {
             let session = reference.session;
             let here = caller.here.clone();
             let own = caller.session == Some(session);
-            let within_reach = caller.in_space(HistoryScope::All)?;
+            let open = caller.in_space(HistoryScope::All)?;
+            let planned = open.clone();
             let (reach, title) = store
                 .read(move |database| {
-                    let Some(found) = database.history_session(&within_reach, session)? else {
+                    let Some(found) = database.history_session(&planned, session)? else {
                         return Ok(None);
                     };
                     let project = here.project();
@@ -661,7 +662,12 @@ impl ReadCall {
                     }
                     let lookup = reference.clone();
                     let entry = store
-                        .read(move |database| database.read_history(&lookup, offset, limit, around))
+                        .read(
+                            move |database| match database.history_session(&open, session)? {
+                                Some(_) => database.read_history(&lookup, offset, limit, around),
+                                None => Ok(None),
+                            },
+                        )
                         .await
                         .map_err(unreadable)?
                         .ok_or_else(|| {
@@ -990,6 +996,9 @@ mod tests {
     use caudra_config::PermissionsConfig;
     use caudra_storage::id::SessionRef;
     use caudra_storage::paths::canonicalize_clean;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1252,6 +1261,47 @@ mod tests {
         let reply = invoke(&gateway, search(&method, fixture.scope(target)));
 
         assert_eq!(verdict(&reply), expected, "{reply:?}");
+    }
+
+    /// An approval may take long enough for the user to move the session meanwhile.
+    #[test_case(false; "one_that_stayed")]
+    #[test_case(true; "one_that_left_the_space")]
+    fn a_planned_read_opens_only_a_session_the_space_still_holds(left: bool) {
+        let fixture = fixture(AgentMode::Build);
+        let state = StateDir::from_path(fixture.state.path().into());
+        let hits = invoke(&fixture.gateway(), search(SEARCH_METHOD, Value::Null)).unwrap();
+        let reference = hits["hits"][0][REF_PARAM].clone();
+        let session = reference
+            .as_str()
+            .unwrap()
+            .parse::<HistoryRef>()
+            .unwrap()
+            .session;
+        let read = ReadCall::parse(&ScriptCall {
+            name: READ_METHOD.to_owned(),
+            args: vec![reference],
+            kwargs: Map::new(),
+            ..search(SEARCH_METHOD, Value::Null)
+        });
+        let store = HistoryStore::new(state.clone());
+        let planning = read.unwrap().plan(store, Caller::of(&fixture.ctx));
+        let plan = smol::block_on(planning).unwrap();
+        if left {
+            let database = SessionDatabase::open_state(&state).unwrap();
+            let space = NewSpace {
+                name: "Release".into(),
+                parent: ALL_SPACES,
+                limits: Limits::default(),
+                default_mode: None,
+            };
+            let spaces = database.spaces();
+            let elsewhere = spaces.create(space, "test").unwrap().id;
+            spaces.move_sessions(&[session], elsewhere, "test").unwrap();
+        }
+
+        let read = smol::block_on((plan.run)(fixture.ctx.clone()));
+
+        assert_eq!(read.is_err(), left);
     }
 
     #[test]

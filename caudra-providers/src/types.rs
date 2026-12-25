@@ -1888,6 +1888,7 @@ impl ThinkingConfig {
         let takes_budget = options.budget_bounds().is_some();
         let takes_effort = !options.efforts().is_empty();
         match self {
+            _ if most == EFFORT_NONE => Self::Off,
             Self::Off => Self::Off,
             Self::Effort(level)
                 if effort_rank(level).is_some_and(|rank| Some(rank) <= effort_rank(most)) =>
@@ -3079,6 +3080,21 @@ mod tests {
     #[test_case(ThinkingConfig::Adaptive, thinking_model("toggle"), ResolvedThinking::On; "a_model_without_depths_stays_on")]
     fn a_maximum_only_lowers(config: ThinkingConfig, model: Model, expected: ResolvedThinking) {
         assert_eq!(config.at_most("medium", &model).resolve(&model), expected);
+    }
+
+    #[test_case(effort("high"), effort_model(LEVELS_WITH_NONE), ResolvedThinking::Effort("none".into()); "a_level")]
+    #[test_case(ThinkingConfig::Budget(4096), thinking_model("budgets"), ResolvedThinking::Off; "a_budget")]
+    #[test_case(ThinkingConfig::Adaptive, thinking_model("toggle"), ResolvedThinking::Off; "the_models_own_choice")]
+    #[test_case(effort("high"), effort_model(LEVELS_WITHOUT_NONE), ResolvedThinking::Effort("low".into()); "a_model_that_always_reasons")]
+    fn a_maximum_of_none_turns_reasoning_off(
+        config: ThinkingConfig,
+        model: Model,
+        expected: ResolvedThinking,
+    ) {
+        assert_eq!(
+            config.at_most(EFFORT_NONE, &model).resolve(&model),
+            expected
+        );
     }
 
     #[test_case(ReasoningOptions::default() ; "nothing_declared")]

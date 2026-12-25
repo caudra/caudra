@@ -1812,7 +1812,9 @@ pub fn prompt(
     names: bool,
 ) -> Result<()> {
     use crate::cli::PromptVariant;
-    use caudra_agent::agent::{build_system_prompt, environment_block, load_instruction_text};
+    use caudra_agent::agent::{
+        build_system_prompt, environment_block, load_instruction_text, sees_learned_instructions,
+    };
     use caudra_agent::memory::baseline::{MemoryBaseline, open_store as open_memory_store};
     use caudra_agent::memory::collections::Collections;
     use caudra_agent::prompt::{
@@ -1840,7 +1842,7 @@ pub fn prompt(
     super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     let cwd_str = cwd.to_string_lossy();
-    let instructions = load_instruction_text(&cwd_str);
+    let instructions = load_instruction_text(&cwd_str, sees_learned_instructions(&space));
     let prompt_profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
     let profile_name = prompt_profiles.starting(
         cli.system_prompt_profile.as_deref(),
@@ -1920,7 +1922,7 @@ pub fn prompt(
     let output = match variant {
         PromptVariant::System => {
             let memory = MemoryBaseline::adopt(
-                Collections::open(&storage, &cwd, open_memory_store(Some(&storage), &cwd)),
+                Collections::open(&storage, &cwd, open_memory_store(&storage, &cwd), &space),
                 None,
                 config.agent.memory.index,
             );
@@ -2000,7 +2002,7 @@ mod auth_tests {
     };
     use caudra_agent::tools::report::{REASON_CODE_MODULE, REASON_CONFIG};
     use caudra_config::decisions::{COPILOT_ENTERPRISE_PRESET, COPILOT_PRESET};
-    use caudra_config::{Effect, PermissionRule, RawConfig};
+    use caudra_config::{Effect, ModelRefusal, PermissionRule, RawConfig};
     use caudra_providers::manifest::ManifestRegistry;
     use caudra_providers::tag_safe_literal;
     use caudra_workcell::WorkcellHost;
@@ -2367,7 +2369,8 @@ Title     default       provider/title\n"
 
         assert_eq!(row.binding, best);
         assert!(row.resolved.starts_with(MODEL_RESOLUTION_ERROR));
-        assert!(row.resolved.contains("not allowed"));
+        let refusal = ModelRefusal::Settings(best).to_string();
+        assert!(row.resolved.contains(&refusal), "{}", row.resolved);
     }
 
     #[test_case("1", Some(Protocol::Openai) ; "chat_by_number")]

@@ -2819,6 +2819,7 @@ mod node_tuis;
 mod projects;
 mod quic;
 mod relay;
+mod spaces;
 mod stalled_disk;
 #[cfg(unix)]
 mod tui_links;

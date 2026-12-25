@@ -244,6 +244,7 @@ use caudra_agent::{
 };
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceView;
 use caudra_config::{
     Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SkillPacks,
     SnapshotsConfig, UiConfig,
@@ -732,6 +733,8 @@ pub struct App {
     /// What the workbench's Caudra section was last pointed at.
     workbench_mounts: Option<MountScope>,
     pub(super) status_bar: StatusBar,
+    /// The space the session works in, `None` while another process runs it.
+    space: Watch<SpaceView>,
     pub(super) status_hits: Vec<StatusBarHit>,
     pub(super) status_mouse_down: Option<StatusBarHit>,
     pub(super) status_hover: Option<StatusBarHitTarget>,
@@ -1195,6 +1198,7 @@ impl App {
             workbench_layout: None,
             workbench_mounts: None,
             status_bar,
+            space: Watch::default(),
             status_hits: Vec::new(),
             status_mouse_down: None,
             status_hover: None,
@@ -7536,6 +7540,7 @@ impl App {
             | self.tick_btw()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
+            | self.poll_space()
             | self.refresh_mcp_picker()
             | self.tick_permission_config_trust()
             | self.poll_record_index()
@@ -7582,6 +7587,13 @@ impl App {
             | self.poll_model_list_refresh()
             | self.page_in_view()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
+    }
+
+    /// Rereads the space the session works in, which any process may change. Where another
+    /// process runs the session, the tab's own permissions name the wrong space.
+    fn poll_space(&mut self) -> Dirty {
+        let space = self.permissions.space().filter(|_| self.runtime_in_process);
+        self.space.poll(space.map(|space| space.shown()))
     }
 
     /// A settled quota fetch also moved the readings `/usage` lists per provider account.

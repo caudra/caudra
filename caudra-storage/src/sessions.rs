@@ -25,6 +25,7 @@ use crate::id::OutputId;
 use crate::id::{ItemId, MessageId, SessionId, SpaceId};
 use crate::media::MediaHash;
 use crate::permission_state::PermissionRuleRecord;
+use crate::spaces::limits::Limits;
 use crate::thinking::StoredThinking;
 use crate::tool_calls::ToolCallRecord;
 use crate::tool_ledger::{Latency, ToolOutcome};
@@ -1446,6 +1447,9 @@ pub struct StoredSubagentTaskSpec {
     /// The reasoning level the caller chose, as asked rather than as snapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<StoredThinking>,
+    /// What the caller held this task to beyond its own limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Box<Limits>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1471,6 +1475,7 @@ impl Default for StoredSubagentTaskSpec {
             mode: StoredMode::default(),
             model: None,
             thinking: None,
+            limits: None,
         }
     }
 }

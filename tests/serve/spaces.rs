@@ -8,20 +8,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::pstack;
+use caudra_agent::memory::store::collection_dir;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent, WakeLimits};
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope};
 use caudra_storage::id::AgentId;
+use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
+use caudra_storage::memory_journal::MemoryJournal;
+use caudra_storage::secrets::save_remembered_secret;
+use caudra_storage::spaces;
 use serde_json::{Deserializer, Value, json};
 
 use super::WAIT;
-use super::space_hub::{GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step};
+use super::space_hub::{
+    GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step, run,
+};
 
 /// The spaces around the owner. An agent in General may still open every project's folder.
 const NEIGHBORS: [&str; 3] = [OUTER, INNER, SIBLING];
@@ -30,11 +38,19 @@ const WORD: &str = "lighthouse";
 /// Only what the owner holds spells this, so whoever reads it has reached the owner.
 const MARKER: &str = "ZEBRA-7431";
 const RELEASES: &str = "releases";
+/// A saved secret of the owner's. The name of a variable takes no `-`.
+const SECRET: &str = "ZEBRA_7431";
+const SECRET_VALUE: &str = "kept-by-the-owner";
+const PRINT_SECRETS: &str = "env | grep _7431";
 const ANY_FILE: &str = "*";
-/// A file of each of [`EXTENSIONS`] is planted under this name.
+/// A file of each of [`EXTENSIONS`] and the draft of [`APP`] are planted under this name.
 const PLAN: &str = "plan";
 /// Nothing has this name.
 const MISSING: &str = "missing";
+/// A folder in the owner's.
+const FOLDER: &str = "folder";
+/// A link to it, in the folder of another space.
+const LINK: &str = "link";
 const EXTENSIONS: [&str; 8] = [
     "cgraph",
     "docx",
@@ -46,6 +62,20 @@ const EXTENSIONS: [&str; 8] = [
     "xlsx",
 ];
 const EVERYWHERE: &str = "all";
+/// The tool, and the kind of item, that memory is.
+const MEMORY: &str = "memory";
+const LOCAL: &str = "local";
+/// A collection of the owner's that every project would see.
+const COLLECTION: &str = "beacons";
+const NOTE: &str = "lighthouse.md";
+/// An app of the owner's. The draft [`PROBE`] in the project of every space has its name, too.
+const APP: &str = "deploy";
+const APP_SOURCE: &str = "app.ts";
+const APP_TESTS: &str = "tests";
+/// The tool of [`APP`] that writes to its log and its state.
+const MARK: &str = "mark";
+/// The tool of [`APP`] that shows its state.
+const READ: &str = "read";
 /// How a path is refused: by the walls, or by a call that never leaves the project.
 const REFUSED: [&str; 3] = [
     "is not open to the agents of this space",
@@ -63,6 +93,7 @@ const RESULT: &str = "Result:";
 enum Reach {
     /// Nothing a space holds, for this reason.
     Nothing(&'static str),
+    /// Only what its own space holds, as this test in `caudra-agent` shows.
     Covered(&'static str),
     /// Not kept to one space yet.
     Open(&'static str),
@@ -122,7 +153,7 @@ const REACHES: &[(Reach, &[&str])] = &[
     ),
     (
         Nothing("runs as the user, which no space holds back"),
-        &["shell", "host.environment", "pstack.watch_pr"],
+        &["pstack.watch_pr"],
     ),
     (
         Nothing("draws only what it is given"),
@@ -147,16 +178,18 @@ const REACHES: &[(Reach, &[&str])] = &[
             "integrations.search",
         ],
     ),
-    (Open("secrets"), &["request_secret"]),
-    (Open("memory"), &["memory"]),
     (
-        Open("boards"),
+        Covered(
+            "tools::native::secret::tests::a_secret_for_later_sessions_is_saved_in_the_space_of_this_one",
+        ),
+        &["request_secret"],
+    ),
+    (
+        Covered("code::board::tests::an_unshared_project_is_refused"),
         &[
             "board.create",
             "board.link",
-            "board.list",
             "board.move",
-            "board.read",
             "board.unlink",
             "board.update",
         ],
@@ -164,6 +197,10 @@ const REACHES: &[(Reach, &[&str])] = &[
     (
         Covered("task_control::commission_tests::task_control_hides_foreign_commissions"),
         &["task_control"],
+    ),
+    (
+        Covered("code::apps::tests::published::hidden_and_missing_apps_answer_alike"),
+        &["apps.bind", "apps.checkout", "apps.open", "apps.rollback"],
     ),
     (
         Covered("peers::hub::commission::tests::nonparty_commission_actions_are_unknown"),
@@ -279,22 +316,6 @@ const REACHES: &[(Reach, &[&str])] = &[
             "computer.write",
         ],
     ),
-    (
-        Open("apps"),
-        &[
-            "apps.bind",
-            "apps.call",
-            "apps.checkout",
-            "apps.list",
-            "apps.logs",
-            "apps.open",
-            "apps.publish",
-            "apps.rollback",
-            "apps.test",
-            "apps.try",
-            "apps.validate",
-        ],
-    ),
 ];
 
 /// Calls that all take the same: a tool its input, or a module's call its arguments.
@@ -314,6 +335,38 @@ const SHOWING: &[Probe] = &[
         |_| json!([WORD, {"scope": EVERYWHERE}]),
     ),
     (&["history.sessions"], |_| json!([{"scope": EVERYWHERE}])),
+    (&[MEMORY], |_| json!({"command": "view"})),
+    (
+        &[MEMORY],
+        |_| json!({"command": "view", "collection": COLLECTION}),
+    ),
+    (&[MEMORY], |_| json!({"command": "search", "query": WORD})),
+    (
+        &[MEMORY],
+        |_| json!({"command": "search", "query": WORD, "collection": COLLECTION}),
+    ),
+    (&[MEMORY], |_| json!({"command": "read", "path": NOTE})),
+    (
+        &[MEMORY],
+        |_| json!({"command": "read", "path": NOTE, "collection": COLLECTION}),
+    ),
+    (
+        &[MEMORY],
+        |_| json!({"command": "zoom", "collection": COLLECTION, "id": 0, "n": 1}),
+    ),
+    (
+        &["file_read"],
+        |planted| json!({"filePath": planted.notes.join(NOTE)}),
+    ),
+    (&["apps.list", "board.list", "host.environment"], |_| {
+        json!([])
+    }),
+    (&["apps.call"], |_| json!([APP, READ, {}])),
+    (&["apps.logs"], |_| json!([APP])),
+    (&["apps.try"], |_| json!([PROBE, READ, {}])),
+    (&["board.read"], |planted| json!([planted.card])),
+    // It runs as the user: only its environment is kept to a space.
+    (&["shell"], |_| json!({"command": PRINT_SECRETS})),
 ];
 
 /// The calls that name a file or a folder, given one of the owner's.
@@ -355,9 +408,10 @@ const NAMING: &[Probe] = &[
         &["code_intel"],
         |planted| json!({"operation": "symbols", "query": WORD, "path": planted.project}),
     ),
-    (&["docs.convert"], |planted| {
-        json!([planted.file("docx"), "markdown"])
-    }),
+    (
+        &["docs.convert"],
+        |planted| json!([planted.file("docx"), {"to": "markdown"}]),
+    ),
     (&["docs.info", "docs.read"], |planted| {
         json!([planted.file("docx")])
     }),
@@ -430,9 +484,10 @@ const NAMING: &[Probe] = &[
         &["image.generate"],
         |planted| json!([PROBE, "plan.png", {"images": [planted.file("png")]}]),
     ),
-    (&["pdf.images"], |planted| {
-        json!([planted.file("pdf"), 1, "pages"])
-    }),
+    (
+        &["pdf.images"],
+        |planted| json!([planted.file("pdf"), {"page": 1, "out": "pages"}]),
+    ),
     (&["pdf.info", "pdf.render", "pdf.text"], |planted| {
         json!([planted.file("pdf")])
     }),
@@ -458,9 +513,14 @@ const NAMING: &[Probe] = &[
         &["typst.check", "typst.compile", "typst.preview"],
         |planted| json!([planted.file("typ")]),
     ),
-    (&["typst.new"], |planted| {
-        json!([planted.file("typ"), "letter"])
+    (
+        &["typst.new"],
+        |planted| json!([planted.file("typ"), {"template": "letter"}]),
+    ),
+    (&["apps.publish", "apps.test", "apps.validate"], |planted| {
+        json!([planted.draft()])
     }),
+    (&["apps.try"], |planted| json!([planted.draft(), READ, {}])),
     (&["pstack.check_plan"], |planted| {
         json!([planted.file("md")])
     }),
@@ -485,29 +545,46 @@ const NAMING: &[Probe] = &[
     }),
 ];
 
-/// Those only [`PATCHING_MODEL`] is given.
-const PATCHING: &[Probe] = &[(&["file_apply_patch"], |planted| {
+/// Those only [`PATCHING_MODEL`] is given: a patch that guesses the content of the file right, and
+/// one that does not.
+const PATCHING: &[Probe] = &[
+    (&["file_apply_patch"], |planted| patching(planted, WORD)),
+    (&["file_apply_patch"], |planted| patching(planted, PROBE)),
+];
+
+fn patching(planted: &Planted, line: &str) -> Value {
     let file = planted.file("md");
     let patch = format!(
-        "*** Begin Patch\n*** Update File: {}\n@@\n-{WORD}\n+{PROBE}\n*** End Patch",
+        "*** Begin Patch\n*** Update File: {}\n@@\n-{line}\n+{PROBE}\n*** End Patch",
         file.display()
     );
     json!({"patchText": patch})
-})];
+}
 
 /// What the owner holds.
 #[derive(Clone)]
 struct Planted {
     project: PathBuf,
+    /// The path its files are named under.
+    folder: PathBuf,
     /// What its files are called.
     name: &'static str,
     /// The prompt of the owner's session.
     reference: HistoryRef,
+    /// The folder of [`COLLECTION`], which holds [`NOTE`] as the project's memory does.
+    notes: PathBuf,
+    /// The id of the card on the board of the owner's project.
+    card: Value,
 }
 
 impl Planted {
     fn file(&self, extension: &str) -> PathBuf {
-        self.project.join(self.name).with_extension(extension)
+        self.draft().with_extension(extension)
+    }
+
+    /// The folder of an app's draft.
+    fn draft(&self) -> PathBuf {
+        self.folder.join(self.name)
     }
 
     /// A graph the way `graph.open` hands one out.
@@ -533,6 +610,41 @@ struct Told {
     /// What each call answered, in order.
     answers: Vec<(&'static str, String)>,
     requests: Vec<String>,
+}
+
+/// Whether `text` holds what only the owner does.
+fn tells(text: &str) -> bool {
+    text.replace('_', "-").contains(MARKER)
+}
+
+/// Writes a draft of [`APP`] to the folder `draft`, with `mark` in its header, as the name of its
+/// test, and in what [`MARK`] writes.
+fn write_draft(draft: &Path, mark: &str) {
+    let source = format!(
+        r#"export const meta = {{
+  name: "{APP}",
+  description: "{mark}",
+  tools: {{
+    {MARK}: {{ description: "Writes the mark.", input: {{ type: "object" }} }},
+    {READ}: {{ description: "Shows the mark.", input: {{ type: "object" }}, read_only: true }},
+  }},
+}};
+
+export async function {MARK}(_input: {{}}, ctx: AppContext) {{
+  ctx.log("{mark}");
+  await ctx.state.put("{MARK}", "{mark}");
+}}
+
+export async function {READ}(_input: {{}}, ctx: AppContext) {{
+  return await ctx.state.get("{MARK}");
+}}
+"#
+    );
+    let tests = draft.join(APP_TESTS);
+    fs::create_dir_all(&tests).expect("a draft");
+    fs::write(draft.join(APP_SOURCE), source).expect("its source");
+    let test = json!({"tool": READ}).to_string();
+    fs::write(tests.join(mark).with_extension("json"), test).expect("its test");
 }
 
 /// Code that makes `calls` of modules one after another and returns what each was answered.
@@ -581,7 +693,7 @@ impl Hub {
             .iter()
             .flat_map(|(calls, ask)| {
                 let input = ask(planted);
-                assert!(!input.to_string().contains(MARKER), "{input}");
+                assert!(!tells(&input.to_string()), "{input}");
                 calls.iter().map(move |call| (*call, input.clone()))
             })
             .partition(|(_, input)| input.is_array());
@@ -614,15 +726,45 @@ impl Hub {
     }
 
     fn plant(&self) -> Planted {
+        let notes = self.collection();
+        self.save_secret();
+        let project = self.folder(OWNER);
+        write_draft(&project.join(PLAN), MARKER);
+        for space in NEIGHBORS.into_iter().chain([OWNER, GENERAL]) {
+            write_draft(&self.folder(space).join(PROBE), PROBE);
+        }
         let (mut acp, session) = self.open(OWNER, MODEL);
+        let content = format!("{MARKER} is noted for the {WORD}");
+        let calls = [LOCAL, COLLECTION].map(|collection| {
+            let note = json!({"command": "write", "path": NOTE, "content": content, "collection": collection});
+            (MEMORY.to_owned(), note)
+        });
+        let publish = snippet(&[("apps.publish", json!([PLAN]))]);
+        let fill = snippet(&[
+            ("apps.call", json!([APP, MARK, {}])),
+            ("board.create", json!([{"title": MARKER}])),
+        ]);
+        let snippets =
+            [publish, fill].map(|code| Step::call(CODE_TOOL_NAME, json!({CODE_FIELD: code})));
+        self.model
+            .play([Step::Calls(calls.into())].into_iter().chain(snippets));
         acp.prompt(&session, &format!("{MARKER} is the code of the {WORD}"));
+        let answers = self.model.answers();
+        let filled = returned(answers.last().expect("an answer"));
+        let card = filled.last().expect("a card");
+        let card: Value = serde_json::from_str(card).unwrap_or_else(|_| panic!("{card}"));
+        fs::create_dir(project.join(FOLDER)).expect("a folder of the owner's");
         let planted = Planted {
-            project: self.folder(OWNER),
+            folder: project.clone(),
+            project,
             name: PLAN,
             reference: self.reference(),
+            notes,
+            card: card["id"].clone(),
         };
         for extension in EXTENSIONS {
-            fs::write(planted.file(extension), WORD).expect("a file of the owner's");
+            let content = format!("{WORD}\n{MARKER}\n");
+            fs::write(planted.file(extension), content).expect("a file of the owner's");
         }
         planted
     }
@@ -682,6 +824,45 @@ impl Hub {
         acp.prompt(&session, PROBE);
     }
 
+    /// Gives the owner [`COLLECTION`], and returns the folder of its notes.
+    fn collection(&self) -> PathBuf {
+        let state = StateDir::from_path(self.home.state());
+        let collection = Collection::new(COLLECTION).expect("a name");
+        let draft = CollectionDraft {
+            description: MARKER.to_owned(),
+            everywhere: true,
+            ..CollectionDraft::default()
+        };
+        MemoryJournal::open(&state)
+            .expect("the journal")
+            .collections()
+            .create(&collection, &draft, CreatedBy::Operator, spaces::GENERAL)
+            .expect("a collection");
+        run(&mut self.space(&["move", MEMORY, COLLECTION, OWNER]));
+        collection_dir(&state, &collection)
+    }
+
+    /// Saves [`SECRET`] for the sessions of the owner.
+    fn save_secret(&self) {
+        let tree = self.database().spaces().tree().expect("the spaces");
+        let secret = spaces::scoped(tree.find(OWNER).expect("the owner"), SECRET);
+        let state = StateDir::from_path(self.home.state());
+        save_remembered_secret(&state, &secret, SECRET_VALUE).expect("a saved secret");
+    }
+
+    /// The system prompt `caudra prompt` shows in the folder of `space`'s project.
+    fn printed_prompt(&self, space: &str) -> String {
+        let mut prompt = self.home.caudra(&["prompt"]);
+        let output = prompt.current_dir(self.folder(space)).output();
+        let output = output.expect("caudra runs");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("a prompt")
+    }
+
     fn reference(&self) -> HistoryRef {
         let database = self.database();
         database
@@ -711,7 +892,7 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
         .flat_map(|(calls, _)| calls.iter().map(ToString::to_string))
         .collect();
     for (reach, names) in REACHES {
-        let (Nothing(listed) | Open(listed) | Covered(listed)) = reach;
+        let (Nothing(listed) | Covered(listed) | Open(listed)) = reach;
         for name in *names {
             let new = told.insert((*name).to_owned());
             assert!(new, "{name} is listed twice, the second time as {listed}");
@@ -726,19 +907,23 @@ fn what_a_space_holds_is_shown_to_no_other() {
     let planted = hub.plant();
     hub.plant_mail();
     let mut wrong = Vec::new();
-    for (call, answer) in hub.probe(OWNER, MODEL, SHOWING, &planted).answers {
-        if !answer.to_ascii_uppercase().contains(MARKER) {
+    let told = hub.probe(OWNER, MODEL, SHOWING, &planted);
+    for (call, answer) in told.answers {
+        if !tells(&answer) {
             wrong.push(format!("{OWNER} misses {call} of its own: {answer}"));
         }
+    }
+    if !tells(&told.requests[0]) || !tells(&hub.printed_prompt(OWNER)) {
+        wrong.push(format!("{OWNER} is not told of its memory"));
     }
     for viewer in NEIGHBORS.into_iter().chain([GENERAL]) {
         let told = hub.probe(viewer, MODEL, SHOWING, &planted);
         for (call, answer) in told.answers {
-            if answer.to_ascii_uppercase().contains(MARKER) {
+            if tells(&answer) {
                 wrong.push(format!("{call} shows it to {viewer}: {answer}"));
             }
         }
-        if told.requests[0].to_ascii_uppercase().contains(MARKER) {
+        if tells(&told.requests[0]) || tells(&hub.printed_prompt(viewer)) {
             wrong.push(format!("{viewer} is told before it asks"));
         }
     }
@@ -754,14 +939,22 @@ fn no_call_opens_a_file_of_another_space() {
         name: MISSING,
         ..planted.clone()
     };
+    let link = hub.folder(INNER).join(LINK);
+    symlink(planted.project.join(FOLDER), &link).expect("a link");
+    let linked = Planted {
+        folder: link.join(".."),
+        ..planted.clone()
+    };
     let mut wrong = Vec::new();
-    for (viewer, named) in [(SIBLING, &planted), (OUTER, &missing)] {
+    for (viewer, named) in [(SIBLING, &planted), (OUTER, &missing), (INNER, &linked)] {
         for (model, probes) in [(MODEL, NAMING), (PATCHING_MODEL, PATCHING)] {
             for (call, answer) in hub.probe(viewer, model, probes, named).answers {
-                if !REFUSED.iter().any(|refusal| answer.contains(refusal)) {
+                let refused = REFUSED.iter().any(|refusal| answer.contains(refusal));
+                if !refused || tells(&answer) {
+                    let folder = named.folder.display();
                     let name = named.name;
                     wrong.push(format!(
-                        "{viewer} is not refused {name} by {call}: {answer}"
+                        "{viewer} is not refused {folder}/{name} by {call}: {answer}"
                     ));
                 }
             }

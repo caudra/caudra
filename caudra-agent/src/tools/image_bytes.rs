@@ -65,8 +65,14 @@ pub(crate) fn token_estimate(source: &ImageSource) -> u32 {
 }
 
 fn pixel_tokens(width: u32, height: u32) -> u32 {
-    let tokens = u64::from(width) * u64::from(height) / PIXELS_PER_TOKEN;
-    u32::try_from(tokens).unwrap_or(u32::MAX).max(1)
+    tokens_of_pixels(u64::from(width) * u64::from(height))
+}
+
+/// What `pixels` of an image are worth, at least one token.
+pub(crate) fn tokens_of_pixels(pixels: u64) -> u32 {
+    u32::try_from(pixels / PIXELS_PER_TOKEN)
+        .unwrap_or(u32::MAX)
+        .max(1)
 }
 
 #[derive(Debug)]

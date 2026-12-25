@@ -16,7 +16,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use caudra_config::decisions::FeatureMode;
-use caudra_storage::history_search::{HistoryKind, HistoryQuery, HistoryScope, HistorySort};
+use caudra_storage::history_search::{HistoryKind, HistoryQuery, HistorySort};
 use caudra_storage::learning::{DREAM, FinishedRun, LearningRun};
 use caudra_storage::memory_journal::body_hash;
 use futures_lite::future;
@@ -135,20 +135,21 @@ impl Shared {
             return Ok(false);
         }
         let ground = {
-            let (state, cwd, index, no_global_memory) = (
+            let (state, cwd, space, index, no_global_memory) = (
                 self.deps.state.clone(),
                 self.deps.cwd.clone(),
+                self.host.space.clone(),
                 self.deps.host.config.memory.index,
                 self.deps.host.config.no_global_memory,
             );
             smol::unblock(move || {
                 let index_room = match no_global_memory {
                     true => VIEW,
-                    false => {
-                        Collections::open(&state, &cwd, Some(Arc::clone(&memory))).local_room()
-                    }
+                    false => Collections::open(&state, &cwd, Some(Arc::clone(&memory)), &space)
+                        .own()
+                        .local_room(),
                 };
-                let reach = dream::reach(memory, &state, &cwd, no_global_memory, now);
+                let reach = dream::reach(memory, &state, &cwd, &space, no_global_memory, now);
                 let notes = worklist::notes(&reach.places)?;
                 let index = index
                     .then(|| index_ground(&reach.places, &notes, index_room))
@@ -509,8 +510,7 @@ impl Shared {
         if !self.holds_lease().await {
             return failed(LEASE_LOST.to_owned(), model, transcript);
         }
-        let scope = HistoryScope::Project(self.project.scope.clone());
-        let evidence = match self.evidence(report.cited(), &scope).await {
+        let evidence = match self.evidence(report.cited(), &self.history_scope()).await {
             Ok(evidence) => evidence,
             Err(error) => return failed(error.to_string(), model, transcript),
         };
@@ -547,14 +547,19 @@ impl Shared {
             false => shown,
         };
         let (mut counts, moved, rested) = {
-            let (model, owner, state) =
-                (model.clone(), self.owner.clone(), self.deps.state.clone());
+            let (model, owner, state, space) = (
+                model.clone(),
+                self.owner.clone(),
+                self.deps.state.clone(),
+                self.host.space.held().space(),
+            );
             smol::unblock(move || {
                 let dreamer = Dreamer {
                     run_id,
                     owner: &owner,
                     model: &model,
                     state: &state,
+                    space,
                 };
                 let (mut counts, mut moved) = dream::apply(&plan, &mut stores, &dreamer);
                 if let Some(index) = &plan.index {
@@ -639,7 +644,7 @@ impl Shared {
             .host
             .permissions
             .decision_context(json!({"dream": self.project.label}));
-        let scope = HistoryScope::Project(self.project.scope.clone());
+        let scope = self.history_scope();
         let history = HistoryStore::new(self.deps.state.clone());
         let mut found = Vec::new();
         for note in read {

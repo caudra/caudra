@@ -57,11 +57,10 @@ pub fn decision_sign_in(base_url: &Url) -> Result<DecisionSignIn, AgentError> {
 }
 
 /// The account that pays for the requests to a Copilot decision endpoint at
-/// `base_url`, the way limits name it.
-pub fn decision_account(base_url: &Url) -> Option<String> {
+/// `base_url`.
+pub fn decision_account(base_url: &Url) -> Option<ResolvedProviderAccount> {
     let identity = identity_of(copilot_host(base_url)?);
-    let provider_account = api_key_provider_account(identity.slug(), None)?;
-    Some(provider_account.id.to_string())
+    api_key_provider_account(identity.slug(), None)
 }
 
 /// The base URL of the signed-in Copilot Enterprise account's API, for the

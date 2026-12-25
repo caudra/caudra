@@ -8,6 +8,7 @@ use caudra_providers::{
     CacheKey, ContentBlock, HarnessNotice, Message, Role, ThinkingConfig, Timeouts,
 };
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
@@ -63,6 +64,8 @@ pub struct Host {
     pub timeouts: Timeouts,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub max_permission_mode: Option<PermissionMode>,
+    /// The space every chat works in, or its folder's when `None`.
+    pub space: Option<SpaceId>,
 }
 
 impl Host {
@@ -86,6 +89,7 @@ impl Host {
             timeouts: Timeouts::default(),
             plugin_rules: Arc::default(),
             max_permission_mode: None,
+            space: None,
         }
     }
 

@@ -56,7 +56,7 @@ use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::{ClaimedRoot, resolved_holder};
 use crate::compose::Composing;
-use crate::dispatch::{MODEL_NOT_ALLOWED, ext_response};
+use crate::dispatch::ext_response;
 use crate::errors::{
     SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, control_error,
     internal, invalid_params, json_str, request_cancelled, still_replaying, still_stopping,
@@ -1781,6 +1781,10 @@ fn interactive_params(
     let fast = start.fast && start.model.supports_fast();
     let mode = start.mode.resolver();
     let tab = ctx.tab.as_ref();
+    let seed_mode = start
+        .space
+        .default_mode()
+        .or_else(|| runtime.seed_permission_mode.clone());
     InteractiveParams {
         space: start.space,
         model: start.model,
@@ -1815,8 +1819,8 @@ fn interactive_params(
         initial_history: start.history,
         prepared_session: start.handed,
         seed_permission_mode: match &ctx.agent {
-            Some(open) => open.seed_mode(runtime.seed_permission_mode.clone()),
-            None => runtime.seed_permission_mode.clone(),
+            Some(open) => open.seed_mode(seed_mode),
+            None => seed_mode,
         },
         structured_permission_rules,
         session_permission_mode: {
@@ -1923,9 +1927,9 @@ pub(crate) fn requested_model(
     let spec = requested
         .as_str()
         .ok_or_else(|| invalid_params(MODEL_NOT_A_SPEC))?;
-    if !policy.allows(spec) {
-        return Err(invalid_params(MODEL_NOT_ALLOWED));
-    }
+    policy
+        .check(spec)
+        .map_err(|refusal| invalid_params(&refusal))?;
     Model::from_spec(spec).map_err(|error| invalid_params(&error))
 }
 

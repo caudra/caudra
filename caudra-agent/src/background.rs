@@ -1769,6 +1769,7 @@ impl BackgroundTasks {
             mode: None,
             profile: None,
             model: Default::default(),
+            limits: None,
             output_schema: None,
             call_id: id.into(),
         };
@@ -3338,6 +3339,7 @@ impl BackgroundTasks {
             mode: None,
             profile: None,
             model: Default::default(),
+            limits: None,
             output_schema: None,
             call_id: request_id.clone(),
         };
@@ -7116,6 +7118,7 @@ mod tests {
             mode: None,
             profile: None,
             model: Default::default(),
+            limits: None,
             output_schema: None,
             call_id: call_id.into(),
         }

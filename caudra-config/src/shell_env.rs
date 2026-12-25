@@ -8,6 +8,7 @@ use std::path::Path;
 use caudra_storage::private_file::FileRevision;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use toml::de::DeTable;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 use workcell_tool_contract::shell_env::{
     EnvPattern, EnvPatternError, is_shell_startup_variable, is_valid_variable_name,
@@ -43,6 +44,8 @@ pub enum ShellEnvError {
 pub struct ShellEnvFileConfig {
     pub pass: Option<Vec<String>>,
     pub set: Option<BTreeMap<String, String>>,
+    #[serde(skip)]
+    pub(crate) written: BTreeMap<String, String>,
 }
 
 impl ShellEnvFileConfig {
@@ -52,6 +55,7 @@ impl ShellEnvFileConfig {
         }
         if overlay.set.is_some() {
             self.set = overlay.set;
+            self.written = overlay.written;
         }
     }
 }
@@ -61,6 +65,9 @@ impl ShellEnvFileConfig {
 pub struct ShellEnvConfig {
     pub pass: Vec<EnvPattern>,
     pub set: BTreeMap<String, String>,
+    /// `set` as the file has it, its references unexpanded.
+    #[serde(skip)]
+    pub written: BTreeMap<String, String>,
 }
 
 impl ShellEnvConfig {
@@ -109,8 +116,26 @@ impl ShellEnvConfig {
                 source,
             })?;
         }
-        Ok(Self { pass, set })
+        Ok(Self {
+            pass,
+            set,
+            written: file.written,
+        })
     }
+}
+
+/// The `set` of `root`, a config whose references are not expanded yet.
+pub(crate) fn written_set(root: &DeTable<'_>) -> BTreeMap<String, String> {
+    [AGENT_KEY, SHELL_ENV_KEY, SET_KEY]
+        .into_iter()
+        .try_fold(root, |table, key| table.get(key)?.get_ref().as_table())
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| {
+            let value = value.get_ref().as_str()?;
+            Some((name.get_ref().to_string(), value.to_owned()))
+        })
+        .collect()
 }
 
 fn forwarded_pattern(entry: &str) -> Result<EnvPattern, ShellEnvError> {
@@ -496,11 +521,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!(file.pass(), [DOCKER_HOST, AWS_PREFIX]);
+        let set = BTreeMap::from([(PROFILE_NAME.into(), PROFILE_VALUE.into())]);
         assert_eq!(
             config(&path),
             ShellEnvConfig {
                 pass: vec![pattern(DOCKER_HOST), pattern(AWS_PREFIX)],
-                set: BTreeMap::from([(PROFILE_NAME.into(), PROFILE_VALUE.into())]),
+                written: set.clone(),
+                set,
             }
         );
         let file = file
@@ -678,6 +705,7 @@ mod tests {
             ShellEnvConfig {
                 pass: vec![pattern(AWS_PREFIX)],
                 set: BTreeMap::from([(PROFILE_NAME.into(), "a".into())]),
+                ..ShellEnvConfig::default()
             }
         );
     }
@@ -696,6 +724,7 @@ mod tests {
         let overlay = forwarded_variables(&ShellEnvConfig {
             pass: vec![pattern(PREFIX), pattern(EXACT), pattern(ABSENT)],
             set: BTreeMap::from([(FIRST.into(), "set".into())]),
+            ..ShellEnvConfig::default()
         });
         assert_eq!(
             overlay,
@@ -749,7 +778,7 @@ mod tests {
 
         let overlay = forwarded_variables(&ShellEnvConfig {
             pass: vec![pattern(PREFIX)],
-            set: BTreeMap::new(),
+            ..ShellEnvConfig::default()
         });
         assert_eq!(
             overlay,

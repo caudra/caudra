@@ -164,6 +164,7 @@ mod tests {
     use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
     use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
     use caudra_storage::project_registry::{Binding, BindingState, Decision};
+    use caudra_storage::spaces::GENERAL;
     use tempfile::tempdir;
     use test_case::test_case;
 
@@ -191,7 +192,7 @@ mod tests {
                         ..CollectionDraft::default()
                     },
                     CreatedBy::Operator,
-                    None,
+                    GENERAL,
                 )
                 .unwrap();
         }
