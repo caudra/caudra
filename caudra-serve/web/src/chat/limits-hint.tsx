@@ -7,6 +7,15 @@ import { askingSpace } from "@/spaces/model"
 import { noNewTool, NOT_NOW, REVIEW_LIMITS } from "@/spaces/text"
 import { useApp } from "@/store"
 
+/** Gives the focus to the question around `element`, so a digit answers it. The question can take it only this once, or else
+ * a click on its text would, and the next digit typed would answer it by mistake. */
+function focusQuestion(element: HTMLElement) {
+  const question = element.closest<HTMLElement>("[data-shown]")!
+  question.tabIndex = -1
+  question.focus({ preventScroll: true })
+  question.addEventListener("blur", () => question.removeAttribute("tabindex"), { once: true })
+}
+
 /** Tells a chat that asks before each tool that its space could be limited to the tools it used, until the user puts that
  * off. */
 export function LimitsHint({ sessionId }: { sessionId: string }) {
@@ -21,7 +30,7 @@ export function LimitsHint({ sessionId }: { sessionId: string }) {
     <p className="mt-1.5 flex flex-wrap items-center gap-x-4 text-xs text-muted-foreground" data-testid="limits-hint">
       <span className="min-w-0 wrap-anywhere">{noNewTool(space.name)}</span>
       <Button asChild variant="link" size="xs" className="px-0 pointer-coarse:min-h-11"><Link to={SPACES_PAGE} search={{ space: space.id, tab: "activity" }}>{REVIEW_LIMITS}</Link></Button>
-      <Button type="button" variant="link" size="xs" className="px-0 pointer-coarse:min-h-11" onClick={() => putOff(space.id)}>{NOT_NOW}</Button>
+      <Button type="button" variant="link" size="xs" className="px-0 pointer-coarse:min-h-11" onClick={({ currentTarget }) => { focusQuestion(currentTarget); putOff(space.id) }}>{NOT_NOW}</Button>
     </p>
   )
 }
