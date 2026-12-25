@@ -29,21 +29,24 @@ import { childOf, type CallSite, type ChatReveal, type ChatTarget } from "@/chat
 import { openChildOf, type ShellTarget, type SideView } from "@/chat/side-view"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { readOutbox, type OutboxEntry } from "@/chat/outbox"
-import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
+import { initialView, type ChatConnection, type HeldPrompt, type NodeChat, type Start } from "@/chat/machine/model"
 import type { OpenTarget } from "@/chat/machine/messages"
 import { NOT_CONNECTED } from "@/chat/machine/links"
 import { chatOpenFor, sessionFeatures, sessionNode, waitsForChat } from "@/chat/machine/selectors"
 import { splitChildSession } from "@/chat/children/session"
 import { keyOf } from "@/chat/machine/ctx"
+import { decidedMeanwhile, hubProjectsClient } from "@/hub-projects/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { sessionOn, sessionTarget, type SocketTarget } from "@/nodes/routing"
 import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TaskRun, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
 import type { SpaceId } from "@/spaces/api"
+import { askedSpace } from "@/spaces/scope"
 import type { AppState } from "@/store"
 import { createChatRuntime, explained, type ChatDeps } from "@/store/chat-runtime"
 import type { SendGate } from "@/store/send-gate"
+import { failureText } from "@/store/shell"
 
 export { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatConnection, type NodeChat } from "@/chat/machine/model"
 export { NOT_CONNECTED, TOO_BIG_TO_SHOW } from "@/chat/machine/links"
@@ -157,9 +160,17 @@ export interface ChatState {
   chatError: string | null
   /** Opens a fresh session in `cwd` on `node`, the server's own unless
    * given, on `model` and in `mode` when given, and shows it as `placement`
-   * says, in a new tab unless given. Resolves to the session it started, or
-   * null when it started none. */
-  newSession: (cwd: string, model?: string, node?: NodeId, placement?: ChatPlacement, mode?: StartMode) => Promise<string | null>
+   * says, in a new tab unless given. It asks for the picked space where
+   * {@link askedSpace} says so. Resolves to the session it started, null when
+   * it started none, or undefined when the person gave it up. */
+  newSession: (cwd: string, model?: string, node?: NodeId, placement?: ChatPlacement, mode?: StartMode) => Promise<string | null | undefined>
+  /** The new sessions the page is asking for, by request, oldest first. */
+  starts: Record<string, Start>
+  /** Says whether the folder of the start `request` belongs to the project its server matched it with, and sends the
+   * start again. Resolves to why the server did not take the answer, after which the start still waits. */
+  answerProject: (request: string, belongs: boolean) => Promise<string | null>
+  /** Gives up the start `request`, which waits for an answer about its folder. */
+  cancelStart: (request: string) => void
   /** Prompts kept until their server takes them, oldest first. */
   outbox: readonly OutboxEntry[]
   /** Why the last change to the held prompts did not happen: the device could not save it. */
@@ -250,6 +261,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
   return (set, get, api) => {
     const runtime = createChatRuntime(deps, set, get, api)
     const { dispatch } = runtime
+    const projects = hubProjectsClient(deps.fetch, deps.storage)
 
     function ready(sessionId: string): AcpChannel | null {
       const through = runtime.channelFor(sessionId)
@@ -475,8 +487,24 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = ready(sessionId)
         return through && supports(sessionId, TOKENS_ESTIMATE_FEATURE) ? through.estimateTokens(sessionId, items) : null
       },
-      newSession: (cwd, model, node = SELF_NODE, placement = "tab", mode) =>
-        runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }) })),
+      newSession: (cwd, model, node = SELF_NODE, placement = "tab", mode) => {
+        const space = askedSpace(get(), node, cwd)
+        return runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }), ...(space === null ? {} : { space }) }))
+      },
+      answerProject: async (request, belongs) => {
+        const start = get().starts[request]
+        if (start?.question === undefined) return null
+        const { localId, project } = start.question
+        try {
+          await projects.answer({ node: start.node === SELF_NODE ? null : start.node, local_id: localId }, project.id, belongs)
+        } catch (error) {
+          if (!decidedMeanwhile(error)) return failureText(error, get().refresh)
+        }
+        dispatch({ type: "NewSessionRetry", request })
+        void get().refreshProjects()
+        return null
+      },
+      cancelStart: (request) => dispatch({ type: "CancelledStart", request }),
       send: (sessionId, text, draft) => {
         if (!takes(sessionId)) return false
         return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, ...(draft === undefined ? { content: [{ type: "text", text }] } : { content: promptBlocks(draft), draft }) })

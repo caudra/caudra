@@ -2,12 +2,13 @@ import { expect, mock, test } from "bun:test"
 
 import { chatTab } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
-import { SELF_NODE } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import { heldPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { GENERAL, SPACES_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
-import { inPickedSpace, pickedName, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
+import { askedSpace, inPickedSpace, pickedName, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
 import { createAppStore, GROUP_KEY, SPACE_KEY, type TokenStorage } from "@/store"
+import { testNodeId } from "@/test/ids"
 import { TEST_PAGE } from "@/test/page"
 import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES } from "@/test/spaces"
 
@@ -45,6 +46,25 @@ test.each<[string, SpaceId[] | undefined, SpaceId[]]>([
 ])("a project shows in %s, and in the spaces around them", (_, spaces, expected) => {
   const project = { ...PROJECT, ...(spaces && { spaces }) }
   expect([GENERAL, CAUDRA, RELEASE, CLIENT].filter((space) => projectInPickedSpace({ space, spaces: TEST_SPACES }, project))).toEqual(expected)
+})
+
+const PORTAL: Project = { ...PROJECT, id: "portal", root: "/work/portal", name: "portal", spaces: [CLIENT, RELEASE] }
+
+test.each<[string, SpaceId | null, string, SpaceId | null]>([
+  ["the home of its project", CLIENT, PORTAL.root, CLIENT],
+  ["a space its project is shared with", RELEASE, PORTAL.root, RELEASE],
+  ["no space where its project may not be used in the picked one", CAUDRA, PORTAL.root, null],
+  ["the picked space where its folder has no project", CAUDRA, PROJECT.root, CAUDRA],
+  ["the picked space where no checkout holds its folder", CAUDRA, "/elsewhere", CAUDRA],
+  ["no space while none is picked", null, PORTAL.root, null],
+])("a new chat asks for %s", (_, space, cwd, expected) => {
+  expect(askedSpace({ space, projectTree: [PROJECT, PORTAL], nodeProjects: {} }, SELF_NODE, cwd)).toBe(expected)
+})
+
+test("a new chat asks for no space until the projects of its machine are listed", () => {
+  const linked = testNodeId("linked")
+  const asked = (nodeProjects: Record<NodeId, Project[]>) => askedSpace({ space: CLIENT, projectTree: [], nodeProjects }, linked, PORTAL.root)
+  expect([asked({}), asked({ [linked]: [PORTAL] })]).toEqual([null, CLIENT])
 })
 
 test("the picked space has a name once the spaces are read", () => {

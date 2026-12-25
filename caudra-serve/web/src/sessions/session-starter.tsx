@@ -19,6 +19,7 @@ import { SELF_NODE } from "@/lib/node"
 import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
+import { askedSpace } from "@/spaces/scope"
 import { placeInSpace } from "@/spaces/text"
 import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
 
@@ -78,7 +79,7 @@ export default function SessionStarter({
   const busy = phase !== null
   const at = target && checkoutAt(target.cwd, projects ?? [])
   const tree = at?.worktree
-  const placeName = useApp(state => target && placeInSpace(state.spaces, at?.project.spaces?.[0], placeLabel(target.cwd, projects ?? [])))
+  const placeName = useApp(state => target && placeInSpace(state.spaces, (incognito ? null : askedSpace(state, node, target.cwd)) ?? at?.project.spaces?.[0], placeLabel(target.cwd, projects ?? [])))
   const pinned = card && projects?.find(project => project.worktrees?.some(item => item.id === card.origin.worktree.worktree))
   const wrongProject = card && (!pinned || pinned.id !== at?.project.id || node !== card.origin.worktree.node || !tree)
   const source = at && tree && !tree.folder ? { source: tree.id, project: at.project.id, expected_branch: tree.branch } : undefined
@@ -191,6 +192,7 @@ export default function SessionStarter({
       }
       setPhase("Starting…")
       const session = await startSession(store, destination, { placement, model, mode, effort: effort?.value, text, sends, proceed })
+      if (session === null) return
       setText("")
       setEffort(undefined)
       complete?.(session)

@@ -136,12 +136,14 @@ async function requestEffort(store: AppStore, session: string, model: string | u
 }
 
 /** Starts a session at `place` and shows it as `placement` says. Resolves to
- * the session's id, and rejects with why it did not start. */
-export async function startSession(store: AppStore, place: SessionPlace, { model, effort, mode, placement, text = "", attachments = [], sends = true, proceed }: StartOptions = {}): Promise<string> {
+ * the session's id, or null when the person gave it up, and rejects with why
+ * it did not start. */
+export async function startSession(store: AppStore, place: SessionPlace, { model, effort, mode, placement, text = "", attachments = [], sends = true, proceed }: StartOptions = {}): Promise<string | null> {
   const before = store.getState()
   const refusal = placeRefusal(before, place.node)
   if (refusal !== null) throw new Error(refusal)
   const session = await before.newSession(place.cwd, model, place.node, placement, mode)
+  if (session === undefined) return null
   if (session === null) throw new Error(store.getState().chatError ?? START_FAILED)
   const draft = { text: text.trim(), attachments }
   if (effort !== undefined) {

@@ -257,8 +257,8 @@ export interface AcpChannel {
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<unknown>
   listModels: () => Promise<ModelCatalog | null>
   initialize: () => Promise<InitializeResponse>
-  /** Opens a session in `cwd`, on `model` and in `mode` when given, else the server's defaults. */
-  newSession: (cwd: string, model?: string, mode?: StartMode) => Promise<NewSessionResponse>
+  /** Opens a session in `cwd`, on `model`, in `mode` and in `space` when given, else as the server decides. */
+  newSession: (cwd: string, model?: string, mode?: StartMode, space?: SpaceId) => Promise<NewSessionResponse>
   /** The mode a session started in `cwd` without naming one opens in. */
   sessionDefaults: (cwd: string) => Promise<SessionDefaults>
   loadSession: (sessionId: string, cwd: string, recoverHost?: boolean) => Promise<LoadSessionResponse>
@@ -576,8 +576,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       return initialized
     },
     listModels: async () => readCatalog(await agent.request(MODELS_LIST, {})),
-    newSession: (cwd, model, mode) => {
-      const caudra = { ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }) }
+    newSession: (cwd, model, mode, space) => {
+      const caudra = { ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }), ...(space === undefined ? {} : { space }) }
       return agent.request("session/new", { cwd, mcpServers: [], ...(Object.keys(caudra).length === 0 ? {} : { _meta: { caudra } }) })
     },
     sessionDefaults: async (cwd) => sessionDefaultsSchema.parse(await agent.request(SESSION_DEFAULTS, { cwd })),

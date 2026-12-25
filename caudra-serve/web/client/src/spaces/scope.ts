@@ -1,7 +1,8 @@
-import type { Project } from "@/projects/api"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { checkoutAt, type Project } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { GENERAL, type SpaceId } from "@/spaces/api"
-import { spaceOf, within } from "@/spaces/model"
+import { spaceOf, startSpace, within } from "@/spaces/model"
 import type { AppState } from "@/store"
 
 type Picked = Pick<AppState, "space" | "spaces">
@@ -29,6 +30,16 @@ export function inPickedSpace(state: Picked & Pick<AppState, "statuses">, sessio
 export function projectInPickedSpace(state: Picked, { spaces = [GENERAL] }: Project): boolean {
   const picked = pickedSpaces(state)
   return picked === null || spaces.some((space) => picked.has(space))
+}
+
+/** The space a new chat in `cwd` on `node` asks for, which is the picked one where the project of that folder may be
+ * used there or where the folder has no project. Null leaves the space to the server, as it does while the projects are
+ * not listed. */
+export function askedSpace({ space, projectTree, nodeProjects }: Pick<AppState, "space" | "projectTree" | "nodeProjects">, node: NodeId, cwd: string): SpaceId | null {
+  const projects = node === SELF_NODE ? projectTree : nodeProjects[node]
+  if (!projects) return null
+  const project = checkoutAt(cwd, projects)?.project
+  return startSpace(space, project?.spaces === undefined ? null : project)
 }
 
 /** The name of the picked space, or null while none is picked or the spaces are not read yet. */

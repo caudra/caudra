@@ -4,7 +4,7 @@ import { LINK_END_TEXT } from "@/lib/link-end"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { sessionOn, sessionTarget, targetKey, type SocketTarget } from "@/nodes/routing"
 import type { SessionControls } from "@/store/controls"
-import { NO_NODE_CHAT, type ChatConnection, type NodeChat } from "@/chat/machine/model"
+import { NO_NODE_CHAT, type ChatConnection, type ChatView, type NodeChat } from "@/chat/machine/model"
 
 export const SESSION_REFUSED = "This machine refused the session. Check that the session is shared and its folder is within the node's link limits."
 
@@ -32,6 +32,11 @@ export function chatOpenFor(state: Chats & Sessions, sessionId: string): boolean
 export function waitsForChat(state: Chats & Sessions, sessionId: string): boolean {
   const readiness = state.sessions[sessionId]?.readiness
   return (readiness === "loading" || readiness === "ready") && !chatOpenFor(state, sessionId)
+}
+
+/** The request of the oldest start that waits for an answer about its folder. */
+export function askingStart({ starts }: Pick<ChatView, "starts">): string | undefined {
+  return Object.keys(starts).find((request) => starts[request]!.question !== undefined)
 }
 
 /** What the ACP host behind `target` says it supports. */
