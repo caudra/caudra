@@ -355,7 +355,7 @@ The pickers below the message box switch the model, thinking effort, Build or Pl
 - The mode picker stands out while it holds `Plan`. The permissions picker turns the warning colour and shows a shield while it holds anything other than `Ask`.
 - In a narrow chat, the pickers take a row of their own, and the [status line](#status-line) goes below them.
 
-The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access, and `--auto` in Auto, over the mode a session saved. Global `always_yolo` and `always_auto` set the default, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
+The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access, and `--auto` in Auto, over the mode a session saved. Without them, a new session starts in the mode of its [space](/docs/spaces/#permission-mode-of-a-space), or else in the one that global `always_yolo` and `always_auto` set, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
 
 ## Reading the timeline
 

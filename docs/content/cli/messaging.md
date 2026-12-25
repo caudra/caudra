@@ -224,6 +224,7 @@ caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m
 | `--ceiling <ask\|auto\|yolo>` | The most permissive permission mode the agent's conversation may run in, `ask` by default |
 | `--max-concurrent <N>` | Wakes that may run at once, 1 by default |
 | `--per-hour <N>` | Wakes an hour may start, 60 by default |
+| `--limits <FILE>` | [Limits](/docs/spaces/limits/#limit-one-persistent-agent) the agent is held to besides those of its space, from a TOML file or from standard input for `-`. `edit --no-limits` removes them |
 | `--disabled` | With `create`, keep the agent from waking until `edit --enable` |
 | `--enable`, `--disable` | With `edit`, let the agent wake, or keep it from waking while its mail queues |
 | `--json` | Print each agent as one JSON object |

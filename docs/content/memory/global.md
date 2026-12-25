@@ -11,6 +11,8 @@ Caudra groups [memory notes](/docs/memory/) into collections. The `local` collec
 | `default` | `global/default/memories/` | Every project. It always exists, and its description is "Your own preferences and habits that hold in every project" |
 | Any other shared collection | `global/<name>/memories/` | The projects its [targets](#what-a-collection-says) name, or every project |
 
+Once you use [spaces](/docs/spaces/), a collection reaches only sessions in spaces that hold it or were given it, as [Collections and spaces](#collections-and-spaces) describes.
+
 These rules apply to shared collections:
 
 - Each one has a journal and summary tree of its own.
@@ -43,8 +45,10 @@ A session sees its project's `local` collection first, then the shared collectio
 
 ```mermaid
 flowchart TD
-  C[Shared collection] --> U{Hidden from this hub's sessions?}
-  U -->|yes| H[Not seen]
+  C[Shared collection] --> P{Held by the session's space or shared with it?}
+  P -->|no| H[Not seen]
+  P -->|yes| U{Hidden from this hub's sessions?}
+  U -->|yes| H
   U -->|no| S{Sensitive?}
   S -->|yes| B{You bound the folder to its project?}
   B -->|no| H
@@ -62,16 +66,34 @@ flowchart TD
 - A collection is hidden from a hub's sessions when you clear `This hub` in `Manage nodes` on the [`Memory` page](#manage-collections-and-notes).
 - A session looks up its folder's project when it starts. In a folder that belongs to no project, it sees `local` and the shared collections shown everywhere that are not sensitive.
 
-The [view](/docs/memory/#the-view) opens with a catalog showing each collection's name, kind (`local` or `shared`), note count, and first line of its description. It counts any collections that do not fit. The `local` lines come first, followed by shared lines inside `<memory collection="<name>">` tags. Even when a collection's lines do not fit, the agent can search its notes.
+The [view](/docs/memory/#the-view) opens with a catalog showing each collection's name, kind (`local` or `shared`), note count, and first line of its description. The catalog marks a collection `read-only` when the session may not change its notes. It counts any collections that do not fit. The `local` lines come first, followed by shared lines inside `<memory collection="<name>">` tags. Even when a collection's lines do not fit, the agent can search its notes.
 
 The `memory` tool and the decision engine work across the collections the session sees:
 
 - Every `memory` command accepts a visible `collection`. The default is `local` except for `search`. If the collection is not visible, the tool refuses it and lists the visible ones.
-- The agent may write to and delete from every collection the session sees. `view` also lists the catalog.
+- The agent may write to and delete from every collection the session sees, except those marked `read-only`. `view` also lists the catalog.
 - A `search` without `collection` covers every collection the session sees, and a `search` with `collection` stays in that collection.
 - Search hits, duplicate advice, and recall rows name the collection of a note outside `local`.
 - Recall pools the notes of every collection the session sees. When a local note and a shared note have the same name, recall names the local note.
 - Entries that other sessions add to a shared collection reach the model through the `# Memory updated` reminder, as rows that start with `[<name>]`.
+
+## Collections and spaces
+
+Every shared collection belongs to one [space](/docs/spaces/), and other spaces see it only while you share it with them. `default` and all collections you had before you created a space belong to `General`.
+
+| To | Run |
+|----|-----|
+| Move a collection to another space | `caudra space move memory house-style Acme` |
+| Let another space read its notes | `caudra space share memory house-style Acme` |
+| Let another space change its notes too | `caudra space share memory house-style Acme --use` |
+| Stop sharing it | `caudra space share memory house-style Acme --stop` |
+
+- `everywhere` and `targets` choose among the projects of the spaces that see the collection.
+- A project's `local` notes are seen in the space that holds the project and in the spaces you shared the project with. The notes of a folder without a project are seen in `General`.
+- To an agent, a collection of another space looks the same as one that does not exist. Names are unique across all spaces, so an agent cannot create a collection under a name that another space uses.
+- When you move a collection or stop sharing it, a running session loses it at its next call.
+- When you share a collection, sessions that start or compact after that see it.
+- A collection that an agent creates belongs to the space of its session.
 
 ## Where a note belongs
 
@@ -92,6 +114,7 @@ The [learner](/docs/learning/#where-it-writes) and [dreams](/docs/learning/#coll
 - A dream rereads shared collections beside the project's notes. It can move notes between collections, create a collection for notes it moves together, describe a collection better, and retire one it emptied.
 - A collection that either one creates is shown everywhere. When its notes hold only in this project, it targets the project instead.
 - Each collection records who created it, and the `Memory` page shows it.
+- In a [space](/docs/spaces/), both work only on projects and collections that belong to that space. They leave everything that is shared with it unchanged.
 
 ## Moving a note
 

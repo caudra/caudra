@@ -44,6 +44,10 @@ Herdr restores the pane with the resume command after a restart. Exiting Caudra 
 
 `caudra commissions` reads and acts on the hub's commissions as you. See [Messaging from the shell](/docs/cli/messaging/#caudra-commissions).
 
+## caudra space
+
+`caudra space` creates spaces, sets their limits, and moves or shares projects and other contents. See [Spaces from the shell](/docs/cli/spaces/).
+
 ## Flags by run path
 
 Without a subcommand, `--print` and `--input-format` determine which flags apply.
@@ -62,6 +66,7 @@ flowchart TD
 | `--prompt` | yes | yes | no (messages arrive on the wire) |
 | `-m` / `--model` | yes | yes | yes |
 | `--account` | yes | yes | yes |
+| `--space` | yes | yes | yes |
 | `--yolo` | yes | yes | yes (or `--permission-mode bypassPermissions`) |
 | `--auto` | yes | yes | yes (or `--permission-mode auto`) |
 | `--no-plugins` / `--no-commands` | yes | yes | yes |
@@ -99,6 +104,7 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Falls back to the last used model, then `provider.default_model` in config, then a signed-in built-in provider, then a custom provider with a credential. See [Default model](/docs/quick-start/#default-model-optional) |
 | `--account <PROVIDER:NAME>` | Pin a provider [account](/docs/accounts/#choose-the-account) for this run, or use `PROVIDER:auto` to let Caudra choose. Repeat for other providers. Nothing is saved. `CAUDRA_ACCOUNT` takes the same values separated by commas, and the flag wins for a provider that both name |
+| `--space <SPACE>` | Work in this [space](/docs/spaces/#which-space-a-session-works-in), given by its name, path, or ID. Without it, a session works in the space of its folder's project. A resumed session keeps its space, and naming another one fails |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
 | `-c`, `--continue` | Resume the most recent session in this directory |
 | `-s`, `--session` / `--resume <ID>` | Resume a specific session. The TUI opens a local session in its own directory, wherever you run the command, so project config, plugins, and MCP servers come from there. A session left in a removed worktree moves back to a remaining checkout first |

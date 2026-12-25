@@ -12,7 +12,7 @@ The `request_secret` card shows a title, the variable name, why the agent needs 
 | Choice | Result |
 | --- | --- |
 | `Save` (`Enter`) | Shell commands in this session receive the value. |
-| `Remember for all sessions` | Shell commands in every local session receive it until you delete it or change its scope. |
+| `Remember for all sessions` | Shell commands in every local session of the same [space](#secrets-and-spaces) receive it until you delete it or change its scope. |
 | `Decline` (`F3`) | Caudra tells the agent you declined and saves nothing. |
 
 - The field masks the value. Copying the card or selecting it with the mouse omits the value.
@@ -46,7 +46,7 @@ stateDiagram-v2
 | Scope | File in the [state directory](/docs/configuration/#directory-layout) | What changes |
 | --- | --- | --- |
 | `session` | `sessions/<id>/secrets/` | At expiry, commands stop receiving the value and `/env` shows `expired`. Deleting the session deletes its secrets. |
-| `remembered` | `secrets/<NAME>` | Caudra adds an `[agent.shell_env] set` entry that reads the file to the global `caudra.toml`. Every local session receives it from the next command, as it does any [forwarded variable](/docs/cli/#forwarding-more-variables). |
+| `remembered` | `secrets/<NAME>` | Caudra adds an `[agent.shell_env] set` entry that reads the file to the global `caudra.toml`. Every local session in the space `General` receives it from the next command, as it does any [forwarded variable](/docs/cli/#forwarding-more-variables). |
 
 ```toml
 [agent.shell_env]
@@ -54,6 +54,15 @@ set = { CLOUDFLARE_API_TOKEN = "{file:/home/me/.local/state/caudra/secrets/CLOUD
 ```
 
 If `set` already holds a different value, Caudra saves the secret for this session only and tells the agent why. To replace the entry, move the secret in `/secrets` and confirm.
+
+### Secrets and spaces
+
+A remembered secret belongs to the [space](/docs/spaces/) of the session it was saved in, and only sessions of that space receive it. You can share it with other spaces.
+
+- Two spaces can each remember a secret of the same name. A session uses the one of its own space first, then a value under `set`, then one that is shared with its space.
+- Secrets of spaces other than `General` are files in `secrets/<space ID>/`. They add nothing to `caudra.toml`.
+- `caudra space move secret <name> <space>` moves a secret, and `caudra space share secret <name> <space>` shares it. Write `<space>/<name>` for a secret that belongs to a space other than `General`.
+- Values you wrote under `[agent.shell_env]` yourself reach every space.
 
 ## Manage secrets
 
@@ -78,7 +87,7 @@ A [hub](/docs/serve/hub/#hub-env-and-secrets) can lend variables and secrets to 
 - Each entry has a label, variable name, kind, value or reference, and list of nodes. For example, `prod` and `staging` can both supply `AWS_PROFILE`. Assigning a second entry of that name to a node replaces the first.
 - The hub also offers its `[agent.shell_env] set` entries and remembered secrets under their variable names. It never lends `pass` patterns.
 - The hub reads references each time it lends a value. `{env:NAME}` uses the environment of the hub's `caudra serve`.
-- Lent values reach shell commands and [pstack scripts](/docs/code/#pstack-scripts). The node's MCP and provider configs cannot read them through `{env:NAME}`.
+- Lent values reach shell commands and [pstack scripts](/docs/code/#pstack-scripts) of sessions in the [space](/docs/spaces/) `General`. The node's MCP and provider configs cannot read them through `{env:NAME}`.
 - Shell output shows literal variables as written. Secrets and values containing any reference appear as `${NAME}`.
 
 The node's `/env` lists labels and read-only statuses under `Lent by hub`.

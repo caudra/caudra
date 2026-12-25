@@ -394,7 +394,7 @@ pub fn generate() -> String {
 
 ### Permission and model toggles
 
-`/yolo` skips permission prompts while deny rules still apply. The session keeps the toggle on resume. `--yolo` sets only the initial value and `always_yolo = true` sets the default."#
+`/yolo` skips permission prompts while deny rules still apply. The session keeps the toggle on resume. `--yolo` sets only the initial value and `always_yolo = true` sets the default. A [space](/docs/spaces/#permission-mode-of-a-space) can set another default for its sessions."#
     )
     .unwrap();
     writeln!(

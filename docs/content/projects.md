@@ -53,6 +53,21 @@ Caudra never switches a bound folder to another project on its own.
 - `caudra project unbind` refuses all projects until you run `caudra project bind`.
 - A missing folder becomes `absent`. It keeps its project if it returns before Caudra forgets it after 90 days.
 
+## The space of a project
+
+Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first. `caudra space move project <project> <space>` moves it, together with its sessions, boards and notes.
+
+When a folder's project belongs to a space other than `General` and the binding is not [confirmed](#bound-by-you-bound-by-evidence), Caudra asks once before it starts a session there:
+
+| Answer | What happens |
+| --- | --- |
+| `y` | Caudra confirms the binding, as `caudra project bind` does, and the session works in the space of the project. |
+| `n` | Caudra unbinds the folder, as `caudra project unbind` does. The session works in `General`. |
+
+- A session that you start with `--space` in a space that may use the project opens without the question.
+- Where Caudra cannot ask, such as in a headless run or a new tab, you get an error that names the project and its space.
+- `caudra project merge` refuses two projects of different spaces. Move one of them first.
+
 ## The project marker
 
 `caudra project bind <project> --marker` also writes `.caudra/project.toml` into the folder:

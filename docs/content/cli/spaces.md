@@ -1,0 +1,74 @@
+---
+title: "Spaces from the shell"
+description: "Create spaces, set their limits, and move or share what they hold from scripts."
+---
+
+## caudra space
+
+`caudra space` creates and changes [spaces](/docs/spaces/) and prints what they hold and what is limited there.
+
+```bash
+caudra space new Acme --budget 20/day
+caudra space new Release --in Acme --limits release.toml
+caudra space move project acme-api Acme
+caudra space share memory house-style Acme
+caudra space show Release
+```
+
+| Command | Action |
+|---|---|
+| `list` | Print the spaces, each below the one it is in. `caudra space` alone does the same |
+| `show <SPACE>` | Print the limits of a space and where each comes from, what the space spent, and what belongs to it |
+| `new <NAME>` | Create a space |
+| `set <SPACE>` | Change a space. `--name` renames it |
+| `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes its sessions along |
+| `share <KIND> <ITEM> <SPACE>` | [Let another space use something](/docs/spaces/#share-something-with-another-space), or only read it |
+| `pause <SPACE>`, `resume <SPACE>` | Stop the work in a space and in every space inside it, then let agents work there again |
+| `delete <SPACE> --into <SPACE>` | Delete a space and give everything it held to another one. Asks first unless you add `--yes` |
+| `history [<SPACE>]` | Print the last 50 changes to one space, or to all of them, newest first |
+| `export`, `import <FILE>` | [Copy spaces](#copy-spaces-with-a-file) to another setup |
+
+- Name a space by its name, by its path such as `Acme/Release`, or by its ID. If several spaces have the name, Caudra prints their paths and changes nothing.
+- The baseline of all spaces is called `All spaces`.
+- `<KIND>` is `project`, `memory`, `computer`, `browser_profile`, `agent`, `topic`, `app` or `secret`. `<ITEM>` is its name or ID.
+- Only you can run these commands. They are refused in the shell of an agent.
+
+| Flag | Description |
+|---|---|
+| `--in <SPACE>` | With `new` and `set`, put the space inside this one. `--in "All spaces"` takes it back out |
+| `--mode <ask\|auto\|yolo\|none>` | With `new` and `set`, the [permission mode](/docs/spaces/#permission-mode-of-a-space) its sessions start in. `new` picks `yolo` by default. `none` leaves your own setting in place |
+| `--limits <FILE>` | With `new` and `set`, replace the limits with those in a [TOML file](/docs/spaces/limits/#write-limits-in-a-file), or in standard input for `-` |
+| `--budget <BUDGET>` | With `new` and `set`, the [most its agents may spend](/docs/spaces/limits/#set-a-budget), such as `20/day` in US dollars or `"5000000 tokens/week"`. The other limits stay as they are. `none` removes the budget |
+| `--read`, `--use` | With `share`, let the other space read only, or use it. Memory is read only by default, and everything else is shared for use |
+| `--stop` | With `share`, stop sharing |
+| `--json` | Print JSON |
+
+### Copy spaces with a file
+
+`caudra space export` prints the name, mode and limits of every space as TOML. `caudra space import` creates the spaces of such a file, and gives the ones that already exist the mode and limits it holds:
+
+```bash
+caudra space export > spaces.toml
+caudra space import spaces.toml
+```
+
+```toml
+version = 1
+
+[[space]]
+path = "Acme"
+mode = "yolo"
+
+[space.limits.budget]
+usd = 20.0
+per = "day"
+
+[[space]]
+path = "Acme/Release"
+mode = "yolo"
+
+[space.limits.tools]
+except = ["browser"]
+```
+
+Spaces that the file leaves out stay as they are. If one entry is wrong, nothing is imported. Projects and other contents are not in the file, because their IDs differ between machines.
