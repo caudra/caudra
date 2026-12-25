@@ -16,11 +16,14 @@ use caudra_storage::project_registry::{
     ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{Access, HUB_ACTOR, HubTree, ItemKind};
+use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind};
 
 use super::matching::evidence;
 use super::sync::merge_candidates;
-use super::{ProjectsError, binding_location, bound, open, project_kind, refused, sweep_registry};
+use super::{
+    BoundFolder, ProjectsError, binding_location, bound, folders_in, open, project_kind, refused,
+    sweep_registry,
+};
 
 pub struct ProjectOverview {
     pub record: ProjectRecord,
@@ -154,8 +157,9 @@ pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(),
 /// Moves `project` to `space`, with the sessions of its former space that
 /// worked in its folders on this machine, and returns how many moved. Those of
 /// a space it was only shared with stay there. A folder that was matched to the
-/// project counts as confirmed from then on, so nothing asks about it again.
-/// Blocks on storage and on git.
+/// project counts as confirmed from then on, so nothing asks about it again,
+/// unless it holds a folder of a third space, which that would open. Blocks on
+/// storage and on git.
 pub fn move_to_space(
     state: &StateDir,
     project: ProjectId,
@@ -221,12 +225,24 @@ fn bring_along(
     actor: &str,
 ) -> Result<usize, ProjectRegistryError> {
     let registry = database.project_registry();
+    let tree = database.spaces().tree()?;
+    let elsewhere: Vec<_> = folders_in(&registry)?
+        .iter()
+        .filter(|folder| {
+            let home = tree.home(ItemKind::Project, &folder.project.to_string());
+            home != GENERAL && home != space
+        })
+        .flat_map(BoundFolder::places)
+        .collect();
     let mut along = Vec::new();
     for folder in registry.bindings()? {
         if folder.decision.project != Some(project) {
             continue;
         }
-        if folder.decision.state == BindingState::Bound {
+        let holds_others = elsewhere
+            .iter()
+            .any(|place| place.starts_with(&folder.root));
+        if folder.decision.state == BindingState::Bound && !holds_others {
             let confirmed = bound(project, DecidedBy::Operator);
             registry.set_state(&folder.local_id, &confirmed, now_millis())?;
         }

@@ -239,19 +239,21 @@ impl BoundFolder {
 /// Every folder of this machine that is bound to a project, without deciding
 /// anything.
 pub(crate) fn bound_folders(state: &StateDir) -> Result<Vec<BoundFolder>, ProjectsError> {
-    kept(state).with_registry(|registry| {
-        let aliases: HashMap<_, _> = registry.aliases()?.into_iter().collect();
-        let folders = registry.bindings()?.into_iter().filter_map(|binding| {
-            let project = binding.decision.project?;
-            Some(BoundFolder {
-                local_id: binding.local_id,
-                root: binding.root.into(),
-                project: *aliases.get(&project).unwrap_or(&project),
-                confirmed: binding.decision.decided_by == Some(DecidedBy::Operator),
-            })
-        });
-        Ok(folders.collect())
-    })
+    kept(state).with_registry(|registry| Ok(folders_in(registry)?))
+}
+
+fn folders_in(registry: &ProjectRegistry<'_>) -> Result<Vec<BoundFolder>, ProjectRegistryError> {
+    let aliases: HashMap<_, _> = registry.aliases()?.into_iter().collect();
+    let folders = registry.bindings()?.into_iter().filter_map(|binding| {
+        let project = binding.decision.project?;
+        Some(BoundFolder {
+            local_id: binding.local_id,
+            root: binding.root.into(),
+            project: *aliases.get(&project).unwrap_or(&project),
+            confirmed: binding.decision.decided_by == Some(DecidedBy::Operator),
+        })
+    });
+    Ok(folders.collect())
 }
 
 /// The checkout `cwd` is in, with the local id its folder is bound under.
@@ -710,6 +712,34 @@ mod tests {
             tree.home(ItemKind::Project, &found.project.to_string()),
             space
         );
+    }
+
+    #[test_case(Fixture::folder ; "a_folder")]
+    #[test_case(|fixture, name| fixture.worktree_of(&fixture.repository(FIRST), name) ; "a_linked_checkout")]
+    fn a_move_confirms_no_folder_that_holds_one_of_another_space(
+        place: fn(&Fixture, &str) -> PathBuf,
+    ) {
+        let fixture = Fixture::new();
+        let outer = fixture.folder(PLAIN);
+        let inner = place(&fixture, &format!("{PLAIN}/{SOURCE}"));
+        let [ours, theirs] = [&outer, &inner].map(|folder| {
+            let project = fixture.create_project();
+            bind(&fixture.state, folder, project, DecidedBy::Marker).unwrap();
+            project
+        });
+        let [space, elsewhere] = [NAME, SECOND].map(|name| space(&fixture.state, name));
+        let decider_after = |moves: &[(ProjectId, SpaceId)]| {
+            for (project, space) in moves {
+                operator::move_to_space(&fixture.state, *project, *space, ACTOR).unwrap();
+            }
+            fixture.binding(&outer).decision.decided_by
+        };
+
+        let apart = decider_after(&[(theirs, elsewhere), (ours, space)]);
+        let together = decider_after(&[(theirs, space), (ours, space)]);
+
+        assert_eq!(apart, Some(DecidedBy::Marker));
+        assert_eq!(together, Some(DecidedBy::Operator));
     }
 
     #[test]
