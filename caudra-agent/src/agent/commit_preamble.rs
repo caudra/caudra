@@ -15,17 +15,29 @@
 
 use std::path::Path;
 
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::Message;
+use caudra_storage::checkout;
 
 use crate::agent::mention_preamble::BUDGET_ERROR;
 use crate::commits::CommitRef;
 use crate::commits::repo::{self, ChangeKind, CommitDetail, CommitError};
+use crate::permissions::readable;
 
 /// Bytes one commit may spend of the turn's budget. A merge with a thousand
 /// paths must not crowd out every other attachment the turn asked for.
 const MAX_COMMIT_BYTES: usize = 16 * 1024;
 
-pub fn build(commits: &[CommitRef], root: &Path, budget: &mut usize) -> Vec<Message> {
+/// Resolves `commits` in the repository `root` is in, unless that one is closed
+/// to the agents of `space`.
+pub fn build(
+    commits: &[CommitRef],
+    root: &Path,
+    space: &SpaceContext,
+    budget: &mut usize,
+) -> Vec<Message> {
+    let closed = checkout::discover(root)
+        .and_then(|checkout| readable(space, root)(checkout.repository.as_path()).err());
     let mut seen: Vec<&str> = Vec::with_capacity(commits.len());
     let mut messages = Vec::new();
     for commit in commits {
@@ -33,7 +45,10 @@ pub fn build(commits: &[CommitRef], root: &Path, budget: &mut usize) -> Vec<Mess
             continue;
         }
         seen.push(&commit.id);
-        messages.push(resolve(commit, root, budget));
+        messages.push(match &closed {
+            Some(refusal) => note(commit, &refusal.to_string()),
+            None => resolve(commit, root, budget),
+        });
     }
     messages
 }
@@ -165,11 +180,17 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::commits::repo::CommitFile;
+    use crate::spaces::tests::Fixture;
     use caudra_providers::ContentBlock;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, ItemKind};
     use test_case::test_case;
 
+    const CLOSED: &str = "is not open to the agents of this space";
     const HASH: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
     const SHORT: &str = "a1b2c3d";
     const SUBJECT: &str = "Fix login crash";
@@ -290,6 +311,20 @@ mod tests {
             text_of(&message),
             format!("<commit hash=\"{SHORT}\" error=\"no such thing\" />")
         );
+    }
+
+    #[test_case(Some(Access::Read) => false ; "a_shared_one")]
+    #[test_case(None => true ; "one_of_another_space")]
+    fn commits_of_a_closed_repository_are_refused(access: Option<Access>) -> bool {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
+        fs::create_dir(fixture.cwd.join(".git")).unwrap();
+        let space = fixture.context(fixture.other);
+        let mut budget = MAX_COMMIT_BYTES;
+
+        let mentioned = build(&[CommitRef::new(HASH)], &fixture.cwd, &space, &mut budget);
+
+        text_of(&mentioned[0]).contains(CLOSED)
     }
 
     /// A commit large enough to swamp the turn is cut rather than dropped, and

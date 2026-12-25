@@ -526,6 +526,7 @@ pub struct BuiltinToolsInput<'a> {
     pub session_plan: bool,
     pub audience: ToolAudience,
     pub space: &'a SpaceContext,
+    pub cwd: &'a Path,
 }
 
 impl BuiltinToolsInput<'_> {
@@ -610,7 +611,7 @@ impl ContextInventory {
         }));
 
         let offered = match builtins {
-            Some(builtins) => skill::allowed(registry, builtins.space.shown().limits()),
+            Some(builtins) => skill::allowed(registry, builtins.space, builtins.cwd),
             None => skill::inventory(registry),
         };
         let skills = offered
@@ -1472,6 +1473,7 @@ mod tests {
             session_plan: false,
             audience: ToolAudience::MAIN,
             space: &SpaceContext::detached(),
+            cwd: Path::new(""),
         }
         .inventory(&ProfileToolPolicy::default());
 

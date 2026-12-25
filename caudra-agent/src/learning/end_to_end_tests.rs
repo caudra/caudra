@@ -868,12 +868,14 @@ fn a_dream_repairs_a_seeded_store_and_reverts() {
 
     let store_for = |_: &Place| Ok(Arc::clone(&fixture.memory));
     let retire_op = 2;
-    let reverted = dream::revert_op(&store, dream.id, retire_op, &store_for).unwrap();
+    let reverted =
+        dream::revert_op(&store, dream.id, retire_op, &fixture.project, &store_for).unwrap();
     assert_eq!(reverted, Reverted::Reverted);
     assert_eq!(fixture.body(WIP_NOTE), Some(before(WIP_NOTE)));
     assert_eq!(fixture.body(CAP_TWIN), None);
 
-    let (reverted, changed) = dream::revert_run(&store, dream.id, &store_for).unwrap();
+    let (reverted, changed) =
+        dream::revert_run(&store, dream.id, &fixture.project, &store_for).unwrap();
     assert_eq!((reverted, changed), (DREAM_OPS - 1, 0));
     for (name, body) in planted {
         assert_eq!(fixture.body(name), Some(body), "{name}");
@@ -1129,12 +1131,12 @@ fn placement_review_wakes_an_idle_pump_and_moves_local_to_shared() {
     let note = shared.source().dir().join(NOTE);
     fs::write(&note, NOTE_BODY).unwrap();
     assert_eq!(
-        dream::revert_op(&learning, run.id, 0, &at).unwrap(),
+        dream::revert_op(&learning, run.id, 0, &f.project, &at).unwrap(),
         Reverted::Changed
     );
     fs::write(&note, &exact).unwrap();
     assert_eq!(
-        dream::revert_op(&learning, run.id, 0, &at).unwrap(),
+        dream::revert_op(&learning, run.id, 0, &f.project, &at).unwrap(),
         Reverted::Reverted
     );
     assert_eq!(f.memory.file(NOTE).unwrap().as_ref(), Some(&exact));
@@ -1518,8 +1520,14 @@ fn a_problem_record_lands_and_skill_drafts_wait_for_review() {
     assert_eq!(written(DREAMED_SKILL), None);
     assert!(!skills_dir.join(DREAMED_SKILL).exists());
 
-    let reverted =
-        dream::revert_op(&store, learned.run_id, learned.op.unwrap(), &store_for).unwrap();
+    let reverted = dream::revert_op(
+        &store,
+        learned.run_id,
+        learned.op.unwrap(),
+        &fixture.project,
+        &store_for,
+    )
+    .unwrap();
     assert_eq!(reverted, Reverted::Reverted);
     assert_eq!(written(LEARNED_SKILL), None);
 }

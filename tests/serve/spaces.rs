@@ -186,13 +186,23 @@ const REACHES: &[(Reach, &[&str])] = &[
         &["computer.images"],
     ),
     (
-        Nothing("its limits name what it reaches"),
+        Covered(
+            "tools::native::skill::tests::a_closed_folder_around_the_sessions_own_has_no_skills",
+        ),
+        &["skill"],
+    ),
+    (
+        Covered("mcp::tests::a_projects_server_that_still_runs_is_left_out_once_its_folder_closes"),
         &[
-            "skill",
             "mcp.read_resource",
             "mcp.resources",
             "mcp.search",
             "mcp.servers",
+        ],
+    ),
+    (
+        Nothing("its limits name what it reaches"),
+        &[
             "integrations.issue",
             "integrations.list",
             "integrations.request",

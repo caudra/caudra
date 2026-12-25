@@ -445,7 +445,8 @@ impl SessionState {
     fn catalog(&self) -> CommandCatalog {
         CommandCatalog::of(
             &self.runtime.registry,
-            self.space.shown().limits(),
+            &self.space,
+            &self.cwd,
             self.mcp.current().as_ref(),
             Arc::clone(&self.runtime.custom_commands),
         )
@@ -511,7 +512,10 @@ impl SessionState {
                 return Ok(Submission::Continue(Box::new(input)));
             }
             Some(Invocation::Custom { command, args }) => {
-                rendered = Some(command.render(args));
+                let text = command
+                    .render(args, &self.space, &self.cwd)
+                    .map_err(|refusal| invalid_params(&refusal.to_string()))?;
+                rendered = Some(text);
                 (Vec::new(), None)
             }
             Some(Invocation::Skill(name)) => {

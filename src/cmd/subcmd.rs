@@ -10,6 +10,7 @@ use color_eyre::eyre::{Context, bail, eyre};
 use caudra_agent::AgentMode;
 use caudra_agent::decisions::{preset_def, remove_decision_endpoint, save_decision_endpoint};
 use caudra_agent::mcp::{McpSession, config as mcp_config, oauth as mcp_oauth};
+use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::turn::SlotContext;
 use caudra_agent::template::{self, Vars};
@@ -1301,7 +1302,7 @@ fn execute_index(
 pub fn mcp_auth(server: &str, storage: &StateDir) -> Result<()> {
     smol::block_on(async {
         let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-        let (config, _) = mcp_config::load_config(&cwd);
+        let (config, _) = mcp_config::load_config(&cwd, &SpaceContext::detached());
         let raw = config
             .mcp
             .get(server)
@@ -1494,6 +1495,18 @@ fn inspection_definitions(
     Ok(definitions)
 }
 
+/// For describing what the agents of `space` in `cwd` see. No plugin tool is
+/// vouched for.
+fn inspection_permissions(cwd: &Path, space: &SpaceContext) -> PermissionManager {
+    let permissions = PermissionManager::new_nonpersistent(
+        PermissionsConfig::default(),
+        cwd.to_path_buf(),
+        Arc::default(),
+    );
+    permissions.enter(space);
+    permissions
+}
+
 fn inspection_vars(
     vars: Vars,
     profiles: &PromptProfileCatalog,
@@ -1631,10 +1644,11 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
             .unwrap_or_default(),
     );
     let filter = ToolFilter::from_config(&config.agent, &model, &[]);
+    let permissions = inspection_permissions(&cwd, &space);
     let ctx = DescriptionContext {
         filter: &filter,
         audience: ToolAudience::MAIN,
-        permissions: None,
+        permissions: Some(&permissions),
         space: Some(&shown),
     };
     let vars = inspection_vars(
@@ -1810,9 +1824,7 @@ pub fn prompt(
     names: bool,
 ) -> Result<()> {
     use crate::cli::PromptVariant;
-    use caudra_agent::agent::{
-        build_system_prompt, environment_block, load_instruction_text, sees_learned_instructions,
-    };
+    use caudra_agent::agent::{build_system_prompt, environment_block, load_instruction_text};
     use caudra_agent::memory::baseline::{MemoryBaseline, open_store as open_memory_store};
     use caudra_agent::memory::collections::Collections;
     use caudra_agent::prompt::{
@@ -1839,7 +1851,7 @@ pub fn prompt(
     super::configure_native_tools(&config);
 
     let cwd_str = cwd.to_string_lossy();
-    let instructions = load_instruction_text(&cwd_str, sees_learned_instructions(&space));
+    let instructions = load_instruction_text(&cwd_str, &space);
     let prompt_profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
     let profile_name = prompt_profiles.starting(
         cli.system_prompt_profile.as_deref(),
@@ -1873,10 +1885,11 @@ pub fn prompt(
     };
     let filter = ToolFilter::from_config(&config.agent, &model, &[]).for_mode(&mode);
     let vars = inspection_vars(vars, &prompt_profiles, &config, &model, shown.limits());
+    let permissions = inspection_permissions(&cwd, &space);
     let ctx = DescriptionContext {
         filter: &filter,
         audience,
-        permissions: None,
+        permissions: Some(&permissions),
         space: Some(&shown),
     };
     let definitions = inspection_definitions(
@@ -1991,7 +2004,6 @@ mod auth_tests {
 
     use super::endpoints::EndpointKey;
     use super::*;
-    use caudra_agent::permissions::PermissionManager;
     use caudra_agent::tools::cli_tool_ctx;
     use caudra_agent::tools::native::graph::NAME as GRAPH_TOOL_NAME;
     use caudra_agent::tools::profile_policy::{

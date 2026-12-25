@@ -213,6 +213,7 @@ use caudra_agent::agent::task_runner::TaskHostContext;
 use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot, ask_kind};
 use caudra_agent::card::names_tool;
+use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
@@ -245,7 +246,7 @@ use caudra_agent::{
 };
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
-use caudra_config::spaces::SpaceView;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{
     Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SkillPacks,
     SnapshotsConfig, UiConfig,
@@ -1018,7 +1019,7 @@ impl App {
         docs: DocsLibrary,
         release_notes: ReleaseNotesSource,
         permissions: Arc<PermissionManager>,
-        custom_commands: Arc<[caudra_agent::command::CustomCommand]>,
+        custom_commands: Arc<[CustomCommand]>,
         lua_event_handle: EventHandle,
         model_policy: Arc<ModelPolicy>,
         prompt_profiles: Arc<PromptProfileCatalog>,
@@ -7036,7 +7037,13 @@ impl App {
             self.flash(format!("Unknown command: {name}"));
             return vec![];
         };
-        let text = cmd.render(args);
+        let text = match self.render_command(cmd, args) {
+            Ok(text) => text,
+            Err(refusal) => {
+                self.flash(refusal.to_string());
+                return vec![];
+            }
+        };
         let mentions = self.scan_mentions(&text);
         let commits = self.scan_commits(&text);
         if let Some(task_id) = self.active_subagent_id().map(str::to_owned)
@@ -7062,6 +7069,20 @@ impl App {
             commits,
             paste_ranges: Vec::new(),
         })
+    }
+
+    /// The prompt `command` stands for, unless the session may not read the
+    /// project folder it is from.
+    fn render_command(
+        &self,
+        command: &CustomCommand,
+        args: &str,
+    ) -> Result<String, PermissionPolicyError> {
+        let space = self
+            .permissions
+            .space()
+            .unwrap_or_else(SpaceContext::detached);
+        command.render(args, &space, &self.permissions.project_cwd())
     }
 
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {
@@ -7108,10 +7129,7 @@ impl App {
         self.permission_review = None;
     }
 
-    pub(crate) fn reload_commands(
-        &mut self,
-        commands: Arc<[caudra_agent::command::CustomCommand]>,
-    ) {
+    pub(crate) fn reload_commands(&mut self, commands: Arc<[CustomCommand]>) {
         self.btw_palette.set_custom_commands(Arc::clone(&commands));
         self.command_palette.set_custom_commands(commands);
     }

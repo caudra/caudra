@@ -12,8 +12,8 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
-    Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit,
-    ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
+    Binding, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit, ProjectKind,
+    ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, SpaceError};
@@ -21,8 +21,8 @@ use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, Spac
 use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{
-    BoundFolder, BoundFolders, Folder, ProjectsError, bound, open, project_kind, refused,
-    sweep_registry,
+    BoundFolder, BoundFolders, Folder, ProjectsError, bound, keeper_home, open, project_kind,
+    refused, sweep_registry,
 };
 use crate::secrets::scope::hand_over_after_hub;
 
@@ -162,9 +162,10 @@ pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(),
 /// Moves `project` to `space`, with the sessions of its former space that
 /// worked in its folders on this machine, and returns how many moved. Those of
 /// a space it was only shared with stay there. A folder that was matched to the
-/// project counts as confirmed from then on, so nothing asks about it again,
-/// unless it holds a folder of a third space, which that would open. Blocks on
-/// storage and on git.
+/// project counts as confirmed from then on, so nothing asks about it again.
+/// One that holds a folder of a third space, which that would open, is
+/// confirmed only where a folder around it that the user bound would keep it
+/// open to another space. Blocks on storage and on git.
 pub fn move_to_space(
     state: &StateDir,
     project: ProjectId,
@@ -256,24 +257,25 @@ pub(crate) fn bring_along(
 ) -> Result<usize, ProjectRegistryError> {
     let registry = database.project_registry();
     let tree = database.spaces().tree()?;
-    let elsewhere: Vec<_> = BoundFolders::read(&registry)?
+    let folders = BoundFolders::read(&registry)?;
+    let home = |folder: &BoundFolder| keeper_home(&tree, Some(folder.project));
+    let elsewhere: Vec<_> = folders
         .iter()
-        .filter(|folder| {
-            let home = tree.home(ItemKind::Project, &folder.project.to_string());
-            home != GENERAL && home != space
-        })
+        .filter(|folder| ![GENERAL, space].contains(&home(folder)))
         .flat_map(BoundFolder::places)
         .collect();
     for folder in registry.bindings()? {
-        if folder.decision.project != Some(project) || folder.decision.state != BindingState::Bound
-        {
+        if folder.decision.project != Some(project) {
             continue;
         }
-        let holds_others = elsewhere
-            .iter()
-            .any(|place| place.starts_with(&folder.root));
-        if !holds_others {
-            let confirmed = bound(project, DecidedBy::Operator);
+        let root = Path::new(&folder.root);
+        let holds_others = elsewhere.iter().any(|place| place.starts_with(root));
+        let around = folders.bound_by_user(root);
+        if !holds_others || around.is_some_and(|around| home(&around) != space) {
+            let confirmed = Decision {
+                decided_by: Some(DecidedBy::Operator),
+                ..folder.decision
+            };
             registry.set_state(&folder.local_id, &confirmed, now_millis())?;
         }
     }
@@ -371,9 +373,9 @@ pub fn unbind_folder(state: &StateDir, local_id: &str) -> Result<(), ProjectsErr
     }
 }
 
-/// Binds this machine's folder `local_id` to a new project of its own,
-/// named after it. The project takes no evidence, so it draws no other
-/// folder and suggests no merge back.
+/// Binds this machine's folder `local_id` to a new project of its own, in the
+/// space that had the folder. The project takes no evidence, so it draws no
+/// other folder and suggests no merge back.
 pub fn split_folder(state: &StateDir, local_id: &str) -> Result<ProjectRecord, ProjectsError> {
     let now = now_millis();
     open(state)?.project_registry().atomically(|registry| {
@@ -381,7 +383,9 @@ pub fn split_folder(state: &StateDir, local_id: &str) -> Result<ProjectRecord, P
         let kind = fingerprint_of(&binding).map_or(ProjectKind::Folder, |fingerprint| {
             project_kind(&fingerprint)
         });
-        let created = registry.create(&folder_name(&binding.root), kind, LOCAL_NODE, false)?;
+        let place = Path::new(&binding.root);
+        let keeper = BoundFolders::read(registry)?.keeper(local_id, Some(place));
+        let created = create_for(registry, &binding.root, kind, keeper)?;
         registry.set_state(local_id, &bound(created.id, DecidedBy::Operator), now)?;
         Ok(created)
     })
@@ -396,8 +400,8 @@ pub fn node_folder(
     reported(&open(state)?.project_registry(), node, local_id)
 }
 
-/// A new project for node `node`'s folder `local_id`, named after it, of
-/// the kind of the project it is bound to, for the operator to bind it to.
+/// A new project for node `node`'s folder `local_id`, of the kind and in the
+/// space of the project it is bound to, for the operator to bind it to.
 pub fn project_for_node_folder(
     state: &StateDir,
     node: &str,
@@ -405,12 +409,30 @@ pub fn project_for_node_folder(
 ) -> Result<ProjectRecord, ProjectsError> {
     open(state)?.project_registry().atomically(|registry| {
         let folder = reported(registry, node, local_id)?;
-        let kind = match folder.decision.project {
-            Some(project) => existing(registry, project)?.kind,
-            None => ProjectKind::Folder,
+        let (kind, keeper) = match folder.decision.project {
+            Some(project) => {
+                let keeper = existing(registry, project)?;
+                (keeper.kind, Some(keeper.id))
+            }
+            None => (ProjectKind::Folder, None),
         };
-        Ok(registry.create(&folder_name(&folder.display_path), kind, LOCAL_NODE, false)?)
+        Ok(create_for(registry, &folder.display_path, kind, keeper)?)
     })
+}
+
+/// A new project named after the folder at `path`, in the space of the project
+/// that kept it, else in General.
+fn create_for(
+    registry: &ProjectRegistry<'_>,
+    path: &str,
+    kind: ProjectKind,
+    keeper: Option<ProjectId>,
+) -> Result<ProjectRecord, ProjectRegistryError> {
+    let created = registry.create(&folder_name(path), kind, LOCAL_NODE, false)?;
+    if let Some(keeper) = keeper {
+        registry.place(created.id, registry.home(keeper)?)?;
+    }
+    Ok(created)
 }
 
 /// Shows the operator's decision about node `node`'s folder `local_id` at

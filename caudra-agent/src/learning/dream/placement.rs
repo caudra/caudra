@@ -99,12 +99,9 @@ pub fn catalog(state: &StateDir, cwd: &Path) -> Result<Catalog, MemoryError> {
         );
     }
     let (rows, _) = visibility::shared_rows(state)?;
-    let tree = journal
-        .spaces()
-        .tree()
-        .map_err(CollectionStoreError::from)?;
-    let folders = BoundFolders::among(&tree, &journal.project_registry())
-        .map_err(CollectionStoreError::from)?;
+    let read = || BoundFolders::read(&journal.project_registry());
+    let (folders, tree) =
+        BoundFolders::with_spaces(&journal.spaces(), read).map_err(CollectionStoreError::from)?;
     let resolver = visibility::session_resolver(state);
     for meta in reviewed(&tree, &folders, &*resolver, cwd, rows) {
         let Some(collection) = Collection::from_scope(&meta.scope) else {

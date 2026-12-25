@@ -139,9 +139,8 @@ impl MemoryAdmin {
             .bindings()
             .map_err(|e| AdminError::Storage(e.to_string()))?;
         paths.extend(bindings.iter().map(|b| b.root.clone()));
-        let tree = journal
-            .spaces()
-            .tree()
+        let read = || BoundFolders::read(&registry);
+        let (folders, tree) = BoundFolders::with_spaces(&journal.spaces(), read)
             .map_err(|e| AdminError::Storage(e.to_string()))?;
         let resolver = Persisted {
             bindings: bindings
@@ -153,8 +152,7 @@ impl MemoryAdmin {
                 .map_err(|e| AdminError::Storage(e.to_string()))?
                 .into_iter()
                 .collect(),
-            folders: BoundFolders::among(&tree, &registry)
-                .map_err(|e| AdminError::Storage(e.to_string()))?,
+            folders,
             tree,
         };
         let row = journal

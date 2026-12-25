@@ -89,7 +89,7 @@ use self::resources::{
 use self::revocation::{Revocable, Revocation};
 use self::stdio::StdioTransport;
 use self::transport::McpTransport;
-use crate::permissions::{PermissionManager, PermissionSubject, canonical_json_sha256};
+use crate::permissions::{PermissionManager, PermissionSubject, canonical_json_sha256, readable};
 use crate::tools::profile_policy::{
     CEILING_DISABLED, MODE_DISABLED, PROFILE_DISABLED, PROFILE_LOADING, SPACE_BLOCKED,
 };
@@ -545,6 +545,10 @@ impl McpManagerInner {
 fn check_server(space: &SpaceContext, server: &str) -> Result<(), SpaceRefusal> {
     let view = space.current()?;
     Ok(view.limits().check(LimitPart::McpServer, server)?)
+}
+
+fn of_project(server: &McpServerInfo) -> bool {
+    server.review.config_source == McpConfigSource::Project
 }
 
 /// Why `space` keeps `server` from starting, if it does.
@@ -1132,7 +1136,32 @@ impl McpSession {
         self
     }
 
-    /// [`McpHandle::read_resource`] on a server the agent's space allows.
+    /// Whether the folder that the project's servers in `snapshot` come from was closed to the
+    /// agent's space while they ran.
+    fn project_closed(&self, snapshot: &McpSnapshot) -> bool {
+        snapshot
+            .infos
+            .iter()
+            .find(|info| of_project(info))
+            .is_some_and(|info| {
+                readable(&self.space, &info.config_path)(&info.config_path).is_err()
+            })
+    }
+
+    /// Answers for a project's server that still runs after its folder was closed to the
+    /// agent's space as for one that does not run.
+    fn check_open(&self, server: &str) -> Result<(), McpError> {
+        let snapshot = self.handle.snapshot.load();
+        let known = |info: &McpServerInfo| info.name == server && of_project(info);
+        if snapshot.infos.iter().any(known) && self.project_closed(&snapshot) {
+            return Err(McpError::ServerDied {
+                server: server.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`McpHandle::read_resource`] on a server the agent's space allows and sees.
     pub async fn read_resource(
         &self,
         server: &str,
@@ -1140,11 +1169,12 @@ impl McpSession {
         scope: &CallScope,
     ) -> Result<Vec<ResourceContents>, McpError> {
         self.space.check(LimitPart::McpServer, server)?;
+        self.check_open(server)?;
         self.handle.read_resource(server, uri, scope).await
     }
 
-    /// [`McpHandle::get_prompt`] on a server the agent's space allows. A pause is left to the
-    /// request the prompt is for.
+    /// [`McpHandle::get_prompt`] on a server the agent's space allows and sees. A pause is left
+    /// to the request the prompt is for.
     pub async fn get_prompt(
         &self,
         qualified_name: &str,
@@ -1153,6 +1183,7 @@ impl McpSession {
     ) -> Result<Vec<protocol::PromptMessage>, McpError> {
         if let Some((server, _)) = qualified_name.split_once(SEPARATOR) {
             check_server(&self.space, server).map_err(|refusal| self.space.refuse(refusal))?;
+            self.check_open(server)?;
         }
         self.handle
             .get_prompt(qualified_name, arguments, scope)
@@ -1160,14 +1191,17 @@ impl McpSession {
     }
 
     /// Every enabled server and the tools this agent may call on it, as code mode presents
-    /// them, in configuration order. What the agent's space blocks is left out.
+    /// them, in configuration order. What the agent's space blocks is left out, and so are a
+    /// project's servers that still run after its folder was closed to that space.
     pub fn servers(&self) -> Vec<ServerView> {
         let index = self.handle.index.load();
         let snapshot = self.handle.snapshot.load();
         let space = self.space.shown();
+        let closed = self.project_closed(&snapshot);
         snapshot
             .infos
             .iter()
+            .filter(|info| !(closed && of_project(info)))
             .filter(|info| space.limits().allows(LimitPart::McpServer, &info.name))
             .filter_map(|info| {
                 let state = match &info.status {
@@ -1494,13 +1528,17 @@ impl McpHandle {
     }
 }
 
+async fn read_config_for(cwd: &Path, space: &SpaceContext) -> (McpConfig, McpConfigErrors) {
+    let (cwd, space) = (cwd.to_owned(), space.clone());
+    smol::unblock(move || load_config(&cwd, &space)).await
+}
+
 /// Starts the servers `space` allows. Returns as soon as the config is read, so
 /// nothing with a screen waits on a slow `initialize`. Await `McpHandle::ready`
 /// before touching the tool index.
 pub async fn start(cwd: &Path, space: &SpaceContext) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
-    let cwd = cwd.to_owned();
-    let (config, config_errors) = smol::unblock(move || load_config(&cwd)).await;
+    let (config, config_errors) = read_config_for(cwd, space).await;
     (start_with_config(config, space), config_errors)
 }
 
@@ -1525,8 +1563,7 @@ pub async fn start_with_extra(
     extra: Vec<(String, RawTransport)>,
     space: &SpaceContext,
 ) -> (McpHandle, McpConfigErrors) {
-    let owned_cwd = cwd.to_owned();
-    let (mut config, config_errors) = smol::unblock(move || load_config(&owned_cwd)).await;
+    let (mut config, config_errors) = read_config_for(cwd, space).await;
     merge_runtime_servers(&mut config, extra);
     (
         start_manager(config, StateDir::resolve().ok(), space),
@@ -1539,8 +1576,7 @@ pub async fn pending_startup_trust(
     extra: Vec<(String, RawTransport)>,
     space: &SpaceContext,
 ) -> (Vec<String>, McpConfigErrors) {
-    let owned_cwd = cwd.to_owned();
-    let (mut config, config_errors) = smol::unblock(move || load_config(&owned_cwd)).await;
+    let (mut config, config_errors) = read_config_for(cwd, space).await;
     merge_runtime_servers(&mut config, extra);
     let inner = parse_entries(config, StateDir::resolve().ok()).within(space);
     let pending = inner
@@ -1989,9 +2025,10 @@ enum Reread {
 /// it took back goes even then. `None` when it started from no file.
 async fn reread(inner: &McpManagerInner) -> Option<Reread> {
     let root = inner.project_root.clone()?;
-    let global_dir = inner.global_dir.clone();
+    let (global_dir, space) = (inner.global_dir.clone(), inner.space.clone());
     let loaded =
-        smol::unblock(move || complete(load_config_from(&root, global_dir.as_deref()))).await;
+        smol::unblock(move || complete(load_config_from(&root, global_dir.as_deref(), &space)))
+            .await;
     Some(match loaded {
         Ok(config) => Reread::Whole(config),
         Err(errors) => {
@@ -3107,9 +3144,10 @@ mod tests {
     use caudra_config::limits::Refusal;
     use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
     use caudra_config::{PermissionsConfig, ToolKey};
+    use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
     use caudra_storage::state::project_scope;
     use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, authority_digest};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3126,6 +3164,7 @@ mod tests {
     use crate::mcp::inbound::Inbound;
     use crate::mcp::message::Notification;
     use crate::mcp::protocol::ServerInfo;
+    use crate::spaces::tests::Fixture;
 
     const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     const MISSING_PROGRAM: &str = "/nonexistent/definitely-not-here";
@@ -3727,6 +3766,32 @@ mod tests {
     }
 
     #[test]
+    fn a_projects_server_that_still_runs_is_left_out_once_its_folder_closes() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let mut server = fake_entry(RELOAD_SERVER, FakeTransport::new());
+        server.origin = fixture.cwd.join(".caudra").join(MCP_FILE);
+        server.review.config_source = McpConfigSource::Project;
+        let (_inner, mut session) =
+            setup(vec![server, fake_entry(OTHER_SERVER, FakeTransport::new())]);
+        session.space = fixture.context(fixture.other);
+        let share = |access| fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
+        let scope = CallScope::none();
+        let resource =
+            || smol::block_on(session.read_resource(RELOAD_SERVER, RESOURCE_URI, &scope));
+        let prompt = || smol::block_on(session.get_prompt(TOOL_NAME, &HashMap::new(), &scope));
+
+        share(Some(Access::Read));
+        assert_eq!(listed(&session), ["srv.tool", "other.tool"]);
+        assert!(matches!(resource(), Err(McpError::Unsupported { .. })));
+        assert!(matches!(prompt(), Err(McpError::UnknownPrompt { .. })));
+
+        share(None);
+        assert_eq!(listed(&session), ["other.tool"]);
+        assert!(matches!(resource(), Err(McpError::ServerDied { .. })));
+        assert!(matches!(prompt(), Err(McpError::ServerDied { .. })));
+    }
+
+    #[test]
     fn a_server_the_space_blocks_neither_starts_nor_asks_for_trust() {
         smol::block_on(async {
             let project = tempfile::tempdir().unwrap();
@@ -4284,8 +4349,14 @@ mod tests {
                 ),
             )
             .unwrap();
-            let load =
-                || config::complete(config::load_config_from(tmp.path(), Some(&global))).unwrap();
+            let load = || {
+                config::complete(config::load_config_from(
+                    tmp.path(),
+                    Some(&global),
+                    &SpaceContext::detached(),
+                ))
+                .unwrap()
+            };
             let mut inner = parse_entries(load(), None);
             let transport = initially_enabled.then(|| connect_fake(&mut inner, RELOAD_SERVER));
             // The toggle persists on a detached task; writing here instead
@@ -4329,7 +4400,8 @@ mod tests {
                 .unwrap();
             };
             write(true);
-            let loaded = config::load_config_from(tmp.path(), Some(&global));
+            let loaded =
+                config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
             let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
             inner.global_dir = Some(global.clone());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
@@ -4357,7 +4429,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let global = tmp.path().join("global");
             std::fs::create_dir(&global).unwrap();
-            let loaded = config::load_config_from(tmp.path(), Some(&global));
+            let loaded =
+                config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
             let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
             inner.global_dir = Some(global.clone());
             let handle = published(&inner);

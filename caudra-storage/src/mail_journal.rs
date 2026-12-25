@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
-use crate::agents::{ConversationBinding, conversation_row};
+use crate::agents::{ConversationBinding, conversation_row, revisions};
 use crate::chains::REPORT_RETENTION_MS;
 use crate::columns::{UnknownVariant, text_enum};
 use crate::id::{AgentId, IdParseError, SessionId, SpaceId};
@@ -520,9 +520,10 @@ impl MailJournal {
 
     /// Binds `agent` to `session` under its generation on this node, unless a
     /// newer generation, or another session under the same one, holds it, and
-    /// holds that conversation to its limits from now on. Binding the same
-    /// session under the same generation again changes nothing, so a retried
-    /// open answers as the first did.
+    /// holds that conversation to its limits from now on. If this node has the
+    /// agent's definition, those are the limits it sets now, as the wake can be
+    /// older. Binding the same session under the same generation again changes
+    /// nothing, so a retried open answers as the first did.
     pub fn bind_session(
         &mut self,
         agent: &WokenAgent<'_>,
@@ -554,7 +555,11 @@ impl MailJournal {
                 agent.name,
             ],
         )?;
-        limit_agent(&transaction, agent.id, agent.limits, agent.space, HUB_ACTOR)?;
+        let newest = revisions(&transaction, agent.id, 1)?.pop();
+        let limits = newest
+            .as_ref()
+            .map_or(agent.limits, |newest| &newest.definition.limits);
+        limit_agent(&transaction, agent.id, limits, agent.space, HUB_ACTOR)?;
         transaction.commit()?;
         Ok(SessionBind::Bound(ConversationBinding {
             agent: *agent.id,

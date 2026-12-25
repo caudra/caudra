@@ -58,7 +58,7 @@ caudra space share project design-system Acme --stop
 
 - A memory collection is shared for reading unless you add `--use`. Everything else is shared for use unless you add `--read`.
 - Sharing works for one space at a time. Spaces inside that space need a share of their own.
-- When you stop sharing, running agents lose access from their next call on.
+- When you stop sharing, running agents lose access from their next call on. The `AGENTS.md`, skills, slash commands and MCP servers of a project folder no longer reach them from their next turn on.
 - Sharing one agent of an inner space gives other agents a way to ask for work there. The shared agent keeps working under its own limits.
 
 ## Spaces inside spaces

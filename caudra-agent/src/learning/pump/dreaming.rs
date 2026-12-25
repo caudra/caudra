@@ -203,7 +203,7 @@ impl Shared {
         if let Some(decisions) = &decisions {
             self.still_true(decisions, &mut ground, since).await;
         }
-        let root = self.canonical_root.clone();
+        let root = self.open_root(&self.canonical_root).await;
         let (candidates, ground) = smol::unblock(move || {
             let anchors = Anchors::new(&root);
             let candidates = worklist::candidates(&Inputs {
@@ -363,7 +363,7 @@ impl Shared {
         if cited.is_empty() {
             return HashSet::new();
         }
-        let root = self.canonical_root.clone();
+        let root = self.open_root(&self.canonical_root).await;
         smol::unblock(move || {
             let paths: Vec<&str> = cited
                 .iter()
@@ -397,7 +397,7 @@ impl Shared {
         if bodies.is_empty() {
             return picked;
         }
-        let root = self.canonical_root.clone();
+        let root = self.open_root(&self.canonical_root).await;
         smol::unblock(move || {
             worklist::add_code_facts(&mut picked, &bodies, &root);
             picked

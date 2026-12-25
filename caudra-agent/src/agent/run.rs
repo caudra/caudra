@@ -1831,7 +1831,8 @@ impl<'h> Agent<'h> {
         if commits.is_empty() {
             return Vec::new();
         }
-        commit_preamble::build(commits, &self.permissions.project_cwd(), budget)
+        let root = self.permissions.project_cwd();
+        commit_preamble::build(commits, &root, &self.space, budget)
     }
 
     /// The mailbox drains here because a notice waiting in it is an arrival by
@@ -2881,6 +2882,7 @@ impl<'h> Agent<'h> {
                     session_plan: self.mode.has_session_plan(self.plan.as_ref()),
                     audience: self.audience,
                     space: &self.space,
+                    cwd: &cwd,
                 }),
                 self.mcp.as_ref(),
             )
@@ -4482,7 +4484,8 @@ impl<'h> Agent<'h> {
             module_shortlist(task, docs, &used)
         } else {
             let loaded = loaded_skills(self.history.transcript());
-            let inventory = skill::allowed(&self.registry, self.space.shown().limits())
+            let cwd = self.permissions.project_cwd();
+            let inventory = skill::allowed(&self.registry, &self.space, &cwd)
                 .into_iter()
                 .flat_map(suggestion_candidates)
                 .collect();

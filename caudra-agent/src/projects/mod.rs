@@ -297,12 +297,10 @@ pub fn adopt_checkout_state(state: &StateDir, cwd: &Path) -> Result<AdoptReport,
     let Some(linked) = checkout::discover(cwd).filter(Checkout::is_linked) else {
         return Ok(AdoptReport::default());
     };
-    let tree = open(state)?
-        .spaces()
-        .tree()
-        .map_err(ProjectRegistryError::from)?;
+    let database = open(state)?;
+    let read = || BoundFolders::read(&database.project_registry());
+    let (folders, tree) = BoundFolders::with_spaces(&database.spaces(), read)?;
     if tree.is_divided() {
-        let folders = bound_folders(state)?;
         let home = |local_id: &str, place: &Path| {
             keeper_home(&tree, folders.keeper(local_id, Some(place)))
         };
@@ -469,7 +467,7 @@ mod tests {
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_storage::board::NewCard;
     use caudra_storage::id::SessionId;
-    use caudra_storage::project_registry::{EvidenceKind, ProjectRecord};
+    use caudra_storage::project_registry::{EvidenceKind, NodeBinding, ProjectRecord};
     use caudra_storage::projects::project_document_dirs;
     use caudra_storage::secrets::{
         list_remembered_secrets, load_remembered_secret, save_remembered_secret,
@@ -485,6 +483,7 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::code::board::repository_key;
+    use crate::spaces::check_folder;
     use crate::spaces::tests::space;
 
     const ACTOR: &str = "test";
@@ -893,6 +892,112 @@ mod tests {
 
         assert_eq!(apart, Some(DecidedBy::Marker));
         assert_eq!(together, Some(DecidedBy::Operator));
+    }
+
+    /// Binds `folder` to a new project of `space`, as Caudra matches one.
+    fn matched(fixture: &Fixture, folder: &Path, space: SpaceId) -> ProjectId {
+        let project = fixture.create_project();
+        let database = open(&fixture.state).unwrap();
+        database.project_registry().place(project, space).unwrap();
+        bind(&fixture.state, folder, project, DecidedBy::Auto).unwrap();
+        project
+    }
+
+    #[test_case(BindingState::Bound, false ; "that_holds_no_other")]
+    #[test_case(BindingState::Bound, true ; "that_holds_one_of_that_space")]
+    #[test_case(BindingState::Stale, false ; "whose_files_say_otherwise")]
+    fn a_move_closes_a_matched_folder_to_the_space_around_it(state: BindingState, holds: bool) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(PLAIN).join(SOURCE);
+        let inside = folder.join(NESTED);
+        fs::create_dir_all(&inside).unwrap();
+        let owner = bind_around(&fixture, &folder);
+        let project = matched(&fixture, &folder, owner);
+        if holds {
+            matched(&fixture, &inside, owner);
+        }
+        let Binding {
+            local_id, decision, ..
+        } = fixture.binding(&folder);
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        let decision = Decision { state, ..decision };
+        registry.set_state(&local_id, &decision, START).unwrap();
+        let space = space(&fixture.state, NAME);
+
+        operator::move_to_space(&fixture.state, project, space, ACTOR).unwrap();
+
+        let decision = fixture.binding(&folder).decision;
+        assert_eq!(
+            (decision.state, decision.decided_by),
+            (state, Some(DecidedBy::Operator))
+        );
+        let open_to = |folder: &Path| {
+            [owner, space].map(|space| {
+                let space = SpaceContext::enter(&fixture.state, None, space).unwrap();
+                check_folder(&space, folder).is_ok()
+            })
+        };
+        assert_eq!(open_to(&folder), [false, true]);
+        assert_eq!(open_to(&inside), [holds, true]);
+    }
+
+    #[test_case(bind_apart ; "through_its_own_project")]
+    #[test_case(|fixture, folder| { refuse(fixture, folder); bind_around(fixture, folder) } ; "through_the_folder_around_it")]
+    fn a_folder_split_off_stays_in_the_space_that_had_it(own: fn(&Fixture, &Path) -> SpaceId) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
+        let had_it = own(&fixture, &folder);
+
+        let split = operator::split_folder(&fixture.state, &local_project_id(&folder)).unwrap();
+
+        assert_eq!(fixture.home_of(split.id), had_it);
+    }
+
+    #[test]
+    fn a_folder_split_off_on_a_linked_machine_stays_in_the_space_that_had_it() {
+        let fixture = Fixture::new();
+        let (project, space) = (fixture.create_project(), space(&fixture.state, NAME));
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        registry.place(project, space).unwrap();
+        let folder = NodeBinding {
+            node: MACHINE.to_owned(),
+            local_id: PLAIN.to_owned(),
+            decision: bound(project, DecidedBy::Auto),
+            display_path: PLAIN.to_owned(),
+            updated_ms: START,
+        };
+        registry.upsert_node_binding(&folder).unwrap();
+
+        let split = operator::project_for_node_folder(&fixture.state, MACHINE, PLAIN).unwrap();
+
+        assert_eq!(fixture.home_of(split.id), space);
+    }
+
+    /// A session of another space makes a project while the folders are read.
+    #[test]
+    fn the_spaces_know_every_project_a_folder_is_bound_to() {
+        let fixture = Fixture::new();
+        let folder = fixture.repository(FIRST);
+        let other = space(&fixture.state, NAME);
+        let database = open(&fixture.state).unwrap();
+        let read = || {
+            resolve_session(&fixture.state, &ProjectsConfig::default(), &folder, other);
+            BoundFolders::read(&database.project_registry())
+        };
+
+        let (folders, tree) = BoundFolders::with_spaces(&database.spaces(), read).unwrap();
+
+        let keeper = folders.keeper(&local_project_id(&folder), None);
+        assert_eq!(keeper_home(&tree, keeper), other);
+    }
+
+    #[test]
+    fn nobody_reads_the_folders_while_general_is_alone() {
+        let fixture = Fixture::new();
+        let database = open(&fixture.state).unwrap();
+        BoundFolders::with_spaces(&database.spaces(), || unreachable!()).unwrap();
     }
 
     #[test]

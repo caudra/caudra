@@ -22,6 +22,7 @@ pub use caudra_storage::learning::SKIPPED;
 use caudra_storage::learning::{
     FinishedRun, LEARN, LearningEdit, LearningProject, LearningRun, LearningStore, RunCap,
 };
+use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::projects::local_project_id;
 use caudra_storage::spaces::{Access, GENERAL};
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -45,6 +46,7 @@ use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::{MemoryError, MemoryStore, local_id_of_scope, now_ms};
 use crate::memory::visibility::{local_access, session_resolver};
+use crate::permissions::changeable;
 use crate::projects::bound_folders;
 use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
@@ -395,6 +397,21 @@ impl Shared {
         );
         smol::unblock(move || {
             space.check_running().is_ok() && owns_project(&state, &cwd, memory.as_deref(), &space)
+        })
+        .await
+    }
+
+    /// `root`, or the session's own folder while its agents may not change
+    /// `root`, as when the repository around that folder is another space's.
+    async fn open_root(&self, root: &Path) -> PathBuf {
+        let (space, cwd, root) = (
+            self.host.space.clone(),
+            self.deps.cwd.clone(),
+            root.to_path_buf(),
+        );
+        smol::unblock(move || match changeable(&space, &cwd)(&root) {
+            Ok(()) => root,
+            Err(_) => canonicalize_clean(&cwd),
         })
         .await
     }
@@ -811,7 +828,8 @@ impl Shared {
     /// say, which leaves skills out of the run.
     async fn skill_ground(&self) -> Option<SkillGround> {
         let store = self.store().await.ok()?;
-        let (project, root) = (self.project.label.clone(), self.root.clone());
+        let project = self.project.label.clone();
+        let root = self.open_root(&self.root).await;
         smol::unblock(move || SkillGround::read(&store, &project, &root))
             .await
             .inspect_err(|error| warn!(project = %self.project.label, %error, "skill drafts left out of this run"))
@@ -942,7 +960,7 @@ impl Shared {
     /// what was learned there.
     async fn files(&self) -> Vec<InstructionFile> {
         let targets: Vec<LearningTarget> = self.deps.targets.clone();
-        let root = self.root.clone();
+        let root = self.open_root(&self.root).await;
         let space = self.host.space.clone();
         let config_dir = self.deps.config_dir.clone();
         smol::unblock(move || {
@@ -1150,6 +1168,7 @@ fn signed(ms: u64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
@@ -1165,6 +1184,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::LOCAL_INSTRUCTION_FILE;
     use crate::agent::task_runner::ModelResolver;
     use crate::cancel::CancelMap;
     use crate::decisions::learning_salience::tests::enforced;
@@ -1327,7 +1347,11 @@ mod tests {
 
     /// The learner a session of `space` starts in the fixture's folder.
     fn learner(fixture: &Fixture, space: SpaceId) -> Shared {
-        let mut ctx = stub_ctx_in(&fixture.cwd, Vec::new());
+        learner_in(fixture, &fixture.cwd, space)
+    }
+
+    fn learner_in(fixture: &Fixture, cwd: &Path, space: SpaceId) -> Shared {
+        let mut ctx = stub_ctx_in(cwd, Vec::new());
         ctx.space = fixture.context(space);
         let model: ModelResolver = Arc::new({
             let (provider, model) = (Arc::clone(&ctx.provider), Arc::clone(&ctx.model));
@@ -1335,7 +1359,7 @@ mod tests {
         });
         Shared::new(LearnerDeps {
             state: fixture.state.clone(),
-            cwd: fixture.cwd.clone(),
+            cwd: cwd.to_path_buf(),
             config_dir: Some(fixture.cwd.clone()),
             host: TaskHostContext::from_tool_context(
                 &ctx,
@@ -1408,6 +1432,25 @@ mod tests {
         moved.unwrap();
 
         assert_eq!([GENERAL, fixture.home].map(written), [0, 0]);
+    }
+
+    #[test]
+    fn a_learner_writes_to_the_repository_around_its_folder_only_while_it_may() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let cwd = fixture.others_inside();
+        fs::create_dir(fixture.cwd.join(".git")).unwrap();
+        let mut learner = learner_in(&fixture, &cwd, fixture.other);
+        learner.deps.targets = vec![LearningTarget::Local];
+        let written = |access| {
+            fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
+            smol::block_on(learner.files()).remove(0).path
+        };
+        let [own, around] =
+            [&cwd, &fixture.cwd].map(|root| canonicalize_clean(root).join(LOCAL_INSTRUCTION_FILE));
+
+        assert_eq!(written(Some(Access::Use)), around);
+        assert_eq!(written(Some(Access::Read)), own);
+        assert_eq!(written(None), own);
     }
 
     /// Where a test run's project notes live.

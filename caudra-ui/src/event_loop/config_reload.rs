@@ -1012,8 +1012,12 @@ impl EventLoop<'_> {
         let sets = canonical_cwd(root)
             .map(|root| self.ctx.root_mcps.of(&root))
             .unwrap_or_default();
-        let config = match try_load_config(root) {
-            Ok(config) => config,
+        let configs = sets
+            .iter()
+            .map(|servers| try_load_config(root, &servers.space))
+            .collect::<Result<Vec<_>, _>>();
+        let configs = match configs {
+            Ok(configs) => configs,
             Err(errors) => {
                 warn!(%errors, root = %root.display(), "mcp config reload failed");
                 report
@@ -1026,12 +1030,12 @@ impl EventLoop<'_> {
             }
         };
         let (mut reloaded, mut started) = (false, false);
-        for servers in &sets {
+        for (servers, config) in sets.iter().zip(configs) {
             self.show_mcp_errors(servers, McpConfigErrors::new(root.to_path_buf()));
             if let Some(handle) = &servers.handle {
-                handle.reload(config.clone());
+                handle.reload(config);
                 reloaded = true;
-            } else if let Some(handle) = start_with_config(config.clone(), &servers.space) {
+            } else if let Some(handle) = start_with_config(config, &servers.space) {
                 self.adopt_servers(root, servers, handle);
                 started = true;
             }

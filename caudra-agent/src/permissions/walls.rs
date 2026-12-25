@@ -5,7 +5,7 @@
 //! else is open to every space. A shell runs as the user, so it passes these
 //! walls.
 
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -103,13 +103,46 @@ pub(crate) fn check_new_folder(
     cwd: &Path,
     folder: &Folder,
 ) -> Result<(), PermissionPolicyError> {
-    let check = || match Walls::around(space, cwd)? {
-        Some(walls) => [cwd, &folder.tree, &folder.state_root]
-            .into_iter()
-            .try_for_each(|place| walls.check_access(place, false)),
+    [cwd, &folder.tree, &folder.state_root]
+        .into_iter()
+        .try_for_each(changeable(space, cwd))
+}
+
+/// Tells which files and directories the agents of `space` that work in `cwd`
+/// may read, for what Caudra gives them from the folders around `cwd` without
+/// a tool call. Refuses them all while that cannot be told.
+pub(crate) fn readable(
+    space: &SpaceContext,
+    cwd: &Path,
+) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
+    open_to(space, cwd, true)
+}
+
+/// [`readable`] for what Caudra changes there itself.
+pub(crate) fn changeable(
+    space: &SpaceContext,
+    cwd: &Path,
+) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
+    open_to(space, cwd, false)
+}
+
+fn open_to(
+    space: &SpaceContext,
+    cwd: &Path,
+    reading: bool,
+) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
+    let walls = LazyCell::new(|| {
+        Walls::around(space, cwd).inspect_err(|error| {
+            tracing::warn!(%error, cwd = %cwd.display(), "could not tell what is open to a space");
+        })
+    });
+    let refusal = |error: &WallError| PermissionPolicyError(error.to_string());
+    move |path| match walls.as_ref().map_err(refusal)? {
+        Some(walls) => walls
+            .check_access(&resolved(path), reading)
+            .map_err(|error| refusal(&error)),
         None => Ok(()),
-    };
-    check().map_err(|error: WallError| PermissionPolicyError(error.to_string()))
+    }
 }
 
 /// The walls around one agent, as they stand now.
