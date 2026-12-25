@@ -56,8 +56,8 @@ enum WallError {
     )]
     HoldsClosed(PathBuf),
     #[error(
-        "{} holds a folder that is not open to the agents of this space, so they may not make it \
-         a repository or a project",
+        "{} is or holds a folder of another space, so the agents of this space may not change \
+         what makes it a repository or a project",
         .0.display()
     )]
     Claims(PathBuf),
@@ -203,7 +203,7 @@ impl Walls {
             return Err(WallError::HoldsClosed(path.to_path_buf()));
         }
         match claimed_by(path) {
-            Some(folder) if !reading && !self.closed_projects(folder, reading).is_empty() => {
+            Some(folder) if !reading && self.takes_over(folder) => {
                 Err(WallError::Claims(folder.to_path_buf()))
             }
             _ => Ok(()),
@@ -299,30 +299,39 @@ impl Walls {
             .filter(|shelf| shelf.starts_with(path))
             .flat_map(|shelf| fs::read_dir(shelf).into_iter().flatten().flatten())
             .map(|entry| entry.path());
+        let general = self.view.space() == GENERAL;
+        let projects = self
+            .folders
+            .iter()
+            .filter(|folder| !general && !lets(self.project_access(folder.project), reading))
+            .flat_map(BoundFolder::places);
         self.caudras
             .iter()
             .cloned()
             .chain(entries)
             .chain(ephemeral_roots_below(path))
-            .filter(|root| self.is_closed_below(path, root, reading))
-            .chain(self.closed_projects(path, reading))
-            .any(|root| root.exists())
+            .chain(projects)
+            .filter(|root| root != path && root.starts_with(path))
+            .any(|root| !lets(self.access(&root), reading) && root.exists())
     }
 
-    /// The project folders below `path` that are closed to the agent, also
-    /// those that are absent now.
-    fn closed_projects(&self, path: &Path, reading: bool) -> Vec<PathBuf> {
-        let general = self.view.space() == GENERAL;
+    /// Whether the agent would take a folder from another space by making
+    /// `folder` a repository or a project: that one or one in it, also while it
+    /// is absent.
+    fn takes_over(&self, folder: &Path) -> bool {
         self.folders
             .iter()
-            .filter(|folder| !general && !lets(self.project_access(folder.project), reading))
             .flat_map(BoundFolder::places)
-            .filter(|root| self.is_closed_below(path, root, reading))
-            .collect()
+            .filter(|root| root.starts_with(folder))
+            .chain([folder.to_path_buf()])
+            .any(|root| self.is_anothers(&root))
     }
 
-    fn is_closed_below(&self, path: &Path, root: &Path, reading: bool) -> bool {
-        root != path && root.starts_with(path) && !lets(self.access(root), reading)
+    /// Whether projects hold `path`, and all of them are of other spaces.
+    fn is_anothers(&self, path: &Path) -> bool {
+        let mut holders = holding(self.folders.around(path)).peekable();
+        holders.peek().is_some()
+            && holders.all(|folder| self.project_access(folder.project) != Some(Access::Home))
     }
 }
 
@@ -707,22 +716,27 @@ mod tests {
         ));
     }
 
-    #[test_case("ours/.git/config", false; "its_own_repository")]
-    #[test_case("work/.git", false; "a_link_to_a_repository")]
-    #[test_case("work/.git/HEAD", false; "a_repository")]
-    #[test_case("work/client/.GIT/config", false; "a_repository_in_other_letters")]
-    #[test_case("work/.caudra/project.toml", false; "a_marker")]
-    #[test_case("work/.caudra/caudra.toml", true; "a_configuration")]
-    #[test_case("work/.gitignore", true; "what_git_ignores")]
-    #[test_case("work/notes/.git/HEAD", true; "a_repository_beside_it")]
-    fn an_agent_claims_no_folder_above_one_that_is_closed(file: &str, open: bool) {
+    /// What `[Caudra, Client, General]` may write while Caudra may use what is
+    /// in `theirs`, and the plain folder of Client is absent.
+    #[test_case("ours/.git/config" => [false, false, false]; "a_repository_that_holds_a_folder_of_another")]
+    #[test_case("theirs/.git/config" => [false, true, false]; "a_repository_open_to_all")]
+    #[test_case("theirs/src/.git" => [false, true, false]; "a_link_to_a_repository_in_it")]
+    #[test_case("theirs/.caudra/project.toml" => [false, true, false]; "its_marker")]
+    #[test_case("theirs/.caudra/caudra.toml" => [true, true, true]; "its_configuration")]
+    #[test_case("work/.git" => [false, true, false]; "a_link_to_a_repository_above_one")]
+    #[test_case("work/.git/HEAD" => [false, true, false]; "a_repository_above_one")]
+    #[test_case("work/client/.GIT/config" => [false, true, false]; "a_repository_in_other_letters")]
+    #[test_case("work/.caudra/project.toml" => [false, true, false]; "a_marker_above_one")]
+    #[test_case("work/.gitignore" => [true, true, true]; "what_git_ignores")]
+    #[test_case("work/notes/.git/HEAD" => [true, true, true]; "a_repository_beside_one")]
+    fn only_the_space_of_a_folder_makes_it_a_repository_or_a_project(file: &str) -> [bool; 3] {
         let fixture = Fixture::new();
-        let file = fixture.base.join(file);
+        fixture.share_theirs(Some(Access::Use));
         fs::remove_dir_all(fixture.base.join("work/client/api")).unwrap();
-        let written = write(&fixture.walls(fixture.caudra), &file);
-        assert!(written.is_ok() == open && !matches!(written, Err(WallError::Closed(_))));
-        read(&fixture.walls(fixture.caudra), &file).unwrap();
-        write(&fixture.walls(GENERAL), &file).unwrap();
+        let file = fixture.base.join(file);
+        read(&fixture.walls(GENERAL), &file).unwrap();
+        [fixture.caudra, fixture.client, GENERAL]
+            .map(|space| write(&fixture.walls(space), &file).is_ok())
     }
 
     #[test]
