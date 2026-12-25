@@ -1373,7 +1373,7 @@ mod tests {
     use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
     use caudra_agent::headless::PickHold;
     use caudra_agent::prompt::PLAN_MODE_MARKER;
-    use caudra_agent::restart::NUDGE_OPEN;
+    use caudra_agent::restart::{NUDGE_OPEN, is_held_notice};
     use caudra_agent::session::hooks::{TOOL_DONE, TOOL_START, TURN_END, TURN_START};
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::ToolRegistry;
@@ -1394,6 +1394,7 @@ mod tests {
         OpenSession, RuntimeRetry, SESSIONS_DB_LOCK_FILE, SessionDatabase, StoredMode,
         StoredOpenRun,
     };
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger, UsageSlice};
     use flume::Sender;
     use serde_json::{Value, json};
@@ -1423,8 +1424,8 @@ mod tests {
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
     use crate::dispatch::{SESSION_CANCEL_FENCED, SESSION_SET_MODE};
     use crate::errors::{
-        BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
-        TRY_AGAIN_ERROR_CODE,
+        BEING_REMOVED, DATA_DETAILS, DATA_KIND, LIMIT_REFUSED_KIND, PROMPT_ACTIVE, SHUTTING_DOWN,
+        START_FAILED, STILL_STOPPING, TRY_AGAIN_ERROR_CODE,
     };
     use crate::lifecycle::{
         META_INTERRUPTED, META_INTERRUPTION_OPEN, META_LEAVE_INTERRUPTED, META_MODEL, StartStep,
@@ -5396,6 +5397,33 @@ mod tests {
             );
             assert_eq!(resumes_in(&sent), [1], "{AUTOMATIC_RESUME_LEFT}");
             assert!(ends_with_prompt(&sent[0]), "{AUTOMATIC_RESUME_LEFT}");
+            host.shutdown();
+        });
+    }
+
+    /// Only what the crash cut off is left: a turn a pause cuts off later goes on by itself.
+    #[test]
+    fn a_resume_that_leaves_the_notice_still_holds_a_paused_turn() {
+        const ACTOR: &str = "test";
+        isolated(|| {
+            let host = Host::start();
+            let (cwd, script, sid) = crashed(&host);
+            let mut client = host.connect();
+            resume_leaving(&mut client, &sid, &cwd, true);
+
+            script.reply(Reply::Hang);
+            let running = client.prompt(&sid, AFTER_THE_CRASH);
+            script.requested();
+            SessionDatabase::open_state(&StateDir::resolve().unwrap())
+                .unwrap()
+                .spaces()
+                .update(GENERAL, None, ACTOR, |space| space.paused = true)
+                .unwrap();
+            let ended = client.response(running);
+
+            let message = ended["error"]["message"].as_str().unwrap();
+            assert!(is_held_notice(message), "{ended:#?}");
+            assert_eq!(ended["error"]["data"][DATA_KIND], LIMIT_REFUSED_KIND);
             host.shutdown();
         });
     }

@@ -52,7 +52,7 @@ pub(crate) const KEYS_HEADER: &str = "caudra-changed-keys";
 pub(super) const KEYS_SEPARATOR: &str = ",";
 /// The revision of a global file that does not exist yet.
 const MISSING_REVISION: &str = "none";
-pub(super) const NO_CONFIG_DIRECTORY: &str =
+pub(crate) const NO_CONFIG_DIRECTORY: &str =
     "This node cannot resolve its configuration directory, so it has no global caudra.toml";
 pub(super) const NO_CONFIG_DIRECTORY_KIND: &str = "no_config_directory";
 const UNKNOWN_PROJECT: &str = "This node lists no project at that path";

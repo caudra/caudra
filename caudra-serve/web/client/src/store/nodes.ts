@@ -43,10 +43,10 @@ function listedNode(state: Pick<NodesState, "nodeListing">, node: NodeId): Linke
   return listedNodes(state).find((linked) => linked.id === node)
 }
 
-/** `node` as `presence` tells it: linked or not, managed or not, and revoked once told so. */
+/** `node` as `presence` tells it: linked or not, managed or not, how far it follows the spaces, and revoked once told so. */
 function heardNode(node: LinkedNode, presence: NodePresence | undefined): LinkedNode {
   if (presence === undefined) return node
-  const heard = { ...node, online: presence.online, instances: presence.instances, incompatible: presence.incompatible === true, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
+  const heard = { ...node, online: presence.online, instances: presence.instances, incompatible: presence.incompatible === true, spaces: presence.spaces, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
   if (presence.management === undefined) return heard
   return { ...heard, managed: presence.management === "managing", no_manage: presence.management === "opted_out" }
 }

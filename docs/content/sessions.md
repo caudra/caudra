@@ -105,7 +105,7 @@ In the TUI, the main chat's reminder shows as one row that names what resumed, f
 
 ### `[agent] resume_interrupted`
 
-`[agent] resume_interrupted` in `caudra.toml` sets what reopening a session does with interrupted work.
+`[agent] resume_interrupted` in `caudra.toml` sets what reopening a session does with interrupted work. The same setting decides whether a turn that a [paused space](/docs/spaces/#pause-a-space) or a [spent budget](/docs/spaces/limits/#set-a-budget) stopped goes on by itself.
 
 | Value | Behavior |
 | --- | --- |

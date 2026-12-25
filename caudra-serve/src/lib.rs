@@ -72,6 +72,7 @@ mod sessions;
 mod setup;
 #[cfg(test)]
 mod slow_link;
+mod spaces;
 pub mod stamp;
 mod take_over;
 mod terminal;
@@ -1008,7 +1009,7 @@ impl Server {
             pages: Default::default(),
             merges: Arc::default(),
             provider_accounts,
-            config_path,
+            config_path: config_path.clone(),
             managers: None,
             limits: None,
             model_tests: Arc::default(),
@@ -1095,6 +1096,7 @@ impl Server {
             apps,
             triggers,
             state_dir: state_dir.clone(),
+            config_path,
         });
         #[cfg(caudra_computers)]
         state.transfers.recover(&state, runtime.handle());
