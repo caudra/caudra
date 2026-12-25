@@ -147,9 +147,10 @@ export default function SessionStarter({
   }
   async function submit() {
     if (!ready || !target || starting.current) return
+    const asked = askedSpace(store.getState(), node, target.cwd)
     if (incognito) {
       const state = store.getState()
-      const id = state.incognito.start({ node, cwd: target.cwd, space: askedSpace(state, node, target.cwd) ?? undefined, model, effort: effort?.value, text, sends })
+      const id = state.incognito.start({ node, cwd: target.cwd, space: asked ?? undefined, model, effort: effort?.value, text, sends })
       const tab: CenterTab = { kind: "incognito", id }
       setText("")
       setIncognito(false)
@@ -192,7 +193,7 @@ export default function SessionStarter({
         if (effort && (effort.model !== current?.id || !current.efforts.includes(effort.value))) throw new Error("The model changed. Check the effort before starting.")
       }
       setPhase("Starting…")
-      const session = await startSession(store, destination, { placement, model, mode, effort: effort?.value, text, sends, proceed })
+      const session = await startSession(store, destination, { placement, model, mode, space: asked, effort: effort?.value, text, sends, proceed })
       if (session === null) return
       setText("")
       setEffort(undefined)

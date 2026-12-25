@@ -3,7 +3,8 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { chatTab, DEFAULT_LAYOUT, tabId } from "@/center/model"
+import type { StartMode } from "@/acp/wire"
+import { chatTab, DEFAULT_LAYOUT, tabId, type ChatPlacement } from "@/center/model"
 import { emptySession, reduce } from "@/chat/reducer"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
@@ -32,8 +33,10 @@ import { ATTENTION_LABELS } from "@/sessions/organization"
 import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "#web/projects/remove-project"
 import { appRouter, type AppRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
+import type { SpaceId } from "@/spaces/api"
 import { shellsLabel, subagentsLabel } from "#web/status/session-status"
 import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
+import { CLIENT, RELEASE } from "@/test/spaces"
 
 const PROJECTS_PATH = projectsPath()
 
@@ -160,7 +163,7 @@ function projectsStore(answer: Answer) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId): Promise<string | null> => null)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode, _space?: SpaceId | null): Promise<string | null> => null)
   const listSessions = mock(async (_cursor?: string) => NO_SESSIONS)
   store.setState({ listSessions, newSession })
   return {
@@ -309,7 +312,7 @@ test("picking a worktree lists the sessions in its directory, and its new chat o
   await settle()
 
   expect(store.getState().group).toEqual(APP_GROUP)
-  expect(newSession.mock.calls).toEqual([[MAIN, undefined, SELF_NODE]])
+  expect(newSession.mock.calls).toEqual([[MAIN, undefined, SELF_NODE, undefined, undefined, null]])
 })
 
 test.each([
@@ -432,7 +435,27 @@ test("a new worktree is created on its branch, picked, and opens a chat there", 
 
   expect(changes()).toEqual([{ path: projectWorktreesPath(APP.id), method: "POST", body: { branch: NEW_BRANCH } }])
   expect(store.getState().group).toEqual(worktreeGroup(created))
-  expect(newSession.mock.calls).toEqual([[CREATED, undefined, SELF_NODE]])
+  expect(newSession.mock.calls).toEqual([[CREATED, undefined, SELF_NODE, undefined, undefined, null]])
+})
+
+test("a new chat and a new worktree of a row ask for the space that was picked until then, as picking the row lets go of it", async () => {
+  const created = Promise.withResolvers<Response>()
+  const { store, container, newSession } = await shown([{ ...APP, spaces: [CLIENT, RELEASE] }], () => created.promise)
+  const pick = (space: SpaceId) => act(() => store.getState().pickSpace(space))
+
+  pick(RELEASE)
+  click(container, `[data-testid="project-new-chat"]`)
+  await settle()
+  expect(store.getState().space).toBeNull()
+
+  pick(RELEASE)
+  await choose(container, PROJECT_MENU, "new-worktree")
+  type(container, '[data-testid="new-worktree-form"]', NEW_BRANCH)
+  pick(CLIENT)
+  created.resolve(Response.json(worktree("signup", CREATED, NEW_BRANCH, false), { status: 201 }))
+  await settle()
+
+  expect(newSession.mock.calls.map(([cwd, , , , , space]) => [cwd, space])).toEqual([[MAIN, RELEASE], [CREATED, RELEASE]])
 })
 
 const WORKTREE_DIALOG = '[data-testid="remove-worktree-dialog"]'
@@ -804,7 +827,7 @@ test("a linked machine's projects list under its name, after the server's own", 
   click(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="project-new-chat"]`)
   await settle()
 
-  expect(newSession.mock.calls).toEqual([[REMOTE_ROOT, undefined, NODE]])
+  expect(newSession.mock.calls).toEqual([[REMOTE_ROOT, undefined, NODE, undefined, undefined, null]])
 })
 
 test("a machine that goes offline keeps what it listed, and changes none of it", async () => {
