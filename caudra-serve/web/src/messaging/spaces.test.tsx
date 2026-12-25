@@ -8,15 +8,17 @@ import type { SessionStatus } from "@/events/stream"
 import type { SpaceId, SpacesView } from "@/spaces/api"
 import type { AppStore } from "@/store"
 import type { Activity, AgentView, Participant, WorkGroup } from "@/store/messaging"
-import { CLIENT, spacesHub, TEST_SPACES } from "@/test/spaces"
+import { CLIENT, NEW_SPACE, RELEASE, spacesHub, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
 
 const TOPIC = "ci.failures"
 const JOBS = "jobs"
+const MESSAGE = "The build fails."
 const LAPTOP = "node_laptop"
 const SNAPSHOT_PATH = "/api/messaging"
 const AGENTS_PATH = "/api/agents"
 const GROUPS_PATH = "/api/messaging/groups"
 const MEMBERSHIP_PATH = "/api/messaging/membership"
+const PREVIEW_PATH = "/api/messaging/preview"
 const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
 const VIEWS = ["overview", "participants", "topics", "work", "activity"]
 
@@ -38,36 +40,44 @@ const post = (seq: number, on: string): Activity => ({
 })
 const status = (session: string, space: SpaceId): SessionStatus => ({ session, state: "idle", holder: "server", subagents: [], more: 0, space })
 
-/** `name` in General and, with `space`, the same name there too, as the hub lists them. */
-const named = (name: string, space?: SpaceId) => [name, ...(space ? [`${space}/${name}`] : [])]
+/** What the hub answers to a change, but for one of an agent. */
+const SAVED: Record<string, unknown> = {
+  [GROUPS_PATH]: group(JOBS),
+  [MEMBERSHIP_PATH]: { revision: "2", changed: true, saved: "saved" },
+  [PREVIEW_PATH]: { confirmation: "c1", recipients: [], groups: [], skipped: 0, paused: false },
+}
+
+/** `name` in General and in each of `spaces`, as the hub lists them. */
+const named = (name: string, spaces: SpaceId[]) => [name, ...spaces.map((space) => `${space}/${name}`)]
 
 afterEach(() => {
   unmount()
   localStorage.clear()
 })
 
-/** Opens `view` of a hub with a session, an agent, a topic and a group in General, and one of each in `space` too. */
-async function open(search: Record<string, string>, space?: SpaceId) {
+/** Opens `view` of a hub with a topic and a group in General and in each of `spaces`, and with a session and an agent in General and in the first of them. */
+async function open(search: Record<string, string>, ...spaces: SpaceId[]) {
   const sent: { path: string; body: unknown }[] = []
-  const topics = named(TOPIC, space)
+  const [space] = spaces
+  const topics = named(TOPIC, spaces)
   const answers: Record<string, unknown> = {
     [SNAPSHOT_PATH]: {
       participants: [live("s-writer", "Writer"), ...(space ? [live("s-builder", "Builder")] : [])],
-      topics: topics.map(topic), groups: named(JOBS, space).map(group), activity: { items: topics.map((name, index) => post(index + 1, name)), next: null },
+      topics: topics.map(topic), groups: named(JOBS, spaces).map(group), activity: { items: topics.map((name, index) => post(index + 1, name)), next: null },
       machines: [{ node: "node_hub", machine: "Hub", online: true, mail: true }, { node: LAPTOP, machine: "Laptop", online: true, mail: true }], unread: 0, paused: false, next: null,
     },
     [AGENTS_PATH]: [agent("agt_docs", "docs"), ...(space ? [agent("agt_qa", "qa", space)] : [])],
     "/api/messaging/status": { facts: { hub: {} } },
   }
-  const spaces = spacesHub()
+  const hub = spacesHub()
   const { store } = await mount({
-    ...spaces,
+    ...hub,
     fetch: async (path, init) => {
       if (init?.body) {
         sent.push({ path, body: JSON.parse(String(init.body)) })
-        return Response.json(path === GROUPS_PATH ? group(JOBS) : path === MEMBERSHIP_PATH ? { revision: "2", changed: true, saved: "saved" } : agent("agt_qa", "qa", space))
+        return Response.json(SAVED[path] ?? agent("agt_qa", "qa", space))
       }
-      return path in answers ? Response.json(answers[path]) : spaces.fetch(path, init)
+      return path in answers ? Response.json(answers[path]) : hub.fetch(path, init)
     },
   }, <MessagingPage />, { at: `/hub/messaging?${new URLSearchParams(search)}` })
   await act(async () => {
@@ -181,6 +191,24 @@ test("the form of a broadcast says that it stays in General while there are othe
 
   expect(await htmlWith(store, ONLY_GENERAL)).not.toContain(BROADCAST_SPACE)
   expect(await htmlWith(store, TEST_SPACES)).toContain(BROADCAST_SPACE)
+})
+
+test("a message goes to the topic whose name it shows, also where another space has the same name", async () => {
+  const { sent, store } = await open({ view: "topics" }, RELEASE, NEW_SPACE)
+  await act(async () => store.setState({ spaces: TWO_RELEASES }))
+  await click(testId("messaging-compose"))
+  const audience = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  await act(async () => {
+    audience.value = "topic"
+    audience.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+  expect([...document.querySelectorAll<HTMLOptionElement>("#compose-topics option")].map(({ value }) => value)).toEqual([TOPIC, `Caudra/Release · ${TOPIC}`, `Client/Release · ${TOPIC}`])
+
+  await type(document.querySelector('input[list="compose-topics"]'), `Client/Release · ${TOPIC}`)
+  await type(document.querySelector('[role="dialog"] textarea'), MESSAGE)
+  await click(button("Preview delivery"))
+
+  expect(sent).toEqual([{ path: PREVIEW_PATH, body: { kind: "topic", target: `${NEW_SPACE}/${TOPIC}`, text: MESSAGE, key: expect.any(String) } }])
 })
 
 test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {

@@ -4,7 +4,8 @@ import { groupHolds, groupProject, PLACE_SEPARATOR, placeLabel, projectGroup, wo
 import { worktreeForest, type WorktreeNode } from "@/projects/forest"
 import type { ListedSession } from "@/sessions/api"
 import { byWorkingOrder, needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
-import { pickedName, projectInPickedSpace } from "@/spaces/scope"
+import { pickedName } from "@/spaces/place"
+import { projectInPickedSpace } from "@/spaces/scope"
 import { projectsOf, remoteMachines, type AppState, type RecentFile } from "@/store"
 import { browsable } from "@/workbench/model"
 

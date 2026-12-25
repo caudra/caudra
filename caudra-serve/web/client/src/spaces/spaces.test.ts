@@ -8,10 +8,10 @@ import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
 import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, holdsComputer, inherited, isBySpace, limitToOpen, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
-import { activityPath, CANARY, CAUDRA, CLIENT, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
 const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
@@ -447,6 +447,12 @@ test.each([
   ["agent:x", "Caudra"],
 ])("the actor %s reads %p", (actor, name) => {
   expect(actorName(actor)).toBe(name)
+})
+
+test("a space goes by its name, and by its path where another space has the same name", () => {
+  const labels = (view: SpacesView) => [RELEASE, NEW_SPACE, CLIENT].map((id) => spaceLabel(view, id))
+  expect(labels(TEST_SPACES)).toEqual(["Release", undefined, "Client"])
+  expect(labels(TWO_RELEASES)).toEqual(["Caudra/Release", "Client/Release", "Client"])
 })
 
 test("a place is named after its space, unless that is General or not known", () => {

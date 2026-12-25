@@ -8,7 +8,7 @@ import { activity } from "@/sessions/organization"
 import { ALL_SPACES, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { divided, within } from "@/spaces/model"
 import { sessionSpace } from "@/spaces/scope"
-import { SPACES } from "@/spaces/text"
+import { spaceLabel, SPACES } from "@/spaces/text"
 import { useApp } from "@/store"
 
 function SpaceRow({ view, space }: { view: SpacesView; space: SpaceView }) {
@@ -19,7 +19,7 @@ function SpaceRow({ view, space }: { view: SpacesView; space: SpaceView }) {
   return (
     <SidebarMenuButton isActive={picked} aria-current={picked || undefined} onClick={() => pick(null, space.id)} title={space.path} className="gap-1.5 px-1.5 pointer-coarse:h-10" data-testid="switcher-space" data-space={space.id}>
       <LayersIcon />
-      <span className="truncate">{space.name}</span>
+      <span className="truncate">{spaceLabel(view, space.id)}</span>
       <ActivityMark activity={mark} />
     </SidebarMenuButton>
   )

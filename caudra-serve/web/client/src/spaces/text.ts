@@ -344,8 +344,14 @@ export function actorName(actor: string): string {
   return actor.startsWith(WEB_ACTOR) ? actor.slice(WEB_ACTOR.length) : (ACTORS[actor] ?? "Caudra")
 }
 
-/** `place` after the name of the space `space`, unless that is General or not known. */
+/** What the space `id` is called: its name, or its path where another space has the same name. */
+export function spaceLabel(view: SpacesView, id: SpaceId): string | undefined {
+  const space = spaceOf(view, id)
+  return space && (view.spaces.some((other) => other.id !== id && other.name === space.name) ? space.path : space.name)
+}
+
+/** `place` after the label of the space `space`, unless that is General or not known. */
 export function placeInSpace(view: SpacesView | null, space: SpaceId | null | undefined, place: string): string {
-  const name = view !== null && space && space !== GENERAL && spaceOf(view, space)?.name
-  return name ? `${name}${PLACE_SEPARATOR}${place}` : place
+  const label = view !== null && space && space !== GENERAL && spaceLabel(view, space)
+  return label ? `${label}${PLACE_SEPARATOR}${place}` : place
 }

@@ -28,7 +28,7 @@ import {
 import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { useOrganized } from "@/sessions/use-organized"
 import { inScope } from "#web/home/model"
-import { pickedName } from "@/spaces/scope"
+import { pickedName } from "@/spaces/place"
 import { useApp } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))

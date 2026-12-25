@@ -3,9 +3,9 @@ import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import type { Candidate } from "@/sessions/send-to"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
-import { divided, spaceOf } from "@/spaces/model"
+import { divided } from "@/spaces/model"
 import { sessionSpace } from "@/spaces/scope"
-import { placeInSpace } from "@/spaces/text"
+import { placeInSpace, spaceLabel } from "@/spaces/text"
 import { machineLabel, projectNode, projectsOf, type AppState } from "@/store"
 
 const ITS_SPACE = "its space"
@@ -28,10 +28,15 @@ export function candidatePlace(state: AppState, { id, cwd, node }: Candidate): {
 export function sharingSpace({ spaces, statuses, known }: Pick<AppState, "spaces" | "statuses" | "known">, id: string): string | null {
   const session = statuses[id] ?? known[id]
   if (spaces === null || !divided(spaces) || session?.space === null) return null
-  return (session && spaceOf(spaces, session.space ?? GENERAL)?.name) ?? ITS_SPACE
+  return (session && spaceLabel(spaces, session.space ?? GENERAL)) ?? ITS_SPACE
 }
 
-/** `text` with the space of each scoped name in it by its name, as {@link placeInSpace} puts it. */
+/** What the picked space is called, or null while none is picked or the spaces are not read yet. */
+export function pickedName({ space, spaces }: Pick<AppState, "space" | "spaces">): string | null {
+  return (space !== null && spaces !== null && spaceLabel(spaces, space)) || null
+}
+
+/** `text` with the space of each scoped name in it by its label, as {@link placeInSpace} puts it. */
 export function readNames(spaces: SpacesView | null, text: string): string {
   return text.replace(SPACE_BEFORE_NAME, (_, space: SpaceId) => placeInSpace(spaces, space, ""))
 }

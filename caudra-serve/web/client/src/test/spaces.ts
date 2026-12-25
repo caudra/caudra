@@ -37,6 +37,9 @@ export const TEST_SPACES: SpacesView = {
   ],
 }
 
+/** {@link TEST_SPACES} with a second Release, {@link NEW_SPACE}, in Client. */
+export const TWO_RELEASES: SpacesView = { ...TEST_SPACES, spaces: [...TEST_SPACES.spaces, testSpace(NEW_SPACE, "Release", { parent: CLIENT, path: "Client/Release", depth: 2 })] }
+
 /** `view` with `change` in the space `id`, at the next revision. */
 export const withSpace = (view: SpacesView, id: string, change: Partial<SpaceView>): SpacesView => ({
   ...view,

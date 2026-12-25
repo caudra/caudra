@@ -59,7 +59,8 @@ export async function press(element: HTMLElement | null, key: string) {
 
 export async function type(element: HTMLElement | null, text: string) {
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(element, text)
+    const { prototype } = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement
+    Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, text)
     element!.dispatchEvent(new Event("input", { bubbles: true }))
   })
   await flush()

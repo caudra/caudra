@@ -14,7 +14,7 @@ import { SELF_NODE } from "@/lib/node"
 import { projectGroup, type Project } from "@/projects/api"
 import { heldPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { GENERAL, type SpaceId } from "@/spaces/api"
-import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, NEW_SPACE, RELEASE, spacesHub, TWO_RELEASES } from "@/test/spaces"
 
 const APP: Project = { id: "app", root: "/work/app", name: "App", worktrees: null, sessions: [], spaces: [CAUDRA] }
 const SITE: Project = { id: "site", root: "/work/site", name: "Site", worktrees: null, sessions: [], spaces: [CLIENT] }
@@ -80,6 +80,16 @@ test("the switcher lists each space in the one around it", async () => {
     [CANARY, "Canary", RELEASE],
     [CLIENT, "ClientInput", undefined],
   ])
+})
+
+test("the switcher and its button tell two spaces of one name apart", async () => {
+  const { store } = await open()
+  await act(async () => store.setState({ spaces: TWO_RELEASES }))
+  await pick(NEW_SPACE)
+  expect(testId("scope-label")?.textContent).toBe("Client/Release")
+
+  await click(testId("scope-switcher"))
+  expect([RELEASE, NEW_SPACE].map((space) => spaceRow(space).textContent)).toEqual(["Caudra/Release", "Client/Release"])
 })
 
 test("a picked space names itself in the switcher and asks for its sessions, until a project or every project is picked", async () => {
