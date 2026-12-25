@@ -860,10 +860,17 @@ fn an_agent_on_a_linked_machine_moves_with_its_project(running: bool) {
         .share(SpaceItem::Agent, &agent, GENERAL, access, TESTER)
         .unwrap();
     let shared = format!("{ALIAS}#{agent}");
+    let renamed = || {
+        eventually(NEVER_FOLLOWED, || {
+            listing(&watcher, conversation).is_some_and(|peer| peer.handle == Some(shared.clone()))
+        });
+    };
+    // Before any mail, which has the machine tell its roster anyway.
+    if running {
+        renamed();
+    }
     assert_eq!(reached_by(&shared), conversation);
-    eventually(NEVER_FOLLOWED, || {
-        listing(&watcher, conversation).is_some_and(|peer| peer.handle == Some(shared.clone()))
-    });
+    renamed();
     let (last, _) = host.opens().pop().unwrap();
     assert!(running || last["space"] == json!(space), "{last}");
 }
