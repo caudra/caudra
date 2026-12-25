@@ -478,10 +478,11 @@ mod tests {
     use caudra_storage::spaces::{GENERAL, HubTree, ItemKind, SpaceError, scoped};
     use caudra_storage::state::hold_alone;
     use caudra_storage::usage_ledger::LedgerPurpose;
+    use event_listener::Listener;
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::sync::{HubProjects, NodeProjects, ProjectsFrame, SpacesReport};
+    use super::sync::{HubProjects, NodeProjects, ProjectsFrame, SpacesReport, changed};
     use super::*;
     use crate::StoredSession;
     use crate::code::board::repository_key;
@@ -1085,6 +1086,26 @@ mod tests {
             (decision.state, decision.candidates),
             (BindingState::Suggested, vec![project])
         );
+    }
+
+    #[test]
+    fn only_a_new_decision_about_a_folder_is_told() {
+        let fixture = Fixture::new();
+        let first = fixture.repository(FIRST);
+        let second = fixture.clone_of(&first, SECOND);
+        fixture.resolver(true).project_at(&first, GENERAL, START);
+        let mut now = START;
+
+        let told = [false, false, true, true].map(|auto_bind| {
+            let changed = changed();
+            now += RECHECK_AFTER_MS;
+            fixture
+                .resolver(auto_bind)
+                .project_at(&second, GENERAL, now);
+            changed.discard()
+        });
+
+        assert_eq!(told, [true, false, true, false]);
     }
 
     #[test]

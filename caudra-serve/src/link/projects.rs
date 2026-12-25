@@ -3,9 +3,10 @@
 //! while the hub offers the `projects` feature, and closes it once another
 //! hub manages it or none does. The hub takes one per remote node it
 //! manages: a process sharing the hub's state shares its registry. Both
-//! sides look again every [`RESCAN`], the hub at once on a change this
-//! process makes to its registry, and an operator's decision about a
-//! node's folder goes out on the node's channel as it is made.
+//! sides look again every [`RESCAN`], and at once on a change their process
+//! makes to its registry, as a session in a new folder does. An operator's
+//! decision about a node's folder goes out on the node's channel as it is
+//! made.
 //!
 //! Where both offer the `spaces` feature, the channel also carries the
 //! hub's spaces to the node. They are read after every frame that names a
@@ -46,7 +47,7 @@ use super::{LinkHub, NodeKind, blocking};
 use crate::manage::library::mirror::MirrorLock;
 
 /// How often each side looks for changes made outside this process, such
-/// as a folder a session bound.
+/// as a folder that a session in the terminal bound.
 const RESCAN: Duration = Duration::from_secs(30);
 /// How long a node waits before it opens a channel again after one ended
 /// or the hub refused it, doubling up to [`REOPEN_MAX`] until one lasted
@@ -664,6 +665,7 @@ impl NodeChannel {
             return Err(ProjectsSyncError::Protocol(NO_WELCOME));
         };
         same_version(v)?;
+        let mut changed = sync::changed();
         self.wake(writer).await?;
         let mut rescans = rescans();
         loop {
@@ -672,6 +674,10 @@ impl NodeChannel {
                     Some(frame) => self.receive(frame?, writer).await?,
                     None => return Ok(()),
                 },
+                () = &mut changed => {
+                    changed = sync::changed();
+                    self.wake(writer).await?;
+                }
                 _ = rescans.tick() => self.wake(writer).await?,
             }
         }
@@ -792,7 +798,9 @@ impl NodeChannel {
                     .await?;
                 if let Some(settled) = settled {
                     self.in_flight.remove(&settled);
-                    sync::tell_changed();
+                    if self.in_flight.is_empty() {
+                        sync::tell_changed();
+                    }
                 }
                 self.report(writer).await
             }

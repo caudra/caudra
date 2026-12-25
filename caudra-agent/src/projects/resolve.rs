@@ -22,6 +22,7 @@ use caudra_storage::{StateDir, checkout};
 use tracing::{info, warn};
 
 use super::matching::{Verdict, decide as judge, evidence, roots_agree};
+use super::sync::tell_changed;
 use super::{
     ADOPTED_REVISION, BoundFolders, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS,
     TOUCH_AFTER_MS, bound, marker, open, project_kind,
@@ -307,7 +308,7 @@ fn contradicted(
 /// sessions meeting a new folder at once create one project between them. It
 /// belongs to the owner the folder has so far, else to the `space` of the
 /// first. Only the user hands a folder to another space than its owner's, so a
-/// project of one is only suggested.
+/// project of one is only suggested. A hub hears of each new decision at once.
 fn decide(
     database: &SessionDatabase,
     state: &StateDir,
@@ -318,7 +319,7 @@ fn decide(
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
     let fingerprint = fingerprint(&folder.tree);
     let marked = marker::read(&folder.tree);
-    database.project_registry().atomically(|registry| {
+    let (found, decided) = database.project_registry().atomically(|registry| {
         let current = registry.binding(&folder.local_id)?;
         if let Some(state) = current.as_ref().map(|binding| binding.decision.state)
             && matches!(
@@ -326,7 +327,7 @@ fn decide(
                 BindingState::Bound | BindingState::Stale | BindingState::Refused
             )
         {
-            return current_match(registry, folder, current);
+            return Ok((current_match(registry, folder, current)?, false));
         }
         let owner = owner(database, state, folder)?;
         let home = owner.unwrap_or(space);
@@ -362,9 +363,15 @@ fn decide(
             "decided the folder's project"
         );
         let decided_by = decision.decided_by;
+        let decided = current.is_none_or(|known| known.decision != decision);
         registry.upsert_binding(&folder.binding(decision, &fingerprint, now)?)?;
-        Ok(project.map(|project| folder.matched(project, decided_by)))
-    })
+        let found = project.map(|project| folder.matched(project, decided_by));
+        Ok::<_, ProjectsError>((found, decided))
+    })?;
+    if decided {
+        tell_changed();
+    }
+    Ok(found)
 }
 
 /// The space `folder` belongs to before it has a project: that of a folder

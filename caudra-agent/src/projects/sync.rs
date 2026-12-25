@@ -73,17 +73,17 @@ const TOO_MANY: &str = "a projects frame names more than the other side takes";
 const OTHER_VERSION: &str = "the other side speaks another version of project sync";
 const OUT_OF_TURN: &str = "a projects frame came out of turn";
 
-/// Moves each time this process changes the hub's registry for its nodes.
+/// Moves each time this process changes what its `projects` channels carry.
 static CHANGED: Event = Event::new();
 
-/// Resolves once this process next changes the hub's registry, as an
-/// operator's merge, rename or delete does.
+/// Resolves once this process next changes the registry or the spaces, as an
+/// operator's merge or a session in a new folder does.
 pub fn changed() -> EventListener {
     CHANGED.listen()
 }
 
-/// Wakes every `projects` channel of this process to send its node what
-/// changed in the hub's registry.
+/// Wakes every `projects` channel of this process to tell the other side what
+/// changed.
 pub fn tell_changed() {
     CHANGED.notify(usize::MAX);
 }

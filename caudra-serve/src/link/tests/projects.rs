@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use caudra_agent::projects;
+use caudra_agent::projects::{self, operator};
+use caudra_config::ProjectsConfig;
 use caudra_link::Management;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
@@ -11,6 +12,7 @@ use caudra_storage::project_registry::{
     ProjectKind,
 };
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateClass, StateDir};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -179,6 +181,23 @@ fn a_managed_nodes_project_merges_into_the_hubs_and_takes_its_operators_binding(
     eventually(NEVER_UNBOUND, || {
         reported(&links, &linked.id)
             == Some((BindingState::Refused, None, Some(DecidedBy::Operator)))
+    });
+}
+
+/// The node's next look for itself comes only after this test gave up.
+#[test]
+fn a_hub_hears_at_once_of_the_folder_a_session_starts_in() {
+    let (linked, node_state, _) = node_with_folder(DecidedBy::Auto);
+    let links = hub_of(&linked.rig);
+    let root = TempDir::new().unwrap();
+
+    let config = ProjectsConfig::default();
+    projects::resolve_session(&node_state, &config, root.path(), GENERAL);
+
+    let binding = projects::status(&node_state, root.path()).unwrap();
+    let local_id = binding.unwrap().local_id;
+    eventually(NEVER_REPORTED, || {
+        operator::node_folder(&links.store, &linked.id, &local_id).is_ok()
     });
 }
 
