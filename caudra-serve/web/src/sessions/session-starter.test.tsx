@@ -11,7 +11,9 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import SessionStarter, { CHOOSE_PLACE } from "#web/sessions/session-starter"
 import { DEFAULT_MODE_NOTE, START_MODE_FEATURE, type FreshWorktree } from "@/sessions/start"
+import type { SpaceId } from "@/spaces/api"
 import { createAppStore, StoreContext } from "@/store"
+import { CAUDRA, CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 
 const STARTED = "s-started"
 const PROMPT = "Fix the failing build"
@@ -38,7 +40,7 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup, offersIncognito 
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode): Promise<string | null> => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode): Promise<string | null | undefined> => {
     store.setState({ activeSessionId: STARTED })
     return STARTED
   })
@@ -274,6 +276,32 @@ test("a starter that does not send leaves what was written in the chat's compose
 
   expect(submitDraft).not.toHaveBeenCalled()
   expect(setDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }]])
+})
+
+test("a chat the person gives up leaves what was written in the starter, without an error", async () => {
+  const { container, newSession, submitDraft, complete } = mountStarter({ cwd: APP.root })
+  newSession.mockResolvedValueOnce(undefined)
+  write(container, PROMPT)
+
+  await start(container)
+
+  expect(container.querySelector<HTMLTextAreaElement>('[data-testid="starter-prompt"]')!.value).toBe(PROMPT)
+  expect(container.querySelector<HTMLButtonElement>('[data-testid="new-session"]')!.disabled).toBe(false)
+  expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0)
+  expect([submitDraft.mock.calls, complete.mock.calls]).toEqual([[], []])
+})
+
+test("the chip names the space the chat asks for, else the home of its project, as for an incognito chat", async () => {
+  const { store, container } = mountStarter({ projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }], offersIncognito: true })
+  await act(async () => store.setState({ spaces: TEST_SPACES }))
+  const named = (space: SpaceId) => {
+    act(() => store.setState({ space }))
+    return chip(container).textContent
+  }
+
+  expect([RELEASE, CAUDRA].map(named)).toEqual(["Release · app", "Client · app"])
+  act(() => container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!.click())
+  expect(named(RELEASE)).toBe("Client · app")
 })
 
 test("with no place known it asks for one, and cannot start until one is picked", () => {

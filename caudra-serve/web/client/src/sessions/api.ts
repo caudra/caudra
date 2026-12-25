@@ -9,6 +9,7 @@ import {
   type SessionPlacement,
   type SessionChange,
 } from "@/sessions/meta"
+import type { SpaceId } from "@/spaces/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 
@@ -26,6 +27,8 @@ export interface ListedSession extends Partial<SessionArrangement> {
   lastReply?: string | null
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
+  /** The space it works in, as its status tells it. Absent also where the list names no spaces. */
+  space?: SpaceId | null
 }
 
 export function listedSession(info: SessionInfo): ListedSession {
@@ -45,6 +48,7 @@ export function listedSession(info: SessionInfo): ListedSession {
     lastPrompt: typeof fields.lastPrompt === "string" ? fields.lastPrompt : null,
     ...(typeof fields.lastReply === "string" ? { lastReply: fields.lastReply } : {}),
     ...(typeof fields.model === "string" ? { model: fields.model } : {}),
+    ...(typeof fields.space === "string" || fields.space === null ? { space: fields.space } : {}),
     ...(info.updatedAt ? { updatedAt: info.updatedAt } : {}),
     ...(typeof fields.pinned === "boolean"
       ? {

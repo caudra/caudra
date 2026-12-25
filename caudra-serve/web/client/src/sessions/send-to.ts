@@ -333,13 +333,6 @@ export function foundCandidates(matches: readonly SessionMatch[], archived: bool
     }))
 }
 
-/** The project and machine a candidate shows under its title. The machine is null on a server
- * that links none. */
-export function candidatePlace(state: AppState, candidate: Candidate): { project: string; machine: string | null } {
-  const node = projectNode(state, candidate.node)
-  return { project: placeLabel(candidate.cwd, projectsOf(state, node) ?? []), machine: machineLabel(state, node) }
-}
-
 /** Where a new session for `source` starts, or null for a source with no project, whose user picks one. */
 export function sourcePlace(state: AppState, source: Source): SessionPlace | null {
   switch (source.kind) {

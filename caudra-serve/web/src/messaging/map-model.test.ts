@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test"
 
+import type { SpacesView } from "@/spaces/api"
 import { OWNER, type AgentView, type Participant, type Snapshot, type Topic, type Trace } from "@/store/messaging"
+import { CLIENT, TEST_SPACES } from "@/test/spaces"
 import {
-  BROADCAST, DEFAULT_CAPS, focusOf, groupId, machineId, memberId, moreId, patternId, raised, routingGraph, topicId, traceGraph, type Layer,
+  BROADCAST, DEFAULT_CAPS, focusOf, groupId, machineId, memberId, moreId, patternId, raised, readGraph, routingGraph, topicId, traceGraph, type Layer,
   type MapGraph, type RoutingView,
 } from "./map-model"
-import { DELIVERY_LABELS, ELIGIBLE, MEMBER_STATES, more, NO_RECIPIENTS, outsideScope, skipped, WORK_LABELS, YOU } from "./map-words"
+import { BROADCASTS_BY_SPACE, DELIVERY_LABELS, ELIGIBLE, MEMBER_STATES, more, NO_RECIPIENTS, outsideScope, skipped, WORK_LABELS, YOU } from "./map-words"
 
 const HUB = "node-hub"
 const LAPTOP = "node-laptop"
@@ -235,4 +237,28 @@ test("receipts past the cap hide behind a count", () => {
 
   expect(graph.nodes.filter(node => node.kind === "recipient")).toHaveLength(DEFAULT_CAPS.recipients)
   expect(graph.nodes.find(node => node.id === moreId("recipients"))?.label).toBe(more(2, "recipients"))
+})
+
+test.each<[string, MapGraph]>([
+  ["the routing", routingGraph(snapshot(), view())],
+  ["a trace", traceGraph(trace({}, { kind: "broadcast", topic: null }), {})],
+])("%s keeps a broadcast within one space once there are several", (_, graph) => {
+  const onlyGeneral: SpacesView = { ...TEST_SPACES, spaces: TEST_SPACES.spaces.slice(0, 2) }
+
+  expect(ids(graph)).toContain(BROADCAST)
+  expect(readGraph(graph, TEST_SPACES).nodes).toEqual(graph.nodes.map(node => (node.id === BROADCAST ? { ...node, details: [BROADCASTS_BY_SPACE] } : node)))
+  expect(readGraph(graph, onlyGeneral).nodes).toEqual(graph.nodes)
+})
+
+test("the map reads what is of another space after the name of that space", () => {
+  const there = (name: string) => `${CLIENT}/${name}`
+  const data = snapshot({
+    participants: [participant(BUILD, HUB, "Hub", { space: CLIENT, topics: [there(EVERY_CI)], groups: [there(JOBS)] })],
+    topics: [topic(there(FAILURES))], agents: [], groups: [{ ...snapshot().groups[0], name: there(JOBS) }],
+  })
+  const { nodes, edges } = readGraph(routingGraph(data, view({ focus: memberId(BUILD), hidden: new Set<Layer>(["patterns"]) })), TEST_SPACES)
+  const shown = [...nodes, ...edges].flatMap(({ label, details }) => [label, ...details])
+
+  expect(shown).toEqual(expect.arrayContaining([`Client · ${FAILURES}`, `Client · ${JOBS}`, `via Client · ${EVERY_CI}`, "On Client · Hub."]))
+  expect(shown.join()).not.toContain(CLIENT)
 })

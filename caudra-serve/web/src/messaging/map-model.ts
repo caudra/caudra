@@ -1,10 +1,13 @@
 import { stateTone, type PillTone } from "@/lib/state-tone"
+import type { SpacesView } from "@/spaces/api"
+import { divided } from "@/spaces/model"
+import { readNames } from "@/spaces/place"
 import { OWNER, type Activity, type Snapshot, type Topic, type Trace, type WorkGroup } from "@/store/messaging"
-import { matches, recipients, type Memberships, type Recipient, type Selection } from "./memberships"
+import { matches, patternOf, placeOf, recipients, type Memberships, type Recipient, type Selection } from "./memberships"
 import type { MessagingSearch } from "./model"
 import {
-  counted, DELIVERY_LABELS, ELIGIBLE, KIND_NAMES, LAYER_NAMES, MEMBER_STATES, more, NO_RECIPIENTS, NO_RECIPIENTS_DETAIL, outsideScope, RECORDED,
-  skipped, UNREPORTED, WORK_LABELS, YOU,
+  BROADCASTS_BY_SPACE, counted, DELIVERY_LABELS, ELIGIBLE, KIND_NAMES, LAYER_NAMES, MEMBER_STATES, more, NO_RECIPIENTS, NO_RECIPIENTS_DETAIL,
+  outsideScope, RECORDED, skipped, UNREPORTED, WORK_LABELS, YOU,
 } from "./map-words"
 
 export type NodeKind = keyof typeof KIND_NAMES
@@ -134,6 +137,16 @@ function groupNode(group: WorkGroup | undefined, name: string): MapNode {
 
 type Source = { source: string; topic?: string; via?: string }
 
+/** `graph` with its topics, groups and places after the names of their spaces, and its broadcasts within one space. */
+export function readGraph({ nodes, edges }: MapGraph, spaces: SpacesView | null): MapGraph {
+  const read = (text: string) => readNames(spaces, text)
+  const bySpace = spaces !== null && divided(spaces)
+  return {
+    nodes: nodes.map(node => ({ ...node, label: read(node.label), details: bySpace && node.kind === "broadcast" ? [BROADCASTS_BY_SPACE] : node.details.map(read) })),
+    edges: edges.map(edge => ({ ...edge, label: read(edge.label), details: edge.details.map(read) })),
+  }
+}
+
 /** The current routing as subscription rules: topics into wildcards, both into sessions and groups, groups into their
  * members, broadcasts into those who take them. Every link is eligibility, never a delivery. */
 export function routingGraph(data: Snapshot, view: RoutingView): MapGraph {
@@ -153,7 +166,7 @@ export function routingGraph(data: Snapshot, view: RoutingView): MapGraph {
   }
   const subscriptions = (target: Recipient): Memberships => target.live ?? target.agent?.revision?.definition ?? {}
 
-  const expressions = [...members.flatMap(target => subscriptions(target).topics ?? []), ...(shows("groups") ? data.groups.flatMap(group => group.patterns) : [])]
+  const expressions = [...members.flatMap(target => subscriptions(target).topics ?? []), ...(shows("groups") ? data.groups.flatMap(group => group.patterns.map(pattern => patternOf(group, pattern))) : [])]
   const topics = new Map(data.topics.map(topic => [topic.name, topic]))
   for (const name of expressions) if (!wildcard(name) && !topics.has(name)) topics.set(name, { name, description: "", archived: false, revision: 0, count: 0, latest_ms: null })
   for (const topic of topics.values()) add(topicNode(topic))
@@ -177,7 +190,7 @@ export function routingGraph(data: Snapshot, view: RoutingView): MapGraph {
   if (shows("groups")) {
     for (const group of data.groups) {
       add(groupNode(group, group.name))
-      for (const pattern of group.patterns) {
+      for (const pattern of group.patterns.map(name => patternOf(group, name))) {
         for (const route of sources(pattern)) {
           const what = route.topic ?? pattern
           link(route.source, groupId(group.name), route.via ? `work via ${route.via}` : "work", group.paused ? "warn" : "default", [`Each post on ${what} queues one work item in ${group.name}${route.via ? `, through ${route.via}` : ""}.`, ELIGIBLE])
@@ -215,7 +228,7 @@ export function routingGraph(data: Snapshot, view: RoutingView): MapGraph {
     add({
       id, kind: "member", label: target.name, status: MEMBER_STATES[state], tone: STATE_TONES[state], parent: machineId(target.node), ref: target.id, recipient: target,
       details: [
-        `On ${target.machine}.`,
+        `On ${placeOf(target)}.`,
         target.live?.handle ? `Messaging name @${target.live.handle}.` : target.agent?.alias ? `Agent @${target.agent.alias.alias}.` : "",
         target.live ? `Inbound policy: ${target.live.inbound}.` : "",
         note ?? "",

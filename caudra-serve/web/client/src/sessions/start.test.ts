@@ -42,7 +42,7 @@ function storeAnswering(outcome: Partial<AppState>) {
     setTimeout: () => () => undefined,
     page: { protocol: "https:", host: "caudra.test", assign: () => undefined },
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode) => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode): Promise<string | null | undefined> => {
     store.setState(outcome)
     return outcome.activeSessionId ?? null
   })
@@ -190,6 +190,14 @@ test.each<[string, Partial<AppState>, string]>([
   const { store, submitDraft } = storeAnswering(outcome)
 
   await expect(startSession(store, { node: SELF_NODE, cwd: CWD }, { text: PROMPT })).rejects.toThrow(message)
+  expect(submitDraft).not.toHaveBeenCalled()
+})
+
+test("a start the person gave up answers no session, and is no failure", async () => {
+  const { store, newSession, submitDraft } = storeAnswering({ chatError: REFUSED })
+  newSession.mockResolvedValue(undefined)
+
+  expect(await startSession(store, PLACE, { text: PROMPT })).toBeNull()
   expect(submitDraft).not.toHaveBeenCalled()
 })
 

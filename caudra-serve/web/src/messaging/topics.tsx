@@ -1,21 +1,23 @@
 import { useState, type SubmitEvent } from "react"
 import { ArchiveIcon, HashIcon, MailIcon, NetworkIcon, RadioIcon } from "lucide-react"
 
+import { splitName } from "@/spaces/names"
 import type { Snapshot, Topic } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { Textarea } from "#web/components/ui/textarea"
-import { matchingGroups, matches, MembershipEditor, recipients, SELECT, validTopic, type Selection } from "./memberships"
-import { useMailRequest, type MessagingProps } from "./model"
+import { matchingGroups, matches, matchingPatterns, MembershipEditor, placeOf, recipients, SELECT, validTopic, type Selection } from "./memberships"
+import { useMailRequest, useReadNames, type MessagingProps } from "./model"
 import { Directory, Recent, ROW, stateOf } from "./participants"
 
 function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
 }
 
+/** What each participant of the topic's own space takes of `topic`. */
 function subscriptions(data: Snapshot, topic: string) {
-  return recipients(data).map(target => {
+  return recipients(data).filter(target => target.space === splitName(topic).space).map(target => {
     const active = target.live?.topics.filter(p => matches(p, topic)) ?? []
     const saved = target.agent?.revision?.definition.topics?.filter(p => matches(p, topic)) ?? []
     return { target, active, saved, patterns: [...new Set([...active, ...saved])] }
@@ -23,15 +25,16 @@ function subscriptions(data: Snapshot, topic: string) {
 }
 
 function ArchivePreview({ topic, data, go }: MessagingProps & { topic: Topic }) {
+  const read = useReadNames()
   const subscribers = subscriptions(data, topic.name).filter(s => s.patterns.length)
   const groups = matchingGroups(data.groups, topic.name)
   return <section className="space-y-3 wrap-anywhere">
-    <p>Archiving <strong>{topic.name}</strong> blocks new posts and thread replies on every machine. History, subscriptions, accepted deliveries and queued work stay intact.</p>
+    <p>Archiving <strong>{read(topic.name)}</strong> blocks new posts and thread replies on every machine. History, subscriptions, accepted deliveries and queued work stay intact.</p>
     <div><h3 className="font-medium">Matching subscriptions · {subscribers.length}</h3>
-      {subscribers.map(({ target, patterns }) => <p key={target.id} className="text-muted-foreground">{target.name} · {target.machine} · {patterns.join(", ")}</p>)}
+      {subscribers.map(({ target, patterns }) => <p key={target.id} className="text-muted-foreground">{target.name} · {target.machine} · {patterns.map(p => splitName(p).name).join(", ")}</p>)}
     </div>
     <div><h3 className="font-medium">Consumer groups · {groups.length}</h3>
-      {groups.map(g => <p key={g.name} className="text-muted-foreground">{g.name} · {g.patterns.filter(p => matches(p, topic.name)).join(", ")}</p>)}
+      {groups.map(g => <p key={g.name} className="text-muted-foreground">{read(g.name)} · {matchingPatterns(g, topic.name).join(", ")}</p>)}
     </div>
     <Recent go={go} topic={topic.name} activity={data.activity} />
   </section>
@@ -42,6 +45,7 @@ type CatalogEdit = { original: Topic; toggle: boolean }
 export function TopicEditor(props: MessagingProps & { close: () => void; edit?: CatalogEdit }) {
   const { close, data, refresh, go, edit } = props
   const request = useMailRequest()
+  const read = useReadNames()
   const original = edit?.original
   const [name, setName] = useState(original?.name ?? "")
   const [description, setDescription] = useState(original?.description ?? "")
@@ -76,13 +80,13 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
     <DialogContent className="sm:max-w-lg" showCloseButton={!busy}>
       <DialogHeader>
         <DialogTitle>{!edit ? "New topic" : edit.toggle ? action : original?.revision ? "Edit topic" : "Adopt topic"}</DialogTitle>
-        <DialogDescription>{edit?.toggle ? name : "Topic names are permanent. Managing a topic does not change who subscribes."}</DialogDescription>
+        <DialogDescription>{edit?.toggle ? read(name) : "Topic names are permanent. Managing a topic does not change who subscribes."}</DialogDescription>
       </DialogHeader>
       <DialogBody>
         {edit?.toggle && (archived ? <ArchivePreview {...props} topic={edit.original} /> : <p>Restoring this topic allows new posts and replies. The hub won’t replay old messages.</p>)}
         <form id="topic-editor" className="space-y-3" onSubmit={submit}>
           {!edit?.toggle && <>
-            <label className="grid gap-1">Topic name<Input required value={name} onChange={event => setName(event.target.value)} readOnly={!!original} disabled={busy} placeholder="ci.failures" maxLength={128} /></label>
+            <label className="grid gap-1">Topic name<Input required value={original ? read(name) : name} onChange={event => setName(event.target.value)} readOnly={!!original} disabled={busy} placeholder="ci.failures" maxLength={128} /></label>
             <label className="grid gap-1">Description<Textarea value={description} onChange={event => setDescription(event.target.value)} disabled={busy} /></label>
           </>}
         </form>
@@ -97,6 +101,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
 }
 
 function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic: Topic; edit: (selection: Selection) => void }) {
+  const read = useReadNames()
   const [adding, setAdding] = useState(false)
   const [query, setQuery] = useState("")
   const [checked, setChecked] = useState<string[]>([])
@@ -125,8 +130,8 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
         return <div key={target.id} className="flex items-center gap-2 p-2">
           <input type="checkbox" disabled={!allowed} aria-label={`Select ${target.name} on ${target.machine}`} checked={checked.includes(target.id)} onChange={e => setChecked(e.target.checked ? [...checked, target.id] : checked.filter(id => id !== target.id))} />
           <div className="min-w-0 text-xs text-muted-foreground">
-            <button className="text-left text-sm font-medium text-foreground hover:underline" onClick={() => go({ view: "participants", participant: target.id })}>{target.name}</button> · {target.machine} · {stateOf(target, data)}
-            {patterns.map(pattern => <p key={pattern}>{pattern === topic.name ? "Exact" : `Wildcard ${pattern}`} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
+            <button className="text-left text-sm font-medium text-foreground hover:underline" onClick={() => go({ view: "participants", participant: target.id })}>{target.name}</button> · {read(placeOf(target))} · {stateOf(target, data)}
+            {patterns.map(pattern => <p key={pattern}>{pattern === topic.name ? "Exact" : `Wildcard ${splitName(pattern).name}`} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
             {!allowed && <p>Read-only · requires mail:control</p>}
           </div>
         </div>
@@ -137,10 +142,11 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
 
 function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { topic: Topic; edit: (edit: CatalogEdit) => void; membership: (selection: Selection) => void }) {
   const { data, go, compose } = props
+  const read = useReadNames()
   const groups = matchingGroups(data.groups, topic.name)
   return <>
     <header className="space-y-1">
-      <h2 className="text-base font-semibold">{topic.name}</h2>
+      <h2 className="text-base font-semibold">{read(topic.name)}</h2>
       <p className="text-muted-foreground">{category(topic)} · {topic.count} messages{topic.latest_ms !== null && ` · ${new Date(topic.latest_ms).toLocaleString()}`}</p>
       {topic.description && <p className="whitespace-pre-wrap">{topic.description}</p>}
       {topic.archived && <p>Restore this topic to allow new posts and replies.</p>}
@@ -156,7 +162,7 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
       <h3 className="font-medium">Consumer groups · {groups.length}</h3>
       <p className="text-xs text-muted-foreground">Each group queues one job per new post, separate from notifications. Replies don’t queue work.</p>
       {groups.map(group => <button key={group.name} className="block text-left hover:underline" onClick={() => go({ view: "work", group: group.name })}>
-        {group.name}{group.paused && " (paused)"} · {group.patterns.filter(p => matches(p, topic.name)).join(", ")}
+        {read(group.name)}{group.paused && " (paused)"} · {matchingPatterns(group, topic.name).join(", ")}
       </button>)}
     </section>}
     <Recent activity={data.activity} go={go} topic={topic.name} />
@@ -165,11 +171,12 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
 
 export function Topics(props: MessagingProps) {
   const { data, search, go, compose, newTopic } = props
+  const read = useReadNames()
   const [query, setQuery] = useState("")
   const [edit, setEdit] = useState<CatalogEdit>()
   const [selection, setSelection] = useState<Selection>()
   const selected = data.topics.find(t => t.name === search.topic)
-  const shown = data.topics.filter(t => (!search.status || category(t).toLowerCase() === search.status) && `${t.name} ${t.description}`.toLowerCase().includes(query.trim().toLowerCase()))
+  const shown = data.topics.filter(t => (!search.status || category(t).toLowerCase() === search.status) && `${read(t.name)} ${t.description}`.toLowerCase().includes(query.trim().toLowerCase()))
   return <>
     <Directory selected={search.topic} back={() => go({ topic: undefined })} detail={selected ?
       <TopicDetail key={selected.name} {...props} topic={selected} edit={setEdit} membership={setSelection} /> : <p role="status">This topic is no longer in the catalog or retained history.</p>}>
@@ -184,7 +191,7 @@ export function Topics(props: MessagingProps) {
       <div className="divide-y rounded-xl border">
         {shown.map(topic => <button key={topic.name} aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
           <HashIcon className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1"><span className="block truncate font-medium">{topic.name}</span>
+          <span className="min-w-0 flex-1"><span className="block truncate font-medium">{read(topic.name)}</span>
             <span className="block truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
           </span>
           <span className="shrink-0 text-right text-xs text-muted-foreground">{topic.count} messages{topic.latest_ms !== null && <span className="block">{new Date(topic.latest_ms).toLocaleDateString()}</span>}</span>

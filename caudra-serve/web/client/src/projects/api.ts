@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import { isWorktreeTab, type CenterTab } from "@/center/model"
 import { Refused, signedIn } from "@/lib/api"
+import type { SpaceId } from "@/spaces/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName, within } from "@/lib/paths"
@@ -95,6 +96,8 @@ export interface Project {
   sessions: ProjectSession[]
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
+  /** The spaces it may be used in, its own first. Absent while there is no space besides General, and for a directory of no project. */
+  spaces?: SpaceId[]
 }
 
 export function worktreeName(worktree: Worktree): string {

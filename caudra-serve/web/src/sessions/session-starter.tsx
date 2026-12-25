@@ -19,6 +19,8 @@ import { SELF_NODE } from "@/lib/node"
 import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
+import { askedSpace } from "@/spaces/scope"
+import { placeInSpace } from "@/spaces/text"
 import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
@@ -43,7 +45,7 @@ export default function SessionStarter({
   const store = useContext(StoreContext)!
   const coarse = useCoarsePointer()
   const [chosen, setChosen] = useState<SessionPlace | null>(null)
-  const scope = useApp(state => scopeKey(state.group))
+  const scope = useApp(state => state.space ?? scopeKey(state.group))
   const [previousScope, setPreviousScope] = useState(scope)
   const target = useApp(useShallow(state => chosen ?? defaultPlace(state, place)))
   const node = target?.node ?? place?.node ?? SELF_NODE
@@ -77,6 +79,7 @@ export default function SessionStarter({
   const busy = phase !== null
   const at = target && checkoutAt(target.cwd, projects ?? [])
   const tree = at?.worktree
+  const placeName = useApp(state => target && placeInSpace(state.spaces, (incognito ? null : askedSpace(state, node, target.cwd)) ?? at?.project.spaces?.[0], placeLabel(target.cwd, projects ?? [])))
   const pinned = card && projects?.find(project => project.worktrees?.some(item => item.id === card.origin.worktree.worktree))
   const wrongProject = card && (!pinned || pinned.id !== at?.project.id || node !== card.origin.worktree.node || !tree)
   const source = at && tree && !tree.folder ? { source: tree.id, project: at.project.id, expected_branch: tree.branch } : undefined
@@ -189,6 +192,7 @@ export default function SessionStarter({
       }
       setPhase("Starting…")
       const session = await startSession(store, destination, { placement, model, mode, effort: effort?.value, text, sends, proceed })
+      if (session === null) return
       setText("")
       setEffort(undefined)
       complete?.(session)
@@ -235,7 +239,7 @@ export default function SessionStarter({
         <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full gap-1.5 text-muted-foreground pointer-coarse:min-h-11"
           aria-expanded={picking} aria-busy={target === null && !listed} data-testid="place-chip" ref={placeChip}
           title={target?.cwd} disabled={busy || (!!card && !pinned)} onClick={() => setChoosing(picking ? "closed" : "explicit")}>
-          <FolderIcon aria-hidden /><span className="truncate">{target ? placeLabel(target.cwd, projects ?? []) : CHOOSE_PLACE}</span>
+          <FolderIcon aria-hidden /><span className="truncate">{placeName ?? CHOOSE_PLACE}</span>
           {target && machine && <><MachineMark node={node} /><span className="truncate">{machine}</span></>}
           <ChevronDownIcon aria-hidden />
         </Button>

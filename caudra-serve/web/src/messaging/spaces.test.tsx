@@ -1,0 +1,195 @@
+import { afterEach, expect, test } from "bun:test"
+import { act } from "react"
+
+import { MessagingPage } from "#web/messaging/page"
+import { AGENT_SPACE, BROADCAST_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
+import { choose, click, flush, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
+import type { SessionStatus } from "@/events/stream"
+import type { SpaceId, SpacesView } from "@/spaces/api"
+import type { AppStore } from "@/store"
+import type { Activity, AgentView, Participant, WorkGroup } from "@/store/messaging"
+import { CLIENT, spacesHub, TEST_SPACES } from "@/test/spaces"
+
+const TOPIC = "ci.failures"
+const JOBS = "jobs"
+const LAPTOP = "node_laptop"
+const SNAPSHOT_PATH = "/api/messaging"
+const AGENTS_PATH = "/api/agents"
+const GROUPS_PATH = "/api/messaging/groups"
+const MEMBERSHIP_PATH = "/api/messaging/membership"
+const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
+const VIEWS = ["overview", "participants", "topics", "work", "activity"]
+
+const live = (session: string, name: string): Participant => ({
+  node: LAPTOP, machine: "Laptop", instance: `i-${session}`, session, name, handle: null, topics: [TOPIC], groups: [], broadcasts: false, agent: null, inbound: "hold", revision: "1", control: true,
+})
+const agent = (id: string, alias: string, space?: SpaceId): AgentView => ({
+  agent: { id, node: LAPTOP, lifecycle: "active", seen_ms: 0 }, alias: { alias, requires_agent_id: false }, conversation: null, ...(space && { space }),
+  revision: { revision: 3, definition: {
+    cwd: "/qa", model: null, profile: null, mode: "build", permission_ceiling: "ask", inbound_policy: "hold", enabled: true, wake: { max_concurrent: 1, per_hour: 10 }, budget: null, topics: ["ci.*"], groups: [JOBS],
+  } },
+})
+const group = (name: string): WorkGroup => ({
+  name, paused: false, created_ms: 0, patterns: ["ci.*"], policy: { max_attempts: 2, max_backlog: 4, concurrency: 1 }, counts: { pending: 0, active: 0, completed: 0, failed: 0, paused: 0, cancelled: 0 },
+})
+const topic = (name: string) => ({ name, count: 0, latest_ms: null, revision: 1, archived: false, description: "" })
+const post = (seq: number, on: string): Activity => ({
+  seq, created_ms: 0, kind: "post", topic: on, sender: "Writer", sender_session: "s-writer", sender_handle: null, statuses: [], unread: false, node: null, node_label: null, replies: 0, skipped: 0, root_seq: null, parent_seq: null,
+})
+const status = (session: string, space: SpaceId): SessionStatus => ({ session, state: "idle", holder: "server", subagents: [], more: 0, space })
+
+/** `name` in General and, with `space`, the same name there too, as the hub lists them. */
+const named = (name: string, space?: SpaceId) => [name, ...(space ? [`${space}/${name}`] : [])]
+
+afterEach(() => {
+  unmount()
+  localStorage.clear()
+})
+
+/** Opens `view` of a hub with a session, an agent, a topic and a group in General, and one of each in `space` too. */
+async function open(search: Record<string, string>, space?: SpaceId) {
+  const sent: { path: string; body: unknown }[] = []
+  const topics = named(TOPIC, space)
+  const answers: Record<string, unknown> = {
+    [SNAPSHOT_PATH]: {
+      participants: [live("s-writer", "Writer"), ...(space ? [live("s-builder", "Builder")] : [])],
+      topics: topics.map(topic), groups: named(JOBS, space).map(group), activity: { items: topics.map((name, index) => post(index + 1, name)), next: null },
+      machines: [{ node: "node_hub", machine: "Hub", online: true, mail: true }, { node: LAPTOP, machine: "Laptop", online: true, mail: true }], unread: 0, paused: false, next: null,
+    },
+    [AGENTS_PATH]: [agent("agt_docs", "docs"), ...(space ? [agent("agt_qa", "qa", space)] : [])],
+    "/api/messaging/status": { facts: { hub: {} } },
+  }
+  const spaces = spacesHub()
+  const { store } = await mount({
+    ...spaces,
+    fetch: async (path, init) => {
+      if (init?.body) {
+        sent.push({ path, body: JSON.parse(String(init.body)) })
+        return Response.json(path === GROUPS_PATH ? group(JOBS) : path === MEMBERSHIP_PATH ? { revision: "2", changed: true, saved: "saved" } : agent("agt_qa", "qa", space))
+      }
+      return path in answers ? Response.json(answers[path]) : spaces.fetch(path, init)
+    },
+  }, <MessagingPage />, { at: `/hub/messaging?${new URLSearchParams(search)}` })
+  await act(async () => {
+    if (space) store.setState({ statuses: { "s-builder": status("s-builder", space) } })
+    await store.getState().refreshMessaging()
+  })
+  await flush()
+  return { sent, store }
+}
+
+const text = () => document.body.textContent ?? ""
+const button = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent!.trim() === name)!
+const field = (label: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)
+const submit = () => act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
+
+async function htmlWith(store: AppStore, spaces: SpacesView | null) {
+  await act(async () => store.setState({ spaces }))
+  await flush()
+  return document.body.innerHTML
+}
+
+test.each<[string, Record<string, string>, string | null]>([
+  ...VIEWS.map((view): [string, Record<string, string>, null] => [`The ${view} view`, { view }, null]),
+  ["The detail of an agent", { view: "participants", participant: "agt_docs" }, null],
+  ["The detail of a topic", { view: "topics", topic: TOPIC }, null],
+  ["The detail of a group", { view: "work", group: JOBS }, null],
+  ["The form of an agent", { view: "participants" }, "New agent"],
+  ["The form of a group", { view: "work" }, "New group"],
+  ["The form of a broadcast", { view: "topics" }, "Compose a broadcast"],
+])("%s has the same HTML while General is the only space as while there are none", async (_, search, opens) => {
+  const { store } = await open(search)
+  if (opens) await click(button(opens))
+
+  const without = await htmlWith(store, null)
+
+  expect(await htmlWith(store, ONLY_GENERAL)).toBe(without)
+})
+
+test.each<[string, string[]]>([
+  ["participants", ["Client · Laptop · Agent", "Client · Laptop · Session"]],
+  ["topics", [`Client · ${TOPIC}`]],
+  ["work", [`Client · ${JOBS}`]],
+  ["activity", [`Client · ${TOPIC}`, "Builder · Client · Laptop"]],
+])("the %s view tells what is of another space, and leaves General unnamed", async (view, expected) => {
+  await open({ view }, CLIENT)
+
+  for (const words of expected) expect(text()).toContain(words)
+  expect(text()).not.toContain("General ·")
+  expect(text()).not.toContain(CLIENT)
+})
+
+test("a topic counts the subscribers and groups of its own space alone, and removes a pattern by its bare name", async () => {
+  const { sent } = await open({ view: "topics", topic: `${CLIENT}/${TOPIC}` }, CLIENT)
+  expect(text()).toContain(`Consumer groups · 1`)
+  expect(["Builder", "@qa", "Writer", "@docs"].filter((name) => field(`Select ${name} on Laptop`))).toEqual(["Builder", "@qa"])
+
+  await click(field("Select Builder on Laptop"))
+  await click(button("Detach (1)"))
+  await click(button("Apply to 1"))
+  expect(sent).toEqual([{ path: MEMBERSHIP_PATH, body: { instance: "i-s-builder", revision: "1", action: "unsubscribe", value: TOPIC } }])
+})
+
+test("an agent of another space keeps its bare topics and groups in what the hub takes back", async () => {
+  const { sent } = await open({ view: "participants", participant: "agt_qa" }, CLIENT)
+  expect([field("Unsubscribe from ci.*"), document.querySelector('[aria-label="Unsubscribe from Client · ci.*"]')?.tagName]).toEqual([null, "BUTTON"])
+
+  await click(button("Edit agent"))
+  expect(testId("agent-space")).toBeNull()
+  await submit()
+  await flush()
+
+  expect(sent).toEqual([{ path: `${AGENTS_PATH}/agt_qa`, body: { revision: 3, definition: expect.objectContaining({ topics: ["ci.*"], groups: [JOBS] }) } }])
+})
+
+test.each<[string, string | null, Record<string, string>]>([["General unless another is picked", null, {}], ["the picked space", "Client", { space: CLIENT }]])("a new group goes to %s", async (_, picked, expected) => {
+  const { sent } = await open({ view: "work" }, CLIENT)
+  await click(button("New group"))
+  expect(text()).toContain(GROUP_SPACE)
+  expect(testId("group-space")!.textContent).toBe("General")
+
+  if (picked) await choose(testId("group-space"), picked)
+  await type(document.querySelector<HTMLInputElement>('input[name="name"]'), JOBS)
+  await type(document.querySelector<HTMLInputElement>('input[placeholder="ci.*, builds.**"]'), "ci.*")
+  expect(text()).toContain(`1 known topics match: ${TOPIC}`)
+  await submit()
+
+  expect(sent).toEqual([{ path: GROUPS_PATH, body: { name: JOBS, patterns: ["ci.*"], policy: expect.any(Object), ...expected } }])
+})
+
+test("the form of a group offers every space but All spaces, and the form of an agent says which space it gets", async () => {
+  const { store } = await open({ view: "work" }, CLIENT)
+  await click(button("New group"))
+  expect(await offeredBy(testId("group-space"))).toEqual(["General", "Caudra", "Caudra/Release", "Caudra/Release/Canary", "Client"])
+  unmount()
+
+  await open({ view: "participants" }, CLIENT)
+  await click(button("New agent"))
+  expect(testId("agent-space")!.textContent).toBe(AGENT_SPACE)
+  expect(store.getState().messaging.data?.agents.map(({ space }) => space)).toEqual([undefined, CLIENT])
+})
+
+test("the boxes that pick a session tell it from one of the same name in another space", async () => {
+  await open({ view: "participants" }, CLIENT)
+
+  expect([field("Select Writer on Laptop"), field("Select Builder on Client · Laptop")]).not.toContain(null)
+})
+
+test("the form of a broadcast says that it stays in General while there are other spaces", async () => {
+  const { store } = await open({ view: "topics" }, CLIENT)
+  await click(button("Compose a broadcast"))
+
+  expect(await htmlWith(store, ONLY_GENERAL)).not.toContain(BROADCAST_SPACE)
+  expect(await htmlWith(store, TEST_SPACES)).toContain(BROADCAST_SPACE)
+})
+
+test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
+  const { store } = await open({ view: "overview" }, CLIENT)
+  const { messaging } = store.getState()
+  const broadcast = { ...post(1, TOPIC), kind: "broadcast", topic: null }
+  await act(async () => store.setState({ messaging: { ...messaging, data: { ...messaging.data!, activity: { items: [broadcast], next: null } } } }))
+
+  expect(testId("overview-message")!.textContent).toContain("Writer → broadcast")
+  await htmlWith(store, ONLY_GENERAL)
+  expect(testId("overview-message")!.textContent).toContain("Writer → everyone")
+})

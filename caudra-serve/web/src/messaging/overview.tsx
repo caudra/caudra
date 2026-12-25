@@ -8,8 +8,9 @@ import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { useNow } from "#web/hooks/use-now"
 import { recipients as listRecipients, type Recipient } from "#web/messaging/memberships"
-import type { MessagingProps } from "#web/messaging/model"
+import { useReadNames, type MessagingProps } from "#web/messaging/model"
 import { stateOf } from "#web/messaging/participants"
+import { useDivided } from "#web/messaging/space-field"
 import { relativeTime } from "@/apps/text"
 import type { InboxSummary, ItemKind } from "@/inbox/api"
 import { summaryCount, type ActionKind } from "@/inbox/model"
@@ -195,6 +196,8 @@ function NeedsYou({ unread, messages, go }: { unread: number; messages: Activity
 }
 
 function Traffic({ messages, all, now, go }: { messages: Activity[]; all: number; now: number } & Pick<MessagingProps, "go">) {
+  const read = useReadNames()
+  const divided = useDivided()
   const shown = messages.slice(0, RECENT_ROWS)
   const more = (
     <Button variant="ghost" size="sm" className="h-7 text-xs pointer-coarse:min-h-11" onClick={() => go({ view: "activity" })} data-testid="overview-all-activity">
@@ -210,7 +213,7 @@ function Traffic({ messages, all, now, go }: { messages: Activity[]; all: number
         <Rows>
           {shown.map((message) => {
             const attention = message.statuses.filter((status) => statusTone(status) !== "muted").sort((a, b) => Number(statusTone(a) !== "error") - Number(statusTone(b) !== "error"))
-            const target = message.topic ?? KIND_LABELS[message.kind] ?? message.kind
+            const target = read(message.topic ?? (divided ? message.kind : KIND_LABELS[message.kind]) ?? message.kind)
             return (
               <Row
                 key={message.seq}

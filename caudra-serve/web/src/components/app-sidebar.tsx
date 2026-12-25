@@ -19,6 +19,7 @@ import {
 import { PickedContext } from "#web/projects/jump"
 import { ProjectTree, ScopePickedContext } from "#web/projects/project-tree"
 import { Overview, Scope } from "#web/projects/scope"
+import { SpaceRows } from "#web/projects/space-rows"
 import { SearchBox, SessionList } from "#web/sessions/session-list"
 import { SessionRail } from "#web/sessions/session-rail"
 import { revealRow } from "#web/sessions/session-row"
@@ -57,15 +58,17 @@ function Projects({ active, id }: { active: boolean; id: string }) {
   const { setOpenMobile } = useSidebar()
   const nav = useRef<HTMLElement>(null)
   const group = useApp(state => state.group)
+  const space = useApp(state => state.space)
   const listed = useApp(state => projectsOf(state, nodeOf(state.group)) !== null)
   useEffect(() => {
     if (!active) return
     const current = nav.current?.querySelector('[aria-current="true"], [aria-current="location"]')
     if (current) revealRow(current)
-  }, [group, listed, active])
+  }, [group, space, listed, active])
   return (
     <nav id={id} ref={nav} hidden={!active} aria-label="Projects and worktrees" className="project-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto" data-testid="scope-projects">
       <PickedContext.Provider value={() => setOpenMobile(false)}>
+        <SpaceRows />
         <ProjectTree />
       </PickedContext.Provider>
     </nav>

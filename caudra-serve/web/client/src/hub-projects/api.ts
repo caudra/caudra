@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { signedIn } from "@/lib/api"
+import { Refused, signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const JSON_TYPE = "application/json"
@@ -12,6 +12,12 @@ export const HUB_PROJECTS_UNBIND_PATH = `${HUB_PROJECTS_PATH}/unbind`
 export const HUB_PROJECTS_SPLIT_PATH = `${HUB_PROJECTS_PATH}/split`
 /** The refusal kind of a change made at a revision the project no longer has. */
 export const REVISION_CONFLICT_KIND = "revision_conflict"
+/** The refusal kind of a folder on a machine that is not linked now. */
+export const NODE_OFFLINE_KIND = "node_offline"
+const CONFLICT_STATUS = 409
+/** Whether an answer about a folder names the project the question named, so a server can refuse an outdated answer.
+ * Stays off until servers take the field, which they refuse today. */
+const SENDS_GUESS: boolean = false
 
 export const hubProjectPath = (id: string) => `${HUB_PROJECTS_PATH}/${encodeURIComponent(id)}`
 
@@ -88,9 +94,16 @@ export interface HubProjectsClient {
   bind: (folder: FolderAddress, project: string) => Promise<void>
   /** Refuses every project for the folder. */
   unbind: (folder: FolderAddress) => Promise<void>
+  /** Binds the folder to `project`, which Caudra matched it with, or refuses every project for it where it does not
+   * belong there. */
+  answer: (folder: FolderAddress, project: string, belongs: boolean) => Promise<void>
   /** Binds the folder to a new project of its own, answering its id. */
   split: (folder: FolderAddress) => Promise<string | null>
 }
+
+/** Whether `error` refused an answer about a folder because the folder was decided meanwhile. */
+export const decidedMeanwhile = (error: unknown) =>
+  error instanceof Refused && error.status === CONFLICT_STATUS && (error.details as { kind?: unknown } | undefined)?.kind !== NODE_OFFLINE_KIND
 
 export function hubProjectsClient(fetch: Fetch, storage: TokenStorage): HubProjectsClient {
   const send = signedIn(fetch, storage)
@@ -105,6 +118,9 @@ export function hubProjectsClient(fetch: Fetch, storage: TokenStorage): HubProje
     merge: async (from, into) => { await json(HUB_PROJECTS_MERGE_PATH, "POST", { from, into }) },
     bind: async (address, project) => { await decided(HUB_PROJECTS_BIND_PATH, { ...folder(address), project }) },
     unbind: async (address) => { await decided(HUB_PROJECTS_UNBIND_PATH, folder(address)) },
+    answer: async (address, project, belongs) => {
+      await decided(belongs ? HUB_PROJECTS_BIND_PATH : HUB_PROJECTS_UNBIND_PATH, { ...folder(address), ...(belongs && { project }), ...(SENDS_GUESS && { guess: project }) })
+    },
     split: (address) => decided(HUB_PROJECTS_SPLIT_PATH, folder(address)),
   }
 }

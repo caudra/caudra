@@ -1,0 +1,39 @@
+import { useState } from "react"
+
+import { AlertDialog, AlertDialogBody, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "#web/components/ui/alert-dialog"
+import { Button } from "#web/components/ui/button"
+import { belongsTo, CANCEL, CHOICE_REMEMBERED, USE_GENERAL, yesUse } from "@/hub-projects/text"
+import { useApp } from "@/store"
+
+const CHOICE = "h-auto min-h-8 max-w-full py-1 whitespace-normal wrap-anywhere pointer-coarse:min-h-11"
+
+/** Asks whether the folder of the start `request` belongs to the project Caudra matched it with. */
+export default function ProjectQuestion({ request }: { request: string }) {
+  const question = useApp((state) => state.starts[request]?.question)
+  const answerProject = useApp((state) => state.answerProject)
+  const cancelStart = useApp((state) => state.cancelStart)
+  const [answering, setAnswering] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  if (question === undefined) return null
+  const answer = async (belongs: boolean) => {
+    setAnswering(true)
+    setError(await answerProject(request, belongs))
+    setAnswering(false)
+  }
+  return (
+    <AlertDialog open onOpenChange={() => { if (!answering) cancelStart(request) }}>
+      <AlertDialogContent data-testid="project-question" className="data-[size=default]:sm:max-w-md">
+        <AlertDialogHeader>
+          <AlertDialogTitle className="wrap-anywhere">{belongsTo(question.folder, question.project.name, question.space.path)}</AlertDialogTitle>
+          <AlertDialogDescription>{CHOICE_REMEMBERED}</AlertDialogDescription>
+        </AlertDialogHeader>
+        {error && <AlertDialogBody><p role="alert" className="text-sm wrap-anywhere text-destructive">{error}</p></AlertDialogBody>}
+        <AlertDialogFooter className="sm:flex-wrap">
+          <AlertDialogCancel className={CHOICE} disabled={answering}>{CANCEL}</AlertDialogCancel>
+          <Button variant="outline" className={CHOICE} disabled={answering} onClick={() => void answer(false)}>{USE_GENERAL}</Button>
+          <Button className={CHOICE} disabled={answering} onClick={() => void answer(true)}>{yesUse(question.space.path)}</Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}

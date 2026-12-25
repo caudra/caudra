@@ -63,6 +63,8 @@ function NoSpaces({ create, go }: { create: Create | null; go: Go }) {
 
 function SpaceHeader({ ref, view, space, counts, create, remove }: { ref: Ref<HTMLElement>; view: SpacesView; space: SpaceView; counts: SpaceCounts; create: Create | null; remove: () => void }) {
   const paused = pausedBy(view, space.id)
+  const pickProject = useApp((state) => state.pickProject)
+  const pickSpace = useApp((state) => state.pickSpace)
   return (
     <header ref={ref} className="flex scroll-mt-40 flex-wrap items-center gap-x-3 gap-y-2">
       <div className="min-w-0 flex-1 basis-40">
@@ -72,7 +74,7 @@ function SpaceHeader({ ref, view, space, counts, create, remove }: { ref: Ref<HT
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         {paused !== null && <PausedPill label={paused.id === space.id ? undefined : pausedByText(paused.name)} />}
         {counts.running + counts.waiting > 0 && (
-          <Link to="/" title={SHOW_SESSIONS} className="flex items-center gap-1.5 rounded-lg focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11" data-testid="space-counts">
+          <Link to="/" title={SHOW_SESSIONS} onClick={() => (space.id === ALL_SPACES ? pickProject(null) : pickSpace(space.id))} className="flex items-center gap-1.5 rounded-lg focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11" data-testid="space-counts">
             <CountPills counts={counts} />
           </Link>
         )}

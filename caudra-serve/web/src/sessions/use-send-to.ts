@@ -137,7 +137,7 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
     choose: (to) => rememberTarget(source, to),
     newSession: async (at, prepare) => {
       const id = await startSession(at.root, undefined, at.node, stays ? "background" : "tab")
-      if (id === null) return false
+      if (!id) return false
       if (place === null) rememberProject({ node: at.node, root: at.root })
       const started: Candidate = { id, title: NEW_SESSION, node: at.node, cwd: at.root, group: "suggested", reasons: [] }
       if (prepare) return sendPrepared(prepare, { to: started })

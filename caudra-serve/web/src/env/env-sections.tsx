@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { PlusIcon, SearchIcon, XIcon } from "lucide-react"
+import { useShallow } from "zustand/react/shallow"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
@@ -68,6 +69,7 @@ import {
   forwardLabel,
   forwardingDetail,
   hubUseText,
+  inSpace,
   lentStatusText,
   nameProblem,
   passMatches,
@@ -77,6 +79,10 @@ import {
 } from "@/env/text"
 import { hostGroup, hostGroups, switchable, type NodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { GENERAL } from "@/spaces/api"
+import { divided, spaceOf } from "@/spaces/model"
+import { sharingSpace } from "@/spaces/place"
+import { useApp } from "@/store"
 
 const STATUS_TONES: Record<LentStatus["state"], PillTone> = { active: "ok", overridden: "warn", unavailable: "muted", refused: "error" }
 const ROW = "flex flex-wrap items-center gap-x-3 gap-y-1 py-2.5"
@@ -310,14 +316,17 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
   const [target, setTarget] = useState<SecretTarget | null | undefined>(undefined)
   const [deleting, setDeleting] = useState<SecretRow | null>(null)
   const [moving, setMoving] = useState<SecretRow | null>(null)
+  const general = useApp(({ spaces }) => (spaces !== null && divided(spaces) && spaceOf(spaces, GENERAL)?.name) || null)
+  const sharing = useApp(useShallow((state) => Object.fromEntries(rows.flatMap(({ session }) => (session ? [[session.id, sharingSpace(state, session.id)]] : [])))))
+  const moveLabel = (session: string) => inSpace(MOVE, sharing[session] ?? null)
   const move = async (row: SecretRow, replace: boolean) => {
     if (!row.session) return
-    const outcome = await env.moveSecret(row.name, row.session.id, replace)
+    const outcome = await env.moveSecret(row.name, row.session.id, replace, sharing[row.session.id] ?? null)
     setMoving(!outcome.done && outcome.foreign ? row : null)
   }
   const sessionActions = (row: SecretRow, session: NonNullable<SecretRow["session"]>): RowAction[] => [
     { label: RENEW, onSelect: () => void env.renewSecret(row.name, session.id), testId: "env-secret-renew" },
-    ...(session.expired ? [] : [{ label: MOVE, onSelect: () => void move(row, false), testId: "env-secret-move" }]),
+    ...(session.expired ? [] : [{ label: moveLabel(session.id), onSelect: () => void move(row, false), testId: "env-secret-move" }]),
   ]
   const actions = (row: SecretRow): RowAction[] => [
     { label: REPLACE, onSelect: () => setTarget({ name: row.name, scope: row.scope }), movesFocus: true, testId: "env-secret-replace-open" },
@@ -344,7 +353,7 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
                 ? node === SELF_NODE
                   ? <Link to="/sessions/$sessionId" params={{ sessionId: row.session.id }} className="text-xs text-primary underline-offset-2 hover:underline" data-testid="env-secret-scope">{sessionScope(row.session.title, row.session.id)}</Link>
                   : <StatusPill size="sm" label={sessionScope(row.session.title, row.session.id)} data-testid="env-secret-scope" />
-                : <StatusPill size="sm" label={ALL_SESSIONS} data-testid="env-secret-scope" />}
+                : <StatusPill size="sm" label={inSpace(ALL_SESSIONS, general)} data-testid="env-secret-scope" />}
               {row.session && <StatusPill size="sm" tone={row.session.expired ? "error" : "muted"} label={row.session.expired ? EXPIRED : timeLeft(row.session.expiresAtMs, now)} data-testid="env-secret-expiry" />}
               <HubUsePill hub={row.hub} />
               {env.canWrite && <span className="ml-auto"><RowMenu label={ACTIONS_FOR(row.name)} actions={actions(row)} testId="env-secret-menu" /></span>}
@@ -365,7 +374,7 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
       <ConfirmAction
         open={moving !== null}
         onOpenChange={(open) => { if (!open) setMoving(null) }}
-        title={MOVE}
+        title={moveLabel(moving?.session?.id ?? "")}
         detail={FOREIGN_ENTRY}
         confirm={REPLACE}
         onConfirm={() => { if (moving !== null) void move(moving, true) }}

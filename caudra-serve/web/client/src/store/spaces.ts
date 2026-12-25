@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { spacesClient, type SpaceItems, type SpacesClient, type SpacesView } from "@/spaces/api"
+import { divided, spaceOf } from "@/spaces/model"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -42,7 +43,11 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
     const client = spacesClient(fetch, storage)
     const refreshSpaces = inOrder(
       client.spaces,
-      (spaces) => set({ spaces, spacesError: null }),
+      (spaces) => {
+        set({ spaces, spacesError: null })
+        const { space, pickProject } = get()
+        if (space !== null && !(divided(spaces) && spaceOf(spaces, space))) pickProject(null)
+      },
       (error) => set({ spacesError: failureText(error, get().refresh) }),
     )
     return {
