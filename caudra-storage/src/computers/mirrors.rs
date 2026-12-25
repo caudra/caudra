@@ -13,6 +13,7 @@ use super::templates::{
 use super::{BootPurpose, ComputerRecord, ComputerStore, insert_record};
 use crate::id::ComputerId;
 use crate::sessions::{deserialize_json, to_i64};
+use crate::spaces::GENERAL;
 
 pub(crate) const TEMPLATE_MIRRORS: &str = r#"
 ALTER TABLE computer_templates ADD COLUMN source TEXT NOT NULL DEFAULT '"local"';
@@ -249,7 +250,7 @@ impl ComputerStore {
         } else {
             // Schema 91 keys templates by the image/settings record. No lifecycle means
             // this metadata can seed links but is not a computer or a writable draft.
-            insert_record(&tx, metadata)?;
+            insert_record(&tx, metadata, GENERAL)?;
             tx.execute(
                 "INSERT INTO computer_templates(template_id,name,last_version,revision,created_ms,source,manager) \
                  VALUES(?1,?2,0,0,?3,?4,?5)",

@@ -15,7 +15,8 @@ use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
-use caudra_storage::id::SpaceId;
+use caudra_storage::computers::ComputerStore;
+use caudra_storage::id::{ComputerId, SpaceId};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::secrets::is_remembered_secret;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
@@ -25,7 +26,7 @@ use caudra_storage::spaces::{
     SpaceSpend, SpaceTree, Spaces, scoped,
 };
 use color_eyre::Result;
-use color_eyre::eyre::{Context, OptionExt, Report, ensure};
+use color_eyre::eyre::{Context, OptionExt, Report, ensure, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -247,7 +248,24 @@ fn item_id(state: &StateDir, database: &SessionDatabase, named: &SpaceItemArgs) 
             );
             key
         }
-        _ => named.item.clone(),
+        ItemKind::Computer => match named.item.parse::<ComputerId>() {
+            Ok(computer) => computer.to_string(),
+            Err(_) => ComputerStore::open(state)?
+                .get(&named.item)?
+                .ok_or_else(|| eyre!("there is no computer {}", named.item))?
+                .id
+                .to_string(),
+        },
+        ItemKind::BrowserProfile => {
+            let profiles = database.browser_profiles()?;
+            ensure!(
+                profiles.iter().any(|profile| profile.name == named.item),
+                "there is no browser profile {}",
+                named.item
+            );
+            named.item.clone()
+        }
+        ItemKind::Agent | ItemKind::Topic => named.item.clone(),
     })
 }
 
@@ -502,6 +520,7 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use caudra_config::config_file::CONFIG_FILE;
+    use caudra_storage::computers::ComputerRecord;
     use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
     use clap::Parser;
     use color_eyre::eyre::bail;
@@ -518,12 +537,16 @@ mod tests {
     const SECRET: &str = "GH_TOKEN";
     const VALUE: &str = "secret-canary-4711";
     const OTHER_VALUE: &str = "secret-canary-0815";
+    const COMPUTER: &str = "build-box";
+    const COMPUTER_ID: &str = "pc_01h455vb4pex5vsknk084sn02q";
+    const PROFILE: &str = "work";
     const UNKNOWN: &str = "beacons";
     const GENERAL_NAME: &str = "General";
     const LIMITS: &str = "effort = \"high\"\n[tools]\nexcept = [\"shell\"]\n";
 
     /// The space `Caudra` with two limits and `Release` inside it with one,
-    /// next to General, which has an app and a saved secret.
+    /// next to General, which has an app, a saved secret, a computer and a
+    /// browser profile.
     fn nested() -> (TempDir, StateDir) {
         let directory = tempdir().unwrap();
         let state = StateDir::from_path(directory.path().join("state"));
@@ -540,6 +563,24 @@ mod tests {
         ran(&state, &inner).unwrap();
         let database = SessionDatabase::open_state(&state).unwrap();
         database.install_app(APP).unwrap();
+        database
+            .create_browser_profile(PROFILE, 0, &[], &[])
+            .unwrap();
+        let computer = ComputerRecord {
+            id: COMPUTER_ID.parse().unwrap(),
+            name: COMPUTER.to_owned(),
+            backend: String::new(),
+            image_ref: String::new(),
+            image_digest: None,
+            project: None,
+            created_by: ACTOR.to_owned(),
+            created_ms: 0,
+            used_ms: 0,
+            desktop_port: None,
+            settings: String::new(),
+        };
+        let mut computers = ComputerStore::open(&state).unwrap();
+        computers.insert(&computer, GENERAL).unwrap();
         save_remembered_secret(&state, SECRET, VALUE).unwrap();
         (directory, state)
     }
@@ -606,6 +647,9 @@ mod tests {
     #[test_case(&["move", "memory", COLLECTION, INNER], "memory default (home)\n" ; "move_a_collection")]
     #[test_case(&["share", "memory", COLLECTION, INNER], "memory default (read)\n" ; "share_a_collection")]
     #[test_case(&["share", "memory", COLLECTION, INNER, "--use"], "memory default (use)\n" ; "share_a_collection_to_change")]
+    #[test_case(&["move", "computer", COMPUTER, INNER], "computer pc_01h455vb4pex5vsknk084sn02q (home)\n" ; "move_a_computer_by_name")]
+    #[test_case(&["share", "computer", COMPUTER_ID, INNER], "computer pc_01h455vb4pex5vsknk084sn02q (use)\n" ; "share_a_computer_by_id")]
+    #[test_case(&["move", "browser_profile", PROFILE, INNER], "browser_profile work (home)\n" ; "move_a_browser_profile")]
     fn a_change_shows_the_space_it_changed(args: &[&str], expected: &str) {
         let (_directory, state) = nested();
         let before = ran(&state, &["show", INNER]).unwrap();
@@ -619,6 +663,8 @@ mod tests {
     #[test_case("move", "app", UNKNOWN ; "moved_app")]
     #[test_case("share", "app", UNKNOWN ; "shared_app")]
     #[test_case("move", "secret", UNKNOWN ; "moved_secret")]
+    #[test_case("move", "computer", UNKNOWN ; "moved_computer")]
+    #[test_case("share", "browser_profile", UNKNOWN ; "shared_browser_profile")]
     #[test_case("share", "secret", "Caudra/GH_TOKEN" ; "shared_secret_of_another_space")]
     fn an_unknown_item_is_refused(action: &str, kind: &str, item: &str) {
         let (_directory, state) = nested();

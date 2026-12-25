@@ -848,18 +848,18 @@ impl Spaces<'_> {
             if tree(connection)?.home(kind, item) == space {
                 return Ok(());
             }
-            change_item(connection, kind, item, space, actor, |rows| {
+            Ok(change_item(connection, kind, item, space, actor, |rows| {
                 match access.filter(|access| *access != Access::Home) {
                     Some(access) => rows.insert(space, access),
                     None => rows.remove(&space),
                 };
-            })
+            })?)
         })
     }
 
     /// Forgets `item`, which no longer exists.
     pub fn forget_item(&self, kind: ItemKind, item: &str, actor: &str) -> Result<(), SpaceError> {
-        self.write(|connection| forget(connection, kind, item, actor))
+        self.write(|connection| Ok(forget(connection, kind, item, actor)?))
     }
 
     /// The space `session` belongs to, `None` while none was decided or the
@@ -1319,7 +1319,7 @@ fn change_item(
     space: SpaceId,
     actor: &str,
     edit: impl FnOnce(&mut BTreeMap<SpaceId, Access>),
-) -> Result<(), SpaceError> {
+) -> Result<(), SessionError> {
     let mut statement = connection.prepare_cached(SELECT_ITEM)?;
     let before = items_from(statement.query(params![kind.as_str(), item])?)?;
     let mut rows = before.iter().map(|row| (row.space, row.access)).collect();
@@ -1361,8 +1361,7 @@ fn change_item(
             before,
             after,
         },
-    )?;
-    Ok(())
+    )
 }
 
 /// Gives `item` its home in `space`, in the transaction that makes or moves
@@ -1378,12 +1377,12 @@ pub(crate) fn place(
         return Err(SpaceError::Named(kind));
     }
     check_holder(connection, space)?;
-    change_item(connection, kind, item, space, actor, |rows| {
+    Ok(change_item(connection, kind, item, space, actor, |rows| {
         rows.retain(|holder, access| *holder != space && *access != Access::Home);
         if space != GENERAL {
             rows.insert(space, Access::Home);
         }
-    })
+    })?)
 }
 
 /// Forgets `item`, which `actor` removed.
@@ -1392,7 +1391,7 @@ pub(crate) fn forget(
     kind: ItemKind,
     item: &str,
     actor: &str,
-) -> Result<(), SpaceError> {
+) -> Result<(), SessionError> {
     let home = tree(connection)?.home(kind, item);
     change_item(connection, kind, item, home, actor, BTreeMap::clear)
 }
@@ -1414,7 +1413,7 @@ pub(crate) fn rename(
         let home = tree.home(kind, from);
         change_item(connection, kind, into, home, actor, |into| *into = rows)?;
     }
-    forget(connection, kind, from, actor)
+    Ok(forget(connection, kind, from, actor)?)
 }
 
 /// The space `item` belongs to.

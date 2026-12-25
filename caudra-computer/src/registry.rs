@@ -22,7 +22,8 @@ use caudra_storage::computers::{
     BootPurpose, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lifecycle,
     LifecycleError,
 };
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, SpaceId};
+use caudra_storage::spaces::GENERAL;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -283,6 +284,8 @@ pub struct CreateRequest {
     pub network: Option<ComputerNetwork>,
     pub firewall: Option<Policy>,
     pub project: Option<String>,
+    /// The space it belongs to, General when unset.
+    pub space: Option<SpaceId>,
     /// [`USER_CREATOR`], [`AGENT_CREATOR`] or a session id.
     pub created_by: String,
     /// An image archive on this machine to load first, its first image named `image`.
@@ -900,7 +903,9 @@ impl Computers {
             desktop_port,
             settings: encode(&request.name, &settings)?,
         };
-        self.with_store(move |store| store.insert(&record)).await?;
+        let space = request.space.unwrap_or(GENERAL);
+        self.with_store(move |store| store.insert(&record, space))
+            .await?;
         let started = Progress {
             archive: archive.as_ref().map(|held| file_name(held.archive.path())),
             ..Progress::of(match archive {
@@ -2821,7 +2826,10 @@ mod tests {
     use caudra_storage::computers::{
         Claim, ComputerKind, ComputerStore, ComputerStoreError, Intent, SystemId,
     };
-    use caudra_storage::id::{ComputerId, NodeId};
+    use caudra_storage::id::{ComputerId, NodeId, SpaceId};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
     use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
@@ -2988,6 +2996,24 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    pub(super) fn space(state: &StateDir, name: &str) -> SpaceId {
+        let space = NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = SessionDatabase::open_state(state).unwrap();
+        let made = database.spaces().create(space, USER_CREATOR).unwrap();
+        made.id
+    }
+
+    pub(super) fn access(state: &StateDir, space: SpaceId, computer: ComputerId) -> Option<Access> {
+        let database = SessionDatabase::open_state(state).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        tree.access(space, ItemKind::Computer, &computer.to_string())
     }
 
     fn request(name: &str, image: &str) -> CreateRequest {
@@ -3913,12 +3939,15 @@ mod tests {
             };
             assert!(
                 computers
-                    .new_linked_by(request.clone(), OTHER)
+                    .new_linked_by(request.clone(), OTHER, GENERAL)
                     .await
                     .is_err()
             );
             request.firewall = None;
-            let linked = computers.new_linked_by(request, OTHER).await.unwrap();
+            let linked = computers
+                .new_linked_by(request, OTHER, GENERAL)
+                .await
+                .unwrap();
             assert_eq!(linked.record.created_by, OTHER);
             let id = linked.record.id;
             let boot = linked.lifecycle.boot;
@@ -4086,6 +4115,7 @@ mod tests {
                 .new_disposable(
                     disposable(DisposableSource::Template { template, version }),
                     USER_CREATOR,
+                    GENERAL,
                 )
                 .await
                 .unwrap();
@@ -4319,9 +4349,17 @@ mod tests {
             });
             request.firewall = policy.clone();
             let before = fixture.backend.launches().len();
-            assert!(owner.new_disposable(request.clone(), OTHER).await.is_err());
+            assert!(
+                owner
+                    .new_disposable(request.clone(), OTHER, GENERAL)
+                    .await
+                    .is_err()
+            );
             assert_eq!(fixture.backend.launches().len(), before);
-            let guest = owner.new_disposable(request, USER_CREATOR).await.unwrap();
+            let guest = owner
+                .new_disposable(request, USER_CREATOR, GENERAL)
+                .await
+                .unwrap();
             let launches = fixture.backend.launches();
             assert_eq!(launches[before].policy, policy);
             let name = runtime(&guest.record, &guest.lifecycle);
@@ -4390,9 +4428,14 @@ mod tests {
             let request = disposable(source);
             let mut invalid = request.clone();
             invalid.minutes = 0;
-            assert!(owner.new_disposable(invalid, USER_CREATOR).await.is_err());
+            assert!(
+                owner
+                    .new_disposable(invalid, USER_CREATOR, GENERAL)
+                    .await
+                    .is_err()
+            );
             let first = owner
-                .new_disposable(request.clone(), USER_CREATOR)
+                .new_disposable(request.clone(), USER_CREATOR, GENERAL)
                 .await
                 .unwrap();
             assert_eq!(first.settings.network, ComputerNetwork::None);
@@ -4411,7 +4454,10 @@ mod tests {
             assert_eq!(reopened.get(name).await.unwrap().record.id, id);
             assert!(reopened.reconcile_private(&first, end).await.unwrap());
             assert!(owner.get(name).await.is_err());
-            let next = owner.new_disposable(request, USER_CREATOR).await.unwrap();
+            let next = owner
+                .new_disposable(request, USER_CREATOR, GENERAL)
+                .await
+                .unwrap();
             assert_ne!(next.record.id, id);
             assert_ne!(next.record.name, *name);
         });
@@ -4813,6 +4859,35 @@ mod tests {
             ));
             assert!(!accepted);
             assert!(!failed);
+        });
+    }
+
+    #[test]
+    fn failed_creation_forgets_home() {
+        let fixture = Fixture::new();
+        let release = space(&fixture.state, "Release");
+        let held = |computer| access(&fixture.state, release, computer);
+        fixture.backend.fail_next_create();
+        block_on(async {
+            let computers = fixture.open().await;
+            let request = CreateRequest {
+                space: Some(release),
+                ..request(NAME, IMAGE)
+            };
+            let mut listed = None;
+
+            let created = computers
+                .create_then(
+                    request,
+                    |computer| listed = Some((computer.record.id, held(computer.record.id))),
+                    |_, _| {},
+                )
+                .await;
+
+            assert!(created.is_err());
+            let (id, while_created) = listed.unwrap();
+            assert_eq!(while_created, Some(Access::Home));
+            assert_eq!(held(id), None);
         });
     }
 

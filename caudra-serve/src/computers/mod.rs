@@ -378,7 +378,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         RegistryError::Backend(BackendError::TimedOut(_)) => {
             (StatusCode::GATEWAY_TIMEOUT, REASON_TIMED_OUT)
         }
-        RegistryError::Store(ComputerStoreError::Session(_))
+        RegistryError::Store(ComputerStoreError::Session(_) | ComputerStoreError::Space(_))
         | RegistryError::Backend(BackendError::SpawnFailed(_) | BackendError::Runtime(_))
         | RegistryError::Catalog(_)
         | RegistryError::Settings { .. }
@@ -757,6 +757,7 @@ async fn create(
         network,
         firewall,
         project: body.project,
+        space: None,
         created_by: USER_CREATOR.to_owned(),
         archive: body.archive,
         admin: body.admin,

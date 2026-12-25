@@ -7,7 +7,8 @@ use caudra_storage::computers::{
     Launch, Lease, Lifecycle, LifecycleError, Origin, Sealed, SystemId, SystemState, Template,
     TemplateSource, TemplateSystem,
 };
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, SpaceId};
+use caudra_storage::spaces::GENERAL;
 use serde::{Deserialize, Serialize};
 
 use self::disposable::NewNode;
@@ -269,13 +270,14 @@ impl Computers {
     }
 
     pub async fn new_linked(&self, request: LinkedRequest) -> Result<Computer, RegistryError> {
-        self.new_linked_by(request, USER_CREATOR).await
+        self.new_linked_by(request, USER_CREATOR, GENERAL).await
     }
 
     pub async fn new_linked_by(
         &self,
         request: LinkedRequest,
         owner: &str,
+        space: SpaceId,
     ) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
         let firewall = match request.firewall {
@@ -307,7 +309,7 @@ impl Computers {
         };
         self.reserve_private(
             record,
-            Some(origin),
+            Some((origin, space)),
             request.home_gib,
             Some(request.version),
             firewall,
@@ -361,7 +363,7 @@ impl Computers {
         let preview = self
             .reserve_private(
                 record,
-                Some(origin),
+                Some((origin, GENERAL)),
                 home_gib,
                 None,
                 Policy::offline(),
@@ -413,10 +415,11 @@ impl Computers {
         self.expected(&draft.name, Some(&template)).await
     }
 
+    /// Records and boots `record`, a template draft when it has no `origin` and space of its own.
     async fn reserve_private(
         &self,
         record: ComputerRecord,
-        origin: Option<Origin>,
+        origin: Option<(Origin, SpaceId)>,
         home_gib: u32,
         version: Option<u32>,
         firewall: Policy,
@@ -428,7 +431,7 @@ impl Computers {
         let reserved = record.clone();
         let lease = self
             .with_store(move |store| match origin {
-                Some(origin) => store.insert_as(&reserved, &origin, &claim(None)),
+                Some((origin, space)) => store.insert_as(&reserved, &origin, space, &claim(None)),
                 None => store
                     .create_template(&reserved, &reserved.name, &claim(None))
                     .map(|(_, lease)| lease),

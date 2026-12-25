@@ -10,6 +10,7 @@ use caudra_storage::computers::{
     Intent, Lifecycle, Mirror, Origin, ProfileSource, Template,
 };
 use caudra_storage::id::{ComputerId, HubFirewallProfileId};
+use caudra_storage::spaces::GENERAL;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -601,7 +602,7 @@ impl Computers {
                 },
                 None => Origin::Independent { from: None },
             };
-            store.insert_as(&record, &origin, &claim)
+            store.insert_as(&record, &origin, GENERAL, &claim)
         })
         .await?;
         Ok(())

@@ -32,6 +32,7 @@ use caudra_computer::registry::{
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerKind, Lifecycle, SystemState};
 use caudra_storage::id::ComputerId;
+use caudra_storage::spaces::GENERAL;
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -249,6 +250,7 @@ async fn private(
                             home_gib,
                         },
                         owner,
+                        GENERAL,
                     )
                     .await;
             }
@@ -271,6 +273,7 @@ async fn private(
                 firewall: Policy::offline(),
             },
             owner,
+            GENERAL,
         )
         .await
 }
@@ -550,6 +553,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 network,
                 firewall: None,
                 project: None,
+                space: None,
                 created_by,
                 archive: None,
                 admin: AdminAccess::restricted_if(restrict_admin),

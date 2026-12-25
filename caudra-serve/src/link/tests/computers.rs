@@ -32,6 +32,7 @@ use caudra_storage::StateDir;
 use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
 use caudra_storage::id::{ComputerId, NodeId, SessionId};
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::GENERAL;
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -177,19 +178,22 @@ fn removed_computer(
     let computer = ComputerId::generate();
     let now = now_ms();
     store
-        .insert(&ComputerRecord {
-            id: computer,
-            name: NAME.into(),
-            backend: "fake".into(),
-            image_ref: IMAGE.into(),
-            image_digest: None,
-            project: None,
-            created_by: "user".into(),
-            created_ms: now,
-            used_ms: now,
-            desktop_port: None,
-            settings: "{}".into(),
-        })
+        .insert(
+            &ComputerRecord {
+                id: computer,
+                name: NAME.into(),
+                backend: "fake".into(),
+                image_ref: IMAGE.into(),
+                image_digest: None,
+                project: None,
+                created_by: "user".into(),
+                created_ms: now,
+                used_ms: now,
+                desktop_port: None,
+                settings: "{}".into(),
+            },
+            GENERAL,
+        )
         .unwrap();
     let lifecycle = store.lifecycle(computer).unwrap().unwrap();
     let binding = ComputerBinding {

@@ -769,6 +769,7 @@ mod tests {
     use crate::computers::tests::{claim, fixture, record};
     use crate::computers::{ComputerStore, LifecycleError, Origin, Reference};
     use crate::id::{ComputerId, HubFirewallProfileId};
+    use crate::spaces::GENERAL;
 
     const HUB: &str = "node_hub";
     const TENURE: &str = "tenure-one";
@@ -784,7 +785,12 @@ mod tests {
 
     fn running(store: &mut ComputerStore, name: &str) -> (ComputerId, u64) {
         let created = store
-            .insert_as(&record(name), &Origin::Independent { from: None }, &claim())
+            .insert_as(
+                &record(name),
+                &Origin::Independent { from: None },
+                GENERAL,
+                &claim(),
+            )
             .unwrap();
         store.finish(&created, true).unwrap();
         (created.computer, created.boot)
