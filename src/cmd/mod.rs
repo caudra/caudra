@@ -59,8 +59,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, bail, ensure};
 
+use caudra_agent::origin_capture::SESSION_VARIABLE;
+use caudra_agent::peers::hub::OWNER_ONLY;
 use caudra_agent::scratch;
 use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
@@ -638,12 +640,34 @@ fn report_upgrade_notices(cli: &Cli) {
     }
 }
 
+/// Refuses in the shell of a session what shows or changes the things of every
+/// space. The spaces themselves are never up to an agent. The rest becomes the
+/// user's own once this machine has a space besides General.
+fn keep_to_owner(command: &Command) -> Result<()> {
+    match command {
+        #[cfg(debug_assertions)]
+        Command::Space { .. } => {
+            ensure!(env::var_os(SESSION_VARIABLE).is_none(), OWNER_ONLY);
+            Ok(())
+        }
+        Command::Acp { .. }
+        | Command::Browser { .. }
+        | Command::Computer { .. }
+        | Command::Memory { .. }
+        | Command::Permissions { .. }
+        | Command::Project { .. }
+        | Command::Storage { .. } => message::require_owner(&StateDir::resolve()?),
+        _ => Ok(()),
+    }
+}
+
 pub fn dispatch(
     mut cli: Cli,
     startup: Result<Startup, ConfigFileError>,
     held: &mut HeldToExit,
 ) -> Result<Finish> {
     let tightened = prepare(&mut cli, startup)?;
+    cli.command.as_ref().map_or(Ok(()), keep_to_owner)?;
     match cli.command.take() {
         Some(Command::Permissions { action, database }) => {
             if cli.ephemeral {

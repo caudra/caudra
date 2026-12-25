@@ -1,25 +1,25 @@
 //! `caudra space`: the tree of spaces from the command line.
 
-use std::env;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 
-use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::projects;
 use caudra_agent::secrets::scope::move_remembered;
-use caudra_agent::spaces::owner::{self, Edit, SpaceChange};
+use caudra_agent::spaces::owner::{self, Edit, Item, OwnerError, SpaceChange, Written, words};
+use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::global_config_path;
+use caudra_config::limits::{Allowance, LimitPart};
+use caudra_config::spaces::SpaceView;
 use caudra_storage::StateDir;
-use caudra_storage::computers::ComputerStore;
-use caudra_storage::id::{AgentId, ComputerId, SpaceId};
+use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
-    ALL_SPACES, Access, ItemKind, NewSpace, PATH_SEPARATOR, Space, SpaceItem, SpaceSpend,
-    SpaceTree, Spaces, scoped,
+    ALL_SPACES, Access, ItemKind, NewSpace, PATH_SEPARATOR, SpaceTree, Spaces,
 };
 use color_eyre::Result;
-use color_eyre::eyre::{Context, OptionExt, ensure, eyre};
+use color_eyre::eyre::{Context, OptionExt, bail, ensure, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -31,8 +31,11 @@ use crate::cli::{OrNone, SpaceAction, SpaceEdit, SpaceItemArgs};
 const ACTOR: &str = "cli";
 const DATA_DIR: &str = "resolve data directory";
 const NO_GLOBAL_CONFIG: &str = "no global config directory";
-const ONLY_YOU: &str = "agents cannot change spaces; run this in your own terminal";
 const GONE: &str = "this space no longer exists";
+const SHELL_GETS_AROUND: &str =
+    "An agent with shell on this machine runs as you and can get around a space.";
+/// Starts the alias of an agent where people write it.
+const ALIAS_SIGN: char = '@';
 const INDENT: &str = "  ";
 const HISTORY_LIMIT: usize = 50;
 const FILE_VERSION: u32 = 1;
@@ -58,24 +61,10 @@ struct SpaceEntry {
 }
 
 pub(super) fn run(action: Option<SpaceAction>, json: bool) -> Result<()> {
-    let action = action.unwrap_or(SpaceAction::List);
-    ensure!(
-        reads(&action) || env::var_os(SESSION_VARIABLE).is_none(),
-        ONLY_YOU
-    );
     let state = StateDir::resolve().context(DATA_DIR)?;
     let config = global_config_path().ok_or_eyre(NO_GLOBAL_CONFIG)?;
+    let action = action.unwrap_or(SpaceAction::List);
     perform(&state, &config, action, json, &mut io::stdout().lock())
-}
-
-fn reads(action: &SpaceAction) -> bool {
-    matches!(
-        action,
-        SpaceAction::List
-            | SpaceAction::Show { .. }
-            | SpaceAction::History { .. }
-            | SpaceAction::Export
-    )
 }
 
 fn perform(
@@ -88,12 +77,12 @@ fn perform(
     let database = SessionDatabase::open_state(state)?;
     let spaces = database.spaces();
     let tree = spaces.tree()?;
-    let make = |edit| -> Result<Option<SpaceId>> {
+    let make = |edit| -> Result<Written> {
         let written = owner::edit(state, config, tree.revision(), edit, ACTOR, true)?;
-        for warning in written.warnings {
+        for warning in &written.warnings {
             eprintln!("warning: {warning}");
         }
-        Ok(written.space)
+        Ok(written)
     };
     let set_paused = |space: &str, paused| {
         let change = SpaceChange {
@@ -101,7 +90,7 @@ fn perform(
             ..SpaceChange::default()
         };
         let space = tree.find(space)?;
-        make(Edit::Change { space, change })
+        make(Edit::Change { space, change }).map(|written| written.space)
     };
     let shown = match action {
         SpaceAction::List => return list(&tree, json, out),
@@ -131,6 +120,7 @@ fn perform(
                 projects: Vec::new(),
                 preferences: false,
             })?
+            .space
         }
         SpaceAction::Set {
             space,
@@ -152,7 +142,33 @@ fn perform(
                 default_mode: edit.mode.map(|OrNone(mode)| mode),
                 paused: None,
             };
-            make(Edit::Change { space, change })?
+            make(Edit::Change { space, change })?.space
+        }
+        SpaceAction::Allow { space, part, item } => {
+            let space = tree.find(&space)?;
+            let what = match LimitPart::from_path(&part) {
+                Some(part) => Allowance::Item {
+                    part,
+                    item: item.clone(),
+                },
+                None => {
+                    let blocked = &tree.get(space).ok_or_eyre(GONE)?.limits.blocked;
+                    let call = blocked.iter().find(|call| call.to_string() == item);
+                    Allowance::Call(call.cloned().ok_or_else(|| {
+                        eyre!("{} has no blocked call {item:?}", tree.path(space))
+                    })?)
+                }
+            };
+            let written = make(Edit::Allow { space, what })?;
+            if written.change.is_none() {
+                eprintln!("note: {} allowed this already", tree.path(space));
+            }
+            for entry in written.removed.iter().filter(|entry| **entry != item) {
+                eprintln!(
+                    "note: this removed the entry {entry}, so everything it blocked is allowed now"
+                );
+            }
+            Some(space)
         }
         SpaceAction::Move { item, space } => {
             let space = tree.find(&space)?;
@@ -196,6 +212,7 @@ fn perform(
                 items: vec![(item.kind, key)],
                 access: (!stop).then_some(access),
             })?
+            .space
         }
         SpaceAction::Pause { space } => set_paused(&space, true)?,
         SpaceAction::Resume { space } => set_paused(&space, false)?,
@@ -213,29 +230,44 @@ fn perform(
             Some(into)
         }
     };
-    show(&spaces, shown.ok_or_eyre(GONE)?, json, out)
+    show(state, &spaces, shown.ok_or_eyre(GONE)?, json, out)
 }
 
-/// What the tree calls the thing `named`. A topic or a secret goes by its name
-/// in General or by `SPACE/NAME`.
+/// What the tree calls the thing `named`: by that key, by `SPACE/NAME`, or by a
+/// name that no other thing of its kind has.
 fn item_key(state: &StateDir, tree: &SpaceTree, named: &SpaceItemArgs) -> Result<String> {
-    Ok(match named.kind {
-        ItemKind::Project => projects::lookup(state, &named.item)?.id.to_string(),
-        ItemKind::Agent => named.item.parse::<AgentId>()?.to_string(),
-        ItemKind::Computer => match named.item.parse::<ComputerId>() {
-            Ok(computer) => computer.to_string(),
-            Err(_) => ComputerStore::open(state)?
-                .get(&named.item)?
-                .ok_or_else(|| eyre!("there is no computer {}", named.item))?
-                .id
-                .to_string(),
-        },
-        ItemKind::Topic | ItemKind::Secret => match named.item.rsplit_once(PATH_SEPARATOR) {
-            Some((space, name)) => scoped(tree.find(space)?, name),
-            None => named.item.clone(),
-        },
-        _ => named.item.clone(),
-    })
+    let SpaceItemArgs { kind, item } = named;
+    if *kind == ItemKind::Project {
+        return Ok(projects::lookup(state, item)?.id.to_string());
+    }
+    let mut known = owner::items(state)?;
+    known.retain(|known| known.kind == *kind);
+    if known.iter().any(|known| known.item == *item) {
+        return Ok(item.clone());
+    }
+    let (space, name) = match item.rsplit_once(PATH_SEPARATOR) {
+        Some((space, name)) => (Some(tree.find(space)?), name),
+        None => (None, item.strip_prefix(ALIAS_SIGN).unwrap_or(item)),
+    };
+    known.retain(|known| known.name == name && space.is_none_or(|space| known.home == space));
+    match known.as_slice() {
+        // The edit knows the ids of computers on other machines.
+        [] if *kind == ItemKind::Computer => Ok(item.clone()),
+        [] => Err(OwnerError::Unknown {
+            kind: *kind,
+            item: item.clone(),
+        }
+        .into()),
+        [only] => Ok(only.item.clone()),
+        several => {
+            let keys: Vec<_> = several.iter().map(|known| tree.name(&known.item)).collect();
+            bail!(
+                "more than one {} is named {name:?}; name one by its path or id: {}",
+                words(*kind),
+                keys.join(", ")
+            )
+        }
+    }
 }
 
 /// The limits in the file that `edit` names, which only [`owner::edit`] checks.
@@ -275,59 +307,95 @@ fn list(tree: &SpaceTree, json: bool, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// What a `space` with a budget spent in the current period of it.
-fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: &Space) -> Result<Option<SpaceSpend>> {
-    if space.limits.budget.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(owner::spent(spaces, tree, space.id)?.amount))
-}
-
-fn show(spaces: &Spaces<'_>, id: SpaceId, json: bool, out: &mut impl Write) -> Result<()> {
-    let tree = spaces.tree()?;
+fn show(
+    state: &StateDir,
+    spaces: &Spaces<'_>,
+    id: SpaceId,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let items = owner::items(state)?;
+    let tree = Arc::new(spaces.tree()?);
     let levels = tree.chain(id).ok_or_eyre(GONE)?;
     let space = levels.last().ok_or_eyre(GONE)?;
-    let items: Vec<SpaceItem> = tree.items().filter(|item| item.space == id).collect();
+    let view = SpaceView::of(id, Arc::clone(&tree))?;
+    let shell = view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME);
+    let held = items
+        .iter()
+        .filter_map(|item| Some((item, item.access(id)?, shown_name(&tree, item))));
     if json {
         let levels = levels
             .iter()
             .map(|level| {
+                let spent = level.limits.budget.is_some();
+                let spent = spent.then(|| owner::spent(spaces, &tree, level.id));
                 Ok(json!({
                     "id": level.id,
                     "path": tree.path(level.id),
                     "limits": level.limits,
-                    "spent": spent(spaces, &tree, level)?,
+                    "paused": level.paused,
+                    "spent": spent.transpose()?,
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
-        let shown =
-            json!({"space": space, "path": tree.path(id), "levels": levels, "items": items});
+        let items: Vec<_> = held
+            .map(|(item, access, name)| {
+                json!({
+                    "kind": item.kind,
+                    "item": item.item,
+                    "name": name,
+                    "space": id,
+                    "access": access,
+                })
+            })
+            .collect();
+        let shown = json!({
+            "space": space,
+            "path": tree.path(id),
+            "levels": levels,
+            "items": items,
+            "spent": owner::spent(spaces, &tree, id)?,
+            "shell": shell,
+        });
         return print_json(out, &shown);
     }
+    let from = |level: SpaceId| match level == id {
+        true => String::new(),
+        false => format!(" (from {})", tree.path(level)),
+    };
     writeln!(out, "{} ({id})", tree.path(id))?;
-    if space.paused {
-        writeln!(out, "paused")?;
+    for level in levels.iter().filter(|level| level.paused) {
+        writeln!(out, "paused{}", from(level.id))?;
     }
     if let Some(mode) = &space.default_mode {
         writeln!(out, "mode: {}", mode.as_str())?;
     }
     for level in &levels {
-        let from = if level.id == id {
-            String::new()
-        } else {
-            format!(" (from {})", tree.path(level.id))
-        };
+        let from = from(level.id);
         for (part, says) in level.limits.parts() {
             writeln!(out, "{part}: {says}{from}")?;
         }
-        if let Some(spent) = spent(spaces, &tree, level)? {
+        let budget = level.limits.budget.as_ref();
+        if budget.is_some() || level.id == id {
+            let spent = owner::spent(spaces, &tree, level.id)?.of(budget);
             writeln!(out, "spent: {spent}{from}")?;
         }
     }
-    for item in items {
-        writeln!(out, "{} {} ({})", item.kind, item.item, item.access)?;
+    for (item, access, name) in held {
+        writeln!(out, "{} {name} ({access})", item.kind)?;
+    }
+    if shell && tree.is_used() {
+        writeln!(out, "{SHELL_GETS_AROUND}")?;
     }
     Ok(())
+}
+
+/// The name of `item` that [`item_key`] finds it by.
+fn shown_name(tree: &SpaceTree, item: &Item) -> String {
+    if item.kind.is_named_per_space() {
+        return tree.name(&item.item);
+    }
+    item.label().to_owned()
 }
 
 fn history(
@@ -409,14 +477,21 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
 
     use caudra_config::config_file::CONFIG_FILE;
-    use caudra_storage::computers::ComputerRecord;
+    use caudra_config::limits::Refusal;
+    use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent};
+    use caudra_storage::computers::{ComputerRecord, ComputerStore};
+    use caudra_storage::id::AgentId;
+    use caudra_storage::messages::{MessageLog, Retention};
+    use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
     use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
-    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::spaces::limits::BLOCKED;
+    use caudra_storage::spaces::{GENERAL, SpaceSpend, scoped};
     use clap::Parser;
-    use color_eyre::eyre::bail;
+    use serde_json::{Value, from_value};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -433,13 +508,15 @@ mod tests {
     const COMPUTER: &str = "build-box";
     const COMPUTER_ID: &str = "pc_01h455vb4pex5vsknk084sn02q";
     const PROFILE: &str = "work";
+    const PROJECT: &str = "api";
+    const AGENT: &str = "deployer";
+    const TOPIC: &str = "ci.failed";
     const UNKNOWN: &str = "beacons";
     const GENERAL_NAME: &str = "General";
     const LIMITS: &str = "effort = \"high\"\n[tools]\nexcept = [\"shell\"]\n";
 
     /// The space `Caudra` with two limits and `Release` inside it with one,
-    /// next to General, which has an app, a saved secret, a computer and a
-    /// browser profile.
+    /// next to General, which has one thing of every kind.
     fn nested() -> (TempDir, StateDir) {
         let directory = tempdir().unwrap();
         let state = StateDir::from_path(directory.path().join("state"));
@@ -475,6 +552,36 @@ mod tests {
         let mut computers = ComputerStore::open(&state).unwrap();
         computers.insert(&computer, GENERAL).unwrap();
         save_remembered_secret(&state, SECRET, VALUE).unwrap();
+        let projects = database.project_registry();
+        projects
+            .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap();
+        let retention = Retention {
+            days: 1,
+            max_messages: 1,
+        };
+        let mut log = MessageLog::open(&state, &retention, 0).unwrap();
+        log.save_topic(TOPIC, "", false, 0, 0).unwrap();
+        let agent = NewAgent {
+            id: AgentId::generate(),
+            node: LOCAL_NODE.to_owned(),
+            origin_hub: LOCAL_NODE.to_owned(),
+            generated: false,
+            created_ms: 0,
+        };
+        let definition: AgentDefinition = from_value(json!({
+            "cwd": "/",
+            "mode": "build",
+            "inbound_policy": "ask",
+            "permission_ceiling": "ask",
+            "enabled": true,
+            "wake": {"max_concurrent": 1, "per_hour": 1},
+        }))
+        .unwrap();
+        let mut agents = AgentRegistry::open(&state).unwrap();
+        agents
+            .create_in(GENERAL, &agent, Some(AGENT), &definition, 0)
+            .unwrap();
         (directory, state)
     }
 
@@ -501,6 +608,10 @@ mod tests {
         Ok(String::from_utf8(out)?)
     }
 
+    fn shown_json(state: &StateDir, space: &str) -> Value {
+        serde_json::from_str(&ran(state, &["show", space, "--json"]).unwrap()).unwrap()
+    }
+
     #[test]
     fn a_space_shows_its_limits_and_the_ones_above_it() {
         let (_directory, state) = nested();
@@ -513,7 +624,8 @@ mod tests {
              tools: all except shell (from Caudra)\n\
              effort: at most high (from Caudra)\n\
              budget: $20 a day (from Caudra)\n\
-             spent: $0.00, 0 tokens (from Caudra)\n"
+             spent: $0.00 of $20 today (from Caudra)\n\
+             spent: $0.00 this month\n"
         );
         assert_eq!(
             ran(&state, &[]).unwrap(),
@@ -528,7 +640,8 @@ mod tests {
         assert!(renamed.contains("mode: yolo\ntools: all except shell"));
         let cleared = ["set", "Client", "--mode", "none", "--budget", "none"];
         let cleared = ran(&state, &cleared).unwrap();
-        assert!(cleared.ends_with("tools: all except shell\neffort: at most high\n"));
+        let limits = "tools: all except shell\neffort: at most high\nspent: $0.00 this month\n";
+        assert!(cleared.ends_with(limits), "{cleared}");
         assert!(!cleared.contains("mode"));
     }
 
@@ -545,20 +658,18 @@ mod tests {
 
         assert_eq!(refused.unwrap_err().to_string(), limits::NO_LIMITS);
         assert_eq!(kept, before);
-        assert!(cleared.ends_with(")\nmode: yolo\n"), "{cleared}");
+        assert!(cleared.contains(")\nmode: yolo\nspent: $0.00"), "{cleared}");
     }
 
     #[test_case(&["pause", INNER], "paused\n" ; "pause")]
-    #[test_case(&["move", "app", APP, INNER], "app builds (home)\n" ; "move_an_item")]
     #[test_case(&["share", "app", APP, INNER], "app builds (use)\n" ; "share")]
     #[test_case(&["share", "app", APP, INNER, "--read"], "app builds (read)\n" ; "share_to_read")]
     #[test_case(&["share", "secret", SECRET, INNER], "secret GH_TOKEN (use)\n" ; "share_a_secret")]
-    #[test_case(&["move", "memory", COLLECTION, INNER], "memory default (home)\n" ; "move_a_collection")]
     #[test_case(&["share", "memory", COLLECTION, INNER], "memory default (read)\n" ; "share_a_collection")]
     #[test_case(&["share", "memory", COLLECTION, INNER, "--use"], "memory default (use)\n" ; "share_a_collection_to_change")]
-    #[test_case(&["move", "computer", COMPUTER, INNER], "computer pc_01h455vb4pex5vsknk084sn02q (home)\n" ; "move_a_computer_by_name")]
-    #[test_case(&["share", "computer", COMPUTER_ID, INNER], "computer pc_01h455vb4pex5vsknk084sn02q (use)\n" ; "share_a_computer_by_id")]
-    #[test_case(&["move", "browser_profile", PROFILE, INNER], "browser_profile work (home)\n" ; "move_a_browser_profile")]
+    #[test_case(&["share", "computer", COMPUTER_ID, INNER], "computer build-box (use)\n" ; "share_a_computer_by_id")]
+    #[test_case(&["share", "agent", "@deployer", INNER], "agent deployer (use)\n" ; "share_an_agent_by_its_alias")]
+    #[test_case(&["share", "agent", "General/deployer", INNER], "agent deployer (use)\n" ; "share_an_agent_by_its_path")]
     fn a_change_shows_the_space_it_changed(args: &[&str], expected: &str) {
         let (_directory, state) = nested();
         let before = ran(&state, &["show", INNER]).unwrap();
@@ -573,6 +684,8 @@ mod tests {
     #[test_case("share", "app", UNKNOWN ; "shared_app")]
     #[test_case("move", "secret", UNKNOWN ; "moved_secret")]
     #[test_case("move", "computer", UNKNOWN ; "moved_computer")]
+    #[test_case("move", "topic", UNKNOWN ; "moved_topic")]
+    #[test_case("share", "agent", UNKNOWN ; "shared_agent")]
     #[test_case("share", "browser_profile", UNKNOWN ; "shared_browser_profile")]
     #[test_case("share", "secret", "Caudra/GH_TOKEN" ; "shared_secret_of_another_space")]
     fn an_unknown_item_is_refused(action: &str, kind: &str, item: &str) {
@@ -583,20 +696,175 @@ mod tests {
         assert_eq!(ran(&state, &["show", INNER]).unwrap(), before);
     }
 
+    /// What `space` has of its own, by kind, as `caudra space show` prints it.
+    fn homes(state: &StateDir, space: &str) -> BTreeMap<String, String> {
+        let shown = ran(state, &["show", space]).unwrap();
+        let home = |line: &str| {
+            let (kind, name) = line.strip_suffix(" (home)")?.split_once(' ')?;
+            Some((kind.to_owned(), name.to_owned()))
+        };
+        shown.lines().filter_map(home).collect()
+    }
+
     #[test]
-    fn a_secret_moves_between_spaces_by_its_path() {
+    fn what_show_prints_can_be_moved() {
         let (_directory, state) = nested();
-        ran(&state, &["move", "secret", SECRET, INNER]).unwrap();
+        let held = homes(&state, GENERAL_NAME);
+        let kinds = [
+            "agent",
+            "app",
+            "browser_profile",
+            "computer",
+            "memory",
+            "project",
+            "secret",
+            "topic",
+        ];
+        assert!(held.keys().eq(kinds), "{held:?}");
+
+        for (kind, name) in &held {
+            ran(&state, &["move", kind, name, INNER]).unwrap();
+        }
+        let moved = homes(&state, INNER);
+        assert!(moved.keys().eq(kinds), "{moved:?}");
+        assert_eq!(moved["topic"], "Caudra/Release/ci.failed");
         assert_eq!(remembered(&state, GENERAL_NAME), None);
         assert_eq!(remembered(&state, INNER).as_deref(), Some(VALUE));
 
-        ran(
-            &state,
-            &["move", "secret", "Caudra/Release/GH_TOKEN", GENERAL_NAME],
-        )
-        .unwrap();
-        assert_eq!(remembered(&state, INNER), None);
+        for (kind, name) in &moved {
+            ran(&state, &["move", kind, name, GENERAL_NAME]).unwrap();
+        }
+        assert_eq!(homes(&state, GENERAL_NAME), held);
+        assert_eq!(homes(&state, INNER), BTreeMap::new());
         assert_eq!(remembered(&state, GENERAL_NAME).as_deref(), Some(VALUE));
+    }
+
+    #[test]
+    fn a_name_two_things_have_lists_both() {
+        let (_directory, state) = nested();
+        ran(&state, &["move", "secret", SECRET, INNER]).unwrap();
+        save_remembered_secret(&state, &key(&state, OUTER), OTHER_VALUE).unwrap();
+        let refused = ran(&state, &["share", "secret", SECRET, GENERAL_NAME]);
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "more than one secret is named \"GH_TOKEN\"; name one by its path or id: Caudra/GH_TOKEN, Caudra/Release/GH_TOKEN"
+        );
+    }
+
+    #[test]
+    fn show_says_which_space_pauses_it() {
+        let (_directory, state) = nested();
+        ran(&state, &["pause", OUTER]).unwrap();
+        let shown = ran(&state, &["show", INNER]).unwrap();
+        assert!(
+            shown.contains(")\npaused (from Caudra)\nmode: ask\n"),
+            "{shown}"
+        );
+        let json = shown_json(&state, INNER);
+        let paused: Vec<_> = json["levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| &level["paused"])
+            .collect();
+        assert_eq!(paused, [false, true, false]);
+    }
+
+    #[test]
+    fn show_says_what_a_space_without_a_budget_spent() {
+        let (_directory, state) = nested();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let inner = spaces.tree().unwrap().find(INNER).unwrap();
+        spaces.charge(inner, SpaceSpend::new(3.1, 120)).unwrap();
+        let shown = ran(&state, &["show", INNER]).unwrap();
+        assert!(
+            shown.contains("\nspent: $3.10 of $20 today (from Caudra)\nspent: $3.10 this month\n"),
+            "{shown}"
+        );
+        let json = shown_json(&state, INNER);
+        assert_eq!(
+            json["spent"],
+            json!({"usd": 3.1, "tokens": 120, "per": "month"})
+        );
+        assert_eq!(json["levels"][1]["spent"]["per"], "day");
+        assert_eq!(json["levels"][2]["spent"], Value::Null);
+    }
+
+    #[test_case(GENERAL_NAME, true ; "in_a_space_that_allows_it")]
+    #[test_case(OUTER, false ; "in_a_space_that_blocks_it")]
+    #[test_case(INNER, false ; "inside_one_that_blocks_it")]
+    fn show_warns_that_a_shell_gets_around_a_space(space: &str, warns: bool) {
+        let (_directory, state) = nested();
+        let shown = ran(&state, &["show", space]).unwrap();
+        assert_eq!(
+            shown.ends_with(&format!("{SHELL_GETS_AROUND}\n")),
+            warns,
+            "{shown}"
+        );
+    }
+
+    /// Limits that block `item` under the name `part`, such as `models.chat`.
+    fn blocking(part: &str, item: &str) -> Limits {
+        let blocks = match part {
+            BLOCKED => {
+                let (tool, scope) = item.split_once(' ').unwrap();
+                json!([{"tool": tool, "scope": scope}])
+            }
+            _ => json!({"except": [item]}),
+        };
+        let nested = part
+            .rsplit('.')
+            .fold(blocks, |held, name| json!({name: held}));
+        from_value(nested).unwrap()
+    }
+
+    #[test_case("Client" ; "in_one_word")]
+    #[test_case("Bob's \"new\" app" ; "with_blanks_and_quotes")]
+    fn the_command_a_refusal_names_lifts_it(name: &str) {
+        const ITEM: &str = "example.com";
+        const CALL: &str = "shell git push *";
+        let (_directory, state) = nested();
+        ran(&state, &["new", name]).unwrap();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let id = spaces.tree().unwrap().at(name).unwrap();
+        let refusal = |part: Option<LimitPart>| {
+            let view = SpaceView::of(id, Arc::new(spaces.tree().unwrap())).unwrap();
+            match part {
+                Some(part) => view.limits().check(part, ITEM).err().map(Refusal::from),
+                None => {
+                    let level = view.limits().levels().last().unwrap();
+                    let call = level.limits().blocked.first()?.clone();
+                    let by = level.owner().clone();
+                    Some(Refusal::BlockedCall { call, by })
+                }
+            }
+        };
+        for part in LimitPart::ALL.map(Some).into_iter().chain([None]) {
+            let limits = match part {
+                Some(part) => blocking(part.path(), ITEM),
+                None => blocking(BLOCKED, CALL),
+            };
+            spaces
+                .update(id, None, ACTOR, |space| space.limits = limits)
+                .unwrap();
+            let command = owner::allow_command(&refusal(part).unwrap()).unwrap();
+            let words = shell_words::split(&command).unwrap();
+            let args: Vec<_> = words[2..].iter().map(String::as_str).collect();
+            ran(&state, &args).unwrap();
+            assert_eq!(refusal(part), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_is_not_blocked_cannot_be_allowed() {
+        let (_directory, state) = nested();
+        let refused = ran(&state, &["allow", INNER, BLOCKED, "shell git push"]);
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "Caudra/Release has no blocked call \"shell git push\""
+        );
     }
 
     #[test]

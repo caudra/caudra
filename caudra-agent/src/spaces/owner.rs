@@ -7,7 +7,9 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::limits::{Allowance, Level, LevelError, LimitPart, ModelUse, allow};
+use caudra_config::limits::{
+    Allowance, Blocked, Level, LevelError, LevelOwner, LimitPart, ModelUse, Refusal, allow,
+};
 use caudra_config::spaces::{Price, SpaceView};
 use caudra_providers::provider_accounts::check_provider;
 use caudra_providers::spending::price;
@@ -24,14 +26,15 @@ use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
-use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
+use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
     ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Revision, SpaceError,
     SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
 };
 use caudra_storage::{StateClass, StateDir};
 use color_eyre::eyre;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
@@ -45,6 +48,7 @@ const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
 const CENTS: u64 = 100;
 const MICROS_PER_CENT: u64 = 10_000;
 const NO_CENTS: &str = ".00";
+const ALLOW_COMMAND: [&str; 3] = ["caudra", "space", "allow"];
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
@@ -98,7 +102,7 @@ pub fn sentence(text: &impl Display) -> String {
 }
 
 /// `kind` as people write it.
-fn words(kind: ItemKind) -> String {
+pub fn words(kind: ItemKind) -> String {
     kind.as_str().replace('_', " ")
 }
 
@@ -747,11 +751,21 @@ pub struct Share {
 }
 
 impl Item {
-    fn label(&self) -> &str {
+    /// Its name, or its key when it has none.
+    pub fn label(&self) -> &str {
         match self.name.as_str() {
             "" => &self.item,
             name => name,
         }
+    }
+
+    /// What `space` may do with it by a row of its own, `None` without one.
+    pub fn access(&self, space: SpaceId) -> Option<Access> {
+        if self.home == space {
+            return Some(Access::Home);
+        }
+        let share = self.shared.iter().find(|share| share.space == space);
+        share.map(|share| share.access)
     }
 }
 
@@ -923,6 +937,16 @@ impl Spent {
     }
 }
 
+impl Serialize for Spent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut spent = serializer.serialize_struct("Spent", 3)?;
+        spent.serialize_field("usd", &self.amount.usd())?;
+        spent.serialize_field("tokens", &self.amount.tokens)?;
+        spent.serialize_field("per", &self.per)?;
+        spent.end()
+    }
+}
+
 fn dollars(micros: u64) -> String {
     let cents = micros.saturating_add(MICROS_PER_CENT / 2) / MICROS_PER_CENT;
     format!("${}.{:02}", format_integer(cents / CENTS), cents % CENTS)
@@ -938,6 +962,21 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
     let period = per.around(day_of(now_millis()));
     let amount = spaces.spend(&tree.within(space), period)?;
     Ok(Spent { amount, per })
+}
+
+/// The command that lifts what `refusal` names, `None` unless the limits of a
+/// space block it. A budget or a pause is not lifted by allowing an item.
+pub fn allow_command(refusal: &Refusal) -> Option<String> {
+    let (part, item, by) = match refusal {
+        Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item.clone(), by),
+        Refusal::BlockedCall { call, by } => (BLOCKED, call.to_string(), by),
+        _ => return None,
+    };
+    let LevelOwner::Space { name, .. } = by else {
+        return None;
+    };
+    let command = ALLOW_COMMAND.into_iter().chain([name, part, &item]);
+    Some(shell_words::join(command))
 }
 
 /// A page of what changed, the newest first.
@@ -1272,6 +1311,32 @@ mod tests {
         let mut stored: StoredSession = database.load(session).unwrap();
         change(&mut stored);
         database.save(&stored, None).unwrap();
+    }
+
+    #[test]
+    fn only_a_space_that_blocks_names_a_command() {
+        let blocks_the_shell = |by| {
+            Refusal::from(Blocked {
+                part: LimitPart::Tool,
+                item: SHELL_TOOL_NAME.to_owned(),
+                by,
+            })
+        };
+        let space = LevelOwner::Space {
+            id: GENERAL,
+            name: NEW.to_owned(),
+        };
+        assert_eq!(
+            allow_command(&blocks_the_shell(space.clone())).as_deref(),
+            Some("caudra space allow Release tools shell")
+        );
+        for refusal in [
+            blocks_the_shell(LevelOwner::Task(TITLE.to_owned())),
+            blocks_the_shell(LevelOwner::Agent(ALIAS.to_owned())),
+            Refusal::Paused { by: space },
+        ] {
+            assert_eq!(allow_command(&refusal), None, "{refusal}");
+        }
     }
 
     fn remember(fixture: &Fixture, space: SpaceId, name: &str, value: &str) {

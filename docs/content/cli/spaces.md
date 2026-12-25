@@ -18,9 +18,10 @@ caudra space show Release
 | Command | Action |
 |---|---|
 | `list` | Print the spaces, each below the one it is in. `caudra space` alone does the same |
-| `show <SPACE>` | Print the limits of a space and where each comes from, what the space spent, and what belongs to it |
+| `show <SPACE>` | Print the limits of a space and where each comes from, what the space spent, whether it is paused, and what belongs to it |
 | `new <NAME>` | Create a space |
 | `set <SPACE>` | Change a space. `--name` renames it |
+| `allow <SPACE> <PART> <ITEM>` | [Allow something the space blocks](#allow-what-a-space-blocks) |
 | `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes its sessions along |
 | `share <KIND> <ITEM> <SPACE>` | [Let another space use something](/docs/spaces/#share-something-with-another-space), or only read it |
 | `pause <SPACE>`, `resume <SPACE>` | Stop the work in a space and in every space inside it, then let agents work there again |
@@ -30,7 +31,7 @@ caudra space show Release
 
 - Name a space by its name, by its path such as `Acme/Release`, or by its ID. If several spaces have the name, Caudra prints their paths and changes nothing.
 - The baseline of all spaces is called `All spaces`.
-- `<KIND>` is `project`, `memory`, `computer`, `browser_profile`, `agent`, `topic`, `app` or `secret`. `<ITEM>` is its name or ID.
+- `<KIND>` is `project`, `memory`, `computer`, `browser_profile`, `agent`, `topic`, `app` or `secret`. `<ITEM>` is its name or ID as `caudra space show` prints it. Outside `General`, the name of a topic or a secret starts with its space, such as `Acme/GH_TOKEN`.
 - Only you can run these commands. They are refused in the shell of an agent.
 
 | Flag | Description |
@@ -42,6 +43,20 @@ caudra space show Release
 | `--read`, `--use` | With `share`, let the other space read only, or use it. Memory is read only by default, and everything else is shared for use |
 | `--stop` | With `share`, stop sharing |
 | `--json` | Print JSON |
+
+### Allow what a space blocks
+
+`caudra space allow` lifts one limit of a space. `<PART>` is the part of its [limits](/docs/spaces/limits/#write-limits-in-a-file) that blocks something, and `<ITEM>` is what to allow:
+
+```bash
+caudra space allow Release websites docs.rs
+caudra space allow Release models.chat anthropic/claude-opus-5
+caudra space allow Release blocked "shell git push *"
+```
+
+- Under `blocked`, name the whole entry in one argument.
+- If a pattern such as `anthropic/*` blocks the item, the whole pattern goes. Caudra then says that everything it blocked is allowed now.
+- Only the limits of the space you name change. When a space around it blocks the item too, allow it there as well.
 
 ### Copy spaces with a file
 

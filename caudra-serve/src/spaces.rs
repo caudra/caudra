@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use caudra_agent::mcp::config::{McpConfigSource, RawTransport, read_config};
-use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange, Written, sentence};
+use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange, Spent, Written, sentence};
 use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::limits::{Allowance, LimitPart};
@@ -36,7 +36,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::limits::{BlockedCall, BudgetPeriod, ItemSet, Limits};
+use caudra_storage::spaces::limits::{BlockedCall, ItemSet, Limits};
 use caudra_storage::spaces::{Access, ItemKind, SpaceError};
 use caudra_storage::thinking::EFFORT_LEVELS;
 use http::StatusCode;
@@ -346,14 +346,7 @@ struct SpaceRow {
     /// Whether its limits and those of the spaces around it allow commands on
     /// this machine.
     shell: bool,
-    spent: SpentView,
-}
-
-#[derive(Serialize)]
-struct SpentView {
-    usd: f64,
-    tokens: u64,
-    per: BudgetPeriod,
+    spent: Spent,
 }
 
 async fn spaces(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
@@ -368,7 +361,6 @@ fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
     let mut rows = Vec::new();
     for (depth, space) in tree.outline() {
         let view = SpaceView::of(space.id, Arc::clone(&tree));
-        let spent = owner::spent(&spaces, &tree, space.id)?;
         rows.push(SpaceRow {
             id: space.id,
             parent: space.parent,
@@ -379,11 +371,7 @@ fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
             default_mode: space.default_mode.clone(),
             paused: space.paused,
             shell: view.is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
-            spent: SpentView {
-                usd: spent.amount.usd(),
-                tokens: spent.amount.tokens,
-                per: spent.per,
-            },
+            spent: owner::spent(&spaces, &tree, space.id)?,
         });
     }
     Ok(SpacesView {

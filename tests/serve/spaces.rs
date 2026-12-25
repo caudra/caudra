@@ -1021,19 +1021,30 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
     assert_eq!(told, exist);
 }
 
-/// Whether `command` in the shell of a session tells its agent to leave it to the owner.
+/// Whether `command` in the shell of a session tells its agent to leave it to the owner, and
+/// nothing else.
 fn refused_in_a_session(home: &Home, command: &[&str]) -> bool {
     let mut command = home.caudra(command);
     let session = SessionId::generate().to_string();
     let output = command.env(SESSION_VARIABLE, session).output();
-    String::from_utf8_lossy(&output.expect("caudra runs").stderr).contains(OWNER_ONLY)
+    let output = output.expect("caudra runs");
+    let refused = String::from_utf8_lossy(&output.stderr).contains(OWNER_ONLY);
+    assert!(!refused || output.stdout.is_empty(), "{output:?}");
+    refused
 }
 
 #[test_case(&["message", "log"]; "message_log")]
 #[test_case(&["message", "check"]; "message_check")]
 #[test_case(&["agents", "list"]; "agents_list")]
 #[test_case(&["commissions", "list"]; "commissions_list")]
-fn a_session_manages_messages_only_while_general_is_the_only_space(command: &[&str]) {
+#[test_case(&["project", "list"]; "project_list")]
+#[test_case(&["memory", "collections"]; "memory_collections")]
+#[test_case(&["browser", "profile", "list"]; "browser_profile_list")]
+#[test_case(&["computer", "list"]; "computer_list")]
+#[test_case(&["storage", "sessions"]; "storage_sessions")]
+#[test_case(&["permissions", "inventory"]; "permissions_inventory")]
+#[test_case(&["acp"]; "acp")]
+fn a_session_sees_what_every_space_has_only_while_general_is_the_only_one(command: &[&str]) {
     let home = Home::new();
 
     let alone = refused_in_a_session(&home, command);
@@ -1045,7 +1056,13 @@ fn a_session_manages_messages_only_while_general_is_the_only_space(command: &[&s
 #[test_case(&["agents", "create", "--cwd", "/", "--limits", "limits.toml"]; "create")]
 #[test_case(&["agents", "edit", "deployer", "--limits", "limits.toml"]; "edit")]
 #[test_case(&["agents", "edit", "deployer", "--no-limits"]; "edit_to_none")]
-fn a_session_never_sets_the_limits_of_an_agent(command: &[&str]) {
+#[test_case(&["space", "list"]; "space_list")]
+#[test_case(&["space", "show", GENERAL]; "space_show")]
+#[test_case(&["space", "history"]; "space_history")]
+#[test_case(&["space", "export"]; "space_export")]
+#[test_case(&["space", "new", OWNER]; "space_new")]
+#[test_case(&["space", "pause", GENERAL]; "space_pause")]
+fn a_session_never_manages_spaces_or_sets_the_limits_of_an_agent(command: &[&str]) {
     assert!(refused_in_a_session(&Home::new(), command));
 }
 

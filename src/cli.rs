@@ -19,6 +19,7 @@ use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
 use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
+use caudra_config::limits::LimitPart;
 use caudra_config::{ComputersConfig, Feature, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
@@ -34,7 +35,7 @@ use caudra_storage::messages::{
 use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
+use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod};
 use caudra_storage::spaces::{ItemKind, PATH_SEPARATOR};
 use caudra_storage::usage_merge::{UsageCutoff, UsageSubject};
 use caudra_storage::version::UpdateChannel;
@@ -2663,6 +2664,16 @@ pub enum SpaceAction {
         item: SpaceItemArgs,
         space: String,
     },
+    /// Allow something a space blocks, such as a tool or a website
+    Allow {
+        /// The space that blocks it
+        space: String,
+        /// The part of its limits that blocks it
+        #[arg(value_parser = limit_part_parser())]
+        part: String,
+        /// What to allow. Under blocked it is the whole entry in one argument, such as "shell git push *"
+        item: String,
+    },
     /// Let another space use something without moving it there
     Share {
         #[command(flatten)]
@@ -2735,6 +2746,12 @@ impl<T> OrNone<T> {
         let set = (value != NONE).then(|| parse(value)).transpose()?;
         Ok(Self(set))
     }
+}
+
+/// The names of the parts `caudra space allow` can change.
+fn limit_part_parser() -> PossibleValuesParser {
+    let parts = LimitPart::ALL.map(LimitPart::path).into_iter();
+    PossibleValuesParser::new(parts.chain([BLOCKED]))
 }
 
 fn parse_space_mode(value: &str) -> Result<OrNone<PermissionMode>, String> {

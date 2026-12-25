@@ -62,7 +62,7 @@ pub enum LimitPart {
 }
 
 impl LimitPart {
-    const ALL: [Self; 12] = [
+    pub const ALL: [Self; 12] = [
         Self::Tool,
         Self::Website,
         Self::Model(ModelUse::Chat),

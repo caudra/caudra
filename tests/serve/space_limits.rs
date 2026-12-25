@@ -6,6 +6,7 @@ use std::fs;
 
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::{Value, json};
+use test_case::test_case;
 
 use super::eventually;
 use super::space_hub::{
@@ -20,6 +21,7 @@ const NO_LISTING: &str = "[tools]\nexcept = [\"file_glob\"]\n";
 const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
 const WALLED: &str = "is not open to the agents of this space";
 const PAUSED: &str = "is paused";
+const RELEASE_PAUSED: &str = r#"The space "Release" is paused"#;
 const SPENT: &str = "has spent its budget of 5 tokens a day";
 const TASK: &str = "Survey";
 const TASK_BLOCKED: &str = "The task \\\"Survey\\\" blocks the tool file_glob";
@@ -130,6 +132,30 @@ fn limits_hold_in_a_resumed_session_and_in_a_headless_run() {
     let mut headless = hub.home.caudra(&["--print", "--prompt", PROMPT]);
     run(headless.current_dir(&folder));
     blocked();
+}
+
+/// Nothing goes on with the turn of a run that has ended, so it only says why it ended.
+#[test_case("text"; "text")]
+#[test_case("json"; "json")]
+#[test_case("stream-json"; "stream_json")]
+fn a_run_its_space_refuses_fails_like_any_other(format: &str) {
+    let hub = Hub::start();
+    run(&mut hub.space(&["pause", OWNER]));
+    let command = ["--print", "--output-format", format, "--prompt", PROMPT];
+    let mut headless = hub.home.caudra(&command);
+    let output = headless.current_dir(hub.folder(OWNER)).output();
+    let output = output.expect("caudra runs");
+    let told = String::from_utf8(output.stdout).expect("UTF-8");
+    let last = told.lines().last().unwrap_or_default();
+    let result = serde_json::from_str::<Value>(last)
+        .map_or_else(|_| json!(last), |result| result["result"].clone());
+
+    assert_eq!(
+        (output.status.code(), result),
+        (Some(1), json!(RELEASE_PAUSED)),
+        "{told}"
+    );
+    assert!(hub.model.requests().is_empty());
 }
 
 /// A task answers to the limits of the call that started it, and the session goes on without them.
