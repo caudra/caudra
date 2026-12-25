@@ -22,17 +22,16 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use caudra_agent::secrets::scope::hand_over_after_hub;
+use caudra_config::global_config_path;
 use caudra_link::control::{Control, LIBRARY_FEATURE, Message};
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::{
-    Channel, ChannelKind, CloseCode, Link, LinkError, Management, OpenHeader, Responder,
-};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::StateDir;
 #[cfg(caudra_computers)]
 use caudra_storage::computers::ComputerStore;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
-use caudra_storage::spaces::SpaceError;
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use serde::{Deserialize, Serialize};
@@ -438,11 +437,7 @@ impl LinkHub {
         if kind == NodeKind::Local {
             return Err(SHARES_STATE);
         }
-        let managed = self
-            .linked()
-            .get(id)
-            .is_some_and(|node| node.management == Management::Managing);
-        if !managed {
+        if !self.manages(id) {
             return Err(NOT_MANAGED);
         }
         if !self.library_sync.syncing().insert(id.to_owned()) {
@@ -799,7 +794,8 @@ pub(super) fn changing_management<T>(
 /// the node, or this machine's own hub while none manages it: a root with
 /// no readable manifest, as a sync cut short or a newer build leaves, holds
 /// nothing a hub may keep. The spaces another hub gave the node are released,
-/// as [`caudra_storage::spaces::Spaces::release`] says.
+/// as [`caudra_storage::spaces::Spaces::release`] says, and the secrets of the
+/// spaces a hub deleted go to their heirs.
 fn settle_locked(
     store: &LinkStore,
     root: &Path,
@@ -812,11 +808,18 @@ fn settle_locked(
     let managing_hub = managing.as_ref().map(|(hub, _)| hub.as_str());
     if store.root().join(SESSIONS_DB_FILE).is_file() {
         let state = StateDir::from_path(store.root().to_owned());
-        let released = SessionDatabase::open_state(&state)
-            .map_err(SpaceError::from)
-            .and_then(|database| database.spaces().release(managing_hub));
-        if let Err(error) = released {
-            tracing::warn!(%error, "could not release the spaces of a hub that no longer manages this machine");
+        match SessionDatabase::open_state(&state) {
+            Ok(database) => {
+                if let Err(error) = database.spaces().release(managing_hub) {
+                    tracing::warn!(%error, "could not release the spaces of a hub that no longer manages this machine");
+                }
+                if let Some(config) = global_config_path() {
+                    hand_over_after_hub(&database, &config);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not open the spaces of this machine");
+            }
         }
         #[cfg(caudra_computers)]
         match ComputerStore::open(&state) {

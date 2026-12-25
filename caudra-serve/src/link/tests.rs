@@ -451,6 +451,8 @@ struct TestNode {
     store: Option<Arc<LinkStore>>,
     live_policy: Option<LiveNodePolicy>,
     kind: ProcessKind,
+    /// What the node changes of its hello.
+    says: fn(&mut Hello),
 }
 
 impl TestNode {
@@ -458,6 +460,12 @@ impl TestNode {
     /// `caudra node` does, so it hears the provider accounts its hub lends.
     fn with_store(mut self) -> Self {
         self.store = Some(Arc::new(LinkStore::open(self.root()).unwrap()));
+        self
+    }
+
+    /// The node saying of itself what `says` changes.
+    fn saying(mut self, says: fn(&mut Hello)) -> Self {
+        self.says = says;
         self
     }
 
@@ -619,6 +627,7 @@ impl TestNode {
             store: None,
             live_policy: None,
             kind: ProcessKind::Headless,
+            says: |_| {},
         }
     }
 
@@ -699,7 +708,7 @@ impl TestNode {
             .managing_hub(now_ms())?
             .filter(|(managing, _)| pin.as_ref().is_some_and(|pin| pin.id == *managing))
             .map(|(_, enrollment)| enrollment.tenure().clone());
-        let options = LinkOptions {
+        let mut options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
                 link_versions,
@@ -725,6 +734,7 @@ impl TestNode {
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),
         };
+        (self.says)(&mut options.hello);
         let (link, driver) = Link::start(session, options)?;
         let driven = self.runtime.spawn(driver);
         let told = link.clone();
@@ -2573,11 +2583,13 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         node.to_owned(),
         LinkedNode {
             kind,
+            label: node.to_owned(),
             scopes: Scope::all(),
             instances: Vec::new(),
             sessions: BTreeMap::from([(session, announced)]),
             watched: Watched::default(),
             management: Management::Operational,
+            spaces: Default::default(),
         },
     );
 }

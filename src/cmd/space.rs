@@ -587,6 +587,23 @@ mod tests {
     }
 
     #[test]
+    fn the_next_deletion_finishes_one_that_stopped_before_its_secrets_moved() {
+        let (_directory, state) = nested();
+        ran(&state, &["move", "secret", SECRET, INNER]).unwrap();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let tree = spaces.tree().unwrap();
+        let [inner, outer] = [INNER, OUTER].map(|space| tree.find(space).unwrap());
+        spaces.delete(inner, outer, ACTOR).unwrap();
+        assert_eq!(remembered(&state, OUTER), None);
+
+        ran(&state, &["new", INNER]).unwrap();
+        ran(&state, &["delete", INNER, "--into", GENERAL_NAME, "--yes"]).unwrap();
+        assert_eq!(remembered(&state, OUTER).as_deref(), Some(VALUE));
+        assert_eq!(remembered(&state, GENERAL_NAME), None);
+    }
+
+    #[test]
     fn an_export_makes_the_same_spaces_on_another_machine() {
         let (directory, state) = nested();
         let exported = ran(&state, &["export"]).unwrap();

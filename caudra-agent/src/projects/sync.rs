@@ -5,36 +5,50 @@
 //! folders on its own, offline too, and offers the hub each project it
 //! issued that no hub holds yet, with the evidence that ties folders to it
 //! and never a path. The hub matches each offer as a folder is matched: a
-//! sole match makes the node's id an alias of the hub's project, and
-//! anything else is adopted under the node's id, which an operator merges
-//! later when [`HubProjects::review`] names candidates. The node then
-//! reports every id it holds and each of its folders, which the hub keeps
-//! to show, and the hub answers the aliases of those ids and the projects
-//! they resolve to, again whenever either side changes. An operator's
-//! binding of a node's folder travels to the node as a frame of its own.
+//! sole match in the same space makes the node's id an alias of the hub's
+//! project, and so does one in another space while the node has its project
+//! in General and both hold the same root commit. Anything else is adopted
+//! under the node's id, which an operator merges later when
+//! [`HubProjects::review`] names candidates. The node then reports every id
+//! it holds and each of its folders, which the hub keeps to show, and the
+//! hub answers the aliases of those ids and the projects they resolve to,
+//! again whenever either side changes. An operator's binding of a node's
+//! folder travels to the node as a frame of its own.
+//!
+//! A hub whose node knows spaces sends its own ahead of every answer that
+//! names a project, which the node applies in one transaction with it. The
+//! node says what became of them and which space each thing it made is in,
+//! and both tell each other what was spent.
 //!
 //! Every call blocks on the database, so callers keep them off async
 //! executors.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind};
+use caudra_storage::chains::day_of;
+use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, Evidence, EvidenceKind, EvidenceRecord, LOCAL_NODE,
-    NodeBinding, ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
+    Matches, NodeBinding, ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::{
+    Access, DaySpend, GENERAL, HubTree, ItemKind, SpaceError, SpaceTree, Spaces,
+};
 use caudra_storage::{StateClass, StateDir};
 use event_listener::{Event, EventListener};
 use futures_lite::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::matching::{Verdict, decide, evidence};
+use super::operator::install_tree;
 use super::{ADOPTED_REVISION, MARKER_ISSUER, bound, open, refused};
 
 /// What a `projects` channel's frames speak. Either side closes a channel
@@ -50,6 +64,9 @@ pub const MAX_EVIDENCE: usize = 256;
 pub const MAX_LISTED: usize = 10_000;
 /// How many of a folder's candidates a report carries.
 const MAX_CANDIDATES: usize = 16;
+/// How far back each side says what was spent, which covers the longest period
+/// of a budget.
+const SPENT_DAYS: u64 = 32;
 const LENGTH_BYTES: usize = 4;
 const CLOSED_INSIDE: &str = "the projects channel closed inside a frame";
 const TOO_MANY: &str = "a projects frame names more than the other side takes";
@@ -83,6 +100,8 @@ pub enum ProjectsSyncError {
     Protocol(&'static str),
     #[error(transparent)]
     Registry(#[from] ProjectRegistryError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error(transparent)]
     Storage(#[from] SessionError),
 }
@@ -216,8 +235,33 @@ impl From<Binding> for ReportedFolder {
     }
 }
 
+/// What became of the hub's spaces on a node, and which space each thing the
+/// node made is in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpacesReport {
+    /// The hub's revision that applied last since the channel opened.
+    pub applied: Option<u64>,
+    /// Why what the hub sent last does not apply.
+    pub refused: Option<TreeRefusal>,
+    /// The computers outside General.
+    pub computers: BTreeMap<String, SpaceId>,
+    /// The projects outside General.
+    pub projects: BTreeMap<ProjectId, SpaceId>,
+}
+
+/// Why a node does not apply the spaces of its hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeRefusal {
+    /// It has spaces or limits that the hub does not know.
+    OwnSpaces,
+    /// Its log says what went wrong.
+    Failed,
+}
+
 /// One frame of a `projects` channel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProjectsFrame {
     /// Node, first: the version of project sync it speaks.
@@ -253,6 +297,12 @@ pub enum ProjectsFrame {
     },
     /// Hub: its operator refused every project for the node's folder.
     Unbind { local_id: String },
+    /// Hub: its spaces, in place of those it sent before.
+    Spaces(HubTree),
+    /// Node: what became of them, in place of what it said before.
+    SpacesReport(SpacesReport),
+    /// Either side: what was spent, without what the other side said itself.
+    Spent { days: Vec<DaySpend> },
 }
 
 /// Refuses a hello or welcome that names another version.
@@ -328,12 +378,14 @@ impl HubProjects {
         self.database.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Merges each project node `node` offered into the registry, and
-    /// answers for each the id it resolves to now.
+    /// Merges each project node `node` offered into the registry, in the space
+    /// that `homes` says it has there, and answers for each the id it resolves
+    /// to now.
     pub fn offer(
         &self,
         node: &str,
         offered: &[Offered],
+        homes: &BTreeMap<ProjectId, SpaceId>,
         now: u64,
     ) -> Result<Vec<ProjectsFrame>, ProjectsSyncError> {
         if offered.len() > MAX_OFFERED
@@ -348,7 +400,13 @@ impl HubProjects {
         Ok(offered
             .iter()
             .map(|offered| {
-                registry.atomically(|registry| merge_offered(registry, node, offered, now))
+                let home = homes.get_key_value(&offered.project.id);
+                let space = home.map_or(GENERAL, |(_, space)| *space);
+                registry.atomically(|registry| {
+                    let answer = merge_offered(registry, node, offered, space, now)?;
+                    take_projects(&database, node, home)?;
+                    Ok(answer)
+                })
             })
             .collect::<Result<_, ProjectRegistryError>>()?)
     }
@@ -413,6 +471,35 @@ impl HubProjects {
         })
     }
 
+    /// The spaces node `node` has to apply and, while one is in use, what was
+    /// spent in them, which counts double under spaces of another moment.
+    pub fn spaces(
+        &self,
+        node: &str,
+        now: u64,
+    ) -> Result<(ProjectsFrame, Option<ProjectsFrame>), ProjectsSyncError> {
+        Ok(self.database().spaces().at_once(|spaces| {
+            let sent = spaces.tree_for(node)?;
+            let spent = spent(spaces, &sent.tree, node, now)?;
+            Ok((ProjectsFrame::Spaces(sent), spent))
+        })?)
+    }
+
+    /// Gives what node `node` made the space it has there, unless this hub
+    /// decided about it.
+    pub fn take_homes(&self, node: &str, report: &SpacesReport) -> Result<(), ProjectsSyncError> {
+        let database = self.database();
+        database
+            .spaces()
+            .take_homes(ItemKind::Computer, &report.computers, node)?;
+        Ok(take_projects(&database, node, &report.projects)?)
+    }
+
+    /// Counts what node `node` says was spent there.
+    pub fn take_spent(&self, node: &str, days: &[DaySpend]) -> Result<(), ProjectsSyncError> {
+        Ok(self.database().spaces().take_spend(node, days)?)
+    }
+
     /// The projects an operator may merge `project` into: those its
     /// evidence binds or suggests, as it would a folder's.
     pub fn review(&self, project: ProjectId) -> Result<Vec<ProjectId>, ProjectsSyncError> {
@@ -423,6 +510,44 @@ impl HubProjects {
             None => Vec::new(),
         })
     }
+}
+
+/// Gives each project of `homes` the space it has on node `node`, which only
+/// counts for a project that this node issued and that is still one of its own
+/// here.
+fn take_projects<'a>(
+    database: &SessionDatabase,
+    node: &str,
+    homes: impl IntoIterator<Item = (&'a ProjectId, &'a SpaceId)>,
+) -> Result<(), ProjectRegistryError> {
+    let registry = database.project_registry();
+    let mut issued = BTreeMap::new();
+    for (id, space) in homes {
+        if registry
+            .get(*id)?
+            .is_some_and(|known| known.id == *id && known.issued_by == node)
+        {
+            issued.insert(id.to_string(), *space);
+        }
+    }
+    Ok(database
+        .spaces()
+        .take_homes(ItemKind::Project, &issued, node)?)
+}
+
+/// What was spent in the spaces of `tree`, for `peer`, `None` while none of
+/// them is in use.
+fn spent(
+    spaces: &Spaces<'_>,
+    tree: &SpaceTree,
+    peer: &str,
+    now: u64,
+) -> Result<Option<ProjectsFrame>, SpaceError> {
+    if !tree.is_used() {
+        return Ok(None);
+    }
+    let days = spaces.spent_for(peer, day_of(now).saturating_sub(SPENT_DAYS))?;
+    Ok(Some(ProjectsFrame::Spent { days }))
 }
 
 /// The projects `record`'s evidence binds or suggests, which an operator
@@ -461,14 +586,16 @@ pub fn forget_node(state: &StateDir, node: &str) -> Result<usize, ProjectsSyncEr
     }
 }
 
-/// Merges one offered project: an id the registry knows resolves as it
-/// does, a sole trusted match takes the id as its alias, and anything else
-/// is adopted under it at its first revision. The evidence is recorded as
-/// `node`'s, for a known id only when `node` issued it.
+/// Merges one offered project, which `node` has in `space`: an id the
+/// registry knows resolves as it does, a sole trusted match that it
+/// [`may_join`] takes the id as its alias, and anything else is adopted under
+/// it at its first revision. The evidence is recorded as `node`'s, for a known
+/// id only when `node` issued it.
 fn merge_offered(
     registry: &ProjectRegistry<'_>,
     node: &str,
     offered: &Offered,
+    space: SpaceId,
     now: u64,
 ) -> Result<ProjectsFrame, ProjectRegistryError> {
     let id = offered.project.id;
@@ -477,8 +604,11 @@ fn merge_offered(
         Some(known) => (known.id, known.issued_by == node),
         None => {
             let fingerprint = fingerprint_of(offered.project.kind, &evidence, offered.trusted);
-            let project = match decide(&fingerprint, &registry.matches(&evidence)?, true) {
-                Verdict::Bind(project) => {
+            let matches = registry.matches(&evidence)?;
+            let project = match decide(&fingerprint, &matches, true) {
+                Verdict::Bind(project)
+                    if may_join(registry, space, project, &matches[&project])? =>
+                {
                     registry.add_alias(id, project)?;
                     project
                 }
@@ -513,6 +643,20 @@ fn merge_offered(
         from: id,
         project: record.into(),
     })
+}
+
+/// Whether a project that its node has in `space` becomes `project`, its sole
+/// match here, whose evidence it `found`. Any agent can write the remote of
+/// another repository into its own, so across spaces that takes a root commit
+/// both hold, and a node where nobody chose a space.
+fn may_join(
+    registry: &ProjectRegistry<'_>,
+    space: SpaceId,
+    project: ProjectId,
+    found: &Matches,
+) -> Result<bool, ProjectRegistryError> {
+    let home = registry.home(project)?;
+    Ok(space == home || space == GENERAL && !found.roots.is_empty())
 }
 
 fn registry_frame(
@@ -589,15 +733,26 @@ fn distinct(records: impl IntoIterator<Item = EvidenceRecord>) -> Vec<Evidence> 
 pub struct NodeProjects {
     /// The managing hub's id, the issuer of every project taken from it.
     hub: String,
+    /// The user's `caudra.toml`, which names the secrets of General.
+    config: Option<PathBuf>,
     database: Mutex<SessionDatabase>,
 }
 
 impl NodeProjects {
-    pub fn open(state: &StateDir, hub: String) -> Result<Self, ProjectsSyncError> {
+    pub fn open(
+        state: &StateDir,
+        hub: String,
+        config: Option<PathBuf>,
+    ) -> Result<Self, ProjectsSyncError> {
         Ok(Self {
             hub,
+            config,
             database: Mutex::new(open(state)?),
         })
+    }
+
+    pub fn hub(&self) -> &str {
+        &self.hub
     }
 
     fn database(&self) -> MutexGuard<'_, SessionDatabase> {
@@ -605,16 +760,18 @@ impl NodeProjects {
     }
 
     /// One offer's worth of the projects issued here that no hub holds yet,
-    /// those in `skip` left out, with only the evidence this machine saw,
-    /// remotes and roots first. A project another node offered this
-    /// machine stays here, with that node's evidence.
+    /// those in `skip` and those the hub is not [`Self::told`] of left out,
+    /// with only the evidence this machine saw, remotes and roots first. A
+    /// project another node offered this machine stays here, with that node's
+    /// evidence.
     pub fn offer(&self, skip: &BTreeSet<ProjectId>) -> Result<Vec<Offered>, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
-        let unsynced: Vec<ProjectRecord> = registry
-            .unsynced()?
+        let unsynced = registry.unsynced()?;
+        let told = self.told(&database)?;
+        let unsynced: Vec<ProjectRecord> = unsynced
             .into_iter()
-            .filter(|record| issued_here(record) && !skip.contains(&record.id))
+            .filter(|record| issued_here(record) && !skip.contains(&record.id) && told(record.id))
             .take(MAX_OFFERED)
             .collect();
         if unsynced.is_empty() {
@@ -649,90 +806,189 @@ impl NodeProjects {
             .collect()
     }
 
-    /// Every id held here and each folder, for the hub.
+    /// Every id held here and each folder, for the hub, but nothing of the
+    /// projects it is not [`Self::told`] of.
     pub fn report(&self) -> Result<ProjectsFrame, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
+        let (projects, bindings) = (registry.list()?, registry.bindings()?);
+        let told = self.told(&database)?;
         Ok(ProjectsFrame::Report {
-            held: registry
-                .list()?
+            held: projects
                 .into_iter()
                 .map(|record| record.id)
+                .filter(|project| told(*project))
                 .take(MAX_LISTED)
                 .collect(),
-            folders: registry
-                .bindings()?
+            folders: bindings
                 .into_iter()
+                .filter(|binding| binding.decision.project.is_none_or(&told))
                 .take(MAX_LISTED)
                 .map(ReportedFolder::from)
                 .collect(),
         })
     }
 
+    /// Which projects the hub is told of: only those in General until the
+    /// spaces here are the hub's, because it would put every other one in its
+    /// own General. Call it after reading the projects: one that the spaces do
+    /// not list counts as General's.
+    fn told(
+        &self,
+        database: &SessionDatabase,
+    ) -> Result<impl Fn(ProjectId) -> bool + use<>, ProjectsSyncError> {
+        let spaces = database.spaces();
+        let own = match spaces.managed_by()?.as_ref() == Some(&self.hub) {
+            true => None,
+            false => Some(spaces.tree()?),
+        };
+        Ok(move |project: ProjectId| {
+            own.as_ref()
+                .is_none_or(|own| own.home(ItemKind::Project, &project.to_string()) == GENERAL)
+        })
+    }
+
+    /// Applies the spaces the hub sent, and then what it said was spent, and
+    /// answers what became of them. `last` is the answer before.
+    pub fn install(
+        &self,
+        sent: Option<&HubTree>,
+        spent: &[DaySpend],
+        last: &SpacesReport,
+    ) -> Result<SpacesReport, ProjectsSyncError> {
+        let database = self.database();
+        let spaces = database.spaces();
+        let installed = match sent {
+            Some(sent) => self
+                .with_tree(&database, sent, |_| Ok(()))
+                .and_then(|()| Ok(spaces.take_spend(&self.hub, spent)?)),
+            None => Ok(()),
+        };
+        let refused = match installed {
+            Ok(()) => None,
+            Err(ProjectsSyncError::Space(SpaceError::OwnSpaces)) => {
+                debug!(hub = self.hub, "kept the spaces of this machine");
+                Some(TreeRefusal::OwnSpaces)
+            }
+            Err(error) => {
+                if last.refused != Some(TreeRefusal::Failed) {
+                    warn!(hub = self.hub, %error, "could not apply the spaces and limits of the hub");
+                }
+                Some(TreeRefusal::Failed)
+            }
+        };
+        let mut report = SpacesReport {
+            applied: match (sent, refused) {
+                (Some(sent), None) => Some(sent.tree.revision()),
+                _ => last.applied,
+            },
+            refused,
+            ..SpacesReport::default()
+        };
+        for held in spaces.tree()?.items() {
+            match (held.access, held.kind) {
+                (Access::Home, ItemKind::Computer) => {
+                    report.computers.insert(held.item, held.space);
+                }
+                (Access::Home, ItemKind::Project) => {
+                    if let Ok(project) = held.item.parse() {
+                        report.projects.insert(project, held.space);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(report)
+    }
+
+    /// What was spent here, for the hub, `None` while no space is in use.
+    pub fn spent(&self, now: u64) -> Result<Option<ProjectsFrame>, ProjectsSyncError> {
+        let database = self.database();
+        let spaces = database.spaces();
+        Ok(spent(&spaces, &spaces.tree()?, &self.hub, now)?)
+    }
+
     /// Applies a frame from the hub, answering the offered project it
-    /// settled, if any.
+    /// settled, if any. It takes the spaces the hub sent before it in the same
+    /// transaction, so a project is never in another space than on the hub,
+    /// unless this machine keeps spaces of its own.
     pub fn take(
         &self,
-        frame: ProjectsFrame,
+        frame: &ProjectsFrame,
+        sent: Option<&HubTree>,
         now: u64,
     ) -> Result<Option<ProjectId>, ProjectsSyncError> {
         let database = self.database();
-        let registry = database.project_registry();
+        if let Some(sent) = sent {
+            let taken =
+                self.with_tree(&database, sent, |registry| self.apply(registry, frame, now));
+            match taken {
+                Err(ProjectsSyncError::Space(SpaceError::OwnSpaces))
+                    if database.spaces().managed_by()?.as_ref() != Some(&self.hub) => {}
+                taken => return taken,
+            }
+        }
+        database
+            .project_registry()
+            .atomically(|registry| self.apply(registry, frame, now))
+    }
+
+    fn with_tree<T>(
+        &self,
+        database: &SessionDatabase,
+        sent: &HubTree,
+        with: impl FnOnce(&ProjectRegistry<'_>) -> Result<T, ProjectsSyncError>,
+    ) -> Result<T, ProjectsSyncError> {
+        install_tree(database, self.config.as_deref(), &self.hub, sent, with)
+    }
+
+    fn apply(
+        &self,
+        registry: &ProjectRegistry<'_>,
+        frame: &ProjectsFrame,
+        now: u64,
+    ) -> Result<Option<ProjectId>, ProjectsSyncError> {
         match frame {
             ProjectsFrame::Alias { from, project } => {
-                registry.atomically(|registry| {
-                    keep(registry, &self.hub, &project)?;
-                    registry.add_alias(from, project.id)
-                })?;
-                Ok(Some(from))
+                keep(registry, &self.hub, project)?;
+                registry.add_alias(*from, project.id)?;
+                Ok(Some(*from))
             }
             ProjectsFrame::Adopted { id } => {
-                registry.mark_synced(id)?;
-                Ok(Some(id))
+                registry.mark_synced(*id)?;
+                Ok(Some(*id))
             }
             ProjectsFrame::Registry { aliases, projects } => {
                 if aliases.len() > MAX_LISTED || projects.len() > MAX_LISTED {
                     return Err(ProjectsSyncError::Protocol(TOO_MANY));
                 }
-                registry.atomically(|registry| {
-                    for project in &projects {
-                        keep(registry, &self.hub, project)?;
+                for project in projects {
+                    keep(registry, &self.hub, project)?;
+                }
+                for (alias, project) in aliases {
+                    if registry.get(*project)?.is_some()
+                        && registry.canonical(*alias)? != registry.canonical(*project)?
+                    {
+                        registry.add_alias(*alias, *project)?;
                     }
-                    for (alias, project) in aliases {
-                        if registry.get(project)?.is_some()
-                            && registry.canonical(alias)? != registry.canonical(project)?
-                        {
-                            registry.add_alias(alias, project)?;
-                        }
-                    }
-                    Ok::<_, ProjectRegistryError>(())
-                })?;
-                Ok(None)
-            }
-            ProjectsFrame::Bind { local_id, project } => {
-                let found = registry.atomically(|registry| {
-                    let Some(binding) = registry.binding(&local_id)? else {
-                        return Ok(false);
-                    };
-                    keep(registry, &self.hub, &project)?;
-                    let project = registry.canonical(project.id)?;
-                    if let Ok(fingerprint) = serde_json::from_str(&binding.fingerprint) {
-                        registry.record_evidence(
-                            project,
-                            LOCAL_NODE,
-                            &evidence(&fingerprint),
-                            now,
-                        )?;
-                    }
-                    registry.set_state(&local_id, &bound(project, DecidedBy::Operator), now)
-                })?;
-                if !found {
-                    debug!(local_id, "the hub bound a folder this node does not have");
                 }
                 Ok(None)
             }
+            ProjectsFrame::Bind { local_id, project } => {
+                let Some(binding) = registry.binding(local_id)? else {
+                    debug!(local_id, "the hub bound a folder this node does not have");
+                    return Ok(None);
+                };
+                keep(registry, &self.hub, project)?;
+                let project = registry.canonical(project.id)?;
+                if let Ok(fingerprint) = serde_json::from_str(&binding.fingerprint) {
+                    registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+                }
+                registry.set_state(local_id, &bound(project, DecidedBy::Operator), now)?;
+                Ok(None)
+            }
             ProjectsFrame::Unbind { local_id } => {
-                if !registry.set_state(&local_id, &refused(), now)? {
+                if !registry.set_state(local_id, &refused(), now)? {
                     debug!(local_id, "the hub unbound a folder this node does not have");
                 }
                 Ok(None)
@@ -784,10 +1040,13 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use caudra_storage::auth::now_millis;
+    use caudra_storage::chains::DAY_MS;
     use caudra_storage::project_identity::ProjectResolver;
     use caudra_storage::project_registry::ProjectEdit;
     use caudra_storage::projects::local_project_id;
-    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::spaces::SpaceSpend;
+    use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::TempDir;
@@ -795,6 +1054,7 @@ mod tests {
 
     use super::super::resolve::Resolver;
     use super::*;
+    use crate::spaces::tests::space;
 
     const HUB: &str = "hub";
     const NODE_A: &str = "node_a";
@@ -810,12 +1070,17 @@ mod tests {
     const NOT_A_REPORT: &str = "a node reports with a report frame";
     const PACKAGE: &str = "cargo:repo";
     const FAR_REVISION: u64 = i64::MAX as u64;
+    const LONGEST_MONTH: u64 = 31;
     const NODE_NAME: &str = "renamed-on-the-node";
     const HUB_NAME: &str = "renamed-on-the-hub";
     const ISSUER_ONLY: &str = "the hub must take evidence for a known project only from its issuer";
     const FORGOTTEN: &str = "a forgotten node's evidence must leave the hub";
     const ISSUED_HERE: &str = "a node must offer only its own projects with its own evidence";
     const HUB_WINS: &str = "the hub's record must replace a node's edit of the hub's project";
+    const ACTOR: &str = "test";
+    const COMPUTER: &str = "pc_one";
+    const SHARED_COMPUTER: &str = "pc_two";
+    const SPACES_FIRST: &str = "a hub sends its spaces first";
 
     struct Fixture {
         _temp: TempDir,
@@ -842,7 +1107,18 @@ mod tests {
         }
 
         fn node(&self, node: &str) -> NodeProjects {
-            NodeProjects::open(&self.state(node), HUB.to_owned()).unwrap()
+            NodeProjects::open(&self.state(node), HUB.to_owned(), None).unwrap()
+        }
+
+        /// A project with `remote` that `node` issued and the hub took.
+        fn adopted(&self, node: &str, remote: &str) -> ProjectId {
+            let project = self.node_project(node, FIRST, remote, true);
+            link(&self.hub, node, &self.node(node));
+            project
+        }
+
+        fn sent_to(&self, node: &str) -> (HubTree, Vec<DaySpend>) {
+            sent_to(&self.hub, node)
         }
 
         fn folder(&self, node: &str, name: &str) -> PathBuf {
@@ -923,18 +1199,37 @@ mod tests {
             .unwrap();
     }
 
-    /// Runs what a channel opening does: the node offers, takes each
-    /// answer, reports, and takes the registry the hub answers.
-    fn link(hub: &HubProjects, id: &str, node: &NodeProjects) {
+    fn sent_to(hub: &HubProjects, node: &str) -> (HubTree, Vec<DaySpend>) {
+        match hub.spaces(node, NOW).unwrap() {
+            (ProjectsFrame::Spaces(tree), Some(ProjectsFrame::Spent { days })) => (tree, days),
+            (ProjectsFrame::Spaces(tree), None) => (tree, Vec::new()),
+            _ => panic!("{SPACES_FIRST}"),
+        }
+    }
+
+    /// Runs what a channel opening does: the node says which space its things
+    /// are in, offers, takes each answer, reports, and takes the registry the
+    /// hub answers.
+    fn link(hub: &HubProjects, id: &str, node: &NodeProjects) -> SpacesReport {
+        let before = node.install(None, &[], &SpacesReport::default()).unwrap();
+        hub.take_homes(id, &before).unwrap();
         let offered = node.offer(&BTreeSet::new()).unwrap();
-        for answer in hub.offer(id, &offered, NOW).unwrap() {
-            node.take(answer, NOW).unwrap();
+        let answers = hub.offer(id, &offered, &before.projects, NOW).unwrap();
+        let (tree, spent) = sent_to(hub, id);
+        for answer in answers {
+            node.take(&answer, Some(&tree), NOW).unwrap();
         }
         let ProjectsFrame::Report { held, folders } = node.report().unwrap() else {
             panic!("{NOT_A_REPORT}");
         };
-        node.take(hub.report(id, &held, &folders, NOW).unwrap(), NOW)
-            .unwrap();
+        let registry = hub.report(id, &held, &folders, NOW).unwrap();
+        node.take(&registry, Some(&tree), NOW).unwrap();
+        node.install(Some(&tree), &spent, &before).unwrap()
+    }
+
+    fn home(state: &StateDir, project: ProjectId) -> SpaceId {
+        let tree = open(state).unwrap().spaces().tree().unwrap();
+        tree.home(ItemKind::Project, &project.to_string())
     }
 
     fn canonical(state: &StateDir, project: ProjectId) -> ProjectId {
@@ -1072,10 +1367,11 @@ mod tests {
         let local_id = local_project_id(&folder);
         let resolver = Resolver::new(state.clone(), true);
 
-        node.take(fixture.hub.bind(&local_id, project).unwrap(), NOW)
+        node.take(&fixture.hub.bind(&local_id, project).unwrap(), None, NOW)
             .unwrap();
         let bound = resolver.project_at(&folder, GENERAL, NOW).unwrap();
-        node.take(ProjectsFrame::Unbind { local_id }, NOW).unwrap();
+        node.take(&ProjectsFrame::Unbind { local_id }, None, NOW)
+            .unwrap();
         let unbound = resolver.project_at(&folder, GENERAL, NOW);
 
         assert_eq!((bound.project, bound.confirmed), (project, true));
@@ -1110,7 +1406,10 @@ mod tests {
             ..offered
         };
 
-        let answers = fixture.hub.offer(offerer, &[again], NOW).unwrap();
+        let answers = fixture
+            .hub
+            .offer(offerer, &[again], &BTreeMap::new(), NOW)
+            .unwrap();
 
         assert_eq!(answers, [ProjectsFrame::Adopted { id: local }]);
         let recorded = open(&fixture.hub_state)
@@ -1136,7 +1435,10 @@ mod tests {
             ..offered
         };
 
-        fixture.hub.offer(NODE_A, &[far], NOW).unwrap();
+        fixture
+            .hub
+            .offer(NODE_A, &[far], &BTreeMap::new(), NOW)
+            .unwrap();
 
         let adopted = open(&fixture.hub_state)
             .unwrap()
@@ -1240,12 +1542,10 @@ mod tests {
         let fixture = Fixture::new();
 
         let version = same_version(PROJECTS_SYNC_VERSION + 1);
-        let out_of_turn = fixture.node(NODE_A).take(
-            ProjectsFrame::Hello {
-                v: PROJECTS_SYNC_VERSION,
-            },
-            NOW,
-        );
+        let hello = ProjectsFrame::Hello {
+            v: PROJECTS_SYNC_VERSION,
+        };
+        let out_of_turn = fixture.node(NODE_A).take(&hello, None, NOW);
 
         assert!(same_version(PROJECTS_SYNC_VERSION).is_ok());
         assert!(
@@ -1267,11 +1567,286 @@ mod tests {
             .try_into()
             .unwrap();
 
-        let refused = fixture
-            .hub
-            .offer(NODE_A, &vec![offered; MAX_OFFERED + 1], NOW);
+        let offered = vec![offered; MAX_OFFERED + 1];
+        let refused = fixture.hub.offer(NODE_A, &offered, &BTreeMap::new(), NOW);
 
         assert!(matches!(refused, Err(ProjectsSyncError::Protocol(reason)) if reason == TOO_MANY));
+    }
+
+    #[test]
+    fn what_a_node_makes_in_a_space_is_there_on_the_hub_too() {
+        let fixture = Fixture::new();
+        let node = fixture.node(NODE_A);
+        let [first, second] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        open(&fixture.hub_state)
+            .unwrap()
+            .spaces()
+            .share(
+                ItemKind::Computer,
+                SHARED_COMPUTER,
+                first,
+                Some(Access::Use),
+                ACTOR,
+            )
+            .unwrap();
+        link(&fixture.hub, NODE_A, &node);
+        let made = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        machine.project_registry().place(made, first).unwrap();
+        let computers = BTreeMap::from([(COMPUTER.to_owned(), second)]);
+        machine
+            .spaces()
+            .take_homes(ItemKind::Computer, &computers, ACTOR)
+            .unwrap();
+
+        let report = link(&fixture.hub, NODE_A, &node);
+
+        assert_eq!(report.projects, [(made, first)].into());
+        assert_eq!(report.computers, computers);
+        assert_eq!(home(&fixture.hub_state, made), first);
+        let tree = fixture.sent_to(NODE_A).0.tree;
+        assert_eq!(tree.home(ItemKind::Computer, COMPUTER), second);
+        assert_eq!(report.applied, Some(tree.revision()));
+    }
+
+    /// The hub's project holds the remote of the node's clone, and its root
+    /// commit only with the `same_history`.
+    #[test_case(|[_, other]| other, false, false ; "a_remote_for_a_clone_in_another_space")]
+    #[test_case(|[_, other]| other, true, false ; "a_history_for_a_clone_in_another_space")]
+    #[test_case(|_| GENERAL, false, false ; "a_remote_for_a_clone_in_general")]
+    #[test_case(|_| GENERAL, true, true ; "a_history_for_a_clone_in_general")]
+    #[test_case(|[theirs, _]| theirs, false, true ; "a_remote_for_a_clone_in_the_same_space")]
+    fn a_match_in_another_space_takes_no_project_of_a_node(
+        of: fn([SpaceId; 2]) -> SpaceId,
+        same_history: bool,
+        merged: bool,
+    ) {
+        let fixture = Fixture::new();
+        let node = fixture.node(NODE_A);
+        let spaces = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let hub = open(&fixture.hub_state).unwrap();
+        let registry = hub.project_registry();
+        let theirs = registry
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        let mut known = evidence(&fingerprint(REMOTE, true));
+        known.retain(|item| same_history || item.kind == EvidenceKind::Remote);
+        registry
+            .record_evidence(theirs, LOCAL_NODE, &known, NOW)
+            .unwrap();
+        registry.place(theirs, spaces[0]).unwrap();
+        link(&fixture.hub, NODE_A, &node);
+        let state = fixture.state(NODE_A);
+        let own = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let machine = open(&state).unwrap();
+        machine.project_registry().place(own, of(spaces)).unwrap();
+
+        link(&fixture.hub, NODE_A, &node);
+
+        let (project, space, candidates) = match merged {
+            true => (theirs, spaces[0], Vec::new()),
+            false => (own, of(spaces), vec![theirs]),
+        };
+        for state in [&fixture.hub_state, &state] {
+            assert_eq!(canonical(state, own), project);
+            assert_eq!(home(state, project), space);
+        }
+        assert_eq!(fixture.hub.review(own).unwrap(), candidates);
+    }
+
+    #[test_case(|fixture| fixture.adopted(NODE_A, REMOTE), true ; "its_own")]
+    #[test_case(|fixture| fixture.hub_project(REMOTE), false ; "one_of_the_hub")]
+    #[test_case(|fixture| fixture.adopted(NODE_B, REMOTE), false ; "one_of_another_node")]
+    #[test_case(|fixture| {
+        let [merged, kept] = [REMOTE, OTHER_REMOTE].map(|remote| fixture.adopted(NODE_A, remote));
+        open(&fixture.hub_state).unwrap().project_registry().merge(merged, kept).unwrap();
+        merged
+    }, false ; "one_the_hub_merged")]
+    fn a_report_places_only_what_the_node_made(project: fn(&Fixture) -> ProjectId, placed: bool) {
+        let fixture = Fixture::new();
+        let project = project(&fixture);
+        let space = space(&fixture.hub_state, FIRST);
+        let report = SpacesReport {
+            projects: [(project, space)].into(),
+            ..SpacesReport::default()
+        };
+
+        fixture.hub.take_homes(NODE_A, &report).unwrap();
+
+        assert_eq!(home(&fixture.hub_state, project) == space, placed);
+    }
+
+    #[test]
+    fn a_node_with_spaces_of_its_own_still_merges_its_projects() {
+        let fixture = Fixture::new();
+        let theirs = fixture.hub_project(REMOTE);
+        let local = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let state = fixture.state(NODE_A);
+        space(&state, FIRST);
+
+        let report = link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+
+        assert_eq!(report.refused, Some(TreeRefusal::OwnSpaces));
+        assert_eq!(report.applied, None);
+        assert_eq!(canonical(&state, local), theirs);
+    }
+
+    #[test]
+    fn a_node_keeps_the_projects_of_its_own_spaces_to_itself() {
+        let fixture = Fixture::new();
+        let [kept, told] = [(FIRST, REMOTE), (SECOND, OTHER_REMOTE)]
+            .map(|(folder, remote)| fixture.node_project(NODE_A, folder, remote, true));
+        let state = fixture.state(NODE_A);
+        let own = space(&state, FIRST);
+        let machine = open(&state).unwrap();
+        machine.project_registry().place(kept, own).unwrap();
+        let node = fixture.node(NODE_A);
+
+        let offered = node.offer(&BTreeSet::new()).unwrap();
+        let ProjectsFrame::Report { held, folders } = node.report().unwrap() else {
+            panic!("{NOT_A_REPORT}");
+        };
+
+        let offered: Vec<_> = offered.iter().map(|offered| offered.project.id).collect();
+        let folders: Vec<_> = folders.iter().map(|folder| folder.project).collect();
+        assert_eq!((offered, held), (vec![told], vec![told]));
+        assert_eq!(folders, [Some(told)]);
+    }
+
+    /// A hub that lost a space, as one restored from a backup, has nowhere to
+    /// put what the node takes from it.
+    #[test]
+    fn a_node_takes_no_answer_without_the_spaces_of_its_hub() {
+        let fixture = Fixture::new();
+        let node = fixture.node(NODE_A);
+        let (backup, _) = fixture.sent_to(NODE_A);
+        space(&fixture.hub_state, FIRST);
+        link(&fixture.hub, NODE_A, &node);
+        let theirs = fixture.hub_project(REMOTE);
+        let local = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let offered = node.offer(&BTreeSet::new()).unwrap();
+        let answers = fixture
+            .hub
+            .offer(NODE_A, &offered, &BTreeMap::new(), NOW)
+            .unwrap();
+
+        let refused = node.take(&answers[0], Some(&backup), NOW);
+
+        assert!(matches!(
+            refused,
+            Err(ProjectsSyncError::Space(SpaceError::OwnSpaces))
+        ));
+        let state = fixture.state(NODE_A);
+        assert_eq!(canonical(&state, local), local);
+        let (tree, _) = fixture.sent_to(NODE_A);
+        node.take(&answers[0], Some(&tree), NOW).unwrap();
+        assert_eq!(canonical(&state, local), theirs);
+    }
+
+    #[test]
+    fn an_answer_that_fails_takes_its_spaces_back() {
+        let fixture = Fixture::new();
+        let project = fixture.hub_project(REMOTE);
+        let node = fixture.node(NODE_A);
+        space(&fixture.hub_state, FIRST);
+        let (tree, _) = fixture.sent_to(NODE_A);
+        let too_many = ProjectsFrame::Registry {
+            aliases: vec![(project, project); MAX_LISTED + 1],
+            projects: Vec::new(),
+        };
+
+        assert!(node.take(&too_many, Some(&tree), NOW).is_err());
+
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        assert_eq!(machine.spaces().tree().unwrap(), SpaceTree::default());
+    }
+
+    /// The heir's total holds what the deleted space spent already, and the
+    /// node hands that over itself once it applies the deletion.
+    #[test]
+    fn what_was_spent_waits_for_its_spaces() {
+        let fixture = Fixture::new();
+        let [deleted, heir] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let hub = open(&fixture.hub_state).unwrap();
+        let spend = SpaceSpend::new(1.0, 1);
+        hub.spaces().charge(deleted, spend).unwrap();
+        let node = fixture.node(NODE_A);
+        let before = link(&fixture.hub, NODE_A, &node);
+        hub.spaces().delete(deleted, heir, ACTOR).unwrap();
+        let (tree, spent) = fixture.sent_to(NODE_A);
+        let refused = HubTree {
+            gone: BTreeMap::new(),
+            ..tree.clone()
+        };
+
+        let after = node.install(Some(&refused), &spent, &before).unwrap();
+        assert_eq!(after.refused, Some(TreeRefusal::OwnSpaces));
+        assert_eq!(after.applied, before.applied);
+        node.install(Some(&tree), &spent, &after).unwrap();
+
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        let counted = machine
+            .spaces()
+            .spend(&[heir].into(), 0..u32::MAX.into())
+            .unwrap();
+        assert_eq!(counted, spend);
+    }
+
+    #[test]
+    fn spend_is_told_while_spaces_are_in_use_and_for_a_whole_month() {
+        let fixture = Fixture::new();
+        let hub = open(&fixture.hub_state).unwrap();
+        hub.spaces()
+            .charge(GENERAL, SpaceSpend::new(1.0, 1))
+            .unwrap();
+        let later = now_millis() + LONGEST_MONTH * DAY_MS;
+        let told = || fixture.hub.spaces(NODE_A, later).unwrap().1;
+
+        assert_eq!(told(), None);
+        space(&fixture.hub_state, FIRST);
+        assert!(matches!(told(), Some(ProjectsFrame::Spent { days }) if days.len() == 1));
+    }
+
+    #[test]
+    fn spaces_arrive_as_they_were_sent() {
+        let fixture = Fixture::new();
+        let [deleted, heir] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let project = fixture.hub_project(REMOTE);
+        let hub = open(&fixture.hub_state).unwrap();
+        let spaces = hub.spaces();
+        spaces
+            .update(heir, None, ACTOR, |space| {
+                space.limits.budget = Some(Budget {
+                    usd: Some(0.1),
+                    tokens: Some(1),
+                    per: BudgetPeriod::Day,
+                });
+            })
+            .unwrap();
+        spaces.charge(heir, SpaceSpend::new(0.1, 1)).unwrap();
+        spaces.delete(deleted, heir, ACTOR).unwrap();
+        let (tree, days) = fixture.sent_to(NODE_A);
+        let frames = [
+            ProjectsFrame::Spaces(tree),
+            ProjectsFrame::Spent { days },
+            ProjectsFrame::SpacesReport(SpacesReport {
+                applied: Some(1),
+                refused: Some(TreeRefusal::Failed),
+                computers: [(COMPUTER.to_owned(), heir)].into(),
+                projects: [(project, heir)].into(),
+            }),
+        ];
+
+        let mut wire = Vec::new();
+        for frame in &frames {
+            block_on(write_frame(&mut wire, frame)).unwrap();
+        }
+
+        let mut reader = Cursor::new(wire);
+        for frame in frames {
+            assert_eq!(block_on(read_frame(&mut reader)).unwrap(), Some(frame));
+        }
     }
 
     #[test]

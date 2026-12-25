@@ -31,8 +31,10 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
 
+use super::spaces::MachineGate;
 use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
 use crate::auth::{self, Auth, Principal};
+use crate::incognito::INCOGNITO_PATH;
 use crate::lifetime::{Hold, Lifetime};
 use crate::node::{AcpClient, Caller, Node};
 use crate::route::Route;
@@ -55,10 +57,11 @@ pub(crate) const PROTOCOL_HEADER: &str = "caudra-protocol";
 pub(crate) const POLICY_REVISION_HEADER: &str = "caudra-policy-revision";
 /// Who an open channel names when the request came without a credential.
 pub(crate) const ANONYMOUS: &str = "anonymous";
-/// The longest the hub holds an answer for the policy it depends on.
-const POLICY_WAIT: Duration = Duration::from_secs(5);
+/// The longest the hub holds an answer for the policy it depends on, and a
+/// session for a machine that has to apply the hub's spaces first.
+pub(super) const POLICY_WAIT: Duration = Duration::from_secs(5);
 const LINK_LOST: &str = "The link to this node was lost; try again once it is back\n";
-const NODE_REFUSED: &str = "The node refused this request\n";
+pub(super) const NODE_REFUSED: &str = "The node refused this request\n";
 const NODE_FAILED: &str = "The node did not answer this request\n";
 
 /// A link as the hub holds it, with the code the hub closed it with. The
@@ -94,25 +97,37 @@ impl HubLink {
 }
 
 /// A node that serves the hub over `link`, naming each caller by what
-/// `auth` knows of them, with the policy revision its link last told.
+/// `auth` knows of them, with the policy revision its link last told, and
+/// `gate`, which every session there passes.
 pub(crate) struct LinkedNode {
     link: HubLink,
     auth: Arc<Auth>,
     policy: watch::Receiver<u64>,
+    pub(super) gate: MachineGate,
 }
 
 impl LinkedNode {
-    pub(crate) fn new(link: HubLink, auth: Arc<Auth>, policy: watch::Receiver<u64>) -> Self {
-        Self { link, auth, policy }
+    pub(crate) fn new(
+        link: HubLink,
+        auth: Arc<Auth>,
+        policy: watch::Receiver<u64>,
+        gate: MachineGate,
+    ) -> Self {
+        Self {
+            link,
+            auth,
+            policy,
+            gate,
+        }
     }
 }
 
 impl LinkedNode {
     /// Relays `client` over a channel of `kind`, for the one session it
-    /// names if any, answering why it ended.
+    /// names if any, while the gate lets it, answering why it ended.
     fn relay(&self, kind: ChannelKind, client: AcpClient) -> oneshot::Receiver<CloseCode> {
         let (ended, end) = oneshot::channel();
-        let link = self.link.clone();
+        let (link, gate) = (self.link.clone(), self.gate.clone());
         tokio::spawn(async move {
             let AcpClient {
                 input,
@@ -122,8 +137,14 @@ impl LinkedNode {
                 session,
                 ..
             } = client;
-            let opened = open(&link.link, kind, controller, on_behalf_of, session);
-            let code = match relay_acp(opened, input, &mut output).await {
+            let opened = async {
+                gate.ready()
+                    .await
+                    .map_err(|_| LinkError::Closed(CloseCode::PolicyDenied))?;
+                open(&link.link, kind, controller, on_behalf_of, session).await
+            };
+            let lost = gate.clone().lost();
+            let code = match relay_acp(opened, input, &mut output, lost).await {
                 CloseCode::Normal => CloseCode::Normal,
                 seen => link.ended(seen),
             };
@@ -148,7 +169,8 @@ impl Node for LinkedNode {
 
     /// Sends `request` on a channel that names whom the hub acts for, and
     /// tells the node in a header only the hub sets whether it came from a
-    /// page the hub served.
+    /// page the hub served. Of all requests only those for an incognito chat
+    /// pass the gate, as the others open no session.
     fn http(&self, mut request: Request) -> BoxFuture<'static, Response> {
         let caller = request.extensions_mut().remove::<Caller>();
         let principal = caller.as_ref().and_then(|caller| caller.principal.as_ref());
@@ -180,8 +202,16 @@ impl Node for LinkedNode {
         let lifetime = request.extensions_mut().remove::<Lifetime>();
         let link = self.link.clone();
         let policy = self.policy.clone();
+        let gate = if request.uri().path().starts_with(INCOGNITO_PATH) {
+            self.gate.clone()
+        } else {
+            MachineGate::default()
+        };
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
+            if let Err(blocked) = gate.ready().await {
+                return (StatusCode::FORBIDDEN, format!("{blocked}\n")).into_response();
+            }
             match open(
                 &link.link,
                 ChannelKind::Http,
@@ -377,27 +407,32 @@ where
 }
 
 /// Relays one ACP client over the channel `opened` opens, until the node's
-/// side ends, and answers why: [`CloseCode::Normal`] when the node ended it.
+/// side ends or `lost` resolves, and answers why: [`CloseCode::Normal`] when
+/// the node ended it.
 async fn relay_acp(
     opened: impl Future<Output = Result<Channel, LinkError>>,
     input: impl futures_lite::AsyncRead + Unpin,
     output: &mut (impl futures_lite::AsyncWrite + Unpin),
+    lost: impl Future<Output = CloseCode>,
 ) -> CloseCode {
-    let channel = match opened.await {
-        Ok(channel) => channel,
-        Err(error) => return error.close_code(),
-    };
-    let (from_node, mut to_node) = split(channel);
-    let upstream = async {
-        if copy(input, &mut to_node).await.is_ok() {
-            let _ = to_node.close().await;
+    let relayed = async {
+        let channel = match opened.await {
+            Ok(channel) => channel,
+            Err(error) => return error.close_code(),
+        };
+        let (from_node, mut to_node) = split(channel);
+        let upstream = async {
+            if copy(input, &mut to_node).await.is_ok() {
+                let _ = to_node.close().await;
+            }
+            future::pending().await
+        };
+        match future::or(copy(from_node, output), upstream).await {
+            Ok(_) => CloseCode::Normal,
+            Err(error) => close_code(&error),
         }
-        future::pending().await
     };
-    match future::or(copy(from_node, output), upstream).await {
-        Ok(_) => CloseCode::Normal,
-        Err(error) => close_code(&error),
-    }
+    future::or(relayed, lost).await
 }
 
 /// Why a channel's read or write failed: the link's own code when the link

@@ -25,8 +25,8 @@ use url::{Url, form_urlencoded};
 
 use super::registry::Grant;
 use super::{
-    LinkHub, NodeKind, Removal, hub_assignments, hub_endpoints, hub_env, hub_library, hub_mcp,
-    hub_projects, hub_provider_accounts, memory_api,
+    LinkHub, NodeKind, Removal, SpacesView, hub_assignments, hub_endpoints, hub_env, hub_library,
+    hub_mcp, hub_projects, hub_provider_accounts, memory_api,
 };
 use crate::Peer;
 use crate::access::Scope;
@@ -163,6 +163,10 @@ pub(crate) struct NodeView {
     /// version, so the node or this hub needs a Caudra update.
     #[serde(default)]
     pub incompatible: bool,
+    /// Where the node stands with the hub's spaces; `None` while they are
+    /// not in use, and for a process of this machine.
+    #[serde(default)]
+    pub spaces: Option<SpacesView>,
 }
 
 #[cfg(caudra_computers)]

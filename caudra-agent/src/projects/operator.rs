@@ -16,11 +16,12 @@ use caudra_storage::project_registry::{
     ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{Access, HUB_ACTOR, HubTree, ItemKind};
+use caudra_storage::spaces::{Access, HUB_ACTOR, HubTree, ItemKind, SpaceError};
 
 use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{ProjectsError, binding_location, bound, open, project_kind, refused, sweep_registry};
+use crate::secrets::scope::hand_over_after_hub;
 
 /// Sessions under the space of each and the local id of the folder it worked
 /// in, which for a worktree is that of its repository.
@@ -198,31 +199,45 @@ pub(crate) fn move_with(
     })
 }
 
-/// Puts the tree that `hub` sent in place of this machine's own. A project
-/// that changes its space takes its sessions along, as in [`move_to_space`].
-/// Blocks on storage and on git.
-pub fn install_tree(state: &StateDir, hub: &str, sent: &HubTree) -> Result<(), ProjectsError> {
-    let database = open(state)?;
+/// Puts the tree that `hub` sent in place of this machine's own, and then runs
+/// `with` in the same transaction, so that a project it takes from the hub is
+/// in its space from the start. A project that changes its space takes its
+/// sessions along, as in [`move_to_space`]. The secrets of a space that is gone
+/// follow once all of that is committed. A tree that is refused is refused
+/// before anything looks at the sessions. Blocks on storage and on git.
+pub fn install_tree<T, E>(
+    database: &SessionDatabase,
+    config: Option<&Path>,
+    hub: &str,
+    sent: &HubTree,
+    with: impl FnOnce(&ProjectRegistry<'_>) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<SpaceError> + From<ProjectRegistryError>,
+{
     let spaces = database.spaces();
-    let own = spaces.tree().map_err(ProjectRegistryError::from)?;
+    let own = spaces.replaceable(hub, sent)?;
     let moves = sent.tree.items().any(|held| {
         held.kind == ItemKind::Project
             && held.access == Access::Home
             && own.home(held.kind, &held.item) != held.space
     });
     let sessions = if moves {
-        sessions_by_folder(&database)?
+        sessions_by_folder(database)?
     } else {
         HashMap::new()
     };
-    spaces.atomically(|spaces| {
+    let value = spaces.atomically(|spaces| {
         for (project, space) in spaces.install(hub, sent)? {
             let former = own.home(ItemKind::Project, &project.to_string());
-            bring_along(&database, &sessions, project, former, space, HUB_ACTOR)?;
+            bring_along(database, &sessions, project, former, space, HUB_ACTOR)?;
         }
-        Ok::<_, ProjectRegistryError>(())
+        with(&database.project_registry())
     })?;
-    Ok(())
+    if let Some(config) = config {
+        hand_over_after_hub(database, config);
+    }
+    Ok(value)
 }
 
 /// Moves what worked on `project` in its `former` space to its new `space`,

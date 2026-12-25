@@ -390,19 +390,26 @@ fn subpath(cwd: &Path, tree: &Path) -> Subpath {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::process::Command;
     use std::sync::Barrier;
     use std::thread;
 
+    use caudra_config::config_file::CONFIG_FILE;
     use caudra_storage::id::SessionId;
-    use caudra_storage::project_registry::ProjectRecord;
+    use caudra_storage::project_registry::{EvidenceKind, ProjectRecord};
+    use caudra_storage::secrets::{
+        list_remembered_secrets, load_remembered_secret, save_remembered_secret,
+    };
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
-    use caudra_storage::spaces::{GENERAL, ItemKind};
+    use caudra_storage::spaces::{GENERAL, HubTree, ItemKind, SpaceError, scoped};
+    use caudra_storage::state::hold_alone;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::sync::{HubProjects, NodeProjects, ProjectsFrame, SpacesReport};
     use super::*;
     use crate::StoredSession;
     use crate::spaces::tests::space;
@@ -412,9 +419,11 @@ mod tests {
     const MACHINE: &str = "node_machine";
     const MODEL: &str = "test/model";
     const REMOTE_URL: &str = "https://github.com/owner/repo.git";
+    const RENAMED_URL: &str = "https://github.com/owner/renamed.git";
     const STATE: &str = "state";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
+    const THIRD: &str = "third";
     const WORKTREE: &str = "worktree";
     const REMOVED: &str = "removed";
     const PLAIN: &str = "plain";
@@ -423,6 +432,10 @@ mod tests {
     const SOURCE: &str = "src";
     const SOURCE_SUBPATH: &str = "src/";
     const NAME: &str = "repo";
+    const SECRET: &str = "GH_TOKEN";
+    const HEIRS_SECRET: &str = "HCLOUD_TOKEN";
+    const VALUE: &str = "secret-canary-4711";
+    const HEIRS_VALUE: &str = "secret-canary-0815";
     const START: u64 = 1_000_000;
     const SAME_PROJECT: &str = "both checkouts must bind to one project";
     const ONE_PROJECT: &str = "concurrent first lookups must create exactly one project";
@@ -466,11 +479,17 @@ mod tests {
             path
         }
 
-        fn repository(&self, name: &str) -> PathBuf {
+        /// A repository with a remote and no commit.
+        fn unborn(&self, name: &str) -> PathBuf {
             let root = self.folder(name);
             git(&root, &["init", "-q"]);
-            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
             git(&root, &["remote", "add", "origin", REMOTE_URL]);
+            root
+        }
+
+        fn repository(&self, name: &str) -> PathBuf {
+            let root = self.unborn(name);
+            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
             root
         }
 
@@ -520,6 +539,10 @@ mod tests {
             session.id
         }
 
+        fn hub_state(&self) -> StateDir {
+            StateDir::from_path(self.base.join(HUB))
+        }
+
         fn space_of(&self, session: SessionId) -> Option<SpaceId> {
             let database = open(&self.state).unwrap();
             database.spaces().session_space(session).unwrap()
@@ -531,6 +554,18 @@ mod tests {
                 .project_registry()
                 .list()
                 .unwrap()
+        }
+
+        /// How many root commits and remotes `project` is known by.
+        fn known_by(&self, project: ProjectId) -> [usize; 2] {
+            let database = open(&self.state).unwrap();
+            let known = database.project_registry().evidence(project).unwrap();
+            [EvidenceKind::Root, EvidenceKind::Remote].map(|kind| {
+                known
+                    .iter()
+                    .filter(|record| record.evidence.kind == kind)
+                    .count()
+            })
         }
 
         fn create_project(&self) -> ProjectId {
@@ -681,37 +716,139 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_moves_a_project_with_the_sessions_of_its_space_only_once() {
+    fn sessions_and_worktrees_follow_their_project() {
         let fixture = Fixture::new();
         let main = fixture.repository(FIRST);
         let worktree = fixture.worktree_of(&main, WORKTREE);
         let resolver = shared(&fixture.state);
         let project = resolver.project_for(&main, GENERAL).unwrap().project;
         let moving = [&main, &worktree].map(|cwd| fixture.session_in(cwd));
-        let hub_state = StateDir::from_path(fixture.base.join(HUB));
-        let hub = open(&hub_state).unwrap();
-        hub.project_registry().take(&fixture.projects()[0]).unwrap();
+        let hub_state = fixture.hub_state();
+        let hub = HubProjects::open(&hub_state).unwrap();
+        let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
+        let offered = node.offer(&BTreeSet::new()).unwrap();
+        hub.offer(MACHINE, &offered, &BTreeMap::new(), START)
+            .unwrap();
+        let install = || {
+            let (ProjectsFrame::Spaces(tree), _) = hub.spaces(MACHINE, START).unwrap() else {
+                panic!("a hub sends its spaces first");
+            };
+            node.install(Some(&tree), &[], &SpacesReport::default())
+                .unwrap();
+        };
         let move_on_the_hub = |name| {
             let space = space(&hub_state, name);
-            hub.spaces()
-                .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
-                .unwrap();
-            (space, hub.spaces().tree_for(MACHINE).unwrap())
+            operator::move_to_space(&hub_state, project, space, ACTOR).unwrap();
+            install();
+            space
         };
 
-        let (space, tree) = move_on_the_hub(NAME);
-        operator::install_tree(&fixture.state, HUB, &tree).unwrap();
+        let space = move_on_the_hub(NAME);
         assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 2]);
         assert!(resolver.project_for(&main, GENERAL).unwrap().confirmed);
 
         let guest = fixture.session_in(&main);
-        operator::install_tree(&fixture.state, HUB, &tree).unwrap();
+        install();
         assert_eq!(fixture.space_of(guest), Some(GENERAL));
 
-        let (elsewhere, tree) = move_on_the_hub(SECOND);
-        operator::install_tree(&fixture.state, HUB, &tree).unwrap();
+        let elsewhere = move_on_the_hub(SECOND);
         assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(elsewhere); 2]);
         assert_eq!(fixture.space_of(guest), Some(GENERAL));
+    }
+
+    fn sent_by(hub: &SessionDatabase) -> HubTree {
+        hub.spaces().tree_for(MACHINE).unwrap()
+    }
+
+    /// What another process reads while the answer of a hub is being applied.
+    #[test]
+    fn nobody_sees_a_project_of_the_hub_outside_its_space() {
+        let fixture = Fixture::new();
+        let local = fixture.create_project();
+        let hub_state = fixture.hub_state();
+        let hub = open(&hub_state).unwrap();
+        let theirs = hub
+            .project_registry()
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap();
+        let space = space(&hub_state, NAME);
+        operator::move_in(&hub, theirs.id, space, ACTOR).unwrap();
+        let machine = open(&fixture.state).unwrap();
+        let reader = open(&fixture.state).unwrap();
+        let seen = || {
+            let project = reader.project_registry().canonical(local).unwrap();
+            let tree = reader.spaces().tree().unwrap();
+            (project, tree.home(ItemKind::Project, &project.to_string()))
+        };
+
+        operator::install_tree(&machine, None, HUB, &sent_by(&hub), |registry| {
+            registry.take(&theirs)?;
+            registry.add_alias(local, theirs.id)?;
+            assert_eq!(seen(), (local, GENERAL));
+            Ok::<_, ProjectRegistryError>(())
+        })
+        .unwrap();
+        assert_eq!(seen(), (theirs.id, space));
+    }
+
+    #[test]
+    fn a_refused_tree_reads_no_sessions() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let hub = open(&hub_state).unwrap();
+        let project = hub
+            .project_registry()
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap();
+        let theirs = space(&hub_state, NAME);
+        operator::move_in(&hub, project.id, theirs, ACTOR).unwrap();
+        space(&fixture.state, NAME);
+        fixture.session_in(&fixture.folder(PLAIN));
+        let damage = hold_alone(&fixture.state).unwrap();
+        damage
+            .execute("UPDATE sessions SET space_id = ?1", [NAME])
+            .unwrap();
+        damage.execute_batch("COMMIT").unwrap();
+        drop(damage);
+
+        let machine = open(&fixture.state).unwrap();
+        let nothing = |_: &ProjectRegistry<'_>| Ok::<_, ProjectRegistryError>(());
+        let refused = operator::install_tree(&machine, None, HUB, &sent_by(&hub), nothing);
+        assert!(matches!(
+            refused,
+            Err(ProjectRegistryError::Space(SpaceError::OwnSpaces))
+        ));
+    }
+
+    #[test]
+    fn the_secrets_of_a_space_the_hub_deleted_go_to_its_heir() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let hub = open(&hub_state).unwrap();
+        let machine = open(&fixture.state).unwrap();
+        let config = fixture.base.join(CONFIG_FILE);
+        let install = || {
+            let nothing = |_: &ProjectRegistry<'_>| Ok::<_, ProjectRegistryError>(());
+            operator::install_tree(&machine, Some(&config), HUB, &sent_by(&hub), nothing).unwrap();
+        };
+        let [deleted, heir] = [NAME, SECOND].map(|name| space(&hub_state, name));
+        install();
+        for (space, name, value) in [
+            (deleted, SECRET, VALUE),
+            (deleted, HEIRS_SECRET, VALUE),
+            (heir, HEIRS_SECRET, HEIRS_VALUE),
+        ] {
+            save_remembered_secret(&fixture.state, &scoped(space, name), value).unwrap();
+        }
+
+        hub.spaces().delete(deleted, heir, ACTOR).unwrap();
+        install();
+
+        let value = |name| load_remembered_secret(&fixture.state, &scoped(heir, name)).unwrap();
+        assert_eq!(value(SECRET).as_deref(), Some(VALUE));
+        assert_eq!(value(HEIRS_SECRET).as_deref(), Some(HEIRS_VALUE));
+        let left = list_remembered_secrets(&fixture.state, deleted).unwrap();
+        assert_eq!(left, BTreeSet::new());
     }
 
     #[test_case("", "" ; "root")]
@@ -804,6 +941,66 @@ mod tests {
         let tree = open(&fixture.state).unwrap().spaces().tree().unwrap();
         let project = made.project.to_string();
         assert_eq!(tree.home(ItemKind::Project, &project), space);
+    }
+
+    /// The remote is all that the project has, as when an agent of its space
+    /// set it in an empty repository.
+    #[test_case(false, false, [[0, 1], [0, 1]] ; "guessed_from_another_space")]
+    #[test_case(true, false, [[1, 1], [1, 2]] ; "guessed_from_its_own_space")]
+    #[test_case(false, true, [[1, 1], [1, 2]] ; "confirmed_by_the_user")]
+    fn a_project_learns_from_a_folder_of_its_space_or_by_the_users_yes(
+        own: bool,
+        confirmed: bool,
+        learned: [[usize; 2]; 2],
+    ) {
+        let fixture = Fixture::new();
+        let theirs = space(&fixture.state, NAME);
+        let resolver = fixture.resolver(true);
+        let made = resolver.project_at(&fixture.unborn(FIRST), theirs, START);
+        let project = made.unwrap().project;
+        let folder = fixture.repository(SECOND);
+        let opened_in = if own { theirs } else { GENERAL };
+
+        let found = resolver.project_at(&folder, opened_in, START).unwrap();
+        assert_eq!(found.project, project, "{SAME_PROJECT}");
+        if confirmed {
+            bind(&fixture.state, &folder, project, DecidedBy::Operator).unwrap();
+        }
+        let at_first = fixture.known_by(project);
+        git(&folder, &["remote", "set-url", "origin", RENAMED_URL]);
+        resolver.project_at(&folder, opened_in, START + RECHECK_AFTER_MS);
+
+        assert_eq!([at_first, fixture.known_by(project)], learned);
+    }
+
+    /// The user opened a clone on the hub too, in General, where it looks like
+    /// the project of another space that has its remote.
+    #[test]
+    fn a_guess_on_the_hub_takes_no_project_of_a_machine() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let theirs = space(&hub_state, NAME);
+        let on_the_hub = Resolver::new(hub_state.clone(), true);
+        let made = on_the_hub.project_at(&fixture.unborn(FIRST), theirs, START);
+        let clone = fixture.repository(SECOND);
+        let guessed = on_the_hub.project_at(&clone, GENERAL, START);
+        assert_eq!(guessed, made, "{SAME_PROJECT}");
+        let on_the_machine = fixture.clone_of(&clone, THIRD);
+        let resolver = fixture.resolver(true);
+        let own = resolver
+            .project_at(&on_the_machine, GENERAL, START)
+            .unwrap();
+
+        let hub = HubProjects::open(&hub_state).unwrap();
+        let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
+        let offered = node.offer(&BTreeSet::new()).unwrap();
+        hub.offer(MACHINE, &offered, &BTreeMap::new(), START)
+            .unwrap();
+
+        let database = open(&hub_state).unwrap();
+        let registry = database.project_registry();
+        assert_eq!(registry.canonical(own.project).unwrap(), own.project);
+        assert_eq!(registry.home(own.project).unwrap(), GENERAL);
     }
 
     #[test_case(true, BindingState::Bound ; "auto_bind_binds")]

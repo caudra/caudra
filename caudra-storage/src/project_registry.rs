@@ -482,6 +482,15 @@ impl ProjectRegistry<'_> {
         )?)
     }
 
+    /// The space `project` belongs to.
+    pub fn home(&self, project: ProjectId) -> Result<SpaceId, ProjectRegistryError> {
+        Ok(spaces::home(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+        )?)
+    }
+
     /// Stores a project as the registry that owns it holds it: its name,
     /// description, kind and revision replace the stored ones whatever
     /// revision those are at. An id merged into another is never stored
@@ -616,8 +625,7 @@ impl ProjectRegistry<'_> {
                 return Err(ProjectRegistryError::NotFound(id));
             }
         }
-        let home = |id: ProjectId| spaces::home(&transaction, ItemKind::Project, &id.to_string());
-        if home(from)? != home(into)? {
+        if self.home(from)? != self.home(into)? {
             return Err(ProjectRegistryError::Apart { from, into });
         }
         spaces::forget(

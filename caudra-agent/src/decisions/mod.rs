@@ -1736,7 +1736,6 @@ mod tests {
         CredentialSource, ProviderAccountSecret, ResolvedProviderAccount,
     };
     use caudra_providers::{ModelPricing, TokenUsage};
-    use caudra_storage::chains::day_of;
     use caudra_storage::decision_log::{
         DecisionEffect, DecisionFilter, DecisionLabel, DecisionLog, DecisionRecord, StatsThresholds,
     };
@@ -3786,7 +3785,7 @@ mod tests {
         let spent = SessionDatabase::open_state(&state_dir)
             .unwrap()
             .spaces()
-            .spend(&[GENERAL].into(), day_of(0))
+            .spend(&[GENERAL].into(), 0..u32::MAX.into())
             .unwrap();
         assert_eq!(
             spent.tokens,

@@ -433,6 +433,18 @@ pub fn hand_over_remembered(
     Ok(dropped)
 }
 
+/// [`hand_over_remembered`] after a deletion that a hub sent, of which only the log can tell.
+pub fn hand_over_after_hub(database: &SessionDatabase, config: &Path) {
+    match hand_over_remembered(database.state_dir(), config, &database.spaces()) {
+        Ok(dropped) => {
+            for DroppedSecret { name, space, heir } in dropped {
+                warn!(name, %space, %heir, "deleted a secret of a deleted space, whose heir has its own under that name");
+            }
+        }
+        Err(error) => warn!(%error, "could not move the secrets of deleted spaces to their heirs"),
+    }
+}
+
 /// Whether the space `into` has a secret of its own under the name of the remembered secret
 /// `key`, which therefore cannot move there.
 pub(crate) fn stays_behind(
@@ -1016,6 +1028,21 @@ mod tests {
         move_remembered(fixture.state_dir(), &fixture.config, &key, GENERAL).unwrap();
         assert_eq!(fixture.values(GENERAL), [entry(NAME, VALUE)]);
         assert_eq!(fixture.values(lender), []);
+    }
+
+    #[test_case(|_| GENERAL; "general")]
+    #[test_case(|lender| lender; "another_space")]
+    fn a_secret_moved_to_its_own_space_stays(of: fn(SpaceId) -> SpaceId) {
+        let fixture = Fixture::new(None);
+        let space = of(fixture.space(LENDER));
+        let key = scoped(space, NAME);
+        fixture.remember(&key, VALUE);
+        let set = fixture.set_entry();
+
+        move_remembered(fixture.state_dir(), &fixture.config, &key, space).unwrap();
+
+        assert_eq!(fixture.values(space), [entry(NAME, VALUE)]);
+        assert_eq!(fixture.set_entry(), set);
     }
 
     #[test]

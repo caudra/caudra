@@ -225,10 +225,10 @@ impl SpaceView {
         for (owner, budget) in self.limits.budgets() {
             if let LevelOwner::Space { id, .. } = owner {
                 let period = budget.per.around(today);
-                let spent = spaces
-                    .spend(&self.tree.within(*id), period.start)
-                    .map_err(Refusal::unreadable)?;
                 let next = date_of(period.end);
+                let spent = spaces
+                    .spend(&self.tree.within(*id), period)
+                    .map_err(Refusal::unreadable)?;
                 check_budget(owner, budget, spent, model, price, next)?;
             }
         }
@@ -534,8 +534,9 @@ impl SpaceContext {
                 continue;
             };
             let period = budget.per.around(today);
+            let next = date_of(period.end);
             let spent = spaces
-                .spend(&view.tree.within(space.id), period.start)
+                .spend(&view.tree.within(space.id), period)
                 .map_err(Refusal::unreadable)?;
             if is_spent(budget, spent, Price::Known) {
                 spent_budgets.push(SpentBudget {
@@ -543,7 +544,7 @@ impl SpaceContext {
                     name: space.name.clone(),
                     budget: budget.clone(),
                     spent,
-                    next: date_of(period.end),
+                    next,
                 });
             }
         }
@@ -613,7 +614,7 @@ mod tests {
     use caudra_storage::id::MessageId;
     use caudra_storage::sessions::{Session, TitleSource};
     use caudra_storage::spaces::limits::BudgetPeriod;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
+    use caudra_storage::spaces::{ALL_SPACES, DaySpend, NewSpace, Space};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use tempfile::{TempDir, tempdir};
@@ -634,6 +635,7 @@ mod tests {
     };
     const MODEL: &str = "lab/large";
     const APP: &str = "ship";
+    const MACHINE: &str = "node_machine";
 
     #[derive(Clone, Serialize, Deserialize)]
     struct Text;
@@ -805,7 +807,7 @@ mod tests {
             SessionDatabase::open_state(&state)
                 .unwrap()
                 .spaces()
-                .spend(&[space].into(), day_of(0))
+                .spend(&[space].into(), 0..u32::MAX.into())
                 .unwrap()
         };
         assert_eq!(spent(caller), HALF_DOLLAR);
@@ -819,6 +821,27 @@ mod tests {
             ask(&app, Price::Known),
             Err(Refusal::Spent { by: LevelOwner::Space { id, .. }, .. }) if id == home
         ));
+        ask(&session, Price::Known).unwrap();
+    }
+
+    /// A machine whose clock is ahead reports days that have not begun here.
+    #[test]
+    fn a_later_day_leaves_todays_budget() {
+        let (_directory, state) = state();
+        let space = create(&state, "Caudra", ALL_SPACES);
+        edit(&state, space, |space| space.limits = limits(TEN_TOKENS));
+        let session = SpaceContext::enter(&state, None, space).unwrap();
+        let later = DaySpend {
+            space,
+            day: day_of(now_millis()) + 2,
+            micros: 0,
+            tokens: 10,
+        };
+        SessionDatabase::open_state(&state)
+            .unwrap()
+            .spaces()
+            .take_spend(MACHINE, &[later])
+            .unwrap();
         ask(&session, Price::Known).unwrap();
     }
 

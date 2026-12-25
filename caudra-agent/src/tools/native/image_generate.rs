@@ -590,7 +590,6 @@ fn non_overwriting_path(requested: &str) -> Result<String, String> {
 mod tests {
 
     use caudra_config::images::ImageWire;
-    use caudra_storage::chains::day_of;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
@@ -913,7 +912,7 @@ mod tests {
         let spent = SessionDatabase::open_state(&state)
             .unwrap()
             .spaces()
-            .spend(&[GENERAL].into(), day_of(0))
+            .spend(&[GENERAL].into(), 0..u32::MAX.into())
             .unwrap();
         assert_eq!(cost, ImageCost::Subscription);
         assert!(spent.micros > 0);
