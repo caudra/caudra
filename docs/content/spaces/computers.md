@@ -28,6 +28,8 @@ If a firewall cannot hold the list, the agent can only create computers without 
 
 Computers you create yourself and computers that exist already keep the firewall they have. Change it on the **Computers** page after you move such a computer to the space or change the list.
 
+A policy you set with [`caudra computer firewall`](/docs/cli/subcommands/#computer-firewalls) replaces the whole list. To keep websites blocked, name them under `denied_hosts` in the JSON policy.
+
 ## Sessions in a computer of a space
 
 A [session in a computer](/docs/computers/sessions/) follows the limits and the budget of the space its computer belongs to.
