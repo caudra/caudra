@@ -20,7 +20,7 @@ use crate::id::SpaceId;
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
-use crate::spaces::{self, GENERAL, ItemKind, SpaceError};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 /// The node an issuer or reporter is when it is this machine.
 pub const LOCAL_NODE: &str = "self";
@@ -776,22 +776,6 @@ impl ProjectRegistry<'_> {
         let mut statement = self.connection.prepare_cached(SELECT_BINDING)?;
         let mut rows = statement.query([local_id])?;
         Ok(rows.next()?.map(binding_from_row).transpose()?)
-    }
-
-    /// The project of the folder `local_id`, or its last one while the folder
-    /// is absent.
-    pub fn project_of(&self, local_id: &str) -> Result<Option<ProjectId>, ProjectRegistryError> {
-        self.binding(local_id)?
-            .and_then(|binding| binding.decision.project)
-            .map(|project| self.canonical(project))
-            .transpose()
-    }
-
-    /// The space that what is kept for the folder `local_id` belongs to: that
-    /// of its project, else General.
-    pub fn keeper(&self, local_id: &str) -> Result<SpaceId, ProjectRegistryError> {
-        self.project_of(local_id)?
-            .map_or(Ok(GENERAL), |project| self.home(project))
     }
 
     pub fn bindings(&self) -> Result<Vec<Binding>, ProjectRegistryError> {
@@ -1792,7 +1776,7 @@ mod tests {
     #[test]
     fn what_is_kept_for_a_folder_of_another_space_stays_with_it_while_it_is_absent() {
         let (_temp, database) = open();
-        let (projects, space) = apart(&database);
+        let (projects, _) = apart(&database);
         let registry = database.project_registry();
         for (folder, project) in [LOCAL_ID, OTHER_LOCAL_ID].into_iter().zip(projects) {
             let bound = decision(BindingState::Bound, Some(project));
@@ -1802,9 +1786,9 @@ mod tests {
 
         assert_eq!(registry.prune_absent_before(LATEST).unwrap(), 1);
 
-        assert_eq!(registry.keeper(LOCAL_ID).unwrap(), space);
-        assert_eq!(registry.project_of(OTHER_LOCAL_ID).unwrap(), None);
-        assert_eq!(registry.keeper(OTHER_LOCAL_ID).unwrap(), GENERAL);
+        let kept = registry.binding(LOCAL_ID).unwrap().unwrap();
+        assert_eq!(kept.decision.project, Some(projects[0]));
+        assert_eq!(registry.binding(OTHER_LOCAL_ID).unwrap(), None);
     }
 
     #[test]

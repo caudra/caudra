@@ -169,7 +169,7 @@ fn space_for(
             asked: tree.path(asked),
         },
         _ => EnterError::Unconfirmed(Box::new(Guess {
-            folder: projects::checkout_of(cwd).0,
+            folder: projects::Folder::of(cwd).tree,
             project,
             name,
             home,

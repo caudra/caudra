@@ -21,7 +21,7 @@ use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind};
 use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{
-    BoundFolder, ProjectsError, binding_location, bound, folders_in, open, project_kind, refused,
+    BoundFolder, BoundFolders, ProjectsError, binding_location, bound, open, project_kind, refused,
     sweep_registry,
 };
 
@@ -226,7 +226,7 @@ fn bring_along(
 ) -> Result<usize, ProjectRegistryError> {
     let registry = database.project_registry();
     let tree = database.spaces().tree()?;
-    let elsewhere: Vec<_> = folders_in(&registry)?
+    let elsewhere: Vec<_> = BoundFolders::read(&registry)?
         .iter()
         .filter(|folder| {
             let home = tree.home(ItemKind::Project, &folder.project.to_string());

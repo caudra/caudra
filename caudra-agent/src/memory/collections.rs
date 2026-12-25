@@ -18,7 +18,6 @@ use caudra_storage::memory_collections::{
     Collection, CollectionMeta, LOCAL_COLLECTION, LOCAL_DESCRIPTION,
 };
 use caudra_storage::memory_journal::MemoryJournal;
-use caudra_storage::project_identity::ProjectResolver;
 use caudra_storage::projects::project_subdir;
 use caudra_storage::spaces::{Access, ItemKind};
 use tracing::warn;
@@ -28,6 +27,7 @@ use super::store::{MemoryError, MemoryStore, local_id_of_scope};
 use super::tree::{Block, VIEW};
 use super::visibility::{self, RecordedProjects, local_access, session_resolver};
 use crate::decisions::memory_placement::{Choice, Placement};
+use crate::projects::{BoundFolders, ProjectsError, bound_folders};
 
 /// What the agent calls its project's own collection.
 pub const LOCAL: &str = LOCAL_COLLECTION;
@@ -155,8 +155,9 @@ impl Collections {
             .into_iter()
             .filter_map(|meta| Visible::new(&view, meta, |own| Some(read(own.subdir()))))
             .collect();
+        let folders = || Ok(BoundFolders::read(&local.journal().project_registry())?);
         Ok(Self {
-            access: notes_access(&projects, cwd, Some(&local), &view),
+            access: notes_access(folders, cwd, Some(&local), &view),
             local: Some(local),
             visible,
             seat: None,
@@ -200,11 +201,8 @@ impl Collections {
                     .into_iter()
                     .filter_map(|meta| Visible::new(&view, meta, store))
                     .collect();
-                let resolver = session_resolver(state);
-                (
-                    notes_access(&*resolver, cwd, local.as_ref(), &view),
-                    visible,
-                )
+                let folders = || bound_folders(state);
+                (notes_access(folders, cwd, local.as_ref(), &view), visible)
             }
             None => (None, Vec::new()),
         };
@@ -256,10 +254,11 @@ impl Collections {
         };
         let before = self.accesses();
         let view = seat.view();
+        self.access = view.as_ref().and_then(|view| {
+            let folders = || bound_folders(&seat.state);
+            notes_access(folders, &seat.cwd, self.local.as_ref(), view)
+        });
         let resolver = session_resolver(&seat.state);
-        self.access = view
-            .as_ref()
-            .and_then(|view| notes_access(&*resolver, &seat.cwd, self.local.as_ref(), view));
         let selected = match (&view, self.visible.first()) {
             (Some(view), Some(first)) => rows_now(&first.shared.store)
                 .map(|(rows, reads)| visibility::select(&*resolver, &seat.cwd, view, rows, &reads))
@@ -554,12 +553,12 @@ impl Collections {
 
 /// What a session at `cwd` may do with the notes in `local`.
 fn notes_access(
-    resolver: &dyn ProjectResolver,
+    folders: impl FnOnce() -> Result<BoundFolders, ProjectsError>,
     cwd: &Path,
     local: Option<&Arc<MemoryStore>>,
     view: &SpaceView,
 ) -> Option<Access> {
-    local_access(resolver, cwd, local_id_of_scope(local?.scope())?, view)
+    local_access(folders, cwd, local_id_of_scope(local?.scope())?, view)
 }
 
 /// Every shared row and when each collection's notes were last read.

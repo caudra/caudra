@@ -488,7 +488,7 @@ fn install_native_permission_rules(
 /// it shared its main checkout's state. A failure leaves them where they were,
 /// so it warns rather than stopping the session.
 fn adopt_checkout_state(storage: &StateDir, cwd: &Path) {
-    if let Err(error) = caudra_storage::projects::adopt_checkout_state(storage, cwd) {
+    if let Err(error) = caudra_agent::projects::adopt_checkout_state(storage, cwd) {
         tracing::warn!(
             %error,
             cwd = %cwd.display(),

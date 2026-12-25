@@ -30,11 +30,11 @@ use super::{
 };
 use crate::{
     mcp::output::{McpBlock, McpOutput},
-    memory::visibility::{local_access, session_resolver},
     permissions::{
         BOARD_RESOURCE, PermissionExecutorKind, PermissionResource, PermissionResourceAccess,
         PermissionResourceKind, PermissionRisk, PermissionSubject,
     },
+    projects::{bound_folders, kept_access},
     tools::{
         CODE_TOOL_NAME, ToolContext, ToolFailure, native,
         registry::{PermissionIntent, PermissionScopes},
@@ -303,9 +303,8 @@ impl HostModule for BoardModule {
 }
 
 /// Refuses what the agents of `space` may not do with the board `repository`
-/// that the folder `cwd` shows, which follows the project of its repository. A
-/// change is checked before the user is asked about it, and every call once it
-/// runs.
+/// that the folder `cwd` shows. A change is checked before the user is asked
+/// about it, and every call once it runs.
 fn check_access(
     space: &SpaceContext,
     state: &StateDir,
@@ -315,8 +314,12 @@ fn check_access(
 ) -> Result<(), ScriptError> {
     let refused = |reason| Err(ScriptError::new(ScriptErrorKind::Permission, reason));
     let view = space.current()?;
-    let folder = folder_of(cwd, repository);
-    match local_access(&*session_resolver(state), cwd, &folder, &view) {
+    if !view.tree().is_divided() {
+        return Ok(());
+    }
+    let folders = bound_folders(state).map_err(runtime)?;
+    let keeper = folders.keeper(&folder_of(cwd, repository), Some(repository));
+    match kept_access(&view, keeper) {
         None => refused(NO_ACCESS),
         Some(Access::Read) if !read_only => refused(READ_SHARE),
         Some(_) => Ok(()),
@@ -955,10 +958,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unshared_project_is_refused() {
-        for reply in from_another_space(None) {
-            assert_eq!(reply.unwrap_err().message, NO_ACCESS);
+    #[test_case(""; "in_its_folder")]
+    #[test_case(BRANCH; "in_a_folder_inside_it")]
+    fn an_unshared_project_is_refused(folder: &str) {
+        let spaces = SpaceFixture::new(DecidedBy::Operator);
+        let folder = spaces.cwd.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        for space in [spaces.other, GENERAL] {
+            for reply in read_and_write(&spaces, session_of(&spaces, space, &folder)) {
+                assert_eq!(reply.unwrap_err().message, NO_ACCESS);
+            }
+        }
+        for reply in read_and_write(&spaces, session_of(&spaces, spaces.home, &folder)) {
+            assert!(reply.is_ok());
         }
     }
 

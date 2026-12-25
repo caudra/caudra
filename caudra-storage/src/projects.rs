@@ -27,7 +27,6 @@ use crate::checkout::{self, Checkout, RepositoryKey};
 use crate::local_documents::MEMORIES_DIR;
 use crate::paths::ensure_private_dir;
 use crate::plans::PLANS_DIR;
-use crate::sessions::SessionDatabase;
 use crate::words::derived_phrase;
 use crate::workspace_binding::{local_project_key, opaque_hash};
 use crate::{StateClass, StateDir, StorageError, atomic_write, sync_parent_dir};
@@ -264,16 +263,14 @@ pub struct AdoptReport {
 /// Nothing is overwritten or removed, so plan paths old sessions recorded stay
 /// valid: a name already taken by different content is kept beside it as
 /// `<name>.from-<branch>`. A marker left in each imported directory makes this
-/// happen once. What belongs to another space than the repository stays where it
-/// is: an agent can write the files that link a folder to its own repository.
+/// happen once.
 pub fn adopt_checkout_state(state_dir: &StateDir, cwd: &Path) -> Result<AdoptReport, StorageError> {
     let Some(checkout) = linked_checkout(cwd) else {
         return Ok(AdoptReport::default());
     };
-    let shared_id = repository_project_id(checkout.repository.as_path());
-    let shared = Path::new(PROJECTS_DIR).join(&shared_id);
+    let shared = repository_project_id(checkout.repository.as_path());
+    let shared = Path::new(PROJECTS_DIR).join(shared);
     let own_root = project_root(cwd);
-    let own_id = project_id(&own_root);
     let mut import = Import {
         persistent: state_dir.persistent_path(),
         label: import_label(
@@ -287,15 +284,11 @@ pub fn adopt_checkout_state(state_dir: &StateDir, cwd: &Path) -> Result<AdoptRep
     };
     let mut imported = Vec::new();
     for own in [
-        Path::new(PROJECTS_DIR).join(&own_id),
+        Path::new(PROJECTS_DIR).join(project_id(&own_root)),
         keyed_project_subdir(&local_project_key(&own_root.to_string_lossy())),
     ] {
         let source = import.persistent.join(&own);
-        if own == shared
-            || !source.is_dir()
-            || source.join(ADOPTED_MARKER).exists()
-            || !have_one_keeper(state_dir, &own_id, &shared_id)?
-        {
+        if own == shared || !source.is_dir() || source.join(ADOPTED_MARKER).exists() {
             continue;
         }
         for kind in [MEMORIES_DIR, PLANS_DIR] {
@@ -319,14 +312,6 @@ pub fn adopt_checkout_state(state_dir: &StateDir, cwd: &Path) -> Result<AdoptRep
         );
     }
     Ok(import.report)
-}
-
-/// Whether what is kept for the folders `one` and `other` belongs to one space.
-fn have_one_keeper(state_dir: &StateDir, one: &str, other: &str) -> Result<bool, StorageError> {
-    let database = SessionDatabase::open_state(&state_dir.for_class(StateClass::Persistent))?;
-    let registry = database.project_registry();
-    let keeper = |id| registry.keeper(id).map_err(io::Error::other);
-    Ok(keeper(one)? == keeper(other)?)
 }
 
 struct Import<'a> {
@@ -455,11 +440,6 @@ mod tests {
         linked_worktree, main_checkout,
     };
     use crate::memory_collections::GLOBAL_DIR;
-    use crate::project_registry::{
-        Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
-    };
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use test_case::test_case;
 
     const BARE_REPOSITORY: &str = "app.git";
@@ -474,7 +454,6 @@ mod tests {
     const SAME_CONTENT: &str = "written in both";
     const OWN_CONTENT: &str = "the worktree's version";
     const SHARED_CONTENT: &str = "the main checkout's version";
-    const ACTOR: &str = "test";
 
     /// Pinned, not computed: this is the on-disk directory name for an existing
     /// user's state. If it changes, their memories and plans disappear.
@@ -828,55 +807,6 @@ mod tests {
             AdoptReport::default()
         );
         assert!(!shared.exists());
-    }
-
-    #[test]
-    fn adoption_takes_nothing_into_another_space() {
-        let (_temp, base) = canonical_tempdir();
-        let (main, worktree) = linked_pair(&base);
-        let state_dir = StateDir::from_path(base.join("state"));
-        let note = Path::new(MEMORIES_DIR).join(NEW_NOTE);
-        write(&own_state(&state_dir, &worktree).join(&note), NEW_CONTENT);
-        let database = SessionDatabase::open_state(&state_dir).unwrap();
-        let space = NewSpace {
-            name: ADMIN.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let space = database.spaces().create(space, ACTOR).unwrap().id;
-        let registry = database.project_registry();
-        let project = registry
-            .create(ADMIN, ProjectKind::Git, LOCAL_NODE, false)
-            .unwrap()
-            .id;
-        let binding = Binding {
-            local_id: local_project_id(&main),
-            decision: Decision {
-                state: BindingState::Bound,
-                project: Some(project),
-                decided_by: Some(DecidedBy::Operator),
-                candidates: Vec::new(),
-            },
-            fingerprint: String::new(),
-            root: main.to_string_lossy().into_owned(),
-            fingerprinted_ms: 0,
-            bound_ms: None,
-            last_seen_ms: 0,
-        };
-        registry.upsert_binding(&binding).unwrap();
-
-        registry.place(project, space).unwrap();
-        assert_eq!(
-            adopt_checkout_state(&state_dir, &worktree).unwrap(),
-            AdoptReport::default()
-        );
-
-        registry.place(project, GENERAL).unwrap();
-        assert_eq!(
-            adopt_checkout_state(&state_dir, &worktree).unwrap().copied,
-            1
-        );
     }
 
     #[test]

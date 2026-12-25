@@ -44,6 +44,7 @@ use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::{MemoryError, MemoryStore, local_id_of_scope, now_ms};
 use crate::memory::visibility::{local_access, session_resolver};
+use crate::projects::bound_folders;
 use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
 
@@ -156,7 +157,7 @@ pub(crate) fn owns_project(
         .and_then(|memory| local_id_of_scope(memory.scope()))
         .map_or_else(|| local_project_id(cwd), str::to_owned);
     space.current().is_ok_and(|view| {
-        local_access(&*session_resolver(state), cwd, &kept, &view) == Some(Access::Home)
+        local_access(|| bound_folders(state), cwd, &kept, &view) == Some(Access::Home)
     })
 }
 

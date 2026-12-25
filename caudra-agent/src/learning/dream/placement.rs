@@ -9,6 +9,7 @@ use caudra_storage::memory_collections::{
 };
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::project_identity::ProjectResolver;
+use caudra_storage::projects::local_project_id;
 use caudra_storage::spaces::{GENERAL, ItemKind, SpaceTree};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,6 +19,7 @@ use super::Place;
 use crate::memory::collections::Collections;
 use crate::memory::store::{MemoryError, MemoryStore};
 use crate::memory::visibility;
+use crate::projects::BoundFolders;
 
 #[derive(PartialEq, Eq)]
 pub struct Row {
@@ -63,17 +65,20 @@ pub fn may_inspect(state: &StateDir, cwd: &Path, learning: &LearningStore, run: 
 }
 
 /// Those of the shared `rows` a review at `cwd` covers: the ones the folder
-/// sees that belong to its project's space, as only that space's dreamer
-/// moves its notes. The selector and the worker both read this.
+/// sees that belong to the space its own notes are in, as only that space's
+/// dreamer moves those. The selector and the worker both read this.
 pub fn reviewed(
     tree: &SpaceTree,
+    folders: &BoundFolders,
     resolver: &dyn ProjectResolver,
     cwd: &Path,
     rows: Vec<CollectionMeta>,
 ) -> Vec<CollectionMeta> {
-    let space = resolver.project_for(cwd, GENERAL).map_or(GENERAL, |at| {
-        tree.home(ItemKind::Project, &at.project.to_string())
-    });
+    let space = folders
+        .keeper_at(cwd, &local_project_id(cwd))
+        .map_or(GENERAL, |project| {
+            tree.home(ItemKind::Project, &project.to_string())
+        });
     let every_space = SpaceContext::detached().held();
     let mut rows = visibility::select(resolver, cwd, &every_space, rows, &HashMap::new());
     rows.retain(|meta| {
@@ -102,7 +107,10 @@ pub fn catalog(state: &StateDir, cwd: &Path) -> Result<Catalog, MemoryError> {
         .spaces()
         .tree()
         .map_err(CollectionStoreError::from)?;
-    for meta in reviewed(&tree, &*visibility::session_resolver(state), cwd, rows) {
+    let folders = BoundFolders::among(&tree, &journal.project_registry())
+        .map_err(CollectionStoreError::from)?;
+    let resolver = visibility::session_resolver(state);
+    for meta in reviewed(&tree, &folders, &*resolver, cwd, rows) {
         let Some(collection) = Collection::from_scope(&meta.scope) else {
             continue;
         };
