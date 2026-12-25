@@ -78,7 +78,7 @@ function BlockedEditor({ part, value = [], onChange, problem }: EditorProps<"blo
   const [added, setAdded] = useState(false)
   const tools = [...new Set([SHELL, ...rows.map(({ tool }) => tool), ...namesOf(choices)])]
   const change = (next: BlockedCall[]) => {
-    const written = next.filter(({ scope }) => scope.trim() !== "")
+    const written = next.map(({ tool, scope }) => ({ tool, scope: scope.trim() })).filter(({ scope }) => scope !== "")
     setRows(next)
     onChange(written.length > 0 ? written : undefined)
   }

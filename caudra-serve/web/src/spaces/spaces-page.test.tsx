@@ -21,6 +21,7 @@ import {
   NO_LIMIT,
   notAdded,
   NOT_DOLLARS,
+  NOT_TOKENS,
   RENAME,
   SAME_AS_ABOVE,
   SPACES_FAILED,
@@ -203,14 +204,14 @@ test("what the server says of a limit stands at its field", async () => {
   expect(saveButton().disabled).toBe(true)
 })
 
-test("blocked commands name a tool and a pattern each, and an empty pattern is not saved", async () => {
+test("blocked commands name a tool and a pattern each, without the blanks around it, and an empty one is not saved", async () => {
   const hub = spacesHub({ view: withSpace(TEST_SPACES, CLIENT, { limits: { blocked: [{ tool: "shell", scope: "git push *" }] } }), choices: { tools: TOOLS, efforts: [], computers_only: null } })
   await openSpaces(hub, { space: CLIENT, edit: "blocked" })
   await click(testId("blocked-add"))
   const [, second] = testIds("blocked-row")
   await choose(second!.querySelector('[role="combobox"]'), "browser:save")
   expect(hub.sent).toEqual([])
-  await type(testId("blocked-pattern", second), "*.exe")
+  await type(testId("blocked-pattern", second), " *.exe ")
   await pause()
   expect(hub.sent.at(-1)?.body).toEqual({ limits: { blocked: [{ tool: "shell", scope: "git push *" }, { tool: "browser:save", scope: "*.exe" }] } })
   await click(testId("blocked-remove", testIds("blocked-row")[1]))
@@ -219,7 +220,7 @@ test("blocked commands name a tool and a pattern each, and an empty pattern is n
   expect(hub.sent.at(-1)?.body).toEqual({ limits: {} })
 })
 
-test("a budget is dollars, tokens or both in a period, and only a number is previewed", async () => {
+test("a budget is dollars, tokens or both in a period", async () => {
   const hub = spacesHub()
   await openSpaces(hub, { space: CLIENT, edit: "budget" })
   await type(testId("budget-usd"), "7.50")
@@ -227,11 +228,20 @@ test("a budget is dollars, tokens or both in a period, and only a number is prev
   await choose(testId("budget-per"), "Week")
   await pause()
   expect(hub.sent.at(-1)?.body).toEqual({ limits: { budget: { usd: 7.5, tokens: 5_000_000, per: "week" } } })
-  const previews = hub.sent.length
-  await type(testId("budget-usd"), "a lot")
-  await pause()
-  expect([hub.sent.length, saveButton().disabled]).toEqual([previews, true])
-  expect(testId("space-limit")?.textContent).toContain(NOT_DOLLARS)
+})
+
+test.each([
+  ["budget-usd", NOT_DOLLARS, ["a lot", "-5", "0x10", "1,50", "1.000"]],
+  ["budget-tokens", NOT_TOKENS, ["500.000", "-5", "0x10", "1e6", "5,"]],
+])("%s says %j of an amount that cannot be meant, and saves none", async (field, problem, texts) => {
+  const hub = spacesHub()
+  await openSpaces(hub, { space: CLIENT, edit: "budget" })
+  for (const text of texts) {
+    await type(testId(field), text)
+    await pause()
+    expect([text, saveButton().disabled, testId("space-limit")!.textContent!.includes(problem)]).toEqual([text, true, true])
+  }
+  expect(hub.sent).toEqual([])
 })
 
 test("the starting mode is saved at once, or the server says why not", async () => {

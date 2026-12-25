@@ -89,7 +89,8 @@ export function modeCap({ default_mode }: SpaceView, machine: LinkedNode): Mode 
 /** How much of its budget `space` spent, from 0 to 1 and beyond, null without one. */
 export function spentShare({ spent, limits: { budget } }: SpaceView): number | null {
   if (budget === undefined) return null
-  return Math.max(spent.usd / (budget.usd ?? Infinity), spent.tokens / (budget.tokens ?? Infinity))
+  const share = (used: number, limit = Infinity) => (limit === 0 ? 1 : used / limit)
+  return Math.max(share(spent.usd, budget.usd), share(spent.tokens, budget.tokens))
 }
 
 /** The kinds that go by their name in the space they are in, so they can be shared but not moved. */

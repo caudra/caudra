@@ -225,6 +225,7 @@ test.each([
   [{ spent: { usd: 4.6, tokens: 0, per: "day" }, limits: { budget: { usd: 50, per: "day" } } }, "$4.60 of $50 today", 0.092],
   [{ spent: { usd: 9, tokens: 1_830_000, per: "week" }, limits: { budget: { tokens: 5_000_000, per: "week" } } }, "1,830,000 of 5,000,000 tokens this week", 0.366],
   [{ spent: { usd: 1, tokens: 90, per: "month" }, limits: { budget: { usd: 10, tokens: 100, per: "month" } } }, "$1.00 of $10, 90 of 100 tokens this month", 0.9],
+  [{ spent: { usd: 0, tokens: 0, per: "day" }, limits: { budget: { usd: 0, tokens: 100, per: "day" } } }, "$0.00 of $0, 0 of 100 tokens today", 1],
   [{ spent: { usd: 3.1, tokens: 12, per: "month" }, limits: {} }, "$3.10 this month", null],
 ] as const)("spending of %j reads %p", (space, words, share) => {
   const view = testSpace(CLIENT, "Client", space)
