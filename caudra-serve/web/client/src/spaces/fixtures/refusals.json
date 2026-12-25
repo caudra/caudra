@@ -181,6 +181,28 @@
     "next": "2026-11-02"
   },
   {
+    "refusal": "spent",
+    "by": {
+      "task": "scout"
+    },
+    "budget": {
+      "usd": 2.5,
+      "per": "week"
+    },
+    "next": "2026-11-02"
+  },
+  {
+    "refusal": "spent",
+    "by": {
+      "task": "scout"
+    },
+    "budget": {
+      "tokens": 200000,
+      "per": "week"
+    },
+    "next": "2026-11-02"
+  },
+  {
     "refusal": "unpriced",
     "by": {
       "space": {

@@ -17,6 +17,7 @@ use caudra_config::config_file::{
     ConfigFileError, global_config_path, load_global_config, load_project_config,
     project_config_path, resolve_config_dir,
 };
+use caudra_config::limits::Refusal;
 use caudra_providers::{ContentBlock, HistoryItem};
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{CallId, SessionRef};
@@ -74,9 +75,12 @@ const MESSAGE_FIELDS: [&str; 2] = [MODEL, THINKING];
 /// The hints a client draws a call's row with.
 pub(crate) const CARD: &str = "card";
 const OUTPUT: &str = "output";
-/// The renders a deferred output holds, each beside its [`RENDER_PATH`].
+/// The renders a deferred output holds, each beside its [`HELD_PATH`].
 const RENDERS: &str = "renders";
-const RENDER_PATH: &str = "path";
+/// What refused the calls of a deferred output, each beside its [`HELD_PATH`].
+const REFUSALS: &str = "refusals";
+const REFUSAL: &str = "refusal";
+const HELD_PATH: &str = "path";
 /// What a call that has not started waits on, `null` once it waits no more.
 pub(crate) const STAGE: &str = "stage";
 /// The text a call's card shows beside its header.
@@ -198,45 +202,75 @@ pub(crate) fn bounded(value: &impl Serialize) -> Bounded {
     ))
 }
 
-/// [`bounded`] for a tool's output. A deferred output still lists the renders it holds, so a
-/// client shows them without reading the output's pages.
+/// [`bounded`] for a tool's output. A deferred output still lists the renders and refusals it
+/// holds, so a client shows them without reading the output's pages.
 pub(crate) fn bounded_output(output: &ToolOutput) -> Bounded {
     let (mut value, text) = bounded(output)?;
     if text.is_some() {
-        let mut found = Vec::new();
-        renders(output, &mut Vec::new(), &mut found);
-        if !found.is_empty() {
-            value[RENDERS] = Value::Array(found);
+        let mut held = Held::default();
+        held.add(output, &mut Vec::new());
+        for (field, found) in [(RENDERS, held.renders), (REFUSALS, held.refusals)] {
+            if !found.is_empty() {
+                value[field] = Value::Array(found);
+            }
         }
     }
     Ok((value, text))
 }
 
-/// The renders `output` holds, each with its `path` from `output`: the index of a batch's entry
-/// or of a `code` run's call, outermost first.
-fn renders(output: &ToolOutput, path: &mut Vec<usize>, found: &mut Vec<Value>) {
-    let nested: Vec<(usize, &ToolOutput)> = match output {
-        ToolOutput::HtmlRender { .. } | ToolOutput::SvgRender { .. } => {
-            found.push(json!({ RENDER_PATH: path, OUTPUT: output }));
-            return;
+/// What an output holds, each with its `path` from that output: the index of a batch's entry or of
+/// a `code` run's call, outermost first.
+#[derive(Default)]
+struct Held {
+    renders: Vec<Value>,
+    refusals: Vec<Value>,
+}
+
+impl Held {
+    fn add(&mut self, output: &ToolOutput, path: &mut Vec<usize>) {
+        if let Some(refusal) = output.refusal() {
+            self.refused(&refusal, path);
         }
-        ToolOutput::Batch { entries, .. } => entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| Some((index, entry.output.as_ref()?)))
-            .collect(),
-        ToolOutput::Code(run) => run
-            .calls
-            .iter()
-            .enumerate()
-            .filter_map(|(index, call)| Some((index, call.hosted.as_ref()?.output.as_ref()?)))
-            .collect(),
-        _ => return,
-    };
-    for (index, output) in nested {
-        path.push(index);
-        renders(output, path, found);
-        path.pop();
+        let nested: Vec<(Option<&Refusal>, Option<&ToolOutput>)> = match output {
+            ToolOutput::HtmlRender { .. } | ToolOutput::SvgRender { .. } => {
+                self.renders
+                    .push(json!({ HELD_PATH: path, OUTPUT: output }));
+                return;
+            }
+            ToolOutput::Batch { entries, .. } => entries
+                .iter()
+                .map(|entry| (None, entry.output.as_ref()))
+                .collect(),
+            ToolOutput::Code(run) => run
+                .calls
+                .iter()
+                .map(|call| {
+                    let hosted = call.hosted.as_ref();
+                    let output = hosted.and_then(|hosted| hosted.output.as_ref());
+                    (call.refusal.as_deref(), output)
+                })
+                .collect(),
+            _ => return,
+        };
+        for (index, (refusal, output)) in nested.into_iter().enumerate() {
+            path.push(index);
+            if let Some(refusal) = refusal {
+                self.refused(refusal, path);
+            }
+            if let Some(output) = output {
+                self.add(output, path);
+            }
+            path.pop();
+        }
+    }
+
+    /// A call of a `code` run and the output of the tool behind it hold the same refusal, which is
+    /// listed once.
+    fn refused(&mut self, refusal: &Refusal, path: &[usize]) {
+        let found = json!({ HELD_PATH: path, REFUSAL: refusal });
+        if self.refusals.last() != Some(&found) {
+            self.refusals.push(found);
+        }
     }
 }
 

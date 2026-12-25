@@ -12,7 +12,7 @@ use std::time::Duration;
 use caudra_config_macro::ConfigSection;
 use caudra_storage::auth::MAX_MCP_SERVER_NAME_BYTES;
 pub use caudra_storage::auth::is_valid_mcp_server_name as is_valid_server_name;
-use caudra_storage::paths;
+use caudra_storage::paths::{self, RESOLVER_VARIABLES};
 use caudra_storage::retention::{GroupBy, KeepPolicy};
 use caudra_storage::sessions::{SOURCE_CODE_TOOL_RENAMES, StoredMode};
 use caudra_storage::thinking::{StoredThinking, ThinkingParseError};
@@ -5296,6 +5296,14 @@ fn env_file_var_is_allowed(key: &str) -> bool {
     !PANE_ENVIRONMENT.contains(&key)
 }
 
+/// Whether `name` moves a directory Caudra resolves. A project's `.env` never sets one: a process
+/// started from this one would read other files than the user's, with none of the user's limits.
+fn moves_a_directory(name: &str) -> bool {
+    RESOLVER_VARIABLES
+        .iter()
+        .any(|variable| env_key(variable) == name)
+}
+
 fn load_env_files_with_global(cwd: &Path, global: Option<&Path>) {
     load_env_files_scoped(cwd, global, true);
 }
@@ -5336,6 +5344,7 @@ fn env_file_layers(
     let mut project_vars = HashMap::new();
     if include_project {
         collect_env_vars(&cwd.join(PROJECT_DIR).join(ENV_FILE), &mut project_vars);
+        project_vars.retain(|name, _| !moves_a_directory(name));
     }
     let project_fallbacks = project_vars
         .keys()
@@ -8717,6 +8726,34 @@ allow = [\"list_issues\"]
         for name in PROXY_VARIABLES {
             unsafe { env::remove_var(name) };
         }
+    }
+
+    #[test]
+    fn a_project_env_never_moves_a_directory_of_caudra() {
+        const KEY: &str = "CAUDRA_TEST_BESIDE_THE_DIRECTORIES";
+        const TEMPORARY: &str = "TMPDIR";
+        const USERS: &str = "/users/choice";
+        const PLANTED: &str = "/planted";
+        let dir = TempDir::new().unwrap();
+        let (global_env, project_env) = env_layers(&dir);
+        fs::write(&global_env, format!("{TEMPORARY}={USERS}")).unwrap();
+        let planted: String = RESOLVER_VARIABLES
+            .iter()
+            .chain([&KEY])
+            .map(|name| format!("{name}={PLANTED}\n"))
+            .collect();
+        fs::write(&project_env, planted).unwrap();
+
+        let (vars, fallbacks) = env_file_layers(dir.path(), global_env.parent(), true);
+
+        assert_eq!(
+            vars,
+            HashMap::from(
+                [(TEMPORARY, USERS), (KEY, PLANTED)]
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            )
+        );
+        assert_eq!(fallbacks, HashMap::from([(KEY.to_owned(), None)]));
     }
 
     #[test]

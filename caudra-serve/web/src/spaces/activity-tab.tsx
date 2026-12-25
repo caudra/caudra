@@ -7,9 +7,10 @@ import { useNow } from "#web/hooks/use-now"
 import { BusyIcon } from "#web/memory/busy-icon"
 import { Group, LoadFailed } from "#web/spaces/parts"
 import type { Go } from "#web/spaces/search"
+import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { relativeTime } from "@/apps/text"
 import { formatTime } from "@/devices/text"
-import { ALL_SPACES, type SpaceChange, type SpaceHistory, type SpacesView, type SpaceView } from "@/spaces/api"
+import { ALL_SPACES, type SpaceChange, type SpaceHistory, type SpaceId, type SpaceView } from "@/spaces/api"
 import { actorName, andMore, CHANGES, CHANGES_FAILED, NO_CHANGES, READING_CHANGES, SHOW_OLDER, UNDO } from "@/spaces/text"
 import { failureText, useApp } from "@/store"
 
@@ -22,9 +23,11 @@ function joined(newest: SpaceHistory, shown: SpaceHistory | null): SpaceHistory 
   return shown === null || at < 0 ? newest : { changes: [...newest.changes, ...shown.changes.slice(at + 1)], more: shown.more }
 }
 
-/** The changes of `space`, or of all for null, the newest first and read again at each `revision`. */
-function useHistory(space: string | null, revision: number) {
+/** The changes of `space`, or of all for null, the newest first and read again whenever the spaces change. `until` leaves
+ * out that change and every later one. */
+export function useHistory(space: SpaceId | null, until: number | null = null) {
   const client = useApp((state) => state.spacesClient)
+  const revision = useApp((state) => state.spaces?.revision)
   const checkSignIn = useApp((state) => state.refresh)
   const [shown, setShown] = useState<SpaceHistory | null>(null)
   const [failed, setFailed] = useState(false)
@@ -32,7 +35,7 @@ function useHistory(space: string | null, revision: number) {
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     let current = true
-    client.history(space, null).then(
+    client.history(space, until).then(
       (newest) => {
         if (!current) return
         setShown((before) => joined(newest, before))
@@ -41,7 +44,7 @@ function useHistory(space: string | null, revision: number) {
       () => { if (current) setFailed(true) },
     )
     return () => { current = false }
-  }, [client, space, revision, attempt])
+  }, [client, space, until, revision, attempt])
   const showOlder = async (before: number) => {
     setReading(true)
     try {
@@ -80,11 +83,12 @@ function Change({ entry: { change, at_ms, actor, lines, undo }, now, go }: { ent
 }
 
 /** Who changed the space and what, and a way back from each change that has one. All spaces shows the changes of all. */
-export function ActivityTab({ view, space, go }: { view: SpacesView; space: SpaceView; go: Go }) {
+export function ActivityTab({ space, go }: { space: SpaceView; go: Go }) {
   const now = useNow()
-  const { shown, failed, reading, showOlder, retry } = useHistory(space.id === ALL_SPACES ? null : space.id, view.revision)
+  const { shown, failed, reading, showOlder, retry } = useHistory(space.id === ALL_SPACES ? null : space.id)
+  const keepFocus = useKeptFocus()
   return (
-    <Group title={CHANGES}>
+    <Group title={CHANGES} onFocus={keepFocus}>
       {failed && <div className="py-2"><LoadFailed retry={retry} data-testid="space-changes-failed">{CHANGES_FAILED}</LoadFailed></div>}
       {shown === null ? !failed && <p role="status" className="py-2 text-muted-foreground">{READING_CHANGES}</p> : (
         <>

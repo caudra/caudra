@@ -1,16 +1,20 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { buttonNamed, choose, click, menuOf, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, choose, click, menuOf, offeredBy, openSpaces, openTab, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
-import { SPACES_PATH, type SpaceItem } from "@/spaces/api"
+import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
 import {
   belongsTo,
+  CANCEL,
+  COMPUTERS_AWAY,
   CONTENTS_FAILED,
+  HOLDS_NOTHING,
   ITS_SESSIONS_COME,
   MOVE_ITEM,
   movedItems,
+  notReadOnly,
   SHARE_ITEM,
   sharedItems,
   sharedWith,
@@ -22,7 +26,6 @@ import {
 import { NO_COMPUTERS } from "@/store/computers"
 import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, type SpacesHub } from "@/test/spaces"
 
-const SERVER_ERROR = 500
 const READ_HERE = `${belongsTo("Caudra")} · read only`
 
 const CAUDRA_PROJECT = testItem("project", "prj_1", "caudra", { home: RELEASE, detail: "~/caudra", shared: [{ space: CLIENT, access: "use" }] })
@@ -114,7 +117,45 @@ test("a space stops using what another shares with it", async () => {
   expect(said()).toEqual([[stoppedSharing("Team notes", "Release"), true]])
 })
 
-test("several items are added in one change, and only what can be read alone offers it", async () => {
+test("an item that is added elsewhere joins the contents", async () => {
+  const hub = holding([PROFILE])
+  const { store } = await openContents(hub)
+  hub.items = { revision: 13, items: [PROFILE, DEPLOYS] }
+  await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
+  expect(rows()).toEqual([[itemKey(PROFILE), undefined], [itemKey(DEPLOYS), undefined]])
+})
+
+test.each<[string, Partial<SpaceItem>]>([
+  [MOVE_ITEM, { home: CAUDRA }],
+  [SHARE_ITEM, { shared: [] }],
+])("the dialog behind %j says when what it changes was changed elsewhere", async (action, same) => {
+  const hub = holding([CAUDRA_PROJECT])
+  const { store } = await openContents(hub)
+  await pick(CAUDRA_PROJECT, action)
+  hub.items = { revision: 13, items: [{ ...CAUDRA_PROJECT, ...same }] }
+  await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
+  expect(shows("space-changed")).toBe(true)
+})
+
+test("the focus goes back to its row after a dialog, and to the tab when that row is gone", async () => {
+  const hub = holding([NOTES])
+  await openContents(hub)
+  more(NOTES)!.focus()
+  await pick(NOTES, STOP_SHARING)
+  await click(buttonNamed(CANCEL))
+  await pause()
+  expect(document.activeElement === more(NOTES)).toBe(true)
+
+  await pick(NOTES, STOP_SHARING)
+  await pause()
+  hub.view = { ...TEST_SPACES, revision: 13 }
+  hub.items = { revision: 13, items: [{ ...NOTES, shared: [] }] }
+  await click(saveButton())
+  await pause()
+  expect([rows(), document.activeElement === openTab()]).toEqual([[], true])
+})
+
+test("several items are added in one change, and one that is read only leaves out what cannot be", async () => {
   const said = toastsSaid()
   const hub = holding(ITEMS)
   await openContents(hub)
@@ -125,15 +166,22 @@ test("several items are added in one change, and only what can be read alone off
 
   const readOnly = testId("space-item-access-read") as HTMLButtonElement
   await click(itemBox(WEBSITE))
-  await click(readOnly)
-  await pause()
-  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "project", item: "prj_2" }], access: "read" })
   await click(itemBox(BUILDER))
   await pause()
   expect(readOnly.disabled).toBe(true)
+  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "computer", item: "cmp_1" }, { kind: "project", item: "prj_2" }], access: "use" })
+
+  await click(itemBox(BUILDER))
+  await click(readOnly)
+  expect((itemBox(BUILDER) as HTMLButtonElement).disabled).toBe(true)
+  expect(testId("space-add")?.textContent).toContain(notReadOnly("computer"))
+  await click(testId("space-add-way-move"))
+  await click(itemBox(BUILDER))
+  await click(testId("space-add-way-share"))
+  await pause()
   await click(saveButton())
-  expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/items`, preview: false, body: { items: [{ kind: "computer", item: "cmp_1" }, { kind: "project", item: "prj_2" }], access: "use" } })
-  expect(said()).toEqual([[sharedItems(["builder", "website"], "Release"), true]])
+  expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/items`, preview: false, body: { items: [{ kind: "project", item: "prj_2" }], access: "read" } })
+  expect(said()).toEqual([[sharedItems(["website"], "Release"), true]])
 })
 
 test("what can be added stands by name, and two projects of one name in one space with their folders", async () => {
@@ -154,12 +202,20 @@ test("notes are proposed to be only read", async () => {
 
 test("a computer of a linked machine takes its name from there, and one that no machine lists is left out", async () => {
   const gpu = testMachine(["yolo"])
-  const hub = holding([testItem("computer", "cmp_2", "", { home: RELEASE }), testItem("computer", "cmp_3", "", { home: RELEASE })])
+  const hub = holding([testItem("computer", "cmp_2", "", { home: RELEASE }), testItem("computer", "cmp_3", "", { home: RELEASE }), testItem("computer", "cmp_4", "", { home: CLIENT })])
   const { store } = await openContents(hub, [gpu])
-  expect(rows()).toEqual([])
+  expect([rows(), shows("space-add-start")]).toEqual([[], false])
   expect(hub.read).toContain(computersPath(gpu.id))
   await act(async () => store.setState({ computers: { [gpu.id]: { ...NO_COMPUTERS, listing: [{ id: "cmp_2", name: "trainer" } as Computer] } } }))
   expect(testIds("space-item").map(({ textContent }) => textContent)).toEqual(["trainergpu"])
+})
+
+test.each<[string, SpaceItem[], string]>([
+  ["nothing", [WEBSITE], HOLDS_NOTHING],
+  ["only a computer that no machine lists", [testItem("computer", "cmp_2", "", { home: RELEASE })], COMPUTERS_AWAY],
+])("a space with %s in it says what there is", async (_, items, text) => {
+  await openContents(holding(items))
+  expect(testId("space-contents-none")?.textContent).toBe(text)
 })
 
 test("a machine that a hub manages still decides over what stays on it", async () => {
@@ -169,14 +225,10 @@ test("a machine that a hub manages still decides over what stays on it", async (
 })
 
 test("contents that do not load say so and are read again when asked", async () => {
-  const hub = spacesHub()
-  const { fetch } = hub
-  let down = true
-  hub.fetch = (path, init) => (down && path.endsWith("/items") ? Promise.resolve(new Response("down", { status: SERVER_ERROR })) : fetch(path, init))
+  const hub = holding([DEPLOYS], { down: [SPACE_ITEMS_PATH] })
   await openContents(hub)
   expect(testId("space-contents-failed")?.textContent).toBe(CONTENTS_FAILED)
-  down = false
-  hub.items = { revision: TEST_SPACES.revision, items: [DEPLOYS] }
+  hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect([shows("space-contents-failed"), rows()]).toEqual([false, [[itemKey(DEPLOYS), undefined]]])
 })
