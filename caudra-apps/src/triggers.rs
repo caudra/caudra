@@ -85,6 +85,7 @@ pub const NO_FINISHED_HANDLER: &str = "the active revision exports no on_commiss
 pub const PAUSED: &str = "the trigger was paused";
 pub const MISSED_WHILE_PAUSED: &str =
     "the trigger was paused when this and any earlier occurrence since its last were due";
+pub const SPACE_PAUSED: &str = "the app's space is paused";
 /// The most bytes of a commissioned session's last reply its finished event carries.
 pub const MAX_REPLY_BYTES: usize = 16 * 1024;
 
@@ -711,6 +712,23 @@ impl Apps {
             .map(Fired::Ran)
     }
 
+    /// Settles an occurrence `holder` leased as skipped for `reason`, without a run. Blocks.
+    pub fn skip(
+        &self,
+        occurrence: &ClaimedOccurrence,
+        holder: &str,
+        reason: &'static str,
+    ) -> Result<Fired, InvokeError> {
+        let status = OccurrenceStatus::Skipped;
+        let held = self
+            .database()
+            .settle_app_occurrence(occurrence.id, holder, status, reason)?;
+        Ok(match held {
+            true => Fired::Settled { status, reason },
+            false => Fired::LeaseLost,
+        })
+    }
+
     /// Pauses the app's `trigger`, or every trigger of its active revision. A paused schedule
     /// records nothing, and an occurrence of the trigger that would run settles as skipped,
     /// webhook deliveries and the ends of commissions among them. How many it paused. Blocks.
@@ -803,22 +821,7 @@ impl Apps {
         preflight: &Preflight,
         active: Option<Active>,
     ) -> Result<Opening, InvokeError> {
-        let settle = |status, detail: &str| -> Result<bool, InvokeError> {
-            Ok(self
-                .database()
-                .settle_app_occurrence(occurrence.id, holder, status, detail)?)
-        };
-        let skip = |reason| {
-            settle(OccurrenceStatus::Skipped, reason).map(|held| {
-                Opening::Settled(match held {
-                    true => Fired::Settled {
-                        status: OccurrenceStatus::Skipped,
-                        reason,
-                    },
-                    false => Fired::LeaseLost,
-                })
-            })
-        };
+        let skip = |reason| self.skip(occurrence, holder, reason).map(Opening::Settled);
         let Some(active) = active else {
             return skip(NOT_PUBLISHED);
         };
@@ -854,12 +857,16 @@ impl Apps {
             Ok(version) => version,
             Err(error) => {
                 let reason = error.to_string();
-                return Ok(Opening::Settled(
-                    match settle(OccurrenceStatus::Failed, &reason)? {
-                        true => Fired::Failed(reason),
-                        false => Fired::LeaseLost,
-                    },
-                ));
+                let held = self.database().settle_app_occurrence(
+                    occurrence.id,
+                    holder,
+                    OccurrenceStatus::Failed,
+                    &reason,
+                )?;
+                return Ok(Opening::Settled(match held {
+                    true => Fired::Failed(reason),
+                    false => Fired::LeaseLost,
+                }));
             }
         };
         let mut event: Value = occurrence

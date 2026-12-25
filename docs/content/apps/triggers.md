@@ -5,6 +5,8 @@ description: "Run an app's handlers on a schedule or from a webhook, and start s
 
 A trigger runs one of an [app's](/docs/apps/) handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs, never in a session alone. The [Apps page](/docs/apps/page/#pause-triggers) pauses and resumes each trigger.
 
+Triggers do not run while the app's space is [paused](/docs/spaces/#pause-a-space). What comes due or arrives then is recorded as skipped, as when you pause the trigger itself.
+
 ```mermaid
 flowchart LR
   A[Schedule] --> C[Handler]
