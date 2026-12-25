@@ -893,7 +893,7 @@ use super::{
     SESSION_VERSION, Session, SessionArrangement, SessionError, SessionListing, SessionLocation,
     SessionMeta, SessionRelocation, SessionRelocationResult, SessionRows, SessionSummary,
     StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
-    StoredToolUsage, next_epoch,
+    StoredToolUsage, UsedBySession, next_epoch,
 };
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
@@ -5976,6 +5976,23 @@ impl SessionDatabase {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// What session `id` used, as its usage files it.
+    pub fn used_by_session(&self, id: SessionId) -> Result<UsedBySession, SessionError> {
+        let mut tools = self.connection.prepare_cached(
+            "SELECT tool, source FROM session_tool_usage WHERE session_id = ?1 AND outcome = ?2",
+        )?;
+        let answered = params![id.as_bytes().as_slice(), ToolOutcome::Ok.storage_name()];
+        let tools = tools.query_map(answered, |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut models = self
+            .connection
+            .prepare_cached("SELECT model FROM model_usage WHERE session_id = ?1")?;
+        let models = models.query_map([id.as_bytes().as_slice()], |row| row.get(0))?;
+        Ok(UsedBySession {
+            tools: tools.collect::<Result<_, _>>()?,
+            models: models.collect::<Result<_, _>>()?,
+        })
     }
 
     /// The messaging name a session saved: the one its user chose, else the one its title gave

@@ -402,12 +402,15 @@ impl SpaceSpend {
             tokens,
         }
     }
+
+    pub fn usd(&self) -> f64 {
+        self.micros as f64 / MICROS_PER_USD
+    }
 }
 
 impl fmt::Display for SpaceSpend {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let usd = self.micros as f64 / MICROS_PER_USD;
-        write!(formatter, "${usd:.2}, {} tokens", self.tokens)
+        write!(formatter, "${:.2}, {} tokens", self.usd(), self.tokens)
     }
 }
 
@@ -651,6 +654,13 @@ impl SpaceTree {
             return Some(Access::Home);
         }
         self.accesses(kind, item)?.get(&space).copied()
+    }
+
+    /// The spaces `item` is shared with, and what each may do with it.
+    pub fn shares(&self, kind: ItemKind, item: &str) -> impl Iterator<Item = (SpaceId, Access)> {
+        let held = self.accesses(kind, item).into_iter().flatten();
+        held.map(|(space, access)| (*space, *access))
+            .filter(|(_, access)| *access != Access::Home)
     }
 
     /// The topic reached by a plain name. A share reserves the name in the receiving space.

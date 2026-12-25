@@ -95,8 +95,8 @@ pub(crate) const TOOL_DISABLED_SUFFIX: &str = "is disabled for the current agent
 const INVALID_INPUT_MESSAGE: &str = "arguments were not valid JSON, so the tool did not run. Call it again with complete \
      arguments; if the input is large, split it across several calls. Raw text received:";
 const MAX_INVALID_INPUT_CHARS: usize = 2_000;
-const SOURCE_NATIVE: &str = "native";
-const SOURCE_LOCAL: &str = "local";
+pub(crate) const SOURCE_NATIVE: &str = "native";
+pub(crate) const SOURCE_LOCAL: &str = "local";
 const SOURCE_UNKNOWN: &str = "unknown";
 /// How a direct MCP tool was named on the wire, before code mode.
 pub(crate) const MCP_NAME_SEPARATOR: &str = "__";

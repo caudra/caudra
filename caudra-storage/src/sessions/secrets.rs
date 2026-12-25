@@ -284,6 +284,14 @@ pub fn list_remembered_secrets(
         .collect())
 }
 
+/// The spaces besides General that have a folder for what they remember.
+pub fn spaces_with_secrets(state_dir: &StateDir) -> Result<Vec<SpaceId>, StorageError> {
+    Ok(directory_entries(&remembered_secrets_dir(state_dir))?
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str()?.parse().ok())
+        .collect())
+}
+
 /// Deletes everything `space`, which is not General, remembers.
 pub fn delete_space_secrets(state_dir: &StateDir, space: SpaceId) -> Result<(), StorageError> {
     let directory = remembered_secrets_dir(state_dir).join(space.to_string());
