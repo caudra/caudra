@@ -1538,7 +1538,7 @@ impl Decisions {
         for (usage, cost) in spent {
             if let Some(space) = &self.1 {
                 let spend = SpaceSpend::new(cost.unwrap_or_default(), usage.context_tokens());
-                spending::charge(space, spend).await;
+                spending::charge(space, spend).settled().await;
             }
             self.spend().add(&provider, model, usage, cost);
         }

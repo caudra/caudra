@@ -15,7 +15,6 @@ use caudra_config::providers::{ProvidersConfig, base_url_env_var};
 use flume::Sender;
 use futures_lite::future;
 use serde_json::Value;
-use smol::Task;
 use url::Url;
 
 use crate::model::{Model, ModelInfo, TokenUsage};
@@ -24,7 +23,7 @@ use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, WireRequest}
 use crate::provider_accounts::{Failover, RefusedProviderAccount};
 use crate::providers::aperture;
 use crate::providers::local::{LLAMACPP, OLLAMA};
-use crate::spending::{Bill, ChargedWarm, as_sent};
+use crate::spending::{Bill, Charge, ChargedWarm, as_sent};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport,
     RequestOptions, StreamResponse,
@@ -209,8 +208,8 @@ impl Probe<'_> {
             Err(_) => (TimingOutcome::Errored, None),
         };
         self.report(outcome, usage);
-        if let Some(charged) = self.charge(usage) {
-            charged.await;
+        if let Some(charge) = self.charge(usage) {
+            charge.settled().await;
         }
     }
 
@@ -222,15 +221,15 @@ impl Probe<'_> {
 
     /// Charges the response what it was billed, or an estimate when nobody
     /// said and the provider had begun to answer.
-    fn charge(&mut self, usage: Option<TokenUsage>) -> Option<Task<()>> {
+    fn charge(&mut self, usage: Option<TokenUsage>) -> Option<Charge> {
         let bill = self.bill.take()?;
         match usage {
-            Some(usage) => Some(bill.charge(&usage)),
-            None if self.marks.answered() => {
+            Some(usage) if usage != TokenUsage::default() => Some(bill.charge(&usage)),
+            None if !self.marks.answered() => None,
+            _ => {
                 let streamed = self.marks.thinking_bytes + self.marks.visible_bytes;
-                Some(bill.charge_unfinished(streamed))
+                Some(bill.charge_estimate(streamed))
             }
-            None => None,
         }
     }
 }
@@ -238,9 +237,7 @@ impl Probe<'_> {
 impl Drop for Probe<'_> {
     fn drop(&mut self) {
         self.report(TimingOutcome::Cancelled, None);
-        if let Some(charged) = self.charge(None) {
-            charged.detach();
-        }
+        self.charge(None);
     }
 }
 

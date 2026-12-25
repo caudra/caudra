@@ -23,7 +23,8 @@ use caudra_providers::images::{
     GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImagePricing, ImageRequest, ImageSize,
     ImageUsage, generate, image_cost, image_entry, image_pricing, resolve_backend, select,
 };
-use caudra_providers::{Billing, ImageMediaType, ImageSource, TokenUsage, spending};
+use caudra_providers::spending::{self, Charge};
+use caudra_providers::{Billing, ImageMediaType, ImageSource, TokenUsage};
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::media::MediaStore;
@@ -32,9 +33,8 @@ use caudra_storage::usage_ledger::LedgerPurpose;
 use image::ImageFormat;
 use jiff::Timestamp;
 use serde_json::Value;
-use smol::Task;
 
-use crate::tools::image_bytes::prepare;
+use crate::tools::image_bytes::{prepare, tokens_of_pixels};
 use crate::tools::json_repair::ToolSpend;
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent, PermissionScopes,
@@ -61,6 +61,8 @@ const SAVED: &str = "Generated image saved to";
 const VIEW_HINT: &str = "Call view_image on it to see the result.";
 const IGNORED: &str = "Not honoured:";
 const UNROUNDED: u32 = 1;
+/// How large an image counts whose size the backend was left to choose.
+const USUAL_PIXELS: u64 = 1024 * 1024;
 /// A prompt is prose, and the model writes it with the emphasis and the
 /// backticks prose is written with.
 const PROMPT_LANGUAGE: &str = "markdown";
@@ -333,8 +335,8 @@ impl ImageGenerateCall {
         let generated = generate(&endpoint, &request, &booking.accepted)
             .await
             .map_err(|error| error.to_string())?;
-        let (cost, charged) = booking.book(&generated.model, &generated.usage);
-        charged.await;
+        let (cost, charge) = booking.book(&generated.model, &generated.usage);
+        charge.settled().await;
         let provenance = ImageProvenance {
             model: ImageSpec::new(&endpoint.backend, &generated.model).to_string(),
             cost,
@@ -363,10 +365,8 @@ async fn admit(
         Some(_) => Price::Known,
     };
     let (space, spec) = (space.clone(), spec.to_string());
-    smol::unblock(move || space.check_request(ModelUse::Image, &spec, price))
-        .await
-        .map(drop)
-        .map_err(|refusal| ToolError::new(ToolFailure::Denied, refusal.to_string()))
+    smol::unblock(move || space.check_request(ModelUse::Image, &spec, price)).await?;
+    Ok(())
 }
 
 /// Refuses what the model file says the model cannot take, before anything
@@ -414,7 +414,9 @@ impl<'a> Booking<'a> {
         let output_pixels = request
             .size
             .dimensions(UNROUNDED)
-            .map_or(0, |(width, height)| u64::from(width) * u64::from(height));
+            .map_or(USUAL_PIXELS, |(width, height)| {
+                u64::from(width) * u64::from(height)
+            });
         Self {
             ctx,
             endpoint,
@@ -423,6 +425,7 @@ impl<'a> Booking<'a> {
             estimate: ImageUsage {
                 images: 1,
                 output_pixels,
+                output_tokens: tokens_of_pixels(output_pixels),
                 input_images: u32::try_from(request.references.len()).unwrap_or(u32::MAX),
                 ..ImageUsage::default()
             },
@@ -432,8 +435,9 @@ impl<'a> Booking<'a> {
     }
 
     /// What the generation cost the user, and the charge to the space, which
-    /// pays list prices for a subscription too.
-    fn book(&mut self, answered: &str, usage: &ImageUsage) -> (ImageCost, Task<()>) {
+    /// pays list prices for a subscription too, and counts the pixels of a
+    /// backend that names no tokens.
+    fn book(&mut self, answered: &str, usage: &ImageUsage) -> (ImageCost, Charge) {
         self.booked = true;
         let ended = Timestamp::now();
         let cost = |billing| {
@@ -446,10 +450,11 @@ impl<'a> Booking<'a> {
             output: u64::from(usage.output_tokens),
             ..TokenUsage::default()
         };
-        let spend = SpaceSpend::new(
-            cost(Billing::Api).usd().unwrap_or_default(),
-            tokens.context_tokens(),
-        );
+        let counted = match tokens.context_tokens() {
+            0 => tokens_of_pixels(usage.output_pixels).into(),
+            tokens => tokens,
+        };
+        let spend = SpaceSpend::new(cost(Billing::Api).usd().unwrap_or_default(), counted);
         let cost = cost(self.endpoint.billing);
         self.ctx.json_repair.record_spend(ToolSpend {
             usage: tokens,
@@ -469,7 +474,7 @@ impl Drop for Booking<'_> {
     fn drop(&mut self) {
         if !self.booked && self.accepted.load(Ordering::Acquire) {
             let estimate = std::mem::take(&mut self.estimate);
-            self.book(self.model, &estimate).1.detach();
+            self.book(self.model, &estimate);
         }
     }
 }
@@ -887,9 +892,13 @@ mod tests {
         let endpoint = endpoint(Billing::Subscription);
         let request = request();
         let mut booking = Booking::new(&ctx, &endpoint, &request);
-        let usage = std::mem::take(&mut booking.estimate);
-        let (cost, charged) = booking.book(request.model, &usage);
-        smol::block_on(charged);
+        let usage = ImageUsage {
+            images: 1,
+            output_pixels: USUAL_PIXELS,
+            ..ImageUsage::default()
+        };
+        let (cost, charge) = booking.book(request.model, &usage);
+        smol::block_on(charge.settled());
 
         let spent = SessionDatabase::open_state(&state)
             .unwrap()
@@ -898,6 +907,7 @@ mod tests {
             .unwrap();
         assert_eq!(cost, ImageCost::Subscription);
         assert!(spent.micros > 0);
+        assert_eq!(spent.tokens, u64::from(tokens_of_pixels(USUAL_PIXELS)));
     }
 
     #[test_case(serde_json::json!({"models": {"images": {"only": ["openai/*"]}}}), false; "a_model_the_space_blocks")]

@@ -91,10 +91,10 @@ pub async fn generate(
     accepted: &AtomicBool,
 ) -> Result<GeneratedImage, AgentError> {
     match endpoint.wire {
-        ImageWire::Responses => responses::generate(endpoint, request).await,
+        ImageWire::Responses => responses::generate(endpoint, request, accepted).await,
         ImageWire::Openai => openai::generate(endpoint, request, accepted).await,
-        ImageWire::Openrouter => openrouter::generate(endpoint, request).await,
-        ImageWire::Gemini => gemini::generate(endpoint, request).await,
+        ImageWire::Openrouter => openrouter::generate(endpoint, request, accepted).await,
+        ImageWire::Gemini => gemini::generate(endpoint, request, accepted).await,
         ImageWire::Bfl => bfl::generate(endpoint, request, accepted).await,
         ImageWire::Fal => fal::generate(endpoint, request, accepted).await,
     }

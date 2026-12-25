@@ -10,6 +10,7 @@
 //! agent conversations and only ever emits `{"type": "function"}` tools. This
 //! request carries no history and forces a hosted tool, so it owns its body.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use caudra_config::limits::EffectiveLimits;
@@ -87,6 +88,7 @@ fn mainline_model() -> Result<&'static str, AgentError> {
 pub(super) async fn generate(
     endpoint: &ImageEndpoint,
     request: &ImageRequest<'_>,
+    accepted: &AtomicBool,
 ) -> Result<GeneratedImage, AgentError> {
     let timeouts = Timeouts::default();
     let url = format!("{}{RESPONSES_PATH}", endpoint.base_url);
@@ -121,6 +123,7 @@ pub(super) async fn generate(
     if !response.status().is_success() {
         return Err(AgentError::from_response(response).await);
     }
+    accepted.store(true, Ordering::Release);
     let streamed = parse_sse(BufReader::new(response.into_body()), timeouts.stream).await?;
     let usage = streamed.usage.with_references(request.references);
     let warnings = ignored(request.seed.is_some(), IGNORES_SEED);
