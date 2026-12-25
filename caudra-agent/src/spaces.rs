@@ -3,7 +3,7 @@
 //! its folder's project belongs to, else in General.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_config::limits::{
@@ -44,9 +44,21 @@ pub enum EnterError {
         asked: String,
     },
     #[error(
-        "this folder looks like the project {project:?} in {home:?}; pass `--space {home:?}` to work there, or run `caudra project unbind` if it is another project"
+        "this folder looks like the project {:?} in {:?}; start with `--space {:?}` to work there, or run `caudra project unbind` if it is another project",
+        .0.name, .0.home, .0.home
     )]
-    Unconfirmed { project: String, home: String },
+    Unconfirmed(Box<Guess>),
+}
+
+/// The project Caudra matched a folder with by itself, which the user has not
+/// confirmed.
+#[derive(Debug)]
+pub struct Guess {
+    pub folder: PathBuf,
+    pub project: ProjectId,
+    pub name: String,
+    /// The path of the space the project belongs to.
+    pub home: String,
 }
 
 impl From<SessionError> for EnterError {
@@ -136,21 +148,28 @@ fn space_for(
     };
     let item = project.to_string();
     let home = tree.home(ItemKind::Project, &item);
-    match asked {
-        Some(asked) if tree.access(asked, ItemKind::Project, &item).is_none() => {
-            Err(EnterError::NotShared {
-                project: project_name(database, project)?,
-                home: tree.path(home),
-                asked: tree.path(asked),
-            })
-        }
-        Some(asked) => Ok(asked),
-        None if confirmed || home == GENERAL => Ok(home),
-        None => Err(EnterError::Unconfirmed {
-            project: project_name(database, project)?,
-            home: tree.path(home),
-        }),
+    let open = match asked {
+        Some(asked) => tree.access(asked, ItemKind::Project, &item).is_some(),
+        None => confirmed || home == GENERAL,
+    };
+    if open {
+        return Ok(asked.unwrap_or(home));
     }
+    let name = project_name(database, project)?;
+    let home = tree.path(home);
+    Err(match asked {
+        Some(asked) if confirmed => EnterError::NotShared {
+            project: name,
+            home,
+            asked: tree.path(asked),
+        },
+        _ => EnterError::Unconfirmed(Box::new(Guess {
+            folder: projects::checkout_of(cwd).0,
+            project,
+            name,
+            home,
+        })),
+    })
 }
 
 /// Every tool that comes with Caudra, as limits name it: one an agent calls
@@ -326,7 +345,7 @@ pub(crate) mod tests {
         let fixture = Fixture::new(DecidedBy::Auto);
         assert!(matches!(
             fixture.enter(None),
-            Err(EnterError::Unconfirmed { project, home }) if project == PROJECT && home == OUTER
+            Err(EnterError::Unconfirmed(guess)) if guess.name == PROJECT && guess.home == OUTER
         ));
         assert_eq!(fixture.enter(Some(fixture.home)).unwrap(), fixture.home);
         open(&fixture.state)
@@ -340,6 +359,18 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(fixture.enter(None).unwrap(), GENERAL);
+    }
+
+    #[test]
+    fn an_asked_space_does_not_hide_a_guess() {
+        let guessed = Fixture::new(DecidedBy::Auto);
+        let asked = Some(guessed.other);
+        assert!(matches!(
+            guessed.enter(asked),
+            Err(EnterError::Unconfirmed(_))
+        ));
+        projects::unbind(&guessed.state, &guessed.cwd).unwrap();
+        assert_eq!(guessed.enter(asked).unwrap(), guessed.other);
     }
 
     #[test]

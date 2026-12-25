@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail, eyre};
+use color_eyre::eyre::{Context, bail, ensure, eyre};
 use flume::{RecvTimeoutError as PatternRecvError, Sender as ChannelSender};
 
 use caudra_acp::STOP_WITHIN;
@@ -24,10 +24,11 @@ use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS, parse_handle};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
+use caudra_agent::projects;
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::turn::SlotContext;
-use caudra_agent::spaces;
+use caudra_agent::spaces::{self, EnterError, Guess};
 use caudra_agent::tools::native::skill;
 use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::worktree::Backend;
@@ -40,6 +41,7 @@ use caudra_providers::model::Model;
 use caudra_serve::MailLink;
 use caudra_storage::history_search::HistoryScope;
 use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, SessionOpenRetry,
@@ -116,6 +118,7 @@ const RELOCATION_ENV_RESTART: &str =
 const RELOCATION_USAGE_UNCHANGED: &str = "Historical project usage attribution was left unchanged";
 const RELOCATION_USAGE_EMPTY: &str =
     "No historical project usage was recorded for the source directory";
+const OWN_SPACE: &str = "An agent can start a session only in its own space.";
 const UPDATE_FAILED: &str = "Update not installed";
 const UPDATE_NOT_NEWER: &str = "GitHub lists no newer release for this channel";
 const UPDATE_NO_RESTART: &str =
@@ -823,8 +826,8 @@ fn calling_session() -> Option<SessionId> {
     env::var(SESSION_VARIABLE).ok()?.parse().ok()
 }
 
-/// The space a new session is to work in: the one `--space` named, else the
-/// one of the session that started this process.
+/// The space a new session is to work in: the one `--space` named, if any. One
+/// that an agent starts works where the agent does.
 fn asked_space(
     named: Option<&str>,
     caller: Option<SessionId>,
@@ -834,17 +837,17 @@ fn asked_space(
         return Ok(None);
     }
     let database = SessionDatabase::open_state(&storage.for_class(StateClass::Persistent))?;
-    let tree = database.spaces().tree()?;
-    let named = named.map(|space| tree.find(space));
-    let caller = caller.map(|session| database.spaces().session_space(session));
-    match (named.transpose()?, caller.transpose()?.flatten()) {
-        (Some(named), Some(caller)) if named != caller => bail!(
-            "an agent in {:?} cannot start a session in {:?}",
-            tree.path(caller),
-            tree.path(named)
-        ),
-        (named, caller) => Ok(named.or(caller)),
-    }
+    let spaces = database.spaces();
+    let tree = spaces.tree()?;
+    let Some(caller) = caller else {
+        return Ok(named.map(|space| tree.find(space)).transpose()?);
+    };
+    let home = spaces
+        .session_space(caller)?
+        .or((!tree.is_divided()).then_some(GENERAL));
+    let asked = named.map_or(home, |space| tree.find(space).ok());
+    ensure!(home.is_some() && asked == home, OWN_SPACE);
+    Ok(home)
 }
 
 /// Enters the space an agent started in `cwd` works in, or `session` if it is
@@ -855,8 +858,69 @@ pub(super) fn working_space(
     session: Option<SessionId>,
     cwd: &Path,
 ) -> Result<SpaceContext> {
-    let asked = asked_space(cli.space.as_deref(), calling_session(), storage)?;
-    Ok(spaces::enter(storage, session, asked, cwd)?)
+    let named = cli.space.as_deref();
+    settled_space(named, calling_session(), storage, session, cwd, |_| {
+        Ok(None)
+    })
+}
+
+/// [`working_space`], where `ask` settles whether a folder belongs to the
+/// project Caudra matched it with. Without an answer the session does not start.
+fn settled_space(
+    named: Option<&str>,
+    caller: Option<SessionId>,
+    storage: &StateDir,
+    session: Option<SessionId>,
+    cwd: &Path,
+    ask: impl FnOnce(&Guess) -> io::Result<Option<bool>>,
+) -> Result<SpaceContext> {
+    let asked = asked_space(named, caller, storage)?;
+    let enter = || spaces::enter(storage, session, asked, cwd);
+    match enter() {
+        Err(
+            EnterError::Elsewhere { .. }
+            | EnterError::NotShared { .. }
+            | EnterError::Unconfirmed(_),
+        ) if caller.is_some() => bail!(OWN_SPACE),
+        Err(EnterError::Unconfirmed(guess)) => {
+            match ask(&guess)? {
+                Some(true) => {
+                    projects::bind(storage, cwd, guess.project, DecidedBy::Operator)?;
+                }
+                Some(false) => projects::unbind(storage, cwd)?,
+                None => return Err(EnterError::Unconfirmed(guess).into()),
+            }
+            Ok(enter()?)
+        }
+        entered => Ok(entered?),
+    }
+}
+
+/// Asks whether a folder belongs to the project of `guess`, until the answer is
+/// yes or no or the input ends. The answer is remembered, so an empty line does
+/// not count as a no.
+fn belongs(
+    guess: &Guess,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> io::Result<Option<bool>> {
+    loop {
+        write!(
+            out,
+            "Does {:?} belong to the project {:?} in {:?}?\nCaudra will remember your choice for this folder. [y/n] ",
+            guess.folder, guess.name, guess.home
+        )?;
+        out.flush()?;
+        let mut answer = String::new();
+        if input.read_line(&mut answer)? == 0 {
+            return Ok(None);
+        }
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(Some(true)),
+            "n" | "no" => return Ok(Some(false)),
+            _ => {}
+        }
+    }
 }
 
 /// The space a one-shot run or an SDK session works in. It runs on another
@@ -1719,12 +1783,21 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     if let Some(mode) = &permission_mode_override {
         tabs[focused].session.meta.permission_mode = Some(mode.clone());
     }
-    if let Some(space) = asked_space(cli.space.as_deref(), calling_session(), &storage)? {
-        let session = &mut tabs[focused].session;
-        let cwd = Path::new(&session.cwd);
-        spaces::enter(&storage, Some(session.id), Some(space), cwd)?;
-        session.set_space(Some(space));
-    }
+    let session = &mut tabs[focused].session;
+    let space = settled_space(
+        cli.space.as_deref(),
+        calling_session(),
+        &storage,
+        Some(session.id),
+        Path::new(&session.cwd),
+        |guess| {
+            if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+                return Ok(None);
+            }
+            belongs(guess, &mut io::stdin().lock(), &mut io::stderr())
+        },
+    )?;
+    session.set_space(Some(space.held().space()));
     let mut warnings = resolved.warnings;
     warnings.extend(stack_warnings);
     warnings.extend(config_notices);
@@ -2273,6 +2346,7 @@ fn exit_report(summary: &ExitSummary, rich: bool) -> String {
 mod tests {
     use super::*;
     use crate::cmd::load_config;
+    use caudra_agent::engine::run_in_process;
     use caudra_agent::permissions::pattern_recognition::{
         CandidateEvidence, InvocationOutcome, ObservationProvenance, SupportCount,
     };
@@ -2283,9 +2357,11 @@ mod tests {
         ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
         SlotCombinations,
     };
+    use caudra_storage::project_identity::ProjectId;
+    use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
+    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
     use caudra_ui::SessionAddress;
@@ -2298,6 +2374,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::slice;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     const TEST_MODEL: &str = "test/model";
@@ -2306,6 +2383,9 @@ mod tests {
     const NAMED: &str = "named";
     const OUTER_SPACE: &str = "Caudra";
     const OTHER_SPACE: &str = "Client";
+    const PROJECT: &str = "website";
+    const ASKED_AN_AGENT: &str = "an agent was asked where the folder belongs";
+    const ASKED_AGAIN: &str = "the folder was asked about a second time";
     const PATTERN_TEST_SOURCE: &str = "history-test";
     const PATTERN_TEST_ANALYSIS: &str = "test-analysis/v1";
     const PATTERN_TEST_COMMAND: &str = "fixture-command";
@@ -2868,34 +2948,126 @@ mod tests {
         );
     }
 
-    #[test_case(None, false => matches None ; "neither")]
-    #[test_case(Some(OUTER_SPACE), false => matches Some(Ok(true)) ; "named")]
-    #[test_case(None, true => matches Some(Ok(true)) ; "called_from_a_session")]
-    #[test_case(Some(OUTER_SPACE), true => matches Some(Ok(true)) ; "named_as_the_caller_works_in")]
-    #[test_case(Some(OTHER_SPACE), true => matches Some(Err(_)) ; "an_agent_never_leaves_its_space")]
-    fn a_run_works_in_the_space_it_was_asked_to(
-        named: Option<&str>,
-        called: bool,
-    ) -> Option<Result<bool>> {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("storage"));
-        fs::create_dir(storage.path()).unwrap();
-        let database = SessionDatabase::open_state(&storage).unwrap();
-        let [outer, _] = [OUTER_SPACE, OTHER_SPACE].map(|name| {
-            let space = NewSpace {
-                name: name.to_owned(),
-                parent: ALL_SPACES,
-                limits: Limits::default(),
-                default_mode: None,
-            };
-            database.spaces().create(space, TEST_MODEL).unwrap().id
-        });
-        let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
-        session.set_space(Some(outer));
-        session.save(&storage).unwrap();
-        asked_space(named, called.then_some(session.id), &storage)
-            .map(|asked| asked.map(|space| space == outer))
-            .transpose()
+    /// Two spaces, a folder `decided_by` bound to a project of the second one,
+    /// and a session that works in the first.
+    struct Divided {
+        _temp: TempDir,
+        storage: StateDir,
+        folder: PathBuf,
+        outer: SpaceId,
+        other: SpaceId,
+        caller: SessionId,
+    }
+
+    impl Divided {
+        fn new(decided_by: DecidedBy) -> Self {
+            run_in_process();
+            let temp = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(temp.path().join("storage"));
+            let folder = temp.path().join("folder");
+            fs::create_dir(storage.path()).unwrap();
+            fs::create_dir(&folder).unwrap();
+            let database = SessionDatabase::open_state(&storage).unwrap();
+            let [outer, other] = [OUTER_SPACE, OTHER_SPACE].map(|name| {
+                let space = NewSpace {
+                    name: name.to_owned(),
+                    parent: ALL_SPACES,
+                    limits: Limits::default(),
+                    default_mode: None,
+                };
+                database.spaces().create(space, TEST_MODEL).unwrap().id
+            });
+            let project = database
+                .project_registry()
+                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+                .unwrap()
+                .id;
+            projects::bind(&storage, &folder, project, decided_by).unwrap();
+            database
+                .spaces()
+                .set_home(ItemKind::Project, &project.to_string(), other, TEST_MODEL)
+                .unwrap();
+            let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
+            session.set_space(Some(outer));
+            session.save(&storage).unwrap();
+            Self {
+                _temp: temp,
+                storage,
+                folder,
+                outer,
+                other,
+                caller: session.id,
+            }
+        }
+
+        /// The space a session the user starts in the folder works in.
+        fn started(&self, ask: impl FnOnce(&Guess) -> io::Result<Option<bool>>) -> Result<SpaceId> {
+            settled_space(None, None, &self.storage, None, &self.folder, ask)
+                .map(|space| space.held().space())
+        }
+
+        /// The space a session that `caller` starts in the folder works in.
+        fn started_by(&self, caller: SessionId, named: Option<&str>) -> Result<SpaceId> {
+            let ask = |_: &Guess| panic!("{ASKED_AN_AGENT}");
+            settled_space(named, Some(caller), &self.storage, None, &self.folder, ask)
+                .map(|space| space.held().space())
+        }
+    }
+
+    #[test_case(None, false => None ; "neither")]
+    #[test_case(Some(OUTER_SPACE), false => Some(true) ; "named")]
+    #[test_case(None, true => Some(true) ; "called_from_a_session")]
+    #[test_case(Some(OUTER_SPACE), true => Some(true) ; "named_as_the_caller_works_in")]
+    fn a_run_works_in_the_space_it_was_asked_to(named: Option<&str>, called: bool) -> Option<bool> {
+        let spaces = Divided::new(DecidedBy::Operator);
+        asked_space(named, called.then_some(spaces.caller), &spaces.storage)
+            .unwrap()
+            .map(|asked| asked == spaces.outer)
+    }
+
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(spaces.caller, Some(OTHER_SPACE)); "a_foreign_name")]
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(spaces.caller, Some(NAMED)); "an_unknown_name")]
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(spaces.caller, None); "a_foreign_folder")]
+    #[test_case(DecidedBy::Auto, |spaces| spaces.started_by(spaces.caller, None); "a_guessed_folder")]
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(SessionId::generate(), None); "a_caller_nobody_stored")]
+    fn an_agent_learns_nothing_about_other_spaces(
+        decided_by: DecidedBy,
+        start: fn(&Divided) -> Result<SpaceId>,
+    ) {
+        let refused = start(&Divided::new(decided_by)).unwrap_err();
+        assert_eq!(refused.to_string(), OWN_SPACE);
+    }
+
+    #[test_case(true; "yes")]
+    #[test_case(false; "no")]
+    fn a_guessed_project_is_asked_about_once(belongs: bool) {
+        let spaces = Divided::new(DecidedBy::Auto);
+        let expected = if belongs { spaces.other } else { GENERAL };
+        assert!(spaces.started(|_| Ok(None)).is_err());
+
+        let first = spaces.started(|_| Ok(Some(belongs))).unwrap();
+        let second = spaces.started(|_| panic!("{ASKED_AGAIN}")).unwrap();
+
+        assert_eq!([first, second], [expected; 2]);
+    }
+
+    #[test_case("\nmaybe\ny\n", Some(true), 3; "only_a_word_that_answers_counts")]
+    #[test_case("NO\n", Some(false), 1; "no")]
+    #[test_case("", None, 1; "the_input_ends")]
+    fn only_yes_or_no_settles_a_folder(typed: &str, answer: Option<bool>, questions: usize) {
+        let guess = Guess {
+            folder: TEST_CWD.into(),
+            project: ProjectId::generate(),
+            name: PROJECT.to_owned(),
+            home: OTHER_SPACE.to_owned(),
+        };
+        let mut shown = Vec::new();
+
+        let answered = belongs(&guess, &mut typed.as_bytes(), &mut shown).unwrap();
+
+        assert_eq!(answered, answer);
+        let shown = String::from_utf8(shown).unwrap();
+        assert_eq!(shown.matches(PROJECT).count(), questions);
     }
 
     #[test_case(&[], |_| None ; "a_new_session")]
