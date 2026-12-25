@@ -449,12 +449,11 @@ impl TurnAssembler {
     }
 
     /// Lets the tools work without asking in the folders of the memory the
-    /// session sees now, in place of what another session of this process,
-    /// or this one before, was granted.
+    /// session sees now, in place of those it saw before.
     fn grant_memory_folders(&self) {
-        for (owner, rules) in permission_rules(self.memory.collections()) {
-            self.base.permissions.replace_plugin_rules(owner, rules);
-        }
+        self.base
+            .permissions
+            .grant_memory(permission_rules(self.memory.collections()));
     }
 
     pub fn mode(&self) -> Arc<AgentMode> {
@@ -1397,12 +1396,11 @@ fn binds_thinking(history: &[Message]) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use arc_swap::ArcSwap;
     use caudra_config::ToolKey;
-    use caudra_config::spaces::SpaceContext;
     use caudra_providers::{
         ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, Role,
     };
@@ -1415,9 +1413,9 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::{
-        AgentParams, Collections, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots,
-        TurnAssembler, TurnSession, framed_system, model_purpose, permission_rules, rebuild_after,
-        refreshed_environment, restored_notice, tool_names,
+        AgentParams, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots, TurnAssembler,
+        TurnSession, framed_system, model_purpose, rebuild_after, refreshed_environment,
+        restored_notice, tool_names,
     };
     use crate::memory::store::{MemoryStore, collection_dir};
     use crate::spaces::tests::Fixture;
@@ -1440,6 +1438,12 @@ pub(crate) mod tests {
     const SIGNATURE: &str = "signature";
     const REPLY: &str = "reply";
     const ROOT_CALL: &str = "root";
+    const NOTE_TOOLS: [&str; 4] = [
+        MEMORY_TOOL_NAME,
+        FILE_WRITE_TOOL_NAME,
+        FILE_EDIT_TOOL_NAME,
+        FILE_APPLY_PATCH_TOOL_NAME,
+    ];
 
     /// A session of `space` in the fixture's folder that has read nothing
     /// yet, on the parameters `configure` leaves.
@@ -1483,43 +1487,44 @@ pub(crate) mod tests {
 
     #[test_case(None, &[] ; "hidden_notes")]
     #[test_case(Some(Access::Read), &[MEMORY_TOOL_NAME] ; "notes_it_reads")]
-    #[test_case(Some(Access::Use), &[MEMORY_TOOL_NAME, FILE_WRITE_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME] ; "notes_it_uses")]
-    fn opening_replaces_startup_grants(access: Option<Access>, granted: &[&str]) {
+    #[test_case(Some(Access::Use), &NOTE_TOOLS ; "notes_it_uses")]
+    fn a_session_works_unasked_in_the_folders_it_sees_whatever_another_opens(
+        access: Option<Access>,
+        granted: &[&str],
+    ) {
         let fixture = Fixture::new(DecidedBy::Operator);
         fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
         fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, access);
-        let mut assembler = assembler(&fixture, fixture.other, |_| {});
-        let permissions = Arc::clone(&assembler.base().permissions);
         let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).unwrap();
-        let folders = [
-            local.source().dir().to_owned(),
-            collection_dir(&fixture.state, &Collection::fallback()),
-        ];
-        let everything = Collections::open(
-            &fixture.state,
-            &fixture.cwd,
-            Some(local),
-            &SpaceContext::detached(),
-        );
-        for (owner, rules) in permission_rules(&everything) {
-            permissions.replace_plugin_rules(owner, rules);
-        }
-
-        smol::block_on(assembler.initialize(&mut History::default())).unwrap();
-
-        let rules = permissions.active_policy();
-        let unasked = |folder: &Path| -> Vec<ToolKey> {
-            let scope = format!("{}/**", folder.display());
-            rules
-                .iter()
-                .filter(|active| active.rule.scope.as_ref() == Some(&scope))
-                .map(|active| active.rule.tool.clone())
-                .collect()
+        let local = local.source().dir().to_owned();
+        let shared = collection_dir(&fixture.state, &Collection::fallback());
+        let process = stub_ctx_in(&fixture.cwd, Vec::new()).permissions;
+        let open = |space| {
+            let mut session = assembler(&fixture, space, |base| {
+                base.permissions = Arc::new(process.fork());
+            });
+            smol::block_on(session.initialize(&mut History::default())).unwrap();
+            session
         };
-        let granted: Vec<ToolKey> = granted.iter().map(|tool| ToolKey::native(tool)).collect();
-        for folder in &folders {
-            assert_eq!(unasked(folder), granted, "{}", folder.display());
-        }
+
+        let [owner, guest] = [fixture.home, fixture.other].map(open);
+
+        let unasked = |session: &TurnAssembler| {
+            let rules = session.base().permissions.active_policy();
+            [&local, &shared].map(|folder| -> Vec<ToolKey> {
+                let scope = format!("{}/**", folder.display());
+                rules
+                    .iter()
+                    .filter(|active| active.rule.scope.as_ref() == Some(&scope))
+                    .map(|active| active.rule.tool.clone())
+                    .collect()
+            })
+        };
+        let keys = |tools: &[&str]| -> Vec<ToolKey> {
+            tools.iter().map(|tool| ToolKey::native(tool)).collect()
+        };
+        assert_eq!(unasked(&owner), [keys(&NOTE_TOOLS), Vec::new()]);
+        assert_eq!(unasked(&guest), [keys(granted), keys(granted)]);
     }
 
     fn reply(transport: ReasoningTransport, thought: bool) -> Message {

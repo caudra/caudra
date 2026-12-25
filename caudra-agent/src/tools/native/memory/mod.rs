@@ -67,27 +67,20 @@ const FILE_TOOLS: &[&str] = &[
     crate::tools::FILE_APPLY_PATCH_TOOL_NAME,
 ];
 
-/// Key the project's own folder rules are stored under, so a reload replaces
-/// them rather than stacking duplicates.
-pub const RULE_OWNER: &str = "native:memory";
-/// Key the shared collections' folder rules are stored under, apart from the
-/// project's, so a run without global memory can withhold them.
-pub const SHARED_RULE_OWNER: &str = "native:memory-shared";
-
-/// The rules for the folder of the project at `cwd`, which hold until a
-/// session there opens its memory and replaces them with
-/// [`permission_rules`].
-pub fn startup_rules(cwd: &Path) -> Vec<PermissionRule> {
+/// The rules for the folder of the project at `cwd` alone, for a run without
+/// global memory in the project's home space.
+pub fn local_rules(cwd: &Path) -> Vec<PermissionRule> {
     folder_rules(local_dir(cwd).ok().map(|dir| (dir, Access::Home)))
 }
 
-/// The rules for the folders of the `visible` notes, each set with its
-/// owner: the project's own, then the shared collections'.
-pub fn permission_rules(visible: &Collections) -> [(&'static str, Vec<PermissionRule>); 2] {
-    [
-        (RULE_OWNER, folder_rules(visible.local_folder())),
-        (SHARED_RULE_OWNER, folder_rules(visible.shared_folders())),
-    ]
+/// The rules for the folders of the `visible` notes.
+pub fn permission_rules(visible: &Collections) -> Vec<PermissionRule> {
+    folder_rules(
+        visible
+            .local_folder()
+            .into_iter()
+            .chain(visible.shared_folders()),
+    )
 }
 
 /// The rules that let the memory tool work in `folders` without asking, and
@@ -1307,7 +1300,6 @@ mod tests {
     const HIDDEN_COLLECTION: &str = "hidden";
     const SENSITIVE_COLLECTION: &str = "sensitive";
     const INVISIBLE_MSG: &str = "a collection the project cannot see must get no rule";
-    const SHARED_APART_MSG: &str = "a shared folder's rules live under their own owner";
     const AUTHOR_MODEL: &str = "anthropic/claude-test";
     const CALL_REF: &str = "session-a/call-item";
     const READ_ONCE_MSG: &str = "a session's reads of one note count once";
@@ -2336,16 +2328,18 @@ mod tests {
         collection(SENSITIVE_COLLECTION, everywhere(true));
 
         let visible = visible(cwd.path(), &SpaceContext::detached()).unwrap();
-        let [(_, local), (owner, shared)] = permission_rules(&visible);
+        let scopes: Vec<String> = permission_rules(&visible)
+            .into_iter()
+            .filter_map(|rule| rule.scope)
+            .collect();
 
-        let scopes = |rules: &[caudra_config::PermissionRule]| -> Vec<String> {
-            rules.iter().filter_map(|rule| rule.scope.clone()).collect()
-        };
-        let scope = format!("{}/**", shared_dir(DEFAULT_COLLECTION).display());
-        assert_eq!(owner, SHARED_RULE_OWNER);
-        assert!(scopes(&shared).contains(&scope), "{scope}");
-        assert!(!scopes(&local).contains(&scope), "{SHARED_APART_MSG}");
-        let scopes = scopes(&shared);
+        for dir in [
+            local_dir(cwd.path()).unwrap(),
+            shared_dir(DEFAULT_COLLECTION),
+        ] {
+            let scope = format!("{}/**", dir.display());
+            assert!(scopes.contains(&scope), "{scope}");
+        }
         for hidden in [HIDDEN_COLLECTION, SENSITIVE_COLLECTION] {
             assert!(
                 scopes.iter().all(|scope| !scope.contains(hidden)),
@@ -2544,9 +2538,9 @@ mod tests {
     /// Every note-touching tool needs a rule for every directory notes can
     /// live in, or the model gets a prompt for its own scratchpad.
     #[test]
-    fn startup_rules_cover_each_tool_that_touches_notes() {
+    fn local_rules_cover_each_tool_that_touches_notes() {
         let temp = tempdir();
-        let rules = startup_rules(temp.path());
+        let rules = local_rules(temp.path());
         assert!(!rules.is_empty(), "the state directory always resolves");
         for tool in iter::once(&MEMORY_TOOL_NAME).chain(FILE_TOOLS) {
             assert!(
