@@ -188,7 +188,7 @@ Browser calls ask for [approval](/docs/permissions/) by kind:
 | a write of the file it saves | `screenshot`, `save` |
 | a read of each file it sends | an [upload](#browser-uploads) |
 
-If you allow the `browser` tool, `screenshot` and `save` can write in the project and in the [scratch directory](/docs/configuration/#directory-layout). Caudra still asks before they write anywhere else.
+In [Auto mode](/docs/permissions/auto-mode/), `screenshot` and `save` write in the project and in the [scratch directory](/docs/configuration/#directory-layout) without asking. A rule that allows the `browser` tool lets them write anywhere. Caudra still asks before they write a protected file such as `.env` or a file in `.git`.
 
 ### Tab ids
 
