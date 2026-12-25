@@ -65,6 +65,21 @@ class InboxTest {
         assertTrue(rows.drop(1).all { it.approval == null })
     }
 
+    @Test fun aSpentBudgetNamesItsSpace() {
+        val reason = "It has spent its budget"
+        fun entry(budget: String) = parsePage(Queue.Inbox, JSONObject("""{"items":[
+            {"kind":"budget","reason":"$reason","created_ms":1$budget}
+        ]}""")).entries.single()
+        fun spent(per: String) = entry(""","budget":{"space":"spc/1","name":"Acme/Release","usd":20.0,"per":"$per","next":"2026-12-25"}""")
+        val daily = spent("day")
+        assertEquals(Entry(Kind.BUDGET, "Acme/Release", null, reason, null, null, budget = SpentBudget("spc/1", "Continue tomorrow")), daily)
+        assertEquals("/api/inbox/budget/spc%2F1/later", daily.budget?.path)
+        assertEquals("Continue next week", spent("week").budget?.later)
+        assertEquals("Continue next month", spent("month").budget?.later)
+        assertNull(spent("year").budget)
+        assertEquals(Entry(Kind.BUDGET, "Unknown space", null, reason, null, null), entry(""))
+    }
+
     @Test fun heldDecisionUsesOnlyTheTokenAndRevisionOfTheFullReview() {
         val review = heldReview(held, mail)
         assertTrue(review.facts.any { "Possible instructions" in it.value })

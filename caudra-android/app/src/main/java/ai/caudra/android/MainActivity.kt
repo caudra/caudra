@@ -494,11 +494,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
                         showChat(row)
                     }
                     row != null
-                }) { overlay = null }
+                }, { fromInbox = true; overlay = Overlay.Spaces }) { overlay = null }
             }
             Overlay.Computers -> Computers(remember(server) { model.computers(server) }) { overlay = null }
             Overlay.Archived -> ArchivedSessions(model.client, server, { overlay = null }, model::refresh)
-            Overlay.Spaces -> Spaces(spaces) { overlay = null }
+            Overlay.Spaces -> Spaces(spaces) { overlay = Overlay.Inbox.takeIf { fromInbox }; fromInbox = false }
         }
         return
     }
@@ -608,7 +608,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     }
     if (menu) HubSwitcher(state, server, model.profiles, model.client::lastOrigin, dismiss = { menu = false },
         select = { menu = false; model.select(it) }, reconnect = { menu = false; model.refresh() },
-        spaces = LocalSpaces.current?.let { { menu = false; overlay = Overlay.Spaces } },
+        spaces = LocalSpaces.current?.let { { menu = false; fromInbox = false; overlay = Overlay.Spaces } },
         settings = { menu = false; overlay = Overlay.Settings }, add = { menu = false; model.pairing(true) },
         lock = lock?.let { now -> { menu = false; now() } })
 }
