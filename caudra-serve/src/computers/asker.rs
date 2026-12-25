@@ -42,20 +42,18 @@ impl Asker {
         Ok(self.view()?.is_some_and(|view| view.tree().is_divided()))
     }
 
-    pub fn sees(&self) -> Result<impl Fn(ComputerId) -> bool + Send + use<>, Refusal> {
-        let view = self.view()?;
-        Ok(move |id: ComputerId| {
-            view.as_ref()
-                .is_none_or(|view| view.sees(ItemKind::Computer, &id.to_string()))
-        })
-    }
-
-    /// What the caller may do with computer `id`, `None` when it does not see it.
+    /// What the caller may do with computer `id` now, `None` when it does not see it. Ask only
+    /// after the computer was read: one that another space makes in between counts as General's.
     pub fn access(&self, id: ComputerId) -> Result<Option<Access>, Refusal> {
         Ok(match self.view()? {
             Some(view) => view.access(ItemKind::Computer, &id.to_string()),
             None => Some(Access::Home),
         })
+    }
+
+    /// Whether the caller has any [`Self::access`] to computer `id`, `false` when nobody can tell.
+    pub fn sees(&self, id: ComputerId) -> bool {
+        self.access(id).is_ok_and(|access| access.is_some())
     }
 
     /// The ID of computer `name`, once the caller may do with it what it `needs`. A computer it

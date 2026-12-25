@@ -19,8 +19,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use caudra_config::ProjectsConfig;
+use caudra_config::limits::Refusal;
 use caudra_config::projects::AUTO_BIND_DEFAULT;
-use caudra_config::spaces::SpaceView;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_files::fs::confined;
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
@@ -77,6 +78,8 @@ pub enum ProjectsError {
     Registry(#[from] ProjectRegistryError),
     #[error(transparent)]
     Storage(#[from] SessionError),
+    #[error(transparent)]
+    Space(#[from] Refusal),
     #[error("the folder's fingerprint could not be encoded: {0}")]
     Fingerprint(#[from] serde_json::Error),
     #[error("{MARKER_PATH}: {0}")]
@@ -230,9 +233,9 @@ pub(crate) fn access_to(project: Option<ProjectId>, view: &SpaceView) -> Option<
 pub fn folder_access(
     state: &StateDir,
     cwd: &Path,
-    view: &SpaceView,
+    space: &SpaceContext,
 ) -> Result<Option<Access>, ProjectsError> {
-    if !view.tree().is_divided() {
+    if !space.current()?.tree().is_divided() {
         return Ok(Some(Access::Home));
     }
     let folder = Folder::of(cwd);
@@ -240,7 +243,9 @@ pub fn folder_access(
         let binding = registry.binding(&folder.local_id)?;
         current_match(registry, &folder, binding)
     })?;
-    Ok(access_to(bound.map(|at| at.project), view))
+    // Read last: a project that another space makes in between counts as General's.
+    let view = space.current()?;
+    Ok(access_to(bound.map(|at| at.project), &view))
 }
 
 /// A folder of this machine and the project it is bound to.
@@ -424,7 +429,6 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
-    use caudra_config::spaces::SpaceContext;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::ProjectRecord;
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
@@ -612,11 +616,11 @@ mod tests {
         let fixture = Fixture::new();
         let folder = fixture.repository(FIRST);
         let other = space(&fixture.state, NAME);
+        let spaces =
+            [GENERAL, other].map(|space| SpaceContext::enter(&fixture.state, None, space).unwrap());
         let access = || {
-            [GENERAL, other].map(|space| {
-                let context = SpaceContext::enter(&fixture.state, None, space).unwrap();
-                folder_access(&fixture.state, &folder, &context.held()).unwrap()
-            })
+            let of = |space| folder_access(&fixture.state, &folder, space).unwrap();
+            spaces.each_ref().map(of)
         };
         assert_eq!(access(), [Some(Access::Home), None]);
 

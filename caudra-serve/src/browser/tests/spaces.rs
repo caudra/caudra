@@ -114,6 +114,13 @@ impl Rig {
         }
     }
 
+    /// The space's agent behind a call from the project.
+    fn asker(&self) -> Asker {
+        let state = &self.fixture.server.state_dir;
+        let space = SpaceContext::enter(state, None, self.space).unwrap();
+        Asker::at(state, self.fixture.project.path(), None, space).unwrap()
+    }
+
     fn status(&self) -> Value {
         self.answered(json!({ "action": "status" }))
     }
@@ -243,6 +250,20 @@ fn unshare_revokes_all_browser_lookups() {
     assert!(matches!(open(), AgentReply::Ok(_)));
 }
 
+#[test]
+fn a_profile_unshared_during_a_call_is_hidden_from_it() {
+    let rig = Rig::over(Fixture::without_browser());
+    rig.share_profile(Some(Access::Use));
+    let asker = rig.asker();
+    let status = agent_request(json!({ "action": "status" }));
+    let seen = || (asker.sees(WORK_PROFILE), asker.check(WORK_PROFILE, &status));
+    assert_eq!(seen(), (true, Ok(())));
+
+    rig.share_profile(None);
+
+    assert_eq!(seen(), (false, Err(NO_SUCH_PROFILE)));
+}
+
 /// Another session's capture in a browser two spaces share names no session.
 #[test]
 fn a_shared_browser_names_no_session_of_another_space() {
@@ -286,12 +307,7 @@ fn a_shared_browser_names_no_session_of_another_space() {
 #[test]
 fn a_tabs_policy_follows_the_websites_the_space_allows() {
     let rig = Rig::over(Fixture::without_browser());
-    let policy = || {
-        let state = &rig.fixture.server.state_dir;
-        let space = SpaceContext::enter(state, None, rig.space).unwrap();
-        let asker = Asker::at(state, rig.fixture.project.path(), None, space).unwrap();
-        asker.caller().policy
-    };
+    let policy = || rig.asker().caller().policy;
     let url = format!("https://{OTHER_HOST}/");
     let request = Paused {
         url: &url,

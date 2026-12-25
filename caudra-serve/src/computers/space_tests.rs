@@ -12,7 +12,7 @@ use caudra_computer::registry::{
 };
 use caudra_config::computers::{ComputerNetwork, ComputersConfig};
 use caudra_config::limits::Refusal;
-use caudra_config::spaces::CallerSpace;
+use caudra_config::spaces::{CallerSpace, SpaceContext};
 use caudra_storage::computers::ComputerStore;
 use caudra_storage::id::{ComputerId, SessionId, SpaceId};
 use caudra_storage::sessions::{SessionDatabase, SessionLease};
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::COMPUTERS_PATH;
-use super::asker::READ_SHARE;
+use super::asker::{Asker, READ_SHARE};
 use super::updates::UNKNOWN_JOB;
 use crate::client::Client;
 use crate::instance::{read_record, record_path};
@@ -274,6 +274,21 @@ fn a_list_leaves_out_what_the_space_does_not_see() {
 
     assert_eq!(listed(&outsider), json!([]));
     assert_eq!(listed(&owner)[0]["name"], NAME);
+}
+
+#[test]
+fn a_computer_made_during_a_call_is_hidden_from_it() {
+    let rig = Rig::start();
+    let space = rig.space(json!({}));
+    let asker = Asker {
+        user: false,
+        session: None,
+        space: SpaceContext::enter(&rig.server.state_dir, None, GENERAL).unwrap(),
+    };
+
+    rig.answer(from_space(space, create(None))).unwrap();
+
+    assert!(!asker.sees(rig.id()));
 }
 
 #[test]

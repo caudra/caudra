@@ -10,14 +10,14 @@ use caudra_browser::agent::{AgentRequest, Caller};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::profile;
 use caudra_config::limits::LimitPart;
-use caudra_config::spaces::{SpaceContext, SpaceView};
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::spaces::{Access, ItemKind};
 use serde_json::{Value, json};
 use url::Url;
 
 use super::NOT_A_PROJECT;
-use super::service::CAPTURES_FIELD;
+use super::service::{CAPTURES_FIELD, NO_SUCH_PROFILE};
 use crate::projects::project_id;
 
 pub(super) const READ_SHARE: &str =
@@ -45,7 +45,6 @@ pub(super) struct Asker {
     pub(super) project: String,
     session: Option<String>,
     space: SpaceContext,
-    view: Arc<SpaceView>,
     /// What the space may do in the project.
     access: Access,
 }
@@ -59,16 +58,14 @@ impl Asker {
         session: Option<String>,
         space: SpaceContext,
     ) -> Result<Self, String> {
-        let view = space.current().map_err(|refusal| refusal.to_string())?;
         let project = project_id(directory).ok_or(NOT_A_PROJECT)?;
-        let access = projects::folder_access(state, directory, &view)
+        let access = projects::folder_access(state, directory, &space)
             .map_err(|error| error.to_string())?
             .ok_or(NOT_A_PROJECT)?;
         Ok(Self {
             project,
             session,
             space,
-            view,
             access,
         })
     }
@@ -76,7 +73,10 @@ impl Asker {
     /// The asker as the browser knows them. Their tabs have a policy only while the space limits
     /// websites, since each request waits for it.
     pub(super) fn caller(&self) -> Caller<'_> {
-        let limited = self.view.limits().limits_part(LimitPart::Website);
+        let limited = self
+            .space
+            .current()
+            .map_or(true, |view| view.limits().limits_part(LimitPart::Website));
         Caller {
             session: self.session.as_deref(),
             policy: limited
@@ -84,11 +84,14 @@ impl Asker {
         }
     }
 
+    /// What the asker may do with profile `name` now. Ask only after the profile was read: one
+    /// that goes to another space in between counts as General's.
     fn access(&self, name: &str) -> Option<Access> {
         if name == profile::auto_name(&self.project) {
             return Some(self.access);
         }
-        let access = self.view.access(ItemKind::BrowserProfile, name)?;
+        let view = self.space.current().ok()?;
+        let access = view.access(ItemKind::BrowserProfile, name)?;
         Some(access.max(self.access))
     }
 
@@ -97,11 +100,12 @@ impl Asker {
         self.access(name).is_some()
     }
 
-    /// Refuses `request` in profile `name` when the asker may only read there and it does more.
+    /// Refuses `request` in profile `name` when the asker does not see it, or may only read there
+    /// and `request` does more.
     pub(super) fn check(&self, name: &str, request: &AgentRequest) -> Result<(), &'static str> {
         let reads = request.is_read_only() || matches!(request, AgentRequest::ForgetWait { .. });
-        match self.access(name) {
-            Some(Access::Read) if !reads => Err(READ_SHARE),
+        match self.access(name).ok_or(NO_SUCH_PROFILE)? {
+            Access::Read if !reads => Err(READ_SHARE),
             _ => Ok(()),
         }
     }
@@ -109,7 +113,11 @@ impl Asker {
     /// Leaves every session but the asker's own out of `answer` once spaces are in use: another
     /// one in the same browser may work in a space this one does not see.
     pub(super) fn mask(&self, answer: &mut Value) {
-        if !self.view.tree().is_divided() {
+        let divided = self
+            .space
+            .current()
+            .map_or(true, |view| view.tree().is_divided());
+        if !divided {
             return;
         }
         let own = json!(self.session);

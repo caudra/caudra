@@ -162,8 +162,7 @@ async fn dispatch(
         .transfers
         .wait(job, update_wait(wait_sec), None)
         .await?;
-    let sees = asker.sees()?;
-    if !result.items.iter().all(|item| sees(item.id)) {
+    if !result.items.iter().all(|item| asker.sees(item.id)) {
         return Err(Refusal(StatusCode::NOT_FOUND, UNKNOWN.into()));
     }
     result.by = None;
@@ -223,7 +222,6 @@ async fn named(
     if template_mode == Some(TemplateMode::Fork) && asker.walled()? {
         return Err(Refusal(StatusCode::FORBIDDEN, SHARED_DRAFT.into()));
     }
-    let sees = asker.sees()?;
     let nodes = nodes(state).await?;
     let to = machine(&nodes, &to)?;
     let mut inventories = BTreeMap::<String, Review>::new();
@@ -251,7 +249,7 @@ async fn named(
                 .find(|c| {
                     c.name == name && c.kind != ComputerKind::Draft && template_mode.is_none()
                 })
-                .filter(|c| sees(c.id) && !(elsewhere && c.outside_general))
+                .filter(|c| asker.sees(c.id) && !(elsewhere && c.outside_general))
                 .ok_or_else(|| {
                     conflict(format!("No matching computer or template named {input}."))
                 })?;

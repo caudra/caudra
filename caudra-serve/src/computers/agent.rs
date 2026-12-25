@@ -575,11 +575,13 @@ async fn perform(
             let mut listed = match asker.walled()? {
                 true => match service.computers().await {
                     Err(ComputerRefusal::RuntimeMissing) => Vec::new(),
-                    computers => computers?.list_of(asker.sees()?).await?,
+                    computers => computers?.list_of(|id| asker.sees(id)).await?,
                 },
                 false => service.list().await?,
             };
-            listed.retain(|computer| accessible(&computer.lifecycle, asker));
+            listed.retain(|computer| {
+                accessible(&computer.lifecycle, asker) && asker.sees(computer.record.id)
+            });
             let mut views = Vec::with_capacity(listed.len());
             for computer in listed {
                 views.push(view(service, &computer, asker).await?);

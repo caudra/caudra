@@ -456,23 +456,22 @@ async fn status(
             job.finished.is_some(),
         )
     };
-    let sees = asker.sees()?;
-    if !plan.targets.is_empty() && !plan.targets.iter().any(|target| sees(target.id)) {
+    if !plan.targets.is_empty() && !plan.targets.iter().any(|target| asker.sees(target.id)) {
         return Err(unknown_job());
     }
     let computers = service.computers().await?;
     let mut views = Vec::with_capacity(items.len());
     for (target, mut item) in plan.targets.iter().zip(items) {
-        if !sees(target.id) {
+        if !asker.sees(target.id) {
             continue;
         }
-        item.restarted.retain(|restart| sees(restart.id));
+        item.restarted.retain(|restart| asker.sees(restart.id));
         let followers = match item.result {
             Some(UpdateResult::Published { .. }) => computers
                 .followers(target.id)
                 .await?
                 .iter()
-                .filter(|follower| sees(follower.record.id))
+                .filter(|follower| asker.sees(follower.record.id))
                 .map(|follower| {
                     json!({
                         "id": follower.record.id,
