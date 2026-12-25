@@ -196,7 +196,7 @@ export function AttentionSeat({
         )}
       </header>
       {asks.map((each, at) => (
-        <div key={String(each.requestId)} id={`${cards}-${at}`} hidden={at !== index || folded(each)} data-shown={at === index}>
+        <div key={String(each.requestId)} id={`${cards}-${at}`} className="rounded-xl" hidden={at !== index || folded(each)} data-shown={at === index}>
           <AskCard ask={each} answer={answer} seat={askSeat} />
         </div>
       ))}

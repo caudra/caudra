@@ -7,8 +7,8 @@ import { askingSpace } from "@/spaces/model"
 import { noNewTool, NOT_NOW, REVIEW_LIMITS } from "@/spaces/text"
 import { useApp } from "@/store"
 
-/** Gives the focus to the question around `element`, so a digit answers it. The question can take it only this once, or else
- * a click on its text would, and the next digit typed would answer it by mistake. */
+/** Gives the focus to the question around `element`, so a digit answers it. The question can take the focus only this once.
+ * Otherwise a click on its text would focus it too, and the next digit typed would answer it by mistake. */
 function focusQuestion(element: HTMLElement) {
   const question = element.closest<HTMLElement>("[data-shown]")!
   question.tabIndex = -1
