@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_agent::secrets::scope::{delete, forget_to_session, remember, replace};
 use caudra_agent::secrets::{SecretError, SecretScope, SecretVaults, SessionSecrets};
+use caudra_agent::spaces;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
 use caudra_storage::id::SpaceId;
 use caudra_storage::spaces::{GENERAL, scoped};
@@ -94,6 +95,8 @@ impl App {
         Vec::new()
     }
 
+    /// Runs `request` in the space the session is stored under now, which another process may have
+    /// changed since the tab opened.
     fn start_env_request(&mut self, request: EnvRequest) {
         let link = &self.shell_env;
         let effect = match request {
@@ -107,10 +110,15 @@ impl App {
             },
         };
         let vault = self.session_secrets();
-        let space = self.state.session.space().unwrap_or(GENERAL);
+        let session = &self.state.session;
+        let (session, held) = (session.id, session.space());
         let (sender, receiver) = flume::bounded(1);
         smol::unblock(move || {
-            let _ = sender.send(run(effect, &vault, space));
+            let completion = match spaces::of_session(vault.state_dir(), session, held) {
+                Ok(space) => run(effect, &vault, space.unwrap_or(GENERAL)),
+                Err(error) => unavailable(error.to_string()),
+            };
+            let _ = sender.send(completion);
         })
         .detach();
         self.shell_env.reply = Some(receiver);
@@ -123,7 +131,7 @@ impl App {
         let completion = match receiver.try_recv() {
             Ok(completion) => completion,
             Err(TryRecvError::Empty) => return Dirty::NO,
-            Err(TryRecvError::Disconnected) => stopped(),
+            Err(TryRecvError::Disconnected) => unavailable(WORKER_STOPPED),
         };
         self.shell_env.reply = None;
         self.receive_env(completion);
@@ -139,15 +147,18 @@ impl App {
     #[cfg(test)]
     pub(crate) fn finish_env_work(&mut self) {
         if let Some(receiver) = self.shell_env.reply.take() {
-            let completion = receiver.recv().unwrap_or_else(|_| stopped());
+            let completion = receiver
+                .recv()
+                .unwrap_or_else(|_| unavailable(WORKER_STOPPED));
             self.receive_env(completion);
         }
     }
 }
 
-fn stopped() -> Completion {
+/// Shows `reason` in place of the environment.
+fn unavailable(reason: impl Into<String>) -> Completion {
     local(EnvReply::Local {
-        environment: Err(WORKER_STOPPED.to_owned()),
+        environment: Err(reason.into()),
         error: None,
     })
 }
@@ -213,10 +224,7 @@ fn edit_secret(
     edit: SecretEdit,
 ) -> Completion {
     let Some(path) = path else {
-        return local(EnvReply::Local {
-            environment: Err(NO_CONFIG_DIRECTORY.to_owned()),
-            error: None,
-        });
+        return unavailable(NO_CONFIG_DIRECTORY);
     };
     let remembered_file = matches!(
         edit,

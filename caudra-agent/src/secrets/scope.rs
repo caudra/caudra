@@ -19,7 +19,7 @@ use caudra_storage::secrets::{
     load_remembered_secret, remembered_path, save_remembered_secret,
 };
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{GENERAL, ItemKind, SpaceError, scoped, split_scoped};
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError, scoped, split_scoped};
 use caudra_storage::{StateClass, StateDir};
 use tracing::warn;
 
@@ -39,12 +39,23 @@ pub enum ForeignEntry {
 
 /// `[agent.shell_env]` as the agents of one space receive it. No `Debug`, so its values cannot
 /// reach a log.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SpaceShellEnv {
+    pub space: SpaceId,
     /// What the user wrote, with the remembered secrets the space may use in `set`.
     pub config: ShellEnvConfig,
     /// The names in `set` that are remembered secrets.
     pub secrets: BTreeSet<String>,
+}
+
+impl Default for SpaceShellEnv {
+    fn default() -> Self {
+        Self {
+            space: GENERAL,
+            config: ShellEnvConfig::default(),
+            secrets: BTreeSet::new(),
+        }
+    }
 }
 
 impl SpaceShellEnv {
@@ -54,14 +65,15 @@ impl SpaceShellEnv {
     /// name that is free. One deleted or moved since `config` was loaded, which still holds its
     /// value, reaches nobody through it.
     pub fn of(config: &ShellEnvConfig, space: &SpaceContext) -> Self {
+        let view = space.shown();
         let mut env = Self {
+            space: view.space(),
             config: config.clone(),
             secrets: BTreeSet::new(),
         };
         let Some(state) = space.state_dir() else {
             return env;
         };
-        let view = space.shown();
         if view.space() != GENERAL {
             let chosen = HubLayer::current().choices;
             env.config.set.retain(|name, _| !chosen.contains_key(name));
@@ -356,6 +368,9 @@ pub fn move_remembered(
     key: &str,
     into: SpaceId,
 ) -> Result<(), SecretError> {
+    if into == ALL_SPACES {
+        return Err(SpaceError::Baseline.into());
+    }
     copy_remembered(state_dir, config, key, into)?;
     delete_remembered(state_dir, config, key)
 }
@@ -523,10 +538,10 @@ mod tests {
                 .map(|value| value.expose().to_owned())
         }
 
-        /// What this session's shell commands receive under `NAME`, besides the config.
-        fn injected(&self) -> Option<String> {
+        /// What this session's shell commands receive under `NAME` in `space`, besides the config.
+        fn injected(&self, space: SpaceId) -> Option<String> {
             self.secrets
-                .overlay()
+                .overlay(space)
                 .into_iter()
                 .find(|(name, _)| name == NAME)
                 .map(|(_, value)| value.into_string().unwrap())
@@ -543,7 +558,7 @@ mod tests {
             ForeignEntry::Refuse,
         )
         .unwrap();
-        assert_eq!(fixture.injected().as_deref(), Some(VALUE));
+        assert_eq!(fixture.injected(GENERAL).as_deref(), Some(VALUE));
 
         replace(
             &fixture.secrets,
@@ -553,7 +568,7 @@ mod tests {
             SecretValue::new(REPLACED.to_owned()),
         )
         .unwrap();
-        assert_eq!(fixture.injected().as_deref(), Some(REPLACED));
+        assert_eq!(fixture.injected(GENERAL).as_deref(), Some(REPLACED));
 
         delete(
             &fixture.secrets,
@@ -562,7 +577,7 @@ mod tests {
             SecretScope::Remembered,
         )
         .unwrap();
-        assert_eq!(fixture.injected(), None);
+        assert_eq!(fixture.injected(GENERAL), None);
     }
 
     #[test]
@@ -587,7 +602,7 @@ mod tests {
         .unwrap();
 
         let injected: Vec<_> = other
-            .overlay()
+            .overlay(GENERAL)
             .into_iter()
             .map(|(name, value)| (name, value.into_string().unwrap()))
             .collect();
@@ -925,6 +940,20 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_does_not_move_to_all_spaces() {
+        let fixture = Fixture::new(None);
+        fixture.remember(NAME, VALUE);
+
+        let moved = move_remembered(fixture.state_dir(), &fixture.config, NAME, ALL_SPACES);
+
+        assert!(matches!(
+            moved,
+            Err(SecretError::Space(SpaceError::Baseline))
+        ));
+        assert_eq!(fixture.values(GENERAL), [entry(NAME, VALUE)]);
+    }
+
+    #[test]
     fn a_moved_secret_leaves_the_sessions_that_loaded_it_before() {
         let fixture = Fixture::new(None);
         let [borrower, lender] = [BORROWER, LENDER].map(|name| fixture.space(name));
@@ -941,6 +970,22 @@ mod tests {
                 .contains_key(NAME)
         });
         assert_eq!(received, [false, false, true]);
+    }
+
+    #[test]
+    fn a_session_moved_out_of_general_leaves_its_secret_there() {
+        let fixture = Fixture::saved(None);
+        remember(
+            &fixture.secrets,
+            &fixture.config,
+            NAME,
+            ForeignEntry::Refuse,
+        )
+        .unwrap();
+
+        let received = [GENERAL, fixture.space(BORROWER)].map(|space| fixture.injected(space));
+
+        assert_eq!(received, [Some(VALUE.to_owned()), None]);
     }
 
     #[test]

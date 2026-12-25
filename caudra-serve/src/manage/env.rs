@@ -22,14 +22,14 @@ use caudra_agent::secrets::scope::{
     save_remembered_against,
 };
 use caudra_agent::secrets::{SecretError, SecretValue, SecretVaults};
-use caudra_agent::spaces::of_session;
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::secrets::list_session_secrets;
-use caudra_storage::spaces::{GENERAL, scoped};
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{GENERAL, SpaceError, scoped};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -109,6 +109,9 @@ const EXPIRED: &str = "This secret expired, so it needs a new value";
 const EXPIRED_KIND: &str = "expired";
 const FOREIGN_ENTRY: &str = "[agent.shell_env] already sets this name. Send \"replace\": true to replace that entry with the secret";
 const FOREIGN_ENTRY_KIND: &str = "foreign_entry";
+const UNDECIDED: &str =
+    "The first message decides which space this session works in. Send one, then move the secret";
+const UNDECIDED_KIND: &str = "undecided_space";
 const NOT_MOVABLE: &str = "Only a session's secret moves to every session";
 const NOT_MOVABLE_KIND: &str = "not_movable";
 const NEVER_EXPIRES: &str = "A remembered secret never expires, so it needs no renewal";
@@ -304,6 +307,7 @@ fn secret_refusal(error: SecretError) -> Response {
         SecretError::NotFound(_) => (StatusCode::NOT_FOUND, UNKNOWN_SECRET, UNKNOWN_SECRET_KIND),
         SecretError::Expired(_) => (StatusCode::CONFLICT, EXPIRED, EXPIRED_KIND),
         SecretError::ForeignEntry(_) => (StatusCode::CONFLICT, FOREIGN_ENTRY, FOREIGN_ENTRY_KIND),
+        SecretError::Undecided => (StatusCode::CONFLICT, UNDECIDED, UNDECIDED_KIND),
         SecretError::Config(error) => return Refusal::from(error).into_response(),
         error @ (SecretError::Taken(_)
         | SecretError::UnreferenceablePath(_)
@@ -776,12 +780,23 @@ async fn move_secret(
         &name,
         true,
         move |file, state_dir| {
-            let space = of_session(state_dir, session, None)?.unwrap_or(GENERAL);
+            let space = decided_space(state_dir, session)?;
             let secrets = SecretVaults::for_session(state_dir, session);
             remember_against(&secrets, file, &scoped(space, &moving), foreign(replace))
         },
     )
     .await
+}
+
+/// The space `session` is stored under. Without a second space that is General, stored or not.
+fn decided_space(state_dir: &StateDir, session: SessionId) -> Result<SpaceId, SecretError> {
+    let database = SessionDatabase::open_state(state_dir).map_err(SpaceError::from)?;
+    let spaces = database.spaces();
+    match spaces.session_space(session)? {
+        Some(space) => Ok(space),
+        None if spaces.tree()?.is_divided() => Err(SecretError::Undecided),
+        None => Ok(GENERAL),
+    }
 }
 
 async fn renew_secret(
@@ -820,8 +835,9 @@ mod tests {
     use caudra_agent::StoredSession;
     use caudra_agent::secrets::scope::{remembered_reference, save_remembered};
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
-    use caudra_storage::id::SpaceId;
     use caudra_storage::secrets::{is_remembered_secret, remembered_path};
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::{Value, json};
@@ -838,6 +854,8 @@ mod tests {
 
     const MODULE: &str = "manage::env::tests::";
     const MODEL: &str = "test/model";
+    const SPACE: &str = "Client";
+    const ACTOR: &str = "test";
     const LITERAL_NAME: &str = "AWS_PROFILE";
     const LITERAL: &str = "literal-canary-6b1e";
     const REFERENCE_NAME: &str = "DOCKER_HOST";
@@ -1376,7 +1394,7 @@ mod tests {
         assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
         assert!(node.session_expiry(session).unwrap() > expiry);
         let vault = SecretVaults::for_session(node.state(), session);
-        let injected = vault.overlay();
+        let injected = vault.overlay(GENERAL);
         assert_eq!(injected[0].1, REPLACED);
         let deleted = node.send(
             Method::DELETE,
@@ -1426,6 +1444,27 @@ mod tests {
         assert!(!node.set().contains_key(SESSION_NAME));
         let key = scoped(space, SESSION_NAME);
         assert!(is_remembered_secret(node.state(), &key));
+    }
+
+    #[test]
+    fn a_session_without_a_space_keeps_its_secret_once_there_are_two() {
+        let node = Node::serving();
+        let space = NewSpace {
+            name: SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = SessionDatabase::open_state(node.state()).unwrap();
+        database.spaces().create(space, ACTOR).unwrap();
+        let session = node.session();
+
+        let refused = node.remember(session);
+
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(kind(&refused), UNDECIDED_KIND);
+        assert!(node.session_expiry(session).is_some());
+        assert!(!node.set().contains_key(SESSION_NAME));
     }
 
     #[test_case(MOVE_PATH, NOT_MOVABLE_KIND ; "move")]

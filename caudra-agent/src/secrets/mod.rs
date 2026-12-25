@@ -18,7 +18,7 @@ use std::{fmt, fs};
 
 use caudra_config::shell_env::ShellEnvFileError;
 use caudra_storage::auth::now_millis;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::secrets::{
     StoredSecret, delete_session_secret, is_remembered_secret, load_remembered_secret,
     load_session_secrets, save_session_secret, session_secrets_dir, sweep_session_secrets,
@@ -71,6 +71,9 @@ pub enum SecretError {
     ForeignEntry(String),
     #[error("a secret named {0} is already saved there")]
     Taken(String),
+    /// The session is not stored yet, and there is more than one space to remember for.
+    #[error("the space of this session is decided with its first message")]
+    Undecided,
     #[error("{} cannot be named in a {{file:…}} reference", .0.display())]
     UnreferenceablePath(PathBuf),
     #[error(transparent)]
@@ -338,8 +341,10 @@ impl SessionSecrets {
             .is_some_and(|entry| !entry.expired(now))
     }
 
-    /// What a local shell command receives, after `[agent.shell_env]` so a session secret wins.
-    pub fn overlay(&self) -> Vec<(String, OsString)> {
+    /// What a local shell command receives while the session works in `space`, after
+    /// `[agent.shell_env]` so a session secret wins. What the session remembered in General stays
+    /// there when it moves.
+    pub fn overlay(&self, space: SpaceId) -> Vec<(String, OsString)> {
         let now = now_millis();
         let mut overlay: Vec<_> = self
             .read()
@@ -347,11 +352,13 @@ impl SessionSecrets {
             .filter(|(_, entry)| !entry.expired(now))
             .map(|(name, entry)| (name.clone(), OsString::from(entry.value.expose())))
             .collect();
-        overlay.extend(
-            self.remembered_here()
-                .into_iter()
-                .map(|(name, value)| (name, OsString::from(value))),
-        );
+        if space == GENERAL {
+            overlay.extend(
+                self.remembered_here()
+                    .into_iter()
+                    .map(|(name, value)| (name, OsString::from(value))),
+            );
+        }
         overlay
     }
 
@@ -504,7 +511,7 @@ mod tests {
 
     fn overlay_values(secrets: &SessionSecrets) -> Vec<(String, String)> {
         secrets
-            .overlay()
+            .overlay(GENERAL)
             .into_iter()
             .map(|(name, value)| (name, value.into_string().unwrap()))
             .collect()
@@ -568,7 +575,7 @@ mod tests {
         secrets.set(NAME, secret(VALUE)).unwrap();
         expire(&secrets, NAME);
 
-        assert!(secrets.overlay().is_empty());
+        assert!(secrets.overlay(GENERAL).is_empty());
         assert!(!secrets.contains(NAME));
         let [listing] = secrets.listing().try_into().unwrap();
         assert_eq!(listing.name, NAME);
@@ -646,6 +653,7 @@ mod tests {
         let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
         let shell_env = SpaceShellEnv {
+            space: GENERAL,
             config: ShellEnvConfig {
                 set: BTreeMap::from([
                     (REMEMBERED_NAME.to_owned(), REMEMBERED_VALUE.to_owned()),
@@ -674,7 +682,7 @@ mod tests {
         let (_temp, state) = state();
         let session = SessionId::generate();
         let secrets = SecretVaults::for_session(&state, session);
-        assert!(secrets.overlay().is_empty());
+        assert!(secrets.overlay(GENERAL).is_empty());
 
         save_session_secret(&state, session, NAME, &stored(VALUE)).unwrap();
 

@@ -57,7 +57,7 @@ const REVEAL_KEY: char = ascii_key(REVEAL_LABEL);
 const FILTER_KEY: char = ascii_key(FILTER_LABEL);
 const CONFIRM_KEY: char = ascii_key(CONFIRM_LABEL);
 const SECRET_KEY: char = ascii_key(SECRET_LABEL);
-const MOVE_KEY: char = ascii_key(MOVE_LABEL);
+pub(crate) const MOVE_KEY: char = ascii_key(MOVE_LABEL);
 const RENEW_KEY: char = ascii_key(RENEW_LABEL);
 const COMMAND_KEYS: &[char] = &[
     TOGGLE_KEY,

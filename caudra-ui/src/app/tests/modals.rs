@@ -1,6 +1,9 @@
 use super::*;
 use crate::components::link_modal::PHONE_LOADING;
 use caudra_config::decisions::DecisionFeatures;
+use caudra_storage::secrets::load_remembered_secret;
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, scoped};
 use test_case::test_case;
 
 const PEER_TOPICS_COMMAND: &str = "/topics subscribe ci.*";
@@ -2463,13 +2466,50 @@ fn secrets_command_replaces_a_secret_in_the_sessions_vault(scope: SecretScope, r
     app.finish_env_work();
 
     let injected: Vec<_> = vault
-        .overlay()
+        .overlay(GENERAL)
         .into_iter()
         .map(|(name, value)| (name, value.into_string().unwrap()))
         .collect();
     assert_eq!(injected, [(NAME.to_owned(), NEW.to_owned())]);
     assert_eq!(app.take_settings_stale(), reread);
     assert!(!rendered(&mut app).contains(NEW), "{SHOWN}");
+}
+
+/// A session moved to another space while its tab is open remembers secrets there from then on.
+#[test]
+fn secrets_command_remembers_in_the_space_the_session_moved_to() {
+    const CONFIG_FILE: &str = "caudra.toml";
+    const NAME: &str = "CLOUDFLARE_API_TOKEN";
+    const VALUE: &str = "secret-canary-4711";
+    const SPACE: &str = "Client";
+    const ACTOR: &str = "test";
+    let directory = TempDir::new().unwrap();
+    let (_temp, storage, _writer, mut app) = tempdir_app();
+    app.shell_env.config_path = Some(directory.path().join(CONFIG_FILE));
+    let session = app.state.session.id;
+    app.state.session_mut().set_space(Some(GENERAL));
+    app.state.session_mut().save(&storage).unwrap();
+    let database = SessionDatabase::open_state(&storage).unwrap();
+    let space = NewSpace {
+        name: SPACE.to_owned(),
+        parent: ALL_SPACES,
+        limits: Limits::default(),
+        default_mode: None,
+    };
+    let space = database.spaces().create(space, ACTOR).unwrap().id;
+    let moved = database.spaces().move_sessions(&[session], space, ACTOR);
+    assert_eq!(moved.unwrap(), 1);
+    let vault = SecretVaults::for_session(&storage, session);
+    vault.set(NAME, SecretValue::new(VALUE.into())).unwrap();
+
+    app.execute_command(cmd("/secrets"), 0);
+    app.finish_env_work();
+    app.update(Msg::Key(key(KeyCode::Char(ENV_MOVE_KEY))));
+    app.finish_env_work();
+
+    let remembered = [GENERAL, space]
+        .map(|space| load_remembered_secret(&storage, &scoped(space, NAME)).unwrap());
+    assert_eq!(remembered, [None, Some(VALUE.to_owned())]);
 }
 
 #[test_case(false, false; "same_path_new_revision_rejects_ready_reply")]

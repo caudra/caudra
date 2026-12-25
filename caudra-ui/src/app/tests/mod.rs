@@ -33,7 +33,9 @@ use crate::components::docs_modal::fixture as docs_fixture;
 
 use crate::components::document_view::COPIED_SELECTION;
 
-use crate::components::env_modal::{EDIT_KEY as ENV_EDIT_KEY, PATTERN_KEY as ENV_PATTERN_KEY};
+use crate::components::env_modal::{
+    EDIT_KEY as ENV_EDIT_KEY, MOVE_KEY as ENV_MOVE_KEY, PATTERN_KEY as ENV_PATTERN_KEY,
+};
 
 use crate::components::file_walk::UNREADABLE_DIR_MSG;
 

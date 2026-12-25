@@ -1137,6 +1137,7 @@ mod tests {
     use caudra_agent::{AgentMode, McpCallFacts, McpServerKind};
     use caudra_storage::StateDir;
     use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
+    use caudra_storage::spaces::GENERAL;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1887,7 +1888,7 @@ mod tests {
         assert!(!text.contains(SECRET_CANARY), "{SECRET_LEAKED}: {text}");
         assert!(text.contains(SECRET_NAME), "{text}");
         let injected = secrets
-            .overlay()
+            .overlay(GENERAL)
             .into_iter()
             .find(|(name, _)| name == SECRET_NAME)
             .map(|(_, value)| value.into_string().unwrap());

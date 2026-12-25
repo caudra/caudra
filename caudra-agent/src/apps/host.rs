@@ -98,7 +98,7 @@ impl AgentAppHost {
     fn lookup(&self, name: &str) -> Option<String> {
         let session = self.secrets.session.as_ref().and_then(|secrets| {
             secrets
-                .overlay()
+                .overlay(self.secrets.shell_env.space)
                 .into_iter()
                 .find(|(variable, _)| variable == name)
                 .and_then(|(_, value)| value.into_string().ok())

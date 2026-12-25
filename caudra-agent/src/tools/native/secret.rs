@@ -576,7 +576,7 @@ mod tests {
 
         fn injected(&self) -> Option<String> {
             self.secrets()
-                .overlay()
+                .overlay(self.ctx.space.shown().space())
                 .into_iter()
                 .find(|(name, _)| name == NAME)
                 .map(|(_, value)| value.into_string().unwrap())
