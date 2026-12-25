@@ -1638,7 +1638,12 @@ impl App {
                 model,
                 rebased,
             } if live => self.aside_opened(step.thread_id, mark, model, rebased),
-            AsideStepKind::Event(event) => self.take_aside_event(live, *event),
+            AsideStepKind::Event(event) => {
+                if let AgentEvent::ToolDone(done) = &*event {
+                    self.record_tool_call(done);
+                }
+                self.take_aside_event(live, *event);
+            }
             AsideStepKind::Spent {
                 usage,
                 cost,
