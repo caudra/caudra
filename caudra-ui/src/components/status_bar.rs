@@ -1295,12 +1295,9 @@ impl StatusBar {
         if *ctx.status == Status::Streaming || ctx.restoring || ctx.background_waiting {
             left.push(self.spinner_slot(ctx));
         }
-        self.push_settings(&mut left, ctx, area.width);
-        push_goal(&mut left, ctx);
-        push_autopilot(&mut left, ctx, area.width);
-        push_activity(&mut left, ctx);
-        push_hooks(&mut left, ctx, &self.hooks);
-        push_link(&mut left, ctx, self.link.as_ref());
+        let activity = self.activity(ctx, area.width);
+        self.push_settings(&mut left, ctx, area.width, activity.width());
+        left.append(activity);
         let pair = model_pair(ctx);
         let floor = floor_fit(None).width(ctx, &SpendText::new(&ctx.stats), pair.as_deref(), None);
         let messages = self.messages(ctx, right_budget(area.width, &left).saturating_sub(floor));
@@ -1328,7 +1325,7 @@ impl StatusBar {
         hits: &mut Vec<StatusBarHit>,
     ) {
         let mut left = Strip::default();
-        self.push_settings(&mut left, ctx, area.width);
+        self.push_settings(&mut left, ctx, area.width, 0);
         shorten_mode(&mut left, ctx, area.width, true);
         let right = right_side_animated(
             ctx,
@@ -1358,11 +1355,7 @@ impl StatusBar {
         }
         let mut activity = Strip::default();
         activity.push(self.spinner_slot(ctx));
-        push_goal(&mut activity, ctx);
-        push_autopilot(&mut activity, ctx, area.width);
-        push_activity(&mut activity, ctx);
-        push_hooks(&mut activity, ctx, &self.hooks);
-        push_link(&mut activity, ctx, self.link.as_ref());
+        activity.append(self.activity(ctx, area.width));
         let spend = SpendText::new(&ctx.stats);
         let width = usize::from(area.width);
         let messages = if with_messages {
@@ -1476,9 +1469,28 @@ impl StatusBar {
         Span::styled(format!("{GAP}{}", self.spinner()), style)
     }
 
+    /// The goal, the autopilot, the work beside the conversation, the hooks and
+    /// the link, in the order both layouts draw them.
+    fn activity(&self, ctx: &StatusBarContext<'_>, width: u16) -> Strip<'static> {
+        let mut strip = Strip::default();
+        push_goal(&mut strip, ctx);
+        push_autopilot(&mut strip, ctx, width);
+        push_activity(&mut strip, ctx);
+        push_hooks(&mut strip, ctx, &self.hooks);
+        push_link(&mut strip, ctx, self.link.as_ref());
+        strip
+    }
+
     /// The mode, the way back from a task, the space and the chat name, in
-    /// the order both layouts draw them.
-    fn push_settings(&mut self, left: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: u16) {
+    /// the order both layouts draw them. The names leave the right side room
+    /// for its last tiers next to the `beside` columns that follow them.
+    fn push_settings(
+        &mut self,
+        left: &mut Strip<'_>,
+        ctx: &StatusBarContext<'_>,
+        width: u16,
+        beside: usize,
+    ) {
         left.chip(
             ctx,
             StatusBarHitTarget::Mode,
@@ -1495,9 +1507,9 @@ impl StatusBar {
             );
         }
         let width = usize::from(width);
-        push_space(left, ctx, width);
+        push_space(left, ctx, width, beside);
         if let Some(name) = ctx.chat_name {
-            self.push_chat_name(left, ctx, name, width);
+            self.push_chat_name(left, ctx, name, width, beside);
         }
     }
 
@@ -1510,11 +1522,12 @@ impl StatusBar {
         ctx: &StatusBarContext<'_>,
         name: &str,
         width: usize,
+        beside: usize,
     ) {
         let wrapper_width = usize::from(ctx.main_chat) * BRACKET_WIDTH;
         let slot_total = (width / NAME_WIDTH_DIVISOR)
             .min(CHAT_NAME_MAX_WIDTH)
-            .min(name_budget(width, left, ctx));
+            .min(name_budget(width, left, beside, ctx));
         if slot_total <= wrapper_width {
             return;
         }
@@ -1644,7 +1657,7 @@ impl<'a> Strip<'a> {
 
 /// `[Release]`, or `[Release: paused]` in amber while the space or one around
 /// it is paused. Nothing until spaces are in use.
-fn push_space(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: usize) {
+fn push_space(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: usize, beside: usize) {
     let Some(view) = ctx.space.filter(|view| view.tree().is_used()) else {
         return;
     };
@@ -1657,7 +1670,7 @@ fn push_space(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: usize) {
     };
     let columns = (width / NAME_WIDTH_DIVISOR)
         .min(SPACE_NAME_MAX_WIDTH)
-        .min(name_budget(width, strip, ctx).saturating_sub(BRACKET_WIDTH + state.width()));
+        .min(name_budget(width, strip, beside, ctx).saturating_sub(BRACKET_WIDTH + state.width()));
     if columns == 0 {
         return;
     }
@@ -1839,10 +1852,10 @@ fn right_budget(width: u16, left: &Strip<'_>) -> usize {
     usize::from(width).saturating_sub(left.width() + GAP.width())
 }
 
-/// The columns a name may still take on the left before the right side falls
-/// below [`critical_right`].
-fn name_budget(width: usize, left: &Strip<'_>, ctx: &StatusBarContext<'_>) -> usize {
-    width.saturating_sub(left.width() + critical_right(ctx) + GAP.width())
+/// The columns a name may still take on the left, with `beside` more to follow
+/// it, before the right side falls below [`critical_right`].
+fn name_budget(width: usize, left: &Strip<'_>, beside: usize, ctx: &StatusBarContext<'_>) -> usize {
+    width.saturating_sub(left.width() + beside + critical_right(ctx) + GAP.width())
 }
 
 /// Draws a row's two sides, the right one flush against the edge, and records
@@ -4387,19 +4400,32 @@ mod tests {
         );
     }
 
-    #[test_case(long_named; "named")]
+    #[test_case(long_named, false; "named")]
+    #[test_case(long_named, true; "named_beside_other_chips")]
     #[test_case(|spaces| {
         let space = long_named(spaces);
         spaces.update(space, None, SPACE_ACTOR, |space| space.paused = true).unwrap();
         space
-    }; "paused")]
-    fn a_long_space_name_leaves_the_yolo_chip_its_columns(set_up: fn(&Spaces<'_>) -> SpaceId) {
+    }, false; "paused")]
+    fn a_long_space_name_leaves_the_yolo_chip_its_columns(
+        set_up: fn(&Spaces<'_>) -> SpaceId,
+        crowded: bool,
+    ) {
         let view = space_view(set_up);
+        let goal = active_goal();
         let yolo_at = |width, space| {
             let (_, hits, _) = render_at(Fixture {
                 width,
                 space,
                 permission_mode: PermissionMode::Yolo,
+                chat_name: crowded.then_some(LONG_CHAT_NAME),
+                goal: crowded.then_some(&goal),
+                active_tasks: usize::from(crowded),
+                active_shells: usize::from(crowded),
+                hooks: HooksChip {
+                    armed: usize::from(crowded),
+                    ..Default::default()
+                },
                 ..Default::default()
             });
             hits.iter()
