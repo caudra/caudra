@@ -1501,6 +1501,21 @@ fn restore_workspace_tabs(
     }
 }
 
+/// The tabs of `stored` whose sessions belong to `space`.
+fn tabs_in(space: SpaceId, stored: WorkspaceTabs, storage: &StateDir) -> Result<WorkspaceTabs> {
+    let database = SessionDatabase::open_state(storage)?;
+    let mut open = Vec::new();
+    for id in stored.open {
+        if database.spaces().session_space(id)?.unwrap_or(GENERAL) == space {
+            open.push(id);
+        }
+    }
+    let focused = stored.focused.filter(|id| open.contains(id));
+    Ok(WorkspaceTabs { open, focused })
+}
+
+/// The sessions a start opens. Those `--continue` finds belong to `space`, if
+/// one was asked for.
 fn resolve_sessions(
     continue_session: bool,
     session_id: Option<&str>,
@@ -1515,6 +1530,10 @@ fn resolve_sessions(
         if !storage.is_ephemeral() {
             match read_workspace_tabs(storage, cwd) {
                 Ok(Some(stored)) => {
+                    let stored = match space {
+                        Some(space) => tabs_in(space, stored, storage)?,
+                        None => stored,
+                    };
                     let restored = restore_workspace_tabs(stored, cwd, storage);
                     warnings.extend(restored.warnings);
                     if !restored.tabs.is_empty() {
@@ -3150,6 +3169,26 @@ mod tests {
 
         assert_eq!(cli.session, Some(expected.to_string()));
         assert_eq!(resolved.tabs[0].session.id, expected);
+    }
+
+    #[test]
+    fn continue_opens_no_tab_of_another_space() {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let [ours, theirs] = [(spaces.outer, 1), (spaces.other, 2)]
+            .map(|(space, at)| spaces.save_session(space, at));
+        let (folder, storage) = (&spaces.folder, &spaces.storage);
+        let tabs = WorkspaceTabs {
+            open: vec![theirs, ours],
+            focused: Some(theirs),
+        };
+        write_workspace_tabs(storage, folder, &tabs).unwrap();
+
+        let asked = Some(spaces.outer);
+        let resolved = resolve_sessions(true, None, TEST_MODEL, folder, asked, storage).unwrap();
+
+        let open: Vec<_> = resolved.tabs.iter().map(|tab| tab.session.id).collect();
+        assert_eq!(open, [ours]);
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
     }
 
     #[test_case("\nmaybe\ny\n", Some(true), 3; "only_a_word_that_answers_counts")]
