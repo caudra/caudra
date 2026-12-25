@@ -410,6 +410,10 @@ pub enum AnswerKind {
         /// `name` already holds a live secret, which the value replaces.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replaces: bool,
+        /// The space whose sessions all receive the value once it is remembered. `None` while
+        /// there is only one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
     },
 }
 

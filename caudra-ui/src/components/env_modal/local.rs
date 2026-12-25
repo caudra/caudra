@@ -10,6 +10,7 @@ use caudra_agent::env_report::{
 use caudra_agent::lent_env::{HubLayer, LentRow};
 use caudra_agent::secrets::scope::remembered_names;
 use caudra_agent::secrets::{SecretListing, SecretScope, SessionSecrets};
+use caudra_agent::spaces;
 use caudra_config::EnvSource;
 use caudra_config::interpolation::holds_reference;
 use caudra_config::shell_env::GlobalShellEnvFile;
@@ -54,6 +55,8 @@ pub(crate) struct LocalEnvironment {
     pub(crate) file: GlobalShellEnvFile,
     /// The space the session works in.
     pub(crate) space: SpaceId,
+    /// Its name, once there is another space.
+    pub(crate) space_name: Option<String>,
     /// [`EnvSource::ProjectEnvFile`] marks a name only the project's `.env` set, which no
     /// shell command receives.
     pub(crate) variables: BTreeMap<String, HostVariable>,
@@ -99,6 +102,10 @@ impl LocalEnvironment {
             scope: SecretScope::Remembered,
             expires_at: None,
         }));
+        let space_name = spaces::open(state)
+            .ok()
+            .and_then(|database| database.spaces().tree().ok())
+            .and_then(|tree| tree.distinct_name(space).map(str::to_owned));
         let credentials = catalog_providers()
             .into_iter()
             .flat_map(|provider| provider.env_keys)
@@ -106,6 +113,7 @@ impl LocalEnvironment {
         Self {
             file,
             space,
+            space_name,
             variables,
             credentials,
             secrets,

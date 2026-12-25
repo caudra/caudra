@@ -48,6 +48,7 @@ pub const NO_VAULT: &str =
 pub const NO_UI: &str =
     "request_secret needs an interactive front end to show its card, and this session has none";
 pub const CANCELLED: &str = "cancelled";
+const REMEMBER: &str = "Remember for all sessions";
 const NO_CONFIG_DIR: &str = "no global config directory";
 const NAME_FIELD: &str = "name";
 const LABEL_FIELD: &str = "label";
@@ -147,8 +148,9 @@ impl SecretRequest {
         })
     }
 
-    /// The card, which says when the value replaces the one `name` holds now.
-    pub fn question(&self, replaces: bool) -> AskedQuestion {
+    /// The card, which says when the value replaces the one `name` holds now, and which `space`
+    /// remembers it.
+    pub fn question(&self, replaces: bool, space: Option<String>) -> AskedQuestion {
         AskedQuestion {
             question: self.reason.clone(),
             header: self.label.clone(),
@@ -156,9 +158,24 @@ impl SecretRequest {
                 name: self.name.clone(),
                 placeholder: self.placeholder.clone(),
                 replaces,
+                space,
             },
             ..AskedQuestion::default()
         }
+    }
+}
+
+/// The space a remembered secret of this context stays in, once there is more than one.
+pub fn remembering_space(ctx: &ToolContext) -> Option<String> {
+    let view = ctx.space.shown();
+    view.tree().distinct_name(view.space()).map(str::to_owned)
+}
+
+/// What the choice to remember a secret says.
+pub fn remember_label(space: Option<&str>) -> String {
+    match space {
+        Some(space) => format!("{REMEMBER} in {space}"),
+        None => REMEMBER.to_owned(),
     }
 }
 
@@ -434,7 +451,9 @@ impl ToolInvocation for SecretRequest {
                 .ask(
                     &ctx.event_tx,
                     QuestionEvent {
-                        questions: vec![self.question(secrets.contains(&self.name))],
+                        questions: vec![
+                            self.question(secrets.contains(&self.name), remembering_space(ctx)),
+                        ],
                         call_id: ctx.tool_use_id.clone(),
                         ..QuestionEvent::default()
                     },
@@ -689,6 +708,7 @@ mod tests {
                 name: NAME.into(),
                 placeholder: Some(PLACEHOLDER.into()),
                 replaces: false,
+                space: None,
             }
         );
         assert_eq!(event.call_id.as_deref(), Some(TOOL_USE_ID));
@@ -709,6 +729,19 @@ mod tests {
             AnswerKind::Secret { replaces: true, .. }
         ));
         assert_eq!(asked.injected().as_deref(), Some(CANARY));
+    }
+
+    #[test]
+    fn the_card_names_the_space_that_remembers_once_there_is_another() {
+        let mut asked = Asked::new();
+        asked.leave_general();
+
+        let (_, event) = asked.ask(Some(SecretReply::Decline));
+
+        assert!(matches!(
+            &event.questions[0].answer,
+            AnswerKind::Secret { space: Some(space), .. } if space == SPACE
+        ));
     }
 
     #[test_case(Some(SecretReply::Decline), None, declined(NAME) ; "declined")]

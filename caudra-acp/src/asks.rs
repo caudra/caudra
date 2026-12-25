@@ -338,17 +338,20 @@ fn secret_tool(outbound: Outbound, pending: PendingState) -> LocalToolFn {
                 .answers
                 .as_ref()
                 .ok_or_else(|| ToolError::new(ToolFailure::Other, secret::NO_UI))?;
+            let replaces = secrets.contains(&request.name);
+            let space = secret::remembering_space(&ctx);
             let create = elicitation::secret_request(
                 &session_id,
                 shown_tool_call(&ctx),
                 &request,
-                secrets.contains(&request.name),
+                replaces,
+                space.as_deref(),
             );
             let guard = rx
                 .ask(
                     &ctx.event_tx,
                     QuestionEvent {
-                        questions: vec![request.question(secrets.contains(&request.name))],
+                        questions: vec![request.question(replaces, space)],
                         call_id: ctx.tool_use_id.clone(),
                         ..QuestionEvent::default()
                     },

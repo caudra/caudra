@@ -12,7 +12,7 @@ The `request_secret` card shows a title, the variable name, why the agent needs 
 | Choice | Result |
 | --- | --- |
 | `Save` (`Enter`) | Shell commands in this session receive the value. |
-| `Remember for all sessions` | Shell commands in every local session of the same [space](#secrets-and-spaces) receive it until you delete it or change its scope. |
+| `Remember for all sessions` | Shell commands in every local session of the same [space](#secrets-and-spaces) receive it until you delete it or change its scope. With more than one space, the choice names the space, such as `Remember for all sessions in Acme`. |
 | `Decline` (`F3`) | Caudra tells the agent you declined and saves nothing. |
 
 - The field masks the value. Copying the card or selecting it with the mouse omits the value.

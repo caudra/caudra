@@ -563,6 +563,13 @@ impl SpaceTree {
             .any(|id| ![GENERAL, ALL_SPACES].contains(id))
     }
 
+    /// The name of `space`, once there is another to tell it from.
+    pub fn distinct_name(&self, space: SpaceId) -> Option<&str> {
+        self.get(space)
+            .filter(|_| self.is_divided())
+            .map(|space| space.name.as_str())
+    }
+
     /// The levels above and including `id`, the baseline first. `None` when
     /// `id` or a level above it is missing.
     pub fn chain(&self, id: SpaceId) -> Option<Vec<&Space>> {

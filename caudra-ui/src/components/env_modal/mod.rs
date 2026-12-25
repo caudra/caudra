@@ -84,7 +84,7 @@ const BUSY: &str = "Wait for the last change to finish.";
 const NOT_LOADED: &str = "Wait for the list to load.";
 const EDIT_HINT: &str = "Select a set value or a secret to edit it.";
 const DELETE_HINT: &str = "Select a set value, a pass pattern or a secret to delete it.";
-const MOVE_HINT: &str = "Select a secret to move it between this session and all sessions.";
+const MOVE_HINT: &str = "Select a secret to remember it or to keep it for this session only.";
 const RENEW_HINT: &str = "Select a session secret to add 24 hours to it.";
 const NEVER_EXPIRES: &str = "A remembered secret never expires.";
 const NO_SECRETS: &str = "No secrets yet. Press s to save one.";
@@ -771,7 +771,8 @@ impl EnvModal {
             .local
             .as_ref()
             .map(|local| {
-                let mut rows = secret_rows(&local.secrets, &local.hub_uses);
+                let space = local.space_name.as_deref();
+                let mut rows = secret_rows(&local.secrets, &local.hub_uses, space);
                 rows.extend(lent_rows(&local.lent));
                 rows.extend(local_rows(local));
                 rows
@@ -1077,6 +1078,7 @@ mod tests {
         Box::new(LocalEnvironment {
             file: GlobalShellEnvFile::load(path).unwrap(),
             space: GENERAL,
+            space_name: None,
             variables: variables
                 .iter()
                 .map(|(name, value, source)| {

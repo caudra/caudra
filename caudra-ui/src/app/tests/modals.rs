@@ -2556,6 +2556,8 @@ fn secrets_command_remembers_in_the_space_the_session_moved_to() {
     fixture.move_secret();
 
     assert_eq!(fixture.remembered(), [None, Some(VALUE.to_owned())]);
+    let screen = rendered(&mut fixture.app);
+    assert!(screen.contains("all sessions in Client"), "{screen}");
 }
 
 #[test]

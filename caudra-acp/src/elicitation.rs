@@ -17,7 +17,9 @@ use caudra_agent::ElicitAction;
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest, ElicitResponse};
 use caudra_agent::mcp::elicitation::ElicitForm;
 use caudra_agent::secrets::{SecretScope, SecretValue};
-use caudra_agent::tools::native::secret::{SecretReply, SecretRequest, kept_note, replaces_note};
+use caudra_agent::tools::native::secret::{
+    SecretReply, SecretRequest, kept_note, remember_label, replaces_note,
+};
 use caudra_agent::types::{
     Answerer, QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY, QUESTION_DISMISSED_REPLY,
     QuestionReply,
@@ -45,7 +47,6 @@ const KEEP_TITLE: &str = "Keep it for";
 const KEEP_SESSION: &str = "session";
 const KEEP_SESSION_TITLE: &str = "This session";
 const KEEP_ALL_SESSIONS: &str = "all_sessions";
-const KEEP_ALL_SESSIONS_TITLE: &str = "Remember for all sessions";
 const PARAGRAPH: &str = "\n\n";
 
 pub(crate) enum ReplyFormat {
@@ -459,12 +460,14 @@ pub fn format_response(input: &Value, raw_result: &str) -> String {
 }
 
 /// The `request_secret` card as a form: a masked field for the value and a
-/// choice of how long to keep it. The value never comes back in a summary.
+/// choice of how long to keep it, for the sessions of `space` where one is
+/// named. The value never comes back in a summary.
 pub fn secret_request(
     session_id: &str,
     tool_call_id: Option<String>,
     request: &SecretRequest,
     replaces: bool,
+    space: Option<&str>,
 ) -> CreateElicitationRequest {
     let masked = Meta::from_iter([(MASKED_META.to_owned(), Value::Bool(true))]);
     let secret = StringPropertySchema::new()
@@ -476,7 +479,7 @@ pub fn secret_request(
         .title(KEEP_TITLE)
         .one_of(vec![
             EnumOption::new(KEEP_SESSION, KEEP_SESSION_TITLE),
-            EnumOption::new(KEEP_ALL_SESSIONS, KEEP_ALL_SESSIONS_TITLE),
+            EnumOption::new(KEEP_ALL_SESSIONS, remember_label(space)),
         ])
         .default_value(KEEP_SESSION.to_owned());
     let mut schema = ElicitationSchema::new();
@@ -885,10 +888,11 @@ mod tests {
         .unwrap()
     }
 
-    #[test_case(false ; "a_new_secret")]
-    #[test_case(true ; "a_replacement")]
-    fn a_secret_is_asked_for_in_one_masked_required_field(replaces: bool) {
-        let request = secret_request(SESSION, Some(TOOL_CALL.into()), &secret_ask(), replaces);
+    #[test_case(false, None ; "a_new_secret")]
+    #[test_case(true, Some("Client") ; "a_replacement_in_one_of_several_spaces")]
+    fn a_secret_is_asked_for_in_one_masked_required_field(replaces: bool, space: Option<&str>) {
+        let call = Some(TOOL_CALL.into());
+        let request = secret_request(SESSION, call, &secret_ask(), replaces, space);
 
         let json = serde_json::to_value(&request).unwrap();
         let schema = &json["requestedSchema"];
@@ -898,7 +902,9 @@ mod tests {
             schema["properties"][SECRET_FIELD]["_meta"][MASKED_META],
             true
         );
-        assert_eq!(schema["properties"][KEEP_FIELD]["default"], KEEP_SESSION);
+        let keep = &schema["properties"][KEEP_FIELD];
+        assert_eq!(keep["default"], KEEP_SESSION);
+        assert_eq!(keep["oneOf"][1]["title"], remember_label(space));
         let message = json["message"].as_str().unwrap();
         assert!(message.starts_with(SECRET_REASON), "{message}");
         assert!(message.contains(&kept_note(SECRET_NAME)), "{message}");

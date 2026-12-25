@@ -803,6 +803,7 @@ fn pane_status_secret_form_waits_for_a_secret() {
                 name: QUESTION_HEADER.into(),
                 placeholder: None,
                 replaces: false,
+                space: None,
             },
             ..Default::default()
         }],

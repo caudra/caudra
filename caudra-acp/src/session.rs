@@ -3023,6 +3023,7 @@ mod tests {
                         name: SECRET_NAME.into(),
                         placeholder: None,
                         replaces: false,
+                        space: None,
                     },
                     ..AskedQuestion::default()
                 },

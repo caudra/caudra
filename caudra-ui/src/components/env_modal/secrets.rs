@@ -22,18 +22,27 @@ const HOURS_PER_DAY: u64 = 24;
 /// Under two days, hours say more than a rounded-down day.
 const MIN_DAYS_SHOWN: u64 = 2;
 
-/// `hub_uses` marks a remembered secret the hub serving from here only lends.
+/// `hub_uses` marks a remembered secret the hub serving from here only lends. `space` is the one
+/// whose sessions share the remembered ones, where there is more than one.
 pub(super) fn secret_rows(
     secrets: &[SecretListing],
     hub_uses: &BTreeMap<String, HubUse>,
+    space: Option<&str>,
 ) -> Vec<EnvRow> {
+    let within = space
+        .map(|space| format!(" in {space}"))
+        .unwrap_or_default();
     secrets
         .iter()
-        .map(|listing| secret_row(listing, hub_uses))
+        .map(|listing| secret_row(listing, hub_uses, &within))
         .collect()
 }
 
-fn secret_row(listing: &SecretListing, hub_uses: &BTreeMap<String, HubUse>) -> EnvRow {
+fn secret_row(
+    listing: &SecretListing,
+    hub_uses: &BTreeMap<String, HubUse>,
+    within: &str,
+) -> EnvRow {
     let name = &listing.name;
     let row = EnvRow::entry(SECRETS_SECTION, name, MASK.to_owned())
         .action(RowAction::Secret(listing.scope));
@@ -41,13 +50,13 @@ fn secret_row(listing: &SecretListing, hub_uses: &BTreeMap<String, HubUse>) -> E
         SecretScope::Remembered => match hub_uses.get(name) {
             Some(hub_use) => row
                 .badge(LEND_ONLY_BADGE)
-                .state(ALL_SESSIONS_STATE)
+                .state(format!("{ALL_SESSIONS_STATE}{within}"))
                 .note(format!("{} {REMEMBERED_KEYS}", lend_only_note(name, hub_use))),
             None => row
                 .badge(REMEMBERED_BADGE)
-                .state(ALL_SESSIONS_STATE)
+                .state(format!("{ALL_SESSIONS_STATE}{within}"))
                 .note(format!(
-                    "Every session's shell commands receive it as ${name}. {REMEMBERED_KEYS}"
+                    "Shell commands of every session{within} receive it as ${name}. {REMEMBERED_KEYS}"
                 )),
         },
         SecretScope::Session if listing.expired() => row
@@ -58,7 +67,7 @@ fn secret_row(listing: &SecretListing, hub_uses: &BTreeMap<String, HubUse>) -> E
             .badge(SESSION_BADGE)
             .state(listing.expires_at.map(expires_in).unwrap_or_default())
             .note(format!(
-                "This session's shell commands receive it as ${name}. e replaces it, r adds 24 hours, m keeps it for all sessions, d deletes it."
+                "This session's shell commands receive it as ${name}. e replaces it, r adds 24 hours, m keeps it for all sessions{within}, d deletes it."
             )),
     }
 }
