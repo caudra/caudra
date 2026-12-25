@@ -785,6 +785,21 @@ mod tests {
         );
     }
 
+    #[test_case(DecidedBy::Operator ; "the_user_bound")]
+    #[test_case(DecidedBy::Auto ; "the_move_confirms")]
+    fn a_project_moves_with_the_sessions_of_the_folders_inside_one(by: DecidedBy) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(PLAIN);
+        let session = fixture.session_in(&fixture.folder(&format!("{PLAIN}/{SOURCE}")));
+        let project = fixture.create_project();
+        bind(&fixture.state, &folder, project, by).unwrap();
+        let space = space(&fixture.state, NAME);
+
+        operator::move_to_space(&fixture.state, project, space, ACTOR).unwrap();
+
+        assert_eq!(fixture.space_of(session), Some(space));
+    }
+
     #[test_case(Fixture::folder ; "a_folder")]
     #[test_case(|fixture, name| fixture.worktree_of(&fixture.repository(FIRST), name) ; "a_linked_checkout")]
     fn a_move_confirms_no_folder_that_holds_one_of_another_space(

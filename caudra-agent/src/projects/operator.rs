@@ -4,7 +4,7 @@
 //! the hub knows of a node's folder.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use caudra_files::scm::fingerprint::Fingerprint;
 use caudra_storage::StateDir;
@@ -21,13 +21,13 @@ use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind};
 use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{
-    BoundFolder, BoundFolders, ProjectsError, binding_location, bound, open, project_kind, refused,
+    BoundFolder, BoundFolders, Folder, ProjectsError, bound, open, project_kind, refused,
     sweep_registry,
 };
 
-/// Sessions under the space of each and the local id of the folder it worked
-/// in, which for a worktree is that of its repository.
-pub(crate) type SessionsByFolder = HashMap<(String, SpaceId), Vec<SessionId>>;
+/// Sessions under the space of each and the folder it worked in, by its local
+/// id and its place, which for a worktree are those of its repository.
+pub(crate) type SessionsByFolder = BTreeMap<(String, PathBuf, SpaceId), Vec<SessionId>>;
 
 pub struct ProjectOverview {
     pub record: ProjectRecord,
@@ -217,7 +217,7 @@ pub fn install_tree(state: &StateDir, hub: &str, sent: &HubTree) -> Result<(), P
     let sessions = if moves {
         sessions_by_folder(&database)?
     } else {
-        HashMap::new()
+        SessionsByFolder::new()
     };
     spaces.atomically(|spaces| {
         for (project, space) in spaces.install(hub, sent)? {
@@ -249,25 +249,27 @@ pub(crate) fn bring_along(
         })
         .flat_map(BoundFolder::places)
         .collect();
-    let mut along = Vec::new();
     for folder in registry.bindings()? {
-        if folder.decision.project != Some(project) {
+        if folder.decision.project != Some(project) || folder.decision.state != BindingState::Bound
+        {
             continue;
         }
         let holds_others = elsewhere
             .iter()
             .any(|place| place.starts_with(&folder.root));
-        if folder.decision.state == BindingState::Bound && !holds_others {
+        if !holds_others {
             let confirmed = bound(project, DecidedBy::Operator);
             registry.set_state(&folder.local_id, &confirmed, now_millis())?;
         }
-        along.extend(
-            sessions
-                .get(&(folder.local_id, former))
-                .into_iter()
-                .flatten(),
-        );
     }
+    let folders = BoundFolders::read(&registry)?;
+    let along: Vec<_> = sessions
+        .iter()
+        .filter(|((local_id, place, held_by), _)| {
+            *held_by == former && folders.keeper(local_id, Some(place)) == Some(project)
+        })
+        .flat_map(|(_, sessions)| sessions.iter().copied())
+        .collect();
     Ok(database.spaces().move_sessions(&along, space, actor)?)
 }
 
@@ -284,7 +286,7 @@ pub(crate) fn by_folder(
     wanted: impl Fn(SessionId) -> bool,
 ) -> Result<SessionsByFolder, ProjectRegistryError> {
     let places = database.recorded_places()?;
-    let mut folders = HashMap::<String, String>::new();
+    let mut folders = HashMap::<String, (String, PathBuf)>::new();
     let mut sessions = SessionsByFolder::new();
     for session in database.local_session_locations()? {
         if !wanted(session.id) {
@@ -293,16 +295,17 @@ pub(crate) fn by_folder(
         let Some(space) = database.spaces().session_space(session.id)? else {
             continue;
         };
-        let folder = folders.entry(session.cwd).or_insert_with_key(|cwd| {
+        let (local_id, place) = folders.entry(session.cwd).or_insert_with_key(|cwd| {
             let folder = Path::new(cwd);
             let folder = match places.get(cwd) {
                 Some(place) if !folder.is_dir() => Path::new(&place.project),
                 _ => folder,
             };
-            binding_location(folder).0
+            let folder = Folder::of(folder);
+            (folder.local_id, folder.state_root)
         });
         sessions
-            .entry((folder.clone(), space))
+            .entry((local_id.clone(), place.clone(), space))
             .or_default()
             .push(session.id);
     }
