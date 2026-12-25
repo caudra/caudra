@@ -76,8 +76,7 @@ export function invoker(): HTMLElement | null {
 function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate: Candidate; id: string; selected: boolean; onPick: () => void; onHover: () => void }) {
   const { space, place, machine } = useApp(useShallow((state) => candidatePlace(state, candidate)))
   const waiting = useWaiting(candidate.id)
-  const { reasons } = candidate
-  const rest = [...(space === null ? reasons : []), place, machine, waiting].filter((part) => part !== null).join(PLACE_SEPARATOR)
+  const rest = [...candidate.reasons, place, machine, waiting].filter((part) => part !== null).join(PLACE_SEPARATOR)
   return (
     <button
       type="button"
@@ -91,7 +90,7 @@ function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate:
       onClick={onPick}
     >
       <span className="w-full truncate">{candidate.title}</span>
-      <SpaceLine className="w-full text-xs text-muted-foreground" space={space && [...reasons, space].join(PLACE_SEPARATOR)} rest={rest} />
+      <SpaceLine className="w-full text-xs text-muted-foreground" space={space} rest={rest} />
     </button>
   )
 }
@@ -184,7 +183,7 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
           onClick={startHere}
         >
           <PlusIcon aria-hidden />
-          {space && sendTo.place ? <SpaceLine space={newSessionLabel(space)} rest={sendTo.place.name} /> : <span className="truncate">{newSessionLabel(space ?? sendTo.place?.name)}</span>}
+          <span className={space ? "wrap-anywhere" : "truncate"}>{newSessionLabel([space, sendTo.place?.name].filter(Boolean).join(PLACE_SEPARATOR))}</span>
         </button>
         {sendTo.place === null && (
           <select

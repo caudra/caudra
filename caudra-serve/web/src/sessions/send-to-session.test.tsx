@@ -8,13 +8,14 @@ import { worktreeFileMention } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { PLACE_SEPARATOR, type Project, type ProjectSession } from "@/projects/api"
 import type { SessionMatch } from "@/sessions/api"
-import { GROUP_LABELS, NEW_SESSION, SEARCH_SESSIONS, SEARCHING, type Build } from "@/sessions/send-to"
+import { GROUP_LABELS, NEW_SESSION, OPEN_NOW, SAME_WORKTREE, SEARCH_SESSIONS, SEARCHING, type Build } from "@/sessions/send-to"
 import type { LinkedNode } from "@/nodes/api"
 import { nodeIdSchema } from "@/lib/node"
 import { sourceKey, type Source } from "@/sessions/source"
 import { CANARY, CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { appRouter } from "#web/router"
+import { cutAfter } from "#web/test/spaces"
 import { toastsFromNow } from "#web/test/toasts"
 import { SEARCH_DELAY_MS } from "@/sessions/use-candidates"
 import { ADD_TO_SESSION, CHOOSE_PROJECT, CHOOSE_SESSION, NEW_SESSION_PROJECT, SendToSession } from "./send-to-session"
@@ -250,12 +251,20 @@ test("without a project there is none to choose for a new session", async () => 
   expect([starter().disabled, projectNames()]).toEqual([true, []])
 })
 
-test("a source with a project cuts the space of its new session apart from the project", async () => {
+test("the button of a source with a project says the space and the project of its new session in full", async () => {
   await mount(FILE, fileBuild, IN_SPACES)
   await openPicker()
 
   expect(starter().textContent).toBe(`${NEW_SESSION} in Client${PLACE_SEPARATOR}${APP.name}`)
-  expect([...starter().querySelectorAll(".truncate")].map(({ textContent }) => textContent)).toEqual([`${NEW_SESSION} in Client`, APP.name])
+  expect(starter().querySelectorAll(".truncate")).toHaveLength(0)
+})
+
+test("a row names its space first, so why it suits the source never cuts the name off", async () => {
+  const sessions = APP.sessions.map((session) => ({ ...session, space: CLIENT }))
+  await mount(FILE, fileBuild, { ...IN_SPACES, projectTree: [{ ...APP, spaces: [CLIENT], sessions }] })
+  await openPicker()
+
+  expect(cutAfter("Client")).toEqual([[OPEN_NOW, SAME_WORKTREE, APP.name], [SAME_WORKTREE, APP.name]].map((parts) => parts.join(PLACE_SEPARATOR)))
 })
 
 const LAB = nodeIdSchema.parse("node_38phrs88j1p40fz73ewyzqpehv")
