@@ -363,6 +363,7 @@ fn create(
     definition: AgentDefinition,
 ) -> AgentView {
     let request = CreateAgent {
+        space: None,
         alias: alias.map(str::to_owned),
         node,
         definition,
@@ -1098,6 +1099,7 @@ fn a_retired_alias_is_a_tombstone_until_reclaimed_naming_its_last_agent() {
         AGENTS_PATH,
         Some(
             serde_json::to_value(CreateAgent {
+                space: None,
                 alias: Some(ALIAS.to_owned()),
                 node: None,
                 definition: machine.definition(),

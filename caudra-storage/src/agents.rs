@@ -16,10 +16,11 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{AgentId, SessionId};
+use crate::id::{AgentId, SessionId, SpaceId};
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize, to_i64,
 };
+use crate::spaces::{self, GENERAL, ItemKind, SpaceError, Spaces, scoped, split_scoped};
 use crate::topics::{MAX_PATTERNS, parse_pattern};
 use crate::{StateDir, StorageError};
 
@@ -115,6 +116,7 @@ const GROUPS_FIELD: &str = "agent_revisions.groups";
 const SESSION_FIELD: &str = "agent_conversations.session_id";
 const PERSISTENT_FIELD: &str = "persistent agent count";
 const EMPTY_ALIAS: &str = "alias is empty";
+const SCOPED_ALIAS: &str = "An alias cannot contain a slash.";
 const LONG_ALIAS: &str = "alias is too long";
 const RELATIVE_CWD: &str = "cwd must be an absolute path on the agent's node";
 const LONG_CWD: &str = "cwd is too long";
@@ -140,6 +142,8 @@ text_enum! {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error("agent {0} is not registered")]
@@ -442,13 +446,37 @@ impl AgentRegistry {
         definition: &AgentDefinition,
         now_ms: u64,
     ) -> Result<Revision, AgentError> {
+        self.create_in(GENERAL, agent, alias, definition, now_ms)
+    }
+
+    pub fn spaces(&self) -> Spaces<'_> {
+        self.database.spaces()
+    }
+
+    pub fn home(&self, id: &AgentId) -> Result<SpaceId, AgentError> {
+        Ok(spaces::home(
+            self.database.connection(),
+            ItemKind::Agent,
+            &id.to_string(),
+        )?)
+    }
+
+    pub fn create_in(
+        &mut self,
+        space: SpaceId,
+        agent: &NewAgent,
+        alias: Option<&str>,
+        definition: &AgentDefinition,
+        now_ms: u64,
+    ) -> Result<Revision, AgentError> {
         validate(definition)?;
         let transaction = self.immediate()?;
         register_on(&transaction, agent)?;
         if let Some(alias) = alias {
-            bind_on(&transaction, alias, &agent.id, now_ms)?;
+            validate_alias(alias)?;
+            bind_on(&transaction, &scoped(space, alias), &agent.id, now_ms)?;
         }
-        let revision = promote_on(&transaction, &agent.id, definition, now_ms)?;
+        let revision = promote_on(&transaction, &agent.id, space, definition, now_ms)?;
         transaction.commit()?;
         Ok(revision)
     }
@@ -463,7 +491,15 @@ impl AgentRegistry {
         validate(definition)?;
         let transaction = self.immediate()?;
         live_agent(&transaction, id)?;
-        let revision = promote_on(&transaction, id, definition, now_ms)?;
+        let alias: Option<String> = transaction
+            .query_row(
+                "SELECT alias FROM agent_aliases WHERE agent_id = ?1 AND retired_ms IS NULL",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let space = alias.as_deref().map_or(GENERAL, |key| split_scoped(key).0);
+        let revision = promote_on(&transaction, id, space, definition, now_ms)?;
         transaction.commit()?;
         Ok(revision)
     }
@@ -518,8 +554,10 @@ impl AgentRegistry {
         now_ms: u64,
     ) -> Result<AliasBinding, AgentError> {
         let transaction = self.immediate()?;
+        validate_alias(alias)?;
         live_agent(&transaction, agent)?;
-        let binding = bind_on(&transaction, alias, agent, now_ms)?;
+        let home = spaces::home(&transaction, ItemKind::Agent, &agent.to_string())?;
+        let binding = bind_on(&transaction, &scoped(home, alias), agent, now_ms)?;
         transaction.commit()?;
         Ok(binding)
     }
@@ -554,6 +592,10 @@ impl AgentRegistry {
         now_ms: u64,
     ) -> Result<AliasBinding, AgentError> {
         let transaction = self.immediate()?;
+        validate_alias(alias)?;
+        let home = spaces::home(&transaction, ItemKind::Agent, &new.to_string())?;
+        let alias = scoped(home, alias);
+        let alias = alias.as_str();
         let tombstone = match latest_binding(&transaction, alias)? {
             Some(binding) if binding.retired_ms.is_none() => {
                 return Err(AgentError::AliasLive(alias.to_owned()));
@@ -712,7 +754,7 @@ pub(crate) fn bind_on(
     agent: &AgentId,
     now_ms: u64,
 ) -> Result<AliasBinding, AgentError> {
-    validate_alias(alias)?;
+    validate_alias(split_scoped(alias).1)?;
     match latest_binding(connection, alias)? {
         Some(binding) if binding.retired_ms.is_none() => {
             return Err(AgentError::AliasTaken(alias.to_owned()));
@@ -762,6 +804,9 @@ pub(crate) fn agent_id(row: &Row<'_>, column: usize) -> Result<AgentId, SessionE
 }
 
 fn validate_alias(alias: &str) -> Result<(), AgentError> {
+    if alias.contains('/') {
+        return Err(AgentError::InvalidAlias(SCOPED_ALIAS));
+    }
     if alias.is_empty() {
         return Err(AgentError::InvalidAlias(EMPTY_ALIAS));
     }
@@ -822,6 +867,7 @@ fn live_agent(connection: &Connection, id: &AgentId) -> Result<Agent, AgentError
 fn promote_on(
     connection: &Connection,
     id: &AgentId,
+    space: SpaceId,
     definition: &AgentDefinition,
     now_ms: u64,
 ) -> Result<Revision, AgentError> {
@@ -842,6 +888,7 @@ fn promote_on(
         "UPDATE agents SET persistent = 1 WHERE agent_id = ?1",
         [id.to_string()],
     )?;
+    spaces::place(connection, ItemKind::Agent, &id.to_string(), space, "agent")?;
     insert_revision(connection, id, 1, definition, now_ms)
 }
 
@@ -1049,6 +1096,7 @@ mod tests {
     use std::thread;
 
     use rusqlite::params;
+    use serde_json::Value;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -1059,7 +1107,9 @@ mod tests {
         NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
     };
     use crate::StateDir;
-    use crate::id::{AgentId, SessionId};
+    use crate::id::{AgentId, SessionId, SpaceId};
+    use crate::sessions::Session;
+    use crate::spaces::{GENERAL, ItemKind, NewSpace, SpaceError, scoped};
 
     const ALIAS: &str = "ci-watcher";
     const OTHER_ALIAS: &str = "release-watcher";
@@ -1103,6 +1153,158 @@ mod tests {
         let state = StateDir::from_path(temp.path().to_owned());
         let registry = AgentRegistry::open(&state).unwrap();
         (temp, state, registry)
+    }
+
+    fn private_space(registry: &AgentRegistry) -> SpaceId {
+        registry
+            .spaces()
+            .create(
+                NewSpace {
+                    name: ALIAS.into(),
+                    parent: GENERAL,
+                    limits: Default::default(),
+                    default_mode: None,
+                },
+                HUB,
+            )
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn move_preserves_pins_and_rolls_back_clashes() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let mut session = Session::<Value, Value, Value>::new("test/model", CWD);
+        session.set_space(Some(GENERAL));
+        registry.database.save(&session, None).unwrap();
+        let agent = new_agent();
+        registry
+            .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        let binding = registry
+            .bind_conversation(&agent.id, &session.id, None, NOW)
+            .unwrap();
+        let pin = new_agent();
+        registry.register(&pin).unwrap();
+        registry.bind_alias(OTHER_ALIAS, &pin.id, NOW).unwrap();
+        registry
+            .database
+            .connection()
+            .execute(
+                "UPDATE agents SET holder_session = ?2 WHERE agent_id = ?1",
+                params![pin.id.to_string(), session.id.to_string()],
+            )
+            .unwrap();
+        registry
+            .database
+            .spaces()
+            .move_sessions(&[session.id], space, HUB)
+            .unwrap();
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        assert_eq!(registry.conversation(&agent.id).unwrap(), Some(binding));
+        assert_eq!(
+            registry.alias_of(&pin.id).unwrap().unwrap().alias,
+            scoped(space, OTHER_ALIAS)
+        );
+        let other = new_agent();
+        registry
+            .create(&other, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        assert!(matches!(
+            registry
+                .database
+                .spaces()
+                .move_sessions(&[session.id], GENERAL, HUB),
+            Err(SpaceError::AliasConflict { .. })
+        ));
+        assert_eq!(
+            registry
+                .database
+                .spaces()
+                .session_space(session.id)
+                .unwrap(),
+            Some(space)
+        );
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        assert_eq!(
+            registry.alias_of(&agent.id).unwrap().unwrap().alias,
+            scoped(space, ALIAS)
+        );
+    }
+
+    #[test]
+    fn a_generated_alias_steps_aside_without_losing_its_pin() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let existing = NewAgent {
+            generated: true,
+            ..new_agent()
+        };
+        registry.register(&existing).unwrap();
+        let binding = registry.bind_alias(ALIAS, &existing.id, NOW).unwrap();
+        let incoming = new_agent();
+        registry
+            .create_in(private, &incoming, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry
+            .spaces()
+            .set_home(ItemKind::Agent, &incoming.id.to_string(), GENERAL, HUB)
+            .unwrap();
+        let moved = registry.alias_of(&existing.id).unwrap().unwrap();
+        assert_eq!(moved.alias, format!("{ALIAS}-2"));
+        assert_eq!(moved.generation, binding.generation);
+        assert_eq!(
+            registry.alias_of(&incoming.id).unwrap().unwrap().alias,
+            ALIAS
+        );
+    }
+
+    #[test]
+    fn agent_home_before_first_wake() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let agent = new_agent();
+        registry
+            .create_in(space, &agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        let tree = registry.database.spaces().tree().unwrap();
+        assert_eq!(
+            tree.access(GENERAL, ItemKind::Agent, &agent.id.to_string()),
+            None
+        );
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        assert!(registry.conversation(&agent.id).unwrap().is_none());
+        assert!(matches!(
+            registry.resolve(ALIAS, None).unwrap(),
+            Resolution::Unknown
+        ));
+        let key = scoped(space, ALIAS);
+        assert!(matches!(
+            registry.resolve(&key, None).unwrap(),
+            Resolution::Agent { .. }
+        ));
+        let other = new_agent();
+        assert!(
+            registry
+                .create(&other, Some(&key), &definition(), NOW)
+                .is_err()
+        );
+        registry
+            .create(&other, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry.retire_alias(&key, NOW).unwrap();
+        let new = new_agent();
+        registry
+            .create_in(space, &new, None, &definition(), NOW)
+            .unwrap();
+        registry
+            .reclaim_alias(ALIAS, &agent.id, &new.id, NOW)
+            .unwrap();
+        assert_eq!(
+            registry.resolve(&key, None).unwrap(),
+            Resolution::RequiresAgentId
+        );
     }
 
     fn new_agent() -> NewAgent {

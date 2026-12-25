@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use caudra_providers::PeerAudience;
 use caudra_storage::agents::Resolution;
 use caudra_storage::chains::{ChainStamp, LINK_RETENTION_MS, LinkRecipient};
-use caudra_storage::id::{AgentId, CommissionId};
+use caudra_storage::id::{AgentId, CommissionId, SpaceId};
 use caudra_storage::messages::{
     Approval, Commission, CommissionError, CommissionNote, CommissionPage, CommissionQuery,
     CommissionState, DEADLINE_EXCEEDED, DeliveryRecord, KeptRequest, ListedCommission,
@@ -18,6 +18,7 @@ use caudra_storage::messages::{
     request_digest,
 };
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::{Access, ItemKind, scoped, split_scoped};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,7 +48,6 @@ use crate::permissions::hex_encode;
 
 pub const NO_AGENT: &str =
     "Only a session holding a messaging name the hub granted takes part in commissions";
-pub const NOT_INVOLVED: &str = "Only a commission's requester or assignee may read it";
 pub const REQUESTER_ONLY: &str = "Only a commission's requester may cancel it";
 pub const SELF_COMMISSION: &str = "An agent cannot commission itself";
 pub const CANCELLED_BY_REQUESTER: &str = "Its requester cancelled it";
@@ -176,6 +176,7 @@ struct Guided {
 
 /// The agent a session acts as: the one its granted alias is pinned to.
 struct Acting {
+    space: SpaceId,
     agent: AgentId,
     /// `@alias#agt_...`, which reaches the agent wherever it runs.
     address: String,
@@ -189,17 +190,18 @@ impl<S> RouterState<S> {
         S: MailStore,
     {
         let handle = self
-            .owners
-            .iter()
-            .find(|(_, owner)| owner.endpoint == endpoint && owner.session == route.session)
-            .map(|(alias, _)| alias.clone())
+            .peer(&route.target())
+            .and_then(|peer| self.held_alias(endpoint, peer))
             .ok_or_else(|| refused(NO_AGENT))?;
         let pin = self
             .store
             .pin(&handle)
             .map_err(LedgerFailure::failed)?
             .ok_or_else(|| refused(NO_AGENT))?;
+        let (space, name) = split_scoped(&handle);
+        let handle = name.to_owned();
         Ok(Acting {
+            space,
             address: agent_address(&handle, &pin.agent),
             agent: pin.agent,
             session: route.session.to_string(),
@@ -215,17 +217,10 @@ impl<S> RouterState<S> {
     where
         S: MailStore,
     {
-        let named = self
-            .owners
-            .values()
-            .any(|owner| owner.endpoint == endpoint && owner.session == route.session);
-        let listed = self.endpoints.get(&endpoint).and_then(|linked| {
-            linked
-                .roster
-                .iter()
-                .find(|peer| peer.session_id == route.session && peer.agent.is_none())
-        });
-        let Some(requester) = listed.filter(|_| !named) else {
+        let Some(requester) = self
+            .peer(&route.target())
+            .filter(|peer| peer.agent.is_none() && self.held_alias(endpoint, peer).is_none())
+        else {
             return;
         };
         let worktree = requester
@@ -233,9 +228,16 @@ impl<S> RouterState<S> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let space = requester.space();
         let candidates = derived_handles(Some(&requester.name), &worktree, route.session);
         for (alias, _) in candidates {
-            match self.claim(endpoint, (route.session, &alias), true, now, hub) {
+            match self.claim(
+                endpoint,
+                (route.session, &scoped(space, &alias)),
+                true,
+                now,
+                hub,
+            ) {
                 Ok(()) => return,
                 Err(reason) if reason == TOO_MANY_CLAIMS => return,
                 Err(_) => {}
@@ -245,7 +247,11 @@ impl<S> RouterState<S> {
 
     /// The agent `target`, `@alias` or `@alias#agt_...`, names, with the
     /// address that reaches it and whether its owner approves each request.
-    fn assignee(&mut self, target: &str) -> Result<(AgentId, String, bool), LedgerFailure>
+    fn assignee(
+        &mut self,
+        space: SpaceId,
+        target: &str,
+    ) -> Result<(AgentId, String, bool), LedgerFailure>
     where
         S: MailStore,
     {
@@ -264,9 +270,21 @@ impl<S> RouterState<S> {
             None => (alias, None),
         };
         let alias = parse_handle(alias).map_err(|reason| refused(&reason))?;
+        let key = self
+            .alias_for(Some(space), &alias, agent)
+            .map_err(refused)?;
+        if split_scoped(&key).0 != space
+            && !agent.is_some_and(|id| {
+                self.tree().is_ok_and(|tree| {
+                    tree.access(space, ItemKind::Agent, &id.to_string()) == Some(Access::Use)
+                })
+            })
+        {
+            return Err(refused(UNKNOWN_HANDLE));
+        }
         let agent = match self
             .store
-            .resolve(&alias, agent.as_ref())
+            .resolve(&key, agent.as_ref())
             .map_err(LedgerFailure::failed)?
         {
             Resolution::Agent { agent, .. } => agent.id,
@@ -431,13 +449,25 @@ fn load(log: &mut MessageLog, id: CommissionId) -> Result<Commission, Commission
         .ok_or(CommissionError::Unknown(id))
 }
 
+fn party(
+    log: &mut MessageLog,
+    id: CommissionId,
+    agent: AgentId,
+) -> Result<Commission, CommissionError> {
+    let commission = load(log, id)?;
+    if commission.requester != agent && commission.assignee != agent {
+        return Err(CommissionError::Unknown(id));
+    }
+    Ok(commission)
+}
+
 /// `id`, once `agent` is its assignee.
 fn assigned_to(
     log: &mut MessageLog,
     id: CommissionId,
     agent: AgentId,
 ) -> Result<Commission, CommissionError> {
-    let commission = load(log, id)?;
+    let commission = party(log, id, agent)?;
     if commission.assignee != agent {
         return Err(CommissionError::NotAssignee);
     }
@@ -604,6 +634,7 @@ fn commission_mail(
             hook: None,
             node: Some(node),
             ingress_token: None,
+            viewer: None,
             external_hold: false,
         },
         text,
@@ -690,6 +721,7 @@ impl<S: MailStore> MailConnection<S> {
         route: &str,
         op: CommissionOp,
     ) -> Result<Option<MailTask>, MailError> {
+        self.router.refresh_detached();
         let router = Arc::clone(&self.router.0);
         let outbound = {
             let state = lock(&router.state);
@@ -724,13 +756,16 @@ impl<S: MailStore> Router<S> {
         let (route, acting, unlisted) = {
             let mut state = lock(&self.state);
             let route = state.attested_route(endpoint, route)?;
+            if state.peer(&route.target()).is_none() {
+                return Err(refused(NOT_ATTESTED));
+            }
             if matches!(op, CommissionOp::Request { .. }) {
                 state.name_requester(endpoint, &route, now, &self.hub);
             }
             let acting = state.acting(endpoint, &route)?;
             let unlisted = !state
                 .owners
-                .get(&acting.handle)
+                .get(&scoped(acting.space, &acting.handle))
                 .is_some_and(|owner| owner.listed);
             (route, acting, unlisted)
         };
@@ -772,14 +807,11 @@ impl<S: MailStore> Router<S> {
             }
             CommissionOp::Show { commission: id } => {
                 let (shown, notes) = commissions(ledger, move |log| {
-                    let shown = load(log, id)?;
+                    let shown = party(log, id, agent)?;
                     let notes = log.commissions().notes(&id, MAX_SHOWN_NOTES)?;
                     Ok((shown, notes))
                 })
                 .await?;
-                if shown.requester != agent && shown.assignee != agent {
-                    return Err(refused(NOT_INVOLVED));
-                }
                 CommissionAnswer::Shown {
                     commission: Box::new(shown),
                     notes,
@@ -934,7 +966,7 @@ impl<S: MailStore> Router<S> {
                 reason,
             } => {
                 let (cancelled, holder) = commissions(ledger, move |log| {
-                    let current = load(log, id)?;
+                    let current = party(log, id, agent)?;
                     if current.requester != agent {
                         return Ok(Err(REQUESTER_ONLY));
                     }
@@ -1022,7 +1054,7 @@ impl<S: MailStore> Router<S> {
         }
         let (assignee, address, stamp, needs_approval) = {
             let mut state = lock(&self.state);
-            let (assignee, address, needs_approval) = state.assignee(target)?;
+            let (assignee, address, needs_approval) = state.assignee(requester.space, target)?;
             if assignee == requester.agent {
                 return Err(refused(SELF_COMMISSION));
             }
@@ -1407,7 +1439,12 @@ impl<S: MailStore> Router<S> {
     ) -> Result<Guided, OwnerRefusal> {
         let ledger = self.ledger()?;
         let now = (self.options.clock)();
-        let current = owned(ledger, move |log| load(log, id)).await?;
+        let author = guide.author;
+        let current = owned(ledger, move |log| match author {
+            Some(agent) => party(log, id, agent),
+            None => load(log, id),
+        })
+        .await?;
         if guide
             .author
             .is_some_and(|author| author != current.requester)
@@ -1433,7 +1470,7 @@ impl<S: MailStore> Router<S> {
             if let Some(stamp) = &current.chain {
                 state.chain_admits(&current.assignee, stamp, now)?;
             }
-            agent_address(&alias, &current.assignee)
+            agent_address(split_scoped(&alias).1, &current.assignee)
         };
         let from = match guide.author {
             Some(_) => GuidanceFrom::Requester,
@@ -1568,6 +1605,7 @@ impl<S: MailStore> Router<S> {
                         warn!(%error, commission = %commission.id, "commission assignee alias unread");
                         None
                     });
+                let assignee = assignee.map(|key| split_scoped(&key).1.to_owned());
                 let unread = self.take_back_guidance(&commission).await;
                 let delivery = outcome_delivery(&commission, (assignee, unread), &self.hub);
                 let receipt = self
@@ -2649,6 +2687,70 @@ mod tests {
             assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
             fixture.hub.0.release(approved, held_mail).await.unwrap();
             assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
+        });
+    }
+
+    #[test]
+    fn nonparty_commission_actions_are_unknown() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            let outsider = named(
+                &fixture.hosts[REQUESTING],
+                fixture.directories[REQUESTING].path(),
+                "peer_outsider",
+            )
+            .await;
+            let original = fixture.requester.commission(id).await.unwrap();
+            let queued = fixture.queued_rows();
+            assert!(outsider.commissions(1).await.unwrap().is_empty());
+            for commission in [id, CommissionId::generate()] {
+                let unknown = CommissionError::Unknown(commission).to_string();
+                for op in [
+                    CommissionOp::Show { commission },
+                    CommissionOp::Accept { commission },
+                    CommissionOp::Decline {
+                        commission,
+                        reason: REASON.into(),
+                    },
+                    CommissionOp::Claim { commission },
+                    CommissionOp::Renew {
+                        commission,
+                        token: KEY.into(),
+                    },
+                    CommissionOp::Progress {
+                        commission,
+                        token: KEY.into(),
+                        kind: ReportKind::Question,
+                        note: TEXT.into(),
+                    },
+                    CommissionOp::Complete {
+                        commission,
+                        token: KEY.into(),
+                        result: RESULT.into(),
+                        evidence: Vec::new(),
+                    },
+                    CommissionOp::Fail {
+                        commission,
+                        token: KEY.into(),
+                        reason: REASON.into(),
+                    },
+                    CommissionOp::Cancel {
+                        commission,
+                        reason: REASON.into(),
+                    },
+                    CommissionOp::Guide {
+                        commission,
+                        text: GUIDANCE.into(),
+                        interrupt: false,
+                    },
+                ] {
+                    let result = outsider.ledger().commission(op).await;
+                    assert_eq!(picked(result, |_| Some(())).unwrap_err(), unknown);
+                }
+            }
+            assert_eq!(fixture.requester.commission(id).await.unwrap(), original);
+            assert_eq!(fixture.queued_rows(), queued);
         });
     }
 

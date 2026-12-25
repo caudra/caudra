@@ -11,12 +11,12 @@ use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
-use caudra_storage::id::SpaceId;
+use caudra_storage::id::{AgentId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
     ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Space, SpaceItem,
-    SpaceSpend, SpaceTree, Spaces,
+    SpaceSpend, SpaceTree, Spaces, scoped,
 };
 use color_eyre::Result;
 use color_eyre::eyre::{Context, OptionExt, ensure};
@@ -145,6 +145,10 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
             if item.kind == ItemKind::Project {
                 let project = projects::lookup(state, &item.item)?.id;
                 operator::move_to_space(state, project, space, ACTOR)?;
+            } else if item.kind == ItemKind::Agent {
+                spaces.move_agent(item.item.parse::<AgentId>()?, space, ACTOR)?;
+            } else if item.kind == ItemKind::Topic {
+                spaces.move_named(item.kind, &item_id(state, &item)?, space, ACTOR)?;
             } else {
                 spaces.set_home(item.kind, &item.item, space, ACTOR)?;
             }
@@ -185,6 +189,17 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
 fn item_id(state: &StateDir, named: &SpaceItemArgs) -> Result<String> {
     Ok(match named.kind {
         ItemKind::Project => projects::lookup(state, &named.item)?.id.to_string(),
+        ItemKind::Agent => named.item.parse::<AgentId>()?.to_string(),
+        ItemKind::Topic => match named.item.rsplit_once(PATH_SEPARATOR) {
+            Some((owner, name)) => scoped(
+                SessionDatabase::open_state(state)?
+                    .spaces()
+                    .tree()?
+                    .find(owner)?,
+                name,
+            ),
+            None => named.item.clone(),
+        },
         _ => named.item.clone(),
     })
 }

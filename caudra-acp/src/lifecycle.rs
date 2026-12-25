@@ -1000,9 +1000,11 @@ impl Starter<'_> {
             Box::pin(self.reopen(session, restoring, cwd, Vec::new())).await?
         } else {
             let mut request = NewSessionRequest::new(cwd);
-            request.meta = model.map(|model| {
-                Meta::from_iter([(META_NAMESPACE.to_owned(), json!({ META_MODEL: model }))])
-            });
+            let mut meta = json!({ META_SPACE: open.space });
+            if let Some(model) = model {
+                meta[META_MODEL] = json!(model);
+            }
+            request.meta = Some(Meta::from_iter([(META_NAMESPACE.to_owned(), meta)]));
             self.new_session(session, request, profile).await?
         };
         started.response = ext_response(&open.opened(session, resumed))?;
@@ -1158,7 +1160,10 @@ impl Starter<'_> {
             other => other,
         };
         let held = handed.as_ref().and_then(HandedSession::space);
-        let space = reentered(&ctx.storage, session.id(), held, &cwd)?;
+        let space = match &ctx.agent {
+            Some(agent) => entered(&ctx.storage, session.id(), Some(agent.space), &cwd)?,
+            None => reentered(&ctx.storage, session.id(), held, &cwd)?,
+        };
         let policy = ctx.params.model_policy.within(&space);
         let model = stored_model(&policy, &restored.model, &ctx.default_model);
         require_credentials(ctx, &model).await?;

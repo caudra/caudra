@@ -300,6 +300,17 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
         .route_layer(middleware::from_fn(require_cli));
+    let messaging = Router::new()
+        .merge(mail_tokens::routes())
+        .merge(mail_stream::owner_routes())
+        .merge(agents::routes())
+        .merge(crate::messaging::routes())
+        .merge(inbox::routes())
+        .merge(commissions::routes())
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_mail_owner,
+        ));
     let api = Router::new()
         .route(INFO_PATH, get(info))
         .route(crate::setup::PATH, get(crate::setup::read))
@@ -324,12 +335,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(remote_media::ticket_routes())
         .merge(link::routes())
         .merge(connect::routes())
-        .merge(mail_tokens::routes())
-        .merge(mail_stream::owner_routes())
-        .merge(agents::routes())
-        .merge(crate::messaging::routes())
-        .merge(inbox::routes())
-        .merge(commissions::routes())
+        .merge(messaging)
         .merge(push::routes())
         .merge(device_sessions::routes())
         .merge(notification_policy::routes())
@@ -510,6 +516,17 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
             (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
         }
     }
+}
+
+async fn require_mail_owner(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if auth::caller(&state, &request).session.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
 }
 
 /// The process of its node `uri` selects, if it selects one.

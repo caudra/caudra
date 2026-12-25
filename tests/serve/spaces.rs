@@ -7,13 +7,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::pstack;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
+use caudra_storage::StateDir;
+use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent, WakeLimits};
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope};
+use caudra_storage::id::AgentId;
 use serde_json::{Deserializer, Value, json};
 
 use super::WAIT;
@@ -25,6 +29,7 @@ const NEIGHBORS: [&str; 3] = [OUTER, INNER, SIBLING];
 const WORD: &str = "lighthouse";
 /// Only what the owner holds spells this, so whoever reads it has reached the owner.
 const MARKER: &str = "ZEBRA-7431";
+const RELEASES: &str = "releases";
 const ANY_FILE: &str = "*";
 /// A file of each of [`EXTENSIONS`] is planted under this name.
 const PLAN: &str = "plan";
@@ -58,11 +63,12 @@ const RESULT: &str = "Result:";
 enum Reach {
     /// Nothing a space holds, for this reason.
     Nothing(&'static str),
+    Covered(&'static str),
     /// Not kept to one space yet.
     Open(&'static str),
 }
 
-use Reach::{Nothing, Open};
+use Reach::{Covered, Nothing, Open};
 
 const REACHES: &[(Reach, &[&str])] = &[
     (
@@ -156,26 +162,37 @@ const REACHES: &[(Reach, &[&str])] = &[
         ],
     ),
     (
-        Open("messaging"),
+        Covered("task_control::commission_tests::task_control_hides_foreign_commissions"),
+        &["task_control"],
+    ),
+    (
+        Covered("peers::hub::commission::tests::nonparty_commission_actions_are_unknown"),
         &[
-            "task_control",
             "messaging.accept_commission",
             "messaging.cancel_commission",
-            "messaging.commission",
             "messaging.commissions",
             "messaging.complete_commission",
-            "messaging.complete_work",
             "messaging.decline_commission",
             "messaging.fail_commission",
-            "messaging.fail_work",
             "messaging.guide_commission",
-            "messaging.publish",
-            "messaging.read",
             "messaging.report_commission",
-            "messaging.retry_work",
-            "messaging.send",
-            "messaging.sessions",
             "messaging.show_commission",
+        ],
+    ),
+    (
+        Covered("peers::hub::tests::shared_agent_reply_requires_live_share"),
+        &["messaging.send", "messaging.commission"],
+    ),
+    (
+        Covered("peers::hub::tests::thread_and_catchup_lose_access"),
+        &["messaging.publish"],
+    ),
+    (
+        Covered("peers::hub::tests::foreign_work_is_unknown"),
+        &[
+            "messaging.complete_work",
+            "messaging.fail_work",
+            "messaging.retry_work",
             "messaging.work",
         ],
     ),
@@ -285,6 +302,10 @@ type Probe = (&'static [&'static str], fn(&Planted) -> Value);
 
 /// The calls that show what a space holds, asked for what the owner planted.
 const SHOWING: &[Probe] = &[
+    (&["messaging.sessions", "messaging.read"], |_| json!([])),
+    (&["messaging.read"], |_| json!([{"topic": RELEASES}])),
+    (&["messaging.read"], |_| json!([{"topic": "**"}])),
+    (&["messaging.read"], |_| json!([{"broadcast": true}])),
     (&["history.read"], |planted| {
         json!([planted.reference.to_string()])
     }),
@@ -606,6 +627,61 @@ impl Hub {
         planted
     }
 
+    fn plant_mail(&self) {
+        let owner = self
+            .database()
+            .spaces()
+            .tree()
+            .unwrap()
+            .find(OWNER)
+            .unwrap();
+        let state = StateDir::from_path(self.home.state());
+        let agent = NewAgent {
+            id: AgentId::generate(),
+            node: OWNER.into(),
+            origin_hub: OWNER.into(),
+            generated: false,
+            created_ms: 0,
+        };
+        let definition = AgentDefinition {
+            cwd: self.folder(OWNER).join(MARKER).display().to_string(),
+            model: None,
+            profile: None,
+            mode: "build".into(),
+            inbound_policy: "ask".into(),
+            permission_ceiling: "default".into(),
+            enabled: true,
+            wake: WakeLimits {
+                max_concurrent: NonZeroU32::MIN,
+                per_hour: NonZeroU32::MIN,
+            },
+            budget: None,
+            subscriptions: Default::default(),
+        };
+        AgentRegistry::open(&state)
+            .unwrap()
+            .create_in(
+                owner,
+                &agent,
+                Some("peer_sleeper"),
+                &definition,
+                agent.created_ms,
+            )
+            .expect("a sleeping agent");
+        let (mut acp, session) = self.open(OWNER, MODEL);
+        let code = snippet(&[
+            ("messaging.publish", json!([MARKER, {"topic": RELEASES}])),
+            (
+                "messaging.publish",
+                json!([WORD, {"topic": MARKER.to_ascii_lowercase()}]),
+            ),
+            ("messaging.publish", json!([MARKER, {"broadcast": true}])),
+        ]);
+        self.model
+            .play([Step::call(CODE_TOOL_NAME, json!({CODE_FIELD: code}))]);
+        acp.prompt(&session, PROBE);
+    }
+
     fn reference(&self) -> HistoryRef {
         let database = self.database();
         database
@@ -635,7 +711,7 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
         .flat_map(|(calls, _)| calls.iter().map(ToString::to_string))
         .collect();
     for (reach, names) in REACHES {
-        let (Nothing(listed) | Open(listed)) = reach;
+        let (Nothing(listed) | Open(listed) | Covered(listed)) = reach;
         for name in *names {
             let new = told.insert((*name).to_owned());
             assert!(new, "{name} is listed twice, the second time as {listed}");
@@ -648,20 +724,21 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
 fn what_a_space_holds_is_shown_to_no_other() {
     let hub = Hub::start();
     let planted = hub.plant();
+    hub.plant_mail();
     let mut wrong = Vec::new();
     for (call, answer) in hub.probe(OWNER, MODEL, SHOWING, &planted).answers {
-        if !answer.contains(MARKER) {
+        if !answer.to_ascii_uppercase().contains(MARKER) {
             wrong.push(format!("{OWNER} misses {call} of its own: {answer}"));
         }
     }
     for viewer in NEIGHBORS.into_iter().chain([GENERAL]) {
         let told = hub.probe(viewer, MODEL, SHOWING, &planted);
         for (call, answer) in told.answers {
-            if answer.contains(MARKER) {
+            if answer.to_ascii_uppercase().contains(MARKER) {
                 wrong.push(format!("{call} shows it to {viewer}: {answer}"));
             }
         }
-        if told.requests[0].contains(MARKER) {
+        if told.requests[0].to_ascii_uppercase().contains(MARKER) {
             wrong.push(format!("{viewer} is told before it asks"));
         }
     }

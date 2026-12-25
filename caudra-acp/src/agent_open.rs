@@ -8,11 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::peers::{PeerAgent, parse_handle};
-use caudra_storage::id::{AgentId, SessionRef};
+use caudra_agent::spaces;
+use caudra_storage::id::{AgentId, SessionRef, SpaceId};
 use caudra_storage::mail_journal::{MailJournal, SessionBind};
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionError, StoredInboundPolicy, StoredMode,
 };
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +41,7 @@ pub(crate) const NOT_THIS_AGENT: &str = "This conversation runs as another agent
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentOpenRequest {
+    space: Option<SpaceId>,
     agent_id: String,
     conversation_id: String,
     generation: u64,
@@ -80,6 +83,7 @@ pub(crate) struct AgentOpened {
 /// A checked open: the agent, the generation fencing it, and its revision.
 #[derive(Debug, Clone)]
 pub(crate) struct AgentOpen {
+    pub(crate) space: SpaceId,
     pub(crate) agent: AgentId,
     pub(crate) generation: u64,
     pub(crate) alias: Option<String>,
@@ -125,6 +129,7 @@ pub(crate) fn parse(
     Ok((
         session,
         AgentOpen {
+            space: request.space.unwrap_or(GENERAL),
             agent,
             generation: request.generation,
             alias,
@@ -169,6 +174,13 @@ impl AgentOpen {
     /// Binding the same conversation under the same generation again changes
     /// nothing, so a retried open answers as the first did. Blocks on storage.
     pub(crate) fn bind(&self, storage: &StateDir, session: &SessionRef) -> Result<(), AcpError> {
+        spaces::enter(
+            storage,
+            Some(session.id()),
+            Some(self.space),
+            &self.revision.cwd,
+        )
+        .map_err(|error| invalid_params(&error))?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);

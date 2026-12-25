@@ -692,7 +692,7 @@ impl PermissionManager {
         self.space().map_or(Ok(()), |space| space.check(part, item))
     }
 
-    pub(super) fn space(&self) -> Option<SpaceContext> {
+    pub(crate) fn space(&self) -> Option<SpaceContext> {
         self.space
             .read()
             .unwrap_or_else(|error| error.into_inner())

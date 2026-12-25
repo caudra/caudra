@@ -20,7 +20,8 @@ use caudra_storage::mail_ingress::{
 };
 use caudra_storage::messages::check_request_key;
 use caudra_storage::private_file::PrivateFile;
-use caudra_storage::sessions::SessionError;
+use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::{GENERAL, ItemKind};
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, StatusCode};
@@ -163,6 +164,7 @@ impl MailIngress {
         let label = request.label.as_deref().unwrap_or(&token.label);
         parse_label(label).map_err(|_| MailError::bad(INVALID_REQUEST))?;
         let sender = ExternalSender {
+            viewer: Some(token.scopes.space.unwrap_or(GENERAL)),
             label: label.to_owned(),
             token: Some(token.id),
             node: self.node.clone(),
@@ -229,7 +231,20 @@ impl MailIngress {
         session: &str,
         text: &str,
     ) -> Result<String, String> {
+        let state = self.state.clone();
+        let name = app.to_owned();
+        let home = tokio::task::spawn_blocking(move || {
+            let database = SessionDatabase::open_state(&state).map_err(|e| e.to_string())?;
+            database
+                .spaces()
+                .tree()
+                .map(|tree| tree.home(ItemKind::App, &name))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let sender = ExternalSender {
+            viewer: Some(home),
             label: format!("{APP_LABEL_PREFIX}{app}"),
             token: None,
             node: self.node.clone(),

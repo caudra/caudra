@@ -57,9 +57,9 @@ use crate::mcp::output::McpOutput;
 use crate::peers::commission::INTERRUPT_DOWNGRADED;
 use crate::peers::mail::RegisteredAgent;
 use crate::peers::{
-    AssignedWork, OwnSession, PeerHistoryPage, PeerSummary, PublishReceipt, STATUS_HELD,
-    STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, SendReceipt,
-    TopicActivity, handle_address, literal,
+    AGENT_SEPARATOR, AssignedWork, OwnSession, PeerHistoryPage, PeerSummary, PublishReceipt,
+    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+    SendReceipt, TopicActivity, handle_address, literal,
 };
 use crate::permissions::PermissionRequest;
 use crate::session::{EnvelopeSender, SessionStateChange, WeakEnvelopeSender};
@@ -1569,6 +1569,9 @@ impl PeerOutput {
             } => sessions
                 .iter()
                 .map(|peer| {
+                    if peer.target.contains(AGENT_SEPARATOR) {
+                        return peer.target.escape_debug().to_string();
+                    }
                     let state = if peer.blocked {
                         "blocked"
                     } else if peer.busy {
@@ -1803,7 +1806,13 @@ impl PeerOutput {
                 own,
             } => {
                 let mut value = json!({
-                    "sessions": sessions.iter().map(addressed).collect::<Vec<_>>(),
+                    "sessions": sessions.iter().map(|peer| {
+                        if peer.target.contains(AGENT_SEPARATOR) {
+                            json!({"target":peer.target})
+                        } else {
+                            addressed(peer)
+                        }
+                    }).collect::<Vec<_>>(),
                 });
                 if !asleep.is_empty() {
                     value[PEER_ASLEEP_FIELD] =
@@ -1923,6 +1932,9 @@ fn own_view(own: &OwnSession) -> Value {
 /// An agent asleep as the model reads it: the target that reaches it and
 /// whether mail to it wakes it.
 fn asleep_view(agent: &RegisteredAgent) -> Value {
+    if agent.alias.contains(AGENT_SEPARATOR) {
+        return json!({"target": handle_address(&agent.alias)});
+    }
     json!({
         "target": handle_address(&agent.alias),
         "state": PEER_ASLEEP_STATE,
@@ -1935,6 +1947,9 @@ fn asleep_view(agent: &RegisteredAgent) -> Value {
 
 /// An agent asleep as a person reads it, with every field escaped.
 fn asleep_display(agent: &RegisteredAgent) -> String {
+    if agent.alias.contains(AGENT_SEPARATOR) {
+        return handle_address(&agent.alias).escape_debug().to_string();
+    }
     format!(
         "{} · {PEER_ASLEEP_STATE} · {}\nMachine: {}\nWorkspace: {}",
         handle_address(&agent.alias).escape_debug(),

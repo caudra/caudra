@@ -15,6 +15,7 @@ use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 use async_io::Timer;
+use caudra_providers::PeerAudience;
 use caudra_storage::agents::{
     Agent, AgentSubscriptions, AliasBinding, ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle,
     Resolution, Revision,
@@ -23,12 +24,15 @@ use caudra_storage::chains::{
     CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, LINK_RETENTION_MS, LinkRecipient, MailLink,
     Spend, SpendReport,
 };
-use caudra_storage::id::{AgentId, CommissionId, SessionId};
+use caudra_storage::id::{AgentId, CommissionId, SessionId, SpaceId};
 use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
     Settlement,
 };
 use caudra_storage::messages::process_run;
+use caudra_storage::spaces::{
+    ALL_SPACES, Access, GENERAL, ItemKind, SpaceTree, Spaces, scoped, split_scoped,
+};
 use event_listener::Event;
 use futures_lite::future;
 use sha2::{Digest, Sha256};
@@ -57,10 +61,11 @@ mod owner;
 mod requests;
 mod wake;
 use super::{
-    CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, MessageKey,
-    PeerHost, PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
-    STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
-    UNKNOWN_HANDLE, lock, parse_handle, token, valid_handle, valid_token, wall_ms,
+    AMBIGUOUS_HANDLE, CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET,
+    MAX_SESSIONS, MessageKey, PeerHost, PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED,
+    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+    STATUS_UNKNOWN, SendReceipt, UNKNOWN_HANDLE, lock, parse_handle, token, valid_handle,
+    valid_token, wall_ms,
 };
 pub use budget::{Budgets, usd_micros};
 pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, NO_AGENT, OwnerRefusal};
@@ -174,6 +179,9 @@ pub type RosterSource = Arc<dyn Fn() -> Option<Vec<PeerInfo>> + Send + Sync>;
 /// Alias pins and the durable `@alias` queue. The router serializes every
 /// call, so an implementation needs no locking of its own.
 pub trait MailStore: Send + 'static {
+    fn spaces(&self) -> Option<Spaces<'_>> {
+        None
+    }
     fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String>;
     fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String>;
     /// The alias `agent` holds now, unless it holds none.
@@ -888,6 +896,7 @@ struct Endpoint {
     node: SenderNode,
     host: Option<String>,
     roster: Vec<PeerInfo>,
+    space_revision: Option<u64>,
     /// Handles in the roster the hub granted to another session, as last told.
     conflicts: HashSet<String>,
     source: Option<RosterSource>,
@@ -1172,6 +1181,7 @@ impl<S: MailStore> MailRouter<S> {
                 node,
                 host: None,
                 roster: Vec::new(),
+                space_revision: None,
                 conflicts: HashSet::new(),
                 source,
                 control,
@@ -1201,7 +1211,10 @@ impl<S: MailStore> MailConnection<S> {
         let router = &self.router.0;
         match frame {
             MailFrame::Hello { host } => router.hello(self.endpoint, host).map(|()| None),
-            MailFrame::Roster { peers } => {
+            MailFrame::Roster { mut peers, spaces } => {
+                for peer in &mut peers {
+                    peer.space = spaces.get(&peer.session_id).copied();
+                }
                 let drains = {
                     let mut state = lock(&router.state);
                     let now = (router.options.clock)();
@@ -1213,15 +1226,20 @@ impl<S: MailStore> MailConnection<S> {
                 };
                 Ok(self.router.drains(drains))
             }
-            MailFrame::List { id } => {
+            MailFrame::List { id, viewer } => {
                 let tasks = self.router.refresh();
                 let (peers, asleep, host, outbound) = {
                     let mut state = lock(&router.state);
                     state.helloed(self.endpoint)?;
-                    let mut registered = state.registered(None);
-                    registered.retain(|registered| !registered.live());
+                    let viewer = match viewer {
+                        Some((session, reported)) => state.space_of(session, reported),
+                        None => Some(GENERAL),
+                    };
+                    let (peers, registered) = viewer
+                        .map(|space| state.directory(space))
+                        .unwrap_or_default();
                     (
-                        state.listed(),
+                        peers,
                         registered,
                         state.wakes.host().cloned(),
                         state.endpoints[&self.endpoint].outbound.clone(),
@@ -1342,6 +1360,7 @@ impl<S: MailStore> MailConnection<S> {
                 Ok(None)
             }
             MailFrame::Claim {
+                space,
                 id,
                 session,
                 handle,
@@ -1353,7 +1372,17 @@ impl<S: MailStore> MailConnection<S> {
                     Ok(handle) => {
                         let now = (router.options.clock)();
                         state
-                            .claim(self.endpoint, (session, &handle), false, now, &router.hub)
+                            .space_of(session, space.unwrap_or(GENERAL))
+                            .ok_or_else(|| NOT_ATTESTED.to_owned())
+                            .and_then(|space| {
+                                state.claim(
+                                    self.endpoint,
+                                    (session, &scoped(space, &handle)),
+                                    false,
+                                    now,
+                                    &router.hub,
+                                )
+                            })
                             .err()
                     }
                     Err(refusal) => Some(refusal),
@@ -1481,7 +1510,13 @@ impl<S: MailStore> Router<S> {
         let now = (router.options.clock)();
         let mut state = lock(&router.state);
         let mut drains = Vec::new();
-        for (id, peers) in rosters {
+        let remote: Vec<_> = state
+            .endpoints
+            .iter()
+            .filter(|(_, ep)| ep.source.is_none() && !ep.roster.is_empty())
+            .map(|(&id, ep)| (id, ep.roster.clone()))
+            .collect();
+        for (id, peers) in rosters.into_iter().chain(remote) {
             drains.extend(state.apply_roster(id, peers, now, &router.hub));
         }
         drop(state);
@@ -1691,6 +1726,193 @@ impl<S: MailStore> Router<S> {
                 }
             }
         })
+    }
+}
+
+impl PeerInfo {
+    fn space(&self) -> SpaceId {
+        self.space.unwrap_or(GENERAL)
+    }
+    fn alias_key(&self) -> Option<String> {
+        Some(scoped(self.space(), self.handle.as_deref()?))
+    }
+}
+
+impl<S: MailStore> RouterState<S> {
+    fn tree(&self) -> Result<SpaceTree, String> {
+        self.store.spaces().map_or_else(
+            || Ok(SpaceTree::default()),
+            |spaces| spaces.tree().map_err(|error| error.to_string()),
+        )
+    }
+
+    fn space_of(&self, session: SessionId, reported: SpaceId) -> Option<SpaceId> {
+        self.assigned(&self.tree().ok()?, session, reported)
+    }
+
+    fn assigned(&self, tree: &SpaceTree, session: SessionId, reported: SpaceId) -> Option<SpaceId> {
+        let space = match self.store.spaces() {
+            Some(spaces) => spaces.reported(session, reported).ok()??,
+            None => reported,
+        };
+        (space != ALL_SPACES && tree.get(space).is_some()).then_some(space)
+    }
+
+    fn alias_for(
+        &mut self,
+        viewer: Option<SpaceId>,
+        name: &str,
+        agent: Option<AgentId>,
+    ) -> Result<String, &'static str> {
+        if let Some(id) = agent {
+            let alias = self.store.alias(&id).map_err(|_| HUB_STORE)?;
+            if let Some(alias) = alias
+                && split_scoped(&alias).1 == name
+            {
+                return Ok(alias);
+            }
+        }
+        if let Some(space) = viewer {
+            return Ok(scoped(space, name));
+        }
+        if self.store.pin(name).map_err(|_| HUB_STORE)?.is_some() {
+            return Ok(name.into());
+        }
+        let mut found = None;
+        for space in self.tree().map_err(|_| HUB_STORE)?.spaces() {
+            if space.id == ALL_SPACES || space.id == GENERAL {
+                continue;
+            }
+            let key = scoped(space.id, name);
+            if self.store.pin(&key).map_err(|_| HUB_STORE)?.is_some()
+                && found.replace(key).is_some()
+            {
+                return Err(AMBIGUOUS_HANDLE);
+            }
+        }
+        Ok(found.unwrap_or_else(|| name.into()))
+    }
+
+    fn target_space(
+        &mut self,
+        viewer: Option<SpaceId>,
+        target: &str,
+    ) -> Result<(SpaceId, Option<AgentId>), &'static str> {
+        if let Some(address) = target.strip_prefix(HANDLE_PREFIX) {
+            let (alias, agent) = match address.split_once('#') {
+                Some((alias, id)) => (
+                    alias,
+                    Some(id.parse::<AgentId>().map_err(|_| INVALID_TARGET)?),
+                ),
+                None => (address, None),
+            };
+            let name = parse_handle(alias).map_err(|_| INVALID_HANDLE)?;
+            let key = self.alias_for(viewer, &name, agent)?;
+            let home = split_scoped(&key).0;
+            return match self
+                .store
+                .resolve(&key, agent.as_ref())
+                .map_err(|_| HUB_STORE)?
+            {
+                Resolution::Agent { agent, .. } => Ok((home, agent.persistent.then_some(agent.id))),
+                Resolution::Retired { .. } if viewer.is_none_or(|v| v == home) => {
+                    Err(ALIAS_RETIRED)
+                }
+                Resolution::RequiresAgentId => Err(ALIAS_AGENT_REQUIRED),
+                _ => Err(UNKNOWN_HANDLE),
+            };
+        }
+        Route::parse(target).map_err(|_| INVALID_TARGET)?;
+        let peer = self.peer(target).ok_or(STALE_TARGET)?;
+        Ok((peer.space(), peer.agent))
+    }
+
+    fn authorize(&mut self, target: &str, delivery: &Delivery) -> Result<SpaceId, &'static str> {
+        let viewer = delivery.sender.viewer;
+        let (home, recipient) = self.target_space(viewer, target)?;
+        let Some(space) = viewer else { return Ok(home) };
+        let hidden = if target.starts_with(HANDLE_PREFIX) {
+            UNKNOWN_HANDLE
+        } else {
+            STALE_TARGET
+        };
+        if delivery.commission.is_some() {
+            return Ok(home);
+        }
+        if let Some(topic) = delivery.audience.topic() {
+            let tree = self.tree().map_err(|_| HUB_STORE)?;
+            let key = tree.topic(space, topic);
+            return (matches!(
+                tree.access(space, ItemKind::Topic, &key),
+                Some(Access::Home | Access::Use)
+            ) && tree.access(home, ItemKind::Topic, &key).is_some())
+            .then_some(home)
+            .ok_or(hidden);
+        }
+        if home == space {
+            return Ok(home);
+        }
+        if !delivery.audience.is_direct() {
+            return Err(hidden);
+        }
+        let tree = self.tree().map_err(|_| HUB_STORE)?;
+        let can_use = |space, id: AgentId| {
+            tree.access(space, ItemKind::Agent, &id.to_string()) == Some(Access::Use)
+        };
+        if recipient.is_some_and(|agent| can_use(space, agent)) {
+            return Ok(home);
+        }
+        if delivery.reply_sender.as_deref() == Some(target)
+            && let Some(message) = delivery.reply_to.as_deref()
+            && let Some(agent) = self
+                .peer(&delivery.sender.route.target())
+                .and_then(|peer| peer.agent)
+            && can_use(home, agent)
+        {
+            for party in [
+                LinkRecipient::Agent(agent),
+                LinkRecipient::Session(delivery.sender.route.session.to_string()),
+            ] {
+                if self
+                    .store
+                    .linked(&party, target, message)
+                    .map_err(|_| HUB_STORE)?
+                    .is_some()
+                {
+                    return Ok(home);
+                }
+            }
+        }
+        Err(hidden)
+    }
+
+    fn redact_sender(&self, delivery: &mut Delivery, home: SpaceId) {
+        if delivery.sender.viewer.is_none_or(|space| space == home) {
+            return;
+        }
+        let sender = &mut delivery.sender;
+        sender.canonical_cwd = None;
+        sender.hook = None;
+        // A node must still be present for the receiver to recognize hub-attested mail.
+        if let Some(node) = &mut sender.node {
+            node.id.clear();
+            node.label.clear();
+        }
+        sender.handle = self.peer(&sender.route.target()).and_then(|peer| {
+            let agent = peer.agent?;
+            self.tree()
+                .ok()?
+                .access(home, ItemKind::Agent, &agent.to_string())?;
+            Some(format!("{}#{agent}", peer.handle.as_ref()?))
+        });
+        sender.name = sender.handle.clone().unwrap_or_default();
+    }
+
+    fn peer(&self, target: &str) -> Option<&PeerInfo> {
+        self.endpoints
+            .values()
+            .flat_map(|ep| &ep.roster)
+            .find(|peer| peer.target == target)
     }
 }
 
@@ -1980,7 +2202,7 @@ impl<S: MailStore> RouterState<S> {
             let session = endpoint
                 .roster
                 .iter()
-                .find(|peer| peer.handle.as_deref() == Some(alias))?
+                .find(|peer| peer.alias_key().as_deref() == Some(alias))?
                 .session_id;
             (endpoint.node.id == pin.node).then_some((id, session))
         })?;
@@ -2030,21 +2252,53 @@ impl<S: MailStore> RouterState<S> {
         let Some(host) = linked.host.clone() else {
             return Vec::new();
         };
-        peers.retain(|peer| rosterable(&host, peer));
+        let node = linked.node.id.clone();
+        let tree = self.tree().ok();
+        peers.retain_mut(|peer| {
+            let Some(tree) = tree.as_ref() else {
+                return false;
+            };
+            if !rosterable(&host, peer) {
+                return false;
+            }
+            let Some(space) = self.assigned(tree, peer.session_id, peer.space()) else {
+                return false;
+            };
+            peer.space = (space != GENERAL).then_some(space);
+            peer.agent.is_none_or(|agent| {
+                self.store.agent(&agent).is_ok_and(|record| {
+                    record.is_some_and(|record| record.persistent && record.node == node)
+                }) && tree.home(ItemKind::Agent, &agent.to_string()) == space
+                    && self.store.conversation(&agent).is_ok_and(|binding| {
+                        binding.is_some_and(|binding| binding.session == peer.session_id)
+                    })
+            })
+        });
         peers.truncate(MAX_SESSIONS);
-        if peers == linked.roster {
+        let linked = &self.endpoints[&endpoint];
+        let revision = tree.as_ref().map(SpaceTree::revision);
+        if revision != linked.space_revision {
+            // A move may have displaced a generated pin without changing the session's roster.
+            self.owners.retain(|alias, owner| {
+                owner.endpoint != endpoint
+                    || self.store.pin(alias).ok().flatten().is_some_and(|pin| {
+                        self.store.holder(&pin.agent).ok().flatten() == Some(owner.session)
+                    })
+            });
+        } else if peers == linked.roster {
             return Vec::new();
         }
         let known_conflicts = linked.conflicts.clone();
         let shows = |session: SessionId, alias: &str| {
-            peers
-                .iter()
-                .any(|peer| peer.session_id == session && peer.handle.as_deref() == Some(alias))
+            peers.iter().any(|peer| {
+                peer.session_id == session && peer.alias_key().as_deref() == Some(alias)
+            })
         };
-        let renamed = |session: SessionId| {
-            peers
-                .iter()
-                .any(|peer| peer.session_id == session && peer.handle.is_some())
+        let renamed = |session: SessionId, alias: &str| {
+            peers.iter().any(|peer| {
+                peer.session_id == session
+                    && (peer.handle.is_some() || peer.space() != split_scoped(alias).0)
+            })
         };
         let shown: HashSet<String> = self
             .owners
@@ -2058,7 +2312,7 @@ impl<S: MailStore> RouterState<S> {
             .filter(|(alias, owner)| {
                 owner.endpoint == endpoint
                     && !shows(owner.session, alias)
-                    && (owner.listed || renamed(owner.session))
+                    && (owner.listed || renamed(owner.session, alias))
             })
             .map(|(alias, _)| alias.clone())
             .collect();
@@ -2069,7 +2323,7 @@ impl<S: MailStore> RouterState<S> {
         let mut notices = Vec::new();
         let mut returned = Vec::new();
         for peer in &peers {
-            let Some(alias) = &peer.handle else {
+            let Some(ref alias) = peer.alias_key() else {
                 continue;
             };
             match self.grant(
@@ -2095,7 +2349,7 @@ impl<S: MailStore> RouterState<S> {
                     if !known_conflicts.contains(alias) {
                         notices.push(MailFrame::Conflict {
                             session: peer.session_id,
-                            handle: alias.clone(),
+                            handle: split_scoped(alias).1.to_owned(),
                             holder,
                         });
                     }
@@ -2105,7 +2359,7 @@ impl<S: MailStore> RouterState<S> {
                     if !known_conflicts.contains(alias) {
                         notices.push(MailFrame::Conflict {
                             session: peer.session_id,
-                            handle: alias.clone(),
+                            handle: split_scoped(alias).1.to_owned(),
                             holder: reason.into(),
                         });
                     }
@@ -2117,6 +2371,7 @@ impl<S: MailStore> RouterState<S> {
             return Vec::new();
         };
         linked.roster = peers;
+        linked.space_revision = revision;
         linked.conflicts = conflicts;
         for notice in notices {
             let _ = linked.outbound.try_send(notice);
@@ -2133,11 +2388,20 @@ impl<S: MailStore> RouterState<S> {
             .collect()
     }
 
+    fn held_alias(&self, endpoint: u64, peer: &PeerInfo) -> Option<String> {
+        self.owners.iter().find_map(|(alias, owner)| {
+            (owner.endpoint == endpoint
+                && owner.session == peer.session_id
+                && split_scoped(alias).0 == peer.space())
+            .then(|| alias.clone())
+        })
+    }
+
     /// Whether `peer`, listed by `endpoint`, holds its handle.
     fn owns(&self, endpoint: u64, peer: &PeerInfo) -> bool {
-        peer.handle.as_ref().is_some_and(|handle| {
+        peer.alias_key().is_some_and(|handle| {
             self.owners
-                .get(handle)
+                .get(&handle)
                 .is_some_and(|owner| owner.endpoint == endpoint && owner.session == peer.session_id)
         })
     }
@@ -2165,12 +2429,14 @@ impl<S: MailStore> RouterState<S> {
         if endpoint.node.id != pin.node {
             return None;
         }
-        let peer = endpoint
-            .roster
-            .iter()
-            .find(|peer| peer.session_id == owner.session && self.owns(owner.endpoint, peer))?;
+        let peer = endpoint.roster.iter().find(|peer| {
+            peer.session_id == owner.session && peer.alias_key().as_ref() == Some(&pin.alias)
+        })?;
         let advertised = peer.agent;
         let route = peer.target.clone();
+        if self.space_of(peer.session_id, peer.space())? != split_scoped(&pin.alias).0 {
+            return None;
+        }
         if !self
             .binding_allows(&pin.agent, owner.session, advertised)
             .ok()?
@@ -2190,11 +2456,14 @@ impl<S: MailStore> RouterState<S> {
     fn forward(
         &mut self,
         endpoint: u64,
-        delivery: Delivery,
+        mut delivery: Delivery,
         queued_until_ms: Option<u64>,
         settlement: Option<MailSettlement>,
     ) -> Option<Forward> {
         let linked = self.endpoints.get_mut(&endpoint)?;
+        if delivery.sender.redacted() {
+            delivery.sender.ingress_token = None;
+        }
         let id = linked.next_forward;
         linked.next_forward += 1;
         let message_id = delivery.message_id.clone();
@@ -2404,11 +2673,26 @@ impl<S: MailStore> RouterState<S> {
         options: &RouterOptions,
     ) -> Result<ChainStamp, Box<Admission>> {
         let message_id = delivery.message_id.clone();
+        if !delivery.audience.is_direct() {
+            return Err(Box::new(Admission::Answer(receipt(
+                STATUS_REFUSED,
+                &message_id,
+                INVALID_MAIL,
+            ))));
+        }
         let listed =
             self.attest(endpoint, delivery, now, options)
                 .map_err(|(status, reason)| {
                     Box::new(Admission::Answer(receipt(status, &message_id, reason)))
                 })?;
+        let home = self.authorize(target, delivery).map_err(|reason| {
+            Box::new(Admission::Answer(receipt(
+                STATUS_REFUSED,
+                &message_id,
+                reason,
+            )))
+        })?;
+        self.redact_sender(delivery, home);
         self.place(endpoint, &listed, delivery)
             .map_err(|refusal| Box::new(refusal.answer(&message_id, target)))
     }
@@ -2465,6 +2749,7 @@ impl<S: MailStore> RouterState<S> {
                     && linked.host.as_deref() == Some(delivery.sender.route.host.as_str())
             })
             .ok_or((STATUS_REFUSED, NOT_ATTESTED))?;
+        delivery.sender.viewer = Some(listed.space());
         delivery.sender.node = Some(linked.node.clone());
         delivery.commission = None;
         delivery.thread = None;
@@ -2484,20 +2769,14 @@ impl<S: MailStore> RouterState<S> {
         let Some(cause) = &delivery.cause else {
             return Ok(root(delivery));
         };
-        for recipient in self
-            .recipients_of(endpoint, sender)
+        if let Some(link) = self
+            .link_to(endpoint, sender, &cause.sender_route, &cause.message_id)
             .map_err(QueueRefusal::Store)?
         {
-            if let Some(link) = self
-                .store
-                .linked(&recipient, &cause.sender_route, &cause.message_id)
-                .map_err(QueueRefusal::Store)?
-            {
-                return Ok(ChainStamp {
-                    chain_id: link.stamp.chain_id,
-                    hop: link.stamp.hop.saturating_add(1),
-                });
-            }
+            return Ok(ChainStamp {
+                chain_id: link.stamp.chain_id,
+                hop: link.stamp.hop.saturating_add(1),
+            });
         }
         if self
             .store
@@ -2509,16 +2788,17 @@ impl<S: MailStore> RouterState<S> {
         Ok(root(delivery))
     }
 
-    /// Whom the hub gives mail for `sender` as: its session, and the agents
-    /// it speaks for, by the agent it advertises and the alias it holds.
-    fn recipients_of(
+    /// A delivery to this session or to an agent it speaks for.
+    fn link_to(
         &mut self,
         endpoint: u64,
         sender: &PeerInfo,
-    ) -> Result<Vec<LinkRecipient>, String> {
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<MailLink>, String> {
         let mut recipients = vec![LinkRecipient::Session(sender.session_id.to_string())];
         recipients.extend(sender.agent.map(LinkRecipient::Agent));
-        if let Some(handle) = &sender.handle
+        if let Some(ref handle) = sender.alias_key()
             && self.owners.get(handle).is_some_and(|owner| {
                 owner.endpoint == endpoint && owner.session == sender.session_id
             })
@@ -2526,7 +2806,12 @@ impl<S: MailStore> RouterState<S> {
         {
             recipients.push(LinkRecipient::Agent(pin.agent));
         }
-        Ok(recipients)
+        for recipient in recipients {
+            if let Some(link) = self.store.linked(&recipient, sender_route, message_id)? {
+                return Ok(Some(link));
+            }
+        }
+        Ok(None)
     }
 
     /// Refuses `stamp` once it is more forwards from its root than `agent`
@@ -2584,9 +2869,21 @@ impl<S: MailStore> RouterState<S> {
         let message_id = delivery.message_id.clone();
         let answer =
             |status: &str, reason: &str| Admission::Answer(receipt(status, &message_id, reason));
+        if delivery.sender.is_owner()
+            && let Some(key) = delivery.audience.topic()
+        {
+            delivery.audience = PeerAudience::Topic {
+                topic: split_scoped(key).1.to_owned(),
+            };
+        }
         if !delivery.has_valid_metadata() {
             return answer(STATUS_REFUSED, INVALID_MAIL);
         }
+        let home = match self.authorize(target, &delivery) {
+            Ok(home) => home,
+            Err(reason) => return answer(STATUS_REFUSED, reason),
+        };
+        self.redact_sender(&mut delivery, home);
         match self.store.stopped(&stamp.chain_id) {
             Ok(None) => {}
             Ok(Some(_)) => return answer(STATUS_REFUSED, CHAIN_STOPPED),
@@ -2649,7 +2946,7 @@ impl<S: MailStore> RouterState<S> {
         };
         self.expire(now);
         match self.queue(
-            (&alias, agent.as_ref()),
+            (&scoped(home, &alias), agent.as_ref()),
             delivery,
             &stamp,
             (now, session),
@@ -2889,23 +3186,26 @@ mod tests {
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
     use caudra_storage::agents::{
-        Agent, AgentBudget, AgentDefinition, ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle,
-        Resolution, Revision, WakeLimits,
+        Agent, AgentBudget, AgentDefinition, AgentRegistry, ConversationBinding, DEFAULT_MAX_HOPS,
+        Lifecycle, NewAgent, Resolution, Revision, WakeLimits,
     };
     use caudra_storage::chains::{
         CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend,
         SpendReport, day_of,
     };
-    use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId};
+    use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId, SpaceId};
     use caudra_storage::mail::{
         Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
         Settlement,
     };
+    use caudra_storage::mail_events::{EventKind, MailEvents, NewMailEvent};
     use caudra_storage::messages::{
         GroupPolicy, HistoryChannel, MAX_PRINCIPAL_REQUESTS, MAX_THREAD_REPLIES, MessageLog,
-        MessageRef, MessageThread, Retention, STALE_ATTEMPT_MS, WorkFilter,
+        MessageRef, MessageThread, Retention, STALE_ATTEMPT_MS, WorkFilter, WorkOutcome,
+        WorkRefusal,
     };
-    use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::sessions::{PermissionMode, SessionDatabase};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind, NewSpace, scoped};
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -2932,14 +3232,18 @@ mod tests {
         AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
         RECIPIENT_RATE_LIMITED, Stage, WakeAdmission, usd_micros,
     };
+    use crate::StoredSession;
     #[cfg(unix)]
     use crate::peers::RequestIdentity;
-    use crate::peers::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
-    use crate::peers::ledger::Publication;
+    use crate::peers::commission::{CommissionOp, CommissionTag, GuidanceFrom, GuidanceTag};
+    use crate::peers::ledger::{
+        ChannelRead, HistoryAnswer, HistoryNote, HistoryRead, Publication, WorkAdmission,
+        WorkAnswer, WorkOp,
+    };
     use crate::peers::mail::{
-        CHARGE_UNRECORDED, CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand,
-        MailError, MailFrame, MailSettlement, RegisteredAgent, SenderNode, SettlementOutcome,
-        SettlementToken, TurnSpend, decode, encode,
+        CHARGE_UNRECORDED, CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailActor,
+        MailCommand, MailError, MailFrame, MailSettlement, RegisteredAgent, SenderNode,
+        SettlementOutcome, SettlementToken, TurnSpend, decode, encode,
     };
     #[cfg(unix)]
     use crate::peers::mail::{HUB_LOST, MailClient};
@@ -2952,8 +3256,8 @@ mod tests {
         NO_THREAD, PeerInfo, PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route,
         SCREENING, STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
         STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, Sender, THREAD_FULL,
-        THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_HANDLE, WireMode, handle_address, lock, token,
-        wall_ms,
+        THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_HANDLE, WireMode, WorkAction, handle_address,
+        lock, token, wall_ms,
     };
     #[cfg(unix)]
     use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
@@ -3313,6 +3617,7 @@ mod tests {
 
     fn peer(route: &Route, handle: Option<&str>) -> PeerInfo {
         PeerInfo {
+            space: None,
             target: route.target(),
             agent: None,
             session_id: route.session,
@@ -3346,6 +3651,7 @@ mod tests {
                 hook: None,
                 node: Some(node(FORGED_NODE)),
                 ingress_token: None,
+                viewer: None,
                 external_hold: false,
             },
             text: TEXT.into(),
@@ -3400,6 +3706,7 @@ mod tests {
         fn link_derived(hub: &Hub<S>, id: &str, route: Route, handle: &str) -> Self {
             let linked = Self::link_as(hub, id, route, None);
             linked.receive(MailFrame::Roster {
+                spaces: Default::default(),
                 peers: vec![PeerInfo {
                     derived: true,
                     ..peer(&linked.route, Some(handle))
@@ -3410,7 +3717,10 @@ mod tests {
 
         fn roster(&mut self, handle: Option<&str>) {
             let peers = vec![peer(&self.route, handle)];
-            self.receive(MailFrame::Roster { peers });
+            self.receive(MailFrame::Roster {
+                spaces: Default::default(),
+                peers,
+            });
         }
 
         fn receive(&self, frame: MailFrame) {
@@ -3504,6 +3814,7 @@ mod tests {
 
         fn claim(&self, handle: &str) -> Option<String> {
             self.receive(MailFrame::Claim {
+                space: None,
                 id: CALL,
                 session: self.route.session,
                 handle: handle.into(),
@@ -3526,7 +3837,10 @@ mod tests {
         }
 
         fn handles(&self) -> Vec<(String, Option<String>)> {
-            self.receive(MailFrame::List { id: CALL });
+            self.receive(MailFrame::List {
+                viewer: None,
+                id: CALL,
+            });
             let MailFrame::Peers { peers, .. } = self.next() else {
                 panic!("expected the directory");
             };
@@ -3740,6 +4054,24 @@ mod tests {
         );
     }
 
+    fn definition(policy: &str) -> AgentDefinition {
+        AgentDefinition {
+            cwd: "/".into(),
+            model: None,
+            profile: None,
+            mode: "build".into(),
+            inbound_policy: policy.into(),
+            permission_ceiling: "ask".into(),
+            enabled: true,
+            wake: WakeLimits {
+                max_concurrent: 1.try_into().unwrap(),
+                per_hour: 1.try_into().unwrap(),
+            },
+            budget: None,
+            subscriptions: Default::default(),
+        }
+    }
+
     fn persistent(hub: &Hub, session: SessionId) -> AgentId {
         let mut state = lock(&hub.router.0.state);
         let agent = state.store.pin(ALIAS).unwrap().unwrap().agent;
@@ -3759,21 +4091,7 @@ mod tests {
                 agent,
                 revision: 1,
                 created_ms: wall_ms(),
-                definition: AgentDefinition {
-                    cwd: "/".into(),
-                    model: None,
-                    profile: None,
-                    mode: "build".into(),
-                    inbound_policy: "accept".into(),
-                    permission_ceiling: "ask".into(),
-                    enabled: true,
-                    wake: WakeLimits {
-                        max_concurrent: 1.try_into().unwrap(),
-                        per_hour: 1.try_into().unwrap(),
-                    },
-                    budget: None,
-                    subscriptions: Default::default(),
-                },
+                definition: definition("accept"),
             },
         );
         agent
@@ -3803,21 +4121,7 @@ mod tests {
                 agent,
                 revision: 1,
                 created_ms: wall_ms(),
-                definition: AgentDefinition {
-                    cwd: "/".into(),
-                    model: None,
-                    profile: None,
-                    mode: "build".into(),
-                    inbound_policy: "auto".into(),
-                    permission_ceiling: "ask".into(),
-                    enabled: true,
-                    wake: WakeLimits {
-                        max_concurrent: 1.try_into().unwrap(),
-                        per_hour: 1.try_into().unwrap(),
-                    },
-                    budget: None,
-                    subscriptions: Default::default(),
-                },
+                definition: definition("auto"),
             },
         );
         agent
@@ -3844,12 +4148,627 @@ mod tests {
         }
     }
 
-    fn listed(node: &Node) -> (Vec<PeerInfo>, Vec<RegisteredAgent>) {
-        node.receive(MailFrame::List { id: CALL });
+    fn listed<S: MailStore>(node: &Node<S>) -> (Vec<PeerInfo>, Vec<RegisteredAgent>) {
+        node.receive(MailFrame::List {
+            viewer: None,
+            id: CALL,
+        });
         match node.next() {
             MailFrame::Peers { peers, asleep, .. } => (peers, asleep),
             frame => panic!("expected the directory, got {frame:?}"),
         }
+    }
+
+    struct Divided {
+        directory: TempDir,
+        registry: AgentRegistry,
+        log: MessageLog,
+        private: SpaceId,
+        agent: AgentId,
+        owner: Node<SqliteMailStore>,
+        caller: Node<SqliteMailStore>,
+    }
+
+    impl Divided {
+        fn new() -> Self {
+            let directory = tempdir().unwrap();
+            let state = StateDir::from_path(directory.path().to_owned());
+            let mut registry = AgentRegistry::open(&state).unwrap();
+            let private = registry
+                .spaces()
+                .create(
+                    NewSpace {
+                        name: NODE.into(),
+                        parent: GENERAL,
+                        limits: Default::default(),
+                        default_mode: None,
+                    },
+                    HUB,
+                )
+                .unwrap()
+                .id;
+            let hub = Hub::with_store(
+                SqliteMailStore::open(&state).unwrap(),
+                Timeout::Never,
+                super::MAX_SENDS_PER_MINUTE,
+                Some(HubHistory::open(&state, &MessagingConfig::default()).unwrap()),
+            );
+            let owner = Node::link(&hub, NODE, None);
+            let caller = Node::link(&hub, OTHER_NODE, Some(WAKEABLE_ALIAS));
+            let agent = AgentId::generate();
+            let new = NewAgent {
+                id: agent,
+                node: NODE.into(),
+                origin_hub: HUB.into(),
+                generated: false,
+                created_ms: wall_ms(),
+            };
+            registry
+                .create_in(private, &new, Some(ALIAS), &definition("accept"), wall_ms())
+                .unwrap();
+            registry
+                .bind_conversation(&agent, &owner.route.session, None, wall_ms())
+                .unwrap();
+            let frame = MailFrame::roster(vec![PeerInfo {
+                space: Some(private),
+                agent: Some(agent),
+                ..peer(&owner.route, Some(ALIAS))
+            }]);
+            let bytes = encode(&frame).unwrap();
+            owner.receive(decode(&bytes[4..]).unwrap());
+            let log = MessageLog::open_existing(&state).unwrap();
+            Self {
+                directory,
+                registry,
+                log,
+                private,
+                agent,
+                owner,
+                caller,
+            }
+        }
+
+        fn address(&self) -> String {
+            format!("@{ALIAS}#{}", self.agent)
+        }
+
+        fn share(&self, kind: ItemKind, access: Option<Access>) {
+            let item = if kind == ItemKind::Agent {
+                self.agent.to_string()
+            } else {
+                scoped(self.private, TOPIC)
+            };
+            self.registry
+                .spaces()
+                .share(kind, &item, GENERAL, access, HUB)
+                .unwrap();
+        }
+
+        fn recall(&self, read: HistoryRead) -> HistoryAnswer {
+            self.caller.receive(MailFrame::Recall {
+                id: CALL,
+                route: self.caller.route.target(),
+                read: Box::new(read),
+            });
+            let MailFrame::Recalled { result, .. } = self.caller.next() else {
+                panic!()
+            };
+            *result.unwrap()
+        }
+
+        fn work(&self, op: WorkOp) -> Result<WorkAnswer, String> {
+            self.caller.receive(MailFrame::Work {
+                id: CALL,
+                route: self.caller.route.target(),
+                op: Box::new(op),
+            });
+            let MailFrame::Worked { result, .. } = self.caller.next() else {
+                panic!()
+            };
+            result.map(|answer| *answer).map_err(|error| error.reason())
+        }
+
+        fn post(&self) -> (Delivery, PublishReceipt) {
+            let root = Delivery {
+                audience: topic(),
+                ..delivery(&self.owner.route)
+            };
+            publish(&self.owner, root.clone());
+            (root, *self.owner.published().0.unwrap())
+        }
+    }
+
+    #[test]
+    fn legacy_peer_is_general() {
+        let mut fixture = Divided::new();
+        let roster = MailFrame::roster(vec![peer(&fixture.caller.route, None)]);
+        let body = serde_json::to_value(roster).unwrap();
+        assert!(body.get("spaces").is_none());
+        let (peers, asleep) = listed(&fixture.caller);
+        assert!(asleep.is_empty());
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].target, fixture.caller.route.target());
+        assert_eq!(fixture.caller.claim(ALIAS), None);
+        fixture.caller.roster(Some(ALIAS));
+        assert_eq!(
+            fixture.caller.handles(),
+            vec![(fixture.caller.route.target(), Some(ALIAS.into()))]
+        );
+        let target = fixture.owner.route.target();
+        fixture
+            .caller
+            .send(&target, delivery(&fixture.caller.route));
+        assert_eq!(
+            reason(&fixture.caller.sent()),
+            (STATUS_REFUSED, Some(STALE_TARGET))
+        );
+        assert!(fixture.owner.frames.is_empty());
+    }
+
+    #[test]
+    fn a_displaced_generated_name_does_not_inherit_the_incoming_agents_mail() {
+        let mut fixture = Divided::new();
+        fixture.caller.receive(MailFrame::roster(vec![PeerInfo {
+            derived: true,
+            ..peer(&fixture.caller.route, Some(MISSING_ALIAS))
+        }]));
+        let incoming = NewAgent {
+            id: AgentId::generate(),
+            node: OTHER_NODE.into(),
+            origin_hub: HUB.into(),
+            generated: false,
+            created_ms: wall_ms(),
+        };
+        fixture
+            .registry
+            .create_in(
+                fixture.private,
+                &incoming,
+                Some(MISSING_ALIAS),
+                &definition("accept"),
+                wall_ms(),
+            )
+            .unwrap();
+        fixture
+            .registry
+            .spaces()
+            .move_agent(incoming.id, GENERAL, HUB)
+            .unwrap();
+        fixture.caller.receive(MailFrame::List {
+            id: CALL,
+            viewer: None,
+        });
+        assert!(
+            matches!(fixture.caller.next(), MailFrame::Conflict {handle, ..} if handle == MISSING_ALIAS)
+        );
+        let MailFrame::Peers { peers, asleep, .. } = fixture.caller.next() else {
+            panic!()
+        };
+        assert_eq!(peers[0].handle, None);
+        assert_eq!(asleep[0].agent, incoming.id);
+    }
+
+    #[test]
+    fn sending_by_session_id_keeps_the_targets_space_when_two_sessions_share_a_name() {
+        let mut fixture = Divided::new();
+        fixture.caller.roster(Some(ALIAS));
+        let target = fixture.owner.route.session;
+        for session in [target, SessionId::generate()] {
+            assert_eq!(
+                fixture.caller.command(to_session(session, None)),
+                CommandAnswer::refused(SESSION_UNREACHABLE)
+            );
+        }
+        assert!(fixture.owner.frames.is_empty());
+        let router = fixture.caller.connection.router.clone();
+        let command = MailCommand::As {
+            actor: MailActor::Owner,
+            request: Box::new(to_session(target, None)),
+        };
+        let sent = smol::spawn(async move { router.command(node(HUB), command).await });
+        let (id, received) = fixture.owner.delivered();
+        fixture.owner.answer(id, &received);
+        let receipt = receipt_of(smol::block_on(sent));
+        assert_eq!(receipt.recipients[0].status, STATUS_QUEUED);
+        assert!(fixture.caller.frames.is_empty());
+    }
+
+    #[test]
+    fn the_saved_session_decides_before_the_roster_even_when_undecided() {
+        let fixture = Divided::new();
+        let state = StateDir::from_path(fixture.directory.path().to_owned());
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = StoredSession::new("test/model", "/");
+        session.id = fixture.caller.route.session;
+        session.set_space(None);
+        database.save(&session, None).unwrap();
+        let visible = || {
+            fixture.caller.receive(MailFrame::List {
+                id: CALL,
+                viewer: Some((session.id, fixture.private)),
+            });
+            let MailFrame::Peers { peers, .. } = fixture.caller.next() else {
+                panic!();
+            };
+            peers
+        };
+        assert!(visible().is_empty());
+        database
+            .spaces()
+            .move_sessions(&[session.id], fixture.private, HUB)
+            .unwrap();
+        fixture.caller.receive(MailFrame::Roster {
+            spaces: Default::default(),
+            peers: vec![peer(&fixture.caller.route, None)],
+        });
+        assert_eq!(visible().len(), 2);
+        database
+            .spaces()
+            .move_sessions(&[session.id], GENERAL, HUB)
+            .unwrap();
+        let peers = visible();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].target, fixture.caller.route.target());
+    }
+
+    #[test]
+    fn shared_agent_reply_requires_live_share() {
+        let mut fixture = Divided::new();
+        let target = fixture.address();
+        fixture.share(ItemKind::Agent, Some(Access::Read));
+        let (peers, _) = listed(&fixture.caller);
+        let shared = peers
+            .iter()
+            .find(|peer| peer.agent == Some(fixture.agent))
+            .unwrap();
+        assert!(shared.cwd.as_os_str().is_empty() && shared.name.is_empty());
+        assert_eq!(handle_address(shared.handle.as_ref().unwrap()), target);
+        for address in [&target, &handle_address(MISSING_ALIAS)] {
+            let request = delivery(&fixture.caller.route);
+            fixture.caller.send(address, request.clone());
+            assert_eq!(
+                reason(&fixture.caller.sent()),
+                (STATUS_REFUSED, Some(UNKNOWN_HANDLE))
+            );
+            fixture.caller.receive(MailFrame::Commission {
+                id: CALL,
+                route: fixture.caller.route.target(),
+                op: Box::new(CommissionOp::Request {
+                    target: address.clone(),
+                    key: RETRY_KEY.into(),
+                    deadline_ms: None,
+                    delivery: Box::new(request),
+                }),
+            });
+            let MailFrame::Commissioned { result, .. } = fixture.caller.next() else {
+                panic!()
+            };
+            assert_eq!(result.unwrap_err().reason(), UNKNOWN_HANDLE);
+        }
+        assert!(fixture.owner.frames.is_empty());
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        let mut request = delivery(&fixture.caller.route);
+        request.sender.handle = Some(WAKEABLE_ALIAS.into());
+        fixture.caller.send(&target, request);
+        let (id, received) = fixture.owner.delivered();
+        assert!(received.sender.handle.is_none());
+        assert!(
+            received
+                .sender
+                .node
+                .as_ref()
+                .is_some_and(|node| node.id.is_empty() && node.label.is_empty())
+        );
+        fixture.owner.answer(id, &received);
+        assert_eq!(fixture.caller.sent().status, STATUS_QUEUED);
+        let caller = fixture.caller.route.target();
+        let from = fixture.owner.route.clone();
+        let answer = |message: &str| Delivery {
+            reply_to: Some(message.into()),
+            reply_sender: Some(caller.clone()),
+            ..delivery(&from)
+        };
+        fixture.owner.send(&caller, answer(UNKNOWN_MESSAGE));
+        assert_eq!(
+            reason(&fixture.owner.sent()),
+            (STATUS_REFUSED, Some(STALE_TARGET))
+        );
+        fixture.owner.send(&caller, answer(&received.message_id));
+        let (id, response) = fixture.caller.delivered();
+        assert_eq!(
+            handle_address(response.sender.handle.as_ref().unwrap()),
+            target
+        );
+        fixture.caller.answer(id, &response);
+        assert_eq!(fixture.owner.sent().status, STATUS_QUEUED);
+        fixture.share(ItemKind::Agent, None);
+        fixture.owner.send(&caller, answer(&received.message_id));
+        assert_eq!(
+            reason(&fixture.owner.sent()),
+            (STATUS_REFUSED, Some(STALE_TARGET))
+        );
+        assert!(fixture.caller.frames.is_empty());
+    }
+
+    #[test]
+    fn a_delivery_note_cannot_join_a_private_conversation_or_name_a_foreign_party() {
+        let mut fixture = Divided::new();
+        let reached = |node: &Node<SqliteMailStore>, delivery: &Delivery| {
+            node.receive(MailFrame::Note {
+                route: node.route.target(),
+                note: Box::new(HistoryNote::Reached {
+                    sender_route: delivery.sender.route.target(),
+                    message_id: delivery.message_id.clone(),
+                    name: LABEL.into(),
+                    handle: Some(ALIAS.into()),
+                    status: STATUS_QUEUED.into(),
+                    reason: None,
+                }),
+            });
+        };
+        let private = delivery(&fixture.owner.route);
+        fixture
+            .log
+            .record(&private.history_entry(wall_ms()), &[])
+            .unwrap();
+        reached(&fixture.caller, &private);
+        assert!(
+            matches!(fixture.recall(HistoryRead::Channels), HistoryAnswer::Channels { channels } if channels.is_empty())
+        );
+
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        fixture
+            .caller
+            .send(&fixture.address(), delivery(&fixture.caller.route));
+        let (id, received) = fixture.owner.delivered();
+        fixture.owner.answer(id, &received);
+        assert_eq!(fixture.caller.sent().status, STATUS_QUEUED);
+        reached(&fixture.owner, &received);
+        let HistoryAnswer::Channels { channels } = fixture.recall(HistoryRead::Channels) else {
+            panic!()
+        };
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].name, None);
+        assert_eq!(channels[0].handle, None);
+    }
+
+    #[test]
+    fn retry_cannot_reveal_or_redeliver() {
+        let mut fixture = Divided::new();
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        let target = fixture.address();
+        let request = delivery(&fixture.caller.route);
+        fixture
+            .caller
+            .send_keyed(&target, request.clone(), Some(RETRY_KEY));
+        let (id, received) = fixture.owner.delivered();
+        fixture.owner.answer(id, &received);
+        assert_eq!(fixture.caller.sent().status, STATUS_QUEUED);
+        fixture.share(ItemKind::Agent, None);
+        for address in [&target, &handle_address(MISSING_ALIAS)] {
+            fixture
+                .caller
+                .send_keyed(address, request.clone(), Some(RETRY_KEY));
+            let (refused, replay) = fixture.caller.answered();
+            assert_eq!(reason(&refused), (STATUS_REFUSED, Some(UNKNOWN_HANDLE)));
+            assert_eq!(replay, None);
+        }
+        assert!(fixture.owner.frames.is_empty());
+    }
+
+    #[test]
+    fn thread_and_catchup_lose_access() {
+        let fixture = Divided::new();
+        let (root, _) = fixture.post();
+        let read = |id: &str| {
+            fixture.recall(HistoryRead::Thread {
+                sender_route: root.sender.route.target(),
+                message_id: id.into(),
+                before: None,
+                limit: 1,
+            })
+        };
+        let unseen = || {
+            fixture.recall(HistoryRead::Unseen {
+                patterns: vec![TOPIC.into()],
+                limit: 1,
+            })
+        };
+        fixture.share(ItemKind::Topic, Some(Access::Read));
+        assert!(matches!(
+            read(&root.message_id),
+            HistoryAnswer::Thread { root: Some(_), .. }
+        ));
+        assert!(
+            matches!(unseen(), HistoryAnswer::Messages { messages, .. } if messages.len() == 1 && messages[0].message.sender.node.is_none())
+        );
+        let respond = |parent| {
+            publish(&fixture.caller, reply(&fixture.caller, parent));
+            refusal(fixture.caller.published().0)
+        };
+        let read_only = respond(&root);
+        fixture.share(ItemKind::Topic, None);
+        assert_eq!(read(&root.message_id), read(UNKNOWN_MESSAGE));
+        assert!(
+            matches!(unseen(), HistoryAnswer::Messages { messages, .. } if messages.is_empty())
+        );
+        let missing = Delivery {
+            message_id: UNKNOWN_MESSAGE.into(),
+            ..root.clone()
+        };
+        assert_eq!(respond(&root), respond(&missing));
+        assert_ne!(respond(&root), read_only);
+        let page = fixture.recall(HistoryRead::Page {
+            channel: ChannelRead::Topic {
+                topic: scoped(fixture.private, TOPIC),
+            },
+            before: None,
+            limit: 1,
+        });
+        assert!(matches!(page, HistoryAnswer::Page { messages, .. } if messages.is_empty()));
+        assert!(fixture.owner.frames.is_empty());
+    }
+
+    #[test]
+    fn shell_app_and_token_respect_home() {
+        let fixture = Divided::new();
+        let shell = |request| {
+            fixture.caller.command(MailCommand::As {
+                actor: MailActor::Session {
+                    session: fixture.caller.route.session,
+                    space: GENERAL,
+                },
+                request: Box::new(request),
+            })
+        };
+        assert!(matches!(
+            shell(MailCommand::Groups),
+            CommandAnswer::Refused { .. }
+        ));
+        let router = &fixture.caller.connection.router;
+        let bound = fixture.owner.route.session.to_string();
+        for to in [fixture.address(), handle_address(MISSING_ALIAS)] {
+            let receipt = receipt_of(shell(MailCommand::Send {
+                from: LABEL.into(),
+                to: to.clone(),
+                text: TEXT.into(),
+                key: None,
+                quiet: false,
+            }));
+            assert_eq!(
+                reason_of(&receipt),
+                [(STATUS_REFUSED, Some(UNKNOWN_HANDLE))]
+            );
+            for app in [false, true] {
+                let sender = ExternalSender {
+                    viewer: Some(GENERAL),
+                    label: LABEL.into(),
+                    token: (!app).then(MailTokenId::generate),
+                    node: node(HUB),
+                    hold: false,
+                    app,
+                    quiet: false,
+                };
+                let result = smol::block_on(router.admit_external(
+                    &sender,
+                    &to,
+                    app.then_some(bound.as_str()),
+                    TEXT,
+                    None,
+                ));
+                if app {
+                    assert_eq!(result.err().as_deref(), Some(UNKNOWN_HANDLE));
+                } else {
+                    let receipt = result.unwrap().answer;
+                    assert_eq!(
+                        reason_of(&receipt),
+                        [(STATUS_REFUSED, Some(UNKNOWN_HANDLE))]
+                    );
+                }
+            }
+        }
+        assert!(fixture.owner.frames.is_empty());
+        assert_eq!(
+            lock(&router.0.state)
+                .store
+                .counts(&fixture.agent)
+                .unwrap()
+                .agent,
+            0
+        );
+        fixture.post();
+        let state = StateDir::from_path(fixture.directory.path().to_owned());
+        let events = MailEvents::open(&state).unwrap();
+        let last = events
+            .append(&NewMailEvent {
+                kind: EventKind::Commission,
+                agent: Some(fixture.agent),
+                commission: Some(CommissionId::generate()),
+                chain_id: None,
+                topic: None,
+                body: "{}".into(),
+                created_ms: wall_ms(),
+            })
+            .unwrap();
+        assert_eq!(
+            events.after_in(GENERAL, 0, 10).unwrap(),
+            (Some(last), Vec::new())
+        );
+        assert_eq!(events.after_in(fixture.private, 0, 10).unwrap().1.len(), 2);
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        fixture.share(ItemKind::Topic, Some(Access::Read));
+        let (_, shown) = events.after_in(GENERAL, 0, 10).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].event.topic.as_deref(), Some(TOPIC));
+        assert!(!shown[0].event.body.contains("sender"));
+    }
+
+    #[test]
+    fn foreign_work_is_unknown() {
+        let mut fixture = Divided::new();
+        fixture
+            .log
+            .create_group(
+                &scoped(fixture.private, GROUP),
+                &[TOPIC.into()],
+                &GroupPolicy::default(),
+                wall_ms(),
+            )
+            .unwrap();
+        let (_, receipt) = fixture.post();
+        let work = receipt.queued[0].work.clone();
+        let original = fixture.log.work_item(&work).unwrap();
+        assert_eq!(receipt.queued[0].group, GROUP);
+        assert_eq!(
+            fixture.work(WorkOp::Groups).unwrap(),
+            WorkAnswer::Groups { groups: Vec::new() }
+        );
+        for name in [&work, &token().unwrap()] {
+            let expected = WorkRefusal::UnknownWork(name.clone()).to_string();
+            for op in [
+                WorkOp::Manage {
+                    work: name.clone(),
+                    action: WorkAction::Retry,
+                },
+                WorkOp::Finish {
+                    work: name.clone(),
+                    token: None,
+                    outcome: WorkOutcome::Retry(TEXT.into()),
+                },
+                WorkOp::Renew {
+                    work: name.clone(),
+                    token: RETRY_KEY.into(),
+                },
+                WorkOp::Release {
+                    work: name.clone(),
+                    token: RETRY_KEY.into(),
+                },
+            ] {
+                assert_eq!(fixture.work(op).unwrap_err(), expected);
+            }
+        }
+        assert_eq!(fixture.log.work_item(&work).unwrap(), original);
+        fixture.caller.receive(MailFrame::Roster {
+            spaces: [(fixture.caller.route.session, fixture.private)].into(),
+            peers: vec![peer(&fixture.caller.route, None)],
+        });
+        let claimed = fixture
+            .work(WorkOp::Claim {
+                name: NAME.into(),
+                handle: None,
+                groups: vec![GROUP.into()],
+                admission: WorkAdmission {
+                    inbound: InboundPolicy::Auto,
+                    screens: false,
+                },
+            })
+            .unwrap();
+        let WorkAnswer::Claimed { claim: Some(claim) } = claimed else {
+            panic!("expected a claim in the topic's home");
+        };
+        assert_eq!(claim.item.name, work);
+        assert_eq!(claim.item.group, GROUP);
+        assert_eq!(claim.item.message.message.audience.topic(), Some(TOPIC));
     }
 
     #[test]
@@ -4009,7 +4928,10 @@ mod tests {
         );
         let mut peer = peer(&holder.route, Some(ALIAS));
         peer.agent = bound.then_some(agent);
-        holder.receive(MailFrame::Roster { peers: vec![peer] });
+        holder.receive(MailFrame::Roster {
+            spaces: Default::default(),
+            peers: vec![peer],
+        });
         if bound {
             assert!(
                 holder
@@ -4064,7 +4986,10 @@ mod tests {
     fn a_node_says_hello_before_anything_else() {
         let hub = Hub::default();
         let (connection, _frames) = hub.router.connect(node(NODE));
-        let refused = connection.receive(MailFrame::List { id: 1 });
+        let refused = connection.receive(MailFrame::List {
+            viewer: None,
+            id: 1,
+        });
         assert!(matches!(refused, Err(MailError::Protocol(reason)) if reason == HELLO_FIRST));
     }
 
@@ -4123,6 +5048,7 @@ mod tests {
         let hub = Hub::default();
         let node = Node::link(&hub, NODE, None);
         node.receive(MailFrame::Roster {
+            spaces: Default::default(),
             peers: vec![PeerInfo {
                 derived,
                 ..peer(&node.route, Some(ALIAS))
@@ -4219,6 +5145,7 @@ mod tests {
         let recipient = Node::link(&hub, NODE, Some(ALIAS));
         let token = MailTokenId::generate();
         let sender = ExternalSender {
+            viewer: Some(super::GENERAL),
             label: LABEL.into(),
             token: Some(token),
             node: node(HUB),
@@ -5260,6 +6187,7 @@ mod tests {
             let mut listed = peer(&holder.route, Some(ALIAS));
             listed.agent = Some(agent);
             holder.receive(MailFrame::Roster {
+                spaces: Default::default(),
                 peers: vec![listed],
             });
         }
@@ -5371,6 +6299,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let hub = Hub::recorded(directory.path());
         let sender = ExternalSender {
+            viewer: Some(super::GENERAL),
             label: LABEL.into(),
             token: Some(MailTokenId::generate()),
             node: node(HUB),
@@ -5654,6 +6583,7 @@ mod tests {
         run(woken
             .connection
             .receive(MailFrame::Roster {
+                spaces: Default::default(),
                 peers: vec![listed],
             })
             .unwrap());
@@ -5735,6 +6665,7 @@ mod tests {
         let drain = holder
             .connection
             .receive(MailFrame::Roster {
+                spaces: Default::default(),
                 peers: vec![listed],
             })
             .unwrap()
@@ -5922,6 +6853,7 @@ mod tests {
             );
         }
         let sender = ExternalSender {
+            viewer: Some(super::GENERAL),
             label: LABEL.into(),
             token: Some(token),
             node: node(HUB),
@@ -6000,6 +6932,7 @@ mod tests {
             listed.topics = vec![TOPIC.into()];
             listed.broadcasts = true;
             self.receive(MailFrame::Roster {
+                spaces: Default::default(),
                 peers: vec![listed],
             });
         }
@@ -6530,7 +7463,7 @@ mod tests {
         }
     }
 
-    fn publish(node: &Node, delivery: Delivery) {
+    fn publish<S: MailStore>(node: &Node<S>, delivery: Delivery) {
         node.receive(MailFrame::Publish {
             id: CALL,
             delivery: Box::new(delivery),
@@ -6539,7 +7472,7 @@ mod tests {
     }
 
     /// A reply from `node` on `TOPIC` in the thread of `parent`.
-    fn reply(node: &Node, parent: &Delivery) -> Delivery {
+    fn reply<S: MailStore>(node: &Node<S>, parent: &Delivery) -> Delivery {
         Delivery {
             audience: topic(),
             reply_to: Some(parent.message_id.clone()),

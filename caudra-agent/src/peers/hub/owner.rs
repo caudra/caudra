@@ -8,6 +8,7 @@ use caudra_providers::PeerAudience;
 use caudra_storage::id::AgentId;
 use caudra_storage::messages::{MessageLog, MessageLogError, OWNER_SESSION, check_request_key};
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::{GENERAL, split_scoped};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +77,10 @@ impl OwnerPost {
         match self.kind.as_str() {
             "direct" if !self.target.is_empty() => Ok(PeerAudience::Direct),
             "topic" => Ok(PeerAudience::Topic {
-                topic: parse_topic(&self.target)?,
+                topic: {
+                    parse_topic(split_scoped(&self.target).1)?;
+                    self.target.clone()
+                },
             }),
             "broadcast" if self.target.is_empty() => Ok(PeerAudience::Broadcast),
             _ => Err(INVALID_AUDIENCE.into()),
@@ -103,6 +107,7 @@ impl OwnerPost {
                 hook: None,
                 node: None,
                 ingress_token: None,
+                viewer: None,
                 external_hold: false,
             },
             text: self.text.clone(),
@@ -125,7 +130,15 @@ impl<S: MailStore> RouterState<S> {
         target: &str,
         room: usize,
     ) -> Result<(Vec<Destination>, Vec<OwnerRecipient>, usize), String> {
-        let (peers, subscribers) = self.reachable(None).map_err(|error| error.reason)?;
+        let (peers, subscribers) = self
+            .reachable(None, GENERAL, audience_kind)
+            .map_err(|error| error.reason)?;
+        let plain = match audience_kind {
+            PeerAudience::Topic { topic } => PeerAudience::Topic {
+                topic: split_scoped(topic).1.to_owned(),
+            },
+            other => other.clone(),
+        };
         let (mut chosen, skipped) = if audience_kind.is_direct() {
             let destination = if let Ok(agent) = target.parse::<AgentId>()
                 && target == agent.to_string()
@@ -146,7 +159,7 @@ impl<S: MailStore> RouterState<S> {
             };
             (vec![destination], 0)
         } else {
-            audience(peers, subscribers.clone(), audience_kind, room, None, None)
+            audience(peers, subscribers.clone(), &plain, room, None, None)
         };
         let mut recipients = Vec::with_capacity(chosen.len());
         for destination in &mut chosen {
@@ -195,7 +208,7 @@ impl<S: MailStore> RouterState<S> {
                 .filter(|pattern| {
                     audience_kind
                         .topic()
-                        .is_some_and(|topic| pattern_matches(pattern, topic))
+                        .is_some_and(|topic| pattern_matches(pattern, split_scoped(topic).1))
                 })
                 .cloned()
                 .collect();
@@ -447,7 +460,7 @@ impl<S: MailStore> RouterState<S> {
         let node = linked.node.id.clone();
         let target = route.target();
         let peer = linked.roster.iter().find(|peer| peer.target == target)?;
-        let durable = peer.handle.clone().and_then(|handle| {
+        let durable = peer.alias_key().and_then(|handle| {
             let pin = self.store.pin(&handle).ok()??;
             let (holder, held_route) = self.holder(&pin)?;
             (holder == endpoint && held_route == target)

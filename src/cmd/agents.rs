@@ -67,6 +67,7 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
             json,
         } => {
             let request = CreateAgent {
+                space: None,
                 alias,
                 node,
                 definition: new_definition(cwd, definition, !disabled),

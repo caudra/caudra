@@ -2099,7 +2099,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 SessionChanges::open(&mut store.session, &params.change_stores, &params.snapshots)
                     .recorder;
             let peer_session = peer_host.as_ref().and_then(|host| {
-                match host.register_with_controls(
+                match host.register_in(
                     PeerDescriptor {
                         session_id,
                         name: peer_name(&store.session.title),
@@ -2112,6 +2112,9 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     },
                     &params.config.messaging,
                     None,
+                    None,
+                    None,
+                    params.space.clone(),
                 ) {
                     Ok(session) => {
                         if let Err(error) = session.claim_handle() {

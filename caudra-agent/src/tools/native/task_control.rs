@@ -673,6 +673,7 @@ mod commission_tests {
 
     struct Fixture {
         directory: TempDir,
+        host: PeerHost,
         requester: PeerSession,
         assignee: PeerSession,
     }
@@ -693,6 +694,7 @@ mod commission_tests {
             Self {
                 requester: host.named(&cwd, REQUESTER).await,
                 assignee: host.named(&cwd, ASSIGNEE).await,
+                host,
                 directory,
             }
         }
@@ -793,6 +795,43 @@ mod commission_tests {
             assert_eq!(result.failure, Some(ToolFailure::NotFound));
             assert_eq!(result.output.unwrap_err() == UNAVAILABLE, commission);
             tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn task_control_hides_foreign_commissions() {
+        smol::block_on(async {
+            let fixture = Fixture::new(true).await;
+            let id = fixture.request(KEYS[0]).await;
+            let outsider = fixture
+                .host
+                .named(fixture.directory.path(), "peer_outsider")
+                .await;
+            let ctx = fixture.ctx_of(&outsider, &AgentMode::Build);
+            for mut input in [
+                json!({"action":"status"}),
+                json!({"action":"cancel"}),
+                json!({"action":"guide", "message": GUIDANCE}),
+            ] {
+                input["task_id"] = json!(COMMISSION_ID);
+                let absent = control(&ctx, input.clone()).await;
+                input["task_id"] = json!(id);
+                let hidden = control(&ctx, input).await;
+                assert_eq!(hidden.failure, absent.failure);
+                assert_eq!(
+                    hidden.output.unwrap_err(),
+                    absent.output.unwrap_err().replace(COMMISSION_ID, &id)
+                );
+            }
+            assert_eq!(
+                fixture
+                    .requester
+                    .commission(id.parse().unwrap())
+                    .await
+                    .unwrap()
+                    .state,
+                CommissionState::Requested
+            );
         });
     }
 

@@ -20,12 +20,13 @@ use axum::{Extension, Json};
 use caudra_agent::peers::parse_handle_address;
 use caudra_agent::peers::topics::{pattern_matches, validate_patterns};
 use caudra_storage::agents::{AgentError, AgentRegistry, Resolution};
-use caudra_storage::id::{AgentId, MailTokenId, SubscriptionId};
+use caudra_storage::id::{AgentId, MailTokenId, SpaceId, SubscriptionId};
 use caudra_storage::mail_events::{
     EventKind, MAX_FILTER_BYTES, MailEvent, MailEventError, MailEvents, Position, Pruned,
     Subscription,
 };
 use caudra_storage::mail_ingress::{IngressToken, IngressTokens, ScopeKind};
+use caudra_storage::spaces::{GENERAL, scoped};
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
@@ -341,14 +342,16 @@ async fn stream(
         .try_acquire_owned()
         .map_err(|_| MailError::new(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_STREAMS))?;
     let id = query.subscription;
+    let space = token.scopes.space.unwrap_or(GENERAL);
     let token = token.id;
     let subscription = mail
         .events(move |events| events.take_over(&id, &token, now_ms()))
         .await?;
     let filter: SubscriptionFilter =
         serde_json::from_str(&subscription.filter).map_err(MailError::internal)?;
-    let agents = resolved(&mail, filter.agents.clone()).await?;
+    let agents = resolved(&mail, space, filter.agents.clone()).await?;
     let mut reader = Reader {
+        space,
         mail,
         id,
         token,
@@ -382,7 +385,11 @@ async fn stream(
 }
 
 /// The agents `names` give, by messaging name or id, as they stand now.
-async fn resolved(mail: &MailIngress, names: Vec<String>) -> Result<HashSet<AgentId>, MailError> {
+async fn resolved(
+    mail: &MailIngress,
+    space: SpaceId,
+    names: Vec<String>,
+) -> Result<HashSet<AgentId>, MailError> {
     if names.is_empty() {
         return Ok(HashSet::new());
     }
@@ -394,7 +401,8 @@ async fn resolved(mail: &MailIngress, names: Vec<String>) -> Result<HashSet<Agen
             if let Ok(agent) = name.parse::<AgentId>() {
                 agents.insert(agent);
             } else if let Ok(handle) = parse_handle_address(&name)
-                && let Resolution::Agent { agent, .. } = registry.resolve(&handle, None)?
+                && let Resolution::Agent { agent, .. } =
+                    registry.resolve(&scoped(space, &handle), None)?
             {
                 agents.insert(agent.id);
             }
@@ -438,6 +446,7 @@ impl Window {
 }
 
 struct Reader {
+    space: SpaceId,
     mail: Arc<MailIngress>,
     id: SubscriptionId,
     token: MailTokenId,
@@ -498,11 +507,12 @@ impl Reader {
             return Ok(());
         }
         let after = self.window.read;
-        let page = self
+        let space = self.space;
+        let (last, page) = self
             .mail
-            .events(move |events| events.after(after, room))
+            .events(move |events| events.after_in(space, after, room))
             .await?;
-        let Some(last) = page.last().map(|event| event.seq) else {
+        let Some(last) = last else {
             return Ok(());
         };
         for event in page {
@@ -572,6 +582,8 @@ mod tests {
     use std::time::Duration;
 
     use caudra_storage::mail_events::{EventKind, MailEvents, NewMailEvent};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{GENERAL, NewSpace, scoped};
     use http::header::HeaderName;
     use http::{Method, StatusCode};
     use reqwest::Response as HttpReply;
@@ -609,6 +621,10 @@ mod tests {
         } else {
             json!({"topics": [PATTERN]})
         };
+        scoped_token(server, scopes)
+    }
+
+    fn scoped_token(server: &TestServer, scopes: Value) -> CreatedToken {
         let reply = server.send(Method::POST, TOKENS_PATH, |request| {
             request
                 .bearer_auth(server.device_token())
@@ -636,13 +652,17 @@ mod tests {
 
     /// Appends `count` topic events, answering their sequence numbers.
     fn publish(server: &TestServer, count: usize) -> Vec<u64> {
+        publish_on(server, TOPIC, count)
+    }
+
+    fn publish_on(server: &TestServer, topic: &str, count: usize) -> Vec<u64> {
         let events = MailEvents::open(&server.state_dir).unwrap();
         (0..count)
             .map(|index| {
                 events
                     .append(&NewMailEvent {
                         kind: EventKind::Topic,
-                        topic: Some(TOPIC.to_owned()),
+                        topic: Some(topic.to_owned()),
                         agent: None,
                         commission: None,
                         chain_id: None,
@@ -856,6 +876,40 @@ mod tests {
         );
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
         assert!(stream.next(&server).is_none());
+    }
+
+    #[test]
+    fn subscription_streams_only_tell_their_tokens_space_even_with_no_filter() {
+        let server = TestServer::start();
+        let db = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let space = db
+            .spaces()
+            .create(
+                NewSpace {
+                    name: LABEL.into(),
+                    parent: GENERAL,
+                    limits: Default::default(),
+                    default_mode: None,
+                },
+                LABEL,
+            )
+            .unwrap()
+            .id;
+        let private = scoped_token(&server, json!({"kind": "subscribe", "space": space}));
+        let general = create_token(&server, true);
+        let first = subscribe(&server, &private, json!({}));
+        let second = subscribe(&server, &general, json!({}));
+        let public_seq = publish(&server, 1)[0];
+        let private_seq = publish_on(&server, &scoped(space, TOPIC), 1)[0];
+        let mut private_stream = Stream::open(&server, &private, &first, None);
+        let told = private_stream.next(&server).expect(NEVER_TOLD);
+        assert_eq!(told.id, Some(private_seq));
+        assert_eq!(told.data["topic"], TOPIC);
+        let mut general_stream = Stream::open(&server, &general, &second, None);
+        assert_eq!(general_stream.seqs(&server, 1), [public_seq]);
+        let checkpoint = general_stream.next(&server).expect(NEVER_TOLD);
+        assert_eq!(checkpoint.name, CHECKPOINT_EVENT);
+        assert_eq!(checkpoint.id, Some(private_seq));
     }
 
     #[test]

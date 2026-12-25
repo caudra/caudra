@@ -9,7 +9,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use caudra_agent::decisions::resolve_active_decisions;
-use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailCommand};
+use caudra_agent::origin_capture::SESSION_VARIABLE;
+use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailActor, MailCommand};
 use caudra_agent::peers::setup::{Screening, SetupFacts, SetupLine, check, passed};
 use caudra_agent::peers::{
     MAX_BODY_BYTES, PublishReceipt, RecipientReceipt, handle_address, literal,
@@ -20,6 +21,7 @@ use caudra_lua::PluginHost;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
 use caudra_serve::{hub_reach, mail_command, pause_mail, services_in_force};
 use caudra_storage::StateDir;
+use caudra_storage::id::SessionId;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, MessageRef, MessageSender, StoredMessage,
     WorkAttempt, WorkCounts, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner, WorkState,
@@ -74,6 +76,15 @@ const RESULT_LABEL: &str = "result";
 const ATTEMPT_LABEL: &str = "attempt";
 const RETRY_REPEATS: &str = "warning: earlier attempts may already have had effects; the next member repeats the work from the start";
 
+const OWNER_ONLY: &str = "Run this command in your own terminal, outside a session.";
+
+pub(super) fn require_owner() -> Result<()> {
+    if env::var_os(SESSION_VARIABLE).is_some() {
+        bail!(OWNER_ONLY);
+    }
+    Ok(())
+}
+
 pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
     if cli.ephemeral {
         bail!(LOCAL_ONLY);
@@ -82,6 +93,7 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
     let config = load_config(&PluginHost::disabled(), cli, &cwd)?;
     let state = StateDir::resolve().context("resolve data directory")?;
     if let MessageAction::Check = action {
+        require_owner()?;
         let facts = setup_facts(&state, &config)?;
         return write_check(&check(&facts), &mut io::stdout().lock());
     }
@@ -137,6 +149,29 @@ pub(in crate::cmd) fn on_machine(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> Result<ExitCode> {
+    let actor = match env::var_os(SESSION_VARIABLE) {
+        Some(value) => {
+            if !matches!(
+                action,
+                MessageAction::Send { .. }
+                    | MessageAction::Publish { .. }
+                    | MessageAction::Broadcast { .. }
+            ) {
+                bail!(OWNER_ONLY);
+            }
+            let session: SessionId = value
+                .to_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| eyre!(UNKNOWN_SESSION))?;
+            let database = SessionDatabase::open_read_only(state)?;
+            let space = database
+                .spaces()
+                .session_space(session)?
+                .ok_or_else(|| eyre!(UNKNOWN_SESSION))?;
+            MailActor::Session { session, space }
+        }
+        None => MailActor::Owner,
+    };
     match action {
         MessageAction::Tokens { action } => {
             tokens::run(state, action, out, warnings)?;
@@ -157,9 +192,14 @@ pub(in crate::cmd) fn on_machine(
         MessageAction::Send {
             to_session: Some(session),
             ..
-        } => match SessionDatabase::open_read_only(state)
-            .and_then(|database| database.saved_messaging_name(*session))
-        {
+        } => match SessionDatabase::open_read_only(state).and_then(|database| {
+            if let MailActor::Session { space, .. } = actor
+                && database.spaces().session_space(*session).ok().flatten() != Some(space)
+            {
+                return Ok(None);
+            }
+            database.saved_messaging_name(*session)
+        }) {
             Ok(name) => name,
             Err(error) => {
                 writeln!(warnings, "{SAVED_NAME_UNREAD}: {error}")?;
@@ -168,7 +208,17 @@ pub(in crate::cmd) fn on_machine(
         },
         _ => None,
     };
-    let mut hub = |command| mail_command(state, link, command).map_err(Report::new);
+    let mut hub = |command| {
+        mail_command(
+            state,
+            link,
+            MailCommand::As {
+                actor: actor.clone(),
+                request: Box::new(command),
+            },
+        )
+        .map_err(Report::new)
+    };
     execute(&mut hub, action, saved_name, out, warnings)
 }
 

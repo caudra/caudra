@@ -10,13 +10,15 @@ use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::StateDir;
 use crate::agents::agent_id;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
+use crate::id::{AgentId, CommissionId, MailTokenId, SpaceId, SubscriptionId};
 use crate::mail_ingress::{ScopeKind, TokenScopes};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
+use crate::spaces::{self, ItemKind, split_scoped};
 
 /// Schema 58.
 pub(crate) const TABLES: &str = r#"
@@ -190,6 +192,62 @@ impl MailEvents {
             events.push(event_row(row)?);
         }
         Ok(events)
+    }
+
+    /// The last sequence examined and the events this space may read.
+    pub fn after_in(
+        &self,
+        space: SpaceId,
+        after: u64,
+        limit: usize,
+    ) -> Result<(Option<u64>, Vec<MailEvent>), MailEventError> {
+        let events = self.after(after, limit)?;
+        let last = events.last().map(|event| event.seq);
+        let mut shown = Vec::new();
+        let db = self.database.connection();
+        let tree = spaces::tree(db)?;
+        for mut logged in events {
+            let event = &mut logged.event;
+            if let Some(topic) = &mut event.topic {
+                if tree.access(space, ItemKind::Topic, topic).is_none() {
+                    continue;
+                }
+                let (home, name) = split_scoped(topic);
+                *topic = name.to_owned();
+                if home != space {
+                    let Ok(mut body) = serde_json::from_str::<Value>(&event.body) else {
+                        continue;
+                    };
+                    if let Some(fields) = body.as_object_mut() {
+                        fields.remove("sender");
+                    }
+                    event.body = body.to_string();
+                }
+            } else if let Some(id) = event.agent {
+                let agent = id.to_string();
+                let registered = db.prepare_cached(
+                    "SELECT persistent, alias FROM agents LEFT JOIN agent_aliases USING(agent_id)
+                     WHERE agent_id = ?1 ORDER BY generation DESC LIMIT 1",
+                )?.query_row([&agent], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?))).optional()?;
+                let Some((persistent, alias)) = registered else {
+                    continue;
+                };
+                let home = if persistent {
+                    tree.home(ItemKind::Agent, &agent)
+                } else if let Some(alias) = alias {
+                    split_scoped(&alias).0
+                } else {
+                    continue;
+                };
+                if space != home {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            shown.push(logged);
+        }
+        Ok((last, shown))
     }
 
     /// Drops the subscriptions of revoked tokens, then the events past

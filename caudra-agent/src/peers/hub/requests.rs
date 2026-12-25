@@ -436,13 +436,8 @@ impl<S: MailStore> RouterState<S> {
         sender: &PeerInfo,
         hook: Option<&str>,
     ) -> Result<String, String> {
-        let alias = self
-            .owners
-            .iter()
-            .find(|(_, owner)| owner.endpoint == endpoint && owner.session == sender.session_id)
-            .map(|(alias, _)| alias.clone());
         let mut agent = None;
-        if let Some(alias) = alias
+        if let Some(alias) = self.held_alias(endpoint, sender)
             && let Some(pin) = self.store.pin(&alias)?
             && self
                 .store
@@ -472,10 +467,16 @@ impl ExternalSender {
     pub(super) fn key_principal(&self, label: &str) -> String {
         match &self.token {
             Some(token) => token_principal(token),
-            None => format!(
-                "{SCRIPT_PRINCIPAL}{}{PRINCIPAL_NODE_SEPARATOR}{label}",
-                self.node.id
-            ),
+            None => {
+                let script = format!(
+                    "{SCRIPT_PRINCIPAL}{}{PRINCIPAL_NODE_SEPARATOR}{label}",
+                    self.node.id
+                );
+                match self.viewer {
+                    Some(space) => format!("{space}/{script}"),
+                    None => script,
+                }
+            }
         }
     }
 }

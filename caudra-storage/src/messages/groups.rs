@@ -11,6 +11,8 @@ use super::{
     MESSAGE_COLUMN_COUNT, MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage,
     THREAD_JOINS, commissions, json_list, row_u64, sql_ms, stored_message,
 };
+use crate::id::SpaceId;
+use crate::spaces::{scoped, split_scoped};
 use crate::topics::{MAX_PATTERNS, parse_pattern, pattern_matches};
 use crate::words::derived_phrase;
 use rusqlite::types::Type;
@@ -597,6 +599,7 @@ impl MessageLog {
     ) -> Result<Vec<WorkItem>, MessageLogError> {
         self.filtered_work(
             filter,
+            None,
             "w.id < ?1",
             "w.id DESC",
             before.unwrap_or(i64::MAX),
@@ -634,7 +637,7 @@ impl MessageLog {
         limit: usize,
     ) -> Result<Vec<WorkItem>, MessageLogError> {
         let after = i64::try_from(after).map_err(|_| MessageLogError::Invalid("stamp"))?;
-        self.filtered_work(filter, "w.changed > ?1", "w.changed", after, limit)
+        self.filtered_work(filter, None, "w.changed > ?1", "w.changed", after, limit)
     }
 
     /// The newest stamp any insert or state change of work took.
@@ -646,9 +649,52 @@ impl MessageLog {
         )?)
     }
 
+    pub fn work_in(
+        &self,
+        space: SpaceId,
+        filter: &WorkFilter,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<WorkItem>, MessageLogError> {
+        match after {
+            Some(after) => self.filtered_work(
+                filter,
+                Some(space),
+                "w.changed > ?1",
+                "w.changed",
+                i64::try_from(after).map_err(|_| MessageLogError::Invalid("stamp"))?,
+                limit,
+            ),
+            None => self.filtered_work(
+                filter,
+                Some(space),
+                "w.id < ?1",
+                "w.id DESC",
+                i64::MAX,
+                limit,
+            ),
+        }
+    }
+
+    pub fn require_work(&self, space: SpaceId, name: &str) -> Result<(), MessageLogError> {
+        let allowed = self
+            .database
+            .connection()
+            .prepare_cached(
+                "SELECT 1 FROM group_work w JOIN work_groups g ON w.group_id = g.id
+             WHERE w.name = ?1 AND g.internal = 0 AND substr(g.name, 1, instr(g.name, '/')) = ?2",
+            )?
+            .exists(params![name, scoped(space, "")])?;
+        if !allowed {
+            return Err(WorkRefusal::UnknownWork(name.into()).into());
+        }
+        Ok(())
+    }
+
     fn filtered_work(
         &self,
         filter: &WorkFilter,
+        space: Option<SpaceId>,
         cursor: &str,
         order: &str,
         position: i64,
@@ -664,6 +710,7 @@ impl MessageLog {
         let mut statement = self.database.connection().prepare(&format!(
             "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM} {THREAD_JOINS}
              WHERE {cursor} AND {WORK_FILTER} {publisher}
+               AND (?7 IS NULL OR substr(g.name, 1, instr(g.name, '/')) = ?7)
              ORDER BY {order} LIMIT ?6"
         ))?;
         let items = statement.query_map(
@@ -673,7 +720,8 @@ impl MessageLog {
                 filter.owner,
                 json_list(&states, "states")?,
                 filter.publisher,
-                limit
+                limit,
+                space.map(|id| scoped(id, "")),
             ],
             work_row,
         )?;
@@ -1097,9 +1145,11 @@ fn matching(
     let mut matched = Vec::new();
     for group in groups {
         let (id, name, patterns, backlog) = group?;
-        if patterns
-            .iter()
-            .any(|pattern| pattern_matches(pattern, topic))
+        let (space, plain) = split_scoped(topic);
+        if split_scoped(&name).0 == space
+            && patterns
+                .iter()
+                .any(|pattern| pattern_matches(pattern, plain))
         {
             matched.push((id, name, backlog));
         }

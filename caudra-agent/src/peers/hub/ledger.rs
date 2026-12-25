@@ -8,12 +8,14 @@ use std::sync::Arc;
 use caudra_providers::PeerAudience;
 use caudra_storage::agents::Resolution;
 use caudra_storage::chains::ChainStamp;
-use caudra_storage::id::AgentId;
+use caudra_storage::id::{AgentId, SpaceId};
 use caudra_storage::messages::{
-    DeliveryRecord, Freeze, HistoryChannel, MessageLog, MessageLogError, MessageRecipient,
-    MessageRef, MessageThread, NewMessage, OWNER_SESSION, PENDING, PRINCIPAL_NODE_SEPARATOR,
-    WorkFence, WorkFilter, WorkRefusal, Worker,
+    DeliveryRecord, Freeze, HistoryChannel, MessageAudience, MessageChannel, MessageLog,
+    MessageLogError, MessageRecipient, MessageRef, MessageThread, NewMessage, OWNER_SESSION,
+    PENDING, PRINCIPAL_NODE_SEPARATOR, StoredMessage, WorkFence, WorkFilter, WorkItem, WorkRefusal,
+    Worker,
 };
+use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceTree, scoped, split_scoped};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 
@@ -55,9 +57,33 @@ const NOTED_STATUSES: [&str; 6] = [
 ];
 pub(super) const TOPIC_ARCHIVED: &str = "topic_archived";
 pub(super) const TOPIC_CONFLICT: &str = "topic_conflict";
+const TOPIC_READ_ONLY: &str = "This topic is read-only.";
+const TOPIC_FULL: &str = "This topic cannot take more work.";
 
 /// The status a recipient's delivery settled with, and why.
 pub(super) type Outcome = (String, Option<String>);
+
+enum NoteOrigin {
+    Owner(OwnerParticipant),
+    Routed,
+    CatchUp(SpaceId, SpaceTree),
+}
+
+impl HistoryNote {
+    fn message(&self) -> (&str, &str) {
+        match self {
+            Self::Reached {
+                sender_route,
+                message_id,
+                ..
+            }
+            | Self::Seen {
+                sender_route,
+                message_id,
+            } => (sender_route, message_id),
+        }
+    }
+}
 
 /// One destination of a message, and the session the history keys its
 /// outcome by.
@@ -109,16 +135,17 @@ impl Destination {
     }
 
     pub(super) fn durable_target(alias: &str, agent: AgentId) -> String {
-        format!("{}#{agent}", handle_address(alias))
+        format!("{}#{agent}", handle_address(split_scoped(alias).1))
     }
 
     pub(super) fn durable(subscriber: Subscriber) -> Self {
-        let target = Self::durable_target(&subscriber.alias, subscriber.agent);
+        let alias = split_scoped(&subscriber.alias).1.to_owned();
+        let target = Self::durable_target(&alias, subscriber.agent);
         Self {
             session: target.clone(),
             target,
-            title: subscriber.alias.clone(),
-            handle: Some(subscriber.alias),
+            title: alias.clone(),
+            handle: Some(alias),
             node: None,
         }
     }
@@ -171,22 +198,25 @@ impl HubHistory {
         &self,
         now_ms: u64,
         route: Route,
+        space: SpaceId,
         op: WorkOp,
     ) -> impl Future<Output = Result<WorkAnswer, LedgerFailure>> + Send + 'static {
         let decided = self
             .history
-            .decided(move |log| run_work(log, now_ms, &route, op));
+            .decided(move |log| run_work(log, now_ms, &route, space, op));
         async move { answered(decided.await) }
     }
 
     fn recall(
         &self,
         session: String,
+        space: SpaceId,
+        tree: SpaceTree,
         read: HistoryRead,
     ) -> impl Future<Output = Result<HistoryAnswer, LedgerFailure>> + Send + 'static {
         let decided = self
             .history
-            .decided(move |log| run_read(log, &session, read));
+            .decided(move |log| run_read(log, &session, space, &tree, read));
         async move { answered(decided.await) }
     }
 
@@ -197,55 +227,71 @@ impl HubHistory {
         session: String,
         node: String,
         durable: Option<String>,
-        owner: Option<OwnerParticipant>,
+        origin: NoteOrigin,
         note: HistoryNote,
         now_ms: u64,
     ) {
-        self.history.report(move |log| match note {
-            HistoryNote::Reached {
-                sender_route,
-                message_id,
-                name,
-                handle,
-                status,
-                reason,
-            } => {
-                let queued = if let Some(owner) = owner {
-                    // History notes normally upsert a row (e.g. catch-up).
-                    // Never let one manufacture an owner reply capability.
-                    let Some(session) = owner.recipient(log, &sender_route, &message_id, false)?
-                    else {
-                        return Ok(());
-                    };
-                    Some(session)
-                } else {
-                    match (durable, log.recorded(&sender_route, &message_id)?) {
-                        (Some(durable), Some(seq)) => log
-                            .deliveries(&[seq])?
-                            .into_iter()
-                            .any(|delivery| delivery.recipient_session == durable)
-                            .then_some(durable),
-                        _ => None,
-                    }
-                };
-                log.transition_on_node(
-                    &sender_route,
-                    &message_id,
-                    &MessageRecipient {
-                        session: queued.unwrap_or(session),
-                        name: Some(name),
-                        handle,
-                    },
-                    Some(&node),
-                    &status,
-                    reason.as_deref(),
-                    now_ms,
-                )
+        self.history.report(move |log| {
+            // Catch-up creates a delivery row. Never let a note make a
+            // session a party to someone else's direct conversation.
+            if let NoteOrigin::CatchUp(space, tree) = &origin {
+                let (route, id) = note.message();
+                if !log.thread_of(route, id)?.is_some_and(|position| {
+                    position
+                        .audience
+                        .topic()
+                        .is_some_and(|key| tree.access(*space, ItemKind::Topic, key).is_some())
+                }) {
+                    return Ok(());
+                }
             }
-            HistoryNote::Seen {
-                sender_route,
-                message_id,
-            } => log.mark_seen(&session, &sender_route, &message_id),
+            match note {
+                HistoryNote::Reached {
+                    sender_route,
+                    message_id,
+                    name,
+                    handle,
+                    status,
+                    reason,
+                } => {
+                    let queued = if let NoteOrigin::Owner(owner) = origin {
+                        // History notes normally upsert a row (e.g. catch-up).
+                        // Never let one manufacture an owner reply capability.
+                        let Some(session) =
+                            owner.recipient(log, &sender_route, &message_id, false)?
+                        else {
+                            return Ok(());
+                        };
+                        Some(session)
+                    } else {
+                        match (durable, log.recorded(&sender_route, &message_id)?) {
+                            (Some(durable), Some(seq)) => log
+                                .deliveries(&[seq])?
+                                .into_iter()
+                                .any(|delivery| delivery.recipient_session == durable)
+                                .then_some(durable),
+                            _ => None,
+                        }
+                    };
+                    log.transition_on_node(
+                        &sender_route,
+                        &message_id,
+                        &MessageRecipient {
+                            session: queued.unwrap_or(session),
+                            name: (!name.is_empty()).then_some(name),
+                            handle,
+                        },
+                        Some(&node),
+                        &status,
+                        reason.as_deref(),
+                        now_ms,
+                    )
+                }
+                HistoryNote::Seen {
+                    sender_route,
+                    message_id,
+                } => log.mark_seen(&session, &sender_route, &message_id),
+            }
         });
     }
 }
@@ -264,18 +310,55 @@ fn run_work(
     log: &mut MessageLog,
     now_ms: u64,
     route: &Route,
-    op: WorkOp,
+    space: SpaceId,
+    mut op: WorkOp,
 ) -> Result<WorkAnswer, MessageLogError> {
     let session = route.session.to_string();
-    Ok(match op {
-        WorkOp::Check { groups } => {
+    match &mut op {
+        WorkOp::Check { groups, .. }
+        | WorkOp::Claim { groups, .. }
+        | WorkOp::Skipped { groups, .. } => {
+            for group in groups {
+                if group.contains('/') {
+                    return Err(WorkRefusal::UnknownGroup(group.clone()).into());
+                }
+                *group = scoped(space, group);
+            }
+        }
+        WorkOp::Release { work, .. }
+        | WorkOp::Renew { work, .. }
+        | WorkOp::Finish { work, .. }
+        | WorkOp::Pause { work, .. }
+        | WorkOp::Manage { work, .. } => log.require_work(space, work)?,
+        #[cfg(debug_assertions)]
+        WorkOp::Item { work } => log.require_work(space, work)?,
+        _ => {}
+    }
+    let mut answer = match op {
+        WorkOp::Check { groups, .. } => {
             for group in &groups {
-                log.group(group)?;
+                log.group(group).map_err(|error| match error {
+                    MessageLogError::Refused(WorkRefusal::UnknownGroup(_)) => {
+                        WorkRefusal::UnknownGroup(split_scoped(group).1.into()).into()
+                    }
+                    other => other,
+                })?;
             }
             WorkAnswer::Done
         }
         WorkOp::Groups => WorkAnswer::Groups {
-            groups: log.groups()?,
+            groups: log
+                .groups()?
+                .into_iter()
+                .filter_map(|mut group| {
+                    let (home, name) = split_scoped(&group.name);
+                    if home != space {
+                        return None;
+                    }
+                    group.name = name.to_owned();
+                    Some(group)
+                })
+                .collect(),
         },
         WorkOp::Claim {
             name,
@@ -340,7 +423,7 @@ fn run_work(
                 ..WorkFilter::default()
             };
             WorkAnswer::Items {
-                items: log.work(&filter, None, rows(limit))?,
+                items: log.work_in(space, &filter, None, rows(limit))?,
                 cut: false,
             }
         }
@@ -348,7 +431,7 @@ fn run_work(
             let mut skipped = Vec::new();
             log.for_each_pending(&groups, &session, |item| {
                 if let Some(hold) = admission.passes_over(&item, route) {
-                    skipped.push((item.group, hold));
+                    skipped.push((split_scoped(&item.group).1.into(), hold));
                 }
             })?;
             WorkAnswer::Skipped {
@@ -364,7 +447,7 @@ fn run_work(
                 ..WorkFilter::default()
             };
             WorkAnswer::Items {
-                items: log.work_changed_after(&filter, after, rows(limit))?,
+                items: log.work_in(space, &filter, Some(after), rows(limit))?,
                 cut: false,
             }
         }
@@ -386,29 +469,69 @@ fn run_work(
         WorkOp::Item { work } => WorkAnswer::Item {
             item: Box::new(log.work_item(&work)?),
         },
-    })
+    };
+    let plain = |item: &mut WorkItem| {
+        item.group = split_scoped(&item.group).1.to_owned();
+        plain_message(&mut item.message, space);
+    };
+    match &mut answer {
+        WorkAnswer::Claimed { claim: Some(claim) } => plain(&mut claim.item),
+        WorkAnswer::Item { item } | WorkAnswer::Managed { item, .. } => plain(item),
+        WorkAnswer::Items { items, .. } => items.iter_mut().for_each(plain),
+        _ => {}
+    }
+    Ok(answer)
+}
+
+fn plain_message(stored: &mut StoredMessage, space: SpaceId) {
+    if let MessageAudience::Topic(topic) = &mut stored.message.audience {
+        let (home, name) = split_scoped(topic);
+        *topic = name.to_owned();
+        if home != space {
+            let sender = &mut stored.message.sender;
+            sender.name.clear();
+            sender.handle = None;
+            sender.cwd = None;
+            sender.node = None;
+            sender.node_label = None;
+            sender.hook = None;
+            sender.token = None;
+        }
+    }
 }
 
 fn run_read(
     log: &mut MessageLog,
     session: &str,
+    space: SpaceId,
+    tree: &SpaceTree,
     read: HistoryRead,
 ) -> Result<HistoryAnswer, MessageLogError> {
-    Ok(match read {
+    let visible = |key: &str| tree.access(space, ItemKind::Topic, key).is_some();
+    let mut answer = match read {
         HistoryRead::Unseen { patterns, limit } => HistoryAnswer::Messages {
             messages: log.unseen(
                 session,
                 |topic| {
-                    patterns
-                        .iter()
-                        .any(|pattern| pattern_matches(pattern, topic))
+                    visible(topic)
+                        && patterns
+                            .iter()
+                            .any(|pattern| pattern_matches(pattern, split_scoped(topic).1))
                 },
                 rows(limit),
             )?,
             cut: false,
         },
         HistoryRead::Directory => HistoryAnswer::Directory {
-            topics: log.directory()?,
+            topics: log
+                .directory()?
+                .into_iter()
+                .filter(|row| visible(&row.topic))
+                .map(|mut row| {
+                    row.topic = split_scoped(&row.topic).1.to_owned();
+                    row
+                })
+                .collect(),
         },
         HistoryRead::Topics {
             pattern,
@@ -420,10 +543,12 @@ fn run_read(
                     log.directory()?
                         .into_iter()
                         .map(|summary| summary.topic)
-                        .filter(|topic| pattern_matches(&pattern, topic))
+                        .filter(|topic| {
+                            visible(topic) && pattern_matches(&pattern, split_scoped(topic).1)
+                        })
                         .collect(),
                 ),
-                None => HistoryChannel::Broadcast,
+                None => HistoryChannel::BroadcastIn(space),
             };
             HistoryAnswer::Messages {
                 messages: log.history(&channel, before, rows(limit))?,
@@ -431,16 +556,39 @@ fn run_read(
             }
         }
         HistoryRead::Channels => HistoryAnswer::Channels {
-            channels: log.channels(session)?,
+            channels: log
+                .channels_in(session, Some(space))?
+                .into_iter()
+                .filter_map(|mut row| {
+                    if let MessageChannel::Topic(key) = &mut row.channel {
+                        if !visible(key) {
+                            return None;
+                        }
+                        *key = split_scoped(key).1.to_owned();
+                    }
+                    Some(row)
+                })
+                .collect(),
         },
         HistoryRead::Page {
             channel,
             before,
             limit,
         } => {
+            if matches!(&channel, ChannelRead::Topic { topic } | ChannelRead::Thread { topic, .. } if topic.contains('/'))
+            {
+                return Ok(HistoryAnswer::Page {
+                    messages: Vec::new(),
+                    deliveries: Vec::new(),
+                    cut: false,
+                });
+            }
             let (channel, thread_topic) = match channel {
-                ChannelRead::Topic { topic } => (HistoryChannel::Topics(vec![topic]), None),
-                ChannelRead::Broadcast => (HistoryChannel::Broadcast, None),
+                ChannelRead::Topic { topic } => (
+                    HistoryChannel::Topics(vec![tree.topic(space, &topic)]),
+                    None,
+                ),
+                ChannelRead::Broadcast => (HistoryChannel::BroadcastIn(space), None),
                 ChannelRead::Direct { peer } => (
                     HistoryChannel::Direct {
                         session: session.to_owned(),
@@ -448,7 +596,10 @@ fn run_read(
                     },
                     None,
                 ),
-                ChannelRead::Thread { topic, root } => (HistoryChannel::Thread(root), Some(topic)),
+                ChannelRead::Thread { topic, root } => (
+                    HistoryChannel::Thread(root),
+                    Some(tree.topic(space, &topic)),
+                ),
             };
             let mut messages = log.history(&channel, before, rows(limit))?;
             if let Some(topic) = thread_topic {
@@ -456,7 +607,11 @@ fn run_read(
             }
             let seqs: Vec<i64> = messages.iter().map(|message| message.seq).collect();
             HistoryAnswer::Page {
-                deliveries: log.deliveries(&seqs)?,
+                deliveries: log
+                    .deliveries(&seqs)?
+                    .into_iter()
+                    .filter(|delivery| !tree.is_divided() || delivery.recipient_session == session)
+                    .collect(),
                 messages,
                 cut: false,
             }
@@ -470,7 +625,7 @@ fn run_read(
             let root = log
                 .thread_of(&sender_route, &message_id)?
                 .map(|position| position.root)
-                .filter(|root| root.message.audience.topic().is_some());
+                .filter(|root| root.message.audience.topic().is_some_and(visible));
             let messages = match &root {
                 Some(root) => {
                     log.history(&HistoryChannel::Thread(root.seq), before, rows(limit))?
@@ -486,7 +641,21 @@ fn run_read(
         HistoryRead::Version => HistoryAnswer::Version {
             version: log.version()?,
         },
-    })
+    };
+    let plain = |message: &mut StoredMessage| plain_message(message, space);
+    match &mut answer {
+        HistoryAnswer::Page { messages, .. } | HistoryAnswer::Messages { messages, .. } => {
+            messages.iter_mut().for_each(plain)
+        }
+        HistoryAnswer::Thread { root, messages, .. } => {
+            if let Some(root) = root {
+                plain(root);
+            }
+            messages.iter_mut().for_each(plain);
+        }
+        _ => {}
+    }
+    Ok(answer)
 }
 
 impl<S> RouterState<S> {
@@ -512,6 +681,39 @@ impl<S> RouterState<S> {
 }
 
 impl<S: MailStore> RouterState<S> {
+    fn note_origin(
+        &mut self,
+        endpoint: u64,
+        route: &Route,
+        note: &mut HistoryNote,
+    ) -> Option<NoteOrigin> {
+        let (sender, message) = note.message();
+        if matches!(note, HistoryNote::Reached { .. }) && owner_target(sender) {
+            return self
+                .owner_participant(endpoint, route)
+                .map(NoteOrigin::Owner);
+        }
+        let tree = self.tree().ok()?;
+        if !tree.is_divided() {
+            return Some(NoteOrigin::Routed);
+        }
+        let peer = self.peer(&route.target())?.clone();
+        let space = self.assigned(&tree, route.session, peer.space())?;
+        let linked = self.link_to(endpoint, &peer, sender, message).ok()?;
+        if self
+            .peer(sender)
+            .is_none_or(|sender| sender.space() != space)
+            && let HistoryNote::Reached { name, handle, .. } = note
+        {
+            name.clear();
+            *handle = None;
+        }
+        Some(match linked {
+            Some(_) => NoteOrigin::Routed,
+            None => NoteOrigin::CatchUp(space, tree),
+        })
+    }
+
     /// The queue a publication reaches the persistent agent at that the
     /// session `route` names runs as, while it holds the agent's alias.
     fn durable_queue(&self, endpoint: u64, route: &Route) -> Option<String> {
@@ -543,25 +745,34 @@ impl<S: MailStore> MailConnection<S> {
         route: &str,
         mut op: WorkOp,
     ) -> Result<Option<MailTask>, MailError> {
-        if matches!(
-            op,
-            WorkOp::Claim {
-                handle: Some(_),
-                ..
-            }
-        ) {
-            self.router.refresh_detached();
-        }
+        self.router.refresh_detached();
         let router = &self.router.0;
         let (route, outbound) = {
             let state = lock(&router.state);
             state.helloed(self.endpoint)?;
-            let route = state.attested_route(self.endpoint, route);
-            if let (Ok(route), WorkOp::Claim { handle, .. }) = (&route, &mut op) {
+            let route = state
+                .attested_route(self.endpoint, route)
+                .and_then(|route| {
+                    let space = state
+                        .peer(&route.target())
+                        .map(PeerInfo::space)
+                        .or_else(|| match &op {
+                            WorkOp::Check { space, .. } => {
+                                state.space_of(route.session, space.unwrap_or(GENERAL))
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(|| LedgerFailure::failed(NOT_ATTESTED))?;
+                    Ok((route, space))
+                });
+            if let (Ok((route, space)), WorkOp::Claim { handle, .. }) = (&route, &mut op) {
                 handle.take_if(|handle| {
-                    !state.owners.get(handle.as_str()).is_some_and(|owner| {
-                        owner.endpoint == self.endpoint && owner.session == route.session
-                    })
+                    !state
+                        .owners
+                        .get(&scoped(*space, handle))
+                        .is_some_and(|owner| {
+                            owner.endpoint == self.endpoint && owner.session == route.session
+                        })
                 });
             }
             (route, state.endpoints[&self.endpoint].outbound.clone())
@@ -572,7 +783,8 @@ impl<S: MailStore> MailConnection<S> {
             WorkOp::Pause { .. } | WorkOp::Manage { .. } | WorkOp::Finish { .. }
         )
         .then(|| Arc::clone(router));
-        let working = route.and_then(|route| Ok(router.ledger()?.work(now, route, op)));
+        let working =
+            route.and_then(|(route, space)| Ok(router.ledger()?.work(now, route, space, op)));
         Ok(Some(Box::pin(async move {
             let result = match working {
                 Ok(working) => working.await,
@@ -595,17 +807,32 @@ impl<S: MailStore> MailConnection<S> {
         route: &str,
         read: HistoryRead,
     ) -> Result<Option<MailTask>, MailError> {
+        self.router.refresh_detached();
         let router = &self.router.0;
         let (route, outbound) = {
             let state = lock(&router.state);
             state.helloed(self.endpoint)?;
             (
-                state.attested_route(self.endpoint, route),
+                state
+                    .attested_route(self.endpoint, route)
+                    .and_then(|route| {
+                        let peer = state
+                            .peer(&route.target())
+                            .ok_or_else(|| LedgerFailure::failed(NOT_ATTESTED))?;
+                        Ok((
+                            route,
+                            peer.space(),
+                            state.tree().map_err(LedgerFailure::failed)?,
+                        ))
+                    }),
                 state.endpoints[&self.endpoint].outbound.clone(),
             )
         };
-        let reading =
-            route.and_then(|route| Ok(router.ledger()?.recall(route.session.to_string(), read)));
+        let reading = route.and_then(|(route, space, tree)| {
+            Ok(router
+                .ledger()?
+                .recall(route.session.to_string(), space, tree, read))
+        });
         Ok(Some(Box::pin(async move {
             let result = match reading {
                 Ok(reading) => reading.await,
@@ -621,30 +848,22 @@ impl<S: MailStore> MailConnection<S> {
         })))
     }
 
-    pub(super) fn note(&self, route: &str, note: HistoryNote) -> Result<(), MailError> {
+    pub(super) fn note(&self, route: &str, mut note: HistoryNote) -> Result<(), MailError> {
         let router = &self.router.0;
-        let (route, durable, owner, node) = {
+        let (session, durable, origin, node) = {
             let mut state = lock(&router.state);
             state.helloed(self.endpoint)?;
-            let route = state.attested_route(self.endpoint, route);
-            let durable = route
-                .as_ref()
-                .ok()
-                .and_then(|route| state.durable_queue(self.endpoint, route));
-            let owner = if matches!(&note, HistoryNote::Reached {sender_route, ..} if owner_target(sender_route))
-            {
-                let Ok(route) = &route else { return Ok(()) };
-                let Some(participant) = state.owner_participant(self.endpoint, route) else {
-                    return Ok(());
-                };
-                Some(participant)
-            } else {
-                None
+            let Ok(route) = state.attested_route(self.endpoint, route) else {
+                return Ok(());
+            };
+            let durable = state.durable_queue(self.endpoint, &route);
+            let Some(origin) = state.note_origin(self.endpoint, &route, &mut note) else {
+                return Ok(());
             };
             (
-                route,
+                route.session.to_string(),
                 durable,
-                owner,
+                origin,
                 state.endpoints[&self.endpoint].node.id.clone(),
             )
         };
@@ -652,13 +871,12 @@ impl<S: MailStore> MailConnection<S> {
             HistoryNote::Reached { status, .. } => NOTED_STATUSES.contains(&status.as_str()),
             HistoryNote::Seen { .. } => true,
         };
-        if let (Ok(route), Ok(ledger), true) = (route, router.ledger(), noted) {
-            let session = route.session.to_string();
+        if let (Ok(ledger), true) = (router.ledger(), noted) {
             ledger.note(
                 session,
                 node,
                 durable,
-                owner,
+                origin,
                 note,
                 (router.options.clock)(),
             );
@@ -713,7 +931,7 @@ impl<S: MailStore> MailConnection<S> {
             let node = placed
                 .as_ref()
                 .ok()
-                .and_then(|_| state.recipient_node(&target));
+                .and_then(|_| state.recipient_node(&target, delivery.sender.viewer));
             (
                 placed,
                 state.endpoints[&self.endpoint].outbound.clone(),
@@ -827,12 +1045,21 @@ impl<S: MailStore> MailConnection<S> {
         if let Some(earlier) = earlier {
             let router = self.router.clone();
             return Ok(Box::pin(async move {
-                let earlier = router.resend(&request, *earlier).await;
+                let (receipt, replay) = match router
+                    .resend(&request, *earlier, delivery.sender.viewer)
+                    .await
+                {
+                    Ok(earlier) => (earlier.send_receipt(), Some(earlier.sender_route())),
+                    Err(reason) => (
+                        SendReceipt::new(STATUS_REFUSED, &message_id, Some(reason)),
+                        None,
+                    ),
+                };
                 let _ = outbound
                     .send_async(MailFrame::Sent {
                         id,
-                        receipt: earlier.send_receipt(),
-                        replay: Some(earlier.sender_route()),
+                        receipt,
+                        replay,
                     })
                     .await;
             }));
@@ -844,8 +1071,8 @@ impl<S: MailStore> MailConnection<S> {
                 .map(|stamp| {
                     (
                         stamp,
-                        state.qualified(&target),
-                        state.recipient_node(&target),
+                        state.qualified(&target, delivery.sender.viewer),
+                        state.recipient_node(&target, delivery.sender.viewer),
                     )
                 })
         };
@@ -990,6 +1217,31 @@ pub(super) fn outcomes(receipts: &[RecipientReceipt]) -> Vec<Outcome> {
 }
 
 impl<S: MailStore> RouterState<S> {
+    fn publication_channel(&self, delivery: &Delivery) -> Result<PeerAudience, PublishRefusal> {
+        let space = delivery.sender.viewer.unwrap_or(GENERAL);
+        let tree = self.tree().map_err(|error| unrecorded(&error))?;
+        if space != GENERAL && tree.get(space).is_none() {
+            return Err(PublishRefusal::new(
+                PublishRefusalKind::Refused,
+                NOT_ATTESTED,
+            ));
+        }
+        let Some(topic) = delivery.audience.topic() else {
+            return Ok(delivery.audience.clone());
+        };
+        let topic = tree.topic(space, topic);
+        if !matches!(
+            tree.access(space, ItemKind::Topic, &topic),
+            Some(Access::Home | Access::Use)
+        ) {
+            return Err(PublishRefusal::new(
+                PublishRefusalKind::Refused,
+                TOPIC_READ_ONLY,
+            ));
+        }
+        Ok(PeerAudience::Topic { topic })
+    }
+
     /// Attests the sender of `delivery` from `publisher`, counting it
     /// against its rates, and places it in its chain.
     fn published(
@@ -1016,12 +1268,25 @@ impl<S: MailStore> RouterState<S> {
     pub(super) fn reachable(
         &mut self,
         sender: Option<&PeerInfo>,
+        space: SpaceId,
+        key: &PeerAudience,
     ) -> Result<(Vec<PeerInfo>, Vec<Subscriber>), PublishRefusal> {
-        let subscribers = self.durable_subscribers()?;
+        let tree = self.tree().map_err(|error| unrecorded(&error))?;
+        let reaches = |recipient| match key {
+            PeerAudience::Direct => true,
+            PeerAudience::Topic { topic } => {
+                tree.access(recipient, ItemKind::Topic, topic).is_some()
+            }
+            PeerAudience::Broadcast => space == recipient,
+        };
+        let mut subscribers = self.durable_subscribers()?;
+        subscribers.retain(|subscriber| reaches(split_scoped(&subscriber.alias).0));
         let peers = self
             .listed()
             .into_iter()
-            .filter(|peer| sender.is_none_or(|sender| peer.target != sender.target))
+            .filter(|peer| {
+                reaches(peer.space()) && sender.is_none_or(|sender| peer.target != sender.target)
+            })
             .collect();
         Ok((peers, subscribers))
     }
@@ -1060,6 +1325,7 @@ impl<S: MailStore> RouterState<S> {
         root: Option<&str>,
         publisher: Option<&str>,
         subscribers: &[Subscriber],
+        peers: &[PeerInfo],
     ) -> Option<RootAuthor> {
         let root = root.filter(|root| publisher != Some(*root))?;
         if let Some(agent) = root.strip_prefix(AGENT_PRINCIPAL) {
@@ -1081,7 +1347,10 @@ impl<S: MailStore> RouterState<S> {
                 let mut peer = endpoint
                     .roster
                     .iter()
-                    .find(|peer| peer.session_id.to_string() == session)?
+                    .find(|peer| {
+                        peer.session_id.to_string() == session
+                            && peers.iter().any(|allowed| allowed.target == peer.target)
+                    })?
                     .clone();
                 if !self.owns(id, &peer) {
                     peer.handle = None;
@@ -1103,6 +1372,13 @@ impl<S: MailStore> RouterState<S> {
         key: String,
     ) -> Result<KeyedRequest, (&'static str, &'static str)> {
         let sender = self.identify(endpoint, delivery)?;
+        if delivery.audience.is_direct()
+            && destination != OWNER_SESSION
+            && !owner_target(destination)
+        {
+            self.authorize(destination, delivery)
+                .map_err(|reason| (STATUS_REFUSED, reason))?;
+        }
         let principal = self
             .key_principal(endpoint, &sender, delivery.sender.hook.as_deref())
             .map_err(|error| {
@@ -1115,14 +1391,19 @@ impl<S: MailStore> RouterState<S> {
 
     /// Only for a newly resolved audience, under the same lock. A route is
     /// attested by its host's registration, a queue by the pinned agent.
-    pub(super) fn recipient_node(&mut self, target: &str) -> Option<String> {
+    pub(super) fn recipient_node(
+        &mut self,
+        target: &str,
+        viewer: Option<SpaceId>,
+    ) -> Option<String> {
         if let Some(address) = target.strip_prefix(HANDLE_PREFIX) {
             let address = parse_handle_address(address).ok()?;
             let (alias, agent) = match address.split_once(AGENT_SEPARATOR) {
                 Some((alias, id)) => (alias, Some(id.parse::<AgentId>().ok()?)),
                 None => (address.as_str(), None),
             };
-            return match self.store.resolve(alias, agent.as_ref()) {
+            let key = self.alias_for(viewer, alias, agent).ok()?;
+            return match self.store.resolve(&key, agent.as_ref()) {
                 Ok(Resolution::Agent { agent, .. }) => Some(agent.node),
                 _ => None,
             };
@@ -1139,14 +1420,17 @@ impl<S: MailStore> RouterState<S> {
 
     /// `target` naming the persistent agent an `@alias` resolves to now, so
     /// a resend reaches that agent even once the alias changes hands.
-    pub(super) fn qualified(&mut self, target: &str) -> String {
+    pub(super) fn qualified(&mut self, target: &str, viewer: Option<SpaceId>) -> String {
         let Some(Ok(alias)) = target.strip_prefix(HANDLE_PREFIX).map(parse_handle_address) else {
             return target.to_owned();
         };
         if alias.contains(AGENT_SEPARATOR) {
             return handle_address(&alias);
         }
-        match self.store.resolve(&alias, None) {
+        let Ok(key) = self.alias_for(viewer, &alias, None) else {
+            return target.into();
+        };
+        match self.store.resolve(&key, None) {
             Ok(Resolution::Agent { agent, .. }) => Destination::durable_target(&alias, agent.id),
             _ => handle_address(&alias),
         }
@@ -1189,13 +1473,50 @@ impl<S: MailStore> MailRouter<S> {
         })?;
         check_publication(&delivery.audience, &delivery.text)
             .map_err(|reason| PublishRefusal::new(PublishRefusalKind::Refused, reason))?;
+        self.refresh_detached();
+        let (space, channel) = {
+            let state = lock(&router.state);
+            if let Publisher::Session(endpoint) = publisher {
+                state
+                    .identify(endpoint, &mut delivery)
+                    .map_err(|(status, reason)| {
+                        PublishRefusal::new(refusal_kind(status), reason)
+                    })?;
+            }
+            let space = delivery.sender.viewer.unwrap_or(GENERAL);
+            (space, state.publication_channel(&delivery)?)
+        };
+        let visible = |mut answered: Answered<PublishReceipt>| {
+            let mut state = lock(&router.state);
+            let receipt = &mut answered.answer;
+            if !state.tree().is_ok_and(|tree| !tree.is_divided()) {
+                receipt.recipients.retain(|recipient| {
+                    state
+                        .target_space(Some(space), &recipient.target)
+                        .is_ok_and(|(home, _)| home == space)
+                });
+                if receipt.audience.topic().is_some() {
+                    receipt.skipped = 0;
+                }
+            }
+            receipt.queued.retain_mut(|work| {
+                let (home, name) = split_scoped(&work.group);
+                work.group = name.into();
+                home == space
+            });
+            answered
+        };
         let Some(key) = key else {
             return self
-                .publish_once(delivery, &publisher, None)
+                .publish_once(delivery, &publisher, &channel, None)
                 .await
-                .map(Answered::fresh);
+                .map(Answered::fresh)
+                .map(visible);
         };
-        let destination = delivery.audience.topic().unwrap_or_default().to_owned();
+        let destination = channel
+            .topic()
+            .map(str::to_owned)
+            .unwrap_or_else(|| scoped(space, ""));
         let request = match &publisher {
             Publisher::Session(endpoint) => {
                 self.refresh_detached();
@@ -1220,7 +1541,7 @@ impl<S: MailStore> MailRouter<S> {
         match admitted {
             Admitted::Fresh => {
                 let published = self
-                    .publish_once(delivery, &publisher, Some(request.clone()))
+                    .publish_once(delivery, &publisher, &channel, Some(request.clone()))
                     .await;
                 if published
                     .as_ref()
@@ -1230,14 +1551,17 @@ impl<S: MailStore> MailRouter<S> {
                         .history
                         .report(move |log| requests::abandon(log, &request));
                 }
-                published.map(Answered::fresh)
+                published.map(Answered::fresh).map(visible)
             }
             Admitted::Earlier(earlier) => {
-                let earlier = self.resend(&request, *earlier).await;
-                Ok(Answered {
+                let earlier = self
+                    .resend(&request, *earlier, delivery.sender.viewer)
+                    .await
+                    .map_err(|reason| PublishRefusal::new(PublishRefusalKind::Refused, reason))?;
+                Ok(visible(Answered {
                     answer: earlier.publish_receipt(),
                     replay: Some(earlier.sender_route()),
-                })
+                }))
             }
         }
     }
@@ -1248,16 +1572,18 @@ impl<S: MailStore> MailRouter<S> {
         &self,
         mut delivery: Delivery,
         publisher: &Publisher,
+        channel: &PeerAudience,
         request: Option<KeyedRequest>,
     ) -> Result<PublishReceipt, PublishRefusal> {
         let router = &self.0;
         let ledger = router.ledger().map_err(|failure| {
             PublishRefusal::new(PublishRefusalKind::Unavailable, failure.reason())
         })?;
-        let thread = self.thread_reply(&mut delivery, ledger).await?;
+        let space = delivery.sender.viewer.unwrap_or(GENERAL);
+        let thread = self.thread_reply(&mut delivery, ledger, channel).await?;
         if request.is_none()
             && let Some(receipt) = self
-                .republish(&mut delivery, publisher, ledger, thread.as_ref())
+                .republish(&mut delivery, publisher, ledger, channel, thread.as_ref())
                 .await?
         {
             return Ok(receipt);
@@ -1266,22 +1592,41 @@ impl<S: MailStore> MailRouter<S> {
             Some(_) => 0,
             None => ledger
                 .history
-                .group_destinations(&delivery.audience)
+                .group_destinations(channel)
                 .await
                 .map_err(|error| unrecorded(&error))?,
         };
-        let room = recipient_room(groups, ledger.max_fanout)
-            .map_err(|reason| PublishRefusal::new(PublishRefusalKind::GroupFull, reason))?;
+        let foreign = channel
+            .topic()
+            .is_some_and(|key| split_scoped(key).0 != space);
+        let room = recipient_room(groups, ledger.max_fanout).map_err(|reason| {
+            PublishRefusal::new(
+                PublishRefusalKind::GroupFull,
+                if foreign {
+                    TOPIC_FULL.to_owned()
+                } else {
+                    reason
+                },
+            )
+        })?;
         self.refresh_detached();
         let now = (router.options.clock)();
         let (stamp, chosen, skipped, place, principal, recipients) = {
             let mut state = lock(&router.state);
             let (stamp, sender) =
                 state.published(publisher, &mut delivery, now, &router.options)?;
+            if delivery.sender.viewer.unwrap_or(GENERAL) != space
+                || state.publication_channel(&delivery)? != *channel
+            {
+                return Err(PublishRefusal::new(
+                    PublishRefusalKind::Refused,
+                    TOPIC_CONFLICT,
+                ));
+            }
             let principal = state.principal(publisher, sender.as_ref())?;
-            let (peers, subscribers) = state.reachable(sender.as_ref())?;
+            let (peers, subscribers) = state.reachable(sender.as_ref(), space, channel)?;
             let author = thread.as_ref().and_then(|(_, root)| {
-                state.root_author(root.as_deref(), principal.as_deref(), &subscribers)
+                state.root_author(root.as_deref(), principal.as_deref(), &subscribers, &peers)
             });
             let place = thread.map(|(thread, _)| ThreadPlace {
                 thread,
@@ -1303,14 +1648,23 @@ impl<S: MailStore> MailRouter<S> {
                 .map(|destination| {
                     (
                         destination.recipient(),
-                        state.recipient_node(&destination.target),
+                        state.recipient_node(&destination.target, delivery.sender.viewer),
                     )
                 })
                 .collect::<Vec<_>>();
             (stamp, chosen, skipped, place, principal, recipients)
         };
         delivery.thread = place.as_ref().map(|place| ThreadStamp::new(&place.thread));
-        let entry = delivery.history_entry((router.options.clock)());
+        let mut entry = delivery.history_entry((router.options.clock)());
+        if let Some(key) = channel.topic() {
+            entry.audience = MessageAudience::Topic(key.to_owned());
+            if split_scoped(key).0 != space {
+                let mut copy = delivery.clone();
+                lock(&router.state).redact_sender(&mut copy, split_scoped(key).0);
+                entry.sender = copy.sender.history_entry();
+                entry.sender.token = None;
+            }
+        }
         let max_work = ledger.max_fanout.saturating_sub(chosen.len());
         let author = place.as_ref().and_then(|place| place.author.clone());
         let plan = Plan {
@@ -1333,7 +1687,8 @@ impl<S: MailStore> MailRouter<S> {
                         } else {
                             recipients
                         };
-                        let recorded = match log.record_routed_fan_out(
+                        let recorded = match log.record_in(
+                            space,
                             &entry,
                             principal.as_deref(),
                             recipients
@@ -1376,7 +1731,17 @@ impl<S: MailStore> MailRouter<S> {
                     | WorkRefusal::GroupFanout { .. } => PublishRefusalKind::GroupFull,
                     _ => PublishRefusalKind::Unavailable,
                 };
-                PublishRefusal::new(kind, refusal.to_string())
+                let reason = if foreign && kind == PublishRefusalKind::GroupFull {
+                    TOPIC_FULL.to_owned()
+                } else {
+                    match refusal {
+                        WorkRefusal::BacklogFull(group) => {
+                            WorkRefusal::BacklogFull(split_scoped(&group).1.into()).to_string()
+                        }
+                        other => other.to_string(),
+                    }
+                };
+                PublishRefusal::new(kind, reason)
             })?
             .map_err(key_refusal)?
             .map_err(|reason| PublishRefusal::new(PublishRefusalKind::Refused, reason))?;
@@ -1424,6 +1789,7 @@ impl<S: MailStore> MailRouter<S> {
         &self,
         delivery: &mut Delivery,
         ledger: &HubHistory,
+        channel: &PeerAudience,
     ) -> Result<Option<(MessageThread, Option<String>)>, PublishRefusal> {
         delivery.thread = None;
         let sender_route = delivery.reply_sender.take();
@@ -1432,11 +1798,31 @@ impl<S: MailStore> MailRouter<S> {
         };
         let refused = |reason: &str| PublishRefusal::new(PublishRefusalKind::Refused, reason);
         let sender_route = sender_route.ok_or_else(|| refused(UNKNOWN_THREAD))?;
+        let viewer = delivery.sender.viewer.unwrap_or(GENERAL);
+        let session = delivery.sender.route.session.to_string();
         let position = ledger
             .history
             .query({
                 let (sender_route, message_id) = (sender_route.clone(), message_id.clone());
-                move |log| log.thread_of(&sender_route, &message_id)
+                move |log| {
+                    let Some(position) = log.thread_of(&sender_route, &message_id)? else {
+                        return Ok(None);
+                    };
+                    let visible = match &position.audience {
+                        MessageAudience::Direct => {
+                            position.root.message.sender.session == session
+                                || log
+                                    .deliveries(&[position.seq])?
+                                    .iter()
+                                    .any(|d| d.recipient_session == session)
+                        }
+                        MessageAudience::Broadcast => {
+                            log.same_channel(position.seq, &position.audience, viewer)?
+                        }
+                        MessageAudience::Topic(_) => true,
+                    };
+                    Ok(visible.then_some(position))
+                }
             })
             .await
             .map_err(|error| unrecorded(&error))?
@@ -1444,7 +1830,15 @@ impl<S: MailStore> MailRouter<S> {
         let Some(topic) = position.audience.topic() else {
             return Err(refused(NO_THREAD));
         };
-        if delivery.audience.topic() != Some(topic) {
+        if lock(&self.0.state)
+            .tree()
+            .map_err(|e| unrecorded(&e))?
+            .access(viewer, ItemKind::Topic, topic)
+            .is_none()
+        {
+            return Err(refused(UNKNOWN_THREAD));
+        }
+        if channel.topic() != Some(topic) {
             return Err(refused(THREAD_TOPIC_MISMATCH));
         }
         let root = position.root;
@@ -1471,17 +1865,25 @@ impl<S: MailStore> MailRouter<S> {
         delivery: &mut Delivery,
         publisher: &Publisher,
         ledger: &HubHistory,
+        channel: &PeerAudience,
         thread: Option<&(MessageThread, Option<String>)>,
     ) -> Result<Option<PublishReceipt>, PublishRefusal> {
         let router = &self.0;
         let (sender_route, message_id) =
             (delivery.sender.route.target(), delivery.message_id.clone());
+        let space = delivery.sender.viewer.unwrap_or(GENERAL);
+        let audience = channel.topic().map_or(MessageAudience::Broadcast, |key| {
+            MessageAudience::Topic(key.into())
+        });
         let recorded = ledger
             .history
             .query(move |log| {
                 let Some(seq) = log.recorded(&sender_route, &message_id)? else {
                     return Ok(None);
                 };
+                if !log.same_channel(seq, &audience, space)? {
+                    return Err(MessageLogError::TopicConflict);
+                }
                 Ok(Some((
                     log.deliveries(&[seq])?,
                     log.queued_work(seq)?,
@@ -1500,8 +1902,12 @@ impl<S: MailStore> MailRouter<S> {
             let author = match thread {
                 Some((_, root)) => {
                     let principal = state.principal(publisher, sender.as_ref())?;
-                    let subscribers = state.durable_subscribers()?;
-                    state.root_author(root.as_deref(), principal.as_deref(), &subscribers)
+                    let (peers, subscribers) = state.reachable(
+                        sender.as_ref(),
+                        delivery.sender.viewer.unwrap_or(GENERAL),
+                        channel,
+                    )?;
+                    state.root_author(root.as_deref(), principal.as_deref(), &subscribers, &peers)
                 }
                 None => None,
             };
@@ -1531,9 +1937,20 @@ impl<S: MailStore> MailRouter<S> {
     /// `earlier`, having sent the delivery its first attempt froze again,
     /// exactly, to each recipient whose outcome its run does not know yet
     /// within the delivery window. Nothing else goes out.
-    pub(super) async fn resend(&self, request: &KeyedRequest, mut earlier: Earlier) -> Earlier {
+    pub(super) async fn resend(
+        &self,
+        request: &KeyedRequest,
+        mut earlier: Earlier,
+        viewer: Option<SpaceId>,
+    ) -> Result<Earlier, &'static str> {
+        earlier.plan.delivery.sender.viewer = viewer;
+        if earlier.plan.delivery.audience.is_direct()
+            && let Some(destination) = earlier.plan.destinations.first()
+        {
+            lock(&self.0.state).authorize(&destination.target, &earlier.plan.delivery)?;
+        }
         if !earlier.resend {
-            return earlier;
+            return Ok(earlier);
         }
         let router = &self.0;
         let plan = &earlier.plan;
@@ -1559,7 +1976,7 @@ impl<S: MailStore> MailRouter<S> {
                 .history
                 .report(move |log| requests::settle(log, &request, learned));
         }
-        earlier
+        Ok(earlier)
     }
 
     /// The audience a recorded publication first had, each with its outcome

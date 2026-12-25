@@ -43,8 +43,10 @@ pub use requests::{
 };
 
 use crate::StateDir;
+use crate::id::SpaceId;
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError, to_i64};
+use crate::spaces::GENERAL;
 use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -349,6 +351,7 @@ pub enum HistoryChannel {
     /// Messages on any of these exact topics.
     Topics(Vec<String>),
     Broadcast,
+    BroadcastIn(SpaceId),
     /// Direct messages between `session` and `peer`, in either direction.
     Direct {
         session: String,
@@ -519,6 +522,30 @@ impl MessageLog {
         freeze: Option<Freeze<'_>>,
         expected_groups: Option<&[String]>,
     ) -> Result<Recorded, MessageLogError> {
+        self.record_in(
+            GENERAL,
+            message,
+            principal,
+            recipients,
+            max_work,
+            skipped,
+            freeze,
+            expected_groups,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_in<'a>(
+        &mut self,
+        space: SpaceId,
+        message: &NewMessage,
+        principal: Option<&str>,
+        recipients: impl IntoIterator<Item = (&'a MessageRecipient, Option<&'a str>)>,
+        max_work: usize,
+        skipped: usize,
+        freeze: Option<Freeze<'_>>,
+        expected_groups: Option<&[String]>,
+    ) -> Result<Recorded, MessageLogError> {
         let created = sql_ms(message.created_ms)?;
         let transaction = self
             .database
@@ -532,6 +559,12 @@ impl MessageLog {
         let (seq, inserted, skipped) = insert_message(&transaction, message, principal, skipped)?;
         let topic = message.audience.topic();
         if inserted {
+            if space != GENERAL && message.audience == MessageAudience::Broadcast {
+                transaction.execute(
+                    "UPDATE messages SET space_id = ?1 WHERE seq = ?2",
+                    params![space.to_string(), seq],
+                )?;
+            }
             if let Some(thread) = &message.thread {
                 check_thread(&transaction, thread, topic)?;
             }
@@ -541,6 +574,8 @@ impl MessageLog {
                 return Err(MessageLogError::TopicConflict);
             }
             insert_deliveries(&transaction, seq, recipients, created)?;
+        } else if !same_channel(&transaction, seq, &message.audience, space)? {
+            return Err(MessageLogError::TopicConflict);
         } else if expected_groups.is_none()
             && !transaction.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages m JOIN message_topics t ON t.name = m.topic
@@ -628,6 +663,15 @@ impl MessageLog {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    pub fn same_channel(
+        &self,
+        seq: i64,
+        audience: &MessageAudience,
+        space: SpaceId,
+    ) -> Result<bool, MessageLogError> {
+        same_channel(self.database.connection(), seq, audience, space)
     }
 
     /// How many matching recipients the fan-out of the message at `seq`
@@ -818,6 +862,13 @@ impl MessageLog {
                 vec![Value::Text(json_list(topics, "topics")?)],
             ),
             HistoryChannel::Broadcast => (BROADCAST_FILTER, Vec::new()),
+            HistoryChannel::BroadcastIn(space) => (
+                "m.kind = 'broadcast' AND coalesce(m.space_id, ?3) = ?4",
+                vec![
+                    Value::Text(GENERAL.to_string()),
+                    Value::Text(space.to_string()),
+                ],
+            ),
             HistoryChannel::Direct { session, peer } => (
                 DIRECT_FILTER,
                 vec![Value::Text(session.clone()), Value::Text(peer.clone())],
@@ -839,6 +890,14 @@ impl MessageLog {
     /// Every stored topic, the broadcasts, and `session`'s direct
     /// conversations, most recently active first.
     pub fn channels(&self, session: &str) -> Result<Vec<ChannelSummary>, MessageLogError> {
+        self.channels_in(session, None)
+    }
+
+    pub fn channels_in(
+        &self,
+        session: &str,
+        viewer: Option<SpaceId>,
+    ) -> Result<Vec<ChannelSummary>, MessageLogError> {
         let mut channels: Vec<ChannelSummary> = self
             .directory()?
             .into_iter()
@@ -852,8 +911,8 @@ impl MessageLog {
             })
             .collect();
         channels.extend(self.database.connection().query_row(
-            "SELECT COUNT(*), MAX(seq), MAX(created_ms) FROM messages WHERE kind = 'broadcast'",
-            [],
+            "SELECT COUNT(*), MAX(seq), MAX(created_ms) FROM messages WHERE kind = 'broadcast' AND (?1 IS NULL OR coalesce(space_id, ?2) = ?1)",
+            params![viewer.map(|id| id.to_string()), GENERAL.to_string()],
             |row| {
                 let Some(last_seq) = row.get(1)? else {
                     return Ok(None);
@@ -974,6 +1033,26 @@ impl MessageLog {
         )?;
         Ok(aged + excess)
     }
+}
+
+fn same_channel(
+    connection: &Connection,
+    seq: i64,
+    audience: &MessageAudience,
+    space: SpaceId,
+) -> Result<bool, MessageLogError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE seq = ?1 AND kind = ?2 AND topic IS ?3
+            AND (kind != 'broadcast' OR coalesce(space_id, ?4) = ?5))",
+        params![
+            seq,
+            audience.kind(),
+            audience.topic(),
+            GENERAL.to_string(),
+            space.to_string()
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 /// Records `message` from `principal` unless its sender recorded it before,
