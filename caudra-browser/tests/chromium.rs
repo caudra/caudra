@@ -4855,6 +4855,26 @@ async fn a_full_page_render_stops_at_its_height_limit() {
     assert_eq!(image.height(), MAX_FULL_PAGE_HEIGHT);
 }
 
+/// The sites take connections and speak no TLS, so neither image ever draws.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_render_lacks_only_what_the_agents_policy_blocks() {
+    let Some(lab) = lab() else { return };
+    let (blocked, allowed) = (Recorder::new(Vec::new()), Recorder::new(Vec::new()));
+    let page = [(&blocked, PIXEL_PATH), (&allowed, DOT)]
+        .map(|(site, path)| {
+            let site = site.site.replace("http", "https");
+            format!(r#"<img src="{site}{path}">"#)
+        })
+        .concat();
+    let frame = Frame::new(None, None, false, Theme::Light).unwrap();
+    lab.block(PIXEL_PATH);
+
+    render(&lab, &page, frame, false).await;
+
+    assert!(allowed.connections() > 0);
+    assert_eq!(blocked.connections(), 0);
+}
+
 /// The engine of the lab site's own filter list, downloaded as a profile's would be.
 async fn lab_filters(lab: &Lab) -> Arc<FilterEngine> {
     let lists = vec![FilterList::Url(

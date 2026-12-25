@@ -995,7 +995,7 @@ async fn dispatch(
             Ok(json!({ "tab": admitted.tab, "ok": true }))
         }
         AgentRequest::Render { page, frame, svg } => {
-            render::screenshot(&browser, &page, frame, svg).await
+            render::screenshot(&browser, &page, frame, svg, caller.policy.clone()).await
         }
         AgentRequest::DrawingExport { .. } => {
             Err(BrowserError::Refused(EXPORT_NEEDS_SERVER.to_owned()))
