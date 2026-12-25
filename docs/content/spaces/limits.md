@@ -20,7 +20,7 @@ flowchart TD
 - The baseline holds for every space, `General` included.
 - A change applies at once. A turn that is already running follows it from its next tool call and its next model request.
 
-Only you change limits. An agent that runs `caudra space set` in its shell is refused.
+Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). An agent that runs `caudra space set` in its shell is refused.
 
 ## Write limits in a file
 
