@@ -59,6 +59,8 @@ const LENT_SLOT: &str = "work-hub";
 const KEY: &str = "sk-test";
 const KEY_VARIABLE: &str = "TEST_API_KEY";
 const BLOCKING_TASK: &str = "scout";
+const ONLY: &str = "only";
+const EXCEPT: &str = "except";
 
 #[derive(Default)]
 struct Script {
@@ -190,12 +192,32 @@ impl Harness {
 
     /// Holds the requests that follow to limits that block `provider_account`.
     fn block(&mut self, provider_account: &str) {
-        let blocked = json!({"provider_accounts": {"except": [
+        self.limit(EXCEPT, provider_account);
+    }
+
+    /// Holds the requests that follow to limits that allow `ONLY`, or all
+    /// `EXCEPT`, `provider_account`.
+    fn limit(&mut self, allowed: &str, provider_account: &str) {
+        let limits = json!({"provider_accounts": {allowed: [
             format!("{}:{provider_account}", self.state.slug)
         ]}});
-        let limits = serde_json::from_value(blocked).unwrap();
+        let limits = serde_json::from_value(limits).unwrap();
         let space = SpaceContext::detached().with_limits(BLOCKING_TASK, limits);
         self.opts.space = Some(space.unwrap());
+    }
+
+    /// Leaves one account in the pool and returns the name that limits block it
+    /// by. For a `lent` account that is the name its hub gives it.
+    fn leave_one(&self, lent: bool) -> &'static str {
+        let slug = &self.state.slug;
+        let (slots, name) = if lent {
+            (lent_on(slug, Some(lease())), LENT)
+        } else {
+            (vec![slot(subscription_on(slug, PRIMARY), false)], PRIMARY)
+        };
+        let pool = snapshot(slots, ProviderAccountSelection::Auto);
+        self.state.replace_snapshot(pool);
+        name
     }
 
     /// Lets the conversation move along `targets` in order, with the other
@@ -751,15 +773,17 @@ fn a_pinned_provider_is_never_left() {
     assert_eq!(home.served(), vec![PRIMARY, PRIMARY]);
 }
 
-#[test]
-fn a_provider_whose_only_subscription_is_blocked_is_not_left_for_another() {
+#[test_case(false ; "its_own")]
+#[test_case(true ; "one_a_hub_lends")]
+fn a_provider_whose_only_subscription_is_blocked_is_not_left_for_another(lent: bool) {
     let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
     let mut home = Harness::on(HOME_SLUG, &[PRIMARY], ProviderAccountSelection::Auto).across(
         HOME_MODEL,
         &[HOME_MODEL, AWAY_MODEL],
         &[&away],
     );
-    home.block(PRIMARY);
+    let account = home.leave_one(lent);
+    home.block(account);
 
     let error = home.send(SESSION).unwrap_err().to_string();
 
@@ -914,11 +938,13 @@ fn a_provider_account_nearly_out_of_quota_is_not_warmed() {
     );
 }
 
-#[test]
-fn a_blocked_account_is_not_warmed() {
+#[test_case(false ; "its_own")]
+#[test_case(true ; "one_a_hub_lends")]
+fn a_blocked_account_is_not_warmed(lent: bool) {
     let mut harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+    let account = harness.leave_one(lent);
     harness.send(SESSION).unwrap();
-    harness.block(PRIMARY);
+    harness.block(account);
     let warmer = harness.warmer(SESSION).unwrap();
     assert!(smol::block_on(warmer.warm()).is_err());
     assert!(harness.script.lock().unwrap().warmed.is_empty());
@@ -1045,18 +1071,33 @@ fn reload_auth_skips_provider_accounts_that_left_the_pool() {
     assert!(smol::block_on(harness.router.reload_auth_if_changed()).is_ok());
 }
 
-/// The pool as the node lists it: the hub's provider account first, signed in with
-/// `lease`, and the node's own provider account after it.
-fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
+/// The hub's provider account in the pool of `slug`, signed in with `lease`.
+fn lent_on(slug: &str, lease: Option<Lease>) -> Vec<ProviderAccountSlot> {
     let assignment = HubAssignment {
         hub: HUB.to_owned(),
-        provider: SLUG.to_owned(),
+        provider: slug.to_owned(),
         provider_account: ProviderAccountName::new(LENT).unwrap(),
         kind: HubProviderAccountKind::Subscription,
     };
-    let mut slots = with_hub_slot(Vec::new(), &assignment, lease);
+    with_hub_slot(Vec::new(), &assignment, lease)
+}
+
+/// The pool as the node lists it: the hub's provider account first, signed in with
+/// `lease`, and the node's own provider account after it.
+fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
+    let mut slots = lent_on(SLUG, lease);
     slots.push(slot(subscription(PRIMARY), false));
     snapshot(slots, ProviderAccountSelection::Auto)
+}
+
+fn lease() -> Lease {
+    Lease::Access(OAuthTokens {
+        access: LENT.to_owned(),
+        refresh: String::new(),
+        expires: u64::MAX,
+        refresh_expires: None,
+        account_id: None,
+    })
 }
 
 /// A hub that goes offline leaves its provider account with nothing lent, so the
@@ -1064,14 +1105,7 @@ fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
 #[test]
 fn an_offline_hub_moves_its_conversations_to_the_nodes_own_provider_account() {
     let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
-    let lease = Lease::Access(OAuthTokens {
-        access: LENT.to_owned(),
-        refresh: String::new(),
-        expires: u64::MAX,
-        refresh_expires: None,
-        account_id: None,
-    });
-    harness.state.replace_snapshot(lent_first(Some(lease)));
+    harness.state.replace_snapshot(lent_first(Some(lease())));
     harness.send(SESSION).unwrap();
 
     harness.state.replace_snapshot(lent_first(None));
@@ -1079,6 +1113,34 @@ fn an_offline_hub_moves_its_conversations_to_the_nodes_own_provider_account() {
     harness.send(OTHER_SESSION).unwrap();
 
     assert_eq!(harness.served(), vec![LENT_SLOT, PRIMARY, PRIMARY]);
+}
+
+#[test_case(ONLY, LENT, LENT_SLOT ; "only_as_its_hub_names_it")]
+#[test_case(ONLY, LENT_SLOT, LENT_SLOT ; "only_as_the_pool_names_it")]
+#[test_case(EXCEPT, LENT, PRIMARY ; "except_as_its_hub_names_it")]
+#[test_case(EXCEPT, LENT_SLOT, PRIMARY ; "except_as_the_pool_names_it")]
+fn a_lent_account_answers_to_both_names(allowed: &str, name: &str, left: &str) {
+    for selection in [
+        ProviderAccountSelection::Auto,
+        pinned(LENT_SLOT),
+        pinned(PRIMARY),
+    ] {
+        let mut harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+        harness.state.replace_snapshot(PoolSnapshot {
+            selection,
+            ..lent_first(Some(lease()))
+        });
+        harness.limit(allowed, name);
+        harness.send(SESSION).unwrap();
+        assert_eq!(harness.served(), [left]);
+        let Failover::Stay {
+            exhausted: Some(exhaustion),
+        } = harness.failover(SESSION, &refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT)))
+        else {
+            panic!("the only account left is out of quota");
+        };
+        assert!(exhaustion.alternatives.is_empty());
+    }
 }
 
 fn refused(name: &str, hub_name: Option<&str>, renewable: bool) -> RefusedProviderAccount {
@@ -1114,14 +1176,7 @@ fn a_refusal_names_the_conversations_provider_account(
 #[test]
 fn a_refusal_names_a_lent_provider_account_as_its_hub_does() {
     let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
-    let lease = Lease::Access(OAuthTokens {
-        access: LENT.to_owned(),
-        refresh: String::new(),
-        expires: u64::MAX,
-        refresh_expires: None,
-        account_id: None,
-    });
-    harness.state.replace_snapshot(lent_first(Some(lease)));
+    harness.state.replace_snapshot(lent_first(Some(lease())));
     harness.send(SESSION).unwrap();
     assert_eq!(
         harness.refused(SESSION),
