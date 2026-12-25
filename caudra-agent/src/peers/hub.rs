@@ -221,6 +221,8 @@ pub trait MailStore: Send + 'static {
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String>;
     fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String>;
     fn attempted(&mut self, id: i64) -> Result<(), String>;
+    /// Takes back an attempt [`Self::attempted`] counted.
+    fn unattempted(&mut self, id: i64) -> Result<(), String>;
     fn mark_admitted(&mut self, id: i64, admission: &StoredAdmission) -> Result<bool, String>;
     fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String>;
     fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String>;
@@ -529,6 +531,13 @@ impl MailStore for MemoryMailStore {
     fn attempted(&mut self, id: i64) -> Result<(), String> {
         if let Some(queued) = self.queue.get_mut(&id) {
             queued.attempts += 1;
+        }
+        Ok(())
+    }
+
+    fn unattempted(&mut self, id: i64) -> Result<(), String> {
+        if let Some(queued) = self.queue.get_mut(&id) {
+            queued.attempts = queued.attempts.saturating_sub(1);
         }
         Ok(())
     }
@@ -1717,6 +1726,7 @@ impl<S: MailStore> Router<S> {
                                 let mut state = lock(&self.state);
                                 state.waiters.remove(&row);
                                 state.offered.remove(&row);
+                                let _ = state.store.unattempted(row);
                                 let _ = state.store.note_problem(
                                     row,
                                     answer.reason.as_deref().unwrap_or(NO_ANSWER),
@@ -1729,9 +1739,6 @@ impl<S: MailStore> Router<S> {
                             None => {
                                 let mut state = lock(&self.state);
                                 state.offered.remove(&row);
-                                if let Err(error) = state.store.attempted(row) {
-                                    warn!(%error, row, "mail attempt not counted");
-                                }
                                 let _ = state.store.note_problem(row, NO_ANSWER);
                                 if state
                                     .holder(&pin)
@@ -2769,6 +2776,9 @@ impl<S: MailStore> RouterState<S> {
                 message_id: queued.mail.message_id.clone(),
                 digest: Sha256::digest(queued.mail.delivery.as_bytes()).into(),
             };
+            if let Err(error) = self.store.attempted(queued.id) {
+                warn!(%error, row = queued.id, "mail attempt not counted");
+            }
             let forward = self.forward(
                 owner.endpoint,
                 delivery,
@@ -3345,6 +3355,7 @@ pub(super) fn loopback(directory: &Path) -> Result<MailRouter<MemoryMailStore>, 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -3375,7 +3386,9 @@ mod tests {
         WorkFilter, WorkOutcome, WorkRefusal, WorkState,
     };
     use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
+    use caudra_storage::spaces::{
+        ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, SpaceSpend, scoped,
+    };
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -3385,7 +3398,8 @@ mod tests {
     #[cfg(unix)]
     use super::attach_remote;
     use super::budget::{
-        CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, TOKEN_SPENT, WAKES_CONCURRENT, WAKES_PER_HOUR,
+        CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, MODELS_LOOKED_UP, TOKEN_SPENT,
+        WAKES_CONCURRENT, WAKES_PER_HOUR,
     };
     use super::command::{NO_HUB_HISTORY, NOT_BOUND_HOLDER, SESSION_UNREACHABLE};
     use super::directory::directory_frame;
@@ -3712,6 +3726,9 @@ mod tests {
         }
         fn attempted(&mut self, id: i64) -> Result<(), String> {
             self.store.attempted(id)
+        }
+        fn unattempted(&mut self, id: i64) -> Result<(), String> {
+            self.store.unattempted(id)
         }
         fn delete(&mut self, id: i64) -> Result<(), String> {
             self.store.delete(id)
@@ -6880,9 +6897,14 @@ mod tests {
         let hub = Hub::default();
         let holder = Node::link(&hub, NODE, Some(ALIAS));
         let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let attempts = |hub: &Hub| {
+            let state = lock(&hub.router.0.state);
+            state.store.queue.values().next().unwrap().attempts
+        };
         let first = delivery(&sender.route);
         sender.send(&handle_address(ALIAS), first.clone());
         let (id, received) = holder.delivered();
+        assert_eq!(attempts(&hub), 1, "a crash of the hub counts too");
         holder.answer_with(id, &received, status, Some(why));
         assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
         assert_eq!(hub.queued(), 1);
@@ -6891,11 +6913,7 @@ mod tests {
 
         let (id, received) = holder.delivered();
         assert_eq!(received.message_id, first.message_id);
-        let attempts = |hub: &Hub| {
-            let state = lock(&hub.router.0.state);
-            state.store.queue.values().next().unwrap().attempts
-        };
-        assert_eq!(attempts(&hub), 0, "a receiver that answers is not lost");
+        assert_eq!(attempts(&hub), 1, "a receiver that answers is not lost");
         holder.answer(id, &received);
         let second = delivery(&sender.route);
         sender.send(&handle_address(ALIAS), second.clone());
@@ -7875,13 +7893,124 @@ mod tests {
 
         assert!(!asleep.wake());
         assert_eq!(asleep.problems(), [Some(LIMITS_UNREAD.to_owned())]);
-        assert!(asleep.hub.router.take_unread());
-        assert!(!asleep.hub.router.take_unread(), "it is told once");
 
         fs::remove_file(&blocker).unwrap();
-        assert!(asleep.wake());
-        assert!(!asleep.hub.router.take_unread());
-        assert_eq!(entered.try_recv(), Ok(asleep.agent));
+        smol::spawn(asleep.hub.router.offer_again().unwrap().unwrap()).detach();
+        assert_eq!(smol::block_on(entered.recv_async()), Ok(asleep.agent));
+    }
+
+    #[test]
+    fn mail_waits_while_the_spend_that_counts_for_its_agent_cannot_be_read() {
+        let asleep = Asleep::new(Some(MODEL), 1);
+        spend_dollars(&asleep.state, GENERAL);
+        let past_any_sum = SpaceSpend {
+            micros: i64::MAX.unsigned_abs(),
+            tokens: 0,
+        };
+        (SessionDatabase::open_state(&asleep.state).unwrap().spaces())
+            .charge(asleep.space, past_any_sum)
+            .unwrap();
+        let (entered, release) = install(&asleep.hub, asleep.budgets());
+        release.send(()).unwrap();
+
+        assert!(!asleep.wake());
+        assert_eq!(asleep.problems(), [Some(LIMITS_UNREAD.to_owned())]);
+        assert!(entered.is_empty());
+    }
+
+    #[test]
+    fn a_model_is_looked_up_only_where_a_budget_may_have_to_pay_for_it() {
+        let asleep = Asleep::new(Some(MODEL), 0);
+        let budgets = asleep.budgets();
+        let looked_up = || {
+            let before = MODELS_LOOKED_UP.get();
+            let mut state = lock(&asleep.hub.router.0.state);
+            let home = budgets.check_home(&mut state.store, &asleep.agent);
+            (home.is_err(), MODELS_LOOKED_UP.get() - before)
+        };
+
+        assert_eq!(looked_up(), (false, 0));
+        spend_dollars(&asleep.state, asleep.space);
+        assert_eq!(looked_up(), (true, 1));
+    }
+
+    /// An admission that cannot read the space of `unread`, and tells which
+    /// agents the hub asks it about.
+    struct UnreadHome {
+        unread: AgentId,
+        asked: flume::Sender<AgentId>,
+    }
+
+    impl WakeAdmission for UnreadHome {
+        fn admit(
+            &self,
+            _: &mut dyn MailStore,
+            _: &AdmissionRequest<'_>,
+        ) -> Result<(), AdmissionRefusal> {
+            Ok(())
+        }
+
+        fn check_home(
+            &self,
+            _: &mut dyn MailStore,
+            agent: &AgentId,
+        ) -> Result<(), AdmissionRefusal> {
+            self.asked.send(*agent).unwrap();
+            if *agent == self.unread {
+                return Err(AdmissionRefusal::Store(UNREADABLE.into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_an_agent_whose_limits_could_not_be_read_is_offered_its_mail_again() {
+        let hub = Hub::default();
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let [unread, other] = [WAKEABLE_ALIAS, UNLINKED_ALIAS].map(|alias| {
+            let agent = asleep(&hub, alias, NODE);
+            sender.send(&handle_address(alias), delivery(&sender.route));
+            assert_eq!(reason(&sender.sent()).0, STATUS_QUEUED);
+            agent
+        });
+        let (asked, homes) = flume::unbounded();
+        let (answers, scripted) = flume::unbounded();
+        hub.router.set_wake_host(
+            Arc::new(Scripted(scripted)),
+            Some(Arc::new(UnreadHome { unread, asked })),
+        );
+        for _ in 0..2 {
+            let reason = NO_ANSWER.into();
+            answers.send(WakeRequest::Refused { reason }).unwrap();
+        }
+
+        smol::block_on(hub.router.offer_waiting().unwrap().unwrap());
+        assert_eq!(
+            homes.drain().collect::<HashSet<_>>(),
+            [unread, other].into()
+        );
+
+        smol::block_on(hub.router.offer_again().unwrap().unwrap());
+        assert_eq!(homes.drain().collect::<Vec<_>>(), [unread]);
+    }
+
+    #[test]
+    fn an_offer_a_running_drain_kept_from_its_agent_is_made_again() {
+        let asleep = Asleep::new(None, 1);
+        Hold::Pause.begin(&asleep.state, asleep.space);
+        install(&asleep.hub, asleep.budgets());
+        let (holder, drain) = asleep.open();
+        let router = &asleep.hub.router;
+        assert!(router.offer_waiting().unwrap().is_none());
+        smol::block_on(drain);
+        assert!(holder.frames.is_empty());
+
+        Hold::Pause.end(&asleep.state, asleep.space);
+        smol::spawn(router.offer_again().unwrap().unwrap()).detach();
+
+        let (_, received, _) = holder.durable_delivery();
+        assert_eq!(received.message_id, asleep.waiting()[0].mail.message_id);
+        assert!(router.offer_again().unwrap().is_none(), "it is made once");
     }
 
     /// A wake host that gives these answers in turn.

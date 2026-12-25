@@ -49,7 +49,7 @@ test("a pause says who stops before it is saved, and resuming asks nothing", asy
 
   await click(testId("space-resume"))
   expect(hub.sent.at(-1)).toEqual({ method: "PATCH", path: `${SPACES_PATH}/${RELEASE}`, revision: '"13"', preview: false, body: { paused: false } })
-  expect(said()).toEqual([[resumedSpace("Release"), true]])
+  expect(said()).toEqual([[pausedSpace("Release"), true], [resumedSpace("Release"), true]])
 })
 
 test("a pause says that linked machines follow it also when nobody here stops, and a new name says nothing of them", async () => {

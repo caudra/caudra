@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -13,7 +14,10 @@ use std::time::Duration;
 use caudra_agent::computer::servers::MAX_SERVERS;
 use caudra_agent::computer::{Access as ToolAccess, Answer, Approval, TurnEnd, TurnEvent};
 use caudra_agent::tools::test_support::NamedMock;
-use caudra_agent::tools::{ToolAudience, ToolEffect, ToolRegistry};
+use caudra_agent::tools::{
+    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolAudience,
+    ToolContext, ToolEffect, ToolInvocation, ToolRegistry,
+};
 use caudra_computer::backend::ImageInfo;
 use caudra_computer::catalog::USER_LABEL;
 use caudra_computer::registry::{CreateRequest, USER_CREATOR};
@@ -36,6 +40,7 @@ use serde_json::{Value, from_value, json, to_value};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::net::UnixListener;
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::timeout;
 
@@ -76,8 +81,9 @@ const ANSWER: &str = "done";
 const TOKENS: u64 = 15;
 const SPACE: &str = "Release";
 const OTHER_SPACE: &str = "Private";
-/// The one tool of the computer, which asks first.
+/// The tools of the computer, which ask first. The second one runs until its turn stops.
 const TOOL: &str = "change";
+const COMMAND: &str = "serve";
 const SERVER: &str = "scripted";
 const MISSING_SERVER: &str = "missing";
 const SERVERS: &str =
@@ -90,6 +96,8 @@ const STREAM: &str = concat!(
     "data: [DONE]\n\n",
 );
 
+static COMMAND_RUNS: Notify = Notify::const_new();
+
 /// One request the provider received, which it answers with what it is told.
 struct Call {
     body: Value,
@@ -98,7 +106,11 @@ struct Call {
 
 /// An answer that calls [`TOOL`] under `id`.
 fn calls(id: &str) -> String {
-    let function = json!({ "name": TOOL, "arguments": "{}" });
+    calls_tool(TOOL, id)
+}
+
+fn calls_tool(name: &str, id: &str) -> String {
+    let function = json!({ "name": name, "arguments": "{}" });
     let call = json!({ "index": 0, "id": id, "type": "function", "function": function });
     let choice = |delta, finish| json!({ "index": 0, "delta": delta, "finish_reason": finish });
     let usage = json!({ "prompt_tokens": 10, "completion_tokens": 5 });
@@ -167,12 +179,51 @@ fn provider() -> Receiver<Call> {
     received
 }
 
+struct LongCommand;
+
+impl ToolInvocation for LongCommand {
+    fn start_header(&self, _: &Path) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(COMMAND.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        Box::pin(async {
+            COMMAND_RUNS.notify_one();
+            ctx.cancel.cancelled().await;
+            Err(COMMAND.to_owned()).into()
+        })
+    }
+}
+
+impl Tool for LongCommand {
+    fn name(&self) -> &str {
+        COMMAND
+    }
+
+    fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+        COMMAND.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Ok(Box::new(Self))
+    }
+}
+
 fn guest_tools(_: &Path) -> Option<Arc<ToolRegistry>> {
     let registry = ToolRegistry::new();
-    let tool = Arc::new(NamedMock::new(TOOL, ToolAudience::all()));
-    registry
-        .register_audited(tool, NamedMock::source(), ToolEffect::Mutating)
-        .unwrap();
+    let tools: [Arc<dyn Tool>; 2] = [
+        Arc::new(NamedMock::new(TOOL, ToolAudience::all())),
+        Arc::new(LongCommand),
+    ];
+    for tool in tools {
+        registry
+            .register_audited(tool, NamedMock::source(), ToolEffect::Mutating)
+            .unwrap();
+    }
     Some(Arc::new(registry))
 }
 
@@ -194,6 +245,26 @@ async fn outdated(
             }
             Request::History { .. } => Value::Null,
             Request::Servers | Request::Turn { .. } => return Err(denied()),
+        };
+        write_json(&mut channel, &answer, MAX_FRAME).await?;
+        channel.close().await?;
+    }
+}
+
+/// A guest whose turn ends with the frame `last` once the hub stops it.
+async fn stopped(link: Link, last: Value) -> Result<(), LinkError> {
+    loop {
+        let (_, responder) = link.accept().await?;
+        let mut channel = responder.accept().await?;
+        let answer = match read_json(&mut channel, MAX_FRAME).await? {
+            Request::PrepareWorkspace { .. } => json!(true),
+            Request::History { .. } => Value::Null,
+            Request::Servers => json!([]),
+            Request::Turn { .. } => {
+                let cancel = json!({ "type": "cancel" });
+                while read_json::<Value>(&mut channel, MAX_FRAME).await? != cancel {}
+                last.clone()
+            }
         };
         write_json(&mut channel, &answer, MAX_FRAME).await?;
         channel.close().await?;
@@ -862,6 +933,38 @@ fn a_turn_stops_once_its_space_blocks_computers() {
     });
 }
 
+#[test_case(false; "that_waits_for_a_slow_reply")]
+#[test_case(true; "that_runs_a_long_command")]
+fn a_pause_ends_a_followed_guest_turn_with_its_reason(in_command: bool) {
+    alone(async move {
+        let rig = Rig::new(serve).await.limited(json!({})).await;
+        let turn = rig.start_with(".", None, ToolAccess::Ask, &[]).await;
+        let turn = turn.unwrap();
+        let held = rig.call().await;
+        if in_command {
+            held.answer.send(calls_tool(COMMAND, "only")).unwrap();
+            rig.approve(turn, Answer::Allow).await;
+            timeout(WAIT, COMMAND_RUNS.notified()).await.unwrap();
+        }
+
+        rig.edit_space(|space| space.paused = true);
+
+        let paused = format!("The space \"{SPACE}\" is paused");
+        let (status, _) = rig.finish(turn).await;
+        assert_eq!(status, TurnStatus::failed(paused.clone()));
+        let refusal = rig.resume(turn.session).await.unwrap_err();
+        assert_eq!(refusal.to_string(), paused);
+
+        rig.edit_space(|space| space.paused = false);
+        rig.resume(turn.session).await.unwrap();
+        let next = rig.call().await;
+        assert!(next.body.to_string().contains(FOLLOW_UP));
+        next.answer.send(STREAM.into()).unwrap();
+        assert_eq!(rig.finish(turn).await, (answered(), ANSWER.into()));
+        assert!(rig.calls.try_recv().is_err());
+    });
+}
+
 #[test]
 fn a_picked_server_the_space_blocks_is_left_out() {
     alone(async {
@@ -959,6 +1062,25 @@ fn a_turn_stops_once_its_computer_moves_to_a_space_with_other_limits() {
     });
 }
 
+#[test_case(json!({ "type": "finished", "end": TurnEnd::EndTurn, "dropped": 0 }), answered(), true; "finished")]
+#[test_case(json!({ "type": "refused", "reason": Refused::Workspace }), TurnStatus::Refused { reason: Refused::Workspace }, false; "refused")]
+fn a_turn_says_how_it_ended_whatever_changed_meanwhile(
+    last: Value,
+    status: TurnStatus,
+    kept: bool,
+) {
+    alone(async {
+        let rig = Rig::new(|link, _, _, _, _| stopped(link, last)).await;
+        let rig = rig.limited(json!({})).await;
+        let turn = rig.start(".", None).await.unwrap();
+
+        rig.limit(json!({ "mcp_servers": { "except": [SERVER] } }));
+
+        assert_eq!(rig.finish(turn).await.0, status);
+        assert_eq!(rig.authorized(turn.session), kept);
+    });
+}
+
 #[test_case(json!({ "models": { "chat": { "except": [MODEL] } } }); "model")]
 #[test_case(json!({ "provider_accounts": { "except": [format!("{SLUG}:{ACCOUNT}")] } }); "account")]
 fn a_space_that_blocks_what_would_answer_says_so_before_the_turn(limits: Value) {
@@ -1008,6 +1130,27 @@ fn someone_in_a_computer_gets_the_first_funded_model_its_space_allows() {
 
         assert!(told.unwrap().0);
         assert_eq!(body["model"], SPARE_MODEL_ID);
+    });
+}
+
+#[test]
+fn someone_in_a_computer_hears_what_its_space_blocks_past_a_model_that_is_gone() {
+    alone(async {
+        let limits = json!({ "models": { "chat": { "except": [MODEL] } } });
+        let rig = Rig::new(serve).await.limited(limits).await;
+        let models = [SPARE_MODEL, MODEL];
+        rig.allow(OUTPUT_CAP, Initiation::Guest, &models).await;
+        let mut file = ProvidersFile::load().unwrap();
+        let mut provider = file.get(SLUG).unwrap().clone();
+        provider.models.retain(|model| model.id == MODEL_ID);
+        file.upsert(SLUG.to_owned(), provider).unwrap();
+        file.save().unwrap();
+
+        rig.refuses_ask(Some(SPARE_MODEL), SessionRefusal::Unfunded)
+            .await;
+        let refusal = rig.start(".", None).await.unwrap_err();
+        assert!(matches!(refusal, SessionRefusal::Space(_)));
+        rig.refuses_ask(None, refusal).await;
     });
 }
 

@@ -120,7 +120,7 @@ A session takes the mode when it starts or is opened again. An inner space does 
 
 ## Pause a space
 
-Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves. A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
+Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves, except [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space). A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
 
 `caudra space pause Acme` pauses a space and every space inside it, and `caudra space resume Acme` lets them work again.
 
@@ -143,11 +143,12 @@ The [Spaces page](/docs/spaces/web/) shows every space with its limits, its cont
 - `Needs you` and `Working` hold the sessions of every space, whichever one you picked.
 - A new chat works in the space you picked if that space may use the project of the folder, or if the folder has no project. Otherwise it works in the space of the project.
 - When a space blocks something, the chat names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
+- When several spaces have the same name, the web UI shows their paths, such as `Acme/Release`.
 
 ## Move or delete a space
 
 - `caudra space set Release --in Client` moves a space into another one, and `--name` renames it.
-- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included. If the other space already has a saved secret of the same name, it keeps its own and the other one is deleted.
+- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included. If the other space already has a saved secret of the same name, it keeps its own and the other one is deleted. Caudra also stops sharing the saved secrets of the deleted space with other spaces.
 - `caudra space history` lists who changed what and when. The [Spaces page](/docs/spaces/web/#see-who-changed-a-space) can also undo a change.
 
 `General` and the baseline of all spaces cannot be moved, renamed or deleted.

@@ -4,13 +4,16 @@
 //! belongs to is held. [`Budgets`] is the [`WakeAdmission`] a hub installs,
 //! asked before a send, a wake, and a drain to a live holder.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use caudra_config::limits::Refusal;
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_providers::Model;
-use caudra_providers::spending::held_back;
+use caudra_providers::spending::refusal;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentBudget, AgentDefinition, WakeLimits};
 use caudra_storage::chains::{
@@ -31,6 +34,12 @@ pub const TOKEN_SPENT: &str = "The ingress token that started this chain spent i
 pub const WAKES_PER_HOUR: &str = "The agent woke as often this hour as its wake limit allows";
 pub const WAKES_CONCURRENT: &str = "The agent runs as many wakes at once as its wake limit allows";
 const HOUR: Duration = Duration::from_secs(60 * 60);
+
+#[cfg(test)]
+thread_local! {
+    /// How many models this thread looked up for a budget.
+    pub(super) static MODELS_LOOKED_UP: Cell<usize> = const { Cell::new(0) };
+}
 
 /// A store failure, which the node answers by reporting the spend again.
 fn unrecorded(error: String) -> String {
@@ -88,8 +97,8 @@ impl WakeAdmission for Budgets {
         Ok(())
     }
 
-    /// Refuses while the space of `agent` is paused, or has spent the budget
-    /// that pays for its model.
+    /// Refuses while the space of `agent` is paused or has spent the budget
+    /// that pays for its model, or while that cannot be read.
     fn check_home(
         &self,
         store: &mut dyn MailStore,
@@ -104,13 +113,16 @@ impl WakeAdmission for Budgets {
         let home = SpaceContext::enter_home(state, ItemKind::Agent, &agent.to_string())
             .map_err(|error| AdmissionRefusal::Store(error.to_string()))?;
         let view = home.held();
-        let held = view.check_running().err().or_else(|| {
+        let refused = view.check_running().err().or_else(|| {
             let model = budgeted_model(&view, definition.model.as_deref())?;
-            held_back(&home, &model)
+            refusal(&home, &model)
         });
-        match held {
-            Some(refusal) => Err(AdmissionRefusal::Limit(refusal.to_string())),
-            None => Ok(()),
+        match refused {
+            Some(unread @ Refusal::Unreadable { .. }) => {
+                Err(AdmissionRefusal::Store(unread.to_string()))
+            }
+            Some(held) if held.is_temporary() => Err(AdmissionRefusal::Limit(held.to_string())),
+            _ => Ok(()),
         }
     }
 
@@ -210,6 +222,8 @@ impl Budgets {
 /// it. Most spaces have none, and looking up a model reads the config.
 fn budgeted_model(home: &SpaceView, model: Option<&str>) -> Option<Model> {
     home.limits().budgets().next()?;
+    #[cfg(test)]
+    MODELS_LOOKED_UP.set(MODELS_LOOKED_UP.get() + 1);
     Model::from_spec(model?).ok()
 }
 
@@ -291,29 +305,4 @@ fn check_daily(
 /// `usd` in micro-USD, rounded up so a budget never admits past itself.
 pub fn usd_micros(usd: f64) -> u64 {
     (usd * MICROS_PER_USD).ceil() as u64
-}
-
-#[cfg(test)]
-mod tests {
-    use caudra_storage::spaces::GENERAL;
-    use tempfile::tempdir;
-
-    use super::{SpaceContext, StateDir, budgeted_model};
-    use crate::hold::tests::spend_dollars;
-
-    const MODEL: &str = "anthropic/claude-opus-4-8";
-
-    #[test]
-    fn a_model_is_looked_up_only_where_a_budget_may_have_to_pay_for_it() {
-        let directory = tempdir().unwrap();
-        let state = StateDir::from_path(directory.path().to_owned());
-        let looked_up = || {
-            let home = SpaceContext::enter(&state, None, GENERAL).unwrap().held();
-            budgeted_model(&home, Some(MODEL)).is_some()
-        };
-
-        assert!(!looked_up());
-        spend_dollars(&state, GENERAL);
-        assert!(looked_up());
-    }
 }

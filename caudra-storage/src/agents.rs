@@ -1396,6 +1396,34 @@ mod tests {
         assert_eq!(registry.home(&agent.id).unwrap(), space);
     }
 
+    #[test_case(false; "one_it_got_since")]
+    #[test_case(true; "one_it_followed")]
+    fn the_move_of_an_agent_alone_has_no_undo_against_its_conversation(followed: bool) {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let (agent, session) = if followed {
+            let (agent, session) = with_conversation(&mut registry, GENERAL, NODE, ALIAS);
+            let reported = [(session, space)].into();
+            registry.spaces().follow_sessions(NODE, &reported).unwrap();
+            (agent, session)
+        } else {
+            let (agent, session) = (persistent(&mut registry, ALIAS), SessionId::generate());
+            registry.spaces().move_agent(agent, space, USER).unwrap();
+            registry
+                .bind_conversation(&agent, &session, None, NOW)
+                .unwrap();
+            (agent, session)
+        };
+        hold(&registry, &agent, session);
+
+        let undone = registry
+            .spaces()
+            .undo(newest_batch(&registry), &BTreeSet::new(), USER);
+
+        assert!(matches!(undone, Err(SpaceError::Changed)), "{undone:?}");
+        assert_eq!(registry.home(&agent).unwrap(), space);
+    }
+
     #[test]
     fn the_move_of_a_retired_agent_has_no_undo() {
         let (_temp, _, mut registry) = fixture();

@@ -949,6 +949,10 @@ mod tests {
     use crossterm::event::KeyCode;
     use flume::Sender;
     use futures_lite::future::Boxed;
+    #[cfg(unix)]
+    use serde_json::{from_value, json};
+    #[cfg(unix)]
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::super::watch::{CommissionDesk, DeskError, OwnerCommission};
@@ -967,6 +971,8 @@ mod tests {
     use crate::app::App;
     use crate::app::Msg;
     #[cfg(unix)]
+    use crate::app::step::Landed;
+    #[cfg(unix)]
     use crate::app::tests::{PendingProvider, plan_app, rendered, test_app};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
@@ -983,7 +989,9 @@ mod tests {
     use crate::components::{ExitRequest, PlanHandoff, Status, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     #[cfg(unix)]
-    use crate::event_loop::tests::{captured_plan_action, change_general, plan_spawn_context};
+    use crate::event_loop::tests::{
+        captured_plan_action, change_general, client_space, plan_spawn_context,
+    };
     use crate::event_loop::tests::{
         drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
@@ -996,6 +1004,8 @@ mod tests {
     use crate::{AppSession, RunOutcome, TabOpener, finish_run};
 
     const NODE: &str = "node-key";
+    #[cfg(unix)]
+    const BLOCKED_PROFILE: &str = "terse";
     #[cfg(unix)]
     const HOSTED_PROMPT: &str = "what the host's session holds";
     #[cfg(unix)]
@@ -1238,6 +1248,46 @@ mod tests {
             });
 
             assert_eq!(named, [true, false]);
+        });
+        hosted.stop();
+    }
+
+    /// Its host asks the space the session works in there.
+    #[cfg(unix)]
+    #[test]
+    fn an_attached_tab_is_held_to_no_space_of_this_process() {
+        let hosted = Hosted::start();
+        let folder = TempDir::new().unwrap();
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            change_general(&storage, |general| {
+                let limits = json!({"profiles": {"except": [BLOCKED_PROFILE]}});
+                general.limits = from_value(limits).unwrap();
+            });
+            let enter = |space| SpaceContext::enter(&storage, None, space).unwrap();
+            event_loop.ctx.permissions.enter(&enter(GENERAL));
+            attach(event_loop, &hosted.address());
+
+            let blocked = [0, 1].map(|index| {
+                event_loop.sessions[index]
+                    .profile_switch_needed(BLOCKED_PROFILE, &event_loop.ctx)
+                    .is_err()
+            });
+            assert_eq!(blocked, [true, false]);
+
+            let client = client_space(&storage, folder.path());
+            let process = event_loop.ctx.permissions.project_cwd();
+            for (index, space) in [(0, client), (1, GENERAL)] {
+                let app = &mut event_loop.sessions[index].app;
+                app.permissions.enter(&enter(space));
+                app.state.session_mut().cwd = process.to_string_lossy().into_owned();
+            }
+            event_loop.change_working_directory(0, folder.path().to_owned());
+            let step = event_loop.sessions[0].app.step.as_ref().unwrap();
+            let Landed::Reserved(reserved) = step.wait() else {
+                panic!("another step landed");
+            };
+            assert_eq!(reserved.map(|held| held.len()), Ok(2));
         });
         hosted.stop();
     }

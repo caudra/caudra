@@ -154,7 +154,6 @@ const SPACE_PLACEHOLDER: &str = "{space}";
 const DOLLAR: f64 = 1.0;
 const DOLLAR_SPENT: &str = "The space \"Release\" has spent its budget of $1 a day";
 const SPACE_PAUSED: &str = "The space \"Release\" is paused";
-const GENERAL_PAUSED: &str = "The space \"General\" is paused";
 const NEVER_FAILED: &str = "the commission never failed though its request is lost";
 const TESTER: &str = "tester";
 const APPS_DIR: &str = "apps";
@@ -1940,6 +1939,19 @@ impl Commissioning {
         self.awaiting().unwrap()
     }
 
+    /// [`Self::request`], after which the agent moves to the space `SPACE`,
+    /// while its requester stays in General.
+    fn request_across_spaces(&self) -> CommissionView {
+        let requested = self.request();
+        let space = new_space(&self.rig, SPACE);
+        SessionDatabase::open_state(&self.rig.hub.state_dir)
+            .unwrap()
+            .spaces()
+            .move_agent(requested.commission.assignee, space, TESTER)
+            .unwrap();
+        requested
+    }
+
     /// The commission the inbox lists as awaiting the owner's approval.
     fn awaiting(&self) -> Option<CommissionView> {
         listed_inbox(&self.rig)
@@ -2057,13 +2069,13 @@ fn an_approved_commission_wakes_its_assignee_which_claims_it_and_leaves_the_inbo
 }
 
 #[test]
-fn a_commission_whose_request_expires_in_a_paused_space_fails_and_mails_its_requester() {
+fn a_commission_whose_request_expires_in_a_paused_space_fails_and_tells_only_the_owner_why() {
     let commissioning = Commissioning::new();
-    let commission = commissioning.request().commission;
+    let commission = commissioning.request_across_spaces().commission;
     pause_home(&commissioning.rig, &commission.assignee, true);
     let approved = commissioning.decide(APPROVE_PATH, commission.id, commission.revision, None);
     assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
-    noted(&commissioning.rig, &commission.assignee, GENERAL_PAUSED);
+    noted(&commissioning.rig, &commission.assignee, SPACE_PAUSED);
     let hub = &commissioning.rig.hub;
     let router = hub.server.links().unwrap().mail_router().unwrap();
 
@@ -2076,12 +2088,12 @@ fn a_commission_whose_request_expires_in_a_paused_space_fails_and_mails_its_requ
     });
     let failed = failed.unwrap().commission.unwrap().commission;
     assert_eq!(
-        (failed.id, failed.reason),
-        (
-            commission.id,
-            Some(format!("{REQUEST_EXPIRED}: {GENERAL_PAUSED}"))
-        )
+        (failed.id, failed.reason.as_deref()),
+        (commission.id, Some(REQUEST_EXPIRED))
     );
+    let mut listed = listed_inbox(&commissioning.rig).items.into_iter();
+    let expired = listed.find(|item| item.kind == ItemKind::Expired).unwrap();
+    assert_eq!(expired.reason.as_deref(), Some(SPACE_PAUSED));
     eventually(NEVER_CLAIMED, || commissioning.requester.has_pending());
     assert!(commissioning.host.opens().is_empty());
 }
@@ -2089,13 +2101,7 @@ fn a_commission_whose_request_expires_in_a_paused_space_fails_and_mails_its_requ
 #[test]
 fn a_commission_names_a_party_outside_general_with_its_space() {
     let commissioning = Commissioning::new();
-    let assignee = commissioning.request().commission.assignee;
-    let space = new_space(&commissioning.rig, SPACE);
-    SessionDatabase::open_state(&commissioning.rig.hub.state_dir)
-        .unwrap()
-        .spaces()
-        .move_agent(assignee, space, TESTER)
-        .unwrap();
+    commissioning.request_across_spaces();
 
     let waiting = commissioning.awaiting().unwrap();
 

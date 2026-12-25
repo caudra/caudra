@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { hubSecretReply, secretReply, type AskedQuestion, type NativeAnswer } from "@/acp/controls"
-import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_EVERYWHERE, KEEP_ON_HUB, keepInSpace, notKept, otherHolders, replaceOnHub, switchesFrom } from "@/chat/ask-words"
+import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_EVERYWHERE, KEEP_ON_HUB, notKept, otherHolders, replaceOnHub, switchesFrom } from "@/chat/ask-words"
 import type { QuestionAsk } from "@/chat/question"
 import { emptySession } from "@/chat/reducer"
 import { HUB_ENV_KEEP_PATH, HUB_ENV_PATH, type HubEntry, type HubEnvReply } from "@/env/api"
@@ -137,7 +137,7 @@ test.each([
 })
 
 test.each<[string, string | null, string]>([
-  ["the space of the session, which alone shares what it keeps", CLIENT, keepInSpace("Client")],
+  ["the space of the session, which alone shares what it keeps", CLIENT, `${KEEP_EVERYWHERE} in Client`],
   ["every session while nobody decided the space of this one", null, KEEP_EVERYWHERE],
 ])("a secret is kept for %s", async (_, space, words) => {
   const { store } = await mount()

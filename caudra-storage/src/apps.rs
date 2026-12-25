@@ -868,7 +868,9 @@ pub struct CommissionEnd<'a> {
     pub session: &'a str,
     pub definition: &'a str,
     pub at: u64,
-    /// Why the occurrence is recorded as skipped while that trigger is paused.
+    /// Why the occurrence is recorded as skipped, `None` to run it.
+    pub detail: Option<&'a str>,
+    /// Why it is recorded as skipped while that trigger is paused.
     pub paused: &'a str,
 }
 
@@ -1532,9 +1534,11 @@ impl SessionDatabase {
         let Some((installation, trigger)) = taken else {
             return Ok(false);
         };
-        let (status, event, detail) = match paused(&transaction, installation, &trigger)? {
-            true => (OccurrenceStatus::Skipped, None, Some(end.paused)),
-            false => (OccurrenceStatus::Pending, Some(event(&trigger)), None),
+        let trigger_paused = paused(&transaction, installation, &trigger)?;
+        let detail = (end.detail).or(trigger_paused.then_some(end.paused));
+        let (status, event) = match detail {
+            Some(_) => (OccurrenceStatus::Skipped, None),
+            None => (OccurrenceStatus::Pending, Some(event(&trigger))),
         };
         record_occurrence(
             &transaction,
@@ -3333,6 +3337,7 @@ mod tests {
             session: SESSION,
             definition: DEFINITION,
             at: AT,
+            detail: None,
             paused: PAUSED_DETAIL,
         };
 
@@ -3370,6 +3375,7 @@ mod tests {
             session: SESSION,
             definition: DEFINITION,
             at: AT + WINDOW_MS,
+            detail: None,
             paused: PAUSED_DETAIL,
         };
         database
@@ -3578,19 +3584,26 @@ mod tests {
         assert!(claim(&database, HOLDER, AT).is_empty(), "{PAUSE_SKIPS}");
     }
 
-    #[test]
-    fn a_commission_ending_while_its_trigger_is_paused_is_recorded_as_skipped() {
+    #[test_case(None, PAUSED_DETAIL; "of_its_trigger")]
+    #[test_case(Some(APP_PAUSED_DETAIL), APP_PAUSED_DETAIL; "of_its_app")]
+    fn a_commission_ending_during_a_pause_is_recorded_as_skipped(
+        app_paused: Option<&str>,
+        reason: &str,
+    ) {
         let (_temp, database, app) = installed();
         database
             .record_app_commission(app, TRIGGER, SESSION)
             .unwrap();
-        database
-            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
-            .unwrap();
+        if app_paused.is_none() {
+            database
+                .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+                .unwrap();
+        }
         let end = CommissionEnd {
             session: SESSION,
             definition: DEFINITION,
             at: AT,
+            detail: app_paused,
             paused: PAUSED_DETAIL,
         };
 
@@ -3602,7 +3615,7 @@ mod tests {
         let record = record_of(&database, app, SESSION);
         assert_eq!(
             (record.status, record.detail.as_deref()),
-            (OccurrenceStatus::Skipped, Some(PAUSED_DETAIL)),
+            (OccurrenceStatus::Skipped, Some(reason)),
             "{PAUSE_SKIPS}"
         );
         assert!(claim(&database, HOLDER, AT).is_empty(), "{PAUSE_SKIPS}");

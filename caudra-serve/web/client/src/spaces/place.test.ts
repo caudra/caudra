@@ -5,6 +5,7 @@ import type { ListedSession } from "@/sessions/api"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { bareMemberships, scopedMemberships, scopedName, splitName } from "@/spaces/names"
 import { pickedName, readNames, sharingSpace } from "@/spaces/place"
+import { PICKED_SPACE } from "@/spaces/text"
 import { CLIENT, NEW_SPACE, RELEASE, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
 
 const ID = "s1"
@@ -30,8 +31,9 @@ test.each<[string, SpacesView | null, SessionStatus | null, ListedSession | null
   expect(sharingSpace({ spaces, statuses: status ? { [ID]: status } : {}, known: known ? { [ID]: known } : {} }, ID)).toBe(expected)
 })
 
-test("the picked space has a name once the spaces are read, and its path where another has that name", () => {
-  expect([null, TEST_SPACES, TWO_RELEASES].map((spaces) => pickedName({ space: RELEASE, spaces }))).toEqual([null, "Release", "Caudra/Release"])
+test("the picked space goes by its name, by its path where another has that name, and by none of its own while the page does not hold it", () => {
+  expect([TEST_SPACES, TWO_RELEASES, ONLY_GENERAL, null].map((spaces) => pickedName({ space: RELEASE, spaces }))).toEqual(["Release", "Caudra/Release", PICKED_SPACE, PICKED_SPACE])
+  expect(pickedName({ space: null, spaces: null })).toBeNull()
 })
 
 test("a name of a space tells it from the same name elsewhere, and one of General stays as it is", () => {
@@ -46,14 +48,12 @@ test("memberships come back as the hub sent them, those it left out included", (
   expect(bareMemberships(scoped)).toEqual(sent)
 })
 
-test.each<[string, string, string]>([
-  ["the space of each name that has one", `Topic ${RELEASE}/${TOPIC}, ${CLIENT}/jobs`, `Topic Release · ${TOPIC}, Client · jobs`],
-  ["no space for a name of General", `Topic ${TOPIC}`, `Topic ${TOPIC}`],
-  ["no ID of a space the page does not hold", `${GONE}/${TOPIC}`, TOPIC],
-])("a text reads %s", (_, text, expected) => {
-  expect(readNames(TEST_SPACES, text)).toBe(expected)
-})
-
-test("a text tells the spaces of one name apart", () => {
-  expect(readNames(TWO_RELEASES, `${RELEASE}/${TOPIC}, ${NEW_SPACE}/${TOPIC}`)).toBe(`Caudra/Release · ${TOPIC}, Client/Release · ${TOPIC}`)
+test.each<[string, SpacesView | null, string, string]>([
+  ["the space of each name that has one", TEST_SPACES, `Topic ${RELEASE}/${TOPIC}, ${CLIENT}/jobs`, `Topic Release · ${TOPIC}, Client · jobs`],
+  ["the paths of two spaces of one name", TWO_RELEASES, `${RELEASE}/${TOPIC}, ${NEW_SPACE}/${TOPIC}`, `Caudra/Release · ${TOPIC}, Client/Release · ${TOPIC}`],
+  ["no space for a name of General", TEST_SPACES, `Topic ${TOPIC}`, `Topic ${TOPIC}`],
+  ["the ID of a space the page does not hold", TEST_SPACES, `${GONE}/${TOPIC}`, `${GONE}/${TOPIC}`],
+  ["the ID of every space before they are read", null, `${RELEASE}/${TOPIC}`, `${RELEASE}/${TOPIC}`],
+])("a text reads %s", (_, spaces, text, expected) => {
+  expect(readNames(spaces, text)).toBe(expected)
 })

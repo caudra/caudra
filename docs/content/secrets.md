@@ -111,7 +111,7 @@ Secrets reach only shell commands that run on the session's machine. Each interf
 | --- | --- |
 | [Headless runs](/docs/headless/) such as `caudra -p` | Caudra refuses the request because it cannot show a card. |
 | [ACP](/docs/acp/#permissions-and-questions) | Clients with form elicitation offer this session or all sessions. Caudra marks the value field `caudra/masked` in its `_meta`, and only clients that read the mark mask the field. Without forms, Caudra refuses the request. ACP has no `/secrets`. |
-| [Web UI](/docs/serve/chat/) | The [card choices](#the-card) also apply here. On a managed node, `Keep it on the hub` saves a [hub secret](/docs/serve/hub/#hub-env-and-secrets) and lends it to that node. |
+| [Web UI](/docs/serve/chat/) | The [card choices](#the-card) also apply here. `Keep it for all sessions` replaces `Remember for all sessions`. On a managed node, `Keep it on the hub` saves a [hub secret](/docs/serve/hub/#hub-env-and-secrets) and lends it to that node. |
 | [Autopilot](/docs/permissions/#autopilot) | Autopilot never answers a secret card for you. |
 
 ## What secret masking protects {#what-this-protects}

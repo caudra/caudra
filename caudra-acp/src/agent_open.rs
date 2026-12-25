@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::peers::{PeerAgent, parse_handle};
-use caudra_agent::spaces;
+use caudra_agent::spaces::{self, EnterError};
 use caudra_config::limits::Level;
 use caudra_storage::id::{AgentId, SessionRef, SpaceId};
 use caudra_storage::mail_journal::{MailJournal, SessionBind, WokenAgent};
@@ -20,6 +20,7 @@ use caudra_storage::spaces::limits::Limits;
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::warn;
 
 use crate::errors::{internal, invalid_params, invalid_request, parse_params};
 use crate::policy::capped_mode;
@@ -39,6 +40,9 @@ pub(crate) const PLAN_MODE: &str = "An agent runs in build mode";
 pub(crate) const STALE_GENERATION: &str =
     "A newer generation, or another conversation, holds this agent";
 pub(crate) const NOT_THIS_AGENT: &str = "This conversation runs as another agent, or as none";
+/// Says no more, because whoever wrote to the agent reads it.
+pub(crate) const FOLDER_NOT_OPEN: &str =
+    "The agent's folder is not open to its space; start a session of that space there to see why";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -184,7 +188,13 @@ impl AgentOpen {
     /// Blocks on storage.
     pub(crate) fn bind(&self, storage: &StateDir, session: &SessionRef) -> Result<(), AcpError> {
         let entered = spaces::reenter(storage, session.id(), Some(self.space), &self.revision.cwd)
-            .map_err(|error| invalid_params(&error))?;
+            .map_err(|error| match error {
+                EnterError::NotShared { .. } | EnterError::Unconfirmed(_) => {
+                    warn!(agent = %self.agent, %error, "an agent's folder is not open to its space");
+                    invalid_params(FOLDER_NOT_OPEN)
+                }
+                error => invalid_params(&error),
+            })?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);

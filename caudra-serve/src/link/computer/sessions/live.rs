@@ -614,8 +614,17 @@ impl LinkHub {
             route.check(&space)?;
             Ok((payer, route))
         });
-        let first = tried.next().unwrap_or(Err(SessionRefusal::Unfunded));
-        let (payer, route) = first.or_else(|refusal| tried.find_map(Result::ok).ok_or(refusal))?;
+        let mut refused = SessionRefusal::Unfunded;
+        let usable = tried.find_map(|choice| match choice {
+            Ok(usable) => Some(usable),
+            Err(refusal) => {
+                if matches!(refused, SessionRefusal::Unfunded) {
+                    refused = refusal;
+                }
+                None
+            }
+        });
+        let (payer, route) = usable.ok_or(refused)?;
         let session = asked.key.session;
         let scope = scope(binding);
         let db = SessionDatabase::open_state(&self.store).map_err(HistoryError::from)?;

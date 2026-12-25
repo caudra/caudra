@@ -9,7 +9,7 @@ export function SpaceLine({ space, rest, className, ...props }: { space: string 
   if (space === null) return <span className={cn("truncate", className)} {...props}>{rest}</span>
   return (
     <span className={cn("grid min-w-0 grid-cols-[minmax(0,max-content)_max-content_minmax(0,max-content)]", className)} {...props}>
-      <span className="truncate">{space}</span>
+      <span className="truncate" title={space}>{space}</span>
       <span className="whitespace-pre">{PLACE_SEPARATOR}</span>
       <span className="truncate">{rest}</span>
     </span>

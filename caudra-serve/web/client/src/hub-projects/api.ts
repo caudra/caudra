@@ -15,9 +15,6 @@ export const REVISION_CONFLICT_KIND = "revision_conflict"
 /** The refusal kind of a folder on a machine that is not linked now. */
 export const NODE_OFFLINE_KIND = "node_offline"
 const CONFLICT_STATUS = 409
-/** Whether an answer about a folder names the project the question named, so a server can refuse an outdated answer.
- * Stays off until servers take the field, which they refuse today. */
-const SENDS_GUESS: boolean = false
 
 export const hubProjectPath = (id: string) => `${HUB_PROJECTS_PATH}/${encodeURIComponent(id)}`
 
@@ -95,7 +92,7 @@ export interface HubProjectsClient {
   /** Refuses every project for the folder. */
   unbind: (folder: FolderAddress) => Promise<void>
   /** Binds the folder to `project`, which Caudra matched it with, or refuses every project for it where it does not
-   * belong there. */
+   * belong there. The server refuses an answer about a match that no longer stands. */
   answer: (folder: FolderAddress, project: string, belongs: boolean) => Promise<void>
   /** Binds the folder to a new project of its own, answering its id. */
   split: (folder: FolderAddress) => Promise<string | null>
@@ -119,7 +116,7 @@ export function hubProjectsClient(fetch: Fetch, storage: TokenStorage): HubProje
     bind: async (address, project) => { await decided(HUB_PROJECTS_BIND_PATH, { ...folder(address), project }) },
     unbind: async (address) => { await decided(HUB_PROJECTS_UNBIND_PATH, folder(address)) },
     answer: async (address, project, belongs) => {
-      await decided(belongs ? HUB_PROJECTS_BIND_PATH : HUB_PROJECTS_UNBIND_PATH, { ...folder(address), ...(belongs && { project }), ...(SENDS_GUESS && { guess: project }) })
+      await decided(belongs ? HUB_PROJECTS_BIND_PATH : HUB_PROJECTS_UNBIND_PATH, { ...folder(address), ...(belongs && { project }), guess: project })
     },
     split: (address) => decided(HUB_PROJECTS_SPLIT_PATH, folder(address)),
   }

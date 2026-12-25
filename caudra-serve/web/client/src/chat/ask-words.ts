@@ -28,7 +28,7 @@ export const OPEN = "Open"
 export const OTHER = "Other"
 export const KEEP_EVERYWHERE = "Keep it for all sessions"
 /** {@link KEEP_EVERYWHERE} once there are spaces, each of which keeps its own secrets. */
-export const keepInSpace = (space: string) => `Remember for all sessions in ${space}`
+export const keepInSpace = (space: string) => `${KEEP_EVERYWHERE} in ${space}`
 export const KEEP_ON_HUB = "Keep it on the hub"
 export const KEEP_ON_HUB_DETAIL = "The hub lends it to this node, which holds it in memory only."
 export const replaceOnHub = (label: string) => `Replace ${label} on the hub`

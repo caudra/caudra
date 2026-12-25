@@ -52,7 +52,7 @@ pub use manage::{
 pub use marker::{MARKER_PATH, write_marker};
 
 use matching::evidence;
-use resolve::{Resolver, current_match};
+use resolve::Resolver;
 
 const SUBPATH_SEPARATOR: &str = "/";
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -201,36 +201,6 @@ fn bind_with_marker(
             write_marker(&folder.tree, project, force)?;
         }
         Ok(folder.matched(project, Some(by)))
-    })
-}
-
-/// Stores whether `cwd`'s folder `belongs` to `project`, as the user answered
-/// when asked about a match Caudra made by itself. `false`, and nothing
-/// changes, when that match no longer stands.
-pub fn answer(
-    state: &StateDir,
-    cwd: &Path,
-    project: ProjectId,
-    belongs: bool,
-) -> Result<bool, ProjectsError> {
-    let database = open(state)?;
-    let folder = Folder::of(cwd);
-    let fingerprint = fingerprint(&folder.tree);
-    let now = now_millis();
-    database.project_registry().atomically(|registry| {
-        let matched = current_match(registry, &folder, registry.binding(&folder.local_id)?)?;
-        if !matched.is_some_and(|matched| matched.project == project && !matched.confirmed) {
-            return Ok(false);
-        }
-        let decision = match belongs {
-            true => {
-                registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
-                bound(project, DecidedBy::Operator)
-            }
-            false => refused(),
-        };
-        settle(registry, &folder, decision, &fingerprint, now)?;
-        Ok(true)
     })
 }
 
@@ -707,7 +677,38 @@ mod tests {
         unbind(&fixture.state, folder).unwrap();
     }
 
+    fn change_state(fixture: &Fixture, folder: &Path, state: BindingState) {
+        let Binding {
+            local_id, decision, ..
+        } = fixture.binding(folder);
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        let decision = Decision { state, ..decision };
+        registry.set_state(&local_id, &decision, START).unwrap();
+    }
+
+    fn merge_away(fixture: &Fixture, folder: &Path) {
+        let project = fixture.binding(folder).decision.project.unwrap();
+        merge(&fixture.state, project, fixture.create_project()).unwrap();
+    }
+
+    /// Stores that [`MACHINE`] reported its folder [`PLAIN`].
+    fn report(fixture: &Fixture, decision: Decision) {
+        let folder = NodeBinding {
+            node: MACHINE.to_owned(),
+            local_id: PLAIN.to_owned(),
+            decision,
+            display_path: PLAIN.to_owned(),
+            updated_ms: START,
+        };
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        registry.upsert_node_binding(&folder).unwrap();
+    }
+
     #[test_case(|_, _| (), true ; "that_still_stands")]
+    #[test_case(|fixture, folder| change_state(fixture, folder, BindingState::Stale), true ; "whose_files_say_otherwise")]
+    #[test_case(merge_away, true ; "whose_project_merged_into_another")]
     #[test_case(rebind, false ; "replaced_by_another")]
     #[test_case(confirm, false ; "the_user_confirmed")]
     #[test_case(refuse, false ; "the_user_refused")]
@@ -715,21 +716,44 @@ mod tests {
         for belongs in [true, false] {
             let fixture = Fixture::new();
             let folder = fixture.folder(FIRST);
-            let project = fixture.create_project();
-            bind(&fixture.state, &folder, project, DecidedBy::Auto).unwrap();
+            let guess = fixture.create_project();
+            bind(&fixture.state, &folder, guess, DecidedBy::Auto).unwrap();
             meanwhile(&fixture, &folder);
-            let before = fixture.binding(&folder).decision;
+            let Binding {
+                local_id, decision, ..
+            } = fixture.binding(&folder);
+            report(&fixture, decision.clone());
 
-            let settled = answer(&fixture.state, &folder, project, belongs).unwrap();
+            let settled = operator::answer_folder(&fixture.state, &local_id, guess, belongs);
+            let on_a_node = operator::node_folder_guessed(&fixture.state, MACHINE, PLAIN, guess);
 
             let expected = match (stands, belongs) {
-                (true, true) => bound(project, DecidedBy::Operator),
+                (true, true) => bound(decision.project.unwrap(), DecidedBy::Operator),
                 (true, false) => refused(),
-                (false, _) => before,
+                (false, _) => decision,
             };
-            assert_eq!(settled, stands);
+            assert_eq!([settled.unwrap(), on_a_node.unwrap()], [stands; 2]);
             assert_eq!(fixture.binding(&folder).decision, expected);
         }
+    }
+
+    /// The folder of a bare repository has another id than its checkouts.
+    #[test_case("repo.git" ; "beside_them")]
+    #[test_case("repo/.bare" ; "around_them")]
+    fn an_answer_reaches_the_checkouts_of_a_bare_repository(bare: &str) {
+        let fixture = Fixture::new();
+        let source = fixture.repository(FIRST);
+        let clone = ["clone", "-q", "--bare", source.to_str().unwrap(), bare];
+        git(&fixture.base, &clone);
+        let checkout = fixture.worktree_of(&fixture.base.join(bare), WORKTREE);
+        let guess = fixture.create_project();
+        bind(&fixture.state, &checkout, guess, DecidedBy::Auto).unwrap();
+
+        let local_id = local_project_id(&checkout);
+        let settled = operator::answer_folder(&fixture.state, &local_id, guess, true).unwrap();
+
+        assert!(settled);
+        assert!(fixture.binding(&checkout).decision.decided_by == Some(DecidedBy::Operator));
     }
 
     #[test]
@@ -873,8 +897,8 @@ mod tests {
         place: fn(&Fixture, &str) -> PathBuf,
     ) {
         let fixture = Fixture::new();
-        let outer = fixture.folder(PLAIN);
-        let inner = place(&fixture, &format!("{PLAIN}/{SOURCE}"));
+        let outer = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
+        let inner = place(&fixture, &format!("{PLAIN}/{SOURCE}/{SECOND}"));
         let [ours, theirs] = [&outer, &inner].map(|folder| {
             let project = fixture.create_project();
             bind(&fixture.state, folder, project, DecidedBy::Marker).unwrap();
@@ -889,9 +913,18 @@ mod tests {
         };
 
         let apart = decider_after(&[(theirs, elsewhere), (ours, space)]);
+        let generals = fixture.create_project();
+        bind(
+            &fixture.state,
+            &fixture.folder(PLAIN),
+            generals,
+            DecidedBy::Operator,
+        )
+        .unwrap();
+        let inside_generals = decider_after(&[(ours, GENERAL), (ours, space)]);
         let together = decider_after(&[(theirs, space), (ours, space)]);
 
-        assert_eq!(apart, Some(DecidedBy::Marker));
+        assert_eq!([apart, inside_generals], [Some(DecidedBy::Marker); 2]);
         assert_eq!(together, Some(DecidedBy::Operator));
     }
 
@@ -907,6 +940,7 @@ mod tests {
     #[test_case(BindingState::Bound, false ; "that_holds_no_other")]
     #[test_case(BindingState::Bound, true ; "that_holds_one_of_that_space")]
     #[test_case(BindingState::Stale, false ; "whose_files_say_otherwise")]
+    #[test_case(BindingState::Absent, false ; "that_was_gone")]
     fn a_move_closes_a_matched_folder_to_the_space_around_it(state: BindingState, holds: bool) {
         let fixture = Fixture::new();
         let folder = fixture.folder(PLAIN).join(SOURCE);
@@ -917,13 +951,7 @@ mod tests {
         if holds {
             matched(&fixture, &inside, owner);
         }
-        let Binding {
-            local_id, decision, ..
-        } = fixture.binding(&folder);
-        let database = open(&fixture.state).unwrap();
-        let registry = database.project_registry();
-        let decision = Decision { state, ..decision };
-        registry.set_state(&local_id, &decision, START).unwrap();
+        change_state(&fixture, &folder, state);
         let space = space(&fixture.state, NAME);
 
         operator::move_to_space(&fixture.state, project, space, ACTOR).unwrap();
@@ -960,16 +988,8 @@ mod tests {
         let fixture = Fixture::new();
         let (project, space) = (fixture.create_project(), space(&fixture.state, NAME));
         let database = open(&fixture.state).unwrap();
-        let registry = database.project_registry();
-        registry.place(project, space).unwrap();
-        let folder = NodeBinding {
-            node: MACHINE.to_owned(),
-            local_id: PLAIN.to_owned(),
-            decision: bound(project, DecidedBy::Auto),
-            display_path: PLAIN.to_owned(),
-            updated_ms: START,
-        };
-        registry.upsert_node_binding(&folder).unwrap();
+        database.project_registry().place(project, space).unwrap();
+        report(&fixture, bound(project, DecidedBy::Auto));
 
         let split = operator::project_for_node_folder(&fixture.state, MACHINE, PLAIN).unwrap();
 

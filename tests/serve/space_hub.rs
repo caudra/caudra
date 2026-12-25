@@ -100,7 +100,9 @@ impl ScriptedModel {
     }
 
     fn answer(mut stream: TcpStream, script: &Mutex<Script>) {
-        let request = completion(&mut stream);
+        let Some(request) = completion(&mut stream) else {
+            return;
+        };
         let mut script = script.lock().expect("script");
         script.requests.push(request);
         let (step, asked) = (script.next(), script.requests.len());
@@ -240,6 +242,7 @@ executable = {never_a_browser:?}
 [agent]
 generate_titles = {titles}
 summarize_memory = false
+continual_learning = false
 "#
             ),
         )

@@ -25,6 +25,7 @@ use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::fault::{self, Fault};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::project_identity::ProjectId;
+use crate::project_registry::DecidedBy;
 use crate::scope::Scope;
 use crate::sessions::{
     ItemUse, PermissionMode, SessionDatabase, SessionError, UsedBySession, from_i64, id_from_row,
@@ -369,6 +370,14 @@ pub enum Change {
         before: Option<SpaceId>,
         after: SpaceId,
     },
+    /// Who decided that a folder of this machine, by its local id, belongs to
+    /// `project`.
+    Folder {
+        folder: String,
+        project: ProjectId,
+        before: Option<DecidedBy>,
+        after: Option<DecidedBy>,
+    },
     /// The conversation of `agent` is held to other limits from then on.
     AgentLimits { agent: String },
     /// Whether `hub` decides about the spaces of this machine from then on.
@@ -391,6 +400,7 @@ impl Change {
                 own && !kind.is_named_per_space() && !before.is_empty() && !after.is_empty()
             }
             Self::Sessions { before, .. } => before.is_some(),
+            Self::Folder { .. } => true,
             Self::AgentLimits { .. } | Self::Hub { .. } => false,
         }
     }
@@ -1353,6 +1363,43 @@ impl Spaces<'_> {
         })
     }
 
+    /// Stores that `after` decided that `folder`, a local id of this machine,
+    /// belongs to `project`. Does nothing once the folder belongs to another one
+    /// or somebody else than `before` decided it.
+    pub fn decide_folder(
+        &self,
+        folder: String,
+        project: ProjectId,
+        before: Option<DecidedBy>,
+        after: Option<DecidedBy>,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let decided = connection
+                .prepare_cached(
+                    "UPDATE project_bindings SET decided_by = ?4
+                     WHERE local_id = ?1 AND project_id = ?2 AND decided_by IS ?3",
+                )?
+                .execute(params![
+                    folder,
+                    project.to_string(),
+                    before.map(DecidedBy::as_str),
+                    after.map(DecidedBy::as_str),
+                ])?;
+            if decided > 0 {
+                let space = tree(connection)?.home(ItemKind::Project, &project.to_string());
+                let change = Change::Folder {
+                    folder,
+                    project,
+                    before,
+                    after,
+                };
+                record(connection, space, actor, &change)?;
+            }
+            Ok(())
+        })
+    }
+
     /// The space of each conversation that a persistent agent has on this
     /// machine, for [`Self::follow_sessions`] on its hub.
     pub fn agent_spaces(&self) -> Result<BTreeMap<SessionId, SpaceId>, SpaceError> {
@@ -1436,8 +1483,11 @@ impl Spaces<'_> {
             if !can_undo(&revisions, false) {
                 return Err(SpaceError::NoUndo);
             }
+            let moves_sessions = revisions
+                .iter()
+                .any(|revision| matches!(revision.change, Change::Sessions { .. }));
             for revision in revisions {
-                self.put_back(revision.change, returning, actor)?;
+                self.put_back(revision.change, returning, moves_sessions, actor)?;
             }
             Ok(())
         })
@@ -1451,6 +1501,7 @@ impl Spaces<'_> {
         &self,
         change: Change,
         returning: &BTreeSet<SessionId>,
+        moves_sessions: bool,
         actor: &str,
     ) -> Result<(), SpaceError> {
         let connection = self.connection;
@@ -1484,7 +1535,10 @@ impl Spaces<'_> {
                 if kind == ItemKind::Agent && has_conversation(connection, &item)? {
                     // It lives where its conversation does, which was put back first.
                     if away && home_in(&after) != home {
-                        return Ok(());
+                        return match moves_sessions {
+                            true => Ok(()),
+                            false => Err(SpaceError::Changed),
+                        };
                     }
                     rehome(&mut expected, home);
                 }
@@ -1516,6 +1570,12 @@ impl Spaces<'_> {
                 }
                 self.move_sessions(&still, before, actor)?;
             }
+            Change::Folder {
+                folder,
+                project,
+                before,
+                after,
+            } => self.decide_folder(folder, project, after, before, actor)?,
             Change::Space { .. }
             | Change::Sessions { .. }
             | Change::AgentLimits { .. }
@@ -2697,7 +2757,7 @@ mod tests {
     use crate::mail_ingress::{
         IngressTokens, NewIngressToken, SecretHash, TokenLimits, TokenPolicy, TokenScopes,
     };
-    use crate::project_registry::{LOCAL_NODE, ProjectKind};
+    use crate::project_registry::{Binding, BindingState, Decision, LOCAL_NODE, ProjectKind};
     use crate::sessions::Session;
     use crate::tool_ledger::ToolOutcome;
 
@@ -2705,6 +2765,7 @@ mod tests {
     const COMPUTER: &str = "pc_one";
     const OWN_COMPUTER: &str = "pc_two";
     const NAME: &str = "builds";
+    const FOLDER: &str = "project-1";
     const HUB: &str = "node_hub";
     const OTHER_HUB: &str = "node_other_hub";
     const MACHINE: &str = "node_machine";
@@ -3704,19 +3765,43 @@ mod tests {
         let (_directory, database) = database();
         let id = space(&database, "Caudra", ALL_SPACES);
         let spaces = database.spaces();
+        let registry = database.project_registry();
+        let project = registry.create(NAME, ProjectKind::Folder, LOCAL_NODE, false);
+        let project = project.unwrap().id;
+        let [matched, confirmed] = [DecidedBy::Auto, DecidedBy::Operator].map(Some);
+        registry
+            .upsert_binding(&Binding {
+                local_id: FOLDER.into(),
+                decision: Decision {
+                    state: BindingState::Bound,
+                    project: Some(project),
+                    decided_by: matched,
+                    candidates: Vec::new(),
+                },
+                fingerprint: String::new(),
+                root: "/project".into(),
+                fingerprinted_ms: 0,
+                bound_ms: None,
+                last_seen_ms: 0,
+            })
+            .unwrap();
         let state = || {
             let tree = spaces.tree().unwrap();
             let name = tree.get(id).unwrap().name.clone();
-            (name, tree.items().collect::<Vec<_>>())
+            let folder = registry.binding(FOLDER).unwrap().unwrap();
+            let decided_by = folder.decision.decided_by;
+            (name, tree.items().collect::<Vec<_>>(), decided_by)
         };
         let before = state();
         spaces
             .atomically(|spaces| {
                 spaces.update(id, None, ACTOR, |space| space.name = "Client".into())?;
+                spaces.decide_folder(FOLDER.into(), project, matched, confirmed, ACTOR)?;
                 spaces.set_home(ItemKind::App, NAME, id, ACTOR)
             })
             .unwrap();
         let after = state();
+        assert_eq!(after.2, confirmed);
 
         for expected in [&before, &after, &before] {
             spaces

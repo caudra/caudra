@@ -37,8 +37,9 @@ Computers you create yourself and computers that exist already keep the firewall
 A [session in a computer](/docs/computers/sessions/) follows the limits and the budget of the space its computer belongs to.
 
 - The agent's shell and file tools in the computer count as `computer:exec`. An agent can still run commands in a computer when its space blocks the `shell` tool. Block `computer` to prevent that.
-- A turn that runs in a computer stops when you change the limits of the space or pause it. It does not go on by itself. Send a prompt to continue.
+- A turn that runs in a computer stops when you change the limits of the space or pause it.
 - A turn also stops before its next model request when the space blocks the model or has spent its budget. The session says which space stopped it.
+- A stopped turn does not go on by itself when you resume the space or raise the budget. Send a prompt to continue.
 - If Caudra in the computer is too old to hold the limits, the session asks you to [update it](/docs/computers/sessions/#update-caudra-in-a-computer) first.
 
 ## Browser profiles of a space
@@ -47,4 +48,4 @@ The profile of a project belongs to the space of the project. If you share the p
 
 A named profile belongs to the space of the agent that created it, or to `General` if you created it.
 
-If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared or service workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.
+If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared or service workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Signing in with a passkey or with FedCM, the browser's own sign-in through another website, does not work there while an agent uses the page. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.

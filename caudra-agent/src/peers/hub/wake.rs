@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 
@@ -116,10 +116,7 @@ pub trait WakeAdmission: Send + Sync {
         &self,
         store: &mut dyn MailStore,
         agent: &AgentId,
-    ) -> Result<(), AdmissionRefusal> {
-        let _ = (store, agent);
-        Ok(())
-    }
+    ) -> Result<(), AdmissionRefusal>;
     /// Why no session may run on the machine `node` now, for mail to one there
     /// that no agent holds.
     fn blocked(&self, node: &str) -> Option<String> {
@@ -138,8 +135,9 @@ pub(super) struct Wakes {
     host: Option<Arc<dyn WakeHost>>,
     admission: Option<Arc<dyn WakeAdmission>>,
     reservations: HashMap<AgentId, Reservation>,
-    /// Mail waits because what decides about it could not be read.
-    unread: bool,
+    /// The agents to offer their mail again soon: what decides about it could
+    /// not be read, or a drain from before the last offer still ran.
+    again: HashSet<AgentId>,
 }
 
 struct Reservation {
@@ -191,16 +189,21 @@ impl<S: MailStore> RouterState<S> {
             (AdmissionRefusal::ChainSpent(reason), Some(chain)) => {
                 self.exhaust_chain(chain, reason, now_ms);
             }
-            _ => self.hold([row], &refusal),
+            _ => self.hold(recipient, [row], &refusal),
         }
         Err(refusal)
     }
 
-    /// Shows on `rows` why they wait.
-    fn hold(&mut self, rows: impl IntoIterator<Item = i64>, refusal: &AdmissionRefusal) {
+    /// Shows on `rows`, mail for `agent`, why they wait.
+    fn hold(
+        &mut self,
+        agent: &AgentId,
+        rows: impl IntoIterator<Item = i64>,
+        refusal: &AdmissionRefusal,
+    ) {
         if let AdmissionRefusal::Store(error) = refusal {
-            warn!(%error, "mail admission not read");
-            self.wakes.unread = true;
+            warn!(%error, %agent, "mail admission not read");
+            self.wakes.again.insert(*agent);
         }
         for row in rows {
             let _ = self.store.note_problem(row, refusal.reason());
@@ -213,7 +216,10 @@ impl<S: MailStore> RouterState<S> {
         let Err(refusal) = self.check_home(agent) else {
             return true;
         };
-        self.hold(queued.iter().map(|row| row.id), &refusal);
+        let news = (queued.iter())
+            .filter(|row| row.problem.as_deref() != Some(refusal.reason()))
+            .map(|row| row.id);
+        self.hold(agent, news, &refusal);
         false
     }
 
@@ -318,11 +324,16 @@ impl<S: MailStore> MailRouter<S> {
         self.offer(|_| true)
     }
 
-    /// Whether mail was held since the last time this was asked because what
-    /// decides about it could not be read, so nothing announces when it may
-    /// go on.
-    pub fn take_unread(&self) -> bool {
-        mem::take(&mut lock(&self.0.state).wakes.unread)
+    /// Offers mail again to the agents whose limits could not be read, and to
+    /// those an earlier offer left out because their drain still ran. `None`
+    /// when there are none.
+    pub fn offer_again(&self) -> Result<Option<MailTask>, String> {
+        let agents = mem::take(&mut lock(&self.0.state).wakes.again);
+        if agents.is_empty() {
+            return Ok(None);
+        }
+        self.offer(|pin| agents.contains(&pin.agent))
+            .inspect_err(|_| lock(&self.0.state).wakes.again.extend(&agents))
     }
 
     /// Offers the mail queued for the agents `wanted` picks again, waking each
@@ -336,7 +347,11 @@ impl<S: MailStore> MailRouter<S> {
                 .filter(wanted)
                 .filter(|pin| {
                     state.wakes.forget_backoff(&pin.agent);
-                    state.draining.insert(pin.agent)
+                    let drains = state.draining.insert(pin.agent);
+                    if !drains {
+                        state.wakes.again.insert(pin.agent);
+                    }
+                    drains
                 })
                 .collect()
         };

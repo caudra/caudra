@@ -89,10 +89,10 @@ test.each<[string, SpaceId | null, SpacesView | null, string]>([
 })
 
 test.each<[string, SpaceId | null, NodeId, string, unknown, SpaceId]>([
-  [yesUse(HOME), RELEASE, SELF_NODE, HUB_PROJECTS_BIND_PATH, { node: null, local_id: LOCAL_ID, project: PROJECT.id }, CLIENT],
-  [yesUse(HOME), null, LINKED, HUB_PROJECTS_BIND_PATH, { node: LINKED, local_id: LOCAL_ID, project: PROJECT.id }, CLIENT],
-  [noUse(PICKED), RELEASE, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID }, RELEASE],
-  [USE_GENERAL, null, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID }, GENERAL],
+  [yesUse(HOME), RELEASE, SELF_NODE, HUB_PROJECTS_BIND_PATH, { node: null, local_id: LOCAL_ID, project: PROJECT.id, guess: PROJECT.id }, CLIENT],
+  [yesUse(HOME), null, LINKED, HUB_PROJECTS_BIND_PATH, { node: LINKED, local_id: LOCAL_ID, project: PROJECT.id, guess: PROJECT.id }, CLIENT],
+  [noUse(PICKED), RELEASE, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID, guess: PROJECT.id }, RELEASE],
+  [USE_GENERAL, null, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID, guess: PROJECT.id }, GENERAL],
 ])('"%s" decides the folder and starts the chat once in that space, also where someone decided the folder meanwhile', async (label, space, node, path, body, opensIn) => {
   for (const answer of [decided(), decidedMeanwhile()]) {
     const { asked, refreshProjects, sent, started } = await asking({ answers: [answer], node, space })
@@ -141,7 +141,7 @@ test("a chat that its server refuses after someone decided the folder otherwise 
   await press(noUse(PICKED))
 
   expect(await started).toBeNull()
-  expect(asked()).toHaveLength(2)
+  expect(asked()).toEqual([IN_PICKED_SPACE, IN_PICKED_SPACE])
   expect(store.getState().chatError).toBe(NOT_SHARED)
   await until(() => dialog() === null)
 })

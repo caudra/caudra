@@ -36,7 +36,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 |---|---|
 | `Server node` | `Server settings` and `Models` of the server's own machine |
 | `Across nodes` | [`Nodes`](/docs/serve/nodes/), `Usage`, and the [`Provider accounts`](#provider-accounts-dialog) dialog |
-| `Hub` | `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
+| `Hub` | [`Spaces`](/docs/spaces/web/), `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
 | `This browser` | `Notifications` and `Preferences` |
 | `Workspace` | `Messaging`, `Apps`, and `Computers` |
 
@@ -384,7 +384,7 @@ The page saves its panes and their tabs in this browser, one layout for each pro
 
 - Picking a row puts the shown layout aside and shows that row's layout, or that row's [Home](#home) the first time. Nothing closes or stops when you switch.
 - Each browser tab keeps the layout of the row it picked.
-- When you open a session that neither the picked row lists nor its tabs hold, from search, a link, or Back, the page picks a row that lists it. Of those rows, it picks the one whose tabs you saw last, else the session's worktree. With `All projects` picked, a session opens without switching.
+- When you open a session that neither the picked row lists nor its tabs hold, from search, a link, or Back, the page picks a row that lists it. Of those rows, it picks the one whose tabs you saw last, else the session's worktree. With `All projects` or a [space](/docs/spaces/#in-the-web-ui) picked, a session opens without switching.
 - When [`Open in terminal`](/docs/serve/terminals/) moves a session into a terminal, its chat leaves every layout.
 - A removed project or worktree takes its layout with it.
 
@@ -415,6 +415,7 @@ Home shows these lists, each hidden while empty:
 | `Projects & worktrees` | When the row holds more than one checkout, each checkout with what its sessions do, newest work first. A worktree that a session added follows the checkout where that session works, indented, and its chip opens that session. Click a row to pick it in the sidebar. Its `New session` button opens a `New session` tab there. Its `⋯` menu has `Open board`, `Open graph`, and `Open terminal` |
 
 - `Needs you`, `Working`, and `Resume` show three rows each, and `Projects & worktrees` shows five. `Show all` lists the rest.
+- With a [space](/docs/spaces/#in-the-web-ui) picked, `Needs you` and `Working` still show the sessions of every space.
 - When Home's pane is at least 896 pixels wide at the default text size, `Commit graph` or `Projects & worktrees` shows in a second column beside the sessions. Otherwise Home shows one column.
 
 These lists start folded to one line that sums them up. Click a line to open it, and this browser remembers which you left open.
