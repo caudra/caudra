@@ -22,6 +22,7 @@ use crate::agents::{AGENT_LIMITS_FIELD, ConversationBinding, conversation_row};
 use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::fault::{self, Fault};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
@@ -1102,8 +1103,7 @@ impl Spaces<'_> {
             if has_conversation(connection, &agent)? {
                 return Err(SpaceError::Bound);
             }
-            move_alias(connection, &agent, into, actor)?;
-            place(connection, ItemKind::Agent, &agent, into, actor)
+            move_agent(connection, &agent, into, actor)
         })
     }
 
@@ -1260,9 +1260,9 @@ impl Spaces<'_> {
                     })?;
                     for agent in agents {
                         let (agent, persistent) = agent?;
-                        move_alias(connection, &agent, space, actor)?;
-                        if persistent {
-                            place(connection, ItemKind::Agent, &agent, space, actor)?;
+                        match persistent {
+                            true => move_agent(connection, &agent, space, actor)?,
+                            false => move_alias(connection, &agent, space, actor)?,
                         }
                     }
                     moved.entry(before).or_default().push(*session);
@@ -1278,6 +1278,63 @@ impl Spaces<'_> {
                 record(connection, space, actor, &change)?;
             }
             Ok(count)
+        })
+    }
+
+    /// The space of each conversation that a persistent agent has on this
+    /// machine, for [`Self::follow_sessions`] on its hub.
+    pub fn agent_spaces(&self) -> Result<BTreeMap<SessionId, SpaceId>, SpaceError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT agent_id, session_id, generation, bound_ms FROM agent_sessions",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut spaces = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let session = conversation_row(row)?.session;
+            if let Some(space) = session_space(self.connection, session)? {
+                spaces.insert(session, space);
+            }
+        }
+        Ok(spaces)
+    }
+
+    /// Moves each agent pinned to the machine `node` to the space that its
+    /// conversation has there by `spaces`, and answers why an agent stayed: its
+    /// name is used where its conversation is.
+    pub fn follow_sessions(
+        &self,
+        node: &str,
+        spaces: &BTreeMap<SessionId, SpaceId>,
+    ) -> Result<Vec<SpaceError>, SpaceError> {
+        if spaces.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write(|connection| {
+            let tree = tree(connection)?;
+            let holders = resolve_all(connection, &tree)?;
+            let mut pinned = connection.prepare_cached(
+                "SELECT agent_id, session_id, generation, bound_ms
+                 FROM agent_conversations JOIN agents USING(agent_id)
+                 WHERE node = ?1 AND persistent AND lifecycle != 'retired'",
+            )?;
+            let mut rows = pinned.query([node])?;
+            let mut clashes = Vec::new();
+            while let Some(row) = rows.next()? {
+                let ConversationBinding { agent, session, .. } = conversation_row(row)?;
+                let agent = agent.to_string();
+                let Some(space) = spaces
+                    .get(&session)
+                    .and_then(|space| holders.get(space))
+                    .filter(|space| tree.home(ItemKind::Agent, &agent) != **space)
+                else {
+                    continue;
+                };
+                match move_agent(connection, &agent, *space, node) {
+                    Err(clash @ SpaceError::AliasConflict { .. }) => clashes.push(clash),
+                    moved => moved?,
+                }
+            }
+            Ok(clashes)
         })
     }
 
@@ -1525,6 +1582,9 @@ impl Spaces<'_> {
         let HubTree { tree: sent, gone } = hub_tree;
         self.write(|connection| {
             let own = self.replaceable(hub, hub_tree)?;
+            fault::reached(Fault::SpacesRead)
+                .map_err(StorageError::from)
+                .map_err(SessionError::from)?;
             if managed_by(connection)?.as_deref() != Some(hub) {
                 let change = Change::Hub {
                     hub: hub.to_owned(),
@@ -1622,9 +1682,7 @@ impl Spaces<'_> {
             if undecided.peek().is_none() {
                 return Ok(());
             }
-            let tree = tree(connection)?;
-            let mut holders = gone(connection, &tree)?;
-            holders.extend(tree.spaces().map(|space| (space.id, space.id)));
+            let holders = resolve_all(connection, &tree(connection)?)?;
             for (item, space) in undecided {
                 if let Some(space) = holders.get(space) {
                     place(connection, kind, item, *space, actor)?;
@@ -1686,6 +1744,17 @@ impl Spaces<'_> {
     ) -> Result<T, SpaceError> {
         self.atomically(|spaces| work(spaces.connection))
     }
+}
+
+/// Moves the persistent `agent` to `into` with its name, or neither.
+fn move_agent(
+    connection: &Connection,
+    agent: &str,
+    into: SpaceId,
+    actor: &str,
+) -> Result<(), SpaceError> {
+    move_alias(connection, agent, into, actor)?;
+    place(connection, ItemKind::Agent, agent, into, actor)
 }
 
 /// Moves the name of `agent` to `into`. When the name is used there, that of
@@ -2351,6 +2420,16 @@ fn gone(
             Some((*space, *last))
         })
         .collect())
+}
+
+/// What [`resolve`] answers for each space there is or was.
+fn resolve_all(
+    connection: &Connection,
+    tree: &SpaceTree,
+) -> Result<BTreeMap<SpaceId, SpaceId>, SessionError> {
+    let mut holders = gone(connection, tree)?;
+    holders.extend(tree.spaces().map(|space| (space.id, space.id)));
+    Ok(holders)
 }
 
 /// Gives each thing `sent` names the home and the shares it has on `hub`, and

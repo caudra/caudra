@@ -1121,7 +1121,7 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroU32;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -1196,11 +1196,15 @@ mod tests {
     }
 
     fn private_space(registry: &AgentRegistry) -> SpaceId {
+        space(registry, ALIAS)
+    }
+
+    fn space(registry: &AgentRegistry, name: &str) -> SpaceId {
         registry
             .spaces()
             .create(
                 NewSpace {
-                    name: ALIAS.into(),
+                    name: name.into(),
                     parent: GENERAL,
                     limits: Default::default(),
                     default_mode: None,
@@ -1494,6 +1498,87 @@ mod tests {
             [kept, moved].map(|id| machine.alias_of(&id).unwrap().unwrap().alias),
             [ALIAS.to_owned(), format!("{ALIAS}-2")]
         );
+    }
+
+    /// An agent of General on the machine `node` with a conversation there.
+    fn with_conversation(
+        registry: &mut AgentRegistry,
+        node: &str,
+        alias: &str,
+    ) -> (AgentId, SessionId) {
+        let agent = NewAgent {
+            node: node.into(),
+            ..new_agent()
+        };
+        registry
+            .create(&agent, Some(alias), &definition(), NOW)
+            .unwrap();
+        let session = SessionId::generate();
+        registry
+            .bind_conversation(&agent.id, &session, None, NOW)
+            .unwrap();
+        (agent.id, session)
+    }
+
+    #[test]
+    fn a_taken_alias_leaves_the_agent_and_heals() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        registry
+            .create_in(private, &new_agent(), Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        let agents =
+            [ALIAS, OTHER_ALIAS].map(|alias| with_conversation(&mut registry, NODE, alias));
+        let reported = BTreeMap::from(agents.map(|(_, session)| (session, private)));
+        let follow = |registry: &AgentRegistry| {
+            let clashes = registry.spaces().follow_sessions(NODE, &reported).unwrap();
+            let homes = agents.map(|(id, _)| registry.home(&id).unwrap());
+            (clashes, homes)
+        };
+
+        let (clashes, homes) = follow(&registry);
+        assert!(
+            matches!(clashes[..], [SpaceError::AliasConflict { .. }]),
+            "{clashes:?}"
+        );
+        assert_eq!(homes, [GENERAL, private]);
+
+        let taken = scoped(private, ALIAS);
+        registry.retire_alias(&taken, NOW).unwrap();
+        let (clashes, homes) = follow(&registry);
+        assert!(clashes.is_empty(), "{clashes:?}");
+        assert_eq!(homes, [private; 2]);
+        let [(healed, _), _] = agents;
+        assert_eq!(registry.alias_of(&healed).unwrap().unwrap().alias, taken);
+    }
+
+    #[test]
+    fn a_machine_moves_only_its_own_agents() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let agents = [(NODE, ALIAS), (HUB, OTHER_ALIAS)]
+            .map(|(node, alias)| with_conversation(&mut registry, node, alias));
+        let reported = BTreeMap::from(agents.map(|(_, session)| (session, private)));
+
+        registry.spaces().follow_sessions(NODE, &reported).unwrap();
+
+        let homes = agents.map(|(id, _)| registry.home(&id).unwrap());
+        assert_eq!(homes, [private, GENERAL]);
+    }
+
+    #[test]
+    fn an_agent_follows_its_conversation_to_the_heir_of_a_deleted_space() {
+        let (_temp, _, mut registry) = fixture();
+        let [deleted, heir] = [ALIAS, OTHER_ALIAS].map(|name| space(&registry, name));
+        registry.spaces().delete(deleted, heir, USER).unwrap();
+        let (agent, session) = with_conversation(&mut registry, NODE, ALIAS);
+
+        registry
+            .spaces()
+            .follow_sessions(NODE, &[(session, deleted)].into())
+            .unwrap();
+
+        assert_eq!(registry.home(&agent).unwrap(), heir);
     }
 
     #[test]

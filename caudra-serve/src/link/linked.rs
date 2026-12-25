@@ -38,6 +38,7 @@ use crate::incognito::INCOGNITO_PATH;
 use crate::lifetime::{Hold, Lifetime};
 use crate::node::{AcpClient, Caller, Node};
 use crate::route::Route;
+use crate::take_over::TAKE_OVER_PATH;
 use crate::websocket::{self, Upgrade};
 
 /// What starts every header only the hub sets on a request for a node, and
@@ -63,6 +64,7 @@ pub(super) const POLICY_WAIT: Duration = Duration::from_secs(5);
 const LINK_LOST: &str = "The link to this node was lost; try again once it is back\n";
 pub(super) const NODE_REFUSED: &str = "The node refused this request\n";
 const NODE_FAILED: &str = "The node did not answer this request\n";
+pub(super) const ID_PARAMETER: &str = "{id}";
 
 /// A link as the hub holds it, with the code the hub closed it with. The
 /// node's end of a closed link just drops, so a channel that was opening as
@@ -169,8 +171,8 @@ impl Node for LinkedNode {
 
     /// Sends `request` on a channel that names whom the hub acts for, and
     /// tells the node in a header only the hub sets whether it came from a
-    /// page the hub served. Of all requests only those for an incognito chat
-    /// pass the gate, as the others open no session.
+    /// page the hub served. Only a request that [`opens_session`] passes the
+    /// gate.
     fn http(&self, mut request: Request) -> BoxFuture<'static, Response> {
         let caller = request.extensions_mut().remove::<Caller>();
         let principal = caller.as_ref().and_then(|caller| caller.principal.as_ref());
@@ -202,7 +204,7 @@ impl Node for LinkedNode {
         let lifetime = request.extensions_mut().remove::<Lifetime>();
         let link = self.link.clone();
         let policy = self.policy.clone();
-        let gate = if request.uri().path().starts_with(INCOGNITO_PATH) {
+        let gate = if opens_session(request.uri().path()) {
             self.gate.clone()
         } else {
             MachineGate::default()
@@ -230,6 +232,15 @@ impl Node for LinkedNode {
         }
         .boxed()
     }
+}
+
+/// Whether a request for `path` opens a session in the node's own host: an
+/// incognito chat, or one taken over from a terminal there.
+fn opens_session(path: &str) -> bool {
+    path.starts_with(INCOGNITO_PATH)
+        || TAKE_OVER_PATH
+            .split_once(ID_PARAMETER)
+            .is_some_and(|(before, after)| path.starts_with(before) && path.ends_with(after))
 }
 
 /// `response` once `policy` reached the revision the node says it depends

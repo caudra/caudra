@@ -179,16 +179,12 @@ impl AgentOpen {
     /// generation or another conversation holds it, before anything opens.
     /// From then on the agent's limits hold there, also while the conversation
     /// runs. Binding the same conversation under the same generation again
-    /// changes nothing, so a retried open answers as the first did. Blocks on
-    /// storage.
+    /// changes nothing, so a retried open answers as the first did. A stored
+    /// conversation stays in its space, which the agent follows on its hub.
+    /// Blocks on storage.
     pub(crate) fn bind(&self, storage: &StateDir, session: &SessionRef) -> Result<(), AcpError> {
-        spaces::enter(
-            storage,
-            Some(session.id()),
-            Some(self.space),
-            &self.revision.cwd,
-        )
-        .map_err(|error| invalid_params(&error))?;
+        let entered = spaces::reenter(storage, session.id(), Some(self.space), &self.revision.cwd)
+            .map_err(|error| invalid_params(&error))?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
@@ -197,7 +193,7 @@ impl AgentOpen {
             id: &self.agent,
             generation: self.generation,
             name: self.alias.as_deref().unwrap_or(&id),
-            space: self.space,
+            space: entered.held().space(),
             limits: &self.revision.limits,
         };
         let bound = MailJournal::open(storage)

@@ -209,7 +209,8 @@ struct Changed {
 
 impl Write {
     /// Makes `edit`, or answers what it would do. A client that leaves
-    /// meanwhile keeps no saved change from waking the work that waits for it.
+    /// meanwhile keeps no saved change from waking the work that waits for it
+    /// or from reaching the linked machines.
     async fn make(self, edit: Edit, preview: bool) -> Answer {
         let Self {
             state,
@@ -229,6 +230,9 @@ impl Write {
                 .map_err(|error| fields.refusal(&error))?;
             if written.change.is_some() {
                 state.triggers.wake();
+                if let Ok(links) = state.nodes.links() {
+                    links.spaces().look();
+                }
             }
             Ok(written)
         });
@@ -662,6 +666,7 @@ async fn undo(
 mod tests {
     use std::fs;
 
+    use caudra_agent::projects::sync::changed;
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
@@ -669,6 +674,7 @@ mod tests {
     use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
     use caudra_storage::spaces::{ALL_SPACES, GENERAL, SpaceSpend};
     use caudra_storage::tool_ledger::ToolOutcome;
+    use futures_util::FutureExt;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::json;
@@ -915,14 +921,17 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_change_wakes_waiting_work() {
+    fn a_saved_change_wakes_waiting_work_and_reaches_the_machines() {
         let browser = Browser::open();
         let sent = create(json!({"name": OUTER, "parent": ALL_SPACES}));
         let triggers = browser.server.server.triggers();
+        let mut told = changed();
         assert_eq!(browser.send_now(&preview(&sent)).status, StatusCode::OK);
         assert!(!triggers.was_woken());
+        assert!((&mut told).now_or_never().is_none());
         assert_eq!(browser.send_now(&sent).status, StatusCode::CREATED);
         assert!(triggers.was_woken());
+        assert!(told.now_or_never().is_some());
     }
 
     #[test]

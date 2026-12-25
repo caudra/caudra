@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use caudra_agent::projects::{self, operator};
+use caudra_config::ProjectsConfig;
 use caudra_link::Management;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
@@ -10,19 +12,22 @@ use caudra_storage::project_registry::{
     ProjectKind,
 };
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateClass, StateDir};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use test_case::test_case;
+use test_case::{test_case, test_matrix};
 
 use super::hub_provider_accounts::{manage, tell_hub_management};
 use super::{Linked, Rig, TestNode, eventually};
 use crate::agents::REVISION_CONFLICT;
 use crate::link::LinkHub;
+use crate::link::hub_env::INVALID_BODY_KIND;
 use crate::link::hub_projects::{
-    HUB_PROJECTS_BIND_PATH, HUB_PROJECTS_MERGE_PATH, HUB_PROJECTS_PATH, HUB_PROJECTS_REVIEW_PATH,
-    HUB_PROJECTS_SPLIT_PATH, HUB_PROJECTS_UNBIND_PATH, UNKNOWN_FOLDER_KIND, UNKNOWN_PROJECT_KIND,
+    GUESS_OUTDATED_KIND, HUB_PROJECTS_BIND_PATH, HUB_PROJECTS_MERGE_PATH, HUB_PROJECTS_PATH,
+    HUB_PROJECTS_REVIEW_PATH, HUB_PROJECTS_SPLIT_PATH, HUB_PROJECTS_UNBIND_PATH,
+    UNKNOWN_FOLDER_KIND, UNKNOWN_PROJECT_KIND,
 };
 
 const REMOTE: &str = "github.com/owner/repo";
@@ -39,6 +44,7 @@ const NEVER_BOUND: &str = "the operator's binding never reached the node and bac
 const NEVER_UNBOUND: &str = "the operator's unbinding never reached the node and back";
 const NEVER_REPORTED: &str = "the node never reported its folder";
 const NEVER_SPLIT: &str = "the node never bound its folder to the project split off";
+const NEVER_SETTLED: &str = "the answer about the node's folder never reached the node";
 const NEVER_SYNCED: &str = "the node never opened its projects channel";
 const NEVER_ENDED: &str = "the hub kept the projects channel after management was withdrawn";
 
@@ -74,6 +80,20 @@ fn bound(project: ProjectId, by: DecidedBy) -> Decision {
         project: Some(project),
         decided_by: Some(by),
         candidates: Vec::new(),
+    }
+}
+
+/// What is stored once the operator said whether a folder `belongs` to
+/// `guess`.
+fn answered(guess: ProjectId, belongs: bool) -> Decision {
+    match belongs {
+        true => bound(guess, DecidedBy::Operator),
+        false => Decision {
+            state: BindingState::Refused,
+            project: None,
+            decided_by: Some(DecidedBy::Operator),
+            candidates: Vec::new(),
+        },
     }
 }
 
@@ -161,6 +181,23 @@ fn a_managed_nodes_project_merges_into_the_hubs_and_takes_its_operators_binding(
     eventually(NEVER_UNBOUND, || {
         reported(&links, &linked.id)
             == Some((BindingState::Refused, None, Some(DecidedBy::Operator)))
+    });
+}
+
+/// The node's next look for itself comes only after this test gave up.
+#[test]
+fn a_hub_hears_at_once_of_the_folder_a_session_starts_in() {
+    let (linked, node_state, _) = node_with_folder(DecidedBy::Auto);
+    let links = hub_of(&linked.rig);
+    let root = TempDir::new().unwrap();
+
+    let config = ProjectsConfig::default();
+    projects::resolve_session(&node_state, &config, root.path(), GENERAL);
+
+    let binding = projects::status(&node_state, root.path()).unwrap();
+    let local_id = binding.unwrap().local_id;
+    eventually(NEVER_REPORTED, || {
+        operator::node_folder(&links.store, &linked.id, &local_id).is_ok()
     });
 }
 
@@ -482,17 +519,159 @@ fn deciding_a_folder_of_a_node_the_hub_does_not_manage_is_refused() {
     assert_eq!(refusal[KIND_FIELD], NOT_MANAGING_KIND);
 }
 
-#[test]
-fn a_managed_nodes_folder_splits_off_into_a_project_of_its_own() {
+/// A node the hub manages, whose folder `by` bound to the project answered
+/// beside it, once the hub heard of both.
+fn node_with_folder(by: DecidedBy) -> (Linked, StateDir, ProjectId) {
     let rig = Rig::start();
     let links = hub_of(&rig);
     let node = TestNode::local(Arc::default()).with_store();
     let node_state = StateDir::from_path(node.root().to_path_buf());
-    let local = project_with_remote(&node_state);
-    bound_folder(&node_state, local);
+    let project = project_with_remote(&node_state);
+    folder(&node_state, LOCAL_ID, bound(project, by));
     let linked = Linked::around(rig, node);
     manage(&linked.rig, &linked.node, &linked.open);
     eventually(NEVER_REPORTED, || reported(&links, &linked.id).is_some());
+    (linked, node_state, project)
+}
+
+/// Answers whether folder `local_id` `belongs` to `guess`.
+fn answer_guess(
+    rig: &Rig,
+    node: Option<&str>,
+    local_id: &str,
+    guess: ProjectId,
+    belongs: bool,
+) -> (StatusCode, Value) {
+    let mut body = json!({ "node": node, "local_id": local_id, "guess": guess });
+    let path = match belongs {
+        true => {
+            body["project"] = json!(guess);
+            HUB_PROJECTS_BIND_PATH
+        }
+        false => HUB_PROJECTS_UNBIND_PATH,
+    };
+    sent(rig, Method::POST, path, body)
+}
+
+/// What happened to the match of a folder between the question about it and
+/// the answer.
+#[derive(Clone, Copy)]
+enum Since {
+    Rematched,
+    Confirmed,
+}
+
+impl Since {
+    fn decided_by(self) -> DecidedBy {
+        match self {
+            Self::Rematched => DecidedBy::Auto,
+            Self::Confirmed => DecidedBy::Operator,
+        }
+    }
+
+    /// What was asked about a folder now bound to `project`.
+    fn guess(self, project: ProjectId) -> ProjectId {
+        match self {
+            Self::Rematched => ProjectId::generate(),
+            Self::Confirmed => project,
+        }
+    }
+}
+
+#[test_case(true ; "yes")]
+#[test_case(false ; "no")]
+fn an_answer_settles_a_folder_of_the_hubs_machine_while_the_guess_stands(belongs: bool) {
+    let rig = Rig::start();
+    let links = hub_of(&rig);
+    let guess = project_with_remote(&links.store);
+    let root = TempDir::new().unwrap();
+    projects::bind(&links.store, root.path(), guess, DecidedBy::Auto).unwrap();
+    let folder = || {
+        projects::status(&links.store, root.path())
+            .unwrap()
+            .unwrap()
+    };
+
+    let (status, answer) = answer_guess(&rig, None, &folder().local_id, guess, belongs);
+
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, decided(belongs.then_some(guess)));
+    assert_eq!(folder().decision, answered(guess, belongs));
+}
+
+#[test_matrix([true, false], [Since::Rematched, Since::Confirmed])]
+fn an_answer_about_an_outdated_guess_changes_nothing_on_the_hubs_machine(
+    belongs: bool,
+    since: Since,
+) {
+    let rig = Rig::start();
+    let links = hub_of(&rig);
+    let project = project_with_remote(&links.store);
+    let root = TempDir::new().unwrap();
+    projects::bind(&links.store, root.path(), project, since.decided_by()).unwrap();
+    let folder = || {
+        projects::status(&links.store, root.path())
+            .unwrap()
+            .unwrap()
+    };
+
+    let guess = since.guess(project);
+    let (status, refusal) = answer_guess(&rig, None, &folder().local_id, guess, belongs);
+
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refusal[KIND_FIELD], GUESS_OUTDATED_KIND);
+    assert_eq!(folder().decision, bound(project, since.decided_by()));
+}
+
+#[test_case(true ; "yes")]
+#[test_case(false ; "no")]
+fn an_answer_settles_a_folder_of_a_node_while_the_guess_stands(belongs: bool) {
+    let (linked, node_state, guess) = node_with_folder(DecidedBy::Auto);
+
+    let (status, answer) = answer_guess(&linked.rig, Some(&linked.id), LOCAL_ID, guess, belongs);
+
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, decided(belongs.then_some(guess)));
+    eventually(NEVER_SETTLED, || {
+        own_binding(&node_state) == answered(guess, belongs)
+    });
+}
+
+#[test_matrix([true, false], [Since::Rematched, Since::Confirmed])]
+fn an_answer_about_an_outdated_guess_changes_nothing_on_a_node(belongs: bool, since: Since) {
+    let (linked, _, project) = node_with_folder(since.decided_by());
+    let links = hub_of(&linked.rig);
+    let before = reported(&links, &linked.id);
+
+    let guess = since.guess(project);
+    let (status, refusal) = answer_guess(&linked.rig, Some(&linked.id), LOCAL_ID, guess, belongs);
+
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refusal[KIND_FIELD], GUESS_OUTDATED_KIND);
+    assert_eq!(reported(&links, &linked.id), before);
+}
+
+#[test_case(
+    HUB_PROJECTS_BIND_PATH,
+    json!({ "local_id": LOCAL_ID, "project": ProjectId::generate(), "guess": ProjectId::generate() })
+    ; "a_bind_to_another_project"
+)]
+#[test_case(
+    HUB_PROJECTS_SPLIT_PATH,
+    json!({ "local_id": LOCAL_ID, "guess": ProjectId::generate() })
+    ; "a_split"
+)]
+fn a_choice_that_does_not_answer_its_guess_is_an_invalid_body(path: &str, body: Value) {
+    let (refused, refusal) = sent(&Rig::start(), Method::POST, path, body);
+
+    assert_eq!(refused, StatusCode::BAD_REQUEST);
+    assert_eq!(refusal[KIND_FIELD], INVALID_BODY_KIND);
+}
+
+#[test]
+fn a_managed_nodes_folder_splits_off_into_a_project_of_its_own() {
+    let (linked, node_state, local) = node_with_folder(DecidedBy::Auto);
+    let links = hub_of(&linked.rig);
 
     let (status, answer) = sent(
         &linked.rig,

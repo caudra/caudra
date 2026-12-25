@@ -1,9 +1,11 @@
 //! Which linked machines may hold sessions while the hub's spaces are in use:
 //! only those that apply the spaces, as each says on its `projects` channel.
-//! What opens a session on a machine asks its [`MachineGate`].
+//! What opens a session on a machine asks its [`MachineGate`], and so does
+//! mail for a conversation that is open there.
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use caudra_agent::projects::sync::{SpacesReport, TreeRefusal, tell_changed};
 use caudra_config::spaces::SpaceContext;
@@ -14,10 +16,13 @@ use caudra_storage::spaces::GENERAL;
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::time;
+use tokio::time::{self, MissedTickBehavior};
 
 use super::linked::POLICY_WAIT;
 use super::{LinkHub, Linked, NodeKind, blocking};
+
+/// How often the hub looks for spaces that another process changed.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The spaces of this hub, as far as its machines follow them.
 pub(crate) struct HubSpaces {
@@ -125,15 +130,24 @@ impl MachineSpaces {
         self.reported = None;
     }
 
+    /// Notes a link that carries no channels, over which a machine says only
+    /// whether its version knows spaces.
+    pub(super) fn introduced(&mut self, known: bool) {
+        self.known |= known;
+    }
+
     /// Takes what the machine says. A report that names neither a revision nor
-    /// a refusal says nothing new.
-    fn hear(&mut self, report: &SpacesReport) {
-        self.confirmed = report.applied.or(self.confirmed);
+    /// a refusal says nothing new. True when the machine came to another
+    /// revision, which may let in what it refused before.
+    fn hear(&mut self, report: &SpacesReport) -> bool {
+        let before = self.confirmed;
+        self.confirmed = report.applied.or(before);
         self.reported = match report.refused {
             Some(TreeRefusal::OwnSpaces) => Some(TreeState::OwnSpaces),
             Some(TreeRefusal::Failed) => Some(TreeState::Failed),
             None => report.applied.map(|_| TreeState::Applied).or(self.reported),
         };
+        self.confirmed != before
     }
 
     /// Works out where the machine stands, managed by this hub as `management`
@@ -210,16 +224,60 @@ impl LinkHub {
         })
     }
 
+    /// Tells the linked machines of spaces that another process changed, and
+    /// offers them the mail that waited for the spaces once none are in use,
+    /// until the hub stops.
+    pub(crate) async fn watch_spaces(self: Arc<Self>) {
+        let mut used = self.spaces.used.subscribe();
+        let mut looks = time::interval(LOOK_INTERVAL);
+        looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                _ = looks.tick() => {
+                    if self.shares_spaces() && !self.linked_machines().is_empty() {
+                        let spaces = Arc::clone(&self.spaces);
+                        let _ = blocking(move || spaces.look()).await;
+                    }
+                }
+                Ok(()) = used.changed() => {
+                    if !*used.borrow_and_update() {
+                        for id in self.linked_machines() {
+                            self.offer_waiting_mail(&id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The machines besides this one that have a process linked.
+    fn linked_machines(&self) -> Vec<String> {
+        self.linked()
+            .iter()
+            .filter(|(_, machine)| {
+                machine.kind == NodeKind::Remote && !machine.instances.is_empty()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Why machine `id` may hold no session now.
+    pub(super) fn blocked(&self, id: &str) -> Option<String> {
+        self.gate(self.linked().get(id)?).blocked()
+    }
+
     /// Notes what machine `id` says became of the hub's spaces there, and
-    /// offers it the mail that waited until it applied them.
+    /// offers it the mail that waited until it applied them, or that it refused
+    /// under older ones.
     pub(super) fn note_spaces(&self, id: &str, report: &SpacesReport) {
         let applied = {
             let mut linked = self.linked();
             let Some(machine) = linked.get_mut(id) else {
                 return;
             };
-            machine.spaces.hear(report);
-            machine.spaces.settle(machine.management)
+            let applied = machine.spaces.hear(report);
+            machine.spaces.settle(machine.management) || applied
         };
         if applied {
             self.offer_waiting_mail(id);
@@ -243,6 +301,15 @@ struct Guarded {
 }
 
 impl MachineGate {
+    /// Why the machine may hold no session, as far as the hub knows without
+    /// looking again.
+    fn blocked(&self) -> Option<String> {
+        let guarded = self.0.as_ref()?;
+        let used = *guarded.used.borrow();
+        let state = *guarded.state.borrow();
+        used.then(|| state.blocked(&guarded.name)).flatten()
+    }
+
     /// Fails with why the machine may hold no session. Gives one that linked
     /// just now up to [`POLICY_WAIT`] to say that it applied the spaces.
     pub(super) async fn ready(&self) -> Result<(), String> {
@@ -336,6 +403,23 @@ mod tests {
 
         assert_eq!(machine.settle(management), expected == TreeState::Applied);
         assert_eq!(state(&machine), expected);
+    }
+
+    #[test_case(Some(REVISION), false; "the_same_one")]
+    #[test_case(Some(REVISION + 1), true; "another_one")]
+    #[test_case(None, false; "none")]
+    fn a_machine_that_came_to_another_revision_is_offered_mail_again(
+        applied: Option<u64>,
+        offered: bool,
+    ) {
+        let mut machine = MachineSpaces::default();
+        machine.hear(&report(None));
+
+        let next = SpacesReport {
+            applied,
+            ..SpacesReport::default()
+        };
+        assert_eq!(machine.hear(&next), offered);
     }
 
     #[test]

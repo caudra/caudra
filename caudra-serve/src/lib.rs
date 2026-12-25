@@ -1030,6 +1030,7 @@ impl Server {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
             links.wake_agents(Arc::clone(&own_node), runtime.handle().clone());
+            runtime.spawn(Arc::clone(links).watch_spaces());
         }
         let mail = links.as_ref().ok().and_then(|links| {
             let router = links.mail_router()?;
@@ -1062,7 +1063,6 @@ impl Server {
             commissioner,
             mail.clone(),
             notices,
-            links.as_ref().ok().map(|links| Arc::clone(links.spaces())),
         ));
         if !idle {
             runtime.spawn(Arc::clone(&triggers).run(stop.clone()));

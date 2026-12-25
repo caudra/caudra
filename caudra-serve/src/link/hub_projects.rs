@@ -7,7 +7,9 @@
 //! each at the revision it was read at, and `merge` folds one project into
 //! another. `bind`, `unbind` and `split` decide one folder: on this
 //! machine at once, and on a node the hub manages over its projects
-//! channel, which the hub shows at once until the node reports it back.
+//! channel, which the hub shows at once until the node reports it back. A
+//! `bind` or `unbind` that answers a question names the `guess` it was about,
+//! and changes nothing once that is outdated.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
@@ -50,6 +52,7 @@ pub(crate) const UNKNOWN_PROJECT_KIND: &str = "unknown_project";
 pub(crate) const UNKNOWN_FOLDER_KIND: &str = "unknown_folder";
 pub(crate) const UNKNOWN_NODE_KIND: &str = "unknown_node";
 pub(crate) const NODE_OFFLINE_KIND: &str = "node_offline";
+pub(crate) const GUESS_OUTDATED_KIND: &str = "guess_outdated";
 const SPACES_APART_KIND: &str = "spaces_apart";
 const UNREADABLE_KIND: &str = "unreadable";
 const UNKNOWN_PROJECT: &str = "The hub knows no project by this id. Read the projects again";
@@ -60,6 +63,7 @@ const STALE: &str =
 const SPACES_APART: &str =
     "The projects belong to different spaces. Move one of them to the other's space first";
 const NODE_OFFLINE: &str = "The node is not syncing its projects with the hub now, so nothing changed. Try again once it is online";
+const GUESS_OUTDATED: &str = "Caudra now sees another project in this folder. Try again.";
 const INVALID_BODY: &str = "Send the fields this route takes, as JSON";
 const NO_NAME: &str = "A project needs a name";
 const UNREADABLE: &str = "The hub could not read its projects; see the server's log";
@@ -183,6 +187,18 @@ struct Bind {
     node: Option<String>,
     local_id: String,
     project: ProjectId,
+    #[serde(default)]
+    guess: Option<ProjectId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unbind {
+    #[serde(default)]
+    node: Option<String>,
+    local_id: String,
+    #[serde(default)]
+    guess: Option<ProjectId>,
 }
 
 #[derive(Serialize)]
@@ -197,6 +213,12 @@ enum Choice {
     Unbind,
     /// A new project of the folder's own.
     Split,
+    /// Whether the folder `belongs` to the project Caudra matched it to by
+    /// itself, which counts only while that match stands.
+    Answer {
+        guess: ProjectId,
+        belongs: bool,
+    },
 }
 
 enum Failure {
@@ -270,9 +292,16 @@ fn unknown_folder() -> Failure {
     Failure::Refused(StatusCode::NOT_FOUND, UNKNOWN_FOLDER_KIND, UNKNOWN_FOLDER)
 }
 
+fn guess_outdated() -> Failure {
+    Failure::Refused(StatusCode::CONFLICT, GUESS_OUTDATED_KIND, GUESS_OUTDATED)
+}
+
+fn invalid_body() -> Failure {
+    Failure::Refused(StatusCode::BAD_REQUEST, INVALID_BODY_KIND, INVALID_BODY)
+}
+
 fn parsed<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
-    serde_json::from_slice(body)
-        .map_err(|_| Failure::Refused(StatusCode::BAD_REQUEST, INVALID_BODY_KIND, INVALID_BODY))
+    serde_json::from_slice(body).map_err(|_| invalid_body())
 }
 
 /// Runs `answer` off the runtime's workers with the hub's links.
@@ -552,13 +581,17 @@ async fn bind(
             node,
             local_id,
             project,
+            guess,
         } = parsed(&body)?;
-        decide(
-            links,
-            &principal,
-            Folder { node, local_id },
-            Choice::Bind(project),
-        )
+        let choice = match guess {
+            None => Choice::Bind(project),
+            Some(guess) if guess == project => Choice::Answer {
+                guess,
+                belongs: true,
+            },
+            Some(_) => return Err(invalid_body()),
+        };
+        decide(links, &principal, Folder { node, local_id }, choice)
     })
     .await
 }
@@ -570,7 +603,19 @@ async fn unbind(
     body: Bytes,
 ) -> Response {
     answered(&state, move |links| {
-        decide(links, &principal, parsed(&body)?, Choice::Unbind)
+        let Unbind {
+            node,
+            local_id,
+            guess,
+        } = parsed(&body)?;
+        let choice = match guess {
+            None => Choice::Unbind,
+            Some(guess) => Choice::Answer {
+                guess,
+                belongs: false,
+            },
+        };
+        decide(links, &principal, Folder { node, local_id }, choice)
     })
     .await
 }
@@ -607,6 +652,12 @@ fn decide(
                 None
             }
             Choice::Split => Some(operator::split_folder(store, local_id)?.id),
+            Choice::Answer { guess, belongs } => {
+                if !operator::answer_folder(store, local_id, guess, belongs)? {
+                    return Err(guess_outdated());
+                }
+                belongs.then_some(guess)
+            }
         },
         Some(node) => {
             let node = canonical_id::<Node>(&node);
@@ -633,6 +684,12 @@ fn decide_on_node(
         Choice::Split => {
             let record = operator::project_for_node_folder(store, node, local_id)?;
             (Some(record.id), Some(record))
+        }
+        Choice::Answer { guess, belongs } => {
+            if !operator::node_folder_guessed(store, node, local_id, guess)? {
+                return Err(guess_outdated());
+            }
+            (belongs.then_some(guess), None)
         }
     };
     let sent = match project {

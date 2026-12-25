@@ -2467,6 +2467,9 @@ impl<S: MailStore> RouterState<S> {
             let Some(ref alias) = peer.alias_key() else {
                 continue;
             };
+            if self.is_moving(peer, alias) {
+                continue;
+            }
             match self.grant(
                 endpoint,
                 (peer.session_id, peer.agent),
@@ -2527,6 +2530,16 @@ impl<S: MailStore> RouterState<S> {
                     && self.draining.insert(pin.agent)
             })
             .collect()
+    }
+
+    /// Whether the agent of `peer` has the name of `alias` in another space, as
+    /// it does between the moves of its conversation and of its name. A name
+    /// granted meanwhile would stay behind, pinned to nobody.
+    fn is_moving(&mut self, peer: &PeerInfo, alias: &str) -> bool {
+        let own = peer
+            .agent
+            .and_then(|agent| self.store.alias(&agent).ok().flatten());
+        own.is_some_and(|own| own != alias && split_scoped(&own).1 == split_scoped(alias).1)
     }
 
     fn held_alias(&self, endpoint: u64, peer: &PeerInfo) -> Option<String> {
@@ -4692,6 +4705,42 @@ mod tests {
         };
         assert_eq!(peers[0].handle, None);
         assert_eq!(asleep[0].agent, incoming);
+    }
+
+    #[test_case(true ; "its_name_first")]
+    #[test_case(false ; "its_conversation_first")]
+    fn an_agent_that_moves_leaves_its_name_to_nobody(name_first: bool) {
+        let fixture = Divided::new();
+        let session = fixture.owner.route.session;
+        let move_name = || {
+            let spaces = fixture.registry.spaces();
+            spaces
+                .follow_sessions(NODE, &[(session, GENERAL)].into())
+                .unwrap();
+            listed(&fixture.caller);
+        };
+        let move_conversation = || {
+            fixture.owner.receive(MailFrame::roster(vec![PeerInfo {
+                agent: Some(fixture.agent),
+                ..peer(&fixture.owner.route, Some(ALIAS))
+            }]));
+        };
+
+        if name_first {
+            move_name();
+            move_conversation();
+        } else {
+            move_conversation();
+            move_name();
+        }
+
+        for left in [scoped(fixture.private, ALIAS), format!("{ALIAS}-2")] {
+            let found = fixture.registry.resolve(&left, None).unwrap();
+            assert_eq!(found, Resolution::Unknown, "{left}");
+        }
+        let (peers, _) = listed(&fixture.caller);
+        let moved = peers.iter().find(|peer| peer.session_id == session);
+        assert_eq!(moved.unwrap().handle.as_deref(), Some(ALIAS));
     }
 
     #[test]

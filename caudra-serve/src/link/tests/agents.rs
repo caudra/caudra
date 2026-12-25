@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::{slice, thread};
+use std::{fs, slice, thread};
 
 use caudra_agent::AgentMode;
 use caudra_agent::cancel::CancelToken;
@@ -20,17 +20,22 @@ use caudra_agent::peers::{
     STATUS_HELD, handle_address, history_retention,
 };
 use caudra_agent::projects::sync::SpacesReport;
+use caudra_agent::projects::{self, operator};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_link::Management;
+use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, Lifecycle, WakeLimits};
 use caudra_storage::chains::DAY_MS;
 use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef, SpaceId};
+use caudra_storage::mail_journal::{MailJournal, WokenAgent};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
     MessageSender, NewMessage, WorkState, Worker,
 };
-use caudra_storage::sessions::{OpenSession, PermissionMode, SessionDatabase};
+use caudra_storage::project_registry::DecidedBy;
+use caudra_storage::sessions::{OpenSession, PermissionMode, Session, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
     ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, SpaceSpend, scoped,
@@ -42,15 +47,18 @@ use http::{Method, StatusCode};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use test_case::test_case;
+use test_case::{test_case, test_matrix};
 use tokio::task::spawn_blocking;
 
 use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
+use super::hub_provider_accounts::manage;
 use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
-use super::spaces::{BLOCKED_FIELD, SPACES_FIELD, knows_spaces, space};
+use super::spaces::{
+    BLOCKED_FIELD, NEVER_SYNCED, SPACES_FIELD, database, knows_spaces, project, space,
+};
 use super::{
-    HUB_LABEL, INSTANCES_FIELD, Linked, PAUSED_FIELD, POLICY_FIELD, Rig, Showing, StatusStream,
-    TestNode, eventually, now_ms,
+    HUB_LABEL, INSTANCES_FIELD, Linked, MODEL, PAUSED_FIELD, POLICY_FIELD, Rig, Showing,
+    StatusStream, StoredMessage, TestNode, eventually, now_ms,
 };
 use crate::access::{Refusal, Scope};
 use crate::agents::{
@@ -69,6 +77,7 @@ use crate::inbox::{
     InboxItem, InboxList, ItemKind, MAX_PAUSED_WORK, PUT_OFF_PATH, REVIEW_PATH, ReviewReply,
     STALE_REVIEW, Unlisted, WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
+use crate::link::mail::attach_mail;
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{NO_AGENT_HOST, NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
@@ -99,6 +108,7 @@ const NEVER_DELIVERED: &str = "the woken agent's inbox never got the mail";
 const NEVER_NOTED: &str = "the hub never noted why the agent did not wake";
 const NEVER_LINKED: &str = "the sender never reached the hub";
 const STILL_HELD: &str = "the hub still lists the stopped conversation";
+const NEVER_FOLLOWED: &str = "the agent never followed its conversation to another space";
 const NEVER_PAUSED: &str = "the hub never saw the node pause remote control";
 const NEVER_LISTED_HELD: &str = "the inbox never listed the held mail";
 const NEVER_DECIDED: &str = "the holder never took the decision";
@@ -144,6 +154,8 @@ const TESTER: &str = "tester";
 /// node, which it keeps until stopped, and is never prompted.
 struct AgentHost {
     peers: PeerHost,
+    /// Where it stores the conversations, if it does.
+    state: Option<StateDir>,
     opened: Arc<Mutex<Opened>>,
 }
 
@@ -156,8 +168,13 @@ struct Opened {
 
 impl AgentHost {
     fn new(peers: PeerHost) -> Arc<Self> {
+        Self::storing(peers, None)
+    }
+
+    fn storing(peers: PeerHost, state: Option<StateDir>) -> Arc<Self> {
         Arc::new(Self {
             peers,
+            state,
             opened: Arc::default(),
         })
     }
@@ -174,6 +191,12 @@ impl AgentHost {
     fn session(&self) -> PeerSession {
         eventually(NEVER_WOKEN, || !self.opened().sessions.is_empty());
         self.opened().sessions.last().unwrap().clone()
+    }
+
+    /// How much mail the last conversation holds for its owner's review.
+    fn held(&self) -> usize {
+        let opened = self.opened();
+        opened.sessions.last().map_or(0, |last| last.held().len())
     }
 
     /// Ends every conversation, as a host restart does.
@@ -204,7 +227,8 @@ impl AcpConnector for AgentHost {
         _: usize,
         controller: String,
     ) -> Option<u64> {
-        let (peers, opened) = (self.peers.clone(), Arc::clone(&self.opened));
+        let (peers, state) = (self.peers.clone(), self.state.clone());
+        let opened = Arc::clone(&self.opened);
         thread::spawn(move || {
             future::block_on(async {
                 let mut line = String::new();
@@ -215,7 +239,10 @@ impl AcpConnector for AgentHost {
                         Some(INITIALIZE) => {
                             json!({ "protocolVersion": PROTOCOL_VERSION, "agentCapabilities": {} })
                         }
-                        Some(AGENT_OPEN) => open(&peers, &opened, &request["params"], &controller),
+                        Some(AGENT_OPEN) => {
+                            let params = &request["params"];
+                            open(&peers, state.as_ref(), &opened, params, &controller)
+                        }
                         _ => continue,
                     };
                     let answer = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
@@ -237,10 +264,45 @@ impl AcpConnector for AgentHost {
     }
 }
 
-/// Registers the conversation `params` names as the agent it runs as.
-fn open(peers: &PeerHost, opened: &Mutex<Opened>, params: &Value, controller: &str) -> Value {
+/// The space of the conversation `session` in `state`, which stores it for
+/// `agent` first as `params` ask when it is new.
+fn stored(state: &StateDir, session: SessionId, agent: &AgentId, params: &Value) -> SpaceContext {
+    let asked = serde_json::from_value(params["space"].clone()).unwrap_or(GENERAL);
+    let mut database = SessionDatabase::open_state(state).unwrap();
+    if database.spaces().session_space(session).unwrap().is_none() {
+        let cwd = params["revision"]["cwd"].as_str().unwrap();
+        let mut new = Session::<StoredMessage, Value, Value>::new(MODEL, cwd);
+        new.id = session;
+        new.set_space(Some(asked));
+        database.save(&new, None).unwrap();
+    }
+    let woken = WokenAgent {
+        id: agent,
+        generation: params["generation"].as_u64().unwrap(),
+        name: ALIAS,
+        space: asked,
+        limits: &Limits::default(),
+    };
+    MailJournal::open(state)
+        .and_then(|mut journal| journal.bind_session(&woken, &session, now_ms()))
+        .unwrap();
+    SpaceContext::enter(state, Some(session), asked).unwrap()
+}
+
+/// Registers the conversation `params` names as the agent it runs as, unless
+/// it runs already.
+fn open(
+    peers: &PeerHost,
+    state: Option<&StateDir>,
+    opened: &Mutex<Opened>,
+    params: &Value,
+    controller: &str,
+) -> Value {
     let conversation: SessionRef = params["conversationId"].as_str().unwrap().parse().unwrap();
     let agent: AgentId = params["agentId"].as_str().unwrap().parse().unwrap();
+    let space = state.map_or_else(SpaceContext::detached, |state| {
+        stored(state, conversation.id(), &agent, params)
+    });
     let descriptor = PeerDescriptor {
         session_id: conversation.id(),
         name: SESSION_NAME.to_owned(),
@@ -256,17 +318,24 @@ fn open(peers: &PeerHost, opened: &Mutex<Opened>, params: &Value, controller: &s
         alias: params["alias"].as_str().map(str::to_owned),
         inbound: serde_json::from_value(params["revision"]["inboundPolicy"].clone()).ok(),
     };
-    let session = peers
-        .register_agent(descriptor, &MessagingConfig::default(), None, &peer)
-        .unwrap();
-    session.claim_handle().unwrap();
-    let mut opened = opened.lock().unwrap_or_else(PoisonError::into_inner);
+    let opened = || opened.lock().unwrap_or_else(PoisonError::into_inner);
+    let runs = |session: &PeerSession| session.session_id() == conversation.id();
+    let resumed = opened().sessions.iter().any(runs);
+    let session = (!resumed).then(|| {
+        let config = MessagingConfig::default();
+        let session = peers
+            .register_agent(descriptor, &config, None, &peer, space)
+            .unwrap();
+        session.claim_handle().unwrap();
+        session
+    });
+    let mut opened = opened();
     opened.opens.push((params.clone(), controller.to_owned()));
-    opened.sessions.push(session);
+    opened.sessions.extend(session);
     json!({
         "sessionId": conversation.to_string(),
         "generation": params["generation"],
-        "resumed": false,
+        "resumed": resumed,
     })
 }
 
@@ -608,6 +677,79 @@ fn a_conversation_woken_again_after_it_stopped_is_the_same_one() {
     );
 }
 
+/// A session that stays in General reaches the agent once it is shared again.
+#[test_case(false ; "asleep")]
+#[test_case(true ; "running")]
+fn an_agent_on_a_linked_machine_moves_with_its_project(running: bool) {
+    let rig = routing_mail(None);
+    rig.hub.server.links().unwrap().say(knows_spaces);
+    let peers_dir = private_dir();
+    let peers =
+        PeerHost::unlinked_in(peers_dir.path().canonicalize().unwrap(), Arc::default()).unwrap();
+    let mut host = None;
+    let node = TestNode::local_altered(None, Arc::default(), ProcessKind::Headless, |state| {
+        let storing = AgentHost::storing(peers.clone(), Some(state.state_dir.clone()));
+        state.host = Arc::clone(&storing) as Arc<dyn AcpConnector>;
+        host = Some(storing);
+    });
+    let host = host.unwrap();
+    let cwd = node.root().join(SESSION_NAME);
+    fs::create_dir(&cwd).unwrap();
+    let project = project(&database(node.root()));
+    let machine = StateDir::from_path(node.root().to_owned());
+    projects::bind(&machine, &cwd, project, DecidedBy::Operator).unwrap();
+    let linked = Linked::around(rig, node.with_store().saying(knows_spaces));
+    manage(&linked.rig, &linked.node, &linked.open);
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = &linked;
+    let attached =
+        node.runtime
+            .block_on(attach_mail(&open.link, &peers, SESSION_NAME.into(), None));
+    node.runtime.spawn(attached.unwrap());
+    let hub = database(rig.hub.state_dir.persistent_path());
+    eventually(NEVER_SYNCED, || {
+        hub.project_registry().get(project).unwrap().is_some()
+    });
+    let agent = create(rig, Some(ALIAS), Some(id.clone()), definition(&cwd));
+    let agent = agent.agent.id.to_string();
+    let sender = Machine::linked(rig);
+    let watcher = sender.register(None);
+    let reached_by = |name: &str| {
+        mail(&sender, name);
+        let session = host.session();
+        eventually(NEVER_DELIVERED, || session.has_pending());
+        session.claim().unwrap().commit();
+        session.session_id()
+    };
+    let conversation = reached_by(ALIAS);
+    if !running {
+        host.stop_conversations();
+        eventually(STILL_HELD, || listing(&watcher, conversation).is_none());
+    }
+
+    let space = new_space(rig, SPACE);
+    operator::move_to_space(&rig.hub.state_dir, project, space, TESTER).unwrap();
+
+    eventually(NEVER_FOLLOWED, || {
+        hub.spaces().tree().unwrap().home(SpaceItem::Agent, &agent) == space
+    });
+    let access = Some(ItemAccess::Use);
+    hub.spaces()
+        .share(SpaceItem::Agent, &agent, GENERAL, access, TESTER)
+        .unwrap();
+    let shared = format!("{ALIAS}#{agent}");
+    assert_eq!(reached_by(&shared), conversation);
+    eventually(NEVER_FOLLOWED, || {
+        listing(&watcher, conversation).is_some_and(|peer| peer.handle == Some(shared.clone()))
+    });
+    let (last, _) = host.opens().pop().unwrap();
+    assert!(running || last["space"] == json!(space), "{last}");
+}
+
 #[test]
 fn a_paused_hub_wakes_no_agent_until_it_resumes() {
     let rig = routing_mail(None);
@@ -692,10 +834,18 @@ fn mail_queued_while_its_agents_node_was_stopped_wakes_the_agent_once_the_node_l
     eventually(NEVER_DELIVERED, || woken.has_pending());
 }
 
-/// The wake that found the machine without the spaces backs off longer than
-/// [`super::WAIT`], so only the machine applying them wakes the agent in time.
-#[test]
-fn mail_for_an_agent_waits_until_its_machine_applied_the_spaces() {
+/// What lets a machine that did not apply the spaces hold sessions again.
+#[derive(Clone, Copy)]
+enum Unblocked {
+    Applied,
+    Unused,
+}
+
+/// A wake that found the machine blocked backs off longer than
+/// [`super::WAIT`], and so does a drain that an open conversation could not
+/// take, so only what unblocks the machine delivers the mail in time.
+#[test_matrix([false, true], [Unblocked::Applied, Unblocked::Unused])]
+fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unblocked: Unblocked) {
     let rig = routing_mail(None);
     let links = rig.hub.server.links().unwrap();
     links.say(knows_spaces);
@@ -703,10 +853,15 @@ fn mail_for_an_agent_waits_until_its_machine_applied_the_spaces() {
     let host = AgentHost::new(machine.peers.clone());
     let _node = machine.start(&host);
     rig.until_online(&machine.id, true);
-    let agent = machine.agent(&rig, Some(ALIAS));
+    let agent = machine.holding_agent(&rig, Some(ALIAS));
     let sender = Machine::linked(&rig);
+    let before = usize::from(open);
+    if open {
+        mail(&sender, ALIAS);
+        eventually(NEVER_DELIVERED, || host.held() == before);
+    }
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    space(&database, SPACE_NAME, ALL_SPACES, Limits::default());
+    let space = space(&database, SPACE_NAME, ALL_SPACES, Limits::default());
     assert!(links.spaces().look());
 
     mail(&sender, ALIAS);
@@ -714,27 +869,32 @@ fn mail_for_an_agent_waits_until_its_machine_applied_the_spaces() {
     let listed = rig.node(&machine.id).unwrap();
     let blocked = listed[SPACES_FIELD][BLOCKED_FIELD].as_str().unwrap();
     noted(&rig, &agent.agent.id, blocked);
-    assert!(host.opens().is_empty());
+    assert_eq!([host.opens().len(), host.held()], [before; 2]);
 
-    if let Some(linked) = links.linked().get_mut(&machine.id) {
-        linked.spaces.relinked(true);
-        linked.management = Management::Managing;
+    let delivered = move || eventually(NEVER_DELIVERED, || host.held() > before);
+    match unblocked {
+        Unblocked::Applied => {
+            if let Some(linked) = links.linked().get_mut(&machine.id) {
+                linked.spaces.relinked(true);
+                linked.management = Management::Managing;
+            }
+            let applied = SpacesReport {
+                applied: Some(1),
+                ..SpacesReport::default()
+            };
+            // The wake runs on this runtime, which only `block_on` drives.
+            rig.hub
+                .block_on(async {
+                    links.note_spaces(&machine.id, &applied);
+                    spawn_blocking(delivered).await
+                })
+                .unwrap();
+        }
+        Unblocked::Unused => {
+            database.spaces().delete(space, GENERAL, TESTER).unwrap();
+            delivered();
+        }
     }
-    let applied = SpacesReport {
-        applied: Some(1),
-        ..SpacesReport::default()
-    };
-    // The wake runs on this runtime, which only `block_on` drives.
-    rig.hub
-        .block_on(async {
-            links.note_spaces(&machine.id, &applied);
-            spawn_blocking(move || {
-                let woken = host.session();
-                eventually(NEVER_DELIVERED, || woken.has_pending());
-            })
-            .await
-        })
-        .unwrap();
 }
 
 #[test]

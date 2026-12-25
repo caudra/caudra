@@ -6,7 +6,10 @@
 
 use std::sync::{Arc, Weak};
 
-use caudra_agent::peers::hub::{Budgets, WakeHost, WakeRequest, WakeSender};
+use caudra_agent::peers::hub::{
+    AdmissionRefusal, AdmissionRequest, Budgets, MailStore, Stage, WakeAdmission, WakeHost,
+    WakeRequest, WakeSender,
+};
 use caudra_agent::peers::mail::MailFuture;
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
@@ -58,6 +61,36 @@ pub(crate) struct AgentWaker {
     runtime: Handle,
 }
 
+/// Keeps the mail for a conversation that is open on a machine waiting while
+/// the machine may hold no session. Whatever else mail has to pass is up to
+/// `budgets`.
+struct Admission {
+    links: Weak<LinkHub>,
+    budgets: Budgets,
+}
+
+impl WakeAdmission for Admission {
+    fn admit(
+        &self,
+        store: &mut dyn MailStore,
+        request: &AdmissionRequest<'_>,
+    ) -> Result<(), AdmissionRefusal> {
+        if request.stage == Stage::Drain
+            && let Some(recipient) = request.recipient
+            && let Some(links) = self.links.upgrade()
+            && let Some(agent) = store.agent(recipient).map_err(AdmissionRefusal::Store)?
+            && let Some(blocked) = links.blocked(&agent.node)
+        {
+            return Err(AdmissionRefusal::Limit(blocked));
+        }
+        self.budgets.admit(store, request)
+    }
+
+    fn finished(&self, agent: &AgentId) {
+        self.budgets.finished(agent);
+    }
+}
+
 /// What the registry says a wake opens, once it rechecked the request.
 struct Wake {
     space: SpaceId,
@@ -86,7 +119,11 @@ impl LinkHub {
             own,
             runtime,
         };
-        router.set_wake_host(Arc::new(waker), Some(Arc::new(Budgets::new(spaces))));
+        let admission = Admission {
+            links: Arc::downgrade(self),
+            budgets: Budgets::new(spaces),
+        };
+        router.set_wake_host(Arc::new(waker), Some(Arc::new(admission)));
     }
 
     /// The node that opens an agent pinned to `node` in `cwd`, `new` when
@@ -294,14 +331,8 @@ fn recheck(
         .alias_of(agent)
         .map_err(unavailable)?
         .map(|binding| split_scoped(&binding.alias).1.to_owned());
-    let space = registry.home(agent).map_err(unavailable)?;
-    if space != GENERAL && found.node != found.origin_hub {
-        return Err(refused(
-            "This machine cannot open an agent outside General.",
-        ));
-    }
     Ok(Wake {
-        space,
+        space: registry.home(agent).map_err(unavailable)?,
         node: found.node,
         definition: current.definition,
         alias,

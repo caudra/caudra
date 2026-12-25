@@ -17,8 +17,9 @@
 //!
 //! A hub whose node knows spaces sends its own ahead of every answer that
 //! names a project, which the node applies in one transaction with it. The
-//! node says what became of them and which space each thing it made is in,
-//! and both tell each other what was spent.
+//! node says what became of them and which space each thing it made and each
+//! conversation of an agent is in, which the agent follows on the hub. Both
+//! tell each other what was spent.
 //!
 //! Every call blocks on the database, so callers keep them off async
 //! executors.
@@ -30,7 +31,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind};
 use caudra_storage::chains::day_of;
-use caudra_storage::id::SpaceId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, Evidence, EvidenceKind, EvidenceRecord, LOCAL_NODE,
@@ -73,17 +74,17 @@ const TOO_MANY: &str = "a projects frame names more than the other side takes";
 const OTHER_VERSION: &str = "the other side speaks another version of project sync";
 const OUT_OF_TURN: &str = "a projects frame came out of turn";
 
-/// Moves each time this process changes the hub's registry for its nodes.
+/// Moves each time this process changes what its `projects` channels carry.
 static CHANGED: Event = Event::new();
 
-/// Resolves once this process next changes the hub's registry, as an
-/// operator's merge, rename or delete does.
+/// Resolves once this process next changes the registry or the spaces, as an
+/// operator's merge or a session in a new folder does.
 pub fn changed() -> EventListener {
     CHANGED.listen()
 }
 
-/// Wakes every `projects` channel of this process to send its node what
-/// changed in the hub's registry.
+/// Wakes every `projects` channel of this process to tell the other side what
+/// changed.
 pub fn tell_changed() {
     CHANGED.notify(usize::MAX);
 }
@@ -248,6 +249,8 @@ pub struct SpacesReport {
     pub computers: BTreeMap<String, SpaceId>,
     /// The projects outside General.
     pub projects: BTreeMap<ProjectId, SpaceId>,
+    /// The conversations of persistent agents.
+    pub agents: BTreeMap<SessionId, SpaceId>,
 }
 
 /// Why a node does not apply the spaces of its hub.
@@ -401,8 +404,11 @@ impl HubProjects {
             .iter()
             .map(|offered| {
                 let home = homes.get_key_value(&offered.project.id);
-                let space = home.map_or(GENERAL, |(_, space)| *space);
                 registry.atomically(|registry| {
+                    let space = match home {
+                        Some((_, space)) => database.spaces().resolve(*space)?.unwrap_or(*space),
+                        None => GENERAL,
+                    };
                     let answer = merge_offered(registry, node, offered, space, now)?;
                     take_projects(&database, node, home)?;
                     Ok(answer)
@@ -486,13 +492,18 @@ impl HubProjects {
     }
 
     /// Gives what node `node` made the space it has there, unless this hub
-    /// decided about it.
-    pub fn take_homes(&self, node: &str, report: &SpacesReport) -> Result<(), ProjectsSyncError> {
+    /// decided about it, and its agents the spaces of their conversations.
+    /// Answers why an agent stayed where it was.
+    pub fn take_homes(
+        &self,
+        node: &str,
+        report: &SpacesReport,
+    ) -> Result<Vec<SpaceError>, ProjectsSyncError> {
         let database = self.database();
-        database
-            .spaces()
-            .take_homes(ItemKind::Computer, &report.computers, node)?;
-        Ok(take_projects(&database, node, &report.projects)?)
+        let spaces = database.spaces();
+        spaces.take_homes(ItemKind::Computer, &report.computers, node)?;
+        take_projects(&database, node, &report.projects)?;
+        Ok(spaces.follow_sessions(node, &report.agents)?)
     }
 
     /// Counts what node `node` says was spent there.
@@ -760,15 +771,19 @@ impl NodeProjects {
     }
 
     /// One offer's worth of the projects issued here that no hub holds yet,
-    /// those in `skip` and those the hub is not [`Self::told`] of left out,
-    /// with only the evidence this machine saw, remotes and roots first. A
-    /// project another node offered this machine stays here, with that node's
+    /// those in `skip` and those the hub is not [`told`] of left out, with
+    /// only the evidence this machine saw, remotes and roots first. A project
+    /// another node offered this machine stays here, with that node's
     /// evidence.
-    pub fn offer(&self, skip: &BTreeSet<ProjectId>) -> Result<Vec<Offered>, ProjectsSyncError> {
+    pub fn offer(
+        &self,
+        skip: &BTreeSet<ProjectId>,
+        applied: bool,
+    ) -> Result<Vec<Offered>, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
         let unsynced = registry.unsynced()?;
-        let told = self.told(&database)?;
+        let told = told(&database, applied)?;
         let unsynced: Vec<ProjectRecord> = unsynced
             .into_iter()
             .filter(|record| issued_here(record) && !skip.contains(&record.id) && told(record.id))
@@ -807,12 +822,12 @@ impl NodeProjects {
     }
 
     /// Every id held here and each folder, for the hub, but nothing of the
-    /// projects it is not [`Self::told`] of.
-    pub fn report(&self) -> Result<ProjectsFrame, ProjectsSyncError> {
+    /// projects it is not [`told`] of.
+    pub fn report(&self, applied: bool) -> Result<ProjectsFrame, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
         let (projects, bindings) = (registry.list()?, registry.bindings()?);
-        let told = self.told(&database)?;
+        let told = told(&database, applied)?;
         Ok(ProjectsFrame::Report {
             held: projects
                 .into_iter()
@@ -829,27 +844,9 @@ impl NodeProjects {
         })
     }
 
-    /// Which projects the hub is told of: only those in General until the
-    /// spaces here are the hub's, because it would put every other one in its
-    /// own General. Call it after reading the projects: one that the spaces do
-    /// not list counts as General's.
-    fn told(
-        &self,
-        database: &SessionDatabase,
-    ) -> Result<impl Fn(ProjectId) -> bool + use<>, ProjectsSyncError> {
-        let spaces = database.spaces();
-        let own = match spaces.managed_by()?.as_ref() == Some(&self.hub) {
-            true => None,
-            false => Some(spaces.tree()?),
-        };
-        Ok(move |project: ProjectId| {
-            own.as_ref()
-                .is_none_or(|own| own.home(ItemKind::Project, &project.to_string()) == GENERAL)
-        })
-    }
-
     /// Applies the spaces the hub sent, and then what it said was spent, and
-    /// answers what became of them. `last` is the answer before.
+    /// answers what became of them. `last` is the answer before. Fails when
+    /// this machine could not store them, which says nothing about them.
     pub fn install(
         &self,
         sent: Option<&HubTree>,
@@ -870,11 +867,15 @@ impl NodeProjects {
                 debug!(hub = self.hub, "kept the spaces of this machine");
                 Some(TreeRefusal::OwnSpaces)
             }
-            Err(error) => {
+            Err(ProjectsSyncError::Space(error)) if !matches!(error, SpaceError::Storage(_)) => {
                 if last.refused != Some(TreeRefusal::Failed) {
                     warn!(hub = self.hub, %error, "could not apply the spaces and limits of the hub");
                 }
                 Some(TreeRefusal::Failed)
+            }
+            Err(error) => {
+                warn!(hub = self.hub, %error, "could not store the spaces and limits of the hub");
+                return Err(error);
             }
         };
         let mut report = SpacesReport {
@@ -883,14 +884,19 @@ impl NodeProjects {
                 _ => last.applied,
             },
             refused,
+            agents: spaces
+                .agent_spaces()?
+                .into_iter()
+                .take(MAX_LISTED)
+                .collect(),
             ..SpacesReport::default()
         };
         for held in spaces.tree()?.items() {
             match (held.access, held.kind) {
-                (Access::Home, ItemKind::Computer) => {
+                (Access::Home, ItemKind::Computer) if report.computers.len() < MAX_LISTED => {
                     report.computers.insert(held.item, held.space);
                 }
-                (Access::Home, ItemKind::Project) => {
+                (Access::Home, ItemKind::Project) if report.projects.len() < MAX_LISTED => {
                     if let Ok(project) = held.item.parse() {
                         report.projects.insert(project, held.space);
                     }
@@ -998,6 +1004,25 @@ impl NodeProjects {
     }
 }
 
+/// Which projects a node tells its hub of: only those in General until the
+/// spaces that the hub sent on this channel are `applied`, because it may not
+/// know the space of another one and would put it in its own General. Call it
+/// after reading the projects: one that the spaces do not list counts as
+/// General's.
+fn told(
+    database: &SessionDatabase,
+    applied: bool,
+) -> Result<impl Fn(ProjectId) -> bool + use<>, ProjectsSyncError> {
+    let own = match applied {
+        true => None,
+        false => Some(database.spaces().tree()?),
+    };
+    Ok(move |project: ProjectId| {
+        own.as_ref()
+            .is_none_or(|own| own.home(ItemKind::Project, &project.to_string()) == GENERAL)
+    })
+}
+
 /// Stores the hub's `project` as part of the hub's registry, its name,
 /// description, kind and revision replacing any edit made here.
 fn keep(
@@ -1042,11 +1067,14 @@ mod tests {
 
     use caudra_storage::auth::now_millis;
     use caudra_storage::chains::DAY_MS;
+    use caudra_storage::fault::{self, Fault};
+    use caudra_storage::id::AgentId;
+    use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::project_identity::ProjectResolver;
     use caudra_storage::project_registry::ProjectEdit;
     use caudra_storage::projects::local_project_id;
     use caudra_storage::spaces::SpaceSpend;
-    use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
+    use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::TempDir;
@@ -1054,6 +1082,7 @@ mod tests {
 
     use super::super::resolve::Resolver;
     use super::*;
+    use crate::StoredSession;
     use crate::spaces::tests::space;
 
     const HUB: &str = "hub";
@@ -1081,6 +1110,8 @@ mod tests {
     const COMPUTER: &str = "pc_one";
     const SHARED_COMPUTER: &str = "pc_two";
     const SPACES_FIRST: &str = "a hub sends its spaces first";
+    const DISK_FULL: &str = "disk full";
+    const MODEL: &str = "test/model";
 
     struct Fixture {
         _temp: TempDir,
@@ -1129,6 +1160,24 @@ mod tests {
 
         fn hub_project(&self, remote: &str) -> ProjectId {
             project_with(&self.hub_state, remote)
+        }
+
+        /// A project of the hub in `space` with [`REMOTE`], and with its root
+        /// commit only of the `same_history`.
+        fn hub_clone(&self, space: SpaceId, same_history: bool) -> ProjectId {
+            let hub = open(&self.hub_state).unwrap();
+            let registry = hub.project_registry();
+            let project = registry
+                .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+                .unwrap()
+                .id;
+            let mut known = evidence(&fingerprint(REMOTE, true));
+            known.retain(|item| same_history || item.kind == EvidenceKind::Remote);
+            registry
+                .record_evidence(project, LOCAL_NODE, &known, NOW)
+                .unwrap();
+            registry.place(project, space).unwrap();
+            project
         }
 
         /// A project issued on `node` with `remote`, which its folder `name`
@@ -1207,24 +1256,36 @@ mod tests {
         }
     }
 
-    /// Runs what a channel opening does: the node says which space its things
-    /// are in, offers, takes each answer, reports, and takes the registry the
-    /// hub answers.
+    /// Runs what a channel opening does, where the node wakes again once the
+    /// spaces of the hub apply there.
     fn link(hub: &HubProjects, id: &str, node: &NodeProjects) -> SpacesReport {
-        let before = node.install(None, &[], &SpacesReport::default()).unwrap();
-        hub.take_homes(id, &before).unwrap();
-        let offered = node.offer(&BTreeSet::new()).unwrap();
+        let opened = node.install(None, &[], &SpacesReport::default()).unwrap();
+        let applied = wake(hub, id, node, &opened);
+        wake(hub, id, node, &applied)
+    }
+
+    /// The node says which space its things are in, offers, takes each answer,
+    /// reports, and takes the registry the hub answers.
+    fn wake(
+        hub: &HubProjects,
+        id: &str,
+        node: &NodeProjects,
+        before: &SpacesReport,
+    ) -> SpacesReport {
+        let applied = before.applied.is_some();
+        hub.take_homes(id, before).unwrap();
+        let offered = node.offer(&BTreeSet::new(), applied).unwrap();
         let answers = hub.offer(id, &offered, &before.projects, NOW).unwrap();
         let (tree, spent) = sent_to(hub, id);
         for answer in answers {
             node.take(&answer, Some(&tree), NOW).unwrap();
         }
-        let ProjectsFrame::Report { held, folders } = node.report().unwrap() else {
+        let ProjectsFrame::Report { held, folders } = node.report(applied).unwrap() else {
             panic!("{NOT_A_REPORT}");
         };
         let registry = hub.report(id, &held, &folders, NOW).unwrap();
         node.take(&registry, Some(&tree), NOW).unwrap();
-        node.install(Some(&tree), &spent, &before).unwrap()
+        node.install(Some(&tree), &spent, before).unwrap()
     }
 
     fn home(state: &StateDir, project: ProjectId) -> SpaceId {
@@ -1376,7 +1437,7 @@ mod tests {
 
         assert_eq!((bound.project, bound.confirmed), (project, true));
         assert_eq!(unbound, None);
-        let decision = fixture.node(NODE_A).report().unwrap();
+        let decision = fixture.node(NODE_A).report(false).unwrap();
         let ProjectsFrame::Report { folders, .. } = decision else {
             panic!("{NOT_A_REPORT}");
         };
@@ -1387,7 +1448,8 @@ mod tests {
     }
 
     fn sole_offer(node: &NodeProjects) -> [Offered; 1] {
-        node.offer(&BTreeSet::new()).unwrap().try_into().unwrap()
+        let offered = node.offer(&BTreeSet::new(), false).unwrap();
+        offered.try_into().unwrap()
     }
 
     #[test_case(NODE_A, true ; "issuer")]
@@ -1489,7 +1551,7 @@ mod tests {
             .record_evidence(foreign, NODE_B, &package, NOW)
             .unwrap();
 
-        let offered = fixture.node(NODE_A).offer(&BTreeSet::new()).unwrap();
+        let offered = fixture.node(NODE_A).offer(&BTreeSet::new(), false).unwrap();
 
         let mut ids: Vec<ProjectId> = offered.iter().map(|item| item.project.id).collect();
         ids.sort();
@@ -1560,12 +1622,7 @@ mod tests {
     fn an_offer_of_more_projects_than_the_hub_takes_is_refused() {
         let fixture = Fixture::new();
         fixture.node_project(NODE_A, FIRST, REMOTE, true);
-        let [offered] = fixture
-            .node(NODE_A)
-            .offer(&BTreeSet::new())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let [offered] = sole_offer(&fixture.node(NODE_A));
 
         let offered = vec![offered; MAX_OFFERED + 1];
         let refused = fixture.hub.offer(NODE_A, &offered, &BTreeMap::new(), NOW);
@@ -1624,18 +1681,7 @@ mod tests {
         let fixture = Fixture::new();
         let node = fixture.node(NODE_A);
         let spaces = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
-        let hub = open(&fixture.hub_state).unwrap();
-        let registry = hub.project_registry();
-        let theirs = registry
-            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
-            .unwrap()
-            .id;
-        let mut known = evidence(&fingerprint(REMOTE, true));
-        known.retain(|item| same_history || item.kind == EvidenceKind::Remote);
-        registry
-            .record_evidence(theirs, LOCAL_NODE, &known, NOW)
-            .unwrap();
-        registry.place(theirs, spaces[0]).unwrap();
+        let theirs = fixture.hub_clone(spaces[0], same_history);
         link(&fixture.hub, NODE_A, &node);
         let state = fixture.state(NODE_A);
         let own = fixture.node_project(NODE_A, FIRST, REMOTE, true);
@@ -1653,6 +1699,24 @@ mod tests {
             assert_eq!(home(state, project), space);
         }
         assert_eq!(fixture.hub.review(own).unwrap(), candidates);
+    }
+
+    #[test]
+    fn a_match_in_the_heir_of_a_deleted_space_takes_a_project_offered_in_it() {
+        let fixture = Fixture::new();
+        let [deleted, heir] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let theirs = fixture.hub_clone(heir, false);
+        let own = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let offered = sole_offer(&fixture.node(NODE_A));
+        let hub = open(&fixture.hub_state).unwrap();
+        hub.spaces().delete(deleted, heir, ACTOR).unwrap();
+
+        fixture
+            .hub
+            .offer(NODE_A, &offered, &[(own, deleted)].into(), NOW)
+            .unwrap();
+
+        assert_eq!(canonical(&fixture.hub_state, own), theirs);
     }
 
     #[test_case(|fixture| fixture.adopted(NODE_A, REMOTE), true ; "its_own")]
@@ -1692,19 +1756,24 @@ mod tests {
         assert_eq!(canonical(&state, local), theirs);
     }
 
-    #[test]
-    fn a_node_keeps_the_projects_of_its_own_spaces_to_itself() {
+    /// A hub restored from a backup may not know a space that it sent before.
+    #[test_case(|fixture| space(&fixture.state(NODE_A), FIRST) ; "its_own")]
+    #[test_case(|fixture| {
+        let sent = space(&fixture.hub_state, FIRST);
+        link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+        sent
+    } ; "one_from_an_earlier_channel")]
+    fn a_hub_hears_nothing_of_a_space_it_may_not_know(space: fn(&Fixture) -> SpaceId) {
         let fixture = Fixture::new();
+        let space = space(&fixture);
         let [kept, told] = [(FIRST, REMOTE), (SECOND, OTHER_REMOTE)]
             .map(|(folder, remote)| fixture.node_project(NODE_A, folder, remote, true));
-        let state = fixture.state(NODE_A);
-        let own = space(&state, FIRST);
-        let machine = open(&state).unwrap();
-        machine.project_registry().place(kept, own).unwrap();
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        machine.project_registry().place(kept, space).unwrap();
         let node = fixture.node(NODE_A);
 
-        let offered = node.offer(&BTreeSet::new()).unwrap();
-        let ProjectsFrame::Report { held, folders } = node.report().unwrap() else {
+        let offered = node.offer(&BTreeSet::new(), false).unwrap();
+        let ProjectsFrame::Report { held, folders } = node.report(false).unwrap() else {
             panic!("{NOT_A_REPORT}");
         };
 
@@ -1725,7 +1794,7 @@ mod tests {
         link(&fixture.hub, NODE_A, &node);
         let theirs = fixture.hub_project(REMOTE);
         let local = fixture.node_project(NODE_A, FIRST, REMOTE, true);
-        let offered = node.offer(&BTreeSet::new()).unwrap();
+        let offered = node.offer(&BTreeSet::new(), true).unwrap();
         let answers = fixture
             .hub
             .offer(NODE_A, &offered, &BTreeMap::new(), NOW)
@@ -1760,6 +1829,54 @@ mod tests {
 
         let machine = open(&fixture.state(NODE_A)).unwrap();
         assert_eq!(machine.spaces().tree().unwrap(), SpaceTree::default());
+    }
+
+    /// One in General too: its agent may have to come back there.
+    #[test]
+    fn a_node_tells_the_space_of_each_conversation_of_an_agent() {
+        let fixture = Fixture::new();
+        let state = fixture.state(NODE_A);
+        let cwd = state.persistent_path().to_str().unwrap();
+        let agents = [GENERAL, space(&state, FIRST)].map(|space| {
+            let mut session = StoredSession::new(MODEL, cwd);
+            session.set_space(Some(space));
+            open(&state).unwrap().save(&session, None).unwrap();
+            let agent = WokenAgent {
+                id: &AgentId::generate(),
+                generation: 1,
+                name: NAME,
+                space,
+                limits: &Limits::default(),
+            };
+            MailJournal::open(&state)
+                .and_then(|mut journal| journal.bind_session(&agent, &session.id, NOW))
+                .unwrap();
+            (session.id, space)
+        });
+
+        let told = fixture
+            .node(NODE_A)
+            .install(None, &[], &SpacesReport::default())
+            .unwrap();
+
+        assert_eq!(told.agents, BTreeMap::from(agents));
+    }
+
+    /// The hub ends every session on a machine that refuses its spaces.
+    #[test]
+    fn spaces_that_could_not_be_stored_are_not_refused() {
+        let fixture = Fixture::new();
+        let node = fixture.node(NODE_A);
+        let before = link(&fixture.hub, NODE_A, &node);
+        let (tree, spent) = fixture.sent_to(NODE_A);
+        fault::at(Fault::SpacesRead, || Err(io::Error::other(DISK_FULL)));
+
+        let installed = node.install(Some(&tree), &spent, &before);
+
+        assert!(matches!(
+            installed,
+            Err(ProjectsSyncError::Space(SpaceError::Storage(_)))
+        ));
     }
 
     /// The heir's total holds what the deleted space spent already, and the
@@ -1835,6 +1952,7 @@ mod tests {
                 refused: Some(TreeRefusal::Failed),
                 computers: [(COMPUTER.to_owned(), heir)].into(),
                 projects: [(project, heir)].into(),
+                agents: [(SessionId::generate(), heir)].into(),
             }),
         ];
 

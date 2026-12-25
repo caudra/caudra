@@ -49,9 +49,10 @@ use caudra_storage::{DescriptiveIdCandidates, derived_phrase, random_task_id};
 use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
 use caudra_terminal_host::todos::TodoSummary;
 use event_listener::Event;
+use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use smol::Task;
+use smol::{Task, Timer};
 use tracing::warn;
 
 use crate::AgentMode;
@@ -170,6 +171,9 @@ pub const MAX_HISTORY_PAGE: usize = 50;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const RETRY_WINDOW: Duration = Duration::from_secs(300);
 const CLOCK_SKEW: Duration = Duration::from_secs(30);
+/// How often a host looks for sessions that another process moved to another
+/// space, which its hub hears from it alone.
+const ROSTER_RESCAN: Duration = Duration::from_secs(5);
 const CLOSED: &str = "The peer session is closed";
 const REFUSED_POLICY: &str = "Inbound messaging is refused by receiver policy";
 const HELD_POLICY: &str = "Receiver policy requires local approval";
@@ -2541,25 +2545,18 @@ impl PeerHost {
     }
 
     /// [`Self::register_with_controls`] for a session that runs as the
-    /// persistent `agent`, which the hub matches its wakes and queued mail to.
-    /// The inbound policy the agent's revision sets replaces the stored one,
-    /// and the agent's alias the stored name.
+    /// persistent `agent` in `space`, which the hub matches its wakes and
+    /// queued mail to. The inbound policy the agent's revision sets replaces
+    /// the stored one, and the agent's alias the stored name.
     pub fn register_agent(
         &self,
         descriptor: PeerDescriptor,
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
         agent: &PeerAgent,
+        space: SpaceContext,
     ) -> Result<PeerSession, String> {
-        let controls = agent_controls(controls, agent);
-        self.register_as(
-            descriptor,
-            messaging,
-            Some(controls),
-            Some(agent.id),
-            None,
-            SpaceContext::detached(),
-        )
+        self.register_in(descriptor, messaging, controls, Some(agent), None, space)
     }
 
     fn register_as(
@@ -2882,14 +2879,18 @@ impl WeakPeerHost {
     }
 }
 
-/// Tells the hub this host's roster whenever it changes.
+/// Tells the hub this host's roster whenever it changes, and within
+/// [`ROSTER_RESCAN`] where another process changed it.
 async fn push_rosters(host: Weak<HostInner>, link: Arc<dyn MailLink>, pushed: Arc<RosterPush>) {
     loop {
         let Some(changed) = host.upgrade().map(|host| host.changed.listen()) else {
             return;
         };
         push_roster(&host, link.as_ref(), &pushed).await;
-        changed.await;
+        let rescan = async {
+            Timer::after(ROSTER_RESCAN).await;
+        };
+        future::or(changed, rescan).await;
     }
 }
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
+use caudra_agent::memory::sync as memory_sync;
 use caudra_agent::peers::hub::WakeRequest;
 use caudra_agent::projects::sync::{
     NodeProjects, PROJECTS_SYNC_VERSION, ProjectsFrame, SpacesReport, TreeRefusal, read_frame,
@@ -21,7 +22,7 @@ use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Management, OpenHeader};
 use caudra_storage::StateDir;
 use caudra_storage::hub_managed::hub_managed_dir;
-use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
 use caudra_storage::secrets::{list_remembered_secrets, save_remembered_secret};
@@ -50,13 +51,14 @@ use crate::acp_socket::SOCKET_LIMITS;
 use crate::events::PROJECTS_EVENT;
 use crate::incognito::INCOGNITO_TICKET_PATH;
 use crate::link::dial::LinkStore;
-use crate::link::linked::NODE_REFUSED;
+use crate::link::linked::{ID_PARAMETER, NODE_REFUSED};
 use crate::link::mail::mail_only_policy;
 use crate::link::projects::keep_projects;
 use crate::link::{LinkHub, Selection, SpacesView};
 use crate::manage::library::mirror::MirrorLock;
 use crate::node::{AcpClient, Node, NodeLookup};
 use crate::projects::PROJECTS_PATH;
+use crate::take_over::TAKE_OVER_PATH;
 use crate::test_server::private_dir;
 
 pub(super) const ACTOR: &str = "test";
@@ -71,7 +73,7 @@ const SESSION_FIELD: &str = "session";
 const SPACE_FIELD: &str = "space";
 const NEVER_RELEASED: &str = "the machine never ended what its former hub decided";
 const NEVER_APPLIED: &str = "the machine never applied what its hub decided";
-const NEVER_SYNCED: &str = "the machine's project never reached its hub";
+pub(super) const NEVER_SYNCED: &str = "the machine's project never reached its hub";
 const NEVER_COUNTED: &str = "a hub and its machines never agreed on what was spent";
 const NEVER_TOLD: &str = "the other side of the projects channel fell silent";
 const NEVER_FOUND: &str = "the hub does not route to the machine";
@@ -291,7 +293,7 @@ fn the_same_hub_takes_over_again_and_another_is_refused() {
     assert!(tree(node).get(space).unwrap().paused);
 }
 
-fn project(database: &SessionDatabase) -> ProjectId {
+pub(super) fn project(database: &SessionDatabase) -> ProjectId {
     database
         .project_registry()
         .create(PROJECT, ProjectKind::Git, LOCAL_NODE, false)
@@ -323,7 +325,7 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
     let state = StateDir::from_path(machine.state.as_ref().unwrap().path().to_owned());
     project(&database(state.persistent_path()));
     let node = NodeProjects::open(&state, machine.key.clone(), None).unwrap();
-    let projects = node.offer(&BTreeSet::new()).unwrap();
+    let projects = node.offer(&BTreeSet::new(), false).unwrap();
     let database = SessionDatabase::open_state(&hub.store).unwrap();
     let change = |name| {
         let space = space(&database, name, ALL_SPACES, Limits::default());
@@ -432,13 +434,12 @@ fn a_peer_without_the_feature_gets_no_new_frame(
     assert_eq!(tree(&node).get(second).is_some(), machine_hears);
 }
 
+/// Another process writes the change, so nothing tells the hub of it.
 #[test]
 fn a_change_on_the_hub_applies_on_the_machine() {
     let linked = managed_saying(knows_spaces, knows_spaces);
-    let spaces = linked.rig.hub.server.links().unwrap().spaces();
     let hub = hub_database(&linked.rig);
     let space = space(&hub, NAME, ALL_SPACES, Limits::default());
-    spaces.look();
     eventually(NEVER_APPLIED, || tree(&linked.node).get(space).is_some());
 
     hub.spaces()
@@ -446,11 +447,26 @@ fn a_change_on_the_hub_applies_on_the_machine() {
             space.limits.effort = Some(EFFORT.into());
         })
         .unwrap();
-    spaces.look();
     eventually(NEVER_APPLIED, || {
         let tree = tree(&linked.node);
         tree.get(space).unwrap().limits.effort.as_deref() == Some(EFFORT)
     });
+}
+
+#[test]
+fn applied_spaces_wake_the_collections_that_came_before_them() {
+    let linked = managed_saying(knows_spaces, knows_spaces);
+    let woken = memory_sync::changed();
+
+    space(
+        &hub_database(&linked.rig),
+        NAME,
+        ALL_SPACES,
+        Limits::default(),
+    );
+
+    let woken = async { time::timeout(WAIT, woken).await.is_ok() };
+    assert!(linked.rig.hub.block_on(woken), "{NEVER_APPLIED}");
 }
 
 #[test]
@@ -551,6 +567,8 @@ enum Entrance {
     Incognito,
     /// A TUI on the hub's machine.
     Native,
+    /// A page that takes a session from a terminal there.
+    TakeOver,
 }
 
 /// What became of a session that was asked for.
@@ -689,12 +707,17 @@ impl Machine {
                 Ok(_) => Opened::There,
                 Err(error) => Opened::Ended(error.close_code()),
             },
+            Entrance::TakeOver => {
+                let session = SessionRef::from(self.session).to_string();
+                self.request(&TAKE_OVER_PATH.replace(ID_PARAMETER, &session))
+                    .await
+            }
         }
     }
 }
 
 #[test_matrix(
-    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native],
+    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native, Entrance::TakeOver],
     [TOO_OLD, NOT_MANAGED, OWN_SPACES, FAILED]
 )]
 #[tokio::test(flavor = "multi_thread")]
@@ -711,14 +734,14 @@ async fn a_machine_that_cannot_enforce_gets_no_session(entrance: Entrance, unfit
     assert_eq!(machine.listed().await, Some(blocked));
     let expected = match entrance {
         Entrance::Acp | Entrance::Native => Opened::Ended(CloseCode::PolicyDenied),
-        Entrance::Agent | Entrance::Incognito => Opened::Told(said),
+        Entrance::Agent | Entrance::Incognito | Entrance::TakeOver => Opened::Told(said),
     };
     assert_eq!(machine.ask(entrance).await, expected);
     assert!(machine.process.held_none());
 }
 
 #[test_matrix(
-    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native],
+    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native, Entrance::TakeOver],
     [TOO_OLD, NOT_MANAGED]
 )]
 #[tokio::test(flavor = "multi_thread")]
@@ -778,6 +801,20 @@ async fn a_machine_its_hub_no_longer_manages_loses_its_chats() {
     assert_eq!(machine.listed().await, Some(unmanaged));
 }
 
+/// Waits until `hub` counts `links` of the machine `id`.
+async fn until_linked(hub: &LinkHub, id: &str, links: usize) {
+    let counted = || {
+        let linked = hub.linked();
+        linked.get(id).map_or(0, |machine| machine.instances.len())
+    };
+    let linked = async {
+        while counted() < links {
+            time::sleep(POLL).await;
+        }
+    };
+    time::timeout(WAIT, linked).await.expect(NEVER_FOUND);
+}
+
 /// Neither the first space nor an edit that the machine has not applied yet
 /// nor a second process that links for mail alone, which reports nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -795,13 +832,7 @@ async fn an_edit_elsewhere_interrupts_nothing() {
         hello.policy = mail_only_policy();
     });
     let _mail = relinked.await;
-    let links = || machine.hub.linked()[&machine.process.key].instances.len();
-    let linked = async {
-        while links() < 2 {
-            time::sleep(POLL).await;
-        }
-    };
-    time::timeout(WAIT, linked).await.expect(NEVER_FOUND);
+    until_linked(&machine.hub, &machine.process.key, 2).await;
 
     let applied = SpacesView {
         confirmed: Some(REVISION),
@@ -813,6 +844,24 @@ async fn an_edit_elsewhere_interrupts_nothing() {
     let hearing = time::timeout(WAIT, chat.read_exact(&mut heard));
     hearing.await.expect(NEVER_HEARD).unwrap();
     assert_eq!(heard, SAID);
+}
+
+/// It reports nothing over such a link, and its mail says why it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_linked_for_mail_alone_is_not_called_outdated() {
+    let (hub, _own, _state) = hub_hosting(SessionId::generate());
+    hub.say(knows_spaces);
+    let machine = Process::link_saying(&hub, |hello| {
+        machine_says(true, true)(hello);
+        hello.policy = mail_only_policy();
+    });
+    let machine = machine.await;
+    until_linked(&hub, &machine.key, 1).await;
+    let database = SessionDatabase::open_state(&hub.store).unwrap();
+    space(&database, NAME, ALL_SPACES, Limits::default());
+    assert!(hub.spaces().look());
+
+    assert_eq!(hub.blocked(&machine.key).as_deref(), Some(WAITING));
 }
 
 #[tokio::test(flavor = "multi_thread")]

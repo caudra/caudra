@@ -910,6 +910,11 @@ reason = "The caudra.db schema version whose step keeps computers' session histo
 
 [[exempt]]
 path = "caudra-storage/src/sessions/database.rs"
+const = "SPACES_VERSION"
+reason = "The caudra.db schema version whose step adds spaces, what belongs to them and what they spent, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
 const = "SESSION_PROJECTIONS_VERSION"
 reason = "The caudra.db schema version whose step adds the subagent stream projections, tracked as SCHEMA_VERSION"
 
