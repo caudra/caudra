@@ -33,8 +33,8 @@ use super::{
     PermissionResourceKind, normalize_scope_path,
 };
 use crate::projects::{
-    BoundFolder, BoundFolders, GIT_MARKER, MARKER_PATH, ProjectsError, bound_folders, holding,
-    kept_access,
+    BoundFolder, BoundFolders, Folder, GIT_MARKER, MARKER_PATH, ProjectsError, bound_folders,
+    holding, kept_access,
 };
 use crate::tools::native::skill::SKILLS_SUBDIR;
 use crate::tools::resolve_path;
@@ -91,6 +91,23 @@ impl PermissionManager {
         };
         check().map_err(|error: WallError| PermissionPolicyError(error.to_string()))
     }
+}
+
+/// Refuses a session of `space` in the canonical `cwd` unless its agents may
+/// change what is in every place its `folder` stands for. A new project there
+/// would open them all.
+pub(crate) fn check_new_folder(
+    space: &SpaceContext,
+    cwd: &Path,
+    folder: &Folder,
+) -> Result<(), PermissionPolicyError> {
+    let check = || match Walls::around(space, cwd)? {
+        Some(walls) => [cwd, &folder.tree, &folder.state_root]
+            .into_iter()
+            .try_for_each(|place| walls.check_access(place, false)),
+        None => Ok(()),
+    };
+    check().map_err(|error: WallError| PermissionPolicyError(error.to_string()))
 }
 
 /// The walls around one agent, as they stand now.

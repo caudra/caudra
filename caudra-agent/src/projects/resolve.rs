@@ -13,18 +13,18 @@ use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, Matches, ProjectRecord,
-    ProjectRegistry,
+    ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::projects::keeps_documents;
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::{GENERAL, ItemKind};
 use caudra_storage::{StateDir, checkout};
 use tracing::{info, warn};
 
 use super::matching::{Verdict, decide as judge, evidence, roots_agree};
 use super::{
-    ADOPTED_REVISION, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS, TOUCH_AFTER_MS,
-    bound, marker, open, project_kind,
+    ADOPTED_REVISION, BoundFolders, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS,
+    TOUCH_AFTER_MS, bound, marker, open, project_kind,
 };
 
 pub(super) struct Resolver {
@@ -291,9 +291,9 @@ fn contradicted(
 /// Decides a folder without a settled binding. The fingerprint is taken
 /// first, then the decision is made and stored in one transaction, so two
 /// sessions meeting a new folder at once create one project between them. It
-/// belongs to the `space` of the first. What is kept for the folder so far is
-/// General's, and only the user hands it to another space: a new project then
-/// belongs to General, and one of another space is only suggested.
+/// belongs to the owner the folder has so far, else to the `space` of the
+/// first. Only the user hands a folder to another space than its owner's, so a
+/// project of one is only suggested.
 fn decide(
     database: &SessionDatabase,
     state: &StateDir,
@@ -304,9 +304,6 @@ fn decide(
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
     let fingerprint = fingerprint(&folder.tree);
     let marked = marker::read(&folder.tree);
-    let may_go_to = |home: SpaceId| -> Result<bool, ProjectsError> {
-        Ok(home == GENERAL || !keeps_something(database, state, folder)?)
-    };
     database.project_registry().atomically(|registry| {
         let current = registry.binding(&folder.local_id)?;
         if let Some(state) = current.as_ref().map(|binding| binding.decision.state)
@@ -317,13 +314,14 @@ fn decide(
         {
             return current_match(registry, folder, current);
         }
-        let home = if may_go_to(space)? { space } else { GENERAL };
+        let owner = owner(database, state, folder)?;
+        let home = owner.unwrap_or(space);
         let mut decision = match marked {
             Some(project) => by_marker(registry, project, &fingerprint, home, auto_bind, now)?,
             None => by_evidence(registry, &fingerprint, home, auto_bind)?,
         };
-        if let Some(project) = decision.project
-            && !may_go_to(registry.home(project)?)?
+        if let (Some(owner), Some(project)) = (owner, decision.project)
+            && registry.home(project)? != owner
         {
             decision = Decision {
                 state: BindingState::Suggested,
@@ -353,6 +351,35 @@ fn decide(
         registry.upsert_binding(&folder.binding(decision, &fingerprint, now)?)?;
         Ok(project.map(|project| folder.matched(project, decided_by)))
     })
+}
+
+/// The space `folder` belongs to before it has a project: that of a folder
+/// around it that the user bound, else General while something is kept for it.
+/// A linked checkout belongs where its repository does. The folder it lies in
+/// comes last, because an agent can link one there to a repository elsewhere.
+fn owner(
+    database: &SessionDatabase,
+    state: &StateDir,
+    folder: &Folder,
+) -> Result<Option<SpaceId>, ProjectsError> {
+    let tree = database
+        .spaces()
+        .tree()
+        .map_err(ProjectRegistryError::from)?;
+    if !tree.is_divided() {
+        return Ok(None);
+    }
+    let folders = BoundFolders::read(&database.project_registry())?;
+    let around = |place: &Path| {
+        let bound = folders.bound_by_user(place)?;
+        Some(tree.home(ItemKind::Project, &bound.project.to_string()))
+    };
+    let owner = match around(&folder.state_root) {
+        None if keeps_something(database, state, folder)? => Some(GENERAL),
+        None => around(&folder.tree),
+        owner => owner,
+    };
+    Ok(owner)
 }
 
 /// Whether notes, private graphs or cards are kept for `folder`.

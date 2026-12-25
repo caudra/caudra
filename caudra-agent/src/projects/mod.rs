@@ -960,6 +960,8 @@ mod tests {
     #[test_case(keep_a_note, true ; "notes_kept_and_a_marker_nobody_knows")]
     #[test_case(keep_a_card, false ; "cards_kept_and_no_match")]
     #[test_case(keep_a_card, true ; "cards_kept_and_a_marker_nobody_knows")]
+    #[test_case(bind_around, false ; "inside_a_bound_folder_and_no_match")]
+    #[test_case(bind_around, true ; "inside_a_bound_folder_and_a_marker_nobody_knows")]
     fn a_project_made_for_a_folder_belongs_to_the_owner_it_has(
         own: fn(&Fixture, &Path) -> SpaceId,
         marked: bool,
@@ -979,6 +981,8 @@ mod tests {
 
     #[test_case(keep_a_card, false ; "cards_kept_and_its_remote")]
     #[test_case(keep_a_card, true ; "cards_kept_and_its_marker")]
+    #[test_case(bind_around, false ; "inside_a_bound_folder_and_its_remote")]
+    #[test_case(bind_around, true ; "inside_a_bound_folder_and_its_marker")]
     fn a_project_of_another_space_is_only_suggested_for_a_folder_with_an_owner(
         own: fn(&Fixture, &Path) -> SpaceId,
         marked: bool,
@@ -1009,6 +1013,22 @@ mod tests {
             bind(&fixture.state, &second, theirs, DecidedBy::Operator).unwrap();
             assert!(resolver.project_for(&second, space).unwrap().confirmed);
         }
+    }
+
+    #[test_case(false ; "a_repository_of_nobody")]
+    #[test_case(true ; "one_general_keeps_notes_for")]
+    fn a_checkout_linked_into_a_folder_brings_along_only_what_is_nobodys(kept: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.worktree_of(&main, &format!("{PLAIN}/{WORKTREE}"));
+        let mut owner = bind_around(&fixture, &worktree);
+        if kept {
+            owner = keep_a_note(&fixture, &main);
+        }
+
+        let made = shared(&fixture.state).project_for(&worktree, GENERAL);
+
+        assert_eq!(fixture.home_of(made.unwrap().project), owner);
     }
 
     #[test_case(|_, _| GENERAL, 1 ; "of_nobody")]
