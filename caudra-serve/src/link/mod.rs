@@ -1804,7 +1804,8 @@ impl LinkHub {
         });
     }
 
-    /// [`Pairing::admit`], off the runtime's workers.
+    /// [`Pairing::admit`], off the runtime's workers. Looks at the spaces
+    /// first, so that a machine is held to them from its first link on.
     async fn admit(
         &self,
         id: &str,
@@ -1812,10 +1813,14 @@ impl LinkHub {
         management: Management,
         tenure: Option<Locator>,
     ) -> Result<NodeRecord, CloseCode> {
-        let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
-        blocking(move || pairing.admit(&id, label.as_ref(), management, tenure.as_ref()))
-            .await
-            .unwrap_or(Err(CloseCode::Revoked))
+        let (pairing, spaces) = (Arc::clone(&self.pairing), Arc::clone(&self.spaces));
+        let id = id.to_owned();
+        blocking(move || {
+            spaces.look();
+            pairing.admit(&id, label.as_ref(), management, tenure.as_ref())
+        })
+        .await
+        .unwrap_or(Err(CloseCode::Revoked))
     }
 
     /// Takes the link of `epoch` off node `id`. Unless a later link of the

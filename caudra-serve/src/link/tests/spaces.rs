@@ -870,6 +870,20 @@ async fn a_machine_linked_for_mail_alone_is_not_called_outdated() {
     assert_eq!(hub.blocked(&machine.key).as_deref(), Some(WAITING));
 }
 
+/// The hub started just now and has not looked at its spaces yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_held_to_the_spaces_from_its_first_link_on() {
+    let (hub, _own, _state) = hub_hosting(SessionId::generate());
+    hub.say(knows_spaces);
+    let database = SessionDatabase::open_state(&hub.store).unwrap();
+    space(&database, NAME, ALL_SPACES, Limits::default());
+
+    let machine = Process::link_saying(&hub, machine_says(true, true)).await;
+    until_linked(&hub, &machine.key, 1).await;
+
+    assert_eq!(hub.blocked(&machine.key).as_deref(), Some(WAITING));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_link_waits_for_its_tree() {
     let mut machine = Machine::linked(knows_spaces, true, true).await;
