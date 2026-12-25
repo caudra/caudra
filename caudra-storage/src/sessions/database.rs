@@ -4349,6 +4349,23 @@ impl SessionDatabase {
         Ok(arrangements)
     }
 
+    /// The space of every session outside General, `None` while nobody decided it.
+    pub fn sessions_outside_general(
+        &self,
+    ) -> Result<HashMap<SessionId, Option<SpaceId>>, SessionError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, space_id FROM sessions WHERE space_id IS NOT ?1")?;
+        let mut rows = statement.query([spaces::GENERAL.to_string()])?;
+        let mut outside = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let space: Option<String> = row.get(1)?;
+            let space = space.map(|space| spaces::parse_space(&space)).transpose()?;
+            outside.insert(id_from_row(row, 0)?, space);
+        }
+        Ok(outside)
+    }
+
     /// Folds one turn into its hourly bucket. Accumulating rather than
     /// inserting keeps the table bounded by time instead of by turn count.
     pub fn record_usage(&self, entry: &LedgerEntry) -> Result<(), SessionError> {

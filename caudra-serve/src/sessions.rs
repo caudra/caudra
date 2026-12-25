@@ -4,7 +4,7 @@
 //! sessions needs no route of its own, since ACP `session/list` and the
 //! grouped listings already list them, a page at a time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -15,13 +15,15 @@ use axum::Json;
 use axum::extract::{self, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::RELEASE_SUPPORTED;
+use caudra_agent::spaces;
 use caudra_storage::history_search::{HistoryHit, HistoryQuery, HistoryScope, ProjectScope};
-use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::sessions::{
     HeldSession as LeasedSession, OpenSession, Pin, SessionArrangement, SessionDatabase,
     SessionError, SessionLease, SessionLocation, normalize_title, private_sessions,
     session_holders,
 };
+use caudra_storage::spaces::{GENERAL, SpaceError};
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use jiff::Timestamp;
@@ -38,6 +40,7 @@ pub(crate) const HELD_PATH: &str = "/sessions/held";
 pub(crate) const PROJECTS_PATH: &str = "/sessions/projects";
 const QUERY_FIELD: &str = "q";
 const PROJECT_FIELD: &str = "project";
+const SPACE_FIELD: &str = "space";
 pub(crate) const ARCHIVED_FIELD: &str = "archived";
 const ARCHIVED_ONLY: &str = "true";
 const UNARCHIVED_ONLY: &str = "false";
@@ -53,6 +56,7 @@ const NO_QUERY: &str =
     "pass the words to search for as q, such as /api/n/self/sessions/search?q=deploy";
 const RELATIVE_PROJECT: &str = "project must be the absolute path of a directory";
 const STORE_UNREADABLE: &str = "the session store could not be read";
+const BAD_SPACE: &str = "space must be the id of a space";
 const BAD_ARCHIVED: &str = "archived must be true or false";
 const NOTHING_TO_CHANGE: &str = "name what to change: pinned, pinOrder, archived or title";
 const UNPINNED_ORDER: &str = "pinOrder pins the session, so it cannot go with pinned: false";
@@ -133,6 +137,8 @@ pub(crate) enum SessionsRefusal {
     NoQuery,
     #[error("{RELATIVE_PROJECT}")]
     RelativeProject,
+    #[error("{BAD_SPACE}")]
+    BadSpace,
     #[error("{BAD_ARCHIVED}")]
     BadArchived,
     #[error("{NOTHING_TO_CHANGE}")]
@@ -147,6 +153,8 @@ pub(crate) enum SessionsRefusal {
     Open(String),
     #[error("session store: {0}")]
     Store(#[from] SessionError),
+    #[error("spaces: {0}")]
+    Spaces(#[from] SpaceError),
     #[error("session store task: {0}")]
     Task(#[from] JoinError),
 }
@@ -156,6 +164,7 @@ impl IntoResponse for SessionsRefusal {
         match self {
             Self::NoQuery
             | Self::RelativeProject
+            | Self::BadSpace
             | Self::BadArchived
             | Self::NothingToChange
             | Self::UnpinnedOrder
@@ -165,7 +174,7 @@ impl IntoResponse for SessionsRefusal {
             }
             Self::UnknownSession(_) => (StatusCode::NOT_FOUND, self.to_string()).into_response(),
             Self::Open(_) => (StatusCode::CONFLICT, self.to_string()).into_response(),
-            Self::Store(_) | Self::Task(_) => {
+            Self::Store(_) | Self::Spaces(_) | Self::Task(_) => {
                 tracing::error!(error = %self, "session route failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, STORE_UNREADABLE).into_response()
             }
@@ -194,6 +203,10 @@ pub(crate) struct SessionMatch {
     snippet: Vec<Segment>,
     /// When the matched item was made.
     time: Timestamp,
+    /// As `session/list` names it: absent for General and while nobody uses
+    /// spaces, `null` while nobody decided it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space: Option<Option<SpaceId>>,
     #[serde(flatten)]
     arrangement: Arrangement,
 }
@@ -366,26 +379,34 @@ impl HeldSession {
 struct SearchRequest {
     words: String,
     project: Option<PathBuf>,
+    space: Option<SpaceId>,
     archived: bool,
 }
 
 impl SearchRequest {
     /// `q` is required. `project` is optional, and all projects without it.
+    /// `space` keeps the sessions of that space and of the spaces inside it.
     /// `archived=true` searches only the archived sessions, which every
     /// other search leaves out.
     fn parse(query: &str) -> Result<Self, SessionsRefusal> {
         let mut words = None;
         let mut project = None;
+        let mut space = None;
         let mut archived = None;
         for (name, value) in form_urlencoded::parse(query.as_bytes()) {
             match name.as_ref() {
                 QUERY_FIELD if words.is_none() => words = Some(value.into_owned()),
                 PROJECT_FIELD if project.is_none() => project = Some(value.into_owned()),
+                SPACE_FIELD if space.is_none() => space = Some(value.into_owned()),
                 ARCHIVED_FIELD if archived.is_none() => archived = Some(value.into_owned()),
                 _ => {}
             }
         }
         let archived = archived_only(archived.as_deref()).ok_or(SessionsRefusal::BadArchived)?;
+        let space = space
+            .map(|space| space.parse())
+            .transpose()
+            .map_err(|_| SessionsRefusal::BadSpace)?;
         let words = words
             .filter(|words| !words.trim().is_empty())
             .ok_or(SessionsRefusal::NoQuery)?;
@@ -401,6 +422,7 @@ impl SearchRequest {
         Ok(Self {
             words,
             project,
+            space,
             archived,
         })
     }
@@ -416,7 +438,7 @@ impl SearchRequest {
         state_dir: &StateDir,
         visible: &SessionVisibility,
         budget: Duration,
-    ) -> Result<SearchAnswer, SessionError> {
+    ) -> Result<SearchAnswer, SessionsRefusal> {
         let scope = match &self.project {
             Some(project) => {
                 let (_, scope) = ProjectScope::local(project);
@@ -442,17 +464,31 @@ impl SearchRequest {
             ..HistoryQuery::new(self.words, scope)
         };
         let database = SessionDatabase::open_read_only(state_dir)?;
+        let tree = spaces::open(state_dir)?.spaces().tree()?;
+        let outside = if tree.is_used() {
+            database.sessions_outside_general()?
+        } else {
+            HashMap::new()
+        };
+        let within = self.space.map(|space| tree.within(space));
+        let picked = |session| {
+            within.as_ref().is_none_or(|within| {
+                let space = outside.get(&session).copied().unwrap_or(Some(GENERAL));
+                space.is_some_and(|space| within.contains(&space))
+            })
+        };
         let hits = database
-            .search_history_where(&query, |session| visible.contains(session))?
+            .search_history_where(&query, |session| {
+                visible.contains(session) && picked(session)
+            })?
             .hits;
         let mut arrangements = database.arrangements()?;
         let matches = hits
             .into_iter()
             .map(|hit| {
-                let arrangement = arrangements
-                    .remove(&hit.reference.session)
-                    .unwrap_or_default();
-                session_match(hit, arrangement)
+                let session = hit.reference.session;
+                let arrangement = arrangements.remove(&session).unwrap_or_default();
+                session_match(hit, outside.get(&session).copied(), arrangement)
             })
             .collect();
         Ok(SearchAnswer { matches, indexing })
@@ -615,13 +651,18 @@ pub(crate) fn split_holders(
     (own, elsewhere)
 }
 
-fn session_match(hit: HistoryHit, arrangement: SessionArrangement) -> SessionMatch {
+fn session_match(
+    hit: HistoryHit,
+    space: Option<Option<SpaceId>>,
+    arrangement: SessionArrangement,
+) -> SessionMatch {
     SessionMatch {
         id: hit.reference.session,
         title: hit.session_title,
         cwd: hit.project,
         snippet: segments(&hit.snippet.text, &hit.snippet.highlights),
         time: timestamp(hit.at_ms),
+        space,
         arrangement: arrangement.into(),
     }
 }
@@ -674,6 +715,7 @@ pub(crate) fn search_path(words: &str, project: Option<&str>) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::env;
     use std::io::{self, BufRead, BufReader, Write};
     use std::ops::Range;
@@ -683,6 +725,8 @@ pub(crate) mod tests {
 
     use caudra_storage::id::{ItemId, SessionRef};
     use caudra_storage::sessions::{Session, SessionLease, TitleSource};
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use http::Method;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -724,14 +768,20 @@ pub(crate) mod tests {
     /// Where the web client's tests read the session rows the API answers.
     const WEB_FIXTURES: &str = "web/src/sessions/fixtures/serve";
     const FIXTURE_ID: &str = "ses_01k8zpx2scfn79y451pb1x9sfp";
+    const FIXTURE_SPACE: &str = "spc_01kd0000000000000000000001";
     const FIXTURE_CWD: &str = "/work/project";
     const FIXTURE_REPLY: &str = "The deploy keys are rotated.";
     const FIXTURE_TIME: i64 = 1_793_000_000;
     const FIXTURE_ARCHIVED_AT: u64 = 1_793_000_600;
     const ID_FIELD: &str = "id";
     const SESSIONS_FIELD: &str = "sessions";
+    const MATCHES_FIELD: &str = "matches";
     const NEXT_CURSOR_FIELD: &str = "nextCursor";
     const PRIVATE_ID: &str = "<session>";
+    const SPACE: &str = "Client";
+    const INNER_SPACE: &str = "Website";
+    const OTHER_SPACE: &str = "Research";
+    const SPACES_ACTOR: &str = "test";
     /// More prompts than one catch-up batch indexes.
     const PAST_A_BATCH: usize = 300;
     const ALL_THE_TIME: Duration = Duration::from_secs(60);
@@ -751,6 +801,24 @@ pub(crate) mod tests {
     pub(crate) fn seed(state_dir: &StateDir, cwd: &Path, prompt: &str) -> SessionId {
         let session = Session::<Message, Value, Value>::new(MODEL, &cwd.to_string_lossy());
         save(state_dir, session, prompt)
+    }
+
+    /// As [`seed`], with the space the session is saved in.
+    fn seed_in(state_dir: &StateDir, cwd: &Path, space: SpaceId) -> SessionId {
+        let mut session = Session::<Message, Value, Value>::new(MODEL, &cwd.to_string_lossy());
+        session.set_space(Some(space));
+        save(state_dir, session, BEST)
+    }
+
+    fn create_space(server: &TestServer, name: &str, parent: SpaceId) -> SpaceId {
+        let new = NewSpace {
+            name: name.to_owned(),
+            parent,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        database.spaces().create(new, SPACES_ACTOR).unwrap().id
     }
 
     /// Saves `session` with the one prompt `prompt`, and returns its id.
@@ -826,6 +894,10 @@ pub(crate) mod tests {
         )
     }
 
+    fn space_search_path(space: &str) -> String {
+        format!("{}&{SPACE_FIELD}={space}", search_path(SEARCHED, None))
+    }
+
     fn patch(server: &TestServer, id: SessionId, change: Value) -> Reply {
         let token = server.device_token();
         let path = self_path(&SESSION_PATH.replace("{id}", &SessionRef::from(id).to_string()));
@@ -886,6 +958,7 @@ pub(crate) mod tests {
                 },
             ],
             time: Timestamp::from_second(FIXTURE_TIME).unwrap(),
+            space: Some(None),
             arrangement: Arrangement {
                 pinned: false,
                 pin_order: None,
@@ -911,6 +984,7 @@ pub(crate) mod tests {
                 first_prompt: Some(BEST.to_owned()),
                 last_prompt: Some(GOOD.to_owned()),
                 last_reply: Some(FIXTURE_REPLY.to_owned()),
+                space: Some(Some(FIXTURE_SPACE.parse().unwrap())),
                 arrangement: pinned_at(PIN_PLACE),
             }],
             next_cursor: None,
@@ -1108,6 +1182,68 @@ pub(crate) mod tests {
         let mut both = [mine, theirs];
         both.sort();
         assert_eq!(everywhere, both);
+    }
+
+    /// Someone who never used spaces reads every list as it was before.
+    #[test]
+    fn every_list_names_the_space_of_its_sessions_once_spaces_are_used() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let of_general = seed_in(&server.state_dir, &cwd, GENERAL);
+        let undecided = seed(&server.state_dir, &cwd, BEST);
+        let named = |expected: &[(SessionId, Option<Value>)]| {
+            let projects: Value = get_ok(&server, projects::PROJECTS_PATH);
+            let project = projects[0][ID_FIELD].as_str().unwrap();
+            let page: Value = get_ok(&server, &PROJECT_SESSIONS_PATH.replace("{id}", project));
+            let found: Value = get_ok(&server, &search_path(SEARCHED, None));
+            for rows in [
+                &projects[0][SESSIONS_FIELD],
+                &page[SESSIONS_FIELD],
+                &found[MATCHES_FIELD],
+            ] {
+                let spaces: BTreeMap<SessionId, Option<Value>> = (rows.as_array().unwrap().iter())
+                    .map(|row| {
+                        let id = serde_json::from_value(row[ID_FIELD].clone()).unwrap();
+                        (id, row.get(SPACE_FIELD).cloned())
+                    })
+                    .collect();
+                assert_eq!(spaces, expected.iter().cloned().collect());
+            }
+        };
+
+        named(&[(of_general, None), (undecided, None)]);
+        let space = create_space(&server, SPACE, ALL_SPACES);
+        let of_space = seed_in(&server.state_dir, &cwd, space);
+
+        named(&[
+            (of_general, None),
+            (undecided, Some(Value::Null)),
+            (of_space, Some(json!(space))),
+        ]);
+    }
+
+    #[test]
+    fn a_search_in_a_space_finds_what_is_in_it_and_inside_it() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let space = create_space(&server, SPACE, ALL_SPACES);
+        let inner = create_space(&server, INNER_SPACE, space);
+        let other = create_space(&server, OTHER_SPACE, ALL_SPACES);
+        let [of_general, of_space, of_inner, of_other] =
+            [GENERAL, space, inner, other].map(|space| seed_in(&server.state_dir, &cwd, space));
+        seed(&server.state_dir, &cwd, BEST);
+        let found = |space: SpaceId| -> BTreeSet<SessionId> {
+            search_matches(&server, &space_search_path(&space.to_string()))
+                .into_iter()
+                .map(|found| found.id)
+                .collect()
+        };
+
+        assert_eq!(found(GENERAL), [of_general].into());
+        assert_eq!(found(space), [of_space, of_inner].into());
+        assert_eq!(found(inner), [of_inner].into());
+        assert_eq!(found(other), [of_other].into());
+        assert_eq!(found(SpaceId::generate()), BTreeSet::new());
     }
 
     /// A page reconnecting a chat hears where its session works.
@@ -1420,6 +1556,7 @@ pub(crate) mod tests {
     #[test_case(search_path(BLANK, None), NO_QUERY ; "blank_query")]
     #[test_case(search_path(SEARCHED, Some(RELATIVE)), RELATIVE_PROJECT ; "relative_project")]
     #[test_case(archived_search_path(BLANK), BAD_ARCHIVED ; "archived_neither_true_nor_false")]
+    #[test_case(space_search_path(SPACE), BAD_SPACE ; "space_not_an_id")]
     fn malformed_search_is_refused(path: String, refusal: &str) {
         let server = TestServer::start();
 

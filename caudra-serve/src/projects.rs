@@ -695,6 +695,10 @@ pub(crate) struct ProjectSession {
     pub title: String,
     pub cwd: String,
     pub updated_at: u64,
+    /// As `session/list` names it: absent for General and while nobody uses
+    /// spaces, `null` while nobody decided it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<Option<SpaceId>>,
 }
 
 impl From<SessionLocation> for ProjectSession {
@@ -704,6 +708,7 @@ impl From<SessionLocation> for ProjectSession {
             title: location.title,
             cwd: location.cwd,
             updated_at: location.updated_at,
+            space: None,
         }
     }
 }
@@ -1284,7 +1289,7 @@ impl SessionDirectories {
 #[derive(Default)]
 struct Found {
     repository: Option<RepositoryKey>,
-    sessions: Vec<(SessionLocation, PathBuf)>,
+    sessions: Vec<(ProjectSession, PathBuf)>,
 }
 
 /// Where a checkout's branch lives on its code host, and every remote with a
@@ -1649,7 +1654,7 @@ impl Projects {
     /// session the server has open works in it, or one of its saved
     /// sessions is unarchived or saved after the removal.
     pub(crate) fn list(&self) -> Result<Vec<Project>, ProjectError> {
-        let (added, removed): (Vec<PathBuf>, Vec<RemovedProject>) = self.read(
+        let (added, removed, tree): (Vec<PathBuf>, Vec<RemovedProject>, _) = self.read(
             &self.storage.for_class(StateClass::Persistent),
             |database| {
                 Ok((
@@ -1659,11 +1664,12 @@ impl Projects {
                     database
                         .state_get(SCOPE_GLOBAL, REMOVED_PROJECTS.name)?
                         .unwrap_or_default(),
+                    database.spaces().tree(),
                 ))
             },
         )?;
         let open = self.host.open_sessions().unwrap_or_default();
-        let (sessions, archived) = self.read(&self.storage, |database| {
+        let (sessions, archived, outside) = self.read(&self.storage, |database| {
             if let Err(error) = database.ingest_origin_spool(&OriginSpool::new(&self.storage)) {
                 tracing::warn!(%error, "could not store the origins waiting in the spool");
             }
@@ -1672,7 +1678,13 @@ impl Projects {
             } else {
                 database.arrangements()?
             };
-            Ok((database.local_session_locations()?, archived))
+            let unused = tree.is_ok_and(|tree| !tree.is_used());
+            let outside = if unused {
+                HashMap::new()
+            } else {
+                database.sessions_outside_general()?
+            };
+            Ok((database.local_session_locations()?, archived, outside))
         })?;
         let visible = self.host.session_visibility().snapshot(&self.storage)?;
         let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
@@ -1709,11 +1721,15 @@ impl Projects {
             if let Some((root, repository, working)) = place.clone() {
                 let project = found.entry(root).or_default();
                 project.repository = repository;
+                let session = ProjectSession {
+                    space: outside.get(&session.id).copied(),
+                    ..session.into()
+                };
                 project.sessions.push((session, working));
             }
         }
         for gone in &removed {
-            let used_since = |session: &SessionLocation| {
+            let used_since = |session: &ProjectSession| {
                 session.updated_at > gone.removed_at
                     || archived
                         .get(&session.id)
@@ -3178,7 +3194,7 @@ fn project(
             found
                 .sessions
                 .into_iter()
-                .map(|(session, _)| session.into())
+                .map(|(session, _)| session)
                 .collect(),
         ),
     };
@@ -3199,7 +3215,7 @@ fn project(
 /// it, unless git added it again since.
 fn checkouts(
     repository: &RepositoryKey,
-    sessions: Vec<(SessionLocation, PathBuf)>,
+    sessions: Vec<(ProjectSession, PathBuf)>,
     hosts: &mut CodeHosts,
     origins: Option<&HashMap<PathBuf, StoredWorktreeOrigin>>,
 ) -> (Vec<Worktree>, Vec<ProjectSession>) {
@@ -3231,8 +3247,8 @@ fn checkouts(
     let mut elsewhere = Vec::new();
     for (session, working) in sessions {
         match innermost(&members, &working) {
-            Some(index) => worktrees[index].sessions.push(session.into()),
-            None => elsewhere.push(session.into()),
+            Some(index) => worktrees[index].sessions.push(session),
+            None => elsewhere.push(session),
         }
     }
     (worktrees, elsewhere)
