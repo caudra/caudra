@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { act } from "react"
 
 import { nextSearch, spacesSearch } from "#web/spaces/search"
@@ -82,6 +82,27 @@ test("the tree shows where each space is, what it holds, and which one runs, is 
   await click(treeRow(CLIENT))
   expect(shownSpace()).toBe(CLIENT)
   expect(treeRow(CLIENT).getAttribute("aria-current")).toBe("page")
+})
+
+test("a space opens with its name in view, and the way back leads to its row", async () => {
+  const scroll = spyOn(Element.prototype, "scrollIntoView")
+  const focus = spyOn(HTMLElement.prototype, "focus")
+  try {
+    await openSpaces(spacesHub())
+    for (const id of [RELEASE, CLIENT]) {
+      scroll.mockClear()
+      focus.mockClear()
+      await click(treeRow(id))
+      const details = testId("space-details")!
+      expect(focus.mock.contexts.map((element) => element === details)).toEqual([true])
+      expect((scroll.mock.contexts as Element[]).map((element) => [element.contains(details.querySelector("h2")), element === treeRow(id)])).toEqual([[true, false], [false, true]])
+    }
+    await click(testId("spaces-back"))
+    expect([document.activeElement === treeRow(CLIENT), focus.mock.lastCall]).toEqual([true, []])
+  } finally {
+    scroll.mockRestore()
+    focus.mockRestore()
+  }
 })
 
 test("All spaces and General offer no rename, and only All spaces no pause", async () => {

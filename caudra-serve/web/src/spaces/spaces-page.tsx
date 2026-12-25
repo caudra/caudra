@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from "react"
+import { useContext, useEffect, useRef, useState, type Ref } from "react"
 import { Link, useRouter, useRouterState } from "@tanstack/react-router"
 import { cn } from "cn"
 import { ArrowLeftIcon, LayersIcon, PlusIcon } from "lucide-react"
@@ -58,10 +58,10 @@ function NoSpaces({ create, go }: { create: Create | null; go: Go }) {
   )
 }
 
-function SpaceHeader({ view, space, counts, create, go }: { view: SpacesView; space: SpaceView; counts: SpaceCounts; create: Create | null; go: Go }) {
+function SpaceHeader({ ref, view, space, counts, create, go }: { ref: Ref<HTMLElement>; view: SpacesView; space: SpaceView; counts: SpaceCounts; create: Create | null; go: Go }) {
   const paused = pausedBy(view, space.id)
   return (
-    <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
+    <header ref={ref} className="flex scroll-mt-40 flex-wrap items-center gap-x-3 gap-y-2">
       <div className="min-w-0 flex-1 basis-40">
         <h2 className="text-base font-semibold wrap-anywhere">{space.name}</h2>
         {space.path !== space.name && <p className="text-xs wrap-anywhere text-muted-foreground" data-testid="space-path">{space.path}</p>}
@@ -93,19 +93,27 @@ function Spaces({ view, search, create, go }: { view: SpacesView; search: Spaces
   const counts = useSpaceCounts(view)
   const tree = useRef<HTMLDivElement>(null)
   const details = useRef<HTMLElement>(null)
+  const header = useRef<HTMLElement>(null)
   const chosen = search.space
+  const lastChosen = useRef(chosen)
   const space = spaceOf(view, chosen ?? ALL_SPACES) ?? view.spaces[0]
   const tabs = SPACE_TABS.filter((tab) => tab !== "contents" || space.id !== ALL_SPACES)
   const tab = tabs.find((known) => known === search.tab) ?? DEFAULT_TAB
-  const row = (id: string) => tree.current?.querySelector<HTMLElement>(`[data-space="${CSS.escape(id)}"]`)
+  // The page stays scrolled where it was, so what opens has to be brought into view: a space with its row, or that row
+  // on the way back.
   useEffect(() => {
-    if (chosen === undefined) return
-    details.current?.focus({ preventScroll: true })
-    return () => row(chosen)?.focus({ preventScroll: true })
+    const row = tree.current?.querySelector<HTMLElement>(`[data-space="${CSS.escape(chosen ?? lastChosen.current ?? "")}"]`)
+    if (chosen === undefined) row?.focus()
+    else {
+      details.current?.focus({ preventScroll: true })
+      header.current?.scrollIntoView({ block: "nearest" })
+      row?.scrollIntoView({ block: "nearest" })
+    }
+    lastChosen.current = chosen
   }, [chosen])
   return (
     <div className="grid items-start gap-4 text-sm lg:grid-cols-[minmax(0,4fr)_minmax(0,5fr)]">
-      <div ref={tree} className={cn("lg:sticky lg:top-4", chosen !== undefined && "max-lg:hidden")}>
+      <div ref={tree} className={cn("rounded-xl border lg:sticky lg:top-4 lg:max-h-[calc(100dvh-5rem)] lg:scroll-py-12 lg:overflow-y-auto", chosen !== undefined && "max-lg:hidden")}>
         <SpaceTree view={view} counts={counts} items={items?.items ?? []} selected={space.id} />
       </div>
       <section ref={details} key={space.id} tabIndex={-1} aria-label={space.name} className={cn("flex flex-col gap-4 rounded-xl border p-4 outline-none", chosen === undefined && "max-lg:hidden")} data-testid="space-details" data-space={space.id}>
@@ -113,7 +121,7 @@ function Spaces({ view, search, create, go }: { view: SpacesView; search: Spaces
           <ArrowLeftIcon />
           {BACK_TO_SPACES}
         </Button>
-        <SpaceHeader view={view} space={space} counts={counts[space.id]} create={create} go={go} />
+        <SpaceHeader ref={header} view={view} space={space} counts={counts[space.id]} create={create} go={go} />
         <MachineNotes view={view} space={space} />
         <Tabs value={tab} onValueChange={(value) => go({ tab: tabs.find((known) => known === value) })} className="gap-4">
           <TabsList variant="line" aria-label={DETAILS} className="w-full justify-start border-b pointer-coarse:h-11">

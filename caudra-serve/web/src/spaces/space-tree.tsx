@@ -90,7 +90,7 @@ function Branch({ parent, ...tree }: TreeProps & { parent: SpaceView | null }) {
   if (spaces.length === 0) return null
   return (
     <ul
-      className={cn("relative flex flex-col", parent === null ? "rounded-xl border p-1" : "before:pointer-events-none before:absolute before:inset-y-0.5 before:start-(--line) before:border-l before:border-border")}
+      className={cn("relative flex flex-col", parent === null ? "p-1" : "before:pointer-events-none before:absolute before:inset-y-0.5 before:start-(--line) before:border-l before:border-border")}
       style={parent === null ? undefined : { "--line": `${EDGE + parent.depth * INDENT + LINE}rem` } as CSSProperties}
     >
       {spaces.map((space) => (
