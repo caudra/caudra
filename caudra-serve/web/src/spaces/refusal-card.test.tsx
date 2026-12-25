@@ -4,6 +4,7 @@ import { act } from "react"
 import { AllowRefusedHost, App } from "#web/App"
 import { ChatPane } from "#web/chat/chat-pane"
 import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
+import { NoticeRow } from "#web/chat/timeline-row"
 import RefusalCard from "#web/spaces/refusal-card"
 import { SPACES_PAGE } from "#web/spaces/search"
 import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
@@ -11,7 +12,7 @@ import type { DeferredOutput, ToolOutput } from "@/acp/structured"
 import { ERROR_HEADING, sectionsMarkdown, USER_HEADING } from "@/chat/copy-markdown"
 import { emptySession, reduce } from "@/chat/reducer"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
-import type { ChatEvent } from "@/chat/types"
+import type { ChatEvent, Decision } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { SPACES_PATH, type SpacesView } from "@/spaces/api"
@@ -172,7 +173,24 @@ test.each<[string, LinkedNode | null]>([
   expect(hub.sent).toEqual([{ ...request, preview: true }, { ...request, preview: false }])
   expect(toasts()).toEqual([["Release allows browser:open now.", true]])
   expect([said(), testIds("refusal-allow").length]).toEqual([["Release allows browser:open now.", "Release allows browser:open now."], 1])
-  expect([shows("space-allow"), document.activeElement === testId("refusal-card")]).toEqual([false, true])
+  const card = testId("refusal-card")!
+  // Happy DOM focuses any element, a browser only one with a tabindex.
+  expect([shows("space-allow"), document.activeElement === card, card.getAttribute("tabindex")]).toEqual([false, true, "-1"])
+})
+
+test("a no allows nothing, and the card goes on offering it", async () => {
+  await chat(releaseHub(), [refusedCall(SHELL)])
+  await click(testId("refusal-allow"))
+  await click(buttonNamed(CANCEL))
+  expect([shows("space-allow"), said(), shows("refusal-allow")]).toEqual([false, [], true])
+})
+
+test("the card warns until what it shows is allowed", async () => {
+  await chat(releaseHub(), [refusedCall(SHELL)])
+  const warns = () => testId("refusal-card")!.querySelector(".lucide-circle-alert") !== null
+  const before = warns()
+  await allow()
+  expect([before, warns()]).toEqual([true, false])
 })
 
 test("a turn that a space refused shows its reason once, and once that is allowed says to send the message again", async () => {
@@ -181,6 +199,12 @@ test("a turn that a space refused shows its reason once, and once that is allowe
   expect([cards(), shows("notice")]).toEqual([[["Blocked by Release", REASON]], false])
   await allow()
   expect(said()).toEqual(["Release allows shell now. Send your message again."])
+})
+
+test("the decisions about a turn that a space refused stand under its card", async () => {
+  const checked: Decision = { subject: "root", feature: "shell", label: "shell_effect", chip: "no matches", state: "quiet", details: [] }
+  await mount(spacesHub(), <NoticeRow item={{ type: "notice", key: "n1", text: REASON, ended: "error", limitRefused: SHELL, decisions: [checked] }} />)
+  expect([shows("refusal-card"), document.querySelectorAll(".decision-chips").length]).toEqual([true, 1])
 })
 
 test("a turn that a space refused is copied as an error, without what its card offers", async () => {
@@ -218,7 +242,7 @@ test.each(OUT_OF_REACH)("the question about a space that %s stays open and says 
   hub.write = write
   await changeElsewhere(hub, store, view)
   await pause()
-  expect([testId("space-edit-failed")?.textContent, saveButton().disabled, shows("refusal-allow")]).toEqual([why, true, false])
+  expect([testId("space-edit-failed")?.textContent, shows("space-changed"), saveButton().disabled, shows("refusal-allow")]).toEqual([why, false, true, false])
   await click(buttonNamed(CANCEL))
   await pause()
   expect([shows("space-allow"), document.activeElement === testId("refusal-card")]).toEqual([false, true])
@@ -237,7 +261,7 @@ test("the app asks what a card in a chat wants to allow, but not while the brows
   expect(shown).toEqual([true, false, true])
 })
 
-test("the question stays open when the card leaves the page, and is gone after a no", async () => {
+test("the question stays open when its card leaves the page, and the card says what was allowed once it is back", async () => {
   const toasts = toastsSaid()
   const hub = releaseHub()
   const { store } = await chat(hub, [refusedCall(SHELL)])
