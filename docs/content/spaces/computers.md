@@ -36,8 +36,9 @@ Computers you create yourself and computers that exist already keep the firewall
 A [session in a computer](/docs/computers/sessions/) follows the limits and the budget of the space its computer belongs to.
 
 - The agent's shell and file tools in the computer count as `computer:exec`. An agent can still run commands in a computer when its space blocks the `shell` tool. Block `computer` to prevent that.
-- A turn that runs in a computer stops when you change the limits of the space or pause it. It does not go on by itself. Send a prompt to continue.
+- A turn that runs in a computer stops when you change the limits of the space or pause it.
 - A turn also stops before its next model request when the space blocks the model or has spent its budget. The session says which space stopped it.
+- A stopped turn does not go on by itself when you resume the space or raise the budget. Send a prompt to continue.
 - If Caudra in the computer is too old to hold the limits, the session asks you to [update it](/docs/computers/sessions/#update-caudra-in-a-computer) first.
 
 ## Browser profiles of a space

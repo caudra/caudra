@@ -551,7 +551,22 @@ When a session does not start because its folder [only looks like a project](/do
 
 - The answer counts only while Caudra still matches the folder to that project and nobody confirmed it.
 - Otherwise nothing changes, and the server answers `409 Conflict` with `kind: "guess_outdated"`. Start the session again.
-- `project` and `guess` of a `bind` must be the same project.
+- `project` and `guess` of a `bind` must name the same project. `split` takes no `guess`.
+
+The server refuses a change of projects or folders with one of these answers:
+
+| Status | `kind` | When |
+|---|---|---|
+| `400` | `invalid_body` | The route does not take this body |
+| `403` | `not_managing` | This server does not manage the node |
+| `404` | `unknown_project` | The server has no project with this id |
+| `404` | `unknown_folder` | The server has no folder with this `local_id` |
+| `404` | `unknown_node` | No node with this id is paired |
+| `409` | `revision_conflict` | The project changed after its `revision` |
+| `409` | `spaces_apart` | The projects to merge belong to different spaces |
+| `409` | `guess_outdated` | The folder was decided before the answer arrived |
+| `409` | `node_offline` | The node is not linked now |
+| `500` | `unreadable` | The server cannot read or save its projects |
 
 ## Nodes and memory
 

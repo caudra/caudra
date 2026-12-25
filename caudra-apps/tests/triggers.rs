@@ -1416,7 +1416,13 @@ fn a_commissioned_sessions_end_runs_its_handler_once_across_a_restart() {
     assert!(
         fixture
             .apps
-            .commission_finished(SESSION, CommissionOutcome::Completed, Some(&reply), now)
+            .commission_finished(
+                SESSION,
+                CommissionOutcome::Completed,
+                Some(&reply),
+                None,
+                now
+            )
             .unwrap()
     );
 
@@ -1449,7 +1455,7 @@ fn a_commissioned_sessions_end_runs_its_handler_once_across_a_restart() {
     assert!(
         !fixture
             .apps
-            .commission_finished(SESSION, CommissionOutcome::Failed, None, now)
+            .commission_finished(SESSION, CommissionOutcome::Failed, None, None, now)
             .unwrap(),
         "{ONCE}"
     );
@@ -1489,7 +1495,7 @@ fn a_commissions_end_runs_within_the_budget_of_the_trigger_that_commissioned_it(
         .unwrap();
     fixture
         .apps
-        .commission_finished(SESSION, CommissionOutcome::Completed, None, now)
+        .commission_finished(SESSION, CommissionOutcome::Completed, None, None, now)
         .unwrap();
 
     fixture.fire_with(now, &Host::at(now), &budget);
@@ -1514,7 +1520,7 @@ fn a_commissions_end_may_not_open_another_session() {
     fixture.apps.commissioned(APP, PUSHED, SESSION).unwrap();
     fixture
         .apps
-        .commission_finished(SESSION, CommissionOutcome::Completed, None, now)
+        .commission_finished(SESSION, CommissionOutcome::Completed, None, None, now)
         .unwrap();
     let host = Host::at(now);
 
@@ -1538,7 +1544,7 @@ fn a_commissions_end_without_its_handler_is_skipped() {
         .unwrap();
     fixture
         .apps
-        .commission_finished(SESSION, CommissionOutcome::Completed, None, now)
+        .commission_finished(SESSION, CommissionOutcome::Completed, None, None, now)
         .unwrap();
 
     let fired = fixture.fire_all(now, &Host::at(now));
@@ -1562,7 +1568,7 @@ fn a_long_reply_is_cut_at_a_character() {
     fixture.apps.commissioned(APP, PUSHED, SESSION).unwrap();
     fixture
         .apps
-        .commission_finished(SESSION, CommissionOutcome::Failed, Some(&reply), now)
+        .commission_finished(SESSION, CommissionOutcome::Failed, Some(&reply), None, now)
         .unwrap();
 
     fixture.fire_all(now, &Host::at(now));

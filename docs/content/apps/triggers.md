@@ -5,7 +5,7 @@ description: "Run an app's handlers on a schedule or from a webhook, and start s
 
 A trigger runs one of an [app's](/docs/apps/) handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs, never in a session alone. The [Apps page](/docs/apps/page/#pause-triggers) pauses and resumes each trigger.
 
-Triggers do not run while the app's space is [paused](/docs/spaces/#pause-a-space). What comes due or arrives then is recorded as skipped, as when you pause the trigger itself.
+Triggers do not run while the app's space is [paused](/docs/spaces/#pause-a-space). What comes due or arrives then is recorded as skipped, as when you pause the trigger itself. If `caudra serve` is stopped during the pause and starts after you resume the space, a schedule catches up on its [missed occurrences](#missed-occurrences) as after any other stop.
 
 ```mermaid
 flowchart LR
@@ -229,6 +229,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 - `commission_finished` is a reserved name that no trigger may take.
 - The handler runs with the app's grants, under `caudra serve` only.
 - Each run counts against the commissioning trigger's [hourly limit](#runs-per-hour). Caudra drops excess events as `limited` and [skips events while paused](/docs/apps/page/#pause-triggers).
+- A first turn that a [spent budget](/docs/spaces/limits/#set-a-budget) stops counts as `failed`, although the session goes on with it later. If a [paused space](/docs/spaces/#pause-a-space) stops it, Caudra skips the event.
 - The handler cannot commission another session. Open sessions from a schedule or webhook trigger.
 - Publishing a revision that adds the handler asks you.
 

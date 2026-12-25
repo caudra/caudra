@@ -166,8 +166,10 @@ pub fn reenter(
     held: Option<SpaceId>,
     cwd: &Path,
 ) -> Result<SpaceContext, EnterError> {
-    let space = of_session(state, session, held)?;
-    enter(state, Some(session), space, cwd)
+    match of_session(state, session, None)? {
+        Some(stored) => Ok(SpaceContext::enter(state, Some(session), stored)?),
+        None => enter(state, Some(session), held, cwd),
+    }
 }
 
 /// The space `session` is stored under now, else the one it was `given`, for
@@ -545,7 +547,12 @@ pub(crate) mod tests {
     }
 
     /// Binds `folder` to a new project of `space`.
-    fn settle(state: &StateDir, folder: &Path, space: SpaceId, decided_by: DecidedBy) -> ProjectId {
+    pub(crate) fn settle(
+        state: &StateDir,
+        folder: &Path,
+        space: SpaceId,
+        decided_by: DecidedBy,
+    ) -> ProjectId {
         let database = open(state).unwrap();
         let registry = database.project_registry();
         let project = registry

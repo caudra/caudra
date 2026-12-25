@@ -142,7 +142,7 @@ caudra space set Release --budget 20/day
 caudra space set Release --budget "5000000 tokens/week"
 ```
 
-When a budget is spent, running replies finish and the next request is refused. The turn goes on by itself when the budget starts over, or as soon as you raise it. Until then goals, messages and results of background work start no turn. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) asks you once whether to raise the budget or to wait.
+When a budget is spent, running replies finish and the next request is refused. The turn goes on by itself when the budget starts over, or as soon as you raise it, except [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space). Until then goals, messages and results of background work start no turn. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) asks you once whether to raise the budget or to wait.
 
 - Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, decision models and images.
 - Dollars are list prices, also when a subscription covers the request.

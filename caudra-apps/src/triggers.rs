@@ -615,20 +615,23 @@ impl Apps {
     }
 
     /// Records, once, the occurrence that runs `on_commission_finished` for `session`'s first
-    /// turn ending at `now_ms` with `outcome` and `reply`. Whether `session` was a commission
-    /// whose end was not recorded yet. Its run counts against the budget of the trigger that
-    /// commissioned the session. Blocks.
+    /// turn ending at `now_ms` with `outcome` and `reply`, or as skipped while `paused` says why
+    /// nothing of the app runs or the trigger that commissioned the session is paused. Whether
+    /// `session` was a commission whose end was not recorded yet. Its run counts against the
+    /// budget of that trigger. Blocks.
     pub fn commission_finished(
         &self,
         session: &str,
         outcome: CommissionOutcome,
         reply: Option<&Reply>,
+        paused: Option<&str>,
         now_ms: u64,
     ) -> Result<bool, InvokeError> {
         let end = CommissionEnd {
             session,
             definition: &commission_definition(),
             at: now_ms,
+            detail: paused,
             paused: PAUSED,
         };
         Ok(self.database().finish_app_commission(&end, |trigger| {
@@ -646,6 +649,7 @@ impl Apps {
             abandoned += usize::from(self.commission_finished(
                 &session,
                 CommissionOutcome::Cancelled,
+                None,
                 None,
                 now_ms,
             )?);

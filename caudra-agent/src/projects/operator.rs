@@ -21,10 +21,10 @@ use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, Spac
 use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{
-    BoundFolder, BoundFolders, Folder, ProjectsError, answer, bound, keeper_home, open,
-    project_kind, refused, sweep_registry,
+    BoundFolder, BoundFolders, Folder, ProjectsError, bound, keeper_home, open, project_kind,
+    refused, sweep_registry,
 };
-use crate::secrets::scope::hand_over_after_hub;
+use crate::secrets::scope::hand_over_leftovers;
 
 /// Sessions under the space of each and the folder it worked in, by its local
 /// id and its place, which for a worktree are those of its repository.
@@ -165,7 +165,8 @@ pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(),
 /// project counts as confirmed from then on, so nothing asks about it again.
 /// One that holds a folder of a third space, which that would open, is
 /// confirmed only where a folder around it that the user bound would keep it
-/// open to another space. Blocks on storage and on git.
+/// open to another space. `General` is no such space, because every project
+/// folder is open to it. Blocks on storage and on git.
 pub fn move_to_space(
     state: &StateDir,
     project: ProjectId,
@@ -183,24 +184,35 @@ pub fn move_in(
     actor: &str,
 ) -> Result<usize, ProjectsError> {
     let sessions = sessions_by_folder(database)?;
-    Ok(move_with(database, &sessions, project, space, actor)?)
+    Ok(move_with(database, &sessions, &[project], space, actor)?)
 }
 
-/// [`move_to_space`] for a caller that asked git for the `sessions` of every
-/// folder before its own transaction.
+/// [`move_to_space`] for several projects, and for a caller that asked git for
+/// the `sessions` of every folder before its own transaction. All of them are
+/// in `space` before anything looks at a folder, so their order does not
+/// matter.
 pub(crate) fn move_with(
     database: &SessionDatabase,
     sessions: &SessionsByFolder,
-    project: ProjectId,
+    projects: &[ProjectId],
     space: SpaceId,
     actor: &str,
 ) -> Result<usize, ProjectRegistryError> {
-    let project = existing(&database.project_registry(), project)?.id;
+    let registry = database.project_registry();
     database.spaces().atomically(|spaces| {
-        let item = project.to_string();
-        let former = spaces.tree()?.home(ItemKind::Project, &item);
-        spaces.set_home(ItemKind::Project, &item, space, actor)?;
-        bring_along(database, sessions, project, former, space, actor)
+        let before = spaces.tree()?;
+        let mut moved = Vec::new();
+        for project in projects {
+            let project = existing(&registry, *project)?.id;
+            let item = project.to_string();
+            spaces.set_home(ItemKind::Project, &item, space, actor)?;
+            moved.push((project, before.home(ItemKind::Project, &item)));
+        }
+        let mut along = 0;
+        for (project, former) in moved {
+            along += bring_along(database, sessions, project, former, space, actor)?;
+        }
+        Ok(along)
     })
 }
 
@@ -240,14 +252,14 @@ where
         with(&database.project_registry())
     })?;
     if let Some(config) = config {
-        hand_over_after_hub(database, config);
+        hand_over_leftovers(database, config);
     }
     Ok(value)
 }
 
 /// Moves what worked on `project` in its `former` space to its new `space`,
 /// `sessions` being those of every folder.
-pub(crate) fn bring_along(
+fn bring_along(
     database: &SessionDatabase,
     sessions: &SessionsByFolder,
     project: ProjectId,
@@ -256,31 +268,33 @@ pub(crate) fn bring_along(
     actor: &str,
 ) -> Result<usize, ProjectRegistryError> {
     let registry = database.project_registry();
-    let tree = database.spaces().tree()?;
+    let spaces = database.spaces();
+    let tree = spaces.tree()?;
     let folders = BoundFolders::read(&registry)?;
-    let home = |folder: &BoundFolder| keeper_home(&tree, Some(folder.project));
+    let of_another = |folder: &BoundFolder| {
+        let home = keeper_home(&tree, Some(folder.project));
+        ![GENERAL, space].contains(&home)
+    };
     let elsewhere: Vec<_> = folders
         .iter()
-        .filter(|folder| ![GENERAL, space].contains(&home(folder)))
+        .filter(|folder| of_another(folder))
         .flat_map(BoundFolder::places)
         .collect();
+    let confirmed = Some(DecidedBy::Operator);
     for folder in registry.bindings()? {
-        if folder.decision.project != Some(project) {
+        let decided = folder.decision.decided_by;
+        if folder.decision.project != Some(project) || decided == confirmed {
             continue;
         }
         let root = Path::new(&folder.root);
         let holds_others = elsewhere.iter().any(|place| place.starts_with(root));
         let around = folders.bound_by_user(root);
-        if !holds_others || around.is_some_and(|around| home(&around) != space) {
-            let confirmed = Decision {
-                decided_by: Some(DecidedBy::Operator),
-                ..folder.decision
-            };
-            registry.set_state(&folder.local_id, &confirmed, now_millis())?;
+        if !holds_others || around.is_some_and(|around| of_another(&around)) {
+            spaces.decide_folder(folder.local_id, project, decided, confirmed, actor)?;
         }
     }
     let along = working_on(database, sessions, project, Some(former))?;
-    Ok(database.spaces().move_sessions(&along, space, actor)?)
+    Ok(spaces.move_sessions(&along, space, actor)?)
 }
 
 /// Those of `sessions` whose folder belongs to `project`, in `space` where one
@@ -349,16 +363,24 @@ pub fn bind_folder(
     local_id: &str,
     project: ProjectId,
 ) -> Result<(), ProjectsError> {
-    let now = now_millis();
     open(state)?.project_registry().atomically(|registry| {
         let binding = own_folder(registry, local_id)?;
-        let project = existing(registry, project)?.id;
-        if let Some(fingerprint) = fingerprint_of(&binding) {
-            registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
-        }
-        registry.set_state(local_id, &bound(project, DecidedBy::Operator), now)?;
-        Ok(())
+        Ok(confirm(registry, &binding, project)?)
     })
+}
+
+fn confirm(
+    registry: &ProjectRegistry<'_>,
+    folder: &Binding,
+    project: ProjectId,
+) -> Result<(), ProjectRegistryError> {
+    let now = now_millis();
+    let project = existing(registry, project)?.id;
+    if let Some(fingerprint) = fingerprint_of(folder) {
+        registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+    }
+    registry.set_state(&folder.local_id, &bound(project, DecidedBy::Operator), now)?;
+    Ok(())
 }
 
 /// Refuses every project for this machine's folder `local_id`, so no
@@ -374,15 +396,26 @@ pub fn unbind_folder(state: &StateDir, local_id: &str) -> Result<(), ProjectsErr
 }
 
 /// Stores whether this machine's folder `local_id` `belongs` to `project`, as
-/// [`answer`] does for a folder by its path.
+/// the user answered when asked about a match Caudra made by itself. `false`,
+/// and nothing changes, when that match no longer stands.
 pub fn answer_folder(
     state: &StateDir,
     local_id: &str,
     project: ProjectId,
     belongs: bool,
 ) -> Result<bool, ProjectsError> {
-    let folder = own_folder(&open(state)?.project_registry(), local_id)?;
-    answer(state, Path::new(&folder.root), project, belongs)
+    open(state)?.project_registry().atomically(|registry| {
+        let binding = own_folder(registry, local_id)?;
+        if !is_guess(registry, &binding.decision, project)? {
+            return Ok(false);
+        }
+        if belongs {
+            confirm(registry, &binding, project)?;
+        } else {
+            registry.set_state(local_id, &refused(), now_millis())?;
+        }
+        Ok(true)
+    })
 }
 
 /// Binds this machine's folder `local_id` to a new project of its own, in the
@@ -423,6 +456,15 @@ pub fn node_folder_guessed(
     let database = open(state)?;
     let registry = database.project_registry();
     let decision = reported(&registry, node, local_id)?.decision;
+    Ok(is_guess(&registry, &decision, project)?)
+}
+
+/// Whether `decision` matches a folder to `project` and Caudra took it alone.
+fn is_guess(
+    registry: &ProjectRegistry<'_>,
+    decision: &Decision,
+    project: ProjectId,
+) -> Result<bool, ProjectRegistryError> {
     let guessed = matches!(decision.state, BindingState::Bound | BindingState::Stale)
         && decision.decided_by != Some(DecidedBy::Operator);
     match decision.project {

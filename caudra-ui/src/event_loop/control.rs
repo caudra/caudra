@@ -1451,7 +1451,8 @@ impl SessionRuntime {
     }
 
     /// Whether switching to the profile `name` changes anything, refused
-    /// while the profile is fixed or the session busy.
+    /// while the profile is fixed, blocked in the space of a session of this
+    /// process, or the session busy.
     pub(super) fn profile_switch_needed(
         &self,
         name: &str,
@@ -1463,10 +1464,12 @@ impl SessionRuntime {
         if ctx.prompt_profile_override.is_some() {
             return Err(ControlError::Failed(PROFILE_FIXED.into()));
         }
-        self.app
-            .permissions
-            .check_space(LimitPart::Profile, name)
-            .map_err(|refusal| ControlError::Failed(refusal.to_string()))?;
+        if self.remote.is_none() {
+            self.app
+                .permissions
+                .check_space(LimitPart::Profile, name)
+                .map_err(|refusal| ControlError::Failed(refusal.to_string()))?;
+        }
         if !self.quiescent() {
             return Err(ControlError::Failed(PROFILE_BUSY.into()));
         }
