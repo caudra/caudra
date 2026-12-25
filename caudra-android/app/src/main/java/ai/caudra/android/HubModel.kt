@@ -1,7 +1,10 @@
 package ai.caudra.android
 
+import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.ChatDrafts
+import ai.caudra.android.chat.Draft
 import ai.caudra.android.chat.DraftStores
+import ai.caudra.android.chat.NEW_DRAFT
 import ai.caudra.android.chat.Outbox
 import ai.caudra.android.chat.PrivateChat
 import ai.caudra.android.chat.PrivateStart
@@ -19,12 +22,14 @@ import ai.caudra.android.notifications.PushManager
 import ai.caudra.android.notifications.TrackerApplication
 import ai.caudra.android.notifications.notificationTarget
 import ai.caudra.android.share.Shares
+import ai.caudra.android.share.mergeShare
 import ai.caudra.android.terminal.TerminalChoice
 import ai.caudra.android.terminal.runningTerminal
 import ai.caudra.android.workspace.Launches
 import ai.caudra.android.workspace.QueueApi
 import android.app.Application
 import android.content.Context
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -38,6 +43,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -49,7 +55,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal sealed interface LaunchLink
 internal data class NotificationLink(val server: Server, val target: NotificationTarget) : LaunchLink
-internal data class ShortcutLink(val id: String, val text: String = "") : LaunchLink
+internal data class ShortcutLink(val id: String) : LaunchLink
 
 internal data class HubState(
     val ready: Boolean = false,
@@ -144,11 +150,28 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         mutable.update { it.copy(link = NotificationLink(server, destination)) }
     }
 
+    /** Opens a shortcut. Any [text] is saved in the draft of a new session first, so that nothing on screen can lose it. */
     fun openShortcut(id: String, text: String = "") {
         viewModelScope.launch {
-            state.first { it.ready }
+            val server = state.first { it.ready }.active
+            if (text.isNotBlank()) {
+                val problem = if (server == null) "Connect to a hub, then select the text again." else addToNewDraft(server, text)
+                if (problem != null) Toast.makeText(getApplication(), problem, Toast.LENGTH_LONG).show()
+            }
             if (state.value.busy || state.value.pairing || shares.active) return@launch
-            mutable.update { it.copy(link = ShortcutLink(id, text)) }
+            mutable.update { it.copy(link = ShortcutLink(id)) }
+        }
+    }
+
+    private suspend fun addToNewDraft(server: Server, text: String): String? {
+        val messages = drafts(server).messages
+        messages.saved.filterNotNull().first()
+        val unsent = messages[NEW_DRAFT] ?: Draft()
+        return try {
+            messages[NEW_DRAFT] = mergeShare(unsent, Draft(text))
+            if (unsent.sendable) "Added below your unsent draft." else null
+        } catch (error: AttachmentException) {
+            error.message
         }
     }
 

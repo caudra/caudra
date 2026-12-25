@@ -8,17 +8,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.CopyOnWriteArrayList
@@ -38,6 +41,7 @@ class FollowTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val paragraphs = mutableIntStateOf(30)
     private val later = mutableIntStateOf(0)
+    private val running = mutableStateOf(true)
     private val tops = CopyOnWriteArrayList<Float>()
     private lateinit var scenario: ActivityScenario<ComponentActivity>
     private lateinit var list: LazyListState
@@ -66,7 +70,7 @@ class FollowTest {
             reply?.takeIf { it.isAttached }?.let { tops += it.positionInRoot().y }
             drawContent()
         }) {
-            ConversationList(list, true, { Text("Working") }) {
+            ConversationList(list, running.value, { Text("Working", Modifier.height(48.dp)) }) {
                 val newer = (later.intValue downTo 1).map { Message("later$it", Role.Agent, "Row $it") }
                 items(newer + Message("live", Role.Agent, text), key = { it.key }) { entry ->
                     Box(if (entry.key == "live") Modifier.onPlaced { reply = it } else Modifier) { EntryRow(entry, { emptyList() }, false, {}, {}, streaming = entry.key == "live") }
@@ -148,6 +152,13 @@ class FollowTest {
         repeat(3) { onMain { later.intValue++ }; Thread.sleep(100) }
         assertTrue("Jumped: ${moves()}", tops.isNotEmpty() && moves().all { abs(it) <= 1f })
         assertTrue("Still let go", list.canScrollBackward)
+    }
+
+    @Test fun aTurnThatEndsTakesAReaderJustOffTheEndToTheEnd() {
+        onMain { list.dispatchRawDelta(60f) }
+        await("the list to scroll") { list.canScrollBackward }
+        onMain { running.value = false }
+        await("the end") { !list.canScrollBackward }
     }
 
     @Test fun aFingerThatSlipsBackStaysLetGo() {

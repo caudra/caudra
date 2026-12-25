@@ -169,12 +169,12 @@ class MainActivity : GuardedActivity() {
         if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         if (incoming.action == shortcutAction) {
             setIntent(Intent(Intent.ACTION_MAIN))
-            incoming.getStringExtra(SHORTCUT_ID)?.let(model::openShortcut)
+            incoming.getStringExtra(SHORTCUT_ID)?.let { model.openShortcut(it, incoming.getStringExtra(Intent.EXTRA_PROCESS_TEXT).orEmpty()) }
             return
         }
-        if (incoming.action == Intent.ACTION_ASSIST || incoming.action == Intent.ACTION_PROCESS_TEXT) {
+        if (incoming.action == Intent.ACTION_ASSIST) {
             setIntent(Intent(Intent.ACTION_MAIN))
-            model.openShortcut(NEW_SESSION, incoming.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty())
+            model.openShortcut(NEW_SESSION)
             return
         }
         if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
@@ -431,18 +431,10 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
             }
             val row = if (beginning != null) null else state.shortcutSession(link.id)
             if (state.offline || (beginning == null && row == null)) {
+                if (selected == "") draftGeneration++
                 val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this hub."
                 Toast.makeText(model.getApplication(), message, Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
-            }
-            if (link.text.isNotBlank()) {
-                val drafts = model.drafts(server).messages
-                try {
-                    drafts[NEW_DRAFT] = mergeShare(drafts[NEW_DRAFT] ?: Draft(), Draft(link.text))
-                } catch (error: AttachmentException) {
-                    Toast.makeText(model.getApplication(), error.message, Toast.LENGTH_LONG).show()
-                    return@LaunchedEffect
-                }
             }
             menu = false
             overlay = null

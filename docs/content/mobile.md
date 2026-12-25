@@ -442,7 +442,7 @@ All three use the selected hub and the project of the last session you opened. I
 Each of these opens a new session on the selected hub with the keyboard ready. Caudra never sends anything until you tap `Send`.
 
 - **Assistant gesture:** In Android's settings, open the default apps and choose `Caudra` as the digital assistant app. Then swipe up from a bottom corner, or hold the power button if your phone uses it for the assistant. Caudra replaces the current assistant for these gestures. It does not listen for a wake word or read your screen.
-- **Selected text:** Select text in another app and tap `Ask Caudra` in the menu that appears. It may be behind the three dots. The text goes into the draft of a new session, after anything you already wrote there.
+- **Selected text:** Select text in another app and tap `Ask Caudra` in the menu that appears. It may be behind the three dots. The text goes into the draft of a new session, after anything you already wrote there. If the hub is offline, the text waits in that draft.
 - **Quick Settings:** Edit the Quick Settings panel and add the `Ask Caudra` tile.
 
 After you force-stop Caudra, open it once before you use the gesture.

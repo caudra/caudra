@@ -86,6 +86,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -702,6 +703,11 @@ internal fun ConversationList(list: LazyListState, running: Boolean, working: @C
     val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize()) {
         val sticky = remember(list) { StickyPlace(StickyViewport(list)) }
+        val ran = remember(list) { booleanArrayOf(running) }
+        SideEffect {
+            if (ran[0] && !running && list.firstVisibleItemIndex == 0 && list.canScrollBackward) list.requestScrollToItem(0)
+            ran[0] = running
+        }
         CompositionLocalProvider(LocalStickyPlace provides sticky) {
             LazyColumn(
                 Modifier.fillMaxSize().nestedScroll(rememberFollowAgain(list, running)).then(sticky.viewport).onPlaced { sticky.viewport.coordinates = it }
@@ -863,7 +869,7 @@ internal fun Composer(
     var loading by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     val field = rememberComposerField(draft.text) { onDraft(draft.copy(text = it)) }
-    val dictate = rememberDictation { onDraft(draft.copy(text = listOf(draft.text, it).filter(String::isNotBlank).joinToString(" "))) }
+    val dictate = rememberDictation({ problem = it }) { onDraft(draft.copy(text = listOf(draft.text, it).filter(String::isNotBlank).joinToString(" "))) }
     problem?.let { Notice(it) { problem = null } }
     if (draft.files.isNotEmpty()) AttachmentStrip(draft.files, enabled = !state.sending) { onDraft(draft.copy(files = draft.files - it)) }
     if (!loading && !state.sending && state.phase == Phase.Ready && field.focused) {
@@ -873,7 +879,7 @@ internal fun Composer(
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
             ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier.focusRequester(focus))
-            val empty = !draft.sendable && !loading && !state.sending
+            val empty = !draft.sendable && !loading && !state.sending && (state.sessionId != null || state.place != null)
             if (dictate != null && empty && (!state.running || state.canQueue)) IconButton(dictate) { Icon(Icons.Rounded.Mic, "Dictate") }
             when {
                 sideCommand(draft.text) != null && !state.sending -> {

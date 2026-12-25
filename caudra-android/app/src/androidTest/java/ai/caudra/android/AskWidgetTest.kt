@@ -24,7 +24,9 @@ class AskWidgetTest {
         val assist = Intent(Intent.ACTION_ASSIST).setPackage(app.packageName)
         assertEquals(MainActivity::class.java.name, packages.resolveActivity(assist, 0)?.activityInfo?.name)
         val text = Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain").setPackage(app.packageName)
-        assertEquals("Ask Caudra", packages.queryIntentActivities(text, 0).single().loadLabel(packages).toString())
+        val menu = packages.queryIntentActivities(text, 0).single()
+        assertEquals("Ask Caudra", menu.loadLabel(packages).toString())
+        assertEquals(AskTextActivity::class.java.name, menu.activityInfo.name)
         val tile = Intent(TileService.ACTION_QS_TILE).setPackage(app.packageName)
         assertEquals(Manifest.permission.BIND_QUICK_SETTINGS_TILE, packages.queryIntentServices(tile, 0).single().serviceInfo.permission)
     }
