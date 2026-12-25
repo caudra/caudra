@@ -2085,6 +2085,7 @@ mod tests {
     use crate::AgentMode;
     use crate::agent::aside::ASIDE_TOOLS_SPENT;
     use crate::agent::change_recording::fixture::{FakeChanges, Step};
+    use crate::agent::tool_dispatch::tests::background_shell;
     use crate::code::CodeSession;
     use crate::code::board;
     use crate::code::decide;
@@ -2092,7 +2093,8 @@ mod tests {
     use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{
-        DECIDE_HELPER, DECISIONS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER, SEARCH_HELPER,
+        DECIDE_HELPER, DECISIONS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER, RESOURCES_HELPER,
+        SEARCH_HELPER, SERVERS_HELPER,
     };
     use crate::code::runner::ScriptException;
     use crate::code::runner::{ReplState, ScriptRunner, install};
@@ -2130,7 +2132,7 @@ mod tests {
         stub_ctx_with_permissions,
     };
     use crate::tools::{
-        BATCH_TOOL_NAME, CODE_TOOL_NAME, DescriptionContext, FILE_WRITE_TOOL_NAME,
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, DescriptionContext, FILE_WRITE_TOOL_NAME, SHELL_TOOL_NAME,
         TODOWRITE_TOOL_NAME, ToolAudience, ToolSource, VIEW_IMAGE_TOOL_NAME,
     };
     use crate::types::ToolOutput;
@@ -3537,8 +3539,11 @@ mod tests {
         let ctx = &gateway.0.ctx;
         let batch = json!({"tool_calls": [{"tool": BATCHED_TOOL, "parameters": {}}]});
         let mut filed = Vec::new();
-        for (tool, input) in [(DIRECT_TOOL, json!({})), (BATCH_TOOL_NAME, batch)] {
-            let done = call_directly(ctx, tool, input).await;
+        for done in [
+            call_directly(ctx, DIRECT_TOOL, json!({})).await,
+            call_directly(ctx, BATCH_TOOL_NAME, batch).await,
+            background_shell(ctx.space.clone()).await,
+        ] {
             let calls = tool_calls(&done, RECORD_ROOT).into_iter();
             filed.extend(calls.map(|call| (call.tool, call.source, call.outcome)));
         }
@@ -3549,15 +3554,18 @@ mod tests {
             ctx.clone(),
             vec![Arc::new(history), Arc::new(McpModule::new(resources))],
         );
-        let search = |module| ScriptCall {
-            args: vec![json!(LOOKUP)],
-            ..plain_call(module, SEARCH_HELPER)
+        let naming = |argument: &str, module, name| ScriptCall {
+            args: vec![json!(argument)],
+            ..plain_call(module, name)
         };
+        let search = |module| naming(LOOKUP, module, SEARCH_HELPER);
         for (gateway, call) in [
+            (gateway, plain_call(MCP_MODULE, SERVERS_HELPER)),
             (gateway, search(MCP_MODULE)),
             (gateway, plain_call(NAMESPACE, LOOKUP)),
             (gateway, plain_call(HOST_MODULE, ENVIRONMENT_METHOD)),
             (&reading, search(HISTORY_MODULE)),
+            (&reading, naming(NAMESPACE, MCP_MODULE, RESOURCES_HELPER)),
             (&reading, read_resource()),
         ] {
             invoke(gateway, call).await.unwrap();
@@ -3598,6 +3606,7 @@ mod tests {
                     DIRECT_TOOL,
                     BATCHED_TOOL,
                     BATCH_TOOL_NAME,
+                    SHELL_TOOL_NAME,
                     LOOKUP_TOOL,
                     HOSTED_TOOL,
                     "history.search",

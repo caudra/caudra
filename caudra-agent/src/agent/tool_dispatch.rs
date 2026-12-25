@@ -2645,7 +2645,7 @@ fn report(done: &ToolDoneEvent, name: &str, source: &str, input: &Value, took: D
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
@@ -3126,6 +3126,17 @@ mod tests {
                 scope.wait_for_change(revision).await.unwrap();
             }
         }
+    }
+
+    /// The answer to a command that goes on in the background of a session in `space`.
+    pub(crate) async fn background_shell(space: SpaceContext) -> ToolDoneEvent {
+        let mut fixture = ShellDispatchFixture::named(None, Effect::Allow, SHELL_TOOL).await;
+        fixture.ctx.space = space;
+        let receipt = fixture
+            .dispatch_input(SHELL_TOOL, &background_input())
+            .await;
+        fixture.tasks.shutdown().await.unwrap();
+        receipt
     }
 
     #[test_case(true, false; "foreground")]

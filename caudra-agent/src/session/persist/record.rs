@@ -450,9 +450,11 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{Spend, file_uses, usage_key};
+    use super::{BROWSER_LOADS, Spend, file_uses, usage_key};
+    use crate::code::gateway::guard_name;
     use crate::code::names::{BROWSER_MODULE, INTEGRATIONS_MODULE};
     use crate::code::output::{CodeCall, CodeCallStatus, CodeOutput};
+    use crate::spaces::tool_names;
     use crate::tools::{
         BATCH_TOOL_NAME, CODE_TOOL_NAME, SHELL_TOOL_NAME, ToolEffect, WEBFETCH_TOOL_NAME,
     };
@@ -733,6 +735,15 @@ mod tests {
             .map(|item| (part.path(), *item, None))
             .collect();
         assert_eq!(filed(&session), used);
+    }
+
+    #[test]
+    fn the_browser_has_the_calls_that_load_a_page() {
+        let calls: Vec<_> = tool_names().collect();
+        for load in BROWSER_LOADS {
+            let load = guard_name(BROWSER_MODULE, BROWSER_MODULE, load);
+            assert!(calls.contains(&load), "{load}");
+        }
     }
 
     fn space() -> LevelOwner {
