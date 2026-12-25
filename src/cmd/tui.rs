@@ -24,7 +24,7 @@ use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS, parse_handle};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
-use caudra_agent::projects;
+use caudra_agent::projects::operator;
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::turn::SlotContext;
@@ -884,7 +884,7 @@ fn settled_space(
                 let Some(belongs) = ask(&guess)? else {
                     bail!(guess.commands());
                 };
-                projects::answer(storage, cwd, guess.project, belongs)?;
+                operator::answer_folder(storage, &guess.local_id, guess.project, belongs)?;
             }
             entered => return Ok(entered?),
         }
@@ -2425,6 +2425,7 @@ mod tests {
     use caudra_agent::permissions::pattern_recognition::{
         CandidateEvidence, InvocationOutcome, ObservationProvenance, SupportCount,
     };
+    use caudra_agent::projects;
     use caudra_config::RawConfig;
     use caudra_providers::{HistoryItem, HistoryItemKind};
     use caudra_storage::id::{AgentId, ItemId, MessageId};

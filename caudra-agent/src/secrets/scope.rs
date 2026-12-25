@@ -19,9 +19,7 @@ use caudra_storage::secrets::{
     load_remembered_secret, remembered_path, save_remembered_secret, spaces_with_secrets,
 };
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{
-    ALL_SPACES, GENERAL, ItemKind, SpaceError, Spaces, scoped, split_scoped,
-};
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError, scoped, split_scoped};
 use caudra_storage::{StateClass, StateDir};
 use tracing::warn;
 
@@ -406,42 +404,56 @@ pub struct DroppedSecret {
     pub heir: SpaceId,
 }
 
-/// Moves what each deleted space still remembers to the space that has its other things now. A
-/// deletion commits before any file moves, so every later call also finishes what a process that
-/// stopped in between left.
-pub fn hand_over_remembered(
+/// Moves what the deleted `space` still remembers to its `heir`, the space that has its other
+/// things now.
+pub(crate) fn hand_over_remembered(
     state_dir: &StateDir,
     config: &Path,
-    spaces: &Spaces<'_>,
+    space: SpaceId,
+    heir: SpaceId,
 ) -> Result<Vec<DroppedSecret>, SecretError> {
     let mut dropped = Vec::new();
-    for space in spaces_with_secrets(state_dir)? {
-        let Some(heir) = spaces.resolve(space)?.filter(|heir| *heir != space) else {
-            continue;
-        };
-        for name in list_remembered_secrets(state_dir, space)? {
-            match copy_remembered(state_dir, config, &scoped(space, &name), heir) {
-                Ok(()) => {}
-                Err(SecretError::Taken(_) | SecretError::ForeignEntry(_)) => {
-                    dropped.push(DroppedSecret { name, space, heir });
-                }
-                Err(error) => return Err(error),
+    for name in list_remembered_secrets(state_dir, space)? {
+        match copy_remembered(state_dir, config, &scoped(space, &name), heir) {
+            Ok(()) => {}
+            Err(SecretError::Taken(_) | SecretError::ForeignEntry(_)) => {
+                dropped.push(DroppedSecret { name, space, heir });
             }
+            Err(error) => return Err(error),
         }
-        delete_space_secrets(state_dir, space)?;
     }
+    delete_space_secrets(state_dir, space)?;
     Ok(dropped)
 }
 
-/// [`hand_over_remembered`] after a deletion that a hub sent, of which only the log can tell.
-pub fn hand_over_after_hub(database: &SessionDatabase, config: &Path) {
-    match hand_over_remembered(database.state_dir(), config, &database.spaces()) {
-        Ok(dropped) => {
-            for DroppedSecret { name, space, heir } in dropped {
-                warn!(name, %space, %heir, "deleted a secret of a deleted space, whose heir has its own under that name");
+/// [`hand_over_remembered`] for every deleted space that remembers something yet, because a hub
+/// deleted it or because an earlier try failed. Only the log can tell of these.
+pub fn hand_over_leftovers(database: &SessionDatabase, config: &Path) {
+    let left = match spaces_with_secrets(database.state_dir()) {
+        Ok(left) => left,
+        Err(error) => {
+            warn!(%error, "could not look for secrets of deleted spaces");
+            return;
+        }
+    };
+    for space in left {
+        let handed = match database.spaces().resolve(space) {
+            Ok(Some(heir)) if heir != space => {
+                hand_over_remembered(database.state_dir(), config, space, heir)
+            }
+            Ok(_) => continue,
+            Err(error) => Err(error.into()),
+        };
+        match handed {
+            Ok(dropped) => {
+                for DroppedSecret { name, space, heir } in dropped {
+                    warn!(name, %space, %heir, "deleted a secret of a deleted space, whose heir has its own under that name");
+                }
+            }
+            Err(error) => {
+                warn!(%error, %space, "could not move the secrets of a deleted space to its heir")
             }
         }
-        Err(error) => warn!(%error, "could not move the secrets of deleted spaces to their heirs"),
     }
 }
 
@@ -1135,7 +1147,8 @@ mod tests {
         let database = SessionDatabase::open_state(fixture.state_dir()).unwrap();
         let spaces = database.spaces();
         spaces.delete(lender, GENERAL, SPACE_ACTOR).unwrap();
-        let dropped = hand_over_remembered(fixture.state_dir(), &fixture.config, &spaces).unwrap();
+        let dropped =
+            hand_over_remembered(fixture.state_dir(), &fixture.config, lender, GENERAL).unwrap();
         let dropped: BTreeSet<&str> = dropped.iter().map(|secret| secret.name.as_str()).collect();
         assert_eq!(dropped, [NAME, OTHER_NAME].into());
         assert_eq!(
