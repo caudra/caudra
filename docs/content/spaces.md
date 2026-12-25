@@ -101,7 +101,7 @@ A session works in the space of its folder's project. A folder without a project
 - `/cd` moves a session only into folders its space may use.
 - A `caudra` that an agent starts in its shell works in the space of that agent.
 
-A session changes its space only when you move its project. If the session is open in a tab at that moment, its MCP servers keep running until you open it again.
+When you move a project, the sessions of its former space move along. Sessions of other spaces that worked on the shared project stay where they are. Apart from that, a session changes its space only when you [delete the space](#move-or-delete-a-space). If a session is open in a tab while it moves, its MCP servers keep running until you open it again.
 
 In the terminal, the status bar names the space after the mode, as `[Release]`. A paused space shows as `[Release: paused]`. Hover over it for the full path and for the space that is paused. The name appears once you create a second space, set a limit or pause a space. A tab you opened with [`/attach`](/docs/commands/) shows none.
 
