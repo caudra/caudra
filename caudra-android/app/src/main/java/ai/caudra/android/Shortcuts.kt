@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 
 internal const val NEW_SESSION = "new-session"
+internal const val REPEAT = "repeat"
 internal const val INCOGNITO = "incognito"
 internal const val SHORTCUT_ID = "shortcutId"
 private const val SHARE_CATEGORY = "ai.caudra.android.category.SHARE_TO_CHAT"
@@ -27,11 +28,12 @@ internal val Context.shortcutAction get() = "$packageName.SHORTCUT"
 
 /** What a new session does as soon as it shows. */
 internal enum class Begin {
-    Typing, Incognito;
+    Typing, Repeat, Incognito;
 
     companion object {
         fun of(shortcut: String): Begin? = when (shortcut) {
             NEW_SESSION -> Typing
+            REPEAT -> Repeat
             INCOGNITO -> Incognito
             else -> null
         }

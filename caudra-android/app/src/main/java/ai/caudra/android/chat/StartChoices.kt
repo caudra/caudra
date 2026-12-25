@@ -10,6 +10,8 @@ internal const val MODELS_CHANGED = "_caudra/models/changed"
 internal const val START_MODEL_FEATURE = "session/new/model"
 private const val PRIVATE_PERMISSIONS = "incognito-permissions"
 private const val NODE_DEFAULT_NAME = "Default"
+private const val LAST = "last"
+private const val LAST_SESSION = "session"
 
 internal data class CatalogModel(val id: String, val name: String, val provider: String, val efforts: List<String>, val defaultEffort: String?)
 
@@ -54,6 +56,24 @@ internal class StartChoices(private val read: (String) -> String?, private val w
             else -> "$node/$option"
         }
         write(key, value.ifEmpty { null })
+    }
+
+    /** Keeps what [session] runs with, for a new session [like] it. */
+    fun used(node: String, session: String, controls: ChatControls) {
+        val model = controls.option(MODEL_OPTION)?.current ?: return
+        val last = JSONObject().put(LAST_SESSION, session).put("$node/$MODEL_OPTION", model)
+            .putOpt("$node/$EFFORT_OPTION/$model", controls.option(EFFORT_OPTION)?.current)
+            .putOpt("$node/$PERMISSIONS_OPTION", controls.option(PERMISSIONS_OPTION)?.current)
+        write(LAST, last.toString())
+    }
+
+    /** These choices, but starting from what [session] ran with if it is the last one [used]. */
+    fun like(session: String?): StartChoices {
+        val last = read(LAST)?.let(::JSONObject)?.takeIf { session != null && it.text(LAST_SESSION) == session } ?: return this
+        return StartChoices({ last.text(it) ?: read(it) }) { key, value ->
+            last.put(key, value)
+            write(key, value)
+        }
     }
 
     private fun controls(node: String, models: ModelCatalog?, permissions: ControlOption, efforts: Boolean = true): ChatControls {

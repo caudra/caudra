@@ -190,12 +190,14 @@ internal fun ChatScreen(
     val listed = live.find { it.id == (session?.id ?: created) && it.node == (session?.node ?: createdNode) }
     val host = (listed ?: session)?.host
     val application = LocalContext.current.applicationContext
+    val repeats by rememberSaveable { mutableStateOf(begin == Begin.Repeat) }
+    val choices = remember(application, server.id) { StartChoices(application, server) }
     val controller = remember(client, server.id, session?.key, host) {
         val opening = session?.let { Opening(it.id, it.node, it.title, host) } ?: created?.let { Opening(it, createdNode, "", host) }
         ChatController(ServerLink(client, server, push), opening, outbox, target = target, recent = live.find { it.key == last },
             initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff,
             side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation(),
-            choices = StartChoices(application, server))
+            choices = if (repeats) choices.like(last) else choices)
     }
     DisposableEffect(controller) {
         controller.start()
@@ -234,6 +236,9 @@ internal fun ChatScreen(
     val current = session ?: state.sessionId?.let {
         val place = state.place
         Session(it, place?.node ?: createdNode, state.title, place?.title.orEmpty(), "", "idle", 0, place?.machine.orEmpty(), place?.root.orEmpty())
+    }
+    LaunchedEffect(choices, current?.key, state.controls) {
+        choices.used(current?.node ?: return@LaunchedEffect, current.key, state.controls ?: return@LaunchedEffect)
     }
     val draftKey = if (handoff == null) "new:${destination.orEmpty()}" else "queue:${destination}:${handoff.shown.item.key}"
     val route = current?.key ?: draftKey
@@ -339,7 +344,7 @@ internal fun ChatScreen(
             positions = positions,
             files = remember(client, server, latest?.key, latest?.cwd) { ComposerFiles(client, server, latest) },
             presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
-            typing = begun.takeIf { begin == Begin.Typing },
+            typing = begun.takeIf { begin != null },
             follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
         )
         if (latest != null) image?.let { path ->
