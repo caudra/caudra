@@ -46,8 +46,8 @@ use crate::engine_run::{Clock, SideComposer, Sleep};
 use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
 use crate::scratch;
 use crate::tools::registry::{
-    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
-    PermissionScopes, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
+    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent, Tool,
+    ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, resolve_path};
@@ -800,10 +800,11 @@ struct BrowserCall {
 }
 
 impl BrowserCall {
-    /// Where in the project the call writes a file, which only a screenshot and a save do.
-    fn writes(&self) -> Option<&str> {
+    /// The file the call writes, which only a screenshot and a save do. A relative path starts at
+    /// `cwd`.
+    fn written(&self, cwd: &Path) -> Option<PathBuf> {
         match &self.request {
-            Request::Screenshot { path, .. } | Request::Save { path, .. } => Some(path),
+            Request::Screenshot { path, .. } | Request::Save { path, .. } => Some(cwd.join(path)),
             Request::Agent(_) | Request::Read(_) | Request::Upload(_) | Request::Run { .. } => None,
         }
     }
@@ -829,41 +830,27 @@ impl ToolInvocation for BrowserCall {
         }
     }
 
-    fn permission_scopes<'a>(
-        &'a self,
-        _ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Option<PermissionScopes>> {
-        Box::pin(std::future::ready(
-            self.writes()
-                .map(|path| PermissionScopes::single(path.to_owned())),
-        ))
-    }
-
-    /// Asks to read each file an upload sends, as the file tools ask, at the risk of a write since
-    /// the page can send it anywhere.
+    /// Asks to write the file a screenshot or a save writes, and to read each file an upload sends,
+    /// as the file tools ask. An upload asks at the risk of a write, since the page can send the
+    /// file anywhere.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            let Request::Upload(upload) = &self.request else {
-                if let Some(path) = self.writes() {
-                    ctx.check_unasked(path, PermissionResourceAccess::Write)
-                        .await?;
-                }
-                return Ok(None);
+            let cwd = ctx.permissions.project_cwd();
+            let written = self.written(&cwd);
+            let accesses: Vec<(&Path, PermissionResourceAccess)> = match (&written, &self.request) {
+                (Some(path), _) => vec![(path.as_path(), PermissionResourceAccess::Write)],
+                (None, Request::Upload(upload)) => upload
+                    .local(ctx)
+                    .await?
+                    .iter()
+                    .map(|path| (path.as_path(), PermissionResourceAccess::Read))
+                    .collect(),
+                _ => return Ok(None),
             };
-            let accesses: Vec<(&Path, PermissionResourceAccess)> = upload
-                .local(ctx)
-                .await?
-                .iter()
-                .map(|path| (path.as_path(), PermissionResourceAccess::Read))
-                .collect();
-            let mut intent = filesystem_intent(
-                PermissionResourceKind::File,
-                &accesses,
-                &ctx.permissions.project_cwd(),
-            );
+            let mut intent = filesystem_intent(PermissionResourceKind::File, &accesses, &cwd);
             intent.risk = PermissionRisk::High;
             Ok(Some(intent))
         })
@@ -878,9 +865,7 @@ impl ToolInvocation for BrowserCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let written = self
-                .writes()
-                .map(|path| ctx.permissions.project_cwd().join(path));
+            let written = self.written(&ctx.permissions.project_cwd());
             let answer = match self.request {
                 Request::Agent(request @ AgentRequest::Observe { .. }) => {
                     observe(ctx, request).await
@@ -1793,6 +1778,7 @@ mod tests {
     use crate::code::hosted::HostedCall;
     use crate::code::module::HostModule;
     use crate::code::tool_module::ToolModule;
+    use crate::permissions::filesystem_permission_resource;
     use crate::spaces::tests::space;
     use crate::tools::test_support::{stub_ctx, stub_ctx_in};
     use crate::{AgentMode, StoredSession};
@@ -2380,16 +2366,22 @@ mod tests {
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), Some(SAVED_FILE) ; "save")]
     #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), Some(PROFILE_FILE) ; "save_of_a_capture")]
     #[test_case(json!({"action": "read", "download": GUID}), None ; "read")]
-    fn a_call_asks_for_the_path_it_writes(input: Value, scope: Option<&str>) {
+    fn a_call_asks_to_write_the_file_it_writes(input: Value, file: Option<&str>) {
         let ctx = served_ctx();
         let call = BrowserTool.parse(&input).unwrap();
 
-        let scopes = smol::block_on(call.permission_scopes(&ctx));
+        let intent = smol::block_on(call.preflight(&ctx)).unwrap();
 
-        assert_eq!(
-            scopes.map(|scopes| scopes.scopes),
-            scope.map(|scope| vec![scope.to_owned()])
-        );
+        let cwd = ctx.permissions.project_cwd();
+        let written = |file| {
+            vec![filesystem_permission_resource(
+                PermissionResourceKind::File,
+                &cwd.join(file),
+                PermissionResourceAccess::Write,
+                &cwd,
+            )]
+        };
+        assert_eq!(intent.map(|intent| intent.resources), file.map(written));
     }
 
     #[test]
