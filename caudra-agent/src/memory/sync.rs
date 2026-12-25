@@ -58,7 +58,7 @@ use caudra_storage::memory_sync::{
 };
 use caudra_storage::project_identity::Target;
 use caudra_storage::project_registry::ProjectRegistryError;
-use caudra_storage::spaces::{GENERAL, ItemKind, SpaceTree};
+use caudra_storage::spaces::{GENERAL, ItemKind, SpaceError, SpaceTree};
 use event_listener::{Event, EventListener};
 use futures_lite::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use jiff::Timestamp;
@@ -721,6 +721,7 @@ impl HubSync {
                 .spaces()
                 .tree()
                 .map_err(CollectionStoreError::from)?;
+            fault::reached(Fault::SpacesRead)?;
             let mut shared = BTreeMap::new();
             for name in journal.sync_memberships(node)? {
                 let Ok(collection) = Collection::new(&name) else {
@@ -1519,6 +1520,9 @@ pub struct NodeSync {
     hub: String,
     journal: Mutex<MemoryJournal>,
     running: Mutex<()>,
+    /// The hub's rows of the collections whose space this node does not have
+    /// yet.
+    waiting: Mutex<BTreeMap<Collection, SharedMeta>>,
 }
 
 impl NodeSync {
@@ -1528,6 +1532,7 @@ impl NodeSync {
             state,
             hub,
             running: Mutex::default(),
+            waiting: Mutex::default(),
         })
     }
 
@@ -1561,12 +1566,8 @@ impl NodeSync {
     /// from this hub that the welcome leaves out is removed. Answers the
     /// collections this node syncs with the hub.
     pub fn welcomed(&self, shared: &[SharedMeta]) -> Result<BTreeSet<Collection>, SyncError> {
-        let mut synced = BTreeSet::new();
-        for meta in shared {
-            if let Some(collection) = self.adopt(meta)? {
-                synced.insert(collection);
-            }
-        }
+        lock(&self.waiting).clear();
+        let synced = self.adopt_each(shared)?;
         let listed: HashSet<&str> = shared.iter().map(|meta| meta.name.as_str()).collect();
         for name in self.accepted()? {
             if let Ok(collection) = Collection::new(&name)
@@ -1578,15 +1579,35 @@ impl NodeSync {
         Ok(synced)
     }
 
+    /// Adopts each collection that waited for a space this node has by now,
+    /// and answers those it syncs from then on.
+    pub fn adopt_waiting(&self) -> Result<BTreeSet<Collection>, SyncError> {
+        let waiting = mem::take(&mut *lock(&self.waiting));
+        self.adopt_each(waiting.values())
+    }
+
+    fn adopt_each<'a>(
+        &self,
+        shared: impl IntoIterator<Item = &'a SharedMeta>,
+    ) -> Result<BTreeSet<Collection>, SyncError> {
+        let mut synced = BTreeSet::new();
+        for meta in shared {
+            synced.extend(self.adopt(meta)?);
+        }
+        Ok(synced)
+    }
+
     /// Takes the hub's row `meta` of a collection it shares with this node,
     /// which this node mirrors from then on, unless it shares the collection
     /// itself or mirrors it from another hub. Answers the collection while
-    /// it syncs with this hub.
+    /// it syncs with this hub. One in a space this node does not have yet
+    /// waits for [`Self::adopt_waiting`].
     pub fn adopt(&self, meta: &SharedMeta) -> Result<Option<Collection>, SyncError> {
         let Some((collection, row)) = meta.row() else {
             return Ok(None);
         };
         let _running = self.run();
+        lock(&self.waiting).remove(&collection);
         let old_epoch = self
             .journal()
             .accepted_epoch(collection.as_str(), &self.hub)?;
@@ -1616,7 +1637,15 @@ impl NodeSync {
             &self.hub,
             meta.epoch,
             Timestamp::now().as_millisecond(),
-        )?;
+        );
+        let adopted = match adopted {
+            Err(CollectionStoreError::Space(SpaceError::NotFound(space))) => {
+                debug!(%collection, %space, hub = %self.hub, "a memory collection waits for its space");
+                lock(&self.waiting).insert(collection, meta.clone());
+                return Ok(None);
+            }
+            adopted => adopted?,
+        };
         if adopted == Membership::OtherRole {
             warn!(%collection, hub = %self.hub, "not adopting a memory collection with a conflicting local name or owner");
             return Ok(None);
@@ -1630,6 +1659,7 @@ impl NodeSync {
     /// it is mirrored from this hub.
     pub fn removed(&self, collection: &Collection) -> Result<(), SyncError> {
         let _running = self.run();
+        lock(&self.waiting).remove(collection);
         self.remove_held(collection)
     }
 
@@ -1657,6 +1687,7 @@ impl NodeSync {
                 .spaces()
                 .tree()
                 .map_err(CollectionStoreError::from)?;
+            fault::reached(Fault::SpacesRead)?;
             let mut frames = Vec::new();
             for name in pending {
                 let Ok(collection) = Collection::new(&name) else {
@@ -2164,9 +2195,9 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::sync::Arc;
-    use std::thread;
 
     use caudra_storage::StateDir;
+    use caudra_storage::fault::{self, Fault};
     use caudra_storage::id::SpaceId;
     use caudra_storage::memory_collections::{
         Collection, CollectionDraft, CreateRefusal, CreatedBy,
@@ -2210,10 +2241,13 @@ mod tests {
     const NESTED_NAME: &str = "ops/release.md";
     const COLLECTIONS_FIELD: &str = "collections";
     const USED_HERE_FIELD: &str = "used_here";
-    const MADE: usize = 24;
 
     fn collection() -> Collection {
         Collection::new(COLLECTION).unwrap()
+    }
+
+    fn asked() -> Collection {
+        Collection::new(ASKED).unwrap()
     }
 
     fn store(state: &StateDir) -> Arc<MemoryStore> {
@@ -2430,30 +2464,24 @@ mod tests {
         journal.spaces().create(new, NODE).unwrap().id
     }
 
-    /// Checks that every collection `read` shows is in `space`, while another
-    /// thread makes [`MADE`] of them there with `make` and once it is done.
-    fn always_in(
+    /// Checks that a collection `make` makes in `space` while `read` runs shows
+    /// the next time, and there.
+    fn shows_next_in(
         space: SpaceId,
-        make: impl Fn(&Collection) + Send,
+        make: impl FnOnce(&Collection) + 'static,
         read: impl Fn() -> Vec<SharedMeta>,
     ) {
-        thread::scope(|scope| {
-            let making = scope.spawn(move || {
-                for index in 0..MADE {
-                    make(&Collection::new(&format!("{ASKED}{index}")).unwrap());
-                }
-            });
-            loop {
-                let made = making.is_finished();
-                let shown = read();
-                let elsewhere = shown.iter().find(|meta| meta.space != Some(space));
-                assert_eq!(elsewhere, None);
-                if made {
-                    assert_eq!(shown.len(), MADE);
-                    break;
-                }
-            }
+        fault::at(Fault::SpacesRead, || {
+            make(&asked());
+            Ok(())
         });
+        let shown = || {
+            let mut shown = read().into_iter();
+            shown.find(|meta| meta.name == ASKED).map(|meta| meta.space)
+        };
+
+        assert_eq!(shown(), None);
+        assert_eq!(shown(), Some(Some(space)));
     }
 
     #[test]
@@ -2462,7 +2490,7 @@ mod tests {
         let journal = MemoryJournal::open(&hub.state).unwrap();
         let space = made_space(&journal, ASKED);
 
-        always_in(
+        shows_next_in(
             space,
             move |collection| {
                 let draft = CollectionDraft::default();
@@ -2472,8 +2500,7 @@ mod tests {
                     .unwrap();
             },
             || {
-                let mut shared = hub.sync.shared_with(NODE).unwrap();
-                shared.remove(&collection());
+                let shared = hub.sync.shared_with(NODE).unwrap();
                 shared.into_values().collect()
             },
         );
@@ -2985,7 +3012,7 @@ mod tests {
         let journal = MemoryJournal::open(&node.state).unwrap();
         journal.spaces().install(HUB, &sent).unwrap();
 
-        always_in(
+        shows_next_in(
             space,
             move |collection| {
                 let draft = CollectionDraft::default();
@@ -3004,6 +3031,46 @@ mod tests {
                     .collect()
             },
         );
+    }
+
+    #[test_case(|_, _| {}, true ; "still_shared")]
+    #[test_case(|sync, waiting| sync.removed(waiting).unwrap(), false ; "removed_meanwhile")]
+    #[test_case(|sync, _| drop(sync.welcomed(&[]).unwrap()), false ; "missing_in_the_next_welcome")]
+    fn a_collection_waits_for_its_space_and_holds_up_no_other(
+        meanwhile: fn(&NodeSync, &Collection),
+        adopted: bool,
+    ) {
+        let (hub, node) = (Hub::new(), Node::new());
+        let [hub_journal, journal] =
+            [&hub.state, &node.state].map(|state| MemoryJournal::open(state).unwrap());
+        let install = || {
+            let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+            journal.spaces().install(HUB, &sent).unwrap();
+        };
+        install();
+        let space = made_space(&hub_journal, ASKED);
+        let draft = CollectionDraft::default();
+        hub_journal
+            .collections()
+            .create_for(&asked(), draft, CreatedBy::Agent, space, NODE)
+            .unwrap();
+        let shared = hub.sync.shared_with(NODE).unwrap();
+        let shared = [asked(), collection()].map(|collection| shared[&collection].clone());
+
+        let synced = node.sync.welcomed(&shared).unwrap();
+        assert_eq!(synced, [collection()].into());
+        assert!(node.sync.adopt_waiting().unwrap().is_empty());
+        meanwhile(&node.sync, &asked());
+        install();
+
+        let expected = adopted.then(asked).into_iter().collect();
+        assert_eq!(node.sync.adopt_waiting().unwrap(), expected);
+        let home = journal
+            .spaces()
+            .tree()
+            .unwrap()
+            .home(ItemKind::Memory, ASKED);
+        assert_eq!(home == space, adopted);
     }
 
     #[test]

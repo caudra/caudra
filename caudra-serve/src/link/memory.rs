@@ -866,9 +866,12 @@ impl NodeChannel {
         self.wake(writer).await
     }
 
-    /// Asks the hub to create each collection created here since, and
-    /// sends the manifest of each collection it syncs.
+    /// Adopts each collection whose space arrived since, asks the hub to
+    /// create each one created here since, and sends the manifest of each
+    /// collection it syncs.
     async fn wake(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
+        let arrived = off(&self.sync, NodeSync::adopt_waiting).await?;
+        self.synced.extend(arrived);
         self.send_creates(writer).await?;
         for frame in off(&self.sync, NodeSync::detached_forgets).await? {
             if let SyncFrame::Forget {

@@ -1439,20 +1439,16 @@ fn divided() -> (Rig, Node, SpaceId) {
     let rig = sharing_hub();
     let space = made_space(&rig.hub_state(), TEAM);
     let node = Node::paired(&rig);
-    let hub = rig
-        .hub
-        .server
-        .links()
-        .unwrap()
-        .acceptor
-        .identity()
-        .node_id();
-    let sent = rig.hub_journal().spaces().tree_for(&node.id).unwrap();
-    node.journal()
-        .spaces()
-        .install(&hub.to_string(), &sent)
-        .unwrap();
+    divide(&rig, &node);
     (rig, node, space)
+}
+
+/// Gives `node` the spaces the hub has now.
+fn divide(rig: &Rig, node: &Node) {
+    let links = rig.hub.server.links().unwrap();
+    let hub = links.acceptor.identity().node_id().to_string();
+    let sent = rig.hub_journal().spaces().tree_for(&node.id).unwrap();
+    node.journal().spaces().install(&hub, &sent).unwrap();
 }
 
 #[test]
@@ -1477,6 +1473,23 @@ fn a_shared_collection_arrives_in_its_space() {
     rig.unshare(TEAM, &node);
     eventually(NEVER_REMOVED, || !node.mirrors(TEAM));
     assert_eq!(home(&node.journal(), TEAM), GENERAL);
+}
+
+#[test]
+fn a_collection_that_comes_before_its_space_waits_while_the_others_sync() {
+    let (rig, node, _) = divided();
+    let space = made_space(&rig.hub_state(), TRAIL);
+    place(&rig, TEAM, space);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    rig.share(TEAM, &node);
+    joined(&rig, &node, &[TRAIL]);
+    assert!(!node.mirrors(TEAM));
+
+    divide(&rig, &node);
+    tell_changed();
+
+    holds(&node, TEAM, NAME, Some(BODY));
+    assert_eq!(home(&node.journal(), TEAM), space);
 }
 
 #[test]
