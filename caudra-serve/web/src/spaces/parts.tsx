@@ -5,6 +5,7 @@ import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { Switch } from "#web/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
 import type { SpaceId, SpaceItem, SpacesView, SpaceView } from "@/spaces/api"
@@ -75,6 +76,20 @@ export function Choice<T extends string>({ label, value, choices, off, onChange,
         </ToggleGroupItem>
       ))}
     </ToggleGroup>
+  )
+}
+
+/** Something to turn on or off, with what that does. */
+export function Option({ label, detail, on, turn, testId }: { label: string; detail: string; on: boolean; turn: (on: boolean) => void; testId: string }) {
+  const id = useId()
+  return (
+    <label className="flex min-h-11 cursor-pointer items-start gap-3">
+      <Switch checked={on} onCheckedChange={turn} aria-labelledby={id} aria-describedby={`${id}-detail`} className="mt-0.5" data-testid={testId} />
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span id={id} className="font-medium">{label}</span>
+        <span id={`${id}-detail`} className="text-xs text-muted-foreground">{detail}</span>
+      </span>
+    </label>
   )
 }
 

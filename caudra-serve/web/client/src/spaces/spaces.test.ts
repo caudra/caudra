@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test"
 
+import { PERMISSIONS_OPTION } from "@/acp/wire"
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { ancestors, countsBySpace, divided, inherited, modeCap, PARTS, partOf, pausedBy, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
-import { actorName, affectedText, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, spaceSummary, spendText } from "@/spaces/text"
+import refusals from "@/spaces/fixtures/refusals.json"
+import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, holdsComputer, inherited, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { refusalSchema, type LevelOwner, type Refusal } from "@/spaces/refusal"
+import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
-import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { activityPath, CANARY, CAUDRA, CLIENT, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
 const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
@@ -31,6 +34,13 @@ function storeOn(hub: Pick<SpacesHub, "fetch">, extra: Partial<StoreDeps> = {}) 
 const status = (session: string, state: SessionStatus["state"], space?: string | null): SessionStatus => ({
   session, state, subagents: [], more: 0, holder: "server", ...(space !== undefined && { space }),
 })
+
+/** What the store of a browser holds of the offer of Client after the chat "a" asked, where the server offers `tools`. */
+async function offered(tools: string[], storage: TokenStorage) {
+  const store = storeOn(spacesHub({ activity: { ...NOTHING_DONE, offer: { tools } } }), { storage })
+  await store.getState().askSpaceOffer("a", CLIENT)
+  return { putOff: () => store.getState().putOffSpaceOffer(CLIENT), shown: () => store.getState().spaceOffers[CLIENT] }
+}
 
 /** A stream of events whose text the test writes. */
 function stream() {
@@ -86,6 +96,53 @@ test("a session counts in its space and every space around it, and nowhere while
     [CANARY]: { running: 0, waiting: 0 },
     [CLIENT]: { running: 0, waiting: 0 },
   })
+})
+
+test.each<[Partial<SpaceItem>, boolean]>([
+  [{ home: CANARY }, true],
+  [{ home: CLIENT, shared: [{ space: CANARY, access: "use" }] }, true],
+  [{ home: CAUDRA, shared: [{ space: CLIENT, access: "use" }] }, false],
+  [{ home: CANARY, kind: "project" }, false],
+])("that Release or a space in it holds a computer, given %j, is %p", (item, held) => {
+  expect(holdsComputer(TEST_SPACES, RELEASE, [testItem("computer", "c", "build-box", item)])).toBe(held)
+})
+
+test("only a chat that asks before a tool can hear of an offer, for a space that sets no tools itself", () => {
+  const sessions = (mode: Mode) => ({ a: { configOptions: [{ id: PERMISSIONS_OPTION, currentValue: mode }] } }) as unknown as AppState["sessions"]
+  const asking = (mode: Mode, space?: string | null, spaces: SpacesView | null = TEST_SPACES) =>
+    askingSpace({ spaces, statuses: { a: status("a", "working", space) }, sessions: sessions(mode) }, "a")?.name ?? null
+  expect([asking("ask", CLIENT), asking("ask")]).toEqual(["Client", "General"])
+  expect([asking("auto", CLIENT), asking("yolo", CLIENT), asking("ask", null), asking("ask", RELEASE)]).toEqual([null, null, null, null])
+  expect([asking("ask", CLIENT, null), asking("ask", CLIENT, { ...TEST_SPACES, used: false })]).toEqual([null, null])
+  expect(askingSpace({ spaces: TEST_SPACES, statuses: {}, sessions: sessions("ask") }, "a")).toBeNull()
+})
+
+const PUSH = { tool: "shell", scope: "git push *" }
+const blockedBy = (by: LevelOwner): Refusal => ({ refusal: "blocked", part: "tool", item: "shell", by })
+
+test("what a space blocks can be allowed there, whatever the space was called then", () => {
+  const by = { space: { id: RELEASE, name: "Launch" } }
+  const allowed = (refusal: Refusal) => {
+    const { space, allowance } = allowanceOf(TEST_SPACES, refusal)!
+    return [space.path, allowance]
+  }
+  expect(allowed(blockedBy(by))).toEqual(["Caudra/Release", { part: "tool", item: "shell" }])
+  expect(allowed({ refusal: "blocked_call", call: PUSH, by })).toEqual(["Caudra/Release", { call: PUSH }])
+})
+
+test("nothing else that the limits refused can be allowed in a space", () => {
+  const allowed = refusals.map((refusal) => refusalSchema.parse(refusal)).filter((refusal) => allowanceOf(TEST_SPACES, refusal) !== null)
+  expect(new Set(allowed.map(({ refusal }) => refusal))).toEqual(new Set(["blocked", "blocked_call"]))
+  for (const by of [{ task: "scout" }, { agent: "reviewer" }, { space: { id: "spc_gone", name: "Release" } }]) expect(allowanceOf(TEST_SPACES, blockedBy(by))).toBeNull()
+  expect(allowanceOf({ ...TEST_SPACES, managed_by: "Home hub" }, blockedBy({ space: { id: RELEASE, name: "Release" } }))).toBeNull()
+})
+
+test.each([
+  [{ part: "tool", item: "shell" }, "shell", SHELL_GETS_AROUND],
+  [{ part: "skill", item: "shell" }, "shell", undefined],
+  [{ call: PUSH }, "shell git push *", undefined],
+] as const)("allowing %j is asked about %p", (allowance, item, warning) => {
+  expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${item} in Caudra/Release?`, warning, saved: `Release allows ${item} now.` })
 })
 
 test("a part goes into the document and out of it without touching the others", () => {
@@ -225,6 +282,34 @@ test("a page that shows the spaces reads them again when a session stops working
   leave()
   await work("b")
   expect(hub.read.filter((path) => path === SPACES_PATH)).toHaveLength(2)
+})
+
+test("each chat asks once for the offer of its space, and none shows when that fails", async () => {
+  const hub = spacesHub({ activity: { ...NOTHING_DONE, offer: { tools: ["shell"] } } })
+  const store = storeOn(hub)
+  const { askSpaceOffer } = store.getState()
+  for (const session of ["a", "a", "b"]) await askSpaceOffer(session, CLIENT)
+  expect([hub.read, store.getState().spaceOffers]).toEqual([[activityPath(CLIENT), activityPath(CLIENT)], { [CLIENT]: ["shell"] }])
+  hub.down = [activityPath(CLIENT)]
+  await askSpaceOffer("c", CLIENT)
+  expect(store.getState().spaceOffers).toEqual({ [CLIENT]: null })
+})
+
+test("an offer that was put off stays away from the browser until it holds other tools", async () => {
+  const kept = new Map<string, string>()
+  const browser: TokenStorage = { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => void kept.set(key, value), removeItem: (key) => void kept.delete(key) }
+  const { putOff, shown } = await offered(["shell"], browser)
+  expect(shown()).toEqual(["shell"])
+  putOff()
+  expect(shown()).toBeNull()
+  expect((await offered(["shell"], browser)).shown()).toBeNull()
+  expect((await offered(["memory", "shell"], browser)).shown()).toEqual(["memory", "shell"])
+})
+
+test("an offer goes when it is put off in a browser that can keep nothing", async () => {
+  const { putOff, shown } = await offered(["shell"], { ...storage, setItem: () => { throw new Error("full") } })
+  putOff()
+  expect(shown()).toBeNull()
 })
 
 test("a chat asks for the picked space where its project may be used there", () => {

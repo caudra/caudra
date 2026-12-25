@@ -4,6 +4,7 @@ import { parseEvents, SNAPSHOT_EVENT, SPACES_EVENT } from "@/events/stream"
 import type { Refused } from "@/lib/api"
 import { ALL_SPACES, GENERAL, refusedField, spacesClient, type SpaceEdit, type SpacesClient } from "@/spaces/api"
 import { countsBySpace, startSpace } from "@/spaces/model"
+import activity from "./fixtures/activity.json"
 import choices from "./fixtures/choices.json"
 import events from "./fixtures/events.json"
 import history from "./fixtures/history.json"
@@ -26,6 +27,7 @@ test.each<[string, unknown, (client: SpacesClient) => Promise<unknown>]>([
   ["items", items, (client) => client.items()],
   ["history", history, (client) => client.history(null, null)],
   ["choices", choices, (client) => client.choices()],
+  ["activity", activity, (client) => client.activity(GENERAL)],
   ["written", written, (client) => client.write(EDIT, AT)],
   ["preview", preview, (client) => client.write(EDIT, AT)],
 ])("the client keeps all of the server's answer in %s.json", async (_, answer, read) => {

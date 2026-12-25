@@ -1,5 +1,5 @@
 import type { LinkedNode } from "../nodes/api"
-import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceChoices, type SpaceHistory, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceActivity, type SpaceChoices, type SpaceHistory, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
 import { testNodeId } from "./ids"
 
 export const CAUDRA = "spc_01kd0000000000000000000001"
@@ -12,6 +12,10 @@ export const SAVED_CHANGE = 41
 const OK = 200
 const SERVER_ERROR = 500
 const JSON_TYPE = "application/json"
+
+export const activityPath = (space: string) => `${SPACES_PATH}/${space}/activity`
+/** The activity of a space where nothing happened. */
+export const NOTHING_DONE: SpaceActivity = { used: [], blocked: [], commands: [], nodes: [], offer: null }
 
 /** A space right in All spaces that limits nothing, but for `extra`. */
 export const testSpace = (id: string, name: string, extra: Partial<SpaceView> = {}): SpaceView => ({
@@ -74,6 +78,8 @@ export interface SpacesHub {
   items: SpaceItems
   history: SpaceHistory
   choices: SpaceChoices
+  /** What was used and blocked in every space. */
+  activity: SpaceActivity
   /** The paths where a GET finds that the server fails. */
   down: string[]
   write: (sent: SentEdit) => Written | Response | Promise<Written | Response>
@@ -90,6 +96,7 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
     items: { revision: REVISION, items: [] },
     history: { changes: [], more: false },
     choices: { tools: [], efforts: [], computers_only: null },
+    activity: NOTHING_DONE,
     down: [],
     write: () => written(),
     read: [],
@@ -99,7 +106,10 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
       const method = init?.method ?? "GET"
       if (method === "GET") {
         hub.read.push(requested)
-        const answers: Record<string, unknown> = { [SPACES_PATH]: hub.view, [SPACE_ITEMS_PATH]: hub.items, [SPACE_HISTORY_PATH]: hub.history, [SPACE_CHOICES_PATH]: hub.choices }
+        const answers: Record<string, unknown> = {
+          [SPACES_PATH]: hub.view, [SPACE_ITEMS_PATH]: hub.items, [SPACE_HISTORY_PATH]: hub.history, [SPACE_CHOICES_PATH]: hub.choices,
+          ...Object.fromEntries(hub.view.spaces.map(({ id }) => [activityPath(id), hub.activity])),
+        }
         if (hub.down.includes(path)) return new Response("down", { status: SERVER_ERROR })
         return path in answers ? Response.json(answers[path]) : new Promise(() => undefined)
       }

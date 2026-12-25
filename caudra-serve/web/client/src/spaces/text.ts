@@ -1,9 +1,9 @@
 import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
-import { GENERAL, type Access, type AffectedSession, type ItemKind, type ItemSet, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { partOf, PARTS, pausedBy, spaceOf, type Part, type PartValues } from "@/spaces/model"
-import type { Budget, Period } from "@/spaces/refusal"
+import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Part, type PartValues } from "@/spaces/model"
+import type { BlockedCall, Budget, Period } from "@/spaces/refusal"
 
 const LOCALE = "en"
 const CENTS = new Intl.NumberFormat(LOCALE, { style: "currency", currency: "USD" })
@@ -65,6 +65,11 @@ export const NO_LIMIT = "No limit"
 export const CHANGE = "Change"
 export const SHELL_GETS_AROUND = "An agent with shell on this machine runs as you and can get around a space."
 export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
+
+export const ALLOW = "Allow"
+export const FOR_EVERY_SESSION = "This changes the limits for every session in this space and its inner spaces."
+export const allowIn = (space: string) => `${ALLOW} in ${space}`
+export const removesEntry = (entry: string) => `This removes the entry ${entry}. Everything it blocked is allowed again.`
 
 export const ONLY_THESE = "Only these"
 export const ONLY_THESE_DETAIL = "Everything else is blocked, also what is added later."
@@ -166,6 +171,30 @@ export const STOP_SHARING = "Stop sharing"
 export const stopSharingTitle = (item: string, space: string) => `${STOP_SHARING} ${item} with ${space}?`
 export const stoppedSharing = (item: string, space: string) => `Stopped sharing ${item} with ${space}.`
 
+export const USED_SO_FAR = "Used so far"
+export const NOTHING_USED_YET = "No session has used anything here yet."
+export const READING_USED = "Reading what was used and blocked…"
+export const USED_FAILED = "What was used and blocked could not be loaded."
+export const PAGES_OPENED = "Pages agents opened or fetched. What a page loads by itself is not listed."
+export const INSIDE_COMPUTERS = "Sessions inside computers follow the same limits. What they used is not listed here."
+export const notCounted = (machines: string[]) => `Work on ${listText(machines)} is not counted, so Caudra suggests no limits here.`
+export const sessionsText = (count: number) => `${countText(count)} ${count === 1 ? "session" : "sessions"}`
+export const FIRST_USED_IN = "First used in"
+export const showAll = (count: number) => `Show all ${countText(count)}`
+export const LATEST_COMMANDS = "Latest shell commands"
+export const COMMANDS_NEVER_LIMIT = "These commands are shown for information. They never become a limit."
+export const BLOCKED_LATELY = "Blocked lately"
+export const NOTHING_BLOCKED = "No recent call is blocked here."
+
+export const REVIEW_LIMITS = "Review limits"
+export const NOT_NOW = "Not now"
+export const limitToUsed = (space: string) => `Limit ${space} to the tools it used?`
+export const noNewTool = (space: string) => `The last five sessions in ${space} needed no new tool.`
+export const ALSO_CAUDRAS_TOOLS = "The list also holds the tools Caudra needs to find other tools and to learn from your sessions."
+export const REST_STAYS_OPEN = "Websites, models, accounts and connections stay open. You can limit them in Limits."
+export const STOP_ASKING = "Stop asking (YOLO)"
+export const stopAskingDetail = (space: string) => `New sessions in ${space} start in YOLO and use these tools without asking. Open sessions keep their mode.`
+
 export const CHANGES = "Changes"
 export const NO_CHANGES = "Nothing was changed here yet."
 export const READING_CHANGES = "Reading the changes…"
@@ -232,10 +261,12 @@ function setText(set: ItemSet, most?: number): string {
   return set.except.length === 0 ? "Everything" : `All except ${listText(set.except, most)}`
 }
 
+const callText = ({ tool, scope }: BlockedCall) => `${tool} ${scope}`
+
 /** What one part of the limits says, in words. It names at most `most` entries. */
 export function partWords(value: PartValues[Part], most?: number): string {
   if (typeof value === "string") return value
-  if (Array.isArray(value)) return listText(value.map(({ tool, scope }) => `${tool} ${scope}`), most)
+  if (Array.isArray(value)) return listText(value.map(callText), most)
   return "per" in value ? budgetText(value) : setText(value, most)
 }
 
@@ -265,6 +296,30 @@ export function spendText({ spent, limits: { budget } }: SpaceView): string {
 export function affectedText({ name, loses, stops }: AffectedSession, path?: string): string {
   const session = `${name || UNTITLED}${path === undefined ? "" : ` in ${path}`}`
   return stops ? `${session} stops.` : `${session} loses ${listText(loses)}.`
+}
+
+/** What the dialog says that allows or blocks one thing in a space. */
+export interface ItemWords {
+  /** The thing, as the limits write it. */
+  item: string
+  title: string
+  action: string
+  warning?: string
+  saved: string
+  /** Stands for `saved` when the limits said so already. */
+  unchanged: string
+}
+
+export function allowWords({ name, path }: SpaceView, allowance: Allowance): ItemWords {
+  const item = "call" in allowance ? callText(allowance.call) : allowance.item
+  return {
+    item,
+    title: `${ALLOW} ${item} in ${path}?`,
+    action: ALLOW,
+    warning: "part" in allowance && allowance.part === "tool" && item === SHELL ? SHELL_GETS_AROUND : undefined,
+    saved: `${name} allows ${item} now.`,
+    unchanged: `${name} allows this already.`,
+  }
 }
 
 /** What keeps the linked `machine` from following the space `id` as the hub has it: why it opens no sessions, and a pause

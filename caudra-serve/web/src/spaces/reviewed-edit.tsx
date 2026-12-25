@@ -13,7 +13,7 @@ import { editFailure } from "#web/spaces/saved"
 import { Refused } from "@/lib/api"
 import { GONE, refusedField, STALE, type SpaceEdit, type Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { affectedText, andMore, CANCEL, LINKED_SESSIONS, MACHINES_STOP, SPACE_CHANGED, TRY_AGAIN, WHO_THIS_AFFECTS } from "@/spaces/text"
+import { affectedText, andMore, CANCEL, LINKED_SESSIONS, MACHINES_STOP, removesEntry, SPACE_CHANGED, TRY_AGAIN, WHO_THIS_AFFECTS } from "@/spaces/text"
 import { remoteMachines, useApp } from "@/store"
 
 export const PREVIEW_DELAY_MS = 300
@@ -136,14 +136,17 @@ interface ChangesProps {
   quiet?: string
   /** For an edit that no session can lose anything by, such as a new name. */
   harmless?: boolean
+  /** What the edit allows, so that an entry of just this name goes without a word. */
+  item?: string
 }
 
 /** What a reviewed edit does to the open sessions, and what else to know before it is saved. */
-export function ReviewedChanges({ review: { written, busy }, quiet, harmless = false }: ChangesProps) {
+export function ReviewedChanges({ review: { written, busy }, quiet, harmless = false, item }: ChangesProps) {
   const id = useId()
   const view = useApp((state) => state.spaces)
   const linked = useApp((state) => remoteMachines(state).length > 0) && !harmless
-  const { affected = [], warnings = [], machines = [] } = written ?? {}
+  const { affected = [], removed = [], warnings = [], machines = [] } = written ?? {}
+  const others = removed.filter((entry) => entry !== item)
   const told = written !== null && (affected.length > 0 || quiet !== undefined || linked)
   return (
     <div role="status" className={cn("flex flex-col gap-3 text-xs transition-opacity motion-reduce:transition-none", busy && "opacity-60")} data-testid="space-review">
@@ -162,6 +165,7 @@ export function ReviewedChanges({ review: { written, busy }, quiet, harmless = f
           {linked && <p className="text-muted-foreground">{LINKED_SESSIONS}</p>}
         </section>
       )}
+      {others.length > 0 && <Notice tone="warning" data-testid="space-review-removed">{others.map((entry) => <p key={entry}>{removesEntry(entry)}</p>)}</Notice>}
       {warnings.length > 0 && <Notice tone="warning" data-testid="space-review-warnings">{warnings.map((warning) => <p key={warning}>{warning}</p>)}</Notice>}
       {machines.length > 0 && (
         <Notice tone="warning" data-testid="space-review-machines">
@@ -185,13 +189,15 @@ interface ReviewedDialogProps extends ChangesProps {
   /** For an editor with much in it. A phone shows it at full height, so it stays still while its content grows and
    * shrinks. The editor gives way to the review until three rows of it are left, then the review does. */
   fill?: boolean
+  /** What stays in sight below the editor while that scrolls. */
+  below?: ReactNode
   close: () => void
   testId: string
   children?: ReactNode
 }
 
 /** The one dialog every change of the spaces goes through: what to change, who that affects, and the button that saves. */
-export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, harmless, fields = [], fill = false, close, testId, children }: ReviewedDialogProps) {
+export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, harmless, item, fields = [], fill = false, below, close, testId, children }: ReviewedDialogProps) {
   const returnFocus = useFocusReturn(true)
   const { failure } = review
   return (
@@ -204,6 +210,7 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
         <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); void review.save() }}>
           {children && <DialogBody className={cn("flex flex-col gap-4 *:shrink-0", fill && "min-h-33 shrink-999")}>{children}</DialogBody>}
           <div className="-mt-4 flex max-h-[40dvh] min-h-0 flex-col overflow-y-auto *:not-empty:mt-4">
+            {below}
             {review.changed && <Notice tone="warning" role="alert" data-testid="space-changed">{SPACE_CHANGED}</Notice>}
             {failure !== null && !fields.includes(failure.field ?? "") && (
               <Notice
@@ -215,7 +222,7 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
                 {failure.message}
               </Notice>
             )}
-            <ReviewedChanges review={review} quiet={quiet} harmless={harmless} />
+            <ReviewedChanges review={review} quiet={quiet} harmless={harmless} item={item} />
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" className="pointer-coarse:min-h-11" disabled={review.saving} onClick={close}><XIcon aria-hidden />{CANCEL}</Button>
