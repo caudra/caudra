@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::StorageError;
 use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
@@ -40,6 +41,7 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const THIS_NODE: &str = "";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
+const TASK_LIMITS_FIELD: &str = "subagent_streams.task_spec.limits";
 const MODE_FIELD: &str = "spaces.default_mode";
 const REVISION_FIELD: &str = "spaces.revision";
 const CREATED_FIELD: &str = "spaces.created_ms";
@@ -129,8 +131,6 @@ pub enum SpaceError {
     Storage(#[from] SessionError),
     #[error(transparent)]
     Limits(#[from] LimitsError),
-    #[error("could not encode the space: {0}")]
-    Encode(#[from] serde_json::Error),
     #[error("no space {0}")]
     NotFound(SpaceId),
     #[error("no space is named {0:?}")]
@@ -629,7 +629,7 @@ impl Spaces<'_> {
                 revision: 0,
             };
             tree(connection)?.check(&space)?;
-            put(connection, None, space, actor)
+            Ok(put(connection, None, space, actor)?)
         })
     }
 
@@ -665,7 +665,7 @@ impl Spaces<'_> {
                 return Err(SpaceError::Fixed("General"));
             }
             tree.check(&after)?;
-            put(connection, Some(before), after, actor)
+            Ok(put(connection, Some(before), after, actor)?)
         })
     }
 
@@ -929,18 +929,14 @@ fn put(
     before: Option<Space>,
     mut after: Space,
     actor: &str,
-) -> Result<Space, SpaceError> {
+) -> Result<Space, SessionError> {
     after.revision = revision(connection)? + 1;
-    let mode = after
-        .default_mode
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let mode = after.default_mode.as_ref().map(encode).transpose()?;
     connection.prepare_cached(UPSERT_SPACE)?.execute(params![
         after.id.to_string(),
         after.parent.map(|parent| parent.to_string()),
         after.name,
-        serde_json::to_string(&after.limits)?,
+        encode(&after.limits)?,
         mode,
         after.paused,
         to_i64(after.created_ms, CREATED_FIELD)?,
@@ -963,7 +959,7 @@ fn record(
     space: SpaceId,
     actor: &str,
     change: &Change,
-) -> Result<(), SpaceError> {
+) -> Result<(), SessionError> {
     connection
         .prepare_cached(
             "INSERT INTO space_revisions (space, at_ms, actor, change) VALUES (?1, ?2, ?3, ?4)",
@@ -972,9 +968,46 @@ fn record(
             space.to_string(),
             to_i64(now_millis(), CREATED_FIELD)?,
             actor,
-            serde_json::to_string(change)?,
+            encode(change)?,
         ])?;
     Ok(())
+}
+
+/// Applies `change` to the limits of every space and of every subagent, and
+/// returns how many of them it changed.
+pub(crate) fn rewrite_limits(
+    connection: &Connection,
+    actor: &str,
+    change: impl Fn(&mut Limits) -> bool,
+) -> Result<usize, SessionError> {
+    let mut changed = 0;
+    for space in tree(connection)?.spaces.into_values() {
+        let mut after = space.clone();
+        if change(&mut after.limits) {
+            put(connection, Some(space), after, actor)?;
+            changed += 1;
+        }
+    }
+    let tasks: Vec<(Vec<u8>, String, String)> = connection
+        .prepare(
+            "SELECT session_id, subagent_id, json_extract(task_spec, '$.limits')
+             FROM subagent_streams WHERE json_extract(task_spec, '$.limits') IS NOT NULL",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut update = connection.prepare(
+        "UPDATE subagent_streams SET task_spec = json_set(task_spec, '$.limits', json(?3))
+         WHERE session_id = ?1 AND subagent_id = ?2",
+    )?;
+    for (session, subagent, limits) in tasks {
+        let mut limits =
+            serde_json::from_str(&limits).map_err(|error| corrupt(TASK_LIMITS_FIELD, error))?;
+        if change(&mut limits) {
+            update.execute(params![session, subagent, encode(&limits)?])?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// Checks that things may live in `space`.
@@ -1040,7 +1073,8 @@ fn change_item(
             before,
             after,
         },
-    )
+    )?;
+    Ok(())
 }
 
 /// Gives `item` its home in `space`, in the transaction that makes or moves
@@ -1163,6 +1197,10 @@ fn json<T: DeserializeOwned>(
     serde_json::from_str(&row.get::<_, String>(index)?).map_err(|error| corrupt(field, error))
 }
 
+fn encode(value: &impl Serialize) -> Result<String, SessionError> {
+    Ok(serde_json::to_string(value).map_err(StorageError::from)?)
+}
+
 fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
     SessionError::CorruptDatabaseValue {
         field,
@@ -1283,6 +1321,61 @@ mod tests {
                 .access(inner, ItemKind::Computer, COMPUTER),
             None
         );
+    }
+
+    #[test]
+    fn a_change_of_limits_reaches_spaces_and_subagents() {
+        let (_directory, mut database) = database();
+        let limits = |effort: &str| Limits {
+            effort: Some(effort.into()),
+            ..Limits::default()
+        };
+        let session = Session::<Value, Value, Value>::new("test/model", "/project");
+        database.save(&session, None).unwrap();
+        database
+            .connection()
+            .execute(
+                "INSERT INTO subagent_streams (session_id, subagent_id, task_spec)
+                 VALUES (?1, 'scout', json_object('name', 'scout', 'limits', json(?2)))",
+                params![
+                    session.id.as_bytes().as_slice(),
+                    encode(&limits("high")).unwrap()
+                ],
+            )
+            .unwrap();
+        let caudra = space(&database, "Caudra", ALL_SPACES);
+        database
+            .spaces()
+            .update(caudra, None, ACTOR, |space| space.limits = limits("high"))
+            .unwrap();
+        let revision = database.spaces().revision().unwrap();
+
+        let lower = |given: &mut Limits| {
+            let lowered = given.effort.as_deref() == Some("high");
+            if lowered {
+                *given = limits("low");
+            }
+            lowered
+        };
+        assert_eq!(
+            rewrite_limits(database.connection(), ACTOR, lower).unwrap(),
+            2
+        );
+        assert_eq!(
+            rewrite_limits(database.connection(), ACTOR, lower).unwrap(),
+            0
+        );
+
+        let tree = database.spaces().tree().unwrap();
+        assert_eq!(tree.get(caudra).unwrap().limits, limits("low"));
+        assert_eq!(tree.revision(), revision + 1);
+        let task: String = database
+            .connection()
+            .query_row("SELECT task_spec FROM subagent_streams", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(task, r#"{"name":"scout","limits":{"effort":"low"}}"#);
     }
 
     #[test]
