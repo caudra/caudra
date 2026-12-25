@@ -565,7 +565,10 @@ mod tests {
         query: &str,
         rows: usize,
     ) -> Result<(), Box<dyn Error>> {
-        let server = TestServer::start();
+        let server = TestServer::start_with_access(Access {
+            idle: true,
+            ..Access::default()
+        });
         let machine = Machine {
             host: NodeId::generate(),
             computer: ComputerId::generate(),
