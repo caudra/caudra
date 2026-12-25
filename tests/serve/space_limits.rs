@@ -21,6 +21,9 @@ const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
 const WALLED: &str = "is not open to the agents of this space";
 const PAUSED: &str = "is paused";
 const SPENT: &str = "has spent its budget of 5 tokens a day";
+const TASK: &str = "Survey";
+const TASK_BLOCKED: &str = "The task \\\"Survey\\\" blocks the tool file_glob";
+const TASK_SPENT: &str = "The task \\\"Survey\\\" has spent its budget";
 const ASIDE: u64 = 20;
 const TITLED: &str = "the session gets a title";
 
@@ -123,6 +126,38 @@ fn limits_hold_in_a_resumed_session_and_in_a_headless_run() {
     let mut headless = hub.home.caudra(&["--print", "--prompt", PROMPT]);
     run(headless.current_dir(&folder));
     blocked();
+}
+
+/// A task answers to the limits of the call that started it, and the session goes on without them.
+#[test]
+fn a_task_ends_with_a_budget_of_its_own() {
+    let hub = Hub::start();
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    hub.model.play([
+        Step::call(
+            "task",
+            json!({"description": TASK, "prompt": PROMPT, "limits": {
+                "tools": {"except": ["file_glob"]},
+                "budget": {"tokens": REQUEST_TOKENS + 1, "per": "day"},
+            }}),
+        ),
+        list(),
+        list(),
+        list(),
+    ]);
+    acp.prompt(&session, PROMPT);
+
+    let requests = hub.model.requests();
+    let [_, _, subagent, _, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagent.contains(TASK_BLOCKED), "{subagent}");
+    let answers = hub.model.answers();
+    let [ended, listed] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert!(ended.contains(TASK_SPENT), "{ended}");
+    assert!(!listed.contains("blocks"), "{listed}");
 }
 
 /// A title, a compaction, a side question and a subagent are paid like the turn itself, once each.

@@ -771,6 +771,7 @@ fn project_ancestors(project: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::slice::from_ref;
 
     use caudra_storage::spaces::limits::{ItemSet, Limits};
 
@@ -1062,7 +1063,7 @@ mod tests {
             ..SkillServe::unrestricted()
         };
 
-        let error = load_from(name, &[root.clone()], &builtins, &serve).unwrap_err();
+        let error = load_from(name, from_ref(&root), &builtins, &serve).unwrap_err();
 
         assert_eq!(error.failure, failure);
         assert!(error.message.contains(message), "{}", error.message);

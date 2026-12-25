@@ -2822,6 +2822,7 @@ mod tests {
     const PLAN_CONTENT: &str = "# Plan";
     const ENVIRONMENT_MISSING: &str = "a task must be told its environment";
     const HOSTED_TOOL: &str = "execution_environment";
+    const LISTED_TOOL: &str = "listed_mock";
     const MAIN_ONLY_TOOL: &str = "main_only_mock";
     const PUBLISHER_MISSING: &str = "subagent must inherit a task-scoped context publisher";
     const LIVE_HISTORY_MISSING: &str = "an open subagent must list its live history";
@@ -3012,13 +3013,13 @@ mod tests {
             let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
             ctx.registry
                 .register_audited(
-                    Arc::new(NamedMock::new(HOSTED_TOOL, ToolAudience::all())),
+                    Arc::new(NamedMock::new(LISTED_TOOL, ToolAudience::all())),
                     NamedMock::source(),
                     ToolEffect::ReadOnly,
                 )
                 .unwrap();
             let limits = json!({
-                "tools": {"except": [HOSTED_TOOL]},
+                "tools": {"except": [LISTED_TOOL]},
                 "models": {"chat": {"except": [PLAN_MODEL_SPEC]}},
             });
             let mut options = task_options(None);
@@ -3032,17 +3033,17 @@ mod tests {
             }
 
             let params = &child.params;
-            assert!(!params.tool_filter.matches(HOSTED_TOOL));
+            assert!(!params.tool_filter.matches(LISTED_TOOL));
             assert!(!params.model_policy.allows(PLAN_MODEL_SPEC));
-            let refusal = params.space.check(LimitPart::Tool, HOSTED_TOOL);
+            let refusal = params.space.check(LimitPart::Tool, LISTED_TOOL);
             assert!(refusal.is_err());
             assert_eq!(
-                params.permissions.check_space(LimitPart::Tool, HOSTED_TOOL),
+                params.permissions.check_space(LimitPart::Tool, LISTED_TOOL),
                 refusal
             );
             assert!(ctx.model_policy.allows(PLAN_MODEL_SPEC));
             ctx.permissions
-                .check_space(LimitPart::Tool, HOSTED_TOOL)
+                .check_space(LimitPart::Tool, LISTED_TOOL)
                 .unwrap();
             child.close();
         });
