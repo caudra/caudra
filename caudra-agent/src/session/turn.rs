@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use caudra_config::spaces::SpaceContext;
+use caudra_config::limits::LimitPart;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{
@@ -319,6 +320,9 @@ pub struct TurnAssembler {
     /// The profile the fixed system prompt was built from, which only a
     /// rebuild moves on.
     bound_profile: Option<Arc<SystemPromptProfile>>,
+    /// The space as it was when the tools were fixed, which only a rebuild
+    /// moves on.
+    bound_space: Option<Arc<SpaceView>>,
     context_system: String,
     context_options: RequestOptions,
     mcp: Option<McpSession>,
@@ -347,6 +351,7 @@ impl TurnAssembler {
         session.settings.adopt_profile(session.profile.as_ref());
         Self {
             bound_profile: session.profile.clone(),
+            bound_space: None,
             base: session.base,
             instructions: InstructionBaseline::default(),
             memory: MemoryBaseline::default(),
@@ -724,7 +729,9 @@ impl TurnAssembler {
             cwd: self.cwd(),
         };
         let epoch = history.epoch();
+        let space = self.base.space.shown();
         let rebuild = self.instructions.unlearns(&current)
+            || self.regains_a_tool(&space)
             || self.surface.stale(
                 &key,
                 epoch,
@@ -771,6 +778,7 @@ impl TurnAssembler {
         );
         if rebuild {
             self.bound_profile.clone_from(&self.profile);
+            self.bound_space = Some(space);
         }
         let settled = self.surface.settle(
             Surface::new(live, std::mem::take(&mut self.tools)),
@@ -801,6 +809,17 @@ impl TurnAssembler {
             configuration,
             tool_filter,
             slots,
+        })
+    }
+
+    /// Whether `space` allows a tool that it blocked when the tools were fixed,
+    /// so the model cannot call it before they are built again.
+    fn regains_a_tool(&self, space: &SpaceView) -> bool {
+        self.bound_space.as_ref().is_some_and(|bound| {
+            self.base.registry.names().iter().any(|tool| {
+                space.limits().allows(LimitPart::Tool, tool)
+                    && !bound.limits().allows(LimitPart::Tool, tool)
+            })
         })
     }
 
@@ -1127,6 +1146,7 @@ impl ContextRefresh for TurnAssembler {
                     )
                 });
             let policy = self.profile_tool_policy();
+            let space = self.base.space.shown();
             let bindings = self
                 .base
                 .prompt_profiles
@@ -1137,7 +1157,7 @@ impl ContextRefresh for TurnAssembler {
                     &self.base.model_policy,
                     self.base.timeouts,
                 )
-                .within(self.base.space.shown().limits());
+                .within(space.limits());
             let definitions = self.tool_surface(&policy).definitions(
                 active.model,
                 &vars,
@@ -1212,6 +1232,7 @@ impl ContextRefresh for TurnAssembler {
                 .take()
                 .map(|mcp| mcp.with_profile_policy(Arc::new(policy), ToolFilter::All));
             self.bound_profile.clone_from(&self.profile);
+            self.bound_space = Some(space);
             self.context_system.clone_from(&system);
             self.context_options = active.options.clone();
             if let Some(hook) = &self.prefix_hook {
@@ -1420,12 +1441,14 @@ pub(crate) mod tests {
         restored_notice, tool_names,
     };
     use crate::editable_queue::input;
+    use crate::hold::tests::limit;
     use crate::memory::store::{MemoryStore, collection_dir};
     use crate::spaces::tests::Fixture;
     use crate::template::{self, Vars};
-    use crate::tools::test_support::stub_ctx_in;
+    use crate::tools::test_support::{NamedMock, stub_ctx_in};
     use crate::tools::{
         FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_WRITE_TOOL_NAME, MEMORY_TOOL_NAME,
+        SHELL_TOOL_NAME, ToolAudience, ToolRegistry,
     };
     use crate::{AgentMode, History, Message};
 
@@ -1559,6 +1582,40 @@ pub(crate) mod tests {
 
         assert!(quotes(SECOND_RULE));
         assert!(!quotes(FIRST_RULE));
+    }
+
+    #[test]
+    fn a_tool_its_space_allows_again_is_declared_from_the_next_turn_on() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let without_shell = json!({"tools": {"except": [SHELL_TOOL_NAME]}});
+        limit(&fixture.state, fixture.home, without_shell.clone());
+        let mut session = assembler(&fixture, fixture.home, |base| {
+            let registry = ToolRegistry::new();
+            let shell = Arc::new(NamedMock::new(SHELL_TOOL_NAME, ToolAudience::MAIN));
+            registry.register(shell, NamedMock::source()).unwrap();
+            base.registry = Arc::new(registry);
+        });
+        let mut history = History::default();
+        smol::block_on(session.initialize(&mut history)).unwrap();
+        let mut declared_and_callable = || {
+            let turn = async {
+                let route = session.route(&AgentMode::Build, false).await?;
+                session.prepare(&history, &mut [input(PROMPT)], route).await
+            };
+            let callable = smol::block_on(turn).unwrap().tool_filter;
+            let shell = SHELL_TOOL_NAME.to_owned();
+            (
+                session.tool_names().contains(&shell),
+                callable.matches(&shell),
+            )
+        };
+        assert_eq!(declared_and_callable(), (false, false));
+
+        limit(&fixture.state, fixture.home, json!({}));
+        assert_eq!(declared_and_callable(), (true, true));
+
+        limit(&fixture.state, fixture.home, without_shell);
+        assert_eq!(declared_and_callable(), (true, false));
     }
 
     fn reply(transport: ReasoningTransport, thought: bool) -> Message {
