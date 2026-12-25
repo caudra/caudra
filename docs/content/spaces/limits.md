@@ -22,7 +22,7 @@ flowchart TD
 
 Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). When a message says that a space blocks something, [`caudra space allow`](/docs/cli/spaces/#allow-what-a-space-blocks) lifts that limit.
 
-An agent that runs `caudra space` in its shell is refused. Once you have a second space, `caudra acp`, `browser`, `computer`, `memory`, `permissions`, `project` and `storage` are refused there too, because they reach what every space has.
+An agent that runs `caudra space` in its shell is refused. Once you have a second space, `caudra acp`, `browser`, `computer`, `decisions`, `memory`, `permissions`, `project`, `serve sessions`, `skills` and `storage` are refused there too, because they reach what every space has.
 
 ## Write limits in a file
 
