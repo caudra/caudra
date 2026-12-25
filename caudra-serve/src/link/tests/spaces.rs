@@ -1,7 +1,7 @@
 //! The spaces of a hub on the machines it manages, which machines get a
 //! session while the hub uses spaces, what becomes of them on a machine that
 //! it no longer manages, and what a machine tells its hub of the spaces of its
-//! sessions.
+//! sessions and projects.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -44,9 +44,10 @@ use super::relay::{Paired, Process, ended, hub_hosting};
 use super::{
     CWD, ID_FIELD, INITIALIZE, Linked, MODEL, NEVER_FETCHED, NODE_FIELD, NODES_EVENT, ONLINE_FIELD,
     POLL, PROBED_PATH, PROTOCOL_VERSION, Probe, Rig, SAVED_FIELD, Showing, StatusStream,
-    StoredMessage, TestNode, WAIT, eventually, link_hub, now_ms,
+    StoredMessage, TREE_FIELD, TestNode, WAIT, eventually, link_hub, now_ms,
 };
 use crate::acp_socket::SOCKET_LIMITS;
+use crate::events::PROJECTS_EVENT;
 use crate::incognito::INCOGNITO_TICKET_PATH;
 use crate::link::dial::LinkStore;
 use crate::link::linked::NODE_REFUSED;
@@ -1005,4 +1006,26 @@ fn a_machines_lists_are_fetched_again_as_its_spaces_change() {
     fetched(2);
     database.spaces().delete(space, GENERAL, ACTOR).unwrap();
     fetched(3);
+}
+
+#[test]
+fn a_machines_projects_name_only_spaces_the_hub_has() {
+    let rig = Rig::start();
+    let hub = database(rig.hub.state_dir.persistent_path());
+    let made = || space(&hub, NAME, ALL_SPACES, Limits::default());
+    let deleted = made();
+    hub.spaces().delete(deleted, GENERAL, ACTOR).unwrap();
+    let (known, unknown) = (made(), SpaceId::generate());
+    let projects = json!([
+        { SPACES_FIELD: [known, deleted, GENERAL, unknown] },
+        { SPACES_FIELD: [unknown] },
+    ]);
+    let linked = Linked::around(rig, TestNode::probing(Probe::listing(projects)));
+
+    let mut stream = StatusStream::open(&linked.rig);
+    let told = stream.lists(&linked.rig, &linked.id, &[PROJECTS_EVENT]);
+    let tree = &told[PROJECTS_EVENT][TREE_FIELD];
+
+    assert_eq!(tree[0][SPACES_FIELD], json!([known, GENERAL]));
+    assert_eq!(tree[1].get(SPACES_FIELD), None);
 }

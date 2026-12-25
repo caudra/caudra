@@ -2285,6 +2285,18 @@ const LISTING_FINGERPRINT_QUERY: &str = "SELECT id, title, cwd, model, pin_order
      FROM sessions ORDER BY updated_at DESC, id DESC";
 const LOCAL_SESSION_LOCATIONS_QUERY: &str = "SELECT id, title, cwd, updated_at, write_version FROM sessions \
      WHERE ?1 IS NULL OR cwd = ?1 ORDER BY updated_at DESC, id DESC";
+/// Looks the space up once the page is cut: `sessions_listing` does not hold it,
+/// so the inner query would read every session's row for it.
+const LOCAL_SESSION_PAGE_QUERY: &str = "SELECT page.*, \
+     (SELECT space_id FROM sessions WHERE id = page.id) FROM \
+     (SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
+      WHERE (?1 IS NULL OR cwd = ?1) \
+      AND (archived_at IS NOT NULL) = ?2 \
+      AND (?4 IS NULL OR (pin_order IS NULL) > (?3 IS NULL) \
+       OR ((pin_order IS NULL) = (?3 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?3, 0) \
+        OR (coalesce(pin_order, 0) = coalesce(?3, 0) \
+         AND (updated_at < ?4 OR (updated_at = ?4 AND id < ?5)))))) \
+      ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?6) AS page";
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
 /// and what each user turn spent and how long it took, keyed by the id of
@@ -5274,7 +5286,7 @@ impl SessionDatabase {
                 reason: "write version overflow".into(),
             }
         })?;
-        insert_root(&transaction, session, &serialized)?;
+        insert_root(&transaction, &self.state_dir, session, &serialized)?;
         transaction.execute(
             "UPDATE sessions SET write_version = ?2, permission_generation = ?3 WHERE id = ?1",
             params![
@@ -5678,16 +5690,7 @@ impl SessionDatabase {
         let after_updated = after
             .map(|key| to_i64(key.updated_at, "sessions.updated_at"))
             .transpose()?;
-        let mut statement = self.connection.prepare(
-            "SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
-             WHERE (?1 IS NULL OR cwd = ?1) \
-             AND (archived_at IS NOT NULL) = ?2 \
-             AND (?4 IS NULL OR (pin_order IS NULL) > (?3 IS NULL) \
-              OR ((pin_order IS NULL) = (?3 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?3, 0) \
-               OR (coalesce(pin_order, 0) = coalesce(?3, 0) \
-                AND (updated_at < ?4 OR (updated_at = ?4 AND id < ?5)))))) \
-             ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?6",
-        )?;
+        let mut statement = self.connection.prepare(LOCAL_SESSION_PAGE_QUERY)?;
         let mut rows = statement.query(params![
             cwd,
             archived,
@@ -5698,9 +5701,8 @@ impl SessionDatabase {
         ])?;
         let mut listings = Vec::new();
         while let Some(row) = rows.next()? {
-            let id = id_from_row(row, 0)?;
             listings.push(SessionListing {
-                id,
+                id: id_from_row(row, 0)?,
                 title: row.get(1)?,
                 cwd: row.get(2)?,
                 model: row.get(3)?,
@@ -5712,7 +5714,10 @@ impl SessionDatabase {
                         .map(|at| from_i64(at, "sessions.archived_at"))
                         .transpose()?,
                 },
-                space: session_space(&self.connection, id)?,
+                space: row
+                    .get::<_, Option<String>>(7)?
+                    .map(|space| spaces::parse_space(&space))
+                    .transpose()?,
             });
         }
         Ok(listings)
@@ -6419,7 +6424,13 @@ impl SessionDatabase {
                     })?;
                 // The bounded recovery export is already durable under a
                 // pending name. Final publication waits for commit.
-                update_root(&transaction, session, &serialized, expected)?;
+                update_root(
+                    &transaction,
+                    &self.state_dir,
+                    session,
+                    &serialized,
+                    expected,
+                )?;
                 expected + 1
             }
             None => {
@@ -6429,7 +6440,7 @@ impl SessionDatabase {
                 if is_tombstoned(&transaction, session.id)? {
                     return Err(StorageError::NotFound(session.id.to_string()).into());
                 }
-                match insert_root(&transaction, session, &serialized) {
+                match insert_root(&transaction, &self.state_dir, session, &serialized) {
                     Ok(()) => {}
                     Err(SessionError::Sqlite(error))
                         if error.sqlite_error_code()
@@ -6575,6 +6586,7 @@ impl SessionDatabase {
             })?;
         update_root_values(
             &transaction,
+            &self.state_dir,
             session,
             &root,
             logical_bytes,
@@ -9653,8 +9665,23 @@ fn validate_len(kind: &'static str, actual: usize, maximum: usize) -> Result<(),
     Ok(())
 }
 
+/// The space to store `session` in: the one that took over, when its own was
+/// deleted meanwhile. An ephemeral database has no spaces to look that up in.
+fn stored_space<M, U, T>(
+    transaction: &Transaction<'_>,
+    state_dir: &StateDir,
+    session: &Session<M, U, T>,
+) -> Result<Option<String>, SessionError> {
+    let space = match session.space {
+        Some(space) if !state_dir.is_ephemeral() => spaces::resolve(transaction, space)?,
+        space => space,
+    };
+    Ok(space.map(|space| space.to_string()))
+}
+
 fn insert_root<M, U, T>(
     transaction: &Transaction<'_>,
+    state_dir: &StateDir,
     session: &Session<M, U, T>,
     serialized: &SerializedSession,
 ) -> Result<(), SessionError> {
@@ -9679,7 +9706,7 @@ fn insert_root<M, U, T>(
             serialized.root.token_usage,
             serialized.root.metadata,
             serialized.root.workspace_binding,
-            session.space.map(|space| space.to_string()),
+            stored_space(transaction, state_dir, session)?,
         ],
     )?;
     Ok(())
@@ -9687,12 +9714,14 @@ fn insert_root<M, U, T>(
 
 fn update_root<M, U, T>(
     transaction: &Transaction<'_>,
+    state_dir: &StateDir,
     session: &Session<M, U, T>,
     serialized: &SerializedSession,
     expected: i64,
 ) -> Result<(), SessionError> {
     update_root_values(
         transaction,
+        state_dir,
         session,
         &serialized.root,
         serialized.logical_bytes,
@@ -9725,25 +9754,30 @@ fn ensure_write_version(
 
 fn update_root_values<M, U, T>(
     transaction: &Transaction<'_>,
+    state_dir: &StateDir,
     session: &Session<M, U, T>,
     root: &SerializedRoot,
     logical_bytes: usize,
     expected: i64,
 ) -> Result<(), SessionError> {
-    let stored_binding: Option<String> = transaction
+    let stored: Option<(String, bool)> = transaction
         .query_row(
-            "SELECT workspace_binding FROM sessions WHERE id = ?1",
+            "SELECT workspace_binding, space_id IS NULL FROM sessions WHERE id = ?1",
             params![session.id.as_bytes().as_slice()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(stored) = stored_binding.as_deref() {
+    let mut space = None;
+    if let Some((stored, undecided)) = stored {
         let stored: StoredWorkspaceBinding =
-            deserialize_json(stored, "sessions.workspace_binding")?;
+            deserialize_json(&stored, "sessions.workspace_binding")?;
         let next: StoredWorkspaceBinding =
             deserialize_json(&root.workspace_binding, "sessions.workspace_binding")?;
         if !stored.same_workspace_identity(&next) {
             return Err(SessionError::WorkspaceIdentityImmutable);
+        }
+        if undecided {
+            space = stored_space(transaction, state_dir, session)?;
         }
     }
     let changed = transaction.execute(
@@ -9770,7 +9804,7 @@ fn update_root_values<M, U, T>(
             root.workspace_binding,
             session.id.as_bytes().as_slice(),
             expected,
-            session.space.map(|space| space.to_string()),
+            space,
         ],
     )?;
     if changed != 1 {
@@ -17241,9 +17275,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     fn insert_root_below_spaces(connection: &Connection, session: &TestSession) {
+        let state_dir = StateDir::from_path(PathBuf::new());
         let serialized = SerializedSession::new(session).unwrap();
         write_below_spaces(connection, |transaction| {
-            insert_root(transaction, session, &serialized).unwrap();
+            insert_root(transaction, &state_dir, session, &serialized).unwrap();
         });
     }
 
@@ -20565,6 +20600,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     #[test_case(LISTING_FINGERPRINT_QUERY ; "fingerprint")]
     #[test_case(LOCAL_SESSION_LOCATIONS_QUERY ; "locations")]
+    #[test_case(LOCAL_SESSION_PAGE_QUERY ; "page")]
     fn a_session_listing_reads_only_the_listing_index(query: &str) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -21437,7 +21473,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 StructuredPermissionEffect::Ask;
             let serialized = SerializedSession::new(&session).unwrap();
             write_below_spaces(&old, |transaction| {
-                update_root(transaction, &session, &serialized, 0).unwrap();
+                update_root(transaction, &dir, &session, &serialized, 0).unwrap();
             });
             before = raw_permission_snapshot_on(&old).unwrap();
             drop(reader);

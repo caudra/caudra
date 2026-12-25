@@ -22,7 +22,7 @@ use caudra_link::control::ProcessKind;
 use caudra_link::{Acting, CloseCode};
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
-use caudra_storage::spaces::{HubTree, SpaceError, THIS_NODE};
+use caudra_storage::spaces::{HubTree, SpaceError};
 use caudra_storage::{StateClass, StateDir};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -319,6 +319,8 @@ pub(crate) struct SessionsClock {
     clock: u64,
     boards: Arc<BTreeMap<String, u64>>,
     spaces: Arc<HubTree>,
+    /// The space each session was saved in as last read.
+    saved_in: HashMap<SessionId, Option<SpaceId>>,
 }
 
 impl SessionsClock {
@@ -346,21 +348,26 @@ impl SessionsClock {
     }
 
     /// The space each of `sessions` is saved in, `None` while nobody decided
-    /// it. Knows none of them while no one uses spaces. Blocks.
+    /// it. Knows none of them while no one uses spaces. A read that fails
+    /// leaves each where it was last read. Blocks.
     pub(crate) fn spaces_of(
         &mut self,
         state_dir: &StateDir,
-        sessions: impl Iterator<Item = SessionId>,
+        sessions: impl Iterator<Item = SessionId> + Clone,
     ) -> HashMap<SessionId, Option<SpaceId>> {
         if !self.spaces(state_dir).tree.is_used() {
             return HashMap::new();
         }
-        self.read_spaces_of(state_dir, sessions)
-            .unwrap_or_else(|error| {
+        match self.read_spaces_of(state_dir, sessions.clone()) {
+            Ok(saved_in) => self.saved_in = saved_in,
+            Err(error) => {
                 tracing::debug!(%error, "could not read the spaces of the open sessions");
                 self.reopen();
-                HashMap::new()
-            })
+            }
+        }
+        sessions
+            .map(|session| (session, self.saved_in.get(&session).copied().flatten()))
+            .collect()
     }
 
     fn reopen(&mut self) {
@@ -375,7 +382,7 @@ impl SessionsClock {
         sessions: impl Iterator<Item = SessionId>,
     ) -> Result<HashMap<SessionId, Option<SpaceId>>, SpaceError> {
         let Some(database) = kept(&mut self.database, state_dir)? else {
-            return Ok(sessions.map(|session| (session, None)).collect());
+            return Ok(HashMap::new());
         };
         let spaces = database.spaces();
         sessions
@@ -394,7 +401,7 @@ impl SessionsClock {
         };
         let spaces = database.spaces();
         if spaces.revision()? != self.spaces.tree.revision() {
-            self.spaces = Arc::new(spaces.tree_for(THIS_NODE)?);
+            self.spaces = Arc::new(spaces.tree_and_gone()?);
         }
         Ok(())
     }

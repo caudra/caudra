@@ -216,6 +216,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         })
         get().reached("online")
         nameNodes(event.sessions)
+        // A stream tells of the spaces only while they are used, so nothing tells that they no longer are.
+        if (get().spaces?.used) void get().refreshSpaces()
       } else if (event.kind === STATUS_EVENT) {
         nameNodes([event.status])
         const id = event.status.session

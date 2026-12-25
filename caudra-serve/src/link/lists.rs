@@ -3,6 +3,7 @@
 //! that moved once, over the node's own routes, as a page would.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,14 +14,16 @@ use axum::extract::Request;
 use caudra_browser::wire::{InstallProgress, TabSummary};
 use caudra_link::control::{Counter, ProcessKind};
 use caudra_link::identity::Locator;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{HubTree, SpaceError};
 use http::StatusCode;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time;
 
-use super::{Announced, LinkHub, Selection};
+use super::{Announced, LinkError, LinkHub, Selection, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::auth::{HubCaller, Principal};
 use crate::browser::{BrowserState, status_path};
@@ -35,6 +38,8 @@ const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 const FETCH_WITHIN: Duration = Duration::from_secs(10);
 /// The field naming the process that listed a project of a linked node.
 const INSTANCE_FIELD: &str = "instance";
+/// The field naming the spaces of a project, its home first.
+const SPACES_FIELD: &str = "spaces";
 
 /// How often each list of a node changed, as one of its processes last
 /// said.
@@ -160,6 +165,27 @@ pub(super) fn listed(sessions: &BTreeMap<SessionId, Announced>) -> Vec<(SessionI
         .iter()
         .map(|(&session, announced)| (session, announced.holder.kind.clone()))
         .collect()
+}
+
+/// Names the spaces of `project`, as its node told them, as the hub knows them
+/// now. One the hub does not know is left out.
+fn resolve_spaces(project: &mut Value, spaces: &HubTree) {
+    let Value::Object(fields) = project else {
+        return;
+    };
+    let Some(told) = fields.remove(SPACES_FIELD) else {
+        return;
+    };
+    let told: Vec<SpaceId> = serde_json::from_value(told).unwrap_or_default();
+    let mut known = Vec::new();
+    for space in told.into_iter().filter_map(|space| spaces.resolve(space)) {
+        if !known.contains(&space) {
+            known.push(space);
+        }
+    }
+    if !known.is_empty() {
+        fields.insert(SPACES_FIELD.to_owned(), json!(known));
+    }
 }
 
 impl LinkHub {
@@ -296,7 +322,8 @@ impl LinkHub {
     }
 
     /// The projects each process of node `id` lists, each naming the
-    /// process; `None` unless every process answered.
+    /// process and its spaces as the hub knows them; `None` unless every
+    /// process answered and the hub could read its spaces.
     async fn fetched_projects(&self, id: &str, instances: &[Locator]) -> Option<Vec<Value>> {
         let mut tree = Vec::new();
         for instance in instances {
@@ -310,7 +337,29 @@ impl LinkHub {
                 project
             }));
         }
+        if tree
+            .iter()
+            .any(|project| project.get(SPACES_FIELD).is_some())
+        {
+            let spaces = self
+                .own_spaces()
+                .await
+                .inspect_err(|error| tracing::warn!(node = %id, %error, "could not read the spaces a node's projects are in"))
+                .ok()?;
+            for project in &mut tree {
+                resolve_spaces(project, &spaces);
+            }
+        }
         Some(tree)
+    }
+
+    async fn own_spaces(&self) -> Result<HubTree, LinkError> {
+        let store = self.store.clone();
+        let read = blocking(move || {
+            let database = SessionDatabase::open_state(&store).map_err(SpaceError::from)?;
+            database.spaces().tree_and_gone()
+        });
+        Ok(read.await?.map_err(io::Error::other)?)
     }
 
     async fn fetched_browsers(&self, id: &str, projects: &BTreeSet<String>) -> Vec<BrowserState> {

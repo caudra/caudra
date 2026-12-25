@@ -833,6 +833,15 @@ impl Spaces<'_> {
         Ok(tree(&transaction)?)
     }
 
+    /// The tree with what became of each deleted space. Unlike
+    /// [`Self::tree_for`], it has no rows for what belongs to General.
+    pub fn tree_and_gone(&self) -> Result<HubTree, SpaceError> {
+        let transaction = Scope::open(self.connection, TransactionBehavior::Deferred)?;
+        let tree = tree(&transaction)?;
+        let gone = gone(&transaction, &tree)?;
+        Ok(HubTree { tree, gone })
+    }
+
     /// The alias an owner means by `name`: that of the space it names, else
     /// General's, else that of the only space with an agent of this name.
     /// With `persistent`, the names of plain sessions do not count.
@@ -1447,7 +1456,7 @@ impl Spaces<'_> {
     /// longer shared arrives too.
     pub fn tree_for(&self, node: &str) -> Result<HubTree, SpaceError> {
         let connection = Scope::open(self.connection, TransactionBehavior::Deferred)?;
-        let mut tree = tree(&connection)?;
+        let HubTree { mut tree, gone } = self.tree_and_gone()?;
         let mut statement = connection.prepare_cached(SELECT_NAMED)?;
         let mut named = statement.query(params![node])?;
         let mut items = BTreeMap::new();
@@ -1459,7 +1468,6 @@ impl Spaces<'_> {
             items.insert((kind, item), holders);
         }
         tree.items = items;
-        let gone = gone(&connection, &tree)?;
         Ok(HubTree { tree, gone })
     }
 
@@ -1467,11 +1475,7 @@ impl Spaces<'_> {
     /// when it was deleted.
     pub fn resolve(&self, space: SpaceId) -> Result<Option<SpaceId>, SpaceError> {
         let connection = Scope::open(self.connection, TransactionBehavior::Deferred)?;
-        let tree = tree(&connection)?;
-        if tree.get(space).is_some() {
-            return Ok(Some(space));
-        }
-        Ok(gone(&connection, &tree)?.remove(&space))
+        Ok(resolve(&connection, space)?)
     }
 
     /// This machine's own tree, unless `hub` may not put the one it `sent` in
@@ -2278,6 +2282,22 @@ pub(crate) fn session_space(
     space.flatten().map(|space| parse_space(&space)).transpose()
 }
 
+/// As [`Spaces::resolve`] answers it. General is never deleted, so it costs no
+/// read.
+pub(crate) fn resolve(
+    connection: &Connection,
+    space: SpaceId,
+) -> Result<Option<SpaceId>, SessionError> {
+    if space == GENERAL {
+        return Ok(Some(space));
+    }
+    let tree = tree(connection)?;
+    if tree.get(space).is_some() {
+        return Ok(Some(space));
+    }
+    Ok(gone(connection, &tree)?.remove(&space))
+}
+
 /// Each hub that began or stopped managing this machine and which of the two,
 /// the newest first.
 fn hubs(connection: &Connection) -> Result<Vec<(String, bool)>, SessionError> {
@@ -2394,7 +2414,7 @@ fn space_id(row: &Row<'_>, index: usize) -> Result<SpaceId, SessionError> {
     parse_space(&row.get::<_, String>(index)?)
 }
 
-fn parse_space(text: &str) -> Result<SpaceId, SessionError> {
+pub(crate) fn parse_space(text: &str) -> Result<SpaceId, SessionError> {
     text.parse().map_err(|error| corrupt(ID_FIELD, error))
 }
 
@@ -2981,6 +3001,35 @@ mod tests {
         assert_eq!(database.spaces().session_space(id).unwrap(), Some(moved));
         let loaded: Session<Value, Value, Value> = database.load(id).unwrap();
         assert_eq!(loaded.space(), Some(moved));
+    }
+
+    #[test_case(false ; "by_its_first_save")]
+    #[test_case(true ; "by_a_save_after_one_without_a_space")]
+    fn a_session_is_stored_in_the_space_that_took_over(saved_before: bool) {
+        let (_directory, mut database) = database();
+        let doomed = space(&database, "Caudra", ALL_SPACES);
+        let heir = space(&database, "Client", ALL_SPACES);
+        database.spaces().delete(doomed, heir, ACTOR).unwrap();
+        for (space, stored) in [(doomed, Some(heir)), (UNKNOWN, None)] {
+            let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
+            let saved = saved_before.then(|| database.save(&session, None).unwrap());
+            session.set_space(Some(space));
+            database.save(&session, saved.as_ref()).unwrap();
+            let spaces = database.spaces();
+            assert_eq!(spaces.session_space(session.id).unwrap(), stored);
+        }
+    }
+
+    #[test]
+    fn an_ephemeral_database_stores_a_space_it_does_not_have() {
+        let [volatile, persistent] = [(); 2].map(|()| tempdir().unwrap());
+        let state = StateDir::split(volatile.path().into(), persistent.path().into());
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
+        session.set_space(Some(UNKNOWN));
+        database.save(&session, None).unwrap();
+        let stored = database.spaces().session_space(session.id).unwrap();
+        assert_eq!(stored, Some(UNKNOWN));
     }
 
     #[test]

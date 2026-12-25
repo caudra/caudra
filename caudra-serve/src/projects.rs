@@ -1214,6 +1214,8 @@ pub struct Projects {
     checkouts: OnceLock<Option<Mutex<DirWatch>>>,
     /// The code host of each checkout the last listing held.
     code_hosts: Mutex<HashMap<PathBuf, ReadCodeHost>>,
+    /// The spaces of each bound folder, as last read.
+    folder_spaces: Mutex<HashMap<String, Vec<SpaceId>>>,
     /// The connection the listings keep to each state database they read.
     databases: Mutex<HashMap<PathBuf, SessionDatabase>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
@@ -1387,6 +1389,7 @@ impl Projects {
             changes,
             checkouts: OnceLock::new(),
             code_hosts: Mutex::default(),
+            folder_spaces: Mutex::default(),
             databases: Mutex::default(),
             roots: None,
             lent: Mutex::default(),
@@ -1779,20 +1782,40 @@ impl Projects {
         })
     }
 
-    /// The spaces of each project at `roots`, none while there is only
-    /// General. A failed read only costs the spaces.
+    /// The spaces of the project each of `roots` is bound to, none while there
+    /// is only General. A read that fails leaves them as last read.
     fn project_spaces<'a>(
         &self,
         roots: impl Iterator<Item = &'a PathBuf>,
     ) -> HashMap<PathBuf, Vec<SpaceId>> {
         let storage = self.storage.for_class(StateClass::Persistent);
-        self.read(&storage, |database| Ok(spaces_at(database, roots)))
+        let read = self
+            .read(&storage, |database| Ok(folder_spaces(database)))
             .map_err(ProjectRegistryError::from)
-            .flatten()
-            .unwrap_or_else(|error| {
+            .flatten();
+        let mut known = self
+            .folder_spaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match read {
+            Ok(read) => *known = read,
+            Err(error) => {
                 tracing::warn!(%error, "could not read which spaces the projects are in");
-                HashMap::new()
+            }
+        }
+        if known.is_empty() {
+            return HashMap::new();
+        }
+        let folders = known.clone();
+        drop(known);
+        roots
+            .filter_map(|root| {
+                let spaces = folders
+                    .get(&*root.to_string_lossy())
+                    .or_else(|| folders.get(&binding_location(root).0))?;
+                Some((root.clone(), spaces.clone()))
             })
+            .collect()
     }
 
     /// Watches where git records the checkouts of `repositories`, and only
@@ -3102,37 +3125,38 @@ fn locate(path: &Path) -> Option<(PathBuf, Option<RepositoryKey>)> {
     }
 }
 
-/// The spaces of the project each of `roots` is bound to, its home first. It
-/// decides nothing about a folder that is bound to none.
-fn spaces_at<'a>(
+/// The spaces of the project each folder is bound to, its home first, none
+/// while there is only General. A folder goes by its binding's root, which a
+/// bare repository shares with its worktrees, and by its id, which a folder
+/// inside a marked one shares with that one.
+fn folder_spaces(
     database: &SessionDatabase,
-    roots: impl Iterator<Item = &'a PathBuf>,
-) -> Result<HashMap<PathBuf, Vec<SpaceId>>, ProjectRegistryError> {
+) -> Result<HashMap<String, Vec<SpaceId>>, ProjectRegistryError> {
     let spaces = database.spaces();
     if !spaces.tree()?.is_divided() {
         return Ok(HashMap::new());
     }
     let registry = database.project_registry();
     let mut bound = Vec::new();
-    for root in roots {
-        let project = registry
-            .binding(&binding_location(root).0)?
-            .map(|binding| binding.decision)
-            .filter(|decision| matches!(decision.state, BindingState::Bound | BindingState::Stale))
-            .and_then(|decision| decision.project);
-        if let Some(project) = project {
-            bound.push((root.clone(), registry.canonical(project)?.to_string()));
+    for binding in registry.bindings()? {
+        let decision = binding.decision;
+        if let (BindingState::Bound | BindingState::Stale, Some(project)) =
+            (decision.state, decision.project)
+        {
+            let folder = [binding.root, binding.local_id];
+            bound.push((folder, registry.canonical(project)?.to_string()));
         }
     }
     // Read last: an older tree puts a project created since in General.
     let tree = spaces.tree()?;
     Ok(bound
         .into_iter()
-        .map(|(root, item)| {
+        .flat_map(|(folder, item)| {
             let home = tree.home(ItemKind::Project, &item);
             let shares = tree.shares(ItemKind::Project, &item);
             let shared = shares.map(|(space, _)| space);
-            (root, [home].into_iter().chain(shared).collect())
+            let spaces: Vec<_> = [home].into_iter().chain(shared).collect();
+            folder.map(|name| (name, spaces.clone()))
         })
         .collect())
 }
@@ -3495,8 +3519,8 @@ mod tests {
     use caudra_storage::project_identity::ProjectId;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{
-        OpenSession, PermissionMode, Session, SessionDatabase, SessionError, SessionLease,
-        TitleSource,
+        OpenSession, PermissionMode, SESSIONS_DB_FILE, Session, SessionDatabase, SessionError,
+        SessionLease, TitleSource,
     };
     use caudra_storage::spaces::limits::Limits as SpaceLimits;
     use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
@@ -3507,6 +3531,7 @@ mod tests {
     use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError, ProcessGroups};
     use http::header::CONTENT_TYPE;
     use http::{Method, StatusCode};
+    use rusqlite::Connection;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -3650,6 +3675,7 @@ mod tests {
     const SPACE: &str = "Caudra";
     const OTHER_SPACE: &str = "Client";
     const SPACES_ACTOR: &str = "test";
+    const HIDE_SPACES: &str = "ALTER TABLE spaces RENAME TO hidden_spaces";
     const EFFORT: &str = "low";
     const RELATIVE: &str = "some/where";
     const FOREIGN: &str = "/elsewhere";
@@ -5738,11 +5764,8 @@ mod tests {
         assert_eq!(fixture.only_project().root, main);
     }
 
-    /// A listed folder and the project it is bound to.
-    fn bound_folder(fixture: &Fixture) -> (PathBuf, ProjectId) {
-        let root = fixture.path(NOT_GIT);
-        fs::create_dir(&root).unwrap();
-        fixture.projects.add(&root).unwrap();
+    /// A new project that `folder` is bound to.
+    fn bind_new(fixture: &Fixture, folder: &Path) -> ProjectId {
         let state = fixture.saved_state();
         let project = SessionDatabase::open_state(&state)
             .unwrap()
@@ -5750,16 +5773,54 @@ mod tests {
             .create(NOT_GIT, ProjectKind::Folder, LOCAL_NODE, false)
             .unwrap()
             .id;
-        bind(&state, &root, project, DecidedBy::Operator).unwrap();
+        bind(&state, folder, project, DecidedBy::Operator).unwrap();
+        project
+    }
+
+    /// A listed folder and the project it is bound to.
+    fn bound_folder(fixture: &Fixture) -> (PathBuf, ProjectId) {
+        let root = fixture.path(NOT_GIT);
+        fs::create_dir(&root).unwrap();
+        fixture.projects.add(&root).unwrap();
+        let project = bind_new(fixture, &root);
         (root, project)
     }
 
-    #[test_case(Fixture::new ; "a_lasting_server")]
-    #[test_case(Fixture::ephemeral ; "an_ephemeral_server")]
-    fn projects_name_their_spaces_only_when_there_are_two(fixture: fn() -> Fixture) {
+    /// A listed bare repository and the project its worktree is bound to.
+    fn bound_bare(fixture: &Fixture) -> (PathBuf, ProjectId) {
+        let (bare, linked) = fixture.bare_with_worktree();
+        let project = bind_new(fixture, &linked);
+        (bare, project)
+    }
+
+    /// [`bound_bare`] with a `.git` file beside the repository naming it.
+    fn bound_bare_beside_its_git_file(fixture: &Fixture) -> (PathBuf, ProjectId) {
+        let bound = bound_bare(fixture);
+        fs::write(fixture.path(GIT_DIR), format!("gitdir: ./{BARE}\n")).unwrap();
+        bound
+    }
+
+    fn space(database: &SessionDatabase, name: &str) -> SpaceId {
+        let new = NewSpace {
+            name: name.into(),
+            parent: ALL_SPACES,
+            limits: SpaceLimits::default(),
+            default_mode: None,
+        };
+        database.spaces().create(new, SPACES_ACTOR).unwrap().id
+    }
+
+    #[test_case(Fixture::new, bound_folder ; "a_lasting_server")]
+    #[test_case(Fixture::ephemeral, bound_folder ; "an_ephemeral_server")]
+    #[test_case(Fixture::new, bound_bare ; "a_bare_repository")]
+    #[test_case(Fixture::new, bound_bare_beside_its_git_file ; "a_bare_repository_beside_its_git_file")]
+    fn projects_name_their_spaces_only_when_there_are_two(
+        fixture: fn() -> Fixture,
+        bound: fn(&Fixture) -> (PathBuf, ProjectId),
+    ) {
         let fixture = fixture();
-        let (bound, project) = bound_folder(&fixture);
-        let unbound = fixture.repository(MAIN);
+        let (bound, project) = bound(&fixture);
+        let unbound = fixture.repository(LIBRARY);
         fixture.projects.add(&unbound).unwrap();
         let database = SessionDatabase::open_state(&fixture.saved_state()).unwrap();
         let (spaces, item) = (database.spaces(), project.to_string());
@@ -5777,15 +5838,7 @@ mod tests {
             })
             .unwrap();
         named(&[]);
-        let [other, home] = [OTHER_SPACE, SPACE].map(|name| {
-            let space = NewSpace {
-                name: name.into(),
-                parent: ALL_SPACES,
-                limits: SpaceLimits::default(),
-                default_mode: None,
-            };
-            spaces.create(space, SPACES_ACTOR).unwrap().id
-        });
+        let [other, home] = [OTHER_SPACE, SPACE].map(|name| space(&database, name));
         named(&[GENERAL]);
         spaces
             .set_home(ItemKind::Project, &item, home, SPACES_ACTOR)
@@ -5795,6 +5848,22 @@ mod tests {
             .share(ItemKind::Project, &item, other, access, SPACES_ACTOR)
             .unwrap();
         named(&[home, other]);
+    }
+
+    #[test]
+    fn projects_stay_in_their_spaces_while_the_store_cannot_be_read() {
+        let fixture = Fixture::new();
+        bound_folder(&fixture);
+        let state = fixture.saved_state();
+        space(&SessionDatabase::open_state(&state).unwrap(), SPACE);
+        assert_eq!(fixture.only_project().spaces, [GENERAL]);
+
+        Connection::open(state.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute_batch(HIDE_SPACES)
+            .unwrap();
+
+        assert_eq!(fixture.only_project().spaces, [GENERAL]);
     }
 
     /// Someone who never used spaces reads a project byte for byte as it was
