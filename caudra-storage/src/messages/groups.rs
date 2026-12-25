@@ -676,15 +676,22 @@ impl MessageLog {
         }
     }
 
-    pub fn require_work(&self, space: SpaceId, name: &str) -> Result<(), MessageLogError> {
+    /// Refuses work of another space as unknown, unless `token` holds it.
+    pub fn require_work(
+        &self,
+        space: SpaceId,
+        name: &str,
+        token: Option<&str>,
+    ) -> Result<(), MessageLogError> {
         let allowed = self
             .database
             .connection()
             .prepare_cached(
                 "SELECT 1 FROM group_work w JOIN work_groups g ON w.group_id = g.id
-             WHERE w.name = ?1 AND g.internal = 0 AND substr(g.name, 1, instr(g.name, '/')) = ?2",
+                 WHERE w.name = ?1 AND (w.token = ?3
+                     OR g.internal = 0 AND substr(g.name, 1, instr(g.name, '/')) = ?2)",
             )?
-            .exists(params![name, scoped(space, "")])?;
+            .exists(params![name, scoped(space, ""), token])?;
         if !allowed {
             return Err(WorkRefusal::UnknownWork(name.into()).into());
         }
@@ -1557,6 +1564,7 @@ mod tests {
         PAUSED_BY_USER, WorkFence, WorkFilter, WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use crate::StateDir;
+    use crate::id::SpaceId;
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         HistoryChannel, MessageAudience, MessageLog, MessageLogError, MessageRef, MessageSender,
@@ -1625,6 +1633,7 @@ mod tests {
                 token: None,
                 node_label: None,
                 hold: false,
+                space: None,
             },
             text: TEXT.into(),
             reply_to: None,
@@ -2000,6 +2009,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(done.state, WorkState::Completed);
+    }
+
+    #[test]
+    fn work_of_another_space_answers_only_to_its_lease() {
+        let (_root, _state, mut log) = fixture();
+        group(&mut log, &GroupPolicy::default());
+        publish(&mut log, "a");
+        let assignment = claim(&mut log, WORKER, NOW_MS).unwrap();
+        let work = &assignment.work.name;
+        let elsewhere = SpaceId::generate();
+
+        log.require_work(elsewhere, work, Some(&assignment.token))
+            .unwrap();
+        for token in [None, Some(REASON)] {
+            assert_eq!(
+                refusal(log.require_work(elsewhere, work, token)),
+                WorkRefusal::UnknownWork(work.clone())
+            );
+        }
     }
 
     #[test]

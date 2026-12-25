@@ -338,7 +338,7 @@ pub(crate) async fn viewed(
 ) -> Result<Vec<CommissionView>, MailError> {
     let hub = mail.node.clone();
     registry(mail, move |registry| {
-        let mut aliases = Aliases::new(registry);
+        let mut aliases = Aliases::new(registry)?;
         listed
             .into_iter()
             .map(|listed| {
@@ -402,7 +402,7 @@ pub enum CommissionsError {
     NotTheHub,
     #[error("{MAIL_OFF}")]
     MailOff,
-    #[error("{}", describe(.0))]
+    #[error("{0}")]
     Refused(String),
     #[error(transparent)]
     Serve(ServeError),
@@ -413,6 +413,7 @@ impl From<ServeError> for CommissionsError {
         #[derive(Deserialize)]
         struct Said {
             reason: String,
+            detail: Option<String>,
         }
         match error {
             ServeError::Refused { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE => {
@@ -420,7 +421,7 @@ impl From<ServeError> for CommissionsError {
             }
             ServeError::Refused { pid, status, said } => {
                 match serde_json::from_str::<Said>(&said) {
-                    Ok(said) => Self::Refused(said.reason),
+                    Ok(Said { reason, detail }) => Self::Refused(describe(&reason, detail)),
                     Err(_) => Self::Serve(ServeError::Refused { pid, status, said }),
                 }
             }
@@ -429,7 +430,7 @@ impl From<ServeError> for CommissionsError {
     }
 }
 
-fn describe(reason: &str) -> String {
+fn describe(reason: &str, detail: Option<String>) -> String {
     let text = match reason {
         COMMISSION_NOT_FOUND => "The hub has no commission with that id",
         REVISION_CONFLICT => "The commission changed since it was read; show it again and retry",
@@ -441,7 +442,7 @@ fn describe(reason: &str) -> String {
         TOO_LARGE => "Guidance takes at most 4 KiB",
         INVALID_FILTER => "That is not a commission state, approval, or id",
         INVALID_REQUEST => "The hub refused the request as invalid; keep the reason short",
-        other => return format!("The hub refused: {other}"),
+        other => return detail.unwrap_or_else(|| format!("The hub refused: {other}")),
     };
     text.to_owned()
 }

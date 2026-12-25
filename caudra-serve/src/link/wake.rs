@@ -382,10 +382,14 @@ async fn call(
         if frame.get("method").is_some() || frame["id"] != id {
             continue;
         }
-        return match frame["error"]["message"].as_str() {
-            Some(message) => Err(refused(format!("{HOST_REFUSED}: {message}"))),
-            None => Ok(()),
+        let error = &frame["error"];
+        let Some(message) = error["message"].as_str() else {
+            return Ok(());
         };
+        return Err(refused(match error["data"].as_str() {
+            Some(why) => format!("{HOST_REFUSED}: {message}: {why}"),
+            None => format!("{HOST_REFUSED}: {message}"),
+        }));
     }
 }
 
@@ -420,9 +424,36 @@ fn unavailable(error: AgentError) -> WakeRequest {
 
 #[cfg(test)]
 mod tests {
+    use futures_lite::future::block_on;
+    use futures_lite::io::{AsyncWriteExt, BufReader};
+    use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{MAX_CONTROLLER_BYTES, controller};
+    use super::{
+        AGENT_OPEN, HOST_REFUSED, MAX_CONTROLLER_BYTES, OPEN_ID, PIPE_CAPACITY, call, controller,
+        refused,
+    };
+
+    const INVALID: &str = "Invalid params";
+    const NO_MODEL: &str = "The space allows no model";
+
+    #[test_case(Value::Null, INVALID; "alone")]
+    #[test_case(json!({"model": null}), INVALID; "beside_an_object")]
+    #[test_case(json!(NO_MODEL), &format!("{INVALID}: {NO_MODEL}"); "with_its_reason")]
+    fn a_refused_wake_says_what_the_host_answered(data: Value, said: &str) {
+        let (_requests, mut to_host) = piper::pipe(PIPE_CAPACITY);
+        let (from_host, mut host) = piper::pipe(PIPE_CAPACITY);
+        let error = json!({"message": INVALID, "data": data});
+        let answer = format!("{}\n", json!({"id": OPEN_ID, "error": error}));
+
+        let answered = block_on(async {
+            host.write_all(answer.as_bytes()).await.unwrap();
+            let mut from_host = BufReader::new(from_host);
+            call(&mut to_host, &mut from_host, OPEN_ID, AGENT_OPEN, json!({})).await
+        });
+
+        assert_eq!(answered, Err(refused(format!("{HOST_REFUSED}: {said}"))));
+    }
 
     #[test_case("deployer", "mail:deployer"; "short_route")]
     #[test_case(&"é".repeat(200), &format!("mail:{}", "é".repeat(125)); "cut_on_a_char_boundary")]

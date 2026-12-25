@@ -270,6 +270,21 @@ impl MailQueue {
         rows.next()?.map(pin_row).transpose()
     }
 
+    /// The agents whose live alias `session` last held.
+    pub fn held_by(&self, session: SessionId) -> Result<Vec<AgentPin>, SessionError> {
+        let mut statement = self.database.connection().prepare_cached(
+            "SELECT a.agent_id, b.alias, a.node, a.origin_hub, a.generated, a.created_ms, a.seen_ms
+             FROM agent_aliases b JOIN agents a ON a.agent_id = b.agent_id
+             WHERE a.holder_session = ?1 AND b.retired_ms IS NULL",
+        )?;
+        let mut rows = statement.query([session.to_string()])?;
+        let mut pins = Vec::new();
+        while let Some(row) = rows.next()? {
+            pins.push(pin_row(row)?);
+        }
+        Ok(pins)
+    }
+
     /// Registers `pin` as a non-persistent agent bound to its alias. A live
     /// alias keeps its first pin; a retired one refuses.
     pub fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), AgentError> {
