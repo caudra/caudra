@@ -965,17 +965,23 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
 }
 
 /// The command that lifts what `refusal` names, `None` unless the limits of a
-/// space block it. A budget or a pause is not lifted by allowing an item.
+/// space block it. A budget or a pause is not lifted by allowing an item, and
+/// control characters in one could run something else once pasted. The command
+/// names the space by its id, because another space may have the same name.
 pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let (part, item, by) = match refusal {
         Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item.clone(), by),
         Refusal::BlockedCall { call, by } => (BLOCKED, call.to_string(), by),
         _ => return None,
     };
-    let LevelOwner::Space { name, .. } = by else {
+    let LevelOwner::Space { id, .. } = by else {
         return None;
     };
-    let command = ALLOW_COMMAND.into_iter().chain([name, part, &item]);
+    if item.contains(char::is_control) {
+        return None;
+    }
+    let space = id.to_string();
+    let command = ALLOW_COMMAND.into_iter().chain([&space, part, &item]);
     Some(shell_words::join(command))
 }
 
@@ -1316,11 +1322,11 @@ mod tests {
 
     #[test]
     fn only_a_space_that_blocks_names_a_command() {
-        let blocks_the_shell = |by| {
+        let blocks = |item: &str, by: &LevelOwner| {
             Refusal::from(Blocked {
                 part: LimitPart::Tool,
-                item: SHELL_TOOL_NAME.to_owned(),
-                by,
+                item: item.to_owned(),
+                by: by.clone(),
             })
         };
         let space = LevelOwner::Space {
@@ -1328,12 +1334,13 @@ mod tests {
             name: NEW.to_owned(),
         };
         assert_eq!(
-            allow_command(&blocks_the_shell(space.clone())).as_deref(),
-            Some("caudra space allow Release tools shell")
+            allow_command(&blocks(SHELL_TOOL_NAME, &space)),
+            Some(format!("caudra space allow {GENERAL} tools shell"))
         );
         for refusal in [
-            blocks_the_shell(LevelOwner::Task(TITLE.to_owned())),
-            blocks_the_shell(LevelOwner::Agent(ALIAS.to_owned())),
+            blocks("shell\u{15}reboot\r", &space),
+            blocks(SHELL_TOOL_NAME, &LevelOwner::Task(TITLE.to_owned())),
+            blocks(SHELL_TOOL_NAME, &LevelOwner::Agent(ALIAS.to_owned())),
             Refusal::Paused { by: space },
         ] {
             assert_eq!(allow_command(&refusal), None, "{refusal}");

@@ -16488,7 +16488,6 @@ fn a_click_on_a_batch_childs_picture_opens_it() {
 }
 
 const BLOCKS_IT: &str = "blocks the tool shell";
-const TO_ALLOW_IT: &str = "To allow it there, run: caudra space allow Release tools shell";
 
 #[derive(Clone, Copy)]
 enum Place {
@@ -16564,7 +16563,8 @@ fn a_blocked_call_names_the_command_that_allows_it(place: Place) {
     };
     let card = blocked_shell(release, place);
     assert!(card.contains(BLOCKS_IT), "{card}");
-    assert!(card.contains(TO_ALLOW_IT), "{card}");
+    let to_allow_it = format!("To allow it there, run: caudra space allow {GENERAL} tools shell");
+    assert!(card.contains(&to_allow_it), "{card}");
 }
 
 /// The limits of a task end with it, so there is nothing to change.

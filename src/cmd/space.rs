@@ -16,7 +16,7 @@ use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
-    ALL_SPACES, Access, ItemKind, NewSpace, PATH_SEPARATOR, SpaceTree, Spaces,
+    ALL_SPACES, Access, ItemKind, NewSpace, PATH_SEPARATOR, SpaceError, SpaceTree, Spaces,
 };
 use color_eyre::Result;
 use color_eyre::eyre::{Context, OptionExt, bail, ensure, eyre};
@@ -245,9 +245,10 @@ fn item_key(state: &StateDir, tree: &SpaceTree, named: &SpaceItemArgs) -> Result
     if known.iter().any(|known| known.item == *item) {
         return Ok(item.clone());
     }
-    let (space, name) = match item.rsplit_once(PATH_SEPARATOR) {
+    let name = item.strip_prefix(ALIAS_SIGN).unwrap_or(item);
+    let (space, name) = match name.rsplit_once(PATH_SEPARATOR) {
         Some((space, name)) => (Some(tree.find(space)?), name),
-        None => (None, item.strip_prefix(ALIAS_SIGN).unwrap_or(item)),
+        None => (None, name),
     };
     known.retain(|known| known.name == name && space.is_none_or(|space| known.home == space));
     match known.as_slice() {
@@ -460,7 +461,10 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
                 continue;
             }
             let (parent, name) = match path.rsplit_once(PATH_SEPARATOR) {
-                Some((parent, name)) => (tree.find(parent)?, name),
+                Some((parent, name)) => match tree.at(parent) {
+                    Some(parent) => (parent, name),
+                    None => bail!(SpaceError::Unknown(parent.to_owned())),
+                },
                 None => (ALL_SPACES, path.as_str()),
             };
             let new = NewSpace {
@@ -500,6 +504,7 @@ mod tests {
 
     const OUTER: &str = "Caudra";
     const INNER: &str = "Release";
+    const INNER_PATH: &str = "Caudra/Release";
     const APP: &str = "builds";
     const COLLECTION: &str = "default";
     const SECRET: &str = "GH_TOKEN";
@@ -512,6 +517,7 @@ mod tests {
     const AGENT: &str = "deployer";
     const TOPIC: &str = "ci.failed";
     const UNKNOWN: &str = "beacons";
+    const ITEM: &str = "example.com";
     const GENERAL_NAME: &str = "General";
     const LIMITS: &str = "effort = \"high\"\n[tools]\nexcept = [\"shell\"]\n";
 
@@ -670,6 +676,7 @@ mod tests {
     #[test_case(&["share", "computer", COMPUTER_ID, INNER], "computer build-box (use)\n" ; "share_a_computer_by_id")]
     #[test_case(&["share", "agent", "@deployer", INNER], "agent deployer (use)\n" ; "share_an_agent_by_its_alias")]
     #[test_case(&["share", "agent", "General/deployer", INNER], "agent deployer (use)\n" ; "share_an_agent_by_its_path")]
+    #[test_case(&["share", "agent", "@General/deployer", INNER], "agent deployer (use)\n" ; "share_an_agent_by_its_alias_and_path")]
     fn a_change_shows_the_space_it_changed(args: &[&str], expected: &str) {
         let (_directory, state) = nested();
         let before = ran(&state, &["show", INNER]).unwrap();
@@ -804,31 +811,22 @@ mod tests {
         );
     }
 
-    /// Limits that block `item` under the name `part`, such as `models.chat`.
-    fn blocking(part: &str, item: &str) -> Limits {
-        let blocks = match part {
-            BLOCKED => {
-                let (tool, scope) = item.split_once(' ').unwrap();
-                json!([{"tool": tool, "scope": scope}])
-            }
-            _ => json!({"except": [item]}),
-        };
+    /// Limits that hold `value` under the name `part`, such as `models.chat`.
+    fn limited(part: &str, value: Value) -> Limits {
         let nested = part
             .rsplit('.')
-            .fold(blocks, |held, name| json!({name: held}));
+            .fold(value, |held, name| json!({name: held}));
         from_value(nested).unwrap()
     }
 
-    #[test_case("Client" ; "in_one_word")]
-    #[test_case("Bob's \"new\" app" ; "with_blanks_and_quotes")]
-    fn the_command_a_refusal_names_lifts_it(name: &str) {
-        const ITEM: &str = "example.com";
-        const CALL: &str = "shell git push *";
+    #[test_case("except", ITEM ; "an_item_it_leaves_out")]
+    #[test_case("only", "example.org" ; "an_item_it_does_not_list")]
+    fn the_command_a_refusal_names_lifts_it(list: &str, named: &str) {
         let (_directory, state) = nested();
-        ran(&state, &["new", name]).unwrap();
+        ran(&state, &["new", INNER]).unwrap();
         let database = SessionDatabase::open_state(&state).unwrap();
         let spaces = database.spaces();
-        let id = spaces.tree().unwrap().at(name).unwrap();
+        let id = spaces.tree().unwrap().at(INNER_PATH).unwrap();
         let refusal = |part: Option<LimitPart>| {
             let view = SpaceView::of(id, Arc::new(spaces.tree().unwrap())).unwrap();
             match part {
@@ -843,8 +841,8 @@ mod tests {
         };
         for part in LimitPart::ALL.map(Some).into_iter().chain([None]) {
             let limits = match part {
-                Some(part) => blocking(part.path(), ITEM),
-                None => blocking(BLOCKED, CALL),
+                Some(part) => limited(part.path(), json!({list: [named]})),
+                None => limited(BLOCKED, json!([{"tool": "shell", "scope": "git push *"}])),
             };
             spaces
                 .update(id, None, ACTOR, |space| space.limits = limits)
@@ -925,13 +923,15 @@ mod tests {
         assert_eq!(ran(&other, &["history"]).unwrap(), history);
     }
 
-    #[test]
-    fn a_file_that_cannot_be_imported_whole_changes_nothing() {
+    #[test_case("Gone" ; "that_does_not_exist")]
+    #[test_case(INNER ; "that_lies_in_another_space")]
+    fn a_file_that_names_a_missing_parent_changes_nothing(missing: &str) {
         let (directory, state) = nested();
         let before = ran(&state, &["export"]).unwrap();
         let file = directory.path().join("spaces.toml");
-        let broken = "version = 1\n[[space]]\npath = \"New\"\n[[space]]\npath = \"Gone/Inner\"\n";
-        fs::write(&file, broken).unwrap();
+        let paths = ["New".to_owned(), format!("{missing}/Beta")];
+        let entries = paths.map(|path| format!("[[space]]\npath = \"{path}\"\n"));
+        fs::write(&file, format!("version = 1\n{}", entries.concat())).unwrap();
         assert!(ran(&state, &["import", file.to_str().unwrap()]).is_err());
         assert_eq!(ran(&state, &["export"]).unwrap(), before);
     }
