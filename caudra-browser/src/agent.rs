@@ -42,6 +42,9 @@ pub const NO_DOWNLOAD: &str = "no finished download of this project has that gui
 pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
+/// Nothing turns off what chrome-headless-shell loads ahead of a visit, and interception never sees
+/// it.
+pub const SHELL_PASSES_LIMITS: &str = "This space limits websites, but chrome-headless-shell can load pages without Caudra checking them. Install Chrome for Testing from the Browser panel of the web UI, or set [browser] executable to Chrome or Chromium";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
 pub const AGENT_PROTOCOL_VERSION: u32 = 23;
@@ -764,6 +767,9 @@ pub async fn run<'a>(
             return Err(CaptureError::Missing(capture.clone()).into());
         }
         _ => {}
+    }
+    if caller.policy.is_some() && supervisor.executable().flavor == Flavor::HeadlessShell {
+        return Err(BrowserError::Refused(SHELL_PASSES_LIMITS.to_owned()));
     }
     let browser = supervisor.browser().await?;
     if opens_without_a_tab(&request)

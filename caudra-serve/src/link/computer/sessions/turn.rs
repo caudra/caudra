@@ -805,12 +805,11 @@ pub(super) mod hub {
                                 return Err(LinkError::Closed(CloseCode::PolicyDenied));
                             }
                             GuestFrame::Finished { end, dropped } => {
+                                let cut_short = stopped.filter(|_| end == TurnEnd::Cancelled);
                                 let ended = Ended::Finished { end, dropped, failure: failed };
-                                return Ok(stopped.unwrap_or(ended));
+                                return Ok(cut_short.unwrap_or(ended));
                             }
-                            GuestFrame::Refused { reason } => {
-                                return Ok(stopped.unwrap_or(Ended::Refused(reason)));
-                            }
+                            GuestFrame::Refused { reason } => return Ok(Ended::Refused(reason)),
                         }
                     };
                     let frame = match step {

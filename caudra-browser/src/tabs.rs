@@ -18,7 +18,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::process::Child;
 use tokio::sync::mpsc::WeakUnboundedSender;
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock, broadcast, mpsc, oneshot, watch,
+};
 use tokio::time;
 
 use crate::BrowserError;
@@ -43,10 +45,13 @@ use crate::network::{self, Loaded, Mark, NetworkLog, Seen};
 use crate::origin::sources::{MAX_SCRIPTS_CACHE, RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{
-    self, BLOCKED_BY_CLIENT, NO_SOCKETS, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict,
+    self, BLOCKED_BY_CLIENT, DOCUMENT, NO_SOCKETS, PATTERN, Paused, REQUEST_STAGE, RequestPolicy,
+    Verdict,
 };
 use crate::profile::ProfileLock;
-use crate::routes::{self, Answer, CONTINUE_REQUEST, Removal, Route, RouteSummary, Routes};
+use crate::routes::{
+    self, Answer, CONTINUE_REQUEST, FAIL_REQUEST, Removal, Route, RouteSummary, Routes,
+};
 use crate::shown;
 use crate::wire::{
     BlockedRequest, ConsoleEntry, Dialog, Download, DownloadState, FileChooser, Owner, Picker,
@@ -83,16 +88,11 @@ const NETWORK_EVENTS: &str = "Network.";
 const NETWORK_SENT: &str = "Network.requestWillBeSent";
 const REQUEST_PAUSED: &str = "Fetch.requestPaused";
 /// Sends a page's requests past its service worker, which would send them where none pauses.
+/// Chromium ignores it in a session without [`NETWORK_ENABLE`].
 const BYPASS_SERVICE_WORKER: &str = "Network.setBypassServiceWorker";
 /// The mark a tab's watcher reads once it read every event Chromium sent before a hand-back.
 const HANDED_BACK: &str = "Caudra.handedBack";
-const TAB_DOMAINS: &[&str] = &[
-    "Page.enable",
-    "Runtime.enable",
-    NETWORK_ENABLE,
-    "Log.enable",
-    "DOM.enable",
-];
+const TAB_DOMAINS: &[&str] = &["Page.enable", "Runtime.enable", "Log.enable", "DOM.enable"];
 /// Reads the icon the page declares, inside the page, so the UI shows it as a `data:` URL and
 /// never loads anything from the page's origin. Chromium requests `/favicon.ico` itself, so a
 /// guess at it here would only add a second request to the page's console and network lists.
@@ -152,7 +152,7 @@ pub struct Taken {
     pub(crate) document: String,
 }
 
-/// Who a tab [`Browser::open`] is creating belongs to, until the registry adopts it.
+/// Who a page belongs to, until the registry adopts it as a tab.
 struct Claim {
     project: String,
     owner: Owner,
@@ -198,7 +198,7 @@ pub(crate) struct Tab {
     pub target: String,
     /// The registry's own session, which keeps the tab's state.
     pub session: String,
-    /// The project whose viewers and agent see the tab; empty until [`Browser::open`] names it.
+    /// The project whose viewers and agent see the tab.
     pub project: String,
     pub context: TabContext,
     pub url: String,
@@ -690,13 +690,14 @@ struct Registry {
     /// Viewers of every kind per tab's target: a window renders while any of its tabs has one.
     watchers: HashMap<String, usize>,
     downloads: HashMap<String, Started>,
-    /// Pages [`Browser::open`] created that the registry has not adopted yet.
+    /// Who owns each page the registry has not adopted yet: [`Browser::open`] created it, or a
+    /// page with an owner opened it.
     claims: HashMap<String, Claim>,
-    /// Pages [`Browser::open`] asked for that Chromium has not named yet.
-    creating: usize,
-    /// The popups a tab with a policy opened that no policy holds yet, each with the session that
-    /// keeps it paused until then, once Chromium attached it.
-    popups: HashMap<String, Option<String>>,
+    /// The pages that may become tabs, each with the session that keeps it paused until then,
+    /// once Chromium attached it.
+    held: HashMap<String, Option<String>>,
+    /// The pages that close instead. None of their documents loads.
+    closing: HashSet<String>,
 }
 
 impl Registry {
@@ -755,16 +756,16 @@ impl Registry {
         Some(context)
     }
 
-    /// Keeps page `info` paused until it is adopted when a tab with a policy opened it, or a popup
-    /// that waits so itself.
-    fn hold_popup(&mut self, info: &Value) {
-        let held = info["openerId"].as_str().is_some_and(|opener| {
-            self.popups.contains_key(opener)
-                || self.tab(opener).is_some_and(|tab| tab.policy().is_some())
-        });
-        if held {
-            self.popups.insert(target_id(info).to_owned(), None);
+    /// Holds page `info`, which Chromium just created, until it is adopted or closed: whether it
+    /// has an owner by now. A popup gets its opener's, who may be gone before it is adopted.
+    fn hold(&mut self, info: &Value) -> bool {
+        let target = target_id(info);
+        self.held.insert(target.to_owned(), None);
+        let opener = info["openerId"].as_str();
+        if let Some(claim) = opener.and_then(|opener| self.opener_claim(opener)) {
+            self.claims.insert(target.to_owned(), claim);
         }
+        self.claims.contains_key(target)
     }
 
     /// Makes `id` project `project`'s active tab; whether it was another before.
@@ -775,63 +776,29 @@ impl Registry {
             .is_none_or(|(before, _)| before != id)
     }
 
-    /// Gives page `target`, which `open` created, to `project` and `owner` under `name`, now
-    /// when the registry holds it, else once it adopts it.
-    fn claim(&mut self, target: &str, project: &str, owner: Owner, name: String) {
-        match self.tab_mut(target) {
-            Some(tab) => {
-                tab.project = project.to_owned();
-                tab.owner = owner;
-                tab.network_held |= owner == Owner::User;
-                tab.id = name;
-            }
-            None => {
-                self.claims.insert(
-                    target.to_owned(),
-                    Claim {
-                        project: project.to_owned(),
-                        owner,
-                        name: Some(name),
-                        policy: None,
-                    },
-                );
-            }
-        }
-    }
-
-    /// Who a popup of tab `opener` belongs to: its opener's project and owner, under its
+    /// Who a popup of page `opener` belongs to: its opener's project and owner, under its
     /// opener's policy.
-    fn opener_claim(&self, opener: Option<&str>) -> Option<Claim> {
-        opener
-            .and_then(|opener| self.tab(opener))
-            .filter(|opener| !opener.project.is_empty())
-            .map(|opener| Claim {
-                project: opener.project.clone(),
-                owner: opener.owner,
-                name: None,
-                policy: opener.policy.clone(),
-            })
+    fn opener_claim(&self, opener: &str) -> Option<Claim> {
+        let (project, owner, policy) = match self.tab(opener) {
+            Some(tab) => (&tab.project, tab.owner, &tab.policy),
+            None => {
+                let claim = self.claims.get(opener)?;
+                (&claim.project, claim.owner, &claim.policy)
+            }
+        };
+        Some(Claim {
+            project: project.clone(),
+            owner,
+            name: None,
+            policy: policy.clone(),
+        })
     }
 
-    /// The targets of the tabs no project holds, to close, once no `open` is under way: none of
-    /// them is a page `open` created, nor a popup of a project's tab.
-    fn settle_orphans(&self) -> Vec<String> {
-        if self.creating > 0 {
-            return Vec::new();
-        }
-        self.tabs
-            .iter()
-            .filter(|tab| tab.project.is_empty())
-            .map(|tab| tab.target.clone())
-            .collect()
-    }
-
-    /// The tabs to open again after a restart: incognito ones kept nothing worth reopening, and
-    /// one no project holds has nowhere to go.
+    /// The tabs to open again after a restart: incognito ones kept nothing worth reopening.
     fn reopen_list(&self) -> Vec<Reopen> {
         self.tabs
             .iter()
-            .filter(|tab| tab.context == TabContext::Default && !tab.project.is_empty())
+            .filter(|tab| tab.context == TabContext::Default)
             .map(|tab| Reopen {
                 url: tab.url.clone(),
                 owner: tab.owner,
@@ -895,6 +862,9 @@ pub struct Browser {
     events: broadcast::Sender<Arc<ServerMessage>>,
     /// Bumped whenever a tab becomes ready.
     adopted: watch::Sender<u64>,
+    /// Held to read while Chromium creates a page for [`Self::create_page`], which then says whose
+    /// it is. A page still without an owner once this can be held to write is nobody's.
+    creating: AsyncRwLock<()>,
     files: Files,
     flavor: Flavor,
     process: Mutex<Option<Process>>,
@@ -906,7 +876,8 @@ pub struct Browser {
     /// registry made them.
     interception: AsyncMutex<()>,
     /// Set once every new page starts paused, from the first policy of a tab on: a popup's opener
-    /// reaches into it before a session of ours could hold it.
+    /// reaches into it before a session of ours could hold it. Chromium loads a page without an
+    /// opener all the same, such as a ctrl+clicked link's, so documents pause for the browser too.
     pausing_pages: OnceCell<()>,
     /// Bumped whenever a hold ends or a tab goes, which wakes the sessions awaiting a hand-back.
     holds: watch::Sender<u64>,
@@ -948,6 +919,7 @@ impl Browser {
             registry: Mutex::default(),
             events,
             adopted: watch::Sender::new(0),
+            creating: AsyncRwLock::default(),
             files,
             flavor,
             process: Mutex::new(Some(Process { child, _lock: lock })),
@@ -1122,7 +1094,6 @@ impl Browser {
         locked(&self.registry)
             .tabs
             .iter()
-            .filter(|tab| !tab.project.is_empty())
             .map(|tab| tab.project.clone())
             .collect()
     }
@@ -1778,7 +1749,7 @@ impl Browser {
                 if !is_page(info) {
                     return;
                 }
-                {
+                let owned = {
                     let mut registry = locked(&self.registry);
                     registry.join_context(info);
                     if registry.tab(target_id(info)).is_some()
@@ -1786,7 +1757,11 @@ impl Browser {
                     {
                         return;
                     }
-                    registry.hold_popup(info);
+                    registry.hold(info)
+                };
+                // `open` starts its pages blank, so this is none of them.
+                if !owned && !matches!(info["url"].as_str(), None | Some("" | BLANK)) {
+                    return self.turn_away(target_id(info));
                 }
                 let browser = Arc::clone(self);
                 let info = info.clone();
@@ -1794,17 +1769,29 @@ impl Browser {
                     let target = target_id(&info);
                     if let Err(error) = browser.adopt(&info).await {
                         tracing::warn!(%error, target, "could not adopt a tab");
+                        browser.turn_away(target);
                     }
-                    browser.release_popup(target);
                 });
             }
             ATTACHED if params["waitingForDebugger"] == true => {
                 let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
                 let mut registry = locked(&self.registry);
-                match registry.popups.get_mut(target_id(&params["targetInfo"])) {
+                match registry.held.get_mut(target_id(&params["targetInfo"])) {
                     Some(paused_by) => *paused_by = Some(session),
                     None => self.let_go(None, session),
                 }
+            }
+            REQUEST_PAUSED => {
+                let mut answer = json!({ "requestId": params["requestId"] });
+                let page = params["frameId"].as_str().unwrap_or_default();
+                let method = match locked(&self.registry).closing.contains(page) {
+                    true => {
+                        answer["errorReason"] = json!(BLOCKED_BY_CLIENT);
+                        FAIL_REQUEST
+                    }
+                    false => CONTINUE_REQUEST,
+                };
+                self.cdp.notify(method, answer, None);
             }
             "Target.targetInfoChanged" => {
                 let info = &params["targetInfo"];
@@ -1832,7 +1819,8 @@ impl Browser {
                 {
                     let mut registry = locked(&self.registry);
                     registry.claims.remove(id);
-                    registry.popups.remove(id);
+                    registry.held.remove(id);
+                    registry.closing.remove(id);
                 }
                 self.forget(id, false);
             }
@@ -2193,9 +2181,8 @@ impl Browser {
             .any(|info| target_id(info) == id))
     }
 
-    /// Makes page `info` a tab: of the project `open` claimed it for, else of its opener's, which
-    /// is looked up once attached, so a popup a popup still being adopted opened finds it.
-    /// Any other page is closed, at once when no `open` is under way, else once none is.
+    /// Makes page `info` a tab of its owner's project. One without an owner closes, once no `open`
+    /// under way can turn out to have created it.
     async fn adopt(self: &Arc<Self>, info: &Value) -> Result<(), BrowserError> {
         let id = target_id(info).to_owned();
         let attached = self
@@ -2213,32 +2200,22 @@ impl Browser {
         let (sender, mut events) = mpsc::unbounded_channel();
         let children = sender.downgrade();
         self.cdp.subscribe_with(&session, sender);
+        if !locked(&self.registry).claims.contains_key(&id) {
+            drop(self.creating.write().await);
+        }
         let adopted = {
             let mut registry = locked(&self.registry);
-            let context = registry
-                .context_of(info)
-                .filter(|_| registry.tab(&id).is_none());
-            let claim = registry
-                .claims
-                .remove(&id)
-                .or_else(|| registry.opener_claim(info["openerId"].as_str()));
-            let unowned = claim.is_none() && registry.creating == 0;
-            let known = context.is_some();
-            match context.filter(|_| !unowned) {
-                Some(context) => {
+            let context = registry.context_of(info);
+            match context.zip(registry.claims.remove(&id)) {
+                Some((context, claim)) => {
                     let Claim {
                         project,
                         owner,
                         name,
                         policy,
-                    } = claim.unwrap_or(Claim {
-                        project: String::new(),
-                        owner: Owner::Unclaimed,
-                        name: None,
-                        policy: None,
-                    });
+                    } = claim;
                     let name = name.unwrap_or_else(|| self.names.reserve([]));
-                    if !project.is_empty() && !registry.active.contains_key(&project) {
+                    if !registry.active.contains_key(&project) {
                         registry.activate(&project, &name);
                     }
                     let mut tab =
@@ -2247,17 +2224,15 @@ impl Browser {
                     registry.tabs.push(tab);
                     true
                 }
-                None => {
-                    if unowned && known {
-                        tracing::info!(target = id, "closed a window no project opened");
-                        self.cdp
-                            .notify("Target.closeTarget", json!({ "targetId": id }), None);
-                    }
-                    false
-                }
+                None => false,
             }
         };
         if !adopted {
+            let hidden = locked(&self.registry).context_of(info).is_none();
+            match hidden {
+                true => self.release(&id),
+                false => self.turn_away(&id),
+            }
             self.cdp.unsubscribe(&session);
             self.cdp.notify(
                 "Target.detachFromTarget",
@@ -2274,21 +2249,17 @@ impl Browser {
             }
         });
         self.sync_sockets(&id);
-        if locked(&self.registry).popups.contains_key(&id) {
-            self.sync_interception(&id).await;
-            self.cdp
-                .call(AUTO_ATTACH, child::auto_attach(true), Some(&session))
-                .await?;
-            self.release_popup(&id);
-        }
+        self.cdp
+            .notify(NETWORK_ENABLE, network::enable_params(), Some(&session));
+        self.sync_interception(&id).await;
+        self.cdp
+            .call(AUTO_ATTACH, child::auto_attach(true), Some(&session))
+            .await?;
+        self.release(&id);
         self.identify(&session).await?;
         let session = Some(session.as_str());
         for method in TAB_DOMAINS {
-            let params = match *method {
-                NETWORK_ENABLE => network::enable_params(),
-                _ => json!({}),
-            };
-            self.cdp.call(method, params, session).await?;
+            self.cdp.call(method, json!({}), session).await?;
         }
         for (method, params) in [
             (
@@ -2328,10 +2299,6 @@ impl Browser {
         ] {
             self.cdp.call(method, params, session).await?;
         }
-        self.sync_interception(&id).await;
-        self.cdp
-            .call(AUTO_ATTACH, child::auto_attach(true), session)
-            .await?;
         let url = info["url"].as_str().unwrap_or_default();
         if let Some(on) = self
             .with_tab(&id, |tab| tab.sources.stacks_at(url))
@@ -2625,18 +2592,16 @@ impl Browser {
     async fn prepare_child(&self, id: &str, child: &str, kind: ChildKind) {
         self.sync_sockets(id);
         let session = Some(child);
-        let prepared = async {
-            self.cdp
-                .call(NETWORK_ENABLE, network::enable_params(), session)
-                .await?;
-            if kind == ChildKind::Frame {
-                self.sync_interception(id).await;
-            }
-            self.cdp
-                .call(AUTO_ATTACH, child::auto_attach(true), session)
-                .await
-        };
-        if let Err(error) = prepared.await {
+        self.cdp
+            .notify(NETWORK_ENABLE, network::enable_params(), session);
+        if kind == ChildKind::Frame {
+            self.sync_interception(id).await;
+        }
+        if let Err(error) = self
+            .cdp
+            .call(AUTO_ATTACH, child::auto_attach(true), session)
+            .await
+        {
             tracing::debug!(%error, tab = id, ?kind, "a tab's worker or frame runs without all it should record");
         }
         self.cdp.notify(RESUME, json!({}), session);
@@ -2689,7 +2654,7 @@ impl Browser {
             reason: reason.into_owned(),
         };
         self.cdp.notify(
-            "Fetch.failRequest",
+            FAIL_REQUEST,
             json!({ "requestId": params["requestId"], "errorReason": BLOCKED_BY_CLIENT }),
             Some(from),
         );
@@ -2709,11 +2674,28 @@ impl Browser {
         true
     }
 
-    /// Lets popup `id` run, now that its own session holds it to its policy or it is no tab.
-    fn release_popup(&self, id: &str) {
-        if let Some(Some(paused_by)) = locked(&self.registry).popups.remove(id) {
+    /// Lets page `id` run, now that its own session holds it to its owner's policy or it is no
+    /// tab.
+    fn release(&self, id: &str) {
+        if let Some(Some(paused_by)) = locked(&self.registry).held.remove(id) {
             self.let_go(None, paused_by);
         }
+    }
+
+    /// Closes page `id`, which has no owner or whose owner's policy does not hold it. Then lets it
+    /// go, since a page that never runs keeps its opener waiting for good.
+    fn turn_away(&self, id: &str) {
+        {
+            let mut registry = locked(&self.registry);
+            if !registry.held.contains_key(id) {
+                return;
+            }
+            registry.closing.insert(id.to_owned());
+        }
+        tracing::info!(target = id, "closed a page that is no project's tab");
+        self.cdp
+            .notify("Target.closeTarget", json!({ "targetId": id }), None);
+        self.release(id);
     }
 
     /// Answers request `params` that tab `id` paused on its session or a frame's, `from`, exactly
@@ -2995,6 +2977,10 @@ impl Browser {
         if policy.is_some() {
             self.pausing_pages
                 .get_or_try_init(|| async {
+                    let documents = json!({ "urlPattern": PATTERN, "resourceType": DOCUMENT, "requestStage": REQUEST_STAGE });
+                    self.cdp
+                        .call("Fetch.enable", json!({ "patterns": [documents] }), None)
+                        .await?;
                     let mut pages = child::auto_attach(true);
                     pages["filter"] = json!([{ "type": PAGE_TYPE }, { "exclude": true }]);
                     self.cdp.call(AUTO_ATTACH, pages, None).await.map(drop)
@@ -3157,7 +3143,13 @@ impl Browser {
         let never_ready = format!("tab {name} never became ready");
         let target = self
             .create_page(params, |registry, target| {
-                registry.claim(target, project, owner, name);
+                let claim = Claim {
+                    project: project.to_owned(),
+                    owner,
+                    name: Some(name),
+                    policy: None,
+                };
+                registry.claims.insert(target.to_owned(), claim);
             })
             .await?;
         let ready = async {
@@ -3185,34 +3177,22 @@ impl Browser {
         let params = json!({ "url": url, "newWindow": true, "background": true });
         self.create_page(params, |registry, id| {
             registry.hidden.insert(id.to_owned());
-            registry.remove(id);
         })
         .await
     }
 
-    /// Creates a page with `Target.createTarget` `params`, counted as one under way until `place`
-    /// says what it is, so no page settles as unowned meanwhile. Then the pages nobody owns close.
+    /// Creates a page with `Target.createTarget` `params`, which [`Self::adopt`] takes for nobody's
+    /// only after `place` said what it is.
     async fn create_page(
         &self,
         params: Value,
         place: impl FnOnce(&mut Registry, &str),
     ) -> Result<String, BrowserError> {
-        locked(&self.registry).creating += 1;
-        let created = self.cdp.call("Target.createTarget", params, None).await;
-        let orphans = {
-            let mut registry = locked(&self.registry);
-            if let Ok(created) = &created {
-                place(&mut registry, target_id(created));
-            }
-            registry.creating -= 1;
-            registry.settle_orphans()
-        };
-        for orphan in orphans {
-            tracing::info!(target = orphan, "closed a window no project opened");
-            self.cdp
-                .notify("Target.closeTarget", json!({ "targetId": orphan }), None);
-        }
-        Ok(target_id(&created?).to_owned())
+        let _creating = self.creating.read().await;
+        let created = self.cdp.call("Target.createTarget", params, None).await?;
+        let target = target_id(&created);
+        place(&mut locked(&self.registry), target);
+        Ok(target.to_owned())
     }
 
     /// Loads `url` in tab `id`. A page that asks before it unloads holds the navigation in a
@@ -3345,7 +3325,6 @@ impl Browser {
             let mut registry = locked(&self.registry);
             match registry
                 .tab(id)
-                .filter(|tab| !tab.project.is_empty())
                 .map(|tab| (tab.project.clone(), tab.id.clone()))
             {
                 Some((project, name)) => registry.activate(&project, &name),
@@ -3855,29 +3834,37 @@ pub(crate) fn now_millis() -> u128 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::pin::pin;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use serde_json::{Value, json};
     use test_case::test_case;
-    use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast, mpsc, watch};
+    use tokio::sync::{
+        Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock, broadcast, mpsc, watch,
+    };
+    use tokio::time;
 
     use super::{
-        APPROVAL_ASKED, Approval, Browser, ContextUse, Files, MAX_ENDED_HOLDS, Owner, Registry,
-        Reopen, Tab, TabContext, normalize_url, upload_name,
+        APPROVAL_ASKED, Approval, BLANK, Browser, Claim, ContextUse, Enforced, Files,
+        MAX_ENDED_HOLDS, NETWORK_ENABLE, Owner, REQUEST_PAUSED, Registry, Reopen, Tab, TabChild,
+        TabContext, locked, normalize_url, upload_name,
     };
     use crate::BrowserError;
     use crate::approval::Gate;
     use crate::capture::{Captures, DEFAULT_QUOTA};
     use crate::cdp::Cdp;
+    use crate::child::{ATTACHED, ChildKind, RESUME};
     use crate::discover::Flavor;
     use crate::hold::{Held, PageMark, Resolution, USED_MEANWHILE};
     use crate::names::TabNames;
     use crate::observe::Op;
     use crate::perform::Action;
     use crate::policy::{Paused, Verdict};
+    use crate::routes::{CONTINUE_REQUEST, FAIL_REQUEST};
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
@@ -3888,6 +3875,11 @@ mod tests {
     const REASON: &str = "solve the check";
     const PAGE: &str = "https://example.com/";
     const PAUSE_REQUESTS: &str = "Fetch.enable";
+    const CLOSE_PAGE: &str = "Target.closeTarget";
+    const POPUP: &str = "popup";
+    const FRAME: &str = "frame-session";
+    const PAUSED_BY: &str = "paused-by-session";
+    const A_WHILE: Duration = Duration::from_secs(5);
     const INCOGNITO_CONTEXT: &str = "c1";
     const DEFAULT_CONTEXT: &str = "c0";
     const OTHER_CONTEXT: &str = "c2";
@@ -3909,44 +3901,35 @@ mod tests {
         )
     }
 
-    /// How often a sync of what tab [`TAB`] intercepts asks Chromium to pause its requests, each
-    /// time answered with `answer`.
-    async fn asked_to_pause(
-        browser: &Browser,
-        sent: &mut mpsc::UnboundedReceiver<String>,
-        answer: Value,
-    ) -> usize {
-        let mut asked = 0;
-        let mut syncing = pin!(browser.sync_interception(TAB));
-        loop {
-            tokio::select! {
-                () = &mut syncing => return asked,
-                message = sent.recv() => {
-                    let message: Value = serde_json::from_str(&message.unwrap()).unwrap();
-                    if message["method"] == PAUSE_REQUESTS {
-                        asked += 1;
-                        let mut answer = answer.clone();
-                        answer["id"] = message["id"].clone();
-                        browser.cdp.receive(&answer);
-                    }
-                }
-            }
+    /// [`TAB`], held to a policy.
+    fn policed() -> Tab {
+        let mut policed = tab(TAB, PROJECT, TabContext::Default);
+        policed.policy = Some(Arc::new(|_: &Paused<'_>| Verdict::Allow));
+        policed
+    }
+
+    fn claim() -> Claim {
+        Claim {
+            project: PROJECT.to_owned(),
+            owner: Owner::Agent,
+            name: None,
+            policy: None,
         }
     }
 
-    #[tokio::test]
-    async fn a_tab_whose_requests_chromium_did_not_pause_is_asked_for_again() {
-        let (cdp, mut sent) = Cdp::fake();
-        let mut held = tab(TAB, PROJECT, TabContext::Default);
-        held.policy = Some(Arc::new(|_: &Paused<'_>| Verdict::Allow));
+    /// A browser that has `tabs` and speaks to no Chromium, and what it sends.
+    fn browser(tabs: Vec<Tab>) -> (Arc<Browser>, mpsc::UnboundedReceiver<String>) {
+        let (cdp, sent) = Cdp::fake();
         let browser = Browser {
             cdp,
             registry: Mutex::new(Registry {
-                tabs: vec![held],
+                tabs,
+                default_context: Some(DEFAULT_CONTEXT.to_owned()),
                 ..Registry::default()
             }),
             events: broadcast::Sender::new(1),
             adopted: watch::Sender::new(0),
+            creating: AsyncRwLock::default(),
             files: Files {
                 downloads: PathBuf::new(),
                 uploads: PathBuf::new(),
@@ -3965,6 +3948,56 @@ mod tests {
             user_agent: Value::Null,
             captures: Arc::new(Captures::new(PathBuf::new(), DEFAULT_QUOTA)),
         };
+        (Arc::new(browser), sent)
+    }
+
+    async fn next(sent: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        serde_json::from_str(&sent.recv().await.unwrap()).unwrap()
+    }
+
+    /// Chromium tells of page `id` at `url`, which page `opener` opened.
+    fn created(id: &str, url: &str, opener: Option<&str>) -> Value {
+        json!({ "method": "Target.targetCreated", "params": { "targetInfo": {
+            "targetId": target(id),
+            "type": "page",
+            "url": url,
+            "browserContextId": DEFAULT_CONTEXT,
+            "openerId": opener.map(target),
+        } } })
+    }
+
+    /// Page `id` asks for its document on the browser's own session.
+    fn asks_for_its_document(id: &str) -> Value {
+        json!({ "method": REQUEST_PAUSED, "params": { "requestId": id, "frameId": target(id) } })
+    }
+
+    /// How often a sync of what tab [`TAB`] intercepts asks Chromium to pause its requests, each
+    /// time answered with `answer`.
+    async fn asked_to_pause(
+        browser: &Browser,
+        sent: &mut mpsc::UnboundedReceiver<String>,
+        answer: Value,
+    ) -> usize {
+        let mut asked = 0;
+        let mut syncing = pin!(browser.sync_interception(TAB));
+        loop {
+            tokio::select! {
+                () = &mut syncing => return asked,
+                message = next(sent) => {
+                    if message["method"] == PAUSE_REQUESTS {
+                        asked += 1;
+                        let mut answer = answer.clone();
+                        answer["id"] = message["id"].clone();
+                        browser.cdp.receive(&answer);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_whose_requests_chromium_did_not_pause_is_asked_for_again() {
+        let (browser, mut sent) = browser(vec![policed()]);
         let refused = json!({ "error": { "message": REASON } });
         let paused = json!({ "result": {} });
 
@@ -3985,7 +4018,6 @@ mod tests {
                     PROJECT,
                     TabContext::Incognito(INCOGNITO_CONTEXT.to_owned()),
                 ),
-                tab("orphan", "", TabContext::Default),
             ],
             ..Registry::default()
         };
@@ -4053,28 +4085,122 @@ mod tests {
         assert_eq!(registry.context_of(&info), None);
     }
 
-    #[test]
-    fn a_page_no_project_opened_closes_once_no_open_is_under_way() {
-        let mut registry = Registry {
-            tabs: vec![
-                tab("unowned", "", TabContext::Default),
-                tab("created", "", TabContext::Default),
-            ],
-            creating: 1,
-            ..Registry::default()
+    /// Chromium loads a page without an opener at once, whatever holds it.
+    #[tokio::test]
+    async fn a_page_with_an_address_and_no_owner_closes_at_once_and_loads_no_document() {
+        let (browser, mut sent) = browser(Vec::new());
+        let _opening = browser.creating.read().await;
+
+        browser.on_browser_event(&created(POPUP, PAGE, None));
+        browser.on_browser_event(&asks_for_its_document(POPUP));
+        browser.on_browser_event(&asks_for_its_document(TAB));
+
+        for method in [CLOSE_PAGE, FAIL_REQUEST, CONTINUE_REQUEST] {
+            assert_eq!(next(&mut sent).await["method"], method);
+        }
+    }
+
+    #[test_case(Some(claim()), NETWORK_ENABLE ; "a_page_it_created_becomes_a_tab")]
+    #[test_case(None, CLOSE_PAGE ; "any_other_closes")]
+    #[tokio::test(start_paused = true)]
+    async fn a_blank_page_without_an_owner_waits_for_the_open_under_way(
+        claimed: Option<Claim>,
+        then: &str,
+    ) {
+        let adopted = claimed.is_some();
+        let (browser, mut sent) = browser(Vec::new());
+        let opening = browser.creating.read().await;
+        browser.on_browser_event(&created(TAB, BLANK, None));
+        let attaching = next(&mut sent).await;
+        browser
+            .cdp
+            .receive(&json!({ "id": attaching["id"], "result": {} }));
+        let meanwhile = time::timeout(A_WHILE, sent.recv()).await;
+
+        if let Some(claim) = claimed {
+            locked(&browser.registry).claims.insert(target(TAB), claim);
+        }
+        drop(opening);
+
+        assert!(meanwhile.is_err(), "{meanwhile:?}");
+        assert_eq!(next(&mut sent).await["method"], then);
+        assert_eq!(browser.has_tab(&target(TAB)), adopted);
+    }
+
+    #[tokio::test]
+    async fn a_popup_keeps_its_openers_policy_when_the_opener_closes_at_once() {
+        let (browser, _sent) = browser(vec![policed()]);
+
+        browser.on_browser_event(&created(POPUP, "", Some(TAB)));
+        browser.on_browser_event(
+            &json!({ "method": "Target.targetDestroyed", "params": { "targetId": target(TAB) } }),
+        );
+
+        let registry = locked(&browser.registry);
+        let claim = registry.claims.get(&target(POPUP)).unwrap();
+        assert_eq!(claim.project, PROJECT);
+        assert!(claim.policy.is_some());
+    }
+
+    /// A popup that never runs keeps its opener waiting, and one that runs first loads its page.
+    #[tokio::test]
+    async fn a_popup_nothing_could_hold_to_its_policy_closes_before_it_runs() {
+        let (browser, mut sent) = browser(vec![policed()]);
+        browser.on_browser_event(&created(POPUP, "", Some(TAB)));
+        browser.on_browser_event(&json!({ "method": ATTACHED, "params": {
+            "sessionId": PAUSED_BY,
+            "waitingForDebugger": true,
+            "targetInfo": { "targetId": target(POPUP) },
+        } }));
+
+        let attaching = next(&mut sent).await;
+        browser
+            .cdp
+            .receive(&json!({ "id": attaching["id"], "error": { "message": REASON } }));
+
+        let (closing, resuming) = (next(&mut sent).await, next(&mut sent).await);
+        assert_eq!(closing["method"], CLOSE_PAGE);
+        assert_eq!(closing["params"]["targetId"], target(POPUP));
+        assert_eq!(resuming["method"], RESUME);
+        assert_eq!(resuming["sessionId"], PAUSED_BY);
+    }
+
+    /// A busy renderer leaves what the session asks of it unanswered.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_whose_renderer_is_busy_is_held_to_the_policy_before_it_runs() {
+        let mut held = policed();
+        let frame = TabChild {
+            kind: ChildKind::Frame,
+            parent: String::new(),
+            enforced: Enforced::default(),
+        };
+        held.children.insert(FRAME.to_owned(), frame);
+        let (browser, mut sent) = browser(vec![held]);
+        let answering = async {
+            let mut asked = Vec::new();
+            loop {
+                let message = next(&mut sent).await;
+                if message["method"] == PAUSE_REQUESTS {
+                    browser
+                        .cdp
+                        .receive(&json!({ "id": message["id"], "result": {} }));
+                }
+                if message["sessionId"] != FRAME {
+                    continue;
+                }
+                if message["method"] == RESUME {
+                    return asked;
+                }
+                asked.push(message["method"].clone());
+            }
         };
 
-        let while_opening = registry.settle_orphans();
-        registry.claim(&target("created"), PROJECT, Owner::Agent, TAB.to_owned());
-        registry.creating -= 1;
-        let settled = registry.settle_orphans();
-
-        assert!(while_opening.is_empty(), "{while_opening:?}");
-        assert_eq!(settled, [target("unowned")]);
-        assert_eq!(
-            registry.tab(&target("created")).map(|tab| tab.id.as_str()),
-            Some(TAB)
+        let (asked, ()) = tokio::join!(
+            answering,
+            browser.prepare_child(TAB, FRAME, ChildKind::Frame)
         );
+
+        assert!(asked.contains(&json!(PAUSE_REQUESTS)), "{asked:?}");
     }
 
     #[test]
@@ -4093,22 +4219,19 @@ mod tests {
         assert!(registry.active.is_empty());
     }
 
-    #[test_case(Some("opener"), Some(PROJECT) ; "a_projects_tab")]
-    #[test_case(Some("orphan"), None ; "a_tab_no_project_holds")]
-    #[test_case(Some("adopting"), None ; "a_page_not_adopted_yet")]
-    #[test_case(None, None ; "no_opener")]
-    fn a_popup_belongs_to_its_openers_project(opener: Option<&str>, expected: Option<&str>) {
+    #[test_case("opener", Some(PROJECT) ; "a_projects_tab")]
+    #[test_case("adopting", Some(PROJECT) ; "a_page_not_adopted_yet")]
+    #[test_case("unknown", None ; "a_page_nobody_owns")]
+    fn a_popup_belongs_to_its_openers_project(opener: &str, expected: Option<&str>) {
         let registry = Registry {
-            tabs: vec![
-                tab("opener", PROJECT, TabContext::Default),
-                tab("orphan", "", TabContext::Default),
-            ],
+            tabs: vec![tab("opener", PROJECT, TabContext::Default)],
+            claims: HashMap::from([(target("adopting"), claim())]),
             ..Registry::default()
         };
 
-        let claim = registry.opener_claim(opener);
+        let popups = registry.opener_claim(&target(opener));
 
-        assert_eq!(claim.map(|claim| claim.project).as_deref(), expected);
+        assert_eq!(popups.map(|claim| claim.project).as_deref(), expected);
     }
 
     fn driven(owner: Owner) -> Tab {

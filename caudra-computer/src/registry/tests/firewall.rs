@@ -188,22 +188,17 @@ fn unconfirmed_updates_fall_back_to_a_verified_block(failure: PolicyFailure) {
         let answer = computers
             .firewall_action(FirewallAction::Apply {
                 target: target(&computer, INITIAL),
-                policy: Policy::internet(),
+                policy: denying(Policy::internet()),
             })
             .await
             .unwrap();
         let result = &answer["computers"][0];
+        let blocked = denying(Policy::offline());
         assert!(result["error"].is_string());
         assert_eq!(result["status"], LIVE);
-        assert_eq!(
-            result["policy"],
-            serde_json::to_value(Policy::offline()).unwrap()
-        );
-        assert_eq!(
-            fixture.backend.enforced_policy(NAME),
-            Some(Policy::offline())
-        );
-        assert_eq!(fixture.backend.saved_policy(NAME), Some(Policy::offline()));
+        assert_eq!(result["policy"], serde_json::to_value(&blocked).unwrap());
+        assert_eq!(fixture.backend.enforced_policy(NAME), Some(blocked.clone()));
+        assert_eq!(fixture.backend.saved_policy(NAME), Some(blocked));
     });
 }
 

@@ -2,13 +2,16 @@
 //! browser opens no port at all.
 
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::WebUserAgent;
-use serde_json::{Value, json};
+use caudra_storage::{StorageError, atomic_write_permissions};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
 use tokio::time;
 
@@ -36,6 +39,13 @@ const FLAGS: &[&str] = &[
     "--disable-background-timer-throttling",
 ];
 const FIRST_PAGE: &str = "about:blank";
+/// Where Chromium keeps the settings it reads as it starts, below the profile's directory.
+const SETTINGS_DIR: &str = "Default";
+const SETTINGS_FILE: &str = "Preferences";
+const SETTINGS_MODE: u32 = 0o600;
+/// "Preload pages" in Chromium's settings, and the value that turns it off.
+const PRELOAD_PAGES: &str = "network_prediction_options";
+const PRELOAD_NOTHING: u8 = 2;
 /// How long a browser whose pipe closed gets to exit, so its status can say how it ended.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 /// What the dynamic loader prints before the library it could not find.
@@ -60,10 +70,12 @@ pub(crate) async fn launch(
     extensions: &[PathBuf],
     user_agent: &WebUserAgent,
 ) -> Result<Launched, BrowserError> {
-    let failed = |error: std::io::Error| BrowserError::Launch(error.to_string());
+    let failed = |error: io::Error| BrowserError::Launch(error.to_string());
     let flag = identity::launch_flag(user_agent, &executable.path).await;
     let mut command = command(executable, profile, sandbox, extensions, flag.as_deref())?;
-    fs::create_dir_all(profile).map_err(failed)?;
+    let settings = profile.join(SETTINGS_DIR);
+    fs::create_dir_all(&settings).map_err(failed)?;
+    preload_nothing(&settings.join(SETTINGS_FILE))?;
     command.stderr(File::create(log).map_err(failed)?);
     let (mut child, cdp) = transport::start(command, profile).await?;
     let version = match cdp.call("Browser.getVersion", json!({}), None).await {
@@ -75,6 +87,38 @@ pub(crate) async fn launch(
         cdp,
         user_agent: identity::page_override(user_agent, &version),
     })
+}
+
+/// Chromium's settings, as far as Caudra changes them.
+#[derive(Default, Deserialize, Serialize)]
+struct Settings {
+    #[serde(default)]
+    net: Map<String, Value>,
+    #[serde(flatten)]
+    others: Map<String, Value>,
+}
+
+/// Turns off "Preload pages" in the settings file `path`, since request interception sees neither
+/// what Chromium loads ahead of a visit nor the connections it opens ahead.
+fn preload_nothing(path: &Path) -> Result<(), BrowserError> {
+    let failed = |error: StorageError| BrowserError::Launch(format!("{}: {error}", path.display()));
+    let mut settings: Settings = match fs::read(path) {
+        Ok(saved) => serde_json::from_slice(&saved).unwrap_or_else(|error| {
+            tracing::warn!(%error, path = %path.display(), "the browser's settings are unreadable and start afresh");
+            Settings::default()
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
+        Err(error) => return Err(failed(error.into())),
+    };
+    let nothing = json!(PRELOAD_NOTHING);
+    let before = settings
+        .net
+        .insert(PRELOAD_PAGES.to_owned(), nothing.clone());
+    if before == Some(nothing) {
+        return Ok(());
+    }
+    let settings = serde_json::to_vec(&settings).map_err(|error| failed(error.into()))?;
+    atomic_write_permissions(path, &settings, SETTINGS_MODE).map_err(failed)
 }
 
 /// Why Chromium closed its pipe before it answered: it exited, and its stderr in `log` says why.
@@ -359,6 +403,37 @@ mod tests {
             expected,
             "{args:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use std::fs;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{SETTINGS_FILE, preload_nothing};
+
+    const USED: &str =
+        r#"{"net":{"network_prediction_options":3,"other":1},"homepage":"about:blank"}"#;
+    const CUT_OFF: &str = r#"{"net":"#;
+
+    #[test_case(None, json!({ "net": { "network_prediction_options": 2 } }) ; "in_a_new_profile")]
+    #[test_case(Some(USED), json!({ "net": { "network_prediction_options": 2, "other": 1 }, "homepage": "about:blank" }) ; "beside_the_others")]
+    #[test_case(Some(CUT_OFF), json!({ "net": { "network_prediction_options": 2 } }) ; "in_place_of_unreadable_ones")]
+    fn the_settings_say_to_preload_nothing(saved: Option<&str>, expected: Value) {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(SETTINGS_FILE);
+        if let Some(saved) = saved {
+            fs::write(&path, saved).unwrap();
+        }
+
+        preload_nothing(&path).unwrap();
+
+        let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(settings, expected);
     }
 }
 

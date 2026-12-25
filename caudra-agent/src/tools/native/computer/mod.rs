@@ -3328,6 +3328,7 @@ mod tests {
         PatternDefinition, PatternSlot, PatternToken, SlotCombinations, SlotId,
     };
     use caudra_storage::permission_state::PermissionState;
+    use caudra_storage::sessions::PermissionMode;
     use caudra_storage::spaces::GENERAL;
     use futures_lite::future;
     use serde_json::{Value, json};
@@ -3376,7 +3377,7 @@ mod tests {
     use crate::tools::native::code::CODE_FIELD;
     use crate::tools::registry::{PermissionIntent, PermissionScopes};
     use crate::tools::registry::{Tool, ToolEffect, ToolExecResult, ToolFailure};
-    use crate::tools::test_support::{stub_ctx, stub_ctx_asking};
+    use crate::tools::test_support::{stub_ctx, stub_ctx_asking, stub_ctx_in};
     use crate::tools::{CODE_TOOL_NAME, Deadline, ToolContext};
     use crate::types::ToolOutput;
     use crate::{AgentEvent, AgentMode, AnswerBroker, CancelToken, EventSender};
@@ -6132,6 +6133,20 @@ mod tests {
         assert!(ran);
         assert!(runs_unasked(&manager, &asked_in(COMPUTER_ID, download())));
         assert!(!runs_unasked(&manager, &asked_in(REUSED_ID, download())));
+    }
+
+    #[test]
+    fn auto_saves_a_download_into_the_scratch_directory_unasked() {
+        let project = TempDir::new().unwrap();
+        let scratch = TempDir::new_in(scratch::permission_root().unwrap()).unwrap();
+        let ctx = stub_ctx_in(project.path(), Vec::new());
+        ctx.permissions.set_session_mode(Some(PermissionMode::Auto));
+        let download = transfer_of(DOWNLOAD_ACTION, &scratch.path().join(NOTES));
+
+        let asked = intent_of(&ctx, download, vec![computer(COMPUTER_ID)]).unwrap();
+        let (prompt, saved) = enforced(&ctx.permissions, &asked, PermissionAnswer::Deny);
+
+        assert!(prompt.is_none() && saved);
     }
 
     #[test]

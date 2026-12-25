@@ -251,6 +251,26 @@ async fn outdated(
     }
 }
 
+/// A guest whose turn ends with the frame `last` once the hub stops it.
+async fn stopped(link: Link, last: Value) -> Result<(), LinkError> {
+    loop {
+        let (_, responder) = link.accept().await?;
+        let mut channel = responder.accept().await?;
+        let answer = match read_json(&mut channel, MAX_FRAME).await? {
+            Request::PrepareWorkspace { .. } => json!(true),
+            Request::History { .. } => Value::Null,
+            Request::Servers => json!([]),
+            Request::Turn { .. } => {
+                let cancel = json!({ "type": "cancel" });
+                while read_json::<Value>(&mut channel, MAX_FRAME).await? != cancel {}
+                last.clone()
+            }
+        };
+        write_json(&mut channel, &answer, MAX_FRAME).await?;
+        channel.close().await?;
+    }
+}
+
 struct Rig {
     hub: Arc<LinkHub>,
     service: Arc<ComputerService>,
@@ -1042,6 +1062,25 @@ fn a_turn_stops_once_its_computer_moves_to_a_space_with_other_limits() {
     });
 }
 
+#[test_case(json!({ "type": "finished", "end": TurnEnd::EndTurn, "dropped": 0 }), answered(), true; "finished")]
+#[test_case(json!({ "type": "refused", "reason": Refused::Workspace }), TurnStatus::Refused { reason: Refused::Workspace }, false; "refused")]
+fn a_turn_says_how_it_ended_whatever_changed_meanwhile(
+    last: Value,
+    status: TurnStatus,
+    kept: bool,
+) {
+    alone(async {
+        let rig = Rig::new(|link, _, _, _, _| stopped(link, last)).await;
+        let rig = rig.limited(json!({})).await;
+        let turn = rig.start(".", None).await.unwrap();
+
+        rig.limit(json!({ "mcp_servers": { "except": [SERVER] } }));
+
+        assert_eq!(rig.finish(turn).await.0, status);
+        assert_eq!(rig.authorized(turn.session), kept);
+    });
+}
+
 #[test_case(json!({ "models": { "chat": { "except": [MODEL] } } }); "model")]
 #[test_case(json!({ "provider_accounts": { "except": [format!("{SLUG}:{ACCOUNT}")] } }); "account")]
 fn a_space_that_blocks_what_would_answer_says_so_before_the_turn(limits: Value) {
@@ -1091,6 +1130,27 @@ fn someone_in_a_computer_gets_the_first_funded_model_its_space_allows() {
 
         assert!(told.unwrap().0);
         assert_eq!(body["model"], SPARE_MODEL_ID);
+    });
+}
+
+#[test]
+fn someone_in_a_computer_hears_what_its_space_blocks_past_a_model_that_is_gone() {
+    alone(async {
+        let limits = json!({ "models": { "chat": { "except": [MODEL] } } });
+        let rig = Rig::new(serve).await.limited(limits).await;
+        let models = [SPARE_MODEL, MODEL];
+        rig.allow(OUTPUT_CAP, Initiation::Guest, &models).await;
+        let mut file = ProvidersFile::load().unwrap();
+        let mut provider = file.get(SLUG).unwrap().clone();
+        provider.models.retain(|model| model.id == MODEL_ID);
+        file.upsert(SLUG.to_owned(), provider).unwrap();
+        file.save().unwrap();
+
+        rig.refuses_ask(Some(SPARE_MODEL), SessionRefusal::Unfunded)
+            .await;
+        let refusal = rig.start(".", None).await.unwrap_err();
+        assert!(matches!(refusal, SessionRefusal::Space(_)));
+        rig.refuses_ask(None, refusal).await;
     });
 }
 

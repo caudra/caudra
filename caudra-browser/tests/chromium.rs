@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
     self, AgentRequest, Caller, DownloadedFile, NO_DOWNLOAD, NO_MATCH, ONE_CONDITION, PageHtml,
-    SCHEME_REFUSED, Until, Waited,
+    SCHEME_REFUSED, SHELL_PASSES_LIMITS, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::busy::{BUSY_AFTER, Busy, PAUSE_DEADLINE, PROBE_DEADLINE};
@@ -556,6 +556,7 @@ const RELAY: &str = "/relay.js";
 /// A service worker that sends each request of the pages it controls itself.
 const RELAY_BODY: &str = "addEventListener('activate', event => event.waitUntil(clients.claim())); addEventListener('fetch', event => event.respondWith(fetch(event.request)));";
 const CONTROLLED_BY_RELAY: &str = "navigator.serviceWorker.register('/relay.js').then(() => navigator.serviceWorker.controller || new Promise(taken => navigator.serviceWorker.oncontrollerchange = taken)).then(() => true)";
+const CTRL_CLICK_SECOND: &str = "{ const link = document.createElement('a'); link.href = '/second'; link.dispatchEvent(new MouseEvent('click', { ctrlKey: true })) }";
 const GO_BACK: &str = "setTimeout(() => history.back()), true";
 /// Opens the second page as a popup and says whether it loaded: a page that did not is of another
 /// origin, which its opener may not read.
@@ -567,6 +568,12 @@ const OVERHEAD_RUNS: usize = 9;
 const OVERHEAD_DECISIONS: u32 = 10_000;
 /// The load time of the page in its own clock, in milliseconds.
 const LOAD_MILLIS: &str = "performance.getEntriesByType('navigation')[0].duration";
+const AHEAD: &str = "/ahead";
+/// Has Chromium connect to [`OTHER_SITE`] and load its second page ahead of a visit. It asks for
+/// [`ASKED`] after more requests than Chromium takes to do so.
+const AHEAD_PAGE: &str = r#"<!doctype html><title>Ahead</title><link rel="preconnect" href="{other}">
+<script type="speculationrules">{ "prefetch": [{ "urls": ["{other}/second"] }], "prerender": [{ "urls": ["{other}/second"] }] }</script>
+<script type="module">for (let image = 0; image < 5; image++) await fetch('/image'); fetch('/asked')</script>"#;
 const SCRIPTED: &str = "/scripted";
 /// A story only the page's script writes, long enough to read as the page's content.
 const SCRIPTED_PAGE: &str = r#"<!doctype html><title>Scripted</title><main id="main"></main>
@@ -813,15 +820,25 @@ if (top === self) {
 </script>"#;
 const REALMS_WORKER_BODY: &str =
     "onmessage = async ({ data, ports: [port] }) => port.postMessage(await eval(data));";
-/// Names what a realm can start whose requests interception never sees.
-const START_UNSEEN: &str = "(async () => { const started = []; const starts = { WebSocket: () => new WebSocket('{other}'.replace('http', 'ws')), RTCPeerConnection: () => new RTCPeerConnection(), SharedWorker: () => new SharedWorker('data:text/javascript,'), ServiceWorker: () => navigator.serviceWorker.register('/workers-sw.js') }; for (const [name, start] of Object.entries(starts)) { try { await start(); started.push(name); } catch {} } return started; })()";
-const UNSEEN_IN_A_DOCUMENT: [&str; 4] = [
+/// Names what a realm can start whose requests interception can miss.
+const START_UNSEEN: &str = "(async () => { const started = []; const starts = { WebSocket: () => new WebSocket('{other}'.replace('http', 'ws')), WebSocketStream: () => new WebSocketStream('{other}'.replace('http', 'ws')), WebTransport: () => new WebTransport('{other}'.replace('http', 'https')), RTCPeerConnection: () => new RTCPeerConnection(), webkitRTCPeerConnection: () => new webkitRTCPeerConnection(), SharedWorker: () => new SharedWorker('data:text/javascript,'), ServiceWorker: () => navigator.serviceWorker.register('/workers-sw.js'), fetchLater: () => fetchLater('{other}', { activateAfter: 0 }) }; for (const [name, start] of Object.entries(starts)) { try { await start(); started.push(name); } catch {} } return started; })()";
+const UNSEEN_IN_A_DOCUMENT: [&str; 8] = [
     "WebSocket",
+    "WebSocketStream",
+    "WebTransport",
     "RTCPeerConnection",
+    "webkitRTCPeerConnection",
     "SharedWorker",
     "ServiceWorker",
+    "fetchLater",
 ];
-const UNSEEN_IN_A_WORKER: [&str; 1] = ["WebSocket"];
+const UNSEEN_IN_A_WORKER: [&str; 3] = ["WebSocket", "WebSocketStream", "WebTransport"];
+/// Signs in through `{other}` with FedCM, whose requests interception never sees.
+const SIGN_IN: &str = "navigator.credentials.get({ identity: { providers: [{ configURL: '{other}/id.json', clientId: 'page' }] } })";
+const MAKE_A_CREDENTIAL: &str = "navigator.credentials.create()";
+const TAKEN_FROM_THE_PAGE: &str = "SecurityError: Caudra blocks";
+const SIGN_INS_OFFERED: &str =
+    "['IdentityCredential', 'PublicKeyCredential'].filter(name => name in window)";
 /// Runs `{code}` in a blank popup as soon as it opened it, then loads `/second` and `/asked` in
 /// frames of the popup.
 const THROUGH_A_POPUP: &str = "(async () => { const popup = open('about:blank'); const started = popup.eval({code}); for (const path of ['/second', '/asked']) { const frame = popup.document.createElement('iframe'); const loaded = new Promise(done => frame.onload = done); frame.src = location.origin + path; popup.document.body.append(frame); await loaded; } return started; })()";
@@ -5110,6 +5127,29 @@ async fn a_navigation_a_policy_stops_says_why_and_leaves_the_agent_its_tab(path:
     assert!(site.heads_for(SECOND).is_empty());
 }
 
+/// Interception sees nothing Chromium does ahead of a visit. Chromium loads the next page ahead
+/// only while someone watches the one before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn chromium_never_connects_to_a_site_ahead_of_a_visit_the_policy_blocks() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let ahead = html(&AHEAD_PAGE.replace(OTHER_SITE, &other.site));
+    let site = Recorder::new(vec![(AHEAD, ahead)]);
+    lab.block(SECOND);
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let _watcher = browser.attach(&tab).await.unwrap();
+    run(&lab, navigating(&tab, &format!("{}{AHEAD}", site.site)))
+        .await
+        .unwrap();
+    site.asked_for(ASKED, 1).await;
+
+    let visited = run(&lab, navigating(&tab, &format!("{}{SECOND}", other.site))).await;
+
+    assert!(visited.is_err(), "{visited:?}");
+    assert_eq!(other.connections(), 0, "{:?}", other.paths());
+}
+
 /// One the tab opened before the policy held it, or shows again without asking for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_the_policy_blocks_is_refused_until_the_agent_leaves_it() {
@@ -5135,8 +5175,10 @@ async fn a_page_the_policy_blocks_is_refused_until_the_agent_leaves_it() {
 }
 
 /// A page's service worker sends its requests where interception never sees them.
+#[test_case(FETCH_SECOND_UNCACHED ; "in_the_page")]
+#[test_case(OPEN_SECOND ; "in_a_popup")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_policy_holds_a_page_its_service_worker_controls() {
+async fn a_policy_holds_a_page_its_service_worker_controls(asking: &str) {
     let Some(lab) = lab() else { return };
     let site = Recorder::new(vec![
         (LAB, html(LAB_PAGE)),
@@ -5149,10 +5191,7 @@ async fn a_policy_holds_a_page_its_service_worker_controls() {
 
     lab.block(SECOND);
 
-    assert_eq!(
-        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
-        FETCH_REFUSED
-    );
+    assert_eq!(evaluate(&lab, &tab, asking).await, FETCH_REFUSED);
     assert_eq!(site.heads_for(SECOND).len(), 1);
 }
 
@@ -5208,6 +5247,23 @@ async fn the_first_requests_of_a_popups_page_are_held_to_its_openers_policy(url:
 
     site.asked_for(ASKED, 1).await;
     assert!(site.heads_for(SECOND).is_empty());
+}
+
+/// Chromium loads a page without an opener whatever holds it. The popup opened after it asks last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_without_an_opener_asks_for_nothing_once_a_policy_holds_a_tab() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(LAB, html(LAB_PAGE)), (SECOND, html(SECOND_PAGE))]);
+    lab.block(SECOND);
+    let tab = open_url(&lab, format!("{}{LAB}", site.site)).await;
+
+    evaluate(&lab, &tab, CTRL_CLICK_SECOND).await;
+    evaluate(&lab, &tab, &format!("window.open('{ASKED}'), true")).await;
+
+    site.asked_for(ASKED, 1).await;
+    assert!(site.heads_for(SECOND).is_empty());
+    let browser = lab.supervisor.current().unwrap();
+    assert_eq!(browser.summaries(PROJECT).len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5863,6 +5919,35 @@ async fn the_headless_shell_refuses_to_start_a_profile_with_extensions() {
         "{refused}"
     );
     assert!(supervisor.current().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_with_a_policy_opens_nothing_in_the_headless_shell() {
+    let state = TempDir::new().unwrap();
+    let shell = Found {
+        path: state.path().join(SHELL_LAYOUT),
+        source: Source::Config,
+        flavor: Flavor::HeadlessShell,
+    };
+    let supervisor = supervisor(shell, state.path(), PROFILE);
+    let opening = |policy: Option<Arc<dyn RequestPolicy>>| {
+        let session = Some(SESSION);
+        let request = AgentRequest::Open {
+            url: BLANK.to_owned(),
+            profile: None,
+            incognito: false,
+            name: None,
+            wait_for: None,
+        };
+        agent::run(&supervisor, PROJECT, Caller { session, policy }, request)
+    };
+
+    let limited = opening(Some(Arc::new(|_: &Paused<'_>| Verdict::Allow))).await;
+    let free = opening(None).await;
+
+    let refused = Err(BrowserError::Refused(SHELL_PASSES_LIMITS.to_owned()));
+    assert_eq!(limited, refused);
+    assert_ne!(free, refused);
 }
 
 const AGENT_PATH: &str = "/agent";
@@ -8170,6 +8255,32 @@ async fn a_tab_under_a_policy_starts_nothing_interception_never_sees() {
 
     assert_eq!(started, nothing());
     assert_eq!(other.connections(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_under_a_policy_asks_no_site_for_a_sign_in() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let sign_in = SIGN_IN.replace(OTHER_SITE, &other.site);
+    lab.block(SECOND);
+    let tab = open(&lab, REALMS).await;
+
+    for asking in [&*sign_in, MAKE_A_CREDENTIAL] {
+        let answer = evaluate(&lab, &tab, &format!("{asking}.catch(String)")).await;
+        assert!(
+            answer.as_str().unwrap().starts_with(TAKEN_FROM_THE_PAGE),
+            "{answer}"
+        );
+    }
+    assert_eq!(evaluate(&lab, &tab, SIGN_INS_OFFERED).await, json!([]));
+    assert_eq!(other.connections(), 0);
+
+    lab.hold_to(None);
+    run(&lab, navigating(&tab, &format!("{}{REALMS}", lab.site)))
+        .await
+        .unwrap();
+    evaluate(&lab, &tab, &format!("void {sign_in}")).await;
+    eventually(|| async { (other.connections() > 0).then_some(()) }).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

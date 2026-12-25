@@ -327,12 +327,13 @@ fn a_tabs_policy_follows_the_websites_the_space_allows() {
     assert_eq!(policy.decide(&request), Verdict::Block(refusal.into()));
 }
 
+/// A space that limits websites may not use the headless shell.
 #[test]
 fn website_limits_hold_what_the_tabs_of_a_space_load() {
-    let Some(fixture) = Fixture::with_real_browser() else {
+    let Some(Flavor::Full) = found_browser().map(|found| found.flavor) else {
         return;
     };
-    let rig = Rig::over(fixture);
+    let rig = Rig::over(Fixture::with_real_browser().unwrap());
     let site = serve_site();
     let other = site.replace(SITE_HOST, OTHER_HOST);
     rig.block(UNUSED_HOST);

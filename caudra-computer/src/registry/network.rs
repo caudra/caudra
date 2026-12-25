@@ -489,19 +489,28 @@ impl Computers {
         self.confirm_policy(record.id, state.boot, revision).await
     }
 
+    /// Blocks the internet for computer `id`, and keeps the websites its saved firewall denies, so
+    /// they stay denied once someone allows the internet again.
+    async fn without_internet(&self, id: ComputerId) -> Result<Policy, RegistryError> {
+        let saved = self.stored_firewall(id).await?;
+        let denied = saved.and_then(|saved| Policy::parse(&saved.policy).ok());
+        Ok(Policy {
+            denied_hosts: denied.map(|saved| saved.denied_hosts).unwrap_or_default(),
+            ..Policy::offline()
+        })
+    }
+
     async fn contain(&self, computer: &Computer, revision: u64) -> Result<(), RegistryError> {
         let id = computer.record.id;
-        let offline = Policy::offline();
-        let source = FirewallSource::Own(offline.to_json()?);
-        let next = self
-            .with_store(move |store| store.set_firewall(id, revision, &source))
-            .await;
-        if let Ok(revision) = next
-            && self
-                .install_policy(computer, &offline, revision)
-                .await
-                .is_ok()
-        {
+        let blocked = async {
+            let policy = self.without_internet(id).await?;
+            let source = FirewallSource::Own(policy.to_json()?);
+            let next = self
+                .with_store(move |store| store.set_firewall(id, revision, &source))
+                .await?;
+            self.install_policy(computer, &policy, next).await
+        };
+        if blocked.await.is_ok() {
             return Ok(());
         }
         let name = runtime(&computer.record, &computer.lifecycle);
@@ -747,12 +756,7 @@ impl Computers {
                 self.apply_to_one(target, policy, source).await
             }
             FirewallAction::Block { target } => {
-                let saved = self.stored_firewall(target.id).await?;
-                let denied = saved.and_then(|saved| Policy::parse(&saved.policy).ok());
-                let policy = Policy {
-                    denied_hosts: denied.map(|saved| saved.denied_hosts).unwrap_or_default(),
-                    ..Policy::offline()
-                };
+                let policy = self.without_internet(target.id).await?;
                 let source = FirewallSource::Own(policy.to_json()?);
                 self.apply_to_one(target, policy, source).await
             }

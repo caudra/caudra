@@ -20,6 +20,7 @@ use caudra_storage::paths::incremental_canonicalize;
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
+use super::typst::filesystem_intent;
 use crate::agent::tool_dispatch::unasked_read_target;
 use crate::code::editors;
 use crate::code::hosted::HostedRun;
@@ -33,10 +34,7 @@ use crate::code::sheet::{
 };
 use crate::code::versions::SeenVersions;
 use crate::media_diff::MediaKind;
-use crate::permissions::{
-    PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
-    filesystem_permission_resource,
-};
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
 use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
@@ -498,41 +496,20 @@ impl ToolInvocation for SheetCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             let target = self.target(ctx).await?;
-            let (accesses, risk) = match (self.action().writes(), target.in_place()) {
-                (true, true) => return Ok(None),
-                (false, _) => (
-                    vec![(&target.path, PermissionResourceAccess::Read)],
-                    PermissionRisk::Low,
-                ),
-                (true, false) => (
-                    vec![
+            let accesses: Vec<(&Path, PermissionResourceAccess)> =
+                match (self.action().writes(), target.in_place()) {
+                    (true, true) => return Ok(None),
+                    (false, _) => vec![(&target.path, PermissionResourceAccess::Read)],
+                    (true, false) => vec![
                         (&target.source, PermissionResourceAccess::Read),
                         (&target.path, PermissionResourceAccess::Write),
                     ],
-                    PermissionRisk::High,
-                ),
-            };
-            let scopes = PermissionScopes {
-                scopes: accesses
-                    .iter()
-                    .map(|(path, _)| path.display().to_string())
-                    .collect(),
-                ..PermissionScopes::default()
-            };
-            let cwd = ctx.permissions.project_cwd();
-            let resources = accesses
-                .into_iter()
-                .map(|(path, access)| {
-                    filesystem_permission_resource(PermissionResourceKind::File, path, access, &cwd)
-                })
-                .collect();
-            Ok(Some(
-                PermissionIntent::new(scopes, resources, risk).with_authority(
-                    PermissionAuthorityProfile::Filesystem {
-                        input_pointers: Vec::new(),
-                    },
-                ),
-            ))
+                };
+            Ok(Some(filesystem_intent(
+                PermissionResourceKind::File,
+                &accesses,
+                &ctx.permissions.project_cwd(),
+            )))
         })
     }
 
