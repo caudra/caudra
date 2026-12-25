@@ -236,10 +236,12 @@ pub const MCP_SERVERS_PROMPT: &str = include_str!("prompts/mcp_servers.md");
 pub const MCP_SERVERS_WITHDRAWN_PROMPT: &str = include_str!("prompts/mcp_servers_withdrawn.md");
 pub const MCP_SERVERS_MARKER: &str = "# MCP servers";
 pub const CATALOG_SLOT: &str = "{catalog}";
-/// The space an agent works in, which the first block names and the second
-/// adds the limits to.
+/// The space an agent works in, which the first text names and the second adds
+/// the limits to.
 pub const SPACE_PROMPT: &str = include_str!("prompts/space.md");
 pub const SPACE_LIMITS_PROMPT: &str = include_str!("prompts/space_limits.md");
+/// Withdraws them where there is neither a space to name nor a limit.
+pub const SPACE_UNLIMITED_PROMPT: &str = "\nNo space limits you any more.\n";
 pub const SPACE_MARKER: &str = "# Space\n";
 pub const SPACE_SLOT: &str = "{space}";
 pub const LIMITS_SLOT: &str = "{limits}";

@@ -62,6 +62,11 @@ impl GuestLevel {
         };
         space.with_level(self.owner, limits)
     }
+
+    /// What the level limits, whoever set it.
+    fn limited(&self) -> (&Option<ItemSet>, &Option<ItemSet>, &[BlockedCall]) {
+        (&self.tools, &self.mcp_servers, &self.blocked)
+    }
 }
 
 /// What `tools` says about the tools of MCP servers. The computer's own tools count as
@@ -90,6 +95,12 @@ pub fn for_guest(space: &SpaceView) -> Result<Vec<GuestLevel>, Refusal> {
     limits.check(LimitPart::Tool, COMPUTER_CALL)?;
     let levels = limits.levels().iter();
     Ok(levels.filter_map(|level| GuestLevel::new(level)).collect())
+}
+
+/// Whether `known` and `now` hold a guest to the same, whatever the spaces that limit it are called.
+pub fn same_limits(known: &[GuestLevel], now: &[GuestLevel]) -> bool {
+    let now = now.iter().map(GuestLevel::limited);
+    known.iter().map(GuestLevel::limited).eq(now)
 }
 
 /// A guest's question whether the turn's limits still hold. The hub answers it through this, or

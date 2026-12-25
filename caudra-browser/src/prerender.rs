@@ -31,7 +31,7 @@ use workcell_net::{
 use crate::BrowserError;
 use crate::agent::{MAX_HTML_BYTES, PageHtml};
 use crate::cdp::{Cdp, Event};
-use crate::policy::{self, BLOCKED_BY_CLIENT, DOCUMENT, REQUEST_STAGE, RequestPolicy};
+use crate::policy::{self, BLOCKED_BY_CLIENT, DOCUMENT, NO_SOCKETS, REQUEST_STAGE, RequestPolicy};
 use crate::render::Throwaway;
 use crate::tabs::Browser;
 
@@ -46,15 +46,6 @@ const DNS_DEADLINE: Duration = Duration::from_secs(5);
 const EVERY_REQUEST: &str = "*";
 const PAGE_TARGETS: &[&str] = &["page", "iframe"];
 const WORKER_TARGETS: &[&str] = &["worker", "shared_worker", "service_worker"];
-/// Takes from a document or worker the connections request interception never sees, and the
-/// workers a guard could miss.
-const NO_SOCKETS: &str = r"(() => {
-  const refused = function () { throw new DOMException('blocked by the page reader', 'SecurityError'); };
-  for (const name of ['WebSocket', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'SharedWorker']) {
-    if (name in globalThis) Object.defineProperty(globalThis, name, { value: refused, writable: false, configurable: false });
-  }
-  if (globalThis.ServiceWorkerContainer) Object.defineProperty(ServiceWorkerContainer.prototype, 'register', { value: () => Promise.reject(new DOMException('blocked by the page reader', 'SecurityError')), writable: false, configurable: false });
-})();";
 
 /// The network rules of the web tools: what `policy`, widened by `allowlist`, lets through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

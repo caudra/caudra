@@ -494,13 +494,15 @@ impl Browsers {
         Ok(self.serving(profile, Some(project))?)
     }
 
-    /// The browsers of the profiles `sees` admits.
+    /// The browsers of the profiles `sees` admits. `sees` may read the session database, so it is
+    /// asked without the lock that every other call takes.
     fn shown(&self, sees: impl Fn(&str) -> bool) -> Shown {
+        let supervisors = locked(&self.supervisors).clone();
         Shown(
-            locked(&self.supervisors)
-                .iter()
+            supervisors
+                .into_iter()
                 .filter(|(name, _)| sees(name))
-                .map(|(_, supervisor)| Arc::clone(supervisor))
+                .map(|(_, supervisor)| supervisor)
                 .collect(),
         )
     }
@@ -1665,6 +1667,8 @@ async fn tell_progress(mut progress: watch::Receiver<InstallProgress>, changes: 
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use caudra_browser::observe::Op;
     use caudra_browser::wire::{ApprovalOp, Owner, TabApproval, TabHold};
     use caudra_storage::sessions::Session;
@@ -1673,6 +1677,8 @@ mod tests {
     use super::*;
     use crate::sessions::tests::Message;
 
+    const ALLOW_UNSANDBOXED: bool = true;
+    const PROJECT: &str = "project-1";
     const MODEL: &str = "anthropic/claude-test";
     const CWD: &str = "/project";
     const TITLE: &str = "Order the parts";
@@ -1765,5 +1771,20 @@ mod tests {
             tabs[0].approval.as_ref().unwrap().title.as_deref(),
             Some(TITLE)
         );
+    }
+
+    #[tokio::test]
+    async fn no_call_waits_while_a_space_is_asked_which_browsers_it_sees() {
+        let temp = TempDir::new().unwrap();
+        let browsers = Browsers::new(&StateDir::from_path(temp.path().to_owned())).configured(
+            Some(env::current_exe().unwrap()),
+            temp.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        );
+        browsers.supervisor(PROJECT).await.unwrap();
+
+        let shown = browsers.shown(|_| browsers.supervisors.try_lock().is_ok());
+
+        assert_eq!(shown.0.len(), 1);
     }
 }

@@ -446,9 +446,9 @@ pub(super) mod hub {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    use caudra_agent::computer::limits::for_guest;
+    use caudra_agent::computer::limits::{for_guest, same_limits};
     use caudra_config::limits::Refusal as SpaceRefusal;
-    use caudra_config::spaces::{SpaceContext, SpaceView};
+    use caudra_config::spaces::SpaceContext;
     use caudra_link::{Channel, CloseCode, LinkError, NodeId, Result};
     use caudra_providers::computer::meter::{Route, Scope, dispatch};
     use caudra_providers::computer::{
@@ -456,7 +456,7 @@ pub(super) mod hub {
     };
     use caudra_storage::id::{CallId, ComputerId, RequestId};
     use caudra_storage::now_epoch;
-    use caudra_storage::spaces::ItemKind;
+    use caudra_storage::spaces::{ALL_SPACES, ItemKind};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_storage::usage_ledger::inference::{Limits, Machine};
     use flume::{Receiver, Sender};
@@ -494,8 +494,25 @@ pub(super) mod hub {
 
     pub(in crate::link::computer::sessions) struct Turn {
         pub payer: Arc<Payer>,
+        /// Says what the computer's space allows while the turn runs.
+        pub space: SpaceContext,
         pub start: TurnStart,
         pub prompt: String,
+    }
+
+    impl Turn {
+        /// `then`, while the limits the turn began with hold. The guest knows no others, so the
+        /// turn stops once they changed.
+        async fn while_limits_hold(&self, then: Step) -> Result<Step> {
+            let space = self.space.clone();
+            let limits = blocking(move || space.current().and_then(|held| for_guest(&held)));
+            let changed = match limits.await? {
+                Ok(limits) if same_limits(&self.start.limits, &limits) => return Ok(then),
+                Ok(_) => LIMITS_CHANGED.to_owned(),
+                Err(refusal) => refusal.to_string(),
+            };
+            Ok(Step::Stop(Some(Ended::Limited(changed))))
+        }
     }
 
     pub(in crate::link) enum Ended {
@@ -591,60 +608,46 @@ pub(super) mod hub {
             ))
         }
 
-        /// The space `computer` is in now.
+        /// A context for the limits of the space `computer` is in, which follows the computer when
+        /// it moves to another one.
         pub(in crate::link::computer::sessions) fn computer_space(
             &self,
             computer: ComputerId,
-        ) -> std::result::Result<Arc<SpaceView>, SpaceRefusal> {
-            SpaceContext::enter_home(&self.store, ItemKind::Computer, &computer.to_string())?
-                .current()
+        ) -> std::result::Result<SpaceContext, SpaceRefusal> {
+            SpaceContext::enter(&self.store, None, ALL_SPACES)?
+                .through(ItemKind::Computer, &computer.to_string())
         }
 
-        /// `then`, while the limits `turn` began with hold. The guest knows no others, so the turn
-        /// stops once they changed.
-        async fn while_limits_hold(
-            self: &Arc<Self>,
-            permit: &ComputerPermit,
-            turn: &Turn,
-            then: Step,
-        ) -> Result<Step> {
-            let hub = Arc::clone(self);
-            let computer = permit.binding().computer;
-            let limits = blocking(move || {
-                let space = hub.computer_space(computer)?;
-                for_guest(&space)
-            });
-            let changed = match limits.await? {
-                Ok(limits) if limits == turn.start.limits => return Ok(then),
-                Ok(_) => LIMITS_CHANGED.to_owned(),
-                Err(refusal) => refusal.to_string(),
-            };
-            Ok(Step::Stop(Some(Ended::Limited(changed))))
-        }
-
+        /// Sends `request` to its provider, unless the computer's space refuses it.
         async fn answer(
             self: &Arc<Self>,
             permit: &Arc<ComputerPermit>,
-            payer: &Arc<Payer>,
+            turn: &Turn,
             request: ModelRequest,
-        ) -> Result<Answering> {
+        ) -> Result<std::result::Result<Answering, SpaceRefusal>> {
             let (events, received) = flume::bounded(EVENTS);
             let (cancel, cancelled) = flume::bounded(1);
             let hub = Arc::clone(self);
             let permit = Arc::clone(permit);
-            let payer = Arc::clone(payer);
-            match blocking(move || hub.computer_route(&permit, &payer)).await? {
-                Ok((route, scope)) => {
+            let payer = Arc::clone(&turn.payer);
+            let space = turn.space.clone();
+            let routed = blocking(move || match hub.computer_route(&permit, &payer) {
+                Ok((route, scope)) => route.check(&space).map(|()| Ok((route, scope))),
+                Err(failure) => Ok(Err(failure)),
+            });
+            match routed.await? {
+                Ok(Ok((route, scope))) => {
                     tokio::spawn(dispatch(route, scope, request, events, cancelled));
                 }
-                Err(failure) => {
+                Ok(Err(failure)) => {
                     let _ = events.try_send(ModelEvent::Failed { failure });
                 }
+                Err(refusal) => return Ok(Err(refusal)),
             }
-            Ok(Answering {
+            Ok(Ok(Answering {
                 events: received,
                 cancel,
-            })
+            }))
         }
 
         /// Runs one turn on `permit`'s computer. `cancel` stops it, and so does any change to the
@@ -752,13 +755,13 @@ pub(super) mod hub {
                             }
                         }, if stopping.is_none() => Step::Stop(ended),
                         () = sleep_until(recheck) => {
-                            let step = self.while_limits_hold(permit, turn, Step::Wait).await?;
+                            let step = turn.while_limits_hold(Step::Wait).await?;
                             recheck = Instant::now() + RECHECK;
                             step
                         }
                         Ok(approval) = approvals.recv_async() => {
                             let answer = Step::Send(HubFrame::Answer { approval });
-                            self.while_limits_hold(permit, turn, answer).await?
+                            turn.while_limits_hold(answer).await?
                         }
                         event = answer => {
                             let event = event.unwrap_or(ModelEvent::Failed {
@@ -780,15 +783,22 @@ pub(super) mod hub {
                             }
                             GuestFrame::Check => {
                                 let checked = Step::Send(HubFrame::Checked);
-                                self.while_limits_hold(permit, turn, checked).await?
+                                turn.while_limits_hold(checked).await?
                             }
                             GuestFrame::Model { request } if answering.is_none() => {
                                 if stopping.is_some() {
                                     let event = ModelEvent::Failed { failure: Failure::Cancelled };
                                     Step::Send(HubFrame::Model { event })
                                 } else {
-                                    answering = Some(self.answer(permit, &turn.payer, *request).await?);
-                                    Step::Wait
+                                    match self.answer(permit, turn, *request).await? {
+                                        Ok(answer) => {
+                                            answering = Some(answer);
+                                            Step::Wait
+                                        }
+                                        Err(refusal) => {
+                                            Step::Stop(Some(Ended::Limited(refusal.to_string())))
+                                        }
+                                    }
                                 }
                             }
                             GuestFrame::Model { .. } => {

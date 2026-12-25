@@ -18,6 +18,7 @@ use caudra_computer::backend::ImageInfo;
 use caudra_computer::catalog::USER_LABEL;
 use caudra_computer::registry::{CreateRequest, USER_CREATOR};
 use caudra_config::ComputersConfig;
+use caudra_config::limits::Refusal;
 use caudra_config::providers::ProvidersFile;
 use caudra_link::control::{ComputerBinding, ProcessKind, read_json, write_json};
 use caudra_link::transport::memory_pair;
@@ -27,7 +28,7 @@ use caudra_storage::computer_history::{self, Retention};
 use caudra_storage::computers::{ComputerNode, ComputerStore};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
+use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace, Space};
 use caudra_storage::usage_ledger::inference::{Amounts, ComputerUsage, Quota};
 use flume::{Receiver, Sender};
 use futures_lite::io::AsyncWriteExt;
@@ -64,6 +65,8 @@ const NAME: &str = "workspace";
 const SLUG: &str = "fixture";
 const MODEL_ID: &str = "scripted";
 const MODEL: &str = "fixture/scripted";
+const SPARE_MODEL_ID: &str = "spare";
+const SPARE_MODEL: &str = "fixture/spare";
 const ACCOUNT: &str = "default";
 const WINDOW: u32 = 128 * 1024;
 const OUTPUT_CAP: u32 = 256;
@@ -72,6 +75,7 @@ const FOLLOW_UP: &str = "now the tests";
 const ANSWER: &str = "done";
 const TOKENS: u64 = 15;
 const SPACE: &str = "Release";
+const OTHER_SPACE: &str = "Private";
 /// The one tool of the computer, which asks first.
 const TOOL: &str = "change";
 const SERVER: &str = "scripted";
@@ -112,12 +116,14 @@ fn provider() -> Receiver<Call> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let mut file = ProvidersFile::load().unwrap();
-    let definition = json!({
-        "protocol": "openai", "base_url": base_url, "api_key": "",
-        "models": [{
-            "id": MODEL_ID, "context_window": WINDOW, "max_output_tokens": WINDOW,
+    let models = [MODEL_ID, SPARE_MODEL_ID].map(|id| {
+        json!({
+            "id": id, "context_window": WINDOW, "max_output_tokens": WINDOW,
             "pricing_input": 0.0, "pricing_output": 0.0,
-        }],
+        })
+    });
+    let definition = json!({
+        "protocol": "openai", "base_url": base_url, "api_key": "", "models": models,
     });
     file.upsert(SLUG.to_owned(), from_value(definition).unwrap())
         .unwrap();
@@ -315,8 +321,14 @@ impl Rig {
     /// The computer, funded, in a space of its own with `limits`.
     async fn limited(self, limits: Value) -> Self {
         self.fund(OUTPUT_CAP).await;
+        self.move_to(SPACE, limits);
+        self
+    }
+
+    /// Moves the computer to a new space `name` with `limits`.
+    fn move_to(&self, name: &str, limits: Value) {
         let space = NewSpace {
-            name: SPACE.into(),
+            name: name.into(),
             parent: ALL_SPACES,
             limits: from_value(limits).unwrap(),
             default_mode: None,
@@ -328,26 +340,29 @@ impl Rig {
             .spaces()
             .set_home(ItemKind::Computer, &computer, space, USER_CREATOR)
             .unwrap();
-        self
     }
 
-    /// Gives the computer's space `limits` in place of its own.
-    fn limit(&self, limits: Value) {
-        let limits = from_value(limits).unwrap();
+    fn edit_space(&self, edit: impl FnOnce(&mut Space)) {
         let store = ComputerStore::open(&self.state).unwrap();
         let space = store.space(self.binding.computer).unwrap();
         SessionDatabase::open_state(&self.state)
             .unwrap()
             .spaces()
-            .update(space, None, USER_CREATOR, |space| space.limits = limits)
+            .update(space, None, USER_CREATOR, edit)
             .unwrap();
     }
 
-    async fn fund(&self, output_cap: u32) -> FundingView {
-        self.allow(output_cap, Initiation::Guest).await
+    /// Gives the computer's space `limits` in place of its own.
+    fn limit(&self, limits: Value) {
+        let limits = from_value(limits).unwrap();
+        self.edit_space(|space| space.limits = limits);
     }
 
-    async fn allow(&self, output_cap: u32, initiation: Initiation) -> FundingView {
+    async fn fund(&self, output_cap: u32) -> FundingView {
+        self.allow(output_cap, Initiation::Guest, &[MODEL]).await
+    }
+
+    async fn allow(&self, output_cap: u32, initiation: Initiation, models: &[&str]) -> FundingView {
         let quota = Quota {
             maximum: Amounts {
                 tokens: 100_000_000,
@@ -356,14 +371,15 @@ impl Rig {
             attempts: 100,
             concurrent: 4,
         };
+        let models = models.iter().map(|model| Selection {
+            model: (*model).into(),
+            account: ACCOUNT.into(),
+            output_cap,
+        });
         let access = Access {
             initiation,
             retention: Retention::Hub,
-            models: vec![Selection {
-                model: MODEL.into(),
-                account: ACCOUNT.into(),
-                output_cap,
-            }],
+            models: models.collect(),
             daily: quota.clone(),
             parent: quota,
         };
@@ -507,6 +523,17 @@ impl Rig {
         })
         .await
         .unwrap()
+    }
+
+    /// Gives `answer` to the call of `turn` that waits for the owner.
+    async fn approve(&self, turn: TurnKey, answer: Answer) {
+        let approval = Approval {
+            id: self.asked(turn).await,
+            answer,
+        };
+        self.ask(SessionAction::Answer { turn, approval })
+            .await
+            .unwrap();
     }
 
     /// How many tool calls of `turn` ran.
@@ -690,7 +717,7 @@ async fn funded_turns() {
     );
     assert!(told.unwrap().0 && body.contains(PROMPT) && body.contains(FOLLOW_UP));
     rig.refuses_ask(Some(SLUG), SessionRefusal::Unfunded).await;
-    rig.allow(OUTPUT_CAP, Initiation::Hub).await;
+    rig.allow(OUTPUT_CAP, Initiation::Hub, &[MODEL]).await;
     rig.refuses_ask(None, SessionRefusal::HubOnly).await;
     rig.fund(OUTPUT_CAP).await;
     let left = {
@@ -855,13 +882,7 @@ fn tightening_stops_next_guest_tool() {
         let turn = rig.start_with(".", None, ToolAccess::Ask, &[]).await;
         let turn = turn.unwrap();
         rig.call().await.answer.send(calls("first")).unwrap();
-        let approval = Approval {
-            id: rig.asked(turn).await,
-            answer: Answer::AllowTurn,
-        };
-        rig.ask(SessionAction::Answer { turn, approval })
-            .await
-            .unwrap();
+        rig.approve(turn, Answer::AllowTurn).await;
         let next = rig.call().await;
 
         rig.limit(blocking(&[SERVER, MISSING_SERVER]));
@@ -891,6 +912,102 @@ fn a_call_allowed_after_tightening_does_not_run() {
         let stopped = TurnStatus::failed(LIMITS_CHANGED.into());
         assert_eq!(rig.finish(turn).await.0, stopped);
         assert_eq!(rig.ran(turn).await, 0);
+    });
+}
+
+/// The turn hears of the limits and whose they are, but not of the computer's own General.
+#[test]
+fn a_turn_goes_on_while_its_space_is_renamed() {
+    alone(async {
+        let limits = json!({ "mcp_servers": { "except": [SERVER] } });
+        let rig = Rig::new(serve).await.limited(limits).await;
+        let turn = rig.start_with(".", None, ToolAccess::Ask, &[]).await;
+        let turn = turn.unwrap();
+        let first = rig.call().await;
+        let told = first.body.to_string();
+        assert!(
+            told.contains(&format!("The space \\\"{SPACE}\\\"")),
+            "{told}"
+        );
+        assert!(!told.contains("You work in the space"), "{told}");
+        first.answer.send(calls("only")).unwrap();
+        rig.asked(turn).await;
+
+        rig.edit_space(|space| space.name = OTHER_SPACE.into());
+        rig.approve(turn, Answer::Allow).await;
+
+        rig.call().await.answer.send(STREAM.into()).unwrap();
+        assert_eq!(rig.finish(turn).await, (answered(), ANSWER.into()));
+        assert_eq!(rig.ran(turn).await, 1);
+    });
+}
+
+#[test]
+fn a_turn_stops_once_its_computer_moves_to_a_space_with_other_limits() {
+    alone(async {
+        let rig = Rig::new(serve).await.limited(json!({})).await;
+        let turn = rig.start(".", None).await.unwrap();
+        let _held = rig.call().await;
+
+        rig.move_to(
+            OTHER_SPACE,
+            json!({ "mcp_servers": { "except": [SERVER] } }),
+        );
+
+        let stopped = TurnStatus::failed(LIMITS_CHANGED.into());
+        assert_eq!(rig.finish(turn).await.0, stopped);
+    });
+}
+
+#[test_case(json!({ "models": { "chat": { "except": [MODEL] } } }); "model")]
+#[test_case(json!({ "provider_accounts": { "except": [format!("{SLUG}:{ACCOUNT}")] } }); "account")]
+fn a_space_that_blocks_what_would_answer_says_so_before_the_turn(limits: Value) {
+    alone(async {
+        let rig = Rig::new(serve).await.limited(limits).await;
+        let refusal = rig.start(".", None).await.unwrap_err();
+        assert!(matches!(refusal, SessionRefusal::Space(_)));
+        assert!(refusal.to_string().contains(SPACE), "{refusal}");
+        rig.refuses_ask(None, refusal).await;
+        assert!(rig.calls.try_recv().is_err());
+    });
+}
+
+#[test]
+fn a_budget_spent_during_a_turn_stops_it_and_the_next_one() {
+    alone(async {
+        let limits = json!({ "budget": { "tokens": TOKENS, "per": "month" } });
+        let rig = Rig::new(serve).await.limited(limits).await;
+        let turn = rig.start_with(".", None, ToolAccess::Ask, &[]).await;
+        let turn = turn.unwrap();
+        rig.call().await.answer.send(calls("only")).unwrap();
+        rig.approve(turn, Answer::Allow).await;
+
+        let (status, _) = rig.finish(turn).await;
+        let refusal = rig.resume(turn.session).await.unwrap_err();
+        let SessionRefusal::Space(Refusal::Spent { .. }) = refusal else {
+            panic!("{refusal}");
+        };
+        assert_eq!(status, TurnStatus::failed(refusal.to_string()));
+        assert!(rig.calls.try_recv().is_err());
+    });
+}
+
+#[test]
+fn someone_in_a_computer_gets_the_first_funded_model_its_space_allows() {
+    alone(async {
+        let limits = json!({ "models": { "chat": { "except": [MODEL] } } });
+        let rig = Rig::new(serve).await.limited(limits).await;
+        let models = [MODEL, SPARE_MODEL];
+        rig.allow(OUTPUT_CAP, Initiation::Guest, &models).await;
+
+        let (told, body) = tokio::join!(ask(&rig.socket, None, None, PROMPT), async {
+            let call = rig.call().await;
+            call.answer.send(STREAM.into()).unwrap();
+            call.body
+        });
+
+        assert!(told.unwrap().0);
+        assert_eq!(body["model"], SPARE_MODEL_ID);
     });
 }
 

@@ -25,7 +25,7 @@ use crate::BrowserError;
 use crate::approval::{APPROVAL_ASKED, Approval, Decision, MAX_ENDED_APPROVALS, NOT_ASKING};
 use crate::busy::{Pause, RESUME_SCRIPT};
 use crate::capture::{CaptureKind, Captures, DEFAULT_QUOTA, Spool, Subject};
-use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
+use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event, Reply};
 use crate::child::{self, ATTACHED, AUTO_ATTACH, ChildKind, DETACH, DETACHED, RESUME};
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
@@ -43,7 +43,7 @@ use crate::network::{self, Loaded, Mark, NetworkLog, Seen};
 use crate::origin::sources::{MAX_SCRIPTS_CACHE, RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{
-    self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict,
+    self, BLOCKED_BY_CLIENT, NO_SOCKETS, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict,
 };
 use crate::profile::ProfileLock;
 use crate::routes::{self, Answer, CONTINUE_REQUEST, Removal, Route, RouteSummary, Routes};
@@ -237,7 +237,7 @@ pub(crate) struct Tab {
     blocked_requests: VecDeque<BlockedRequest>,
     /// Why a policy stopped the navigation [`Browser::navigate`] has under way.
     stopped: Option<String>,
-    interception: Interception,
+    enforced: Enforced,
     /// The agent's routes of its requests, which stay through the user's takeover.
     routes: Routes,
     /// The requests a delay route holds back, by their `Fetch` request id. Whoever removes one
@@ -309,7 +309,7 @@ impl Tab {
             blocked: 0,
             blocked_requests: VecDeque::new(),
             stopped: None,
-            interception: Interception::default(),
+            enforced: Enforced::default(),
             routes: Routes::default(),
             delays: HashMap::new(),
             last_agent_session: None,
@@ -593,11 +593,21 @@ impl Tab {
         }
     }
 
+    /// The sessions of its page, and of the page's workers and frames of other sites.
+    fn sessions(&mut self) -> impl Iterator<Item = (&str, ChildKind, &mut Enforced)> {
+        let children = self
+            .children
+            .iter_mut()
+            .map(|(session, child)| (session.as_str(), child.kind, &mut child.enforced));
+        iter::once((self.session.as_str(), ChildKind::Frame, &mut self.enforced)).chain(children)
+    }
+
     /// Whether the request `Network.requestWillBeSent` tells of in `params` pauses at the tab's
     /// interception.
     fn intercepts(&self, params: &Value) -> bool {
         let url = params["request"]["url"].as_str().unwrap_or_default();
-        self.interception
+        self.enforced
+            .interception
             .patterns
             .iter()
             .any(|pattern| routes::matches(pattern, url))
@@ -637,11 +647,22 @@ struct Interception {
     past_service_worker: bool,
 }
 
+/// What one session of a tab holds its frames or its worker to.
+#[derive(Default)]
+struct Enforced {
+    /// How the session catches requests, once Chromium agreed.
+    interception: Interception,
+    /// Set while they lose [`NO_SOCKETS`]: the answer to the call that made it so, which names the
+    /// script that a frame's next documents run.
+    no_sockets: Option<Reply>,
+}
+
 /// A worker or frame of a tab's page.
 struct TabChild {
     kind: ChildKind,
     /// The session that Chromium attached it to: the tab's own, or another child's.
     parent: String,
+    enforced: Enforced,
 }
 
 /// A request a delay route holds back.
@@ -673,9 +694,9 @@ struct Registry {
     claims: HashMap<String, Claim>,
     /// Pages [`Browser::open`] asked for that Chromium has not named yet.
     creating: usize,
-    /// The popups a tab with a policy opened that the registry has not adopted yet, each with the
-    /// paused requests that wait until its own session intercepts what follows them.
-    popups: HashMap<String, Vec<Value>>,
+    /// The popups a tab with a policy opened that no policy holds yet, each with the session that
+    /// keeps it paused until then, once Chromium attached it.
+    popups: HashMap<String, Option<String>>,
 }
 
 impl Registry {
@@ -734,15 +755,15 @@ impl Registry {
         Some(context)
     }
 
-    /// Keeps the requests of page `info` waiting until it is adopted when a tab with a policy
-    /// opened it, or a popup that waits so itself.
+    /// Keeps page `info` paused until it is adopted when a tab with a policy opened it, or a popup
+    /// that waits so itself.
     fn hold_popup(&mut self, info: &Value) {
         let held = info["openerId"].as_str().is_some_and(|opener| {
             self.popups.contains_key(opener)
                 || self.tab(opener).is_some_and(|tab| tab.policy().is_some())
         });
         if held {
-            self.popups.insert(target_id(info).to_owned(), Vec::new());
+            self.popups.insert(target_id(info).to_owned(), None);
         }
     }
 
@@ -884,9 +905,9 @@ pub struct Browser {
     /// Held while a tab's interception changes, so Chromium hears the changes in the order the
     /// registry made them.
     interception: AsyncMutex<()>,
-    /// Set once the browser's own session pauses requests too, which it does from the first
-    /// policy of a tab on.
-    catching_popups: OnceCell<()>,
+    /// Set once every new page starts paused, from the first policy of a tab on: a popup's opener
+    /// reaches into it before a session of ours could hold it.
+    pausing_pages: OnceCell<()>,
     /// Bumped whenever a hold ends or a tab goes, which wakes the sessions awaiting a hand-back.
     holds: watch::Sender<u64>,
     names: TabNames,
@@ -933,7 +954,7 @@ impl Browser {
             filters,
             blocked_due: AtomicBool::new(false),
             interception: AsyncMutex::new(()),
-            catching_popups: OnceCell::new(),
+            pausing_pages: OnceCell::new(),
             holds: watch::Sender::new(0),
             names,
             user_agent,
@@ -1216,8 +1237,9 @@ impl Browser {
     }
 
     /// Ends what the agent had under way on tab `id`, which the user just took over: the
-    /// captures it recorded before, and what it emulated.
+    /// captures it recorded before, what it emulated, and what its policy took from the page.
     pub(crate) fn taken_over(&self, id: &str) {
+        self.sync_sockets(id);
         if let Some((tab, takeovers)) = self.with_tab(id, |tab| (tab.id.clone(), tab.takeovers)) {
             self.captures.overtaken(&tab, takeovers);
         }
@@ -1415,6 +1437,7 @@ impl Browser {
                 (resolved, tab.session.clone(), tab.handbacks)
             })
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        self.sync_sockets(id);
         let mark = json!({ "method": HANDED_BACK, "sessionId": session, "params": { "handback": handback } });
         self.cdp.mark(&session, mark);
         self.holds_changed(resolved);
@@ -1768,10 +1791,20 @@ impl Browser {
                 let browser = Arc::clone(self);
                 let info = info.clone();
                 tokio::spawn(async move {
+                    let target = target_id(&info);
                     if let Err(error) = browser.adopt(&info).await {
-                        tracing::warn!(%error, target = target_id(&info), "could not adopt a tab");
+                        tracing::warn!(%error, target, "could not adopt a tab");
                     }
+                    browser.release_popup(target);
                 });
+            }
+            ATTACHED if params["waitingForDebugger"] == true => {
+                let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+                let mut registry = locked(&self.registry);
+                match registry.popups.get_mut(target_id(&params["targetInfo"])) {
+                    Some(paused_by) => *paused_by = Some(session),
+                    None => self.let_go(None, session),
+                }
             }
             "Target.targetInfoChanged" => {
                 let info = &params["targetInfo"];
@@ -1803,7 +1836,6 @@ impl Browser {
                 }
                 self.forget(id, false);
             }
-            REQUEST_PAUSED => self.on_popup_paused(&mut locked(&self.registry), params),
             "Browser.downloadWillBegin" => {
                 let download = Download {
                     guid: params["guid"].as_str().unwrap_or_default().to_owned(),
@@ -2241,6 +2273,7 @@ impl Browser {
                 watcher.on_tab_event(&tab, &event, &children);
             }
         });
+        self.sync_sockets(&id);
         if locked(&self.registry).popups.contains_key(&id) {
             self.sync_interception(&id).await;
             self.cdp
@@ -2560,6 +2593,7 @@ impl Browser {
                 TabChild {
                     kind: *kind,
                     parent,
+                    enforced: Enforced::default(),
                 },
             );
             true
@@ -2570,35 +2604,33 @@ impl Browser {
                 let (id, child) = (id.to_owned(), child.to_owned());
                 tokio::spawn(async move { browser.prepare_child(&id, &child, kind).await });
             }
-            None => {
-                let cdp = Arc::clone(&self.cdp);
-                let (parent, child) = (parent.to_owned(), child.to_owned());
-                // A service worker detached before its resume lands waits on, and its page with it.
-                tokio::spawn(async move {
-                    let _ = cdp.call(RESUME, json!({}), Some(&child)).await;
-                    cdp.notify(DETACH, json!({ "sessionId": child }), Some(&parent));
-                });
-            }
+            None => self.let_go(Some(parent.to_owned()), child.to_owned()),
         }
     }
 
-    /// Readies worker or frame `child` of tab `id`, which waits for it: records its requests,
-    /// pauses a frame's where the tab's are paused, and attaches what it starts in turn. Then it
-    /// runs, whatever failed, so no page waits on it.
+    /// Lets the target that Chromium attached, paused, as session `child` to session `parent`, or
+    /// to the browser's own, run on without that session.
+    fn let_go(&self, parent: Option<String>, child: String) {
+        let cdp = Arc::clone(&self.cdp);
+        // A service worker detached before its resume lands waits on, and its page with it.
+        tokio::spawn(async move {
+            let _ = cdp.call(RESUME, json!({}), Some(&child)).await;
+            cdp.notify(DETACH, json!({ "sessionId": child }), parent.as_deref());
+        });
+    }
+
+    /// Readies worker or frame `child` of tab `id`, which waits for it: holds it to the tab's
+    /// policies, records its requests, and attaches what it starts in turn. Then it runs, whatever
+    /// failed, so no page waits on it.
     async fn prepare_child(&self, id: &str, child: &str, kind: ChildKind) {
+        self.sync_sockets(id);
         let session = Some(child);
         let prepared = async {
             self.cdp
                 .call(NETWORK_ENABLE, network::enable_params(), session)
                 .await?;
             if kind == ChildKind::Frame {
-                let _ordered = self.interception.lock().await;
-                let wanted = self
-                    .with_tab(id, |tab| tab.interception.clone())
-                    .unwrap_or_default();
-                if wanted != Interception::default() {
-                    self.intercept(child, &wanted).await?;
-                }
+                self.sync_interception(id).await;
             }
             self.cdp
                 .call(AUTO_ATTACH, child::auto_attach(true), session)
@@ -2638,7 +2670,7 @@ impl Browser {
 
     /// Fails request `params`, which session `from` paused, when a policy of its tab `tab` blocks
     /// it, the tab's own, then the profile's filters: whether one does.
-    fn blocks(self: &Arc<Self>, tab: &mut Tab, from: Option<&str>, params: &Value) -> bool {
+    fn blocks(self: &Arc<Self>, tab: &mut Tab, from: &str, params: &Value) -> bool {
         let filters = self.filters.borrow().clone();
         let policies = tab.policy().into_iter().chain(
             filters
@@ -2659,7 +2691,7 @@ impl Browser {
         self.cdp.notify(
             "Fetch.failRequest",
             json!({ "requestId": params["requestId"], "errorReason": BLOCKED_BY_CLIENT }),
-            from,
+            Some(from),
         );
         if navigation {
             tab.stopped = Some(blocked.reason.clone());
@@ -2677,33 +2709,10 @@ impl Browser {
         true
     }
 
-    /// Answers request `params`, which the browser's own session paused after any session of its
-    /// page had: it waits while its page is a popup the registry has not adopted yet, whose
-    /// session missed it. One of a tab's main frame goes on unless a policy of the tab blocks it.
-    fn on_popup_paused(self: &Arc<Self>, registry: &mut Registry, params: &Value) {
-        let frame = params["frameId"].as_str().unwrap_or_default();
-        if let Some(waiting) = registry.popups.get_mut(frame) {
-            waiting.push(params.clone());
-            return;
-        }
-        let blocked = registry
-            .tab_mut(frame)
-            .is_some_and(|tab| self.blocks(tab, None, params));
-        if !blocked {
-            self.cdp.notify(
-                CONTINUE_REQUEST,
-                json!({ "requestId": params["requestId"] }),
-                None,
-            );
-        }
-    }
-
-    /// Answers the requests popup `id` waited with, now that its own session intercepts what
-    /// follows them.
-    fn release_popup(self: &Arc<Self>, id: &str) {
-        let mut registry = locked(&self.registry);
-        for params in registry.popups.remove(id).unwrap_or_default() {
-            self.on_popup_paused(&mut registry, &params);
+    /// Lets popup `id` run, now that its own session holds it to its policy or it is no tab.
+    fn release_popup(&self, id: &str) {
+        if let Some(Some(paused_by)) = locked(&self.registry).popups.remove(id) {
+            self.let_go(None, paused_by);
         }
     }
 
@@ -2716,7 +2725,7 @@ impl Browser {
         let Some(tab) = registry.tab_mut(id) else {
             return;
         };
-        if self.blocks(tab, Some(from), params) {
+        if self.blocks(tab, from, params) {
             return;
         }
         let network_id = params["networkId"].as_str();
@@ -2845,6 +2854,7 @@ impl Browser {
     /// its routes match, and none otherwise. A tab with a policy of its own keeps its interception
     /// while the user controls it, though the policy then blocks nothing. While a delay route
     /// holds requests back the tab keeps pausing, since `Fetch.disable` would let them go at once.
+    /// A session that Chromium could not change is changed by the next sync.
     async fn sync_interception(&self, id: &str) {
         let _ordered = self.interception.lock().await;
         let filtering = self.filters.borrow().is_some();
@@ -2859,15 +2869,14 @@ impl Browser {
                     past_service_worker: policed,
                 };
                 let holding = wanted.patterns.is_empty() && !tab.delays.is_empty();
-                (tab.interception != wanted && !holding).then(|| {
-                    tab.interception.clone_from(&wanted);
-                    let frames = tab
-                        .children
-                        .iter()
-                        .filter(|(_, child)| child.kind == ChildKind::Frame)
-                        .map(|(session, _)| session.clone());
-                    let sessions: Vec<String> =
-                        iter::once(tab.session.clone()).chain(frames).collect();
+                (!holding).then(|| {
+                    let sessions: Vec<String> = tab
+                        .sessions()
+                        .filter(|(_, kind, enforced)| {
+                            *kind == ChildKind::Frame && enforced.interception != wanted
+                        })
+                        .map(|(session, ..)| session.to_owned())
+                        .collect();
                     (sessions, wanted)
                 })
             })
@@ -2878,8 +2887,70 @@ impl Browser {
         for session in sessions {
             if let Err(error) = self.intercept(&session, &wanted).await {
                 tracing::debug!(%error, tab = id, "could not change what a tab intercepts");
+                continue;
             }
+            self.with_tab(id, |tab| {
+                if let Some((.., enforced)) = tab.sessions().find(|(known, ..)| *known == session) {
+                    enforced.interception.clone_from(&wanted);
+                }
+            });
         }
+    }
+
+    /// Takes [`NO_SOCKETS`] from tab `id`'s documents and dedicated workers while a policy of its
+    /// own holds it, and leaves them to the documents it loads once none does. It waits for no
+    /// page, which may be stuck: a session runs the script before anything sent to it later.
+    fn sync_sockets(&self, id: &str) {
+        self.with_tab(id, |tab| {
+            let held = tab.policy().is_some();
+            for (session, kind, enforced) in tab.sessions() {
+                match (enforced.no_sockets.take(), held) {
+                    (None, true) => {
+                        enforced.no_sockets = Some(self.take_sockets(session, kind));
+                    }
+                    (Some(taken), false) if kind == ChildKind::Frame => {
+                        self.give_sockets_back(session, taken);
+                    }
+                    (unchanged, _) => enforced.no_sockets = unchanged,
+                }
+            }
+        });
+    }
+
+    /// Runs [`NO_SOCKETS`] in the documents of frame session `session` now and as each loads, or in
+    /// its worker.
+    fn take_sockets(&self, session: &str, kind: ChildKind) -> Reply {
+        let session = Some(session);
+        match kind {
+            ChildKind::Frame => {
+                self.cdp.notify("Page.enable", json!({}), session);
+                self.cdp.ask(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": NO_SOCKETS, "runImmediately": true }),
+                    session,
+                )
+            }
+            ChildKind::Worker => self.cdp.ask(
+                "Runtime.evaluate",
+                json!({ "expression": NO_SOCKETS }),
+                session,
+            ),
+        }
+    }
+
+    /// Stops running the script that `taken` names in the documents session `session` loads.
+    fn give_sockets_back(&self, session: &str, taken: Reply) {
+        let cdp = Arc::clone(&self.cdp);
+        let session = session.to_owned();
+        tokio::spawn(async move {
+            if let Ok(Ok(script)) = taken.await {
+                cdp.notify(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({ "identifier": script["identifier"] }),
+                    Some(&session),
+                );
+            }
+        });
     }
 
     /// Makes `session` catch requests as `wanted`. It does not wait for the page, which may be
@@ -2922,15 +2993,17 @@ impl Browser {
         policy: Option<Arc<dyn RequestPolicy>>,
     ) -> Result<(), BrowserError> {
         if policy.is_some() {
-            self.catching_popups
+            self.pausing_pages
                 .get_or_try_init(|| async {
-                    let (method, params) = interception_call(&[PATTERN.to_owned()]);
-                    self.cdp.call(method, params, None).await.map(drop)
+                    let mut pages = child::auto_attach(true);
+                    pages["filter"] = json!([{ "type": PAGE_TYPE }, { "exclude": true }]);
+                    self.cdp.call(AUTO_ATTACH, pages, None).await.map(drop)
                 })
                 .await?;
         }
         self.with_tab(id, |tab| tab.policy = policy)
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        self.sync_sockets(id);
         self.sync_interception(id).await;
         Ok(())
     }
@@ -3782,18 +3855,29 @@ pub(crate) fn now_millis() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::path::PathBuf;
+    use std::pin::pin;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
     use test_case::test_case;
+    use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast, mpsc, watch};
 
     use super::{
-        APPROVAL_ASKED, Approval, ContextUse, MAX_ENDED_HOLDS, Owner, Registry, Reopen, Tab,
-        TabContext, normalize_url, upload_name,
+        APPROVAL_ASKED, Approval, Browser, ContextUse, Files, MAX_ENDED_HOLDS, Owner, Registry,
+        Reopen, Tab, TabContext, normalize_url, upload_name,
     };
     use crate::BrowserError;
     use crate::approval::Gate;
+    use crate::capture::{Captures, DEFAULT_QUOTA};
+    use crate::cdp::Cdp;
+    use crate::discover::Flavor;
     use crate::hold::{Held, PageMark, Resolution, USED_MEANWHILE};
+    use crate::names::TabNames;
     use crate::observe::Op;
     use crate::perform::Action;
+    use crate::policy::{Paused, Verdict};
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
@@ -3803,6 +3887,7 @@ mod tests {
     const OTHER_SESSION: &str = "s2";
     const REASON: &str = "solve the check";
     const PAGE: &str = "https://example.com/";
+    const PAUSE_REQUESTS: &str = "Fetch.enable";
     const INCOGNITO_CONTEXT: &str = "c1";
     const DEFAULT_CONTEXT: &str = "c0";
     const OTHER_CONTEXT: &str = "c2";
@@ -3822,6 +3907,72 @@ mod tests {
             Owner::Agent,
             &json!({ "url": PAGE }),
         )
+    }
+
+    /// How often a sync of what tab [`TAB`] intercepts asks Chromium to pause its requests, each
+    /// time answered with `answer`.
+    async fn asked_to_pause(
+        browser: &Browser,
+        sent: &mut mpsc::UnboundedReceiver<String>,
+        answer: Value,
+    ) -> usize {
+        let mut asked = 0;
+        let mut syncing = pin!(browser.sync_interception(TAB));
+        loop {
+            tokio::select! {
+                () = &mut syncing => return asked,
+                message = sent.recv() => {
+                    let message: Value = serde_json::from_str(&message.unwrap()).unwrap();
+                    if message["method"] == PAUSE_REQUESTS {
+                        asked += 1;
+                        let mut answer = answer.clone();
+                        answer["id"] = message["id"].clone();
+                        browser.cdp.receive(&answer);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_whose_requests_chromium_did_not_pause_is_asked_for_again() {
+        let (cdp, mut sent) = Cdp::fake();
+        let mut held = tab(TAB, PROJECT, TabContext::Default);
+        held.policy = Some(Arc::new(|_: &Paused<'_>| Verdict::Allow));
+        let browser = Browser {
+            cdp,
+            registry: Mutex::new(Registry {
+                tabs: vec![held],
+                ..Registry::default()
+            }),
+            events: broadcast::Sender::new(1),
+            adopted: watch::Sender::new(0),
+            files: Files {
+                downloads: PathBuf::new(),
+                uploads: PathBuf::new(),
+                incognito: PathBuf::new(),
+                shown: PathBuf::new(),
+                captures: PathBuf::new(),
+            },
+            flavor: Flavor::Full,
+            process: Mutex::default(),
+            filters: watch::channel(None).1,
+            blocked_due: AtomicBool::new(false),
+            interception: AsyncMutex::default(),
+            pausing_pages: OnceCell::new(),
+            holds: watch::Sender::new(0),
+            names: TabNames::default(),
+            user_agent: Value::Null,
+            captures: Arc::new(Captures::new(PathBuf::new(), DEFAULT_QUOTA)),
+        };
+        let refused = json!({ "error": { "message": REASON } });
+        let paused = json!({ "result": {} });
+
+        let first = asked_to_pause(&browser, &mut sent, refused).await;
+        let second = asked_to_pause(&browser, &mut sent, paused.clone()).await;
+        let third = asked_to_pause(&browser, &mut sent, paused).await;
+
+        assert_eq!((first, second, third), (1, 1, 0));
     }
 
     #[test]

@@ -71,6 +71,20 @@ impl Rig {
         }
     }
 
+    /// A server that runs one computer at a time.
+    fn crowded() -> Self {
+        let computers = ComputersConfig {
+            max_running: 1,
+            ..ComputersConfig::default()
+        };
+        Self {
+            server: TestServer::start_with_access(ServerAccess {
+                computers,
+                ..ServerAccess::default()
+            }),
+        }
+    }
+
     /// A new space next to General, held to `limits`.
     fn space(&self, limits: Value) -> SpaceId {
         let space = NewSpace {
@@ -81,6 +95,14 @@ impl Rig {
         };
         let database = SessionDatabase::open_state(&self.server.state_dir).unwrap();
         database.spaces().create(space, OWNER).unwrap().id
+    }
+
+    /// The space of an agent that asks: a new one, or General without spaces to keep apart.
+    fn asking(&self, divided: bool) -> SpaceId {
+        match divided {
+            true => self.space(json!({})),
+            false => GENERAL,
+        }
     }
 
     /// The ID of a session stored under `space`.
@@ -189,6 +211,26 @@ fn create(network: Option<ComputerNetwork>) -> AgentRequest {
         network,
         restrict_admin: false,
     }
+}
+
+fn create_other() -> AgentRequest {
+    let mut other = create(None);
+    if let AgentRequest::Create { name, .. } = &mut other {
+        *name = OTHER_NAME.to_owned();
+    }
+    other
+}
+
+/// The ended update of computer [`NAME`] that an agent runs through `ask`, as it was planned.
+fn updated(ask: impl Fn(AgentRequest) -> Result<Value, String>) -> Value {
+    let plan = ask(on_the_computer("update_plan", 0).unwrap()).unwrap();
+    let update = AgentRequest::Update {
+        names: vec![NAME.to_owned()],
+        restart_followers: false,
+        plan: Some(serde_json::from_value(plan).unwrap()),
+        wait_sec: None,
+    };
+    ask(update).unwrap()
 }
 
 /// Every action the wire knows, in its order.
@@ -335,18 +377,9 @@ fn unshare_revokes_terminal_and_jobs() {
     let rig = Rig::start();
     let (_, borrower, _) = rig.lent(Some(Access::Use));
     rig.upgradable();
-    let names = vec![NAME.to_owned()];
-    let plan = AgentRequest::UpdatePlan {
-        names: names.clone(),
-    };
-    let plan = rig.by(&borrower, plan).unwrap();
-    let update = AgentRequest::Update {
-        names,
-        restart_followers: false,
-        plan: Some(serde_json::from_value(plan).unwrap()),
-        wait_sec: None,
-    };
-    let job = rig.by(&borrower, update).unwrap()["job"].as_u64().unwrap();
+    let job = updated(|request| rig.by(&borrower, request))["job"]
+        .as_u64()
+        .unwrap();
     let terminal = rig.terminal(&borrower);
     let screen = || rig.by(&borrower, AgentRequest::Screen { terminal });
     let status = || {
@@ -366,34 +399,51 @@ fn unshare_revokes_terminal_and_jobs() {
     assert_eq!(status(), Err(UNKNOWN_JOB.to_owned()));
 }
 
+#[test_case(None ; "no_longer_shared")]
+#[test_case(Some(Access::Read) ; "only_to_read")]
+fn a_session_stops_waiting_for_a_computer_it_may_no_longer_use(access: Option<Access>) {
+    let rig = Rig::start();
+    let (_, borrower, _) = rig.lent(Some(Access::Use));
+    let controls = rig.server.server.computers().desktops().controls();
+    controls.handoff(rig.id(), &borrower, None, None).unwrap();
+    rig.share(access);
+
+    rig.by(&borrower, on_the_computer("forget_wait", 0).unwrap())
+        .unwrap();
+
+    assert!(controls.holds().borrow().is_empty());
+}
+
 /// Without spaces to keep apart, the refusal still names what runs.
 #[test_case(false ; "without_spaces")]
 #[test_case(true ; "with_spaces")]
 fn capacity_is_anonymous(divided: bool) {
-    let computers = ComputersConfig {
-        max_running: 1,
-        ..ComputersConfig::default()
-    };
-    let rig = Rig {
-        server: TestServer::start_with_access(ServerAccess {
-            computers,
-            ..ServerAccess::default()
-        }),
-    };
+    let rig = Rig::crowded();
     rig.answer(from_space(GENERAL, create(None))).unwrap();
-    let asking = match divided {
-        true => rig.space(json!({})),
-        false => GENERAL,
-    };
-    let mut second = create(None);
-    if let AgentRequest::Create { name, .. } = &mut second {
-        *name = OTHER_NAME.to_owned();
-    }
+    let asking = rig.asking(divided);
 
-    let refused = rig.answer(from_space(asking, second)).unwrap_err();
+    let refused = rig.answer(from_space(asking, create_other())).unwrap_err();
 
     let (names, anonymous) = (refused.contains(NAME), refused == NO_ROOM);
     assert_eq!((names, anonymous), (!divided, divided), "{refused}");
+}
+
+/// The stopped computer has to start for its update.
+#[test_case(false ; "without_spaces")]
+#[test_case(true ; "with_spaces")]
+fn an_update_without_room_is_anonymous(divided: bool) {
+    let rig = Rig::crowded();
+    let asking = rig.asking(divided);
+    let asked = |request| rig.answer(from_space(asking, request));
+    asked(create(None)).unwrap();
+    asked(on_the_computer("stop", 0).unwrap()).unwrap();
+    rig.answer(from_space(GENERAL, create_other())).unwrap();
+
+    let ended = updated(asked);
+
+    let failed = ended["items"][0]["result"]["error"].as_str().unwrap();
+    let (names, anonymous) = (failed.contains(OTHER_NAME), failed == NO_ROOM);
+    assert_eq!((names, anonymous), (!divided, divided), "{failed}");
 }
 
 /// A session of the space may not ask at all, and one of General it is shared with hears why the
@@ -519,19 +569,10 @@ fn an_agents_update_opens_no_mirrors_its_space_blocks() {
     let rig = Rig::start();
     let space = rig.space(json!({"websites": {"only": [WEBSITE]}}));
     rig.upgradable();
-    let answered = |request| rig.answer(from_space(space, request)).unwrap();
-    answered(create(None));
-    let names = vec![NAME.to_owned()];
+    let asked = |request| rig.answer(from_space(space, request));
+    asked(create(None)).unwrap();
 
-    let plan = answered(AgentRequest::UpdatePlan {
-        names: names.clone(),
-    });
-    let ended = answered(AgentRequest::Update {
-        names,
-        restart_followers: false,
-        plan: Some(serde_json::from_value(plan).unwrap()),
-        wait_sec: None,
-    });
+    let ended = updated(asked);
 
     assert_eq!(ended["items"][0]["result"]["result"], SKIPPED);
 }
