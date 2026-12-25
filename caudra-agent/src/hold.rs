@@ -104,7 +104,7 @@ pub(crate) mod tests {
         change(state, space, |space| space.paused = paused);
     }
 
-    fn limit(state: &StateDir, space: SpaceId, limits: Value) {
+    pub(crate) fn limit(state: &StateDir, space: SpaceId, limits: Value) {
         change(state, space, |space| {
             space.limits = from_value(limits).unwrap();
         });

@@ -2283,6 +2283,7 @@ CREATE INDEX sessions_listing ON sessions(
 "#;
 const LISTING_FINGERPRINT_QUERY: &str = "SELECT id, title, cwd, model, pin_order, archived_at \
      FROM sessions ORDER BY updated_at DESC, id DESC";
+const OUTSIDE_GENERAL_QUERY: &str = "SELECT id, space_id FROM sessions WHERE space_id IS NOT ?1";
 const LOCAL_SESSION_LOCATIONS_QUERY: &str = "SELECT id, title, cwd, updated_at, write_version FROM sessions \
      WHERE ?1 IS NULL OR cwd = ?1 ORDER BY updated_at DESC, id DESC";
 /// Looks the space up once the page is cut: `sessions_listing` does not hold it,
@@ -4353,9 +4354,7 @@ impl SessionDatabase {
     pub fn sessions_outside_general(
         &self,
     ) -> Result<HashMap<SessionId, Option<SpaceId>>, SessionError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT id, space_id FROM sessions WHERE space_id IS NOT ?1")?;
+        let mut statement = self.connection.prepare(OUTSIDE_GENERAL_QUERY)?;
         let mut rows = statement.query([spaces::GENERAL.to_string()])?;
         let mut outside = HashMap::new();
         while let Some(row) = rows.next()? {
@@ -11183,6 +11182,8 @@ mod tests {
     const OUTCOME_SPLITS_ROWS: &str = "each outcome keeps a row of its own";
     const TOOL_HISTORY_OUTLIVES_SESSION: &str =
         "forgetting a transcript must not erase what the project did";
+    const LISTING_INDEX: &str = "sessions_listing";
+    const SPACE_INDEX: &str = "sessions_by_space";
     const MIGRATED_MATCHES_FRESH: &str =
         "a migrated database must end with exactly the schema a fresh one gets";
     const MIGRATION_KEEPS_TRANSCRIPTS: &str =
@@ -20615,10 +20616,11 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    #[test_case(LISTING_FINGERPRINT_QUERY ; "fingerprint")]
-    #[test_case(LOCAL_SESSION_LOCATIONS_QUERY ; "locations")]
-    #[test_case(LOCAL_SESSION_PAGE_QUERY ; "page")]
-    fn a_session_listing_reads_only_the_listing_index(query: &str) {
+    #[test_case(LISTING_FINGERPRINT_QUERY, LISTING_INDEX ; "fingerprint")]
+    #[test_case(LOCAL_SESSION_LOCATIONS_QUERY, LISTING_INDEX ; "locations")]
+    #[test_case(LOCAL_SESSION_PAGE_QUERY, LISTING_INDEX ; "page")]
+    #[test_case(OUTSIDE_GENERAL_QUERY, SPACE_INDEX ; "outside_general")]
+    fn a_session_listing_reads_only_its_index(query: &str, index: &str) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
         let mut statement = database
@@ -20634,7 +20636,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
         assert!(
             plan.iter()
-                .any(|step| step.contains("COVERING INDEX sessions_listing")),
+                .any(|step| step.contains(&format!("COVERING INDEX {index}"))),
             "{plan:?}"
         );
     }

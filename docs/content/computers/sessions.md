@@ -154,7 +154,7 @@ cd ~/workspace/shop
 |---|---|
 | `--directory DIR` | Work in this folder of the workspace. Defaults to the current one |
 | `--session ID` | Continue this session of the computer |
-| `--model MODEL` | Use one of the allowed models. Defaults to the first |
+| `--model MODEL` | Use one of the allowed models. Defaults to the first one that the computer's [space](/docs/spaces/) allows |
 | `--allow-changes` | Let the agent change files and run commands. You approve each call on the hub, never in the computer |
 
 The command prints the answer as it arrives and exits with 1 when the turn did not finish. The session appears on the **Sessions** tab like any other. The hub applies the limits, so no program in the computer can raise them.

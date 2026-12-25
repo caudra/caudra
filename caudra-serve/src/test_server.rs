@@ -26,7 +26,7 @@ use caudra_docs::Library;
 use caudra_integrations::transport::{Request, Response, Transport, TransportError};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{OpenSession, SessionLease};
+use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE, SessionLease};
 use flate2::read::GzDecoder;
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -34,6 +34,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::header::ORIGIN;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use reqwest::{Client, Request as ClientRequest, RequestBuilder};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite, ReadBuf};
@@ -69,6 +70,7 @@ pub(crate) const OWN_CONFIG_DONE: &str = "ran to its end with a config of its ow
 const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 /// Set to `1`, rewrites the web client's fixtures instead of checking them.
 const BLESS: &str = "CAUDRA_SERVE_BLESS";
+const HIDE_SPACES: &str = "ALTER TABLE spaces RENAME TO hidden_spaces";
 
 /// Long enough for any request a test makes, so a server that never answers
 /// fails the test instead of hanging it.
@@ -148,6 +150,14 @@ pub(crate) fn own_acp_path() -> String {
 /// `path` among the services of the server's own node.
 pub(crate) fn self_path(path: &str) -> String {
     format!("{SELF_PREFIX}{path}")
+}
+
+/// Leaves the spaces saved in `state` unreadable.
+pub(crate) fn hide_spaces(state: &StateDir) {
+    Connection::open(state.path().join(SESSIONS_DB_FILE))
+        .unwrap()
+        .execute_batch(HIDE_SPACES)
+        .unwrap();
 }
 
 /// Checks `value` against the web client's fixture `name` in `directory`, so

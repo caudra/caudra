@@ -464,13 +464,19 @@ impl SearchRequest {
             ..HistoryQuery::new(self.words, scope)
         };
         let database = SessionDatabase::open_read_only(state_dir)?;
-        let tree = spaces::open(state_dir)?.spaces().tree()?;
-        let outside = if tree.is_used() {
-            database.sessions_outside_general()?
-        } else {
+        let tree = spaces::open(state_dir)
+            .map_err(SessionsRefusal::from)
+            .and_then(|opened| Ok(opened.spaces().tree()?));
+        let unused = tree.as_ref().is_ok_and(|tree| !tree.is_used());
+        let outside = if unused {
             HashMap::new()
+        } else {
+            database.sessions_outside_general()?
         };
-        let within = self.space.map(|space| tree.within(space));
+        let within = match self.space {
+            Some(space) => Some(tree?.within(space)),
+            None => None,
+        };
         let picked = |session| {
             within.as_ref().is_none_or(|within| {
                 let space = outside.get(&session).copied().unwrap_or(Some(GENERAL));
@@ -739,7 +745,7 @@ pub(crate) mod tests {
     use crate::projects::{self, SESSION_PATH};
     use crate::removals::IdleClose;
     use crate::take_over::TAKE_OVER_PATH;
-    use crate::test_server::{Echo, Reply, TestServer, self_path, web_fixture};
+    use crate::test_server::{Echo, Reply, TestServer, hide_spaces, self_path, web_fixture};
 
     const MODEL: &str = "test/model";
     const BEST: &str = "rotate the deploy keys before the deploy";
@@ -1244,6 +1250,18 @@ pub(crate) mod tests {
         assert_eq!(found(inner), [of_inner].into());
         assert_eq!(found(other), [of_other].into());
         assert_eq!(found(SpaceId::generate()), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_search_in_every_space_answers_while_the_spaces_cannot_be_read() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let id = seed(&server.state_dir, &cwd, BEST);
+        hide_spaces(&server.state_dir);
+
+        assert_eq!(search_ids(&server, SEARCHED, None), [id]);
+        let refused = get(&server, &space_search_path(&GENERAL.to_string()));
+        assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// A page reconnecting a chat hears where its session works.

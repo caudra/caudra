@@ -3535,8 +3535,8 @@ mod tests {
     use caudra_storage::project_identity::ProjectId;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{
-        OpenSession, PermissionMode, SESSIONS_DB_FILE, Session, SessionDatabase, SessionError,
-        SessionLease, TitleSource,
+        OpenSession, PermissionMode, Session, SessionDatabase, SessionError, SessionLease,
+        TitleSource,
     };
     use caudra_storage::spaces::limits::Limits as SpaceLimits;
     use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
@@ -3547,7 +3547,6 @@ mod tests {
     use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError, ProcessGroups};
     use http::header::CONTENT_TYPE;
     use http::{Method, StatusCode};
-    use rusqlite::Connection;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -3580,7 +3579,7 @@ mod tests {
     };
     use crate::test_server::{
         Echo, FakeHost, Hosted, Reply, Stops, TestServer, UNFINISHED_BODY, WORKTREES_DIRECTORY,
-        projects_hosted_by, projects_of, self_path,
+        hide_spaces, projects_hosted_by, projects_of, self_path,
     };
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError, Server};
 
@@ -3691,7 +3690,6 @@ mod tests {
     const SPACE: &str = "Caudra";
     const OTHER_SPACE: &str = "Client";
     const SPACES_ACTOR: &str = "test";
-    const HIDE_SPACES: &str = "ALTER TABLE spaces RENAME TO hidden_spaces";
     const EFFORT: &str = "low";
     const RELATIVE: &str = "some/where";
     const FOREIGN: &str = "/elsewhere";
@@ -5869,17 +5867,20 @@ mod tests {
     #[test]
     fn projects_stay_in_their_spaces_while_the_store_cannot_be_read() {
         let fixture = Fixture::new();
-        bound_folder(&fixture);
+        let (root, _) = bound_folder(&fixture);
+        fixture.session_in(&root);
         let state = fixture.saved_state();
         space(&SessionDatabase::open_state(&state).unwrap(), SPACE);
-        assert_eq!(fixture.only_project().spaces, [GENERAL]);
+        let listed = || {
+            let project = fixture.only_project();
+            (project.spaces, project.sessions[0].space)
+        };
+        let undecided = Some(None);
+        assert_eq!(listed(), (vec![GENERAL], undecided));
 
-        Connection::open(state.path().join(SESSIONS_DB_FILE))
-            .unwrap()
-            .execute_batch(HIDE_SPACES)
-            .unwrap();
+        hide_spaces(&state);
 
-        assert_eq!(fixture.only_project().spaces, [GENERAL]);
+        assert_eq!(listed(), (vec![GENERAL], undecided));
     }
 
     /// Someone who never used spaces reads a project byte for byte as it was

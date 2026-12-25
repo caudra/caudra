@@ -15,7 +15,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::cdp::{Cdp, CdpError, Event};
-use crate::policy::{self, BLOCKED_BY_CLIENT, DOCUMENT, REQUEST_STAGE, RequestPolicy};
+use crate::policy::{self, BLOCKED_BY_CLIENT, DOCUMENT, NO_SOCKETS, REQUEST_STAGE, RequestPolicy};
 use crate::routes::CONTINUE_REQUEST;
 use crate::tabs::Browser;
 
@@ -291,7 +291,8 @@ pub async fn screenshot(
     let session = throwaway.session().to_owned();
     let (loaded, load) = oneshot::channel();
     let mut pattern = json!({ "urlPattern": "*", "requestStage": REQUEST_STAGE });
-    if policy.is_none() {
+    let held = policy.is_some();
+    if !held {
         pattern["resourceType"] = json!(DOCUMENT);
     }
     tokio::spawn(serve_page(
@@ -322,6 +323,14 @@ pub async fn screenshot(
         ),
     ] {
         cdp.call(method, params, session).await?;
+    }
+    if held {
+        cdp.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": NO_SOCKETS }),
+            session,
+        )
+        .await?;
     }
     let navigated = cdp
         .call_within(
