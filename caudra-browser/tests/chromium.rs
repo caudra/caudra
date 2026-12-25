@@ -569,9 +569,11 @@ const OVERHEAD_DECISIONS: u32 = 10_000;
 /// The load time of the page in its own clock, in milliseconds.
 const LOAD_MILLIS: &str = "performance.getEntriesByType('navigation')[0].duration";
 const AHEAD: &str = "/ahead";
-/// Has Chromium connect to [`OTHER_SITE`] and load its second page ahead of a visit.
+/// Has Chromium connect to [`OTHER_SITE`] and load its second page ahead of a visit. It asks for
+/// [`ASKED`] after more requests than Chromium takes to do so.
 const AHEAD_PAGE: &str = r#"<!doctype html><title>Ahead</title><link rel="preconnect" href="{other}">
-<script type="speculationrules">{ "prefetch": [{ "urls": ["{other}/second"] }], "prerender": [{ "urls": ["{other}/second"] }] }</script>"#;
+<script type="speculationrules">{ "prefetch": [{ "urls": ["{other}/second"] }], "prerender": [{ "urls": ["{other}/second"] }] }</script>
+<script type="module">for (let image = 0; image < 5; image++) await fetch('/image'); fetch('/asked')</script>"#;
 const SCRIPTED: &str = "/scripted";
 /// A story only the page's script writes, long enough to read as the page's content.
 const SCRIPTED_PAGE: &str = r#"<!doctype html><title>Scripted</title><main id="main"></main>
@@ -5119,7 +5121,8 @@ async fn a_navigation_a_policy_stops_says_why_and_leaves_the_agent_its_tab(path:
     assert!(site.heads_for(SECOND).is_empty());
 }
 
-/// Interception sees nothing Chromium does ahead of a visit.
+/// Interception sees nothing Chromium does ahead of a visit. Chromium loads the next page ahead
+/// only while someone watches the one before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn chromium_never_connects_to_a_site_ahead_of_a_visit_the_policy_blocks() {
     let Some(lab) = lab() else { return };
@@ -5127,7 +5130,13 @@ async fn chromium_never_connects_to_a_site_ahead_of_a_visit_the_policy_blocks() 
     let ahead = html(&AHEAD_PAGE.replace(OTHER_SITE, &other.site));
     let site = Recorder::new(vec![(AHEAD, ahead)]);
     lab.block(SECOND);
-    let tab = open_url(&lab, format!("{}{AHEAD}", site.site)).await;
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let _watcher = browser.attach(&tab).await.unwrap();
+    run(&lab, navigating(&tab, &format!("{}{AHEAD}", site.site)))
+        .await
+        .unwrap();
+    site.asked_for(ASKED, 1).await;
 
     let visited = run(&lab, navigating(&tab, &format!("{}{SECOND}", other.site))).await;
 
