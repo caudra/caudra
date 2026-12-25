@@ -1567,6 +1567,7 @@ mod tests {
     use crate::agent::goal_progress::{Judgement, MAX_STALLED_TURNS};
     use crate::agent::judging::{TOOL_ERROR_LINE, TOOL_RESULT_LINE, UNNAMED_TOOL};
     use crate::hooks::clock::FakeClock;
+    use caudra_config::ModelRefusal;
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{
         CacheKey, ImageMediaType, ImageSource, ModelInfo, ProviderEvent, Role, StreamResponse,
@@ -2478,12 +2479,13 @@ mod tests {
             let provider: Arc<dyn Provider> = Arc::new(NullProvider);
             let current = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
             let policy = ModelPolicy::new(&[], &["anthropic/claude-opus*".into()]).unwrap();
+            let excluded = "anthropic/claude-opus-4-6".to_owned();
 
             let disallowed = resolve_evaluator(
                 GOAL_EVALUATOR_ROLE,
                 &provider,
                 &current,
-                Some(Binding::Exact("anthropic/claude-opus-4-6".into())),
+                Some(Binding::Exact(excluded.clone())),
                 Timeouts::default(),
                 &policy,
                 &CancelToken::none(),
@@ -2492,7 +2494,8 @@ mod tests {
             .await
             .err()
             .expect("disallowed exact model should fail");
-            assert!(disallowed.to_string().contains("not allowed"));
+            let refusal = ModelRefusal::Settings(excluded).to_string();
+            assert!(disallowed.to_string().contains(&refusal), "{disallowed}");
         });
     }
 
