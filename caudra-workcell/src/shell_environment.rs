@@ -173,6 +173,7 @@ mod tests {
         let config = ShellEnvConfig {
             pass: vec![EnvPattern::Exact(MISSING.into())],
             set: BTreeMap::from([(SET_NAME.into(), SECRET_VALUE.into())]),
+            ..ShellEnvConfig::default()
         };
         assert_eq!(
             summary(&config, None, &HubLayer::default(), Vec::new()),

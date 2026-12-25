@@ -51,7 +51,8 @@ impl SpaceShellEnv {
     /// What the user wrote in `config` reaches every space, but outside General no entry the hub
     /// chose another value for, or none. A remembered secret reaches the space that remembers it,
     /// where it wins over any other value, and those it is shared with, where it only fills a
-    /// name that is free.
+    /// name that is free. One deleted or moved since `config` was loaded, which still holds its
+    /// value, reaches nobody through it.
     pub fn of(config: &ShellEnvConfig, space: &SpaceContext) -> Self {
         let mut env = Self {
             config: config.clone(),
@@ -67,11 +68,11 @@ impl SpaceShellEnv {
         }
         env.config.set.retain(|name, _| {
             let remembered = is_remembered_secret(state, name);
-            let visible = view.sees(ItemKind::Secret, name);
-            if remembered && visible {
+            let visible = remembered && view.sees(ItemKind::Secret, name);
+            if visible {
                 env.secrets.insert(name.clone());
             }
-            !remembered || visible
+            visible || !(remembered || is_remembered(state, &config.written, name))
         });
         for shared in view.tree().items() {
             if shared.kind == ItemKind::Secret
@@ -921,6 +922,25 @@ mod tests {
         move_remembered(fixture.state_dir(), &fixture.config, &key, GENERAL).unwrap();
         assert_eq!(fixture.values(GENERAL), [entry(NAME, VALUE)]);
         assert_eq!(fixture.values(lender), []);
+    }
+
+    #[test]
+    fn a_moved_secret_leaves_the_sessions_that_loaded_it_before() {
+        let fixture = Fixture::new(None);
+        let [borrower, lender] = [BORROWER, LENDER].map(|name| fixture.space(name));
+        fixture.remember(NAME, VALUE);
+        let loaded = fixture.shell_env();
+
+        move_remembered(fixture.state_dir(), &fixture.config, NAME, lender).unwrap();
+
+        let received = [GENERAL, borrower, lender].map(|space| {
+            let space = SpaceContext::enter(fixture.state_dir(), None, space).unwrap();
+            SpaceShellEnv::of(&loaded, &space)
+                .config
+                .set
+                .contains_key(NAME)
+        });
+        assert_eq!(received, [false, false, true]);
     }
 
     #[test]

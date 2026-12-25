@@ -7128,6 +7128,7 @@ mod tests {
                 EnvPattern::Exact(SHELL_ENV_OVERRIDDEN.0.into()),
             ],
             set: BTreeMap::from([(SHELL_ENV_OVERRIDDEN.0.into(), SHELL_ENV_CONFIGURED.into())]),
+            ..ShellEnvConfig::default()
         };
         let names = [
             SHELL_ENV_EXACT.0,
