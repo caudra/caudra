@@ -120,6 +120,12 @@ pub trait WakeAdmission: Send + Sync {
         let _ = (store, agent);
         Ok(())
     }
+    /// Why no session may run on the machine `node` now, for mail to one there
+    /// that no agent holds.
+    fn blocked(&self, node: &str) -> Option<String> {
+        let _ = node;
+        None
+    }
     /// A wake [`Self::admit`] let start has finished. One that was `put_off`
     /// started nothing and does not count.
     fn finished(&self, agent: &AgentId, put_off: bool) {
@@ -216,6 +222,12 @@ impl<S: MailStore> RouterState<S> {
             Some(admission) => admission.check_home(&mut self.store, agent),
             None => Ok(()),
         }
+    }
+
+    /// Why the machine of `endpoint` may run no session now.
+    pub(super) fn blocked(&self, endpoint: u64) -> Option<String> {
+        let machine = &self.endpoints.get(&endpoint)?.node.id;
+        self.wakes.admission.as_ref()?.blocked(machine)
     }
 
     pub(super) fn admission(

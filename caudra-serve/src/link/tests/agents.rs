@@ -15,12 +15,13 @@ use caudra_agent::cancel::CancelToken;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::commission::GuidanceFrom;
 use caudra_agent::peers::hub::{
-    LIMITS_UNREAD, MAIL_RETENTION, MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview,
+    LIMITS_UNREAD, MAIL_RETENTION, MailStore, NODE_UNLINKED, RECIPIENT_BLOCKED, SqliteMailStore,
+    WorkReview,
 };
 use caudra_agent::peers::setup::{HubReach, SetupReport};
 use caudra_agent::peers::{
     HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
-    STATUS_HELD, handle_address, history_retention,
+    STATUS_HELD, STATUS_UNAVAILABLE, handle_address, history_retention,
 };
 use caudra_agent::projects::sync::SpacesReport;
 use caudra_agent::projects::{self, operator};
@@ -58,7 +59,7 @@ use tokio::task::spawn_blocking;
 
 use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::hub_provider_accounts::manage;
-use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
+use super::mail::{Machine, REQUEST, TEXT, listed, listing, messaging, routing_mail};
 use super::spaces::{
     BLOCKED_FIELD, NEVER_SYNCED, SPACES_FIELD, database, knows_spaces, project, space,
 };
@@ -914,6 +915,30 @@ fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unb
             delivered();
         }
     }
+}
+
+/// Nothing queues mail to the own address of a session.
+#[test]
+fn mail_to_a_session_is_refused_while_its_machine_may_hold_none() {
+    let rig = routing_mail(None);
+    let links = rig.hub.server.links().unwrap();
+    links.say(knows_spaces);
+    let [sender, recipient] = [(); 2].map(|()| Machine::linked(&rig));
+    let [from, to] = [&sender, &recipient].map(|machine| machine.register(None));
+    let target = listed(&from, to.session_id()).target;
+    new_space(&rig, SPACE);
+    assert!(links.spaces().look());
+
+    let request = RequestIdentity::Call(REQUEST.into());
+    let receipt = block_on(from.send(&target, TEXT, None, request)).unwrap();
+
+    let blocked = links.blocked(&recipient.id).unwrap();
+    assert_eq!(receipt.status, STATUS_UNAVAILABLE);
+    assert_eq!(
+        receipt.reason,
+        Some(format!("{RECIPIENT_BLOCKED} {blocked}"))
+    );
+    assert!(!to.has_pending());
 }
 
 #[test]

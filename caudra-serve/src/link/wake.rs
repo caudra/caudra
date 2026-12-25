@@ -7,8 +7,8 @@
 use std::sync::{Arc, Weak};
 
 use caudra_agent::peers::hub::{
-    AdmissionRefusal, AdmissionRequest, Budgets, MailStore, Stage, WakeAdmission, WakeHost,
-    WakeRequest, WakeSender,
+    AdmissionRefusal, AdmissionRequest, Budgets, MailStore, WakeAdmission, WakeHost, WakeRequest,
+    WakeSender,
 };
 use caudra_agent::peers::mail::MailFuture;
 use caudra_link::LinkError;
@@ -61,9 +61,9 @@ pub(crate) struct AgentWaker {
     runtime: Handle,
 }
 
-/// Keeps the mail for a conversation that is open on a machine waiting while
-/// the machine may hold no session. Whatever else mail has to pass is up to
-/// `budgets`.
+/// Keeps the mail for the agents of a machine waiting while the machine may
+/// hold no session, and says why, so that mail for its other sessions is
+/// refused. Whatever else mail has to pass is up to `budgets`.
 struct Admission {
     links: Weak<LinkHub>,
     budgets: Budgets,
@@ -75,14 +75,6 @@ impl WakeAdmission for Admission {
         store: &mut dyn MailStore,
         request: &AdmissionRequest<'_>,
     ) -> Result<(), AdmissionRefusal> {
-        if request.stage == Stage::Drain
-            && let Some(recipient) = request.recipient
-            && let Some(links) = self.links.upgrade()
-            && let Some(agent) = store.agent(recipient).map_err(AdmissionRefusal::Store)?
-            && let Some(blocked) = links.blocked(&agent.node)
-        {
-            return Err(AdmissionRefusal::Limit(blocked));
-        }
         self.budgets.admit(store, request)
     }
 
@@ -91,7 +83,15 @@ impl WakeAdmission for Admission {
         store: &mut dyn MailStore,
         agent: &AgentId,
     ) -> Result<(), AdmissionRefusal> {
-        self.budgets.check_home(store, agent)
+        let home = store.agent(agent).map_err(AdmissionRefusal::Store)?;
+        match home.and_then(|home| self.blocked(&home.node)) {
+            Some(blocked) => Err(AdmissionRefusal::Limit(blocked)),
+            None => self.budgets.check_home(store, agent),
+        }
+    }
+
+    fn blocked(&self, node: &str) -> Option<String> {
+        self.links.upgrade()?.blocked(node)
     }
 
     fn finished(&self, agent: &AgentId, put_off: bool) {

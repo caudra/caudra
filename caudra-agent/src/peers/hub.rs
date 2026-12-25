@@ -138,6 +138,8 @@ pub const INVALID_MAIL: &str = "The hub refused a message with invalid metadata 
 pub const NO_ANSWER: &str =
     "The recipient's machine did not answer in time; it may have taken the message";
 pub const RECIPIENT_BACKLOG: &str = "The recipient's machine is not reading its mail";
+/// Precedes why the machine may run no session.
+pub const RECIPIENT_BLOCKED: &str = "The recipient's machine takes no mail now.";
 pub const HUB_STORE: &str = "The hub could not store the message";
 pub const ALIAS_HELD: &str = "The hub granted this messaging name to a live session on";
 pub const INVALID_CAUSE: &str =
@@ -3071,6 +3073,10 @@ impl<S: MailStore> RouterState<S> {
             };
             if self.paused {
                 return answer(STATUS_UNAVAILABLE, MAIL_PAUSED);
+            }
+            if let Some(blocked) = self.blocked(recipient) {
+                let reason = format!("{RECIPIENT_BLOCKED} {blocked}");
+                return answer(STATUS_UNAVAILABLE, &reason);
             }
             let rate_key = agent.map_or_else(|| target.to_owned(), |agent| agent.to_string());
             let linked = self
