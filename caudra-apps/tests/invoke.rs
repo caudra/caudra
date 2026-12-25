@@ -23,6 +23,7 @@ use caudra_storage::apps::{
 };
 use caudra_storage::id::AppId;
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::GENERAL;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -381,7 +382,12 @@ fn a_page_of_runs_past_the_cap_is_cut_to_it() {
 #[test]
 fn the_installed_list_names_the_active_revision_and_its_header() {
     let fixture = fixture();
-    let [installed] = fixture.apps.installed().unwrap().try_into().unwrap();
+    let [installed] = fixture
+        .apps
+        .installed(|_| true)
+        .unwrap()
+        .try_into()
+        .unwrap();
     assert_eq!(installed.meta.name, APP);
     assert_eq!(
         Some(installed.revision),
@@ -1278,7 +1284,7 @@ fn a_change_planned_before_a_role_was_bound_otherwise_is_refused() {
     let example =
         Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(CONNECTED_EXAMPLE)).unwrap();
 
-    let published = apps.publish_over(&example, Some(&second), &read, &read);
+    let published = apps.publish_over(GENERAL, &example, Some(&second), &read, &read);
     let rolled_back = apps.rollback(TRIAGE, &first, &second, &read, &read);
 
     for refused in [published, rolled_back] {

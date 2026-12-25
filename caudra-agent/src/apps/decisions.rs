@@ -25,7 +25,6 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::SpaceContext;
 use caudra_decision::DecisionError;
 use caudra_storage::StateDir;
-use caudra_storage::spaces::ItemKind;
 use futures_lite::future;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -155,17 +154,16 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
 
-/// Asks `call` of the apps' service of `state` in the space the app belongs to, remembering
-/// whether the engine refused its key. Blocks.
+/// Asks `call` of the apps' service of `state` in `space`, remembering whether the engine
+/// refused its key. Blocks.
 pub(crate) fn decide(
     state: &StateDir,
+    space: &SpaceContext,
     call: DecisionCall,
     cancel: &CancelToken,
 ) -> Result<Value, DecisionFailure> {
     let built = service(state)?;
-    let space = SpaceContext::enter_home(state, ItemKind::App, &call.origin.app)
-        .map_err(|refusal| HostFailure::new(FailureKind::Refused, refusal.to_string()))?;
-    let answer = ask(&built.decisions.in_space(&space), call, cancel);
+    let answer = ask(&built.decisions.in_space(space), call, cancel);
     let refused = match &answer {
         Ok(_) => false,
         Err(failure) if failure.cause == Some(DecisionCause::Refused) => true,

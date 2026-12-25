@@ -29,22 +29,26 @@ use std::time::Duration;
 use caudra_apps::bindings::Available;
 use caudra_apps::connections::through_hub;
 use caudra_apps::{
-    AppLimits, Apps, ConnectionAnswer, ConnectionCall, HostFailure, HttpAnswer, InvokeError,
-    OutboundRequest, TriggerPolicy,
+    AppLimits, Apps, ConnectionAnswer, ConnectionCall, FailureKind, HostFailure, HttpAnswer,
+    InvokeError, OutboundRequest, TriggerPolicy,
 };
 use caudra_config::AppsConfig;
 use caudra_config::decisions::DecisionsConfig;
+use caudra_config::limits::Refusal;
 use caudra_config::shell_env::ShellEnvConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_integrations::connection::Http;
 use caudra_integrations::cutoff::Cutoff;
 use caudra_integrations::hub::AppConnection;
 use caudra_integrations::{Hub, default_transport};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::ItemKind;
 use thiserror::Error;
 
 pub use self::decisions::decisions_target;
-use self::host::SecretSources;
+use self::host::{AgentAppHost, SecretSources};
+use crate::cancel::CancelToken;
 
 /// A request on its way. Dropping it cancels the request.
 pub type Sending = Pin<Box<dyn Future<Output = Result<HttpAnswer, HostFailure>> + Send>>;
@@ -153,13 +157,26 @@ pub fn configure(
     };
 }
 
-/// Where a call from the web UI looks a secret up: the global `[agent.shell_env]`, then this
-/// process's environment. No session is behind the call, so no session's secrets are.
-pub fn web_secrets() -> SecretSources {
-    SecretSources {
+/// The host of a call of `app` no agent makes, from the web UI or a trigger. The app's own space
+/// limits it and pays for it. No session is behind the call, so it looks a secret up in the
+/// global `[agent.shell_env]`, then in this process's environment. Blocks.
+pub fn home_host(
+    state: &StateDir,
+    app: &str,
+    cancel: CancelToken,
+) -> Result<AgentAppHost, Refusal> {
+    let space = SpaceContext::enter_home(state, ItemKind::App, app)?;
+    let secrets = SecretSources {
         session: None,
         shell_env: settings().shell_env,
-    }
+    };
+    let host = AgentAppHost::new(space, secrets, Some(connections(state)), cancel);
+    Ok(host.serving_in(Some(state.clone())))
+}
+
+/// What an app is told of a call that the limits it runs under refuse.
+fn refused(refusal: Refusal) -> HostFailure {
+    HostFailure::new(FailureKind::Refused, refusal.to_string())
 }
 
 fn settings() -> Settings {

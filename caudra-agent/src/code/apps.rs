@@ -6,6 +6,10 @@
 //! started, so a call refuses an app published again since. Builtin modules and MCP
 //! servers keep their names: an app whose name one of them holds stays reachable only through
 //! `apps.call`.
+//!
+//! An agent sees the apps of its space and the ones shared with it, and is told the same of any
+//! other app as of one nobody installed. What it calls runs within the limits of both spaces,
+//! and its own pays.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,11 +26,13 @@ use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, TriggerKind, TriggerSpec, parse_app, run_tests, validate_dir,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
-use caudra_storage::apps::{AppBinding, Principal, RunRecord, SourceUse};
+use caudra_storage::apps::{AppBinding, AppError, Principal, RunRecord, SourceUse};
 use caudra_storage::auth::now_millis;
-use caudra_storage::id::{AppRunId, SessionRef};
+use caudra_storage::id::{AppRunId, SessionRef, SpaceId};
+use caudra_storage::spaces::{Access, ItemKind};
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
 use tracing::warn;
@@ -45,6 +51,7 @@ use super::output::CodeCall;
 use super::runner::{ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptName};
 use super::types::{Fallback, Param, Type};
 use crate::apps::health::{Dependencies, assessments};
+use crate::apps::held::SpaceConnections;
 use crate::apps::host::{AgentAppHost, SecretSources};
 use crate::apps::mcp::{self, DISCOVERY_TIMEOUT, McpPool};
 use crate::apps::{Connections, connections, decisions_target, shared};
@@ -59,11 +66,13 @@ use crate::permissions::{
 };
 use crate::scratch;
 use crate::tools::native::peers;
-use crate::tools::registry::{PermissionIntent, PermissionScopes};
+use crate::tools::registry::{PermissionIntent, PermissionScopes, ToolError};
 use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolFailure, native};
 
 const NO_STATE: &str = "apps are unavailable: Caudra has no state directory";
 const NO_UI: &str = "has no UI: add ui/index.tsx and publish it again.";
+const TOO_LITTLE_ACCESS: &str =
+    "is shared with this space, but this call needs more than the share allows.";
 const URL_FIELD: &str = "url";
 const NO_SCRATCH: &str = "apps.checkout() needs a scratch directory, and this session has none";
 /// The interface an app's namespace is typed as, inside the namespace's own declarations.
@@ -365,15 +374,15 @@ pub struct AppsModule {
     taken: BTreeSet<String>,
 }
 
-/// The `apps` module of a run whose other modules already define `taken`.
+/// The `apps` module of a run in `space` whose other modules already define `taken`.
 /// Opening the service reads the disk, so it runs off the executor.
-pub async fn module(taken: Vec<String>) -> Arc<dyn HostModule> {
+pub async fn module(taken: Vec<String>, space: SpaceContext) -> Arc<dyn HostModule> {
     let taken: BTreeSet<String> = taken.into_iter().collect();
-    Arc::new(smol::unblock(move || AppsModule::open(taken)).await)
+    Arc::new(smol::unblock(move || AppsModule::open(taken, &space)).await)
 }
 
 impl AppsModule {
-    fn open(taken: BTreeSet<String>) -> Self {
+    fn open(taken: BTreeSet<String>, space: &SpaceContext) -> Self {
         let state_dir = StateDir::resolve().ok();
         let connections = state_dir.as_ref().map(connections);
         let mcp = state_dir.as_ref().map(mcp::pool);
@@ -384,7 +393,7 @@ impl AppsModule {
         let installed = service
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|apps| apps.installed().map_err(|error| error.to_string()));
+            .and_then(|apps| seen(apps, space));
         match installed {
             Ok(installed) => Self::over(state_dir, service, connections, mcp, installed, taken),
             Err(reason) => Self::over(state_dir, Err(reason), connections, mcp, Vec::new(), taken),
@@ -424,6 +433,12 @@ impl AppsModule {
     /// The apps the snippet reaches by their own name.
     fn reachable(&self) -> impl Iterator<Item = &AppView> {
         self.views.iter().filter(|view| view.shadow.is_none())
+    }
+
+    /// The user's connections as far as `space` allows them.
+    fn connections_in(&self, space: &SpaceContext) -> Option<SpaceConnections> {
+        let saved = self.connections.clone()?;
+        Some(SpaceConnections::new(saved, space.clone()))
     }
 
     fn service(&self) -> Result<Arc<Apps>, ScriptError> {
@@ -526,6 +541,7 @@ impl AppsModule {
     /// A call to `tool` of the installed app `name`, asked about as `app:<name>.<tool>`.
     fn call_plan(
         &self,
+        ctx: &ToolContext,
         name: &str,
         tool: &str,
         input: Value,
@@ -533,6 +549,7 @@ impl AppsModule {
     ) -> Result<HostCallPlan, ScriptError> {
         let apps = self.service()?;
         let view = self.view(name).ok_or_else(|| no_app(name))?;
+        check_access(&ctx.space, name, Access::Use)?;
         let spec = view
             .installed
             .meta
@@ -567,17 +584,22 @@ impl AppsModule {
         let state_dir = self.state_dir.clone();
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                let host = host(&child, connections, state_dir);
-                let session = session_of(&child);
                 let invocation = smol::unblock(move || {
+                    check_installed(&apps, &child.space, &name, Access::Use)?;
+                    let space = child
+                        .space
+                        .through(ItemKind::App, &name)
+                        .map_err(ToolError::from)?;
+                    let session = session_of(&child);
                     let caller = Caller {
                         principal: Principal::Session,
                         id: session.as_deref(),
                     };
+                    let host = host(&child, space, connections, state_dir);
                     apps.invoke(&name, &tool, input, &revision, caller, &host)
+                        .map_err(failure)
                 })
-                .await
-                .map_err(failure)?;
+                .await?;
                 Ok(answer(invocation.result, &invocation.logs))
             })
         });
@@ -599,15 +621,17 @@ impl AppsModule {
             .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
+                check_directory(&child, &scratch).await?;
                 let session = session_of(&child);
                 let value = smol::unblock(move || {
                     let root = checkouts_root(&scratch)?;
                     if name.contains(BUNDLED_SEPARATOR) {
                         if prefix.is_some() {
-                            return Err(format!("{name} {BUNDLED_REVISION}"));
+                            return Err(format!("{name} {BUNDLED_REVISION}").into());
                         }
-                        return check_out_bundled(&apps, &name, &root);
+                        return check_out_bundled(&apps, &child.space, &name, &root);
                     }
+                    check_installed(&apps, &child.space, &name, Access::Read)?;
                     let revision = resolve_revision(&apps, &name, prefix.as_deref())?;
                     let dir = free_dir(&root, &format!("{name}-{}", short(&revision.digest)))?;
                     let digest = apps
@@ -615,10 +639,9 @@ impl AppsModule {
                         .checkout(&name, Some(&revision.digest), &dir)
                         .map_err(|error| error.to_string())?;
                     record_use(&apps, &name, session.as_deref(), SourceUse::Checkout);
-                    Ok::<_, String>(json!({ "dir": dir, "revision": digest }))
+                    Ok::<_, ToolError>(json!({ "dir": dir, "revision": digest }))
                 })
-                .await
-                .map_err(other)?;
+                .await?;
                 Ok(answer(value, &[]))
             })
         });
@@ -627,8 +650,9 @@ impl AppsModule {
 
     fn validate(&self, ctx: &ToolContext, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
         let (arguments, dir) = draft_arguments(ctx, VALIDATE, DIR_PARAMS, call)?;
-        let run: CallRun = Box::new(move |_| {
+        let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
+                check_directory(&child, &dir).await?;
                 let report = smol::unblock(move || validate_dir(&dir))
                     .await
                     .map_err(|error| other(error.to_string()))?;
@@ -645,8 +669,9 @@ impl AppsModule {
 
     fn test(&self, ctx: &ToolContext, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
         let (arguments, dir) = draft_arguments(ctx, TEST, DIR_PARAMS, call)?;
-        let run: CallRun = Box::new(move |_| {
+        let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
+                check_directory(&child, &dir).await?;
                 let results = smol::unblock(move || {
                     let bundle = Bundle::read(&dir).map_err(|error| error.to_string())?;
                     run_tests(&bundle).map_err(|error| error.to_string())
@@ -679,10 +704,14 @@ impl AppsModule {
         };
         let taken = self.taken.clone();
         let state_dir = self.state_dir.clone();
+        let ctx = ctx.clone();
         Prepared::Later(Box::pin(async move {
+            check_directory(&ctx, &dir).await?;
             let (bundle, meta, state, apps) = smol::unblock(move || {
                 let (bundle, meta) = draft(&dir)?;
+                let space = ctx.space.current().map_err(|refusal| refusal.to_string())?;
                 let installed = shadow(&meta.name, &taken).is_none()
+                    && space.sees(ItemKind::App, &meta.name)
                     && apps
                         .active(&meta.name)
                         .map_err(|error| error.to_string())?
@@ -715,7 +744,10 @@ impl AppsModule {
             );
             let run: CallRun = Box::new(move |child: ToolContext| {
                 Box::pin(async move {
-                    let host = host(&child, None, state_dir);
+                    if state == TrialState::Installed {
+                        check_access(&child.space, &meta.name, Access::Read)?;
+                    }
+                    let host = host(&child, child.space.clone(), None, state_dir);
                     let trial =
                         smol::unblock(move || apps.try_draft(&bundle, &tool, input, state, &host))
                             .await
@@ -767,25 +799,25 @@ impl AppsModule {
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let taken = self.taken.clone();
-        let connections = self.connections.clone();
+        let connections = self.connections_in(&ctx.space);
         let mcp = self.mcp.clone();
-        let cancel = ctx.cancel.clone();
-        let peer = peers::session(ctx).ok();
+        let ctx = ctx.clone();
         Prepared::Later(Box::pin(async move {
-            let holders = holders(peer).await;
+            check_directory(&ctx, &dir).await?;
+            let holders = holders(peers::session(&ctx).ok()).await;
             let staged = smol::unblock(move || {
                 let bindable = Bindable {
-                    connections: connections.as_deref(),
+                    space: &ctx.space,
+                    connections: connections.as_ref(),
                     holders: holders.as_deref().map_err(String::as_str),
                     chosen: &chosen,
                     mcp: mcp.as_deref(),
                     chosen_mcp: &chosen_mcp,
-                    cancel: &cancel,
+                    cancel: &ctx.cancel,
                 };
                 stage(apps, &bindable, &dir, &taken, expected)
             })
-            .await
-            .map_err(runtime)?;
+            .await?;
             let Staged {
                 apps,
                 bundle,
@@ -808,16 +840,17 @@ impl AppsModule {
             );
             let run: CallRun = Box::new(move |child: ToolContext| {
                 Box::pin(async move {
-                    let session = session_of(&child);
                     let used = name.clone();
                     let (published, bound) = smol::unblock(move || {
-                        let published =
-                            apps.publish_over(&bundle, previous.as_deref(), &bound, &read)?;
+                        let space = check_publish(&apps, &child.space, &used)?;
+                        let published = apps
+                            .publish_over(space, &bundle, previous.as_deref(), &bound, &read)
+                            .map_err(failure)?;
+                        let session = session_of(&child);
                         record_use(&apps, &used, session.as_deref(), SourceUse::Publish);
-                        Ok::<_, InvokeError>((published, bound))
+                        Ok::<_, CallFailure>((published, bound))
                     })
-                    .await
-                    .map_err(failure)?;
+                    .await?;
                     let value = json!({
                         "name": name,
                         "revision": published.digest,
@@ -837,7 +870,7 @@ impl AppsModule {
     }
 
     fn rollback(&self, ctx: &ToolContext, call: &ScriptCall) -> Prepared {
-        let connections = self.connections.clone();
+        let connections = self.connections_in(&ctx.space);
         let mcp = self.mcp.clone();
         let helper = qualified(ROLLBACK);
         let planned = (|| {
@@ -850,21 +883,22 @@ impl AppsModule {
             Ok(planned) => planned,
             Err(error) => return Prepared::Plan(Err(error)),
         };
-        let cancel = ctx.cancel.clone();
+        let (space, cancel) = (ctx.space.clone(), ctx.cancel.clone());
         Prepared::Later(Box::pin(async move {
             let (name, plan, apps) = smol::unblock(move || {
+                check_installed(&apps, &space, &name, Access::Home)?;
                 let plan = plan_rollback(
                     &apps,
-                    connections.as_deref(),
+                    &space,
+                    connections.as_ref(),
                     mcp.as_deref(),
                     &cancel,
                     &name,
                     &prefix,
                 )?;
-                Ok::<_, String>((name, plan, apps))
+                Ok::<_, ToolError>((name, plan, apps))
             })
-            .await
-            .map_err(runtime)?;
+            .await?;
             let RollbackPlan {
                 target,
                 active,
@@ -881,15 +915,15 @@ impl AppsModule {
                 context,
             );
             let digest = target.digest;
-            let run: CallRun = Box::new(move |_| {
+            let run: CallRun = Box::new(move |child: ToolContext| {
                 Box::pin(async move {
-                    let published = smol::unblock(move || {
+                    let (name, published) = smol::unblock(move || {
+                        check_installed(&apps, &child.space, &name, Access::Home)?;
                         apps.rollback(&name, &digest, &active, &bound, &read)
                             .map(|published| (name, published))
+                            .map_err(failure)
                     })
-                    .await
-                    .map_err(failure)?;
-                    let (name, published) = published;
+                    .await?;
                     let value = json!({
                         "name": name,
                         "revision": published.digest,
@@ -921,20 +955,22 @@ impl AppsModule {
             Ok(planned) => planned,
             Err(error) => return Prepared::Plan(Err(error)),
         };
-        let connections = self.connections.clone();
+        let connections = self.connections_in(&ctx.space);
         let mcp = self.mcp.clone();
-        let cancel = ctx.cancel.clone();
+        let (space, cancel) = (ctx.space.clone(), ctx.cancel.clone());
         let peer = is_messaging_name(&role)
             .then(|| peers::session(ctx).ok())
             .flatten();
         Prepared::Later(Box::pin(async move {
             let holders = holders(peer).await.map_err(runtime)?;
             let (apps, name, binding) = smol::unblock(move || {
+                check_installed(&apps, &space, &name, Access::Home)?;
                 let binding = match is_messaging_name(&role) {
                     true => rebind_session(&apps, &holders, &name, &role, &given)?,
                     false => rebind(
                         &apps,
-                        connections.as_deref(),
+                        &space,
+                        connections.as_ref(),
                         mcp.as_deref(),
                         &cancel,
                         &name,
@@ -942,10 +978,9 @@ impl AppsModule {
                         &given,
                     )?,
                 };
-                Ok::<_, String>((apps, name, binding))
+                Ok::<_, ToolError>((apps, name, binding))
             })
-            .await
-            .map_err(runtime)?;
+            .await?;
             let bound = match binding.service.as_str() {
                 SESSION_SERVICE => format!("the {}", bindings::describe_session(&binding)),
                 MCP_SERVICE => bindings::describe_mcp(&binding),
@@ -967,12 +1002,15 @@ impl AppsModule {
                     short(&binding.revision),
                 ),
             );
-            let run: CallRun = Box::new(move |_| {
+            let run: CallRun = Box::new(move |child: ToolContext| {
                 Box::pin(async move {
-                    let (name, binding) =
-                        smol::unblock(move || apps.bind(&name, &binding).map(|()| (name, binding)))
-                            .await
-                            .map_err(failure)?;
+                    let (name, binding) = smol::unblock(move || {
+                        check_installed(&apps, &child.space, &name, Access::Home)?;
+                        apps.bind(&name, &binding)
+                            .map(|()| (name, binding))
+                            .map_err(failure)
+                    })
+                    .await?;
                     let value = json!({
                         "name": name,
                         "role": binding.role,
@@ -999,23 +1037,27 @@ impl AppsModule {
         let apps = self.service()?;
         let state_dir = self.state_dir.clone();
         let session = ctx.session_id.as_ref().map(SessionRef::id);
-        let run: CallRun = Box::new(move |_| {
+        let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
                 let (has_ui, url) = smol::unblock({
                     let name = name.clone();
                     move || {
-                        let has_ui = apps.active(&name).and_then(|installed| {
-                            installed.map_or(Ok(None), |installed| {
-                                apps.has_ui(&installed.revision).map(Some)
+                        check_installed(&apps, &child.space, &name, Access::Use)?;
+                        let has_ui = apps
+                            .active(&name)
+                            .and_then(|installed| {
+                                installed.map_or(Ok(None), |installed| {
+                                    apps.has_ui(&installed.revision).map(Some)
+                                })
                             })
-                        });
+                            .map_err(failure)?;
                         let url = state_dir.and_then(|state| page_url(&state, &name));
-                        (has_ui, url)
+                        Ok::<_, CallFailure>((has_ui, url))
                     }
                 })
-                .await;
-                match has_ui.map_err(failure)? {
-                    None => return Err(other(no_app(&name).message)),
+                .await?;
+                match has_ui {
+                    None => return Err(not_installed(&name).into()),
                     Some(false) => return Err(other(format!("{name} {NO_UI}"))),
                     Some(true) => {}
                 }
@@ -1041,12 +1083,14 @@ impl AppsModule {
             .transpose()
             .map_err(|error| ScriptError::new(ScriptErrorKind::Value, error.to_string()))?;
         let apps = self.service()?;
-        let run: CallRun = Box::new(move |_| {
+        let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                let runs =
-                    smol::unblock(move || apps.runs(&name, before, limit.min(MAX_RUNS_PAGE)))
-                        .await
-                        .map_err(failure)?;
+                let runs = smol::unblock(move || {
+                    check_installed(&apps, &child.space, &name, Access::Read)?;
+                    apps.runs(&name, before, limit.min(MAX_RUNS_PAGE))
+                        .map_err(failure)
+                })
+                .await?;
                 Ok(answer(runs.iter().map(run_value).collect(), &[]))
             })
         });
@@ -1084,7 +1128,9 @@ struct Change {
 
 /// What a publish or rollback may bind a revision's roles and messaging names to.
 struct Bindable<'a> {
-    connections: Option<&'a dyn Connections>,
+    /// Whose limits say which MCP servers a role may be bound to.
+    space: &'a SpaceContext,
+    connections: Option<&'a SpaceConnections>,
     /// The sessions that hold a messaging name now, or why they did not read, which matters only
     /// to a revision that messages sessions by name.
     holders: Result<&'a [Holder], &'a str>,
@@ -1097,15 +1143,15 @@ struct Bindable<'a> {
     cancel: &'a CancelToken,
 }
 
-/// Reads the draft once, refuses a name the session already uses, and finds the revision it
-/// would replace, which must be the expected one.
+/// Reads the draft once, refuses a name the session already uses or another space has, and finds
+/// the revision it would replace, which must be the expected one.
 fn stage(
     apps: Arc<Apps>,
     bindable: &Bindable,
     dir: &Path,
     taken: &BTreeSet<String>,
     expected: Expected,
-) -> Result<Staged, String> {
+) -> Result<Staged, ToolError> {
     let (bundle, meta) = draft(dir)?;
     if let Some(shadow) = shadow(&meta.name, taken) {
         return Err(format!(
@@ -1115,8 +1161,10 @@ fn stage(
                 Shadow::Builtin => "a builtin module or a JavaScript global",
                 Shadow::Mcp => "a connected MCP server",
             }
-        ));
+        )
+        .into());
     }
+    check_publish(&apps, bindable.space, &meta.name)?;
     let active = apps.active(&meta.name).map_err(|error| error.to_string())?;
     let found = active.as_ref().map(|active| active.revision.digest.clone());
     if let Expected::Revision(expected) = &expected
@@ -1127,7 +1175,8 @@ fn stage(
             meta.name,
             found.as_deref().unwrap_or("none"),
             expected.as_deref().unwrap_or("none")
-        ));
+        )
+        .into());
     }
     let change = change(
         &apps,
@@ -1178,10 +1227,12 @@ impl RollbackPlan {
 }
 
 /// What rolling the app `name` back to `revision`, its digest or a unique prefix of it, changes
-/// against the revision active now, its roles bound as [`bindings::plan`] proposes. Blocks.
+/// against the revision active now, its roles bound as [`bindings::plan`] proposes among what
+/// `space` allows. Whether the caller may roll the app back is checked before. Blocks.
 pub fn plan_rollback(
     apps: &Apps,
-    connections: Option<&dyn Connections>,
+    space: &SpaceContext,
+    connections: Option<&SpaceConnections>,
     mcp: Option<&McpPool>,
     cancel: &CancelToken,
     name: &str,
@@ -1198,6 +1249,7 @@ pub fn plan_rollback(
         .map_err(|error| error.to_string())?;
     let meta = apps.meta(&target).map_err(|error| error.to_string())?;
     let bindable = Bindable {
+        space,
         connections,
         holders: Ok(&[]),
         chosen: &BTreeMap::new(),
@@ -1366,7 +1418,7 @@ fn mcp_servers(
     let mut servers = Vec::with_capacity(names.len());
     for name in names {
         if let Some(server) = pool
-            .server(&name, deadline, bindable.cancel)
+            .server(bindable.space, &name, deadline, bindable.cancel)
             .map_err(|failed| failed.failure.message)?
         {
             servers.push(server);
@@ -1641,7 +1693,8 @@ fn source_diff(before: &str, after: &str, label: &str) -> String {
 /// it is now, granting the tools the revision declares.
 fn rebind(
     apps: &Apps,
-    connections: Option<&dyn Connections>,
+    space: &SpaceContext,
+    connections: Option<&SpaceConnections>,
     mcp: Option<&McpPool>,
     cancel: &CancelToken,
     name: &str,
@@ -1654,7 +1707,7 @@ fn rebind(
         .ok_or_else(|| format!("app `{name}` has no active revision"))?;
     if let Some(declared) = active.meta.uses.mcp_role(role) {
         let server = mcp
-            .map(|pool| pool.server(given, Instant::now() + DISCOVERY_TIMEOUT, cancel))
+            .map(|pool| pool.server(space, given, Instant::now() + DISCOVERY_TIMEOUT, cancel))
             .transpose()
             .map_err(|failed| failed.failure.message)?
             .flatten()
@@ -1804,8 +1857,13 @@ fn resolve_revision(apps: &Apps, name: &str, prefix: Option<&str>) -> Result<Rev
 
 /// Writes the app a bundled pack ships as `source`, such as `pstack/benny`, into a new directory
 /// under `root`. Answers the `dir`, and as `revision` the active revision of the installed app of
-/// that name, null when none is installed.
-fn check_out_bundled(apps: &Apps, source: &str, root: &Path) -> Result<Value, String> {
+/// that name, null when `space` sees none.
+fn check_out_bundled(
+    apps: &Apps,
+    space: &SpaceContext,
+    source: &str,
+    root: &Path,
+) -> Result<Value, ToolError> {
     let (app, files) = source
         .strip_prefix(caudra_pstack::NAME)
         .and_then(|rest| rest.strip_prefix(BUNDLED_SEPARATOR))
@@ -1820,11 +1878,14 @@ fn check_out_bundled(apps: &Apps, source: &str, root: &Path) -> Result<Value, St
     let bundle = Bundle::new(files).map_err(|error| error.to_string())?;
     let dir = free_dir(root, &source.replace(BUNDLED_SEPARATOR, "-"))?;
     bundle.write(&dir).map_err(|error| error.to_string())?;
-    let revision = apps
-        .store()
-        .active(app)
-        .map_err(|error| error.to_string())?
-        .map(|revision| revision.digest);
+    let active = match space.current()?.sees(ItemKind::App, app) {
+        true => apps
+            .store()
+            .active(app)
+            .map_err(|error| error.to_string())?,
+        false => None,
+    };
+    let revision = active.map(|revision| revision.digest);
     Ok(json!({ "dir": dir, "revision": revision }))
 }
 
@@ -1888,12 +1949,15 @@ fn record_use(apps: &Apps, name: &str, session: Option<&str>, kind: SourceUse) {
     }
 }
 
+/// What an app `ctx`'s agent runs reaches, within the limits of `space`.
 fn host(
     ctx: &ToolContext,
+    space: SpaceContext,
     connections: Option<Arc<dyn Connections>>,
     state_dir: Option<StateDir>,
 ) -> AgentAppHost {
     AgentAppHost::new(
+        space,
         SecretSources {
             session: ctx.secrets.clone(),
             shell_env: ctx.config.shell_env.clone(),
@@ -1902,6 +1966,55 @@ fn host(
         ctx.cancel.clone(),
     )
     .serving_in(state_dir)
+}
+
+/// The installed apps an agent in `space` may know of.
+fn seen(apps: &Apps, space: &SpaceContext) -> Result<Vec<Installed>, String> {
+    let view = space.current().map_err(|refusal| refusal.to_string())?;
+    apps.installed(|name| view.sees(ItemKind::App, name))
+        .map_err(|error| error.to_string())
+}
+
+/// Refuses the app `name` to an agent whose space may do less with it than `needs`, as an app
+/// nobody installed when it may not know of it.
+fn check_access(space: &SpaceContext, name: &str, needs: Access) -> Result<(), ToolError> {
+    match space.current()?.access(ItemKind::App, name) {
+        None => Err(not_installed(name)),
+        Some(access) if access > needs => Err(too_little_access(name)),
+        Some(_) => Ok(()),
+    }
+}
+
+/// As [`check_access`], for a name that may be no app's. Blocks.
+fn check_installed(
+    apps: &Apps,
+    space: &SpaceContext,
+    name: &str,
+    needs: Access,
+) -> Result<(), ToolError> {
+    check_access(space, name, needs)?;
+    match apps.is_installed(name).map_err(|error| error.to_string())? {
+        true => Ok(()),
+        false => Err(not_installed(name)),
+    }
+}
+
+/// The space that gets the app `name` when an agent in `space` publishes it: its own, unless an
+/// app of another space has the name. Blocks.
+fn check_publish(apps: &Apps, space: &SpaceContext, name: &str) -> Result<SpaceId, ToolError> {
+    let view = space.current()?;
+    let installed = apps.is_installed(name).map_err(|error| error.to_string())?;
+    match view.access(ItemKind::App, name) {
+        _ if !installed => Ok(view.space()),
+        Some(Access::Home) => Ok(view.space()),
+        Some(_) => Err(too_little_access(name)),
+        None => Err(AppError::NameTaken(name.to_owned()).to_string().into()),
+    }
+}
+
+/// Refuses a directory this agent's files may not be in, before anything in it is looked at.
+async fn check_directory(ctx: &ToolContext, dir: &Path) -> Result<(), ToolError> {
+    ctx.check_open(&dir.to_string_lossy()).await
 }
 
 /// The draft directory a call names, refused when it lies outside what this agent may read.
@@ -2231,12 +2344,23 @@ fn qualified(member: &str) -> String {
     format!("{APPS_MODULE}.{member}")
 }
 
-fn no_app(name: &str) -> ScriptError {
-    ScriptError::new(
-        ScriptErrorKind::Value,
+fn not_installed(name: &str) -> ToolError {
+    ToolError::new(
+        ToolFailure::NotFound,
         format!("No app `{name}` is installed. apps.list() shows the installed apps."),
     )
-    .with_code(ErrorCode::NotFound)
+}
+
+fn no_app(name: &str) -> ScriptError {
+    ScriptError::new(ScriptErrorKind::Value, not_installed(name).message)
+        .with_code(ErrorCode::NotFound)
+}
+
+fn too_little_access(name: &str) -> ToolError {
+    ToolError::new(
+        ToolFailure::Denied,
+        format!("App `{name}` {TOO_LITTLE_ACCESS}"),
+    )
 }
 
 fn no_tool(name: &str, tool: &str, meta: &AppMeta) -> String {
@@ -2375,7 +2499,7 @@ impl HostModule for AppsModule {
             let tool = call.name.clone();
             let called_as = format!("{namespace}.{tool}");
             let planned = tool_input(&namespace, call)
-                .and_then(|input| self.call_plan(&namespace, &tool, input, called_as));
+                .and_then(|input| self.call_plan(ctx, &namespace, &tool, input, called_as));
             return Prepared::Plan(planned.map(Box::new));
         }
         let planned = match call.name.as_str() {
@@ -2395,7 +2519,7 @@ impl HostModule for AppsModule {
                     let name = required_text(&arguments, &helper, NAME_PARAM)?;
                     let tool = required_text(&arguments, &helper, TOOL_PARAM)?;
                     let input = object_input(&arguments, &helper)?;
-                    self.call_plan(&name, &tool, input, format!("{helper}({name}.{tool})"))
+                    self.call_plan(ctx, &name, &tool, input, format!("{helper}({name}.{tool})"))
                 })
             }
             name => Err(ScriptError::new(
@@ -2415,6 +2539,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::AgentMode;
+    use crate::tools::test_support::stub_ctx;
 
     const APP: &str = "standup";
     const TOOL: &str = "add_note";
@@ -2930,7 +3056,13 @@ mod tests {
     fn a_call_without_the_service_says_why() {
         let module = module(&[(APP, DIGEST)]);
         let error = module
-            .call_plan(APP, TOOL, json!({}), String::new())
+            .call_plan(
+                &stub_ctx(&AgentMode::Build),
+                APP,
+                TOOL,
+                json!({}),
+                String::new(),
+            )
             .err()
             .unwrap();
         assert_eq!(error.message, NO_STATE);
@@ -2961,6 +3093,8 @@ mod tests {
         use caudra_storage::apps::SessionUse;
         use caudra_storage::id::SessionId;
         use caudra_storage::sessions::SessionDatabase;
+        use caudra_storage::spaces::limits::Limits;
+        use caudra_storage::spaces::{ALL_SPACES, NewSpace};
         use flume::Receiver;
         use futures_lite::future;
         use serde_json::json;
@@ -2968,7 +3102,7 @@ mod tests {
         use test_case::test_case;
 
         use super::super::*;
-        use super::{APP, TOOL};
+        use super::{APP, READ_TOOL as NOTES, TOOL};
         use crate::cancel::CancelToken;
         use crate::code::app_tabs::AppTabHost;
         use crate::code::gateway::Gateway;
@@ -3058,6 +3192,16 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         const PUSHED: &str = "Pushed.";
         const PUSHED_AGAIN: &str = "Pushed again.";
         const PUSHED_ONCE_MORE: &str = "Pushed once more.";
+        const ACTOR: &str = "test";
+        const OWNER: &str = "Owner";
+        const GUEST: &str = "Guest";
+        const TODAY: &str = "`notes/${new Date(ctx.now()).toISOString().slice(0, 10)}`";
+        const ANY_DAY: &str = r#""notes""#;
+        /// Stand for the app and the draft directory in the calls of a test case.
+        const NAME_MARK: &str = "NAME";
+        const DRAFT_MARK: &str = "DRAFT";
+        const CLOSED: &str = "is not open to the agents of this space";
+        const ACTIVE_FILE: &str = "apps/standup/active";
 
         /// Lists the connections it was given and answers every call with an empty page.
         #[derive(Default)]
@@ -3156,6 +3300,46 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 Self::new(PermissionsConfig::default(), Some(PermissionMode::Yolo))
             }
 
+            /// The standup app in the first of two new spaces, holding a note, and a session in
+            /// the second.
+            async fn apart() -> (Self, [SpaceId; 2]) {
+                let mut fixture = Self::yolo();
+                let spaces = [OWNER, GUEST].map(|name| {
+                    let space = NewSpace {
+                        name: name.to_owned(),
+                        parent: ALL_SPACES,
+                        limits: Limits::default(),
+                        default_mode: None,
+                    };
+                    fixture.database().spaces().create(space, ACTOR).unwrap().id
+                });
+                fixture.edit(TODAY, ANY_DAY);
+                fixture.enter(spaces[0]);
+                fixture.run(&fixture.publish()).await;
+                fixture
+                    .run(&format!("await {APP}.{TOOL}({{ text: {NOTE:?} }});"))
+                    .await;
+                fixture.enter(spaces[1]);
+                (fixture, spaces)
+            }
+
+            fn database(&self) -> SessionDatabase {
+                SessionDatabase::open_state(&self.state()).unwrap()
+            }
+
+            /// Moves the session to `space`.
+            fn enter(&mut self, space: SpaceId) {
+                self.ctx.space = SpaceContext::enter(&self.state(), None, space).unwrap();
+                self.permissions.enter(&self.ctx.space);
+            }
+
+            fn share(&self, space: SpaceId, access: Option<Access>) {
+                self.database()
+                    .spaces()
+                    .share(ItemKind::App, APP, space, access, ACTOR)
+                    .unwrap();
+            }
+
             fn state(&self) -> StateDir {
                 StateDir::from_path(self.directory.path().join(STATE_DIRECTORY))
             }
@@ -3194,13 +3378,22 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     Ok(Arc::clone(&self.apps)),
                     Some(Arc::clone(&self.connections) as Arc<dyn Connections>),
                     None,
-                    self.apps.installed().unwrap(),
+                    seen(&self.apps, &self.ctx.space).unwrap(),
                     BTreeSet::new(),
                 )
             }
 
             async fn run(&self, code: &str) -> ScriptOutput {
                 self.run_on(self.module(), code).await
+            }
+
+            /// Makes `call` in the run of `module`, answering a refusal as its message.
+            async fn attempt(&self, module: AppsModule, call: &str) -> Value {
+                let call = call.replace(DRAFT_MARK, &self.draft().to_string_lossy());
+                let code = format!(
+                    "try {{ return await {call}; }} catch (error) {{ return (error as Error).message; }}"
+                );
+                self.run_on(module, &code).await.result
             }
 
             async fn run_on(&self, module: AppsModule, code: &str) -> ScriptOutput {
@@ -3299,6 +3492,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 mcp::install(&fixture.state(), Arc::clone(&pool));
                 let server = pool
                     .server(
+                        &fixture.ctx.space,
                         LINEAR,
                         Instant::now() + DISCOVERY_TIMEOUT,
                         &CancelToken::none(),
@@ -3411,7 +3605,9 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 let fixture = Fixture::yolo();
                 let root = fixture.directory.path().join(CHECKOUTS_DIR);
                 fs::create_dir(&root).unwrap();
-                let first = check_out_bundled(&fixture.apps, BUNDLED_APP, &root).unwrap();
+                let check_out =
+                    || check_out_bundled(&fixture.apps, &fixture.ctx.space, BUNDLED_APP, &root);
+                let first = check_out().unwrap();
                 assert_eq!(first[REVISION_PARAM], Value::Null);
                 let dir = first[DIR_PARAM].as_str().unwrap().to_owned();
                 let published = fixture
@@ -3421,7 +3617,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     .await;
                 assert_eq!(published.result[NAME_PARAM], BUNDLED_NAME, "{published:?}");
 
-                let second = check_out_bundled(&fixture.apps, BUNDLED_APP, &root).unwrap();
+                let second = check_out().unwrap();
                 assert_eq!(second[REVISION_PARAM], published.result[REVISION_PARAM]);
                 assert_ne!(second[DIR_PARAM], first[DIR_PARAM]);
             });
@@ -3431,10 +3627,190 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         #[test_case("mattpocock/benny" ; "a_pack_with_no_apps")]
         fn a_bundled_checkout_of_nothing_names_the_bundled_apps(source: &str) {
             let fixture = Fixture::yolo();
-            let error =
-                check_out_bundled(&fixture.apps, source, fixture.directory.path()).unwrap_err();
+            let space = &fixture.ctx.space;
+            let error = check_out_bundled(&fixture.apps, space, source, fixture.directory.path())
+                .unwrap_err()
+                .message;
             assert!(error.contains(NO_BUNDLED_APP), "{error}");
             assert!(error.contains(BUNDLED_APP), "{error}");
+        }
+
+        #[test]
+        fn a_bundled_checkout_names_no_hidden_revision() {
+            smol::block_on(async {
+                let (mut fixture, [owner, _]) = Fixture::apart().await;
+                let root = fixture.directory.path().join(CHECKOUTS_DIR);
+                fs::create_dir(&root).unwrap();
+                let check_out = |fixture: &Fixture| {
+                    check_out_bundled(&fixture.apps, &fixture.ctx.space, BUNDLED_APP, &root)
+                        .unwrap()
+                };
+                let published = fixture
+                    .run(&format!(
+                        "return await apps.publish({:?});",
+                        check_out(&fixture)[DIR_PARAM].as_str().unwrap()
+                    ))
+                    .await;
+                assert_eq!(published.result[NAME_PARAM], BUNDLED_NAME, "{published:?}");
+                assert_ne!(check_out(&fixture)[REVISION_PARAM], Value::Null);
+
+                fixture.enter(owner);
+                assert_eq!(check_out(&fixture)[REVISION_PARAM], Value::Null);
+            });
+        }
+
+        #[test_case(r#"apps.call("NAME", "notes")"# ; "call")]
+        #[test_case(r#"apps.logs("NAME")"# ; "logs")]
+        #[test_case(r#"apps.checkout("NAME")"# ; "checkout")]
+        #[test_case(r#"apps.open("NAME")"# ; "open")]
+        #[test_case(r#"apps.rollback("NAME", "0")"# ; "rollback")]
+        #[test_case(r#"apps.bind("NAME", "tracker", "jira-1")"# ; "bind")]
+        fn hidden_and_missing_apps_answer_alike(call: &str) {
+            smol::block_on(async {
+                let (fixture, _) = Fixture::apart().await;
+                let [hidden, missing] =
+                    [APP, MISSING_APP].map(|name| call.replace(NAME_MARK, name));
+                let missing = fixture
+                    .attempt(fixture.module(), &missing)
+                    .await
+                    .to_string();
+                assert!(missing.contains(NOT_INSTALLED), "{missing}");
+                let hidden = fixture.attempt(fixture.module(), &hidden).await.to_string();
+                assert_eq!(hidden, missing.replace(MISSING_APP, APP));
+            });
+        }
+
+        #[test_case(r#"apps.publish("DRAFT")"# ; "over_whatever_is_active")]
+        #[test_case(r#"apps.publish("DRAFT", { expected: null })"# ; "as_a_new_app")]
+        #[test_case(r#"apps.publish("DRAFT", { expected: "0" })"# ; "over_a_guessed_revision")]
+        fn publishing_a_hidden_name_says_only_taken(call: &str) {
+            smol::block_on(async {
+                let (fixture, _) = Fixture::apart().await;
+                let refused = fixture.attempt(fixture.module(), call).await;
+                let taken = AppError::NameTaken(APP.to_owned()).to_string();
+                assert_eq!(refused, json!(taken));
+            });
+        }
+
+        #[test]
+        fn a_trial_named_like_a_hidden_app_starts_empty() {
+            smol::block_on(async {
+                let (mut fixture, [owner, _]) = Fixture::apart().await;
+                let trial = format!(
+                    "return (await apps.try({:?}, {NOTES:?})).result;",
+                    fixture.draft().display()
+                );
+                assert_eq!(fixture.run(&trial).await.result, json!([]));
+
+                fixture.enter(owner);
+                assert_eq!(fixture.run(&trial).await.result[0]["text"], NOTE);
+            });
+        }
+
+        #[test_case(Access::Use, r#"apps.publish("DRAFT")"# ; "a_use_share_publishing")]
+        #[test_case(Access::Use, r#"apps.rollback("standup", "0")"# ; "a_use_share_rolling_back")]
+        #[test_case(Access::Use, r#"apps.bind("standup", "tracker", "jira-1")"# ; "a_use_share_binding")]
+        #[test_case(Access::Read, "standup.notes({})" ; "a_read_share_calling")]
+        #[test_case(Access::Read, r#"apps.open("standup")"# ; "a_read_share_opening")]
+        fn a_share_refuses_more_than_it_allows(access: Access, call: &str) {
+            smol::block_on(async {
+                let (fixture, [_, guest]) = Fixture::apart().await;
+                fixture.share(guest, Some(access));
+                let refused = fixture.attempt(fixture.module(), call).await;
+                assert_eq!(refused, json!(too_little_access(APP).message));
+            });
+        }
+
+        #[test_case(Access::Use, "standup.notes({})" ; "calling")]
+        #[test_case(Access::Read, r#"apps.logs("standup")"# ; "reading_the_logs")]
+        fn unsharing_stops_the_next_call(access: Access, call: &str) {
+            smol::block_on(async {
+                let (fixture, [_, guest]) = Fixture::apart().await;
+                fixture.share(guest, Some(access));
+                let (shared, started) = (fixture.module(), fixture.module());
+                let answered = fixture.attempt(shared, call).await;
+                assert!(answered.is_array(), "{answered}");
+
+                fixture.share(guest, None);
+                let refused = fixture.attempt(started, call).await;
+                assert_eq!(refused, json!(not_installed(APP).message));
+            });
+        }
+
+        #[test_case("standup.notes({})" ; "calling")]
+        #[test_case(r#"apps.try("DRAFT", "notes")"# ; "trying")]
+        fn a_call_approved_after_the_app_was_unshared_is_refused(call: &str) {
+            smol::block_on(async {
+                let (fixture, [_, guest]) = Fixture::apart().await;
+                fixture.share(guest, Some(Access::Use));
+                fixture.permissions.set_session_mode(None);
+                let approving = async {
+                    loop {
+                        let envelope = fixture.events.recv_async().await.unwrap();
+                        if let AgentEvent::PermissionRequest(request) = envelope.event {
+                            fixture.share(guest, None);
+                            assert!(
+                                fixture
+                                    .permissions
+                                    .answer(&request.id, PermissionAnswer::AllowOnce)
+                            );
+                        }
+                    }
+                };
+                let refused = future::or(fixture.attempt(fixture.module(), call), approving).await;
+                assert_eq!(refused, json!(not_installed(APP).message));
+            });
+        }
+
+        #[test]
+        fn a_call_is_held_to_the_space_the_app_belongs_to() {
+            smol::block_on(async {
+                let (fixture, [owner, guest]) = Fixture::apart().await;
+                fixture.share(guest, Some(Access::Use));
+                fixture
+                    .database()
+                    .spaces()
+                    .update(owner, None, ACTOR, |space| space.paused = true)
+                    .unwrap();
+                let paused = SpaceContext::enter(&fixture.state(), None, owner)
+                    .unwrap()
+                    .check_running()
+                    .unwrap_err();
+                let refused = fixture.attempt(fixture.module(), "standup.notes({})").await;
+                assert_eq!(refused, json!(paused.to_string()));
+            });
+        }
+
+        #[test]
+        fn an_unreadable_hidden_app_fails_nobody_else() {
+            smol::block_on(async {
+                let (mut fixture, [owner, _]) = Fixture::apart().await;
+                fs::write(fixture.state().path().join(ACTIVE_FILE), APP).unwrap();
+                assert_eq!(
+                    seen(&fixture.apps, &fixture.ctx.space).map(|apps| apps.len()),
+                    Ok(0)
+                );
+
+                fixture.enter(owner);
+                assert!(seen(&fixture.apps, &fixture.ctx.space).is_err());
+            });
+        }
+
+        #[test_case(r#"apps.validate("DRAFT")"# ; "validate")]
+        #[test_case(r#"apps.test("DRAFT")"# ; "test")]
+        #[test_case(r#"apps.try("DRAFT", "notes")"# ; "try_one")]
+        #[test_case(r#"apps.publish("DRAFT")"# ; "publish")]
+        fn a_draft_in_a_closed_directory_is_not_read(call: &str) {
+            smol::block_on(async {
+                let (fixture, _) = Fixture::apart().await;
+                let closed = fixture.state().path().join(DRAFT_DIRECTORY);
+                let call = call.replace(DRAFT_MARK, &closed.to_string_lossy());
+                let missing = fixture.attempt(fixture.module(), &call).await;
+                fs::rename(fixture.draft(), &closed).unwrap();
+                let refused = fixture.attempt(fixture.module(), &call).await;
+                assert!(refused.to_string().contains(CLOSED), "{refused}");
+                assert_eq!(refused, missing);
+            });
         }
 
         #[test]
@@ -3728,7 +4104,8 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         /// Stages the draft as a publish of it would, with `holders` holding messaging names.
         fn staged(fixture: &Fixture, holders: Result<&[Holder], &str>) -> Result<Staged, String> {
             let bindable = Bindable {
-                connections: Some(&*fixture.connections),
+                space: &fixture.ctx.space,
+                connections: None,
                 holders,
                 chosen: &BTreeMap::new(),
                 mcp: None,
@@ -3742,6 +4119,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 &BTreeSet::new(),
                 Expected::Active,
             )
+            .map_err(|error| error.message)
         }
 
         fn publish_staged(fixture: &Fixture, staged: Staged) {

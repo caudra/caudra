@@ -358,8 +358,7 @@ impl HostModule for IntegrationsModule {
                 permission: permission(&connection, &checked),
                 read_only: checked.method.is_safe(),
                 run: Box::new(move |ctx| {
-                    let connections = Arc::new(connections);
-                    Box::pin(async move { send(ctx, connections, connection, checked).await })
+                    Box::pin(async move { send(ctx, saved, connection, checked).await })
                 }),
             }))
         })))
@@ -593,11 +592,11 @@ fn permission(connection: &Available, checked: &CheckedCall) -> Permission {
     .with_context(action(connection, checked))
 }
 
-/// Sends the call through the session's app host, which stops it with the call and tells a
-/// write that may have gone out from one that did not.
+/// Sends the call through the session's app host, which holds it to the space, stops it with the
+/// call and tells a write that may have gone out from one that did not.
 async fn send(
     ctx: ToolContext,
-    connections: Arc<dyn Connections>,
+    saved: Arc<dyn Connections>,
     connection: Available,
     checked: CheckedCall,
 ) -> Result<(McpOutput, Value), CallFailure> {
@@ -609,7 +608,8 @@ async fn send(
         timeout: checked.timeout,
     };
     let answer = smol::unblock(move || {
-        AgentAppHost::new(SecretSources::default(), Some(connections), ctx.cancel).connection(call)
+        AgentAppHost::new(ctx.space, SecretSources::default(), Some(saved), ctx.cancel)
+            .connection(call)
     })
     .await;
     hidden_answer(answer, &hidden_as)

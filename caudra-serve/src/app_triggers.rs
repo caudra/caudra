@@ -48,7 +48,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use caudra_agent::apps::health::{Dependencies, DependencyStamp};
 use caudra_agent::apps::host::AgentAppHost;
-use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
+use caudra_agent::apps::{home_host, shared, trigger_policy};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
 use caudra_apps::health::preflight;
@@ -864,20 +864,22 @@ impl Triggers {
             if cancel.is_cancelled() {
                 break;
             }
-            let host = TriggerHost {
-                host: AgentAppHost::new(
-                    web_secrets(),
-                    Some(connections(&self.state_dir)),
-                    cancel.clone(),
-                )
-                .serving_in(Some(self.state_dir.clone())),
-                apps: &apps,
-                commissioner: &self.commissioner,
-                mail: self.mail.as_deref(),
-                notices: self.notices.as_ref(),
-                cancel: cancel.clone(),
-                app: &occurrence.app,
-                trigger: &occurrence.trigger,
+            let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
+            let host = match home_host(&self.state_dir, app, cancel.clone()) {
+                Ok(host) => TriggerHost {
+                    host,
+                    apps: &apps,
+                    commissioner: &self.commissioner,
+                    mail: self.mail.as_deref(),
+                    notices: self.notices.as_ref(),
+                    cancel: cancel.clone(),
+                    app,
+                    trigger,
+                },
+                Err(error) => {
+                    tracing::warn!(%app, %trigger, occurrence = %key, %error, "the space of an app did not open for its trigger");
+                    continue;
+                }
             };
             let denied = |spec: &ToolSpec, event: &Value| {
                 trigger_refusal(load_global_permissions(), &occurrence.app, spec, event)
@@ -886,7 +888,6 @@ impl Triggers {
                 let context = dependencies.context(clock(), apps.stalled_after());
                 preflight(meta, revision, bindings, &context)
             };
-            let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
             match apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready) {
                 Ok(Fired::Ran(invocation)) => {
                     tracing::info!(%app, %trigger, occurrence = %key, run = %invocation.run, "an app's trigger ran");
@@ -1016,7 +1017,9 @@ impl Triggers {
         let apps = shared(&self.state_dir)
             .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the apps did not open for a webhook"))
             .ok()?;
-        let host = AgentAppHost::new(web_secrets(), None, CancelToken::none());
+        let host = home_host(&self.state_dir, app, CancelToken::none())
+            .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the space of an app did not open for its webhook"))
+            .ok()?;
         Some(apps.receive_webhook(app, trigger, delivery, &trigger_policy(), &host))
     }
 }
@@ -1170,6 +1173,7 @@ mod tests {
     use caudra_apps::{Apps, Bundle, CommissionFailure, CommissionRequest, FailureKind};
     use caudra_config::InboundPolicy;
     use caudra_config::global_config_dir;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::apps::{Principal, RunRecord, RunStatus};
     use caudra_storage::id::SessionId;
@@ -2013,6 +2017,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         install(&state_dir, Arc::clone(&pool));
         let server = pool
             .server(
+                &SpaceContext::detached(),
                 LINEAR,
                 Instant::now() + DISCOVERY_TIMEOUT,
                 &CancelToken::none(),
