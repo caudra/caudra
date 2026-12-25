@@ -87,6 +87,7 @@ The name of a tool covers everything below it. `computer` covers `computer:exec`
 - A scope for `shell` also holds for commands that run in a computer, and for a program named by its path. `rm *` covers `/bin/rm`.
 - A scope for a file tool also holds for other tools that read or write the same files. A search that starts in a folder above them still finds them.
 - An agent that may run a shell can often reach the same result with another command. Block the `shell` tool where that matters.
+- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the file tools on this machine together with the shell.
 
 ## Limit websites
 

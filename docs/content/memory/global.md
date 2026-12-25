@@ -230,12 +230,13 @@ The hub and its nodes sync notes by name, and the hub controls the collection's 
 - Sharing `default` includes the notes already in `default` on the node.
 - Other collections created on the node stay separate unless this hub acknowledged their create request. Sharing a collection of the same name does not overwrite local rules or upload local notes. This also protects folders you created under `global/`.
 - A machine cannot share a collection it mirrors from a hub.
+- A node keeps a shared collection in the [space](/docs/spaces/) it has on the hub. On a node that does not follow the hub's spaces, the collection belongs to `General`.
 - Browsers and phones read the hub's collections through its [API](/docs/serve/api/) and keep no copy.
 - Only the hub [dreams](/docs/learning/#dreams) over a synced collection.
 
 ### When a share starts or stops
 
-A node asks its hub to share each new collection it creates.
+A node asks its hub to share each new collection it creates. For a collection outside `General`, it asks only the hub that manages it.
 
 The node writes the notes at once. If offline, it sends the request when it next links.
 

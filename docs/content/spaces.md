@@ -82,8 +82,9 @@ Something hidden looks the same to an agent as something that does not exist. Yo
 
 These rules decide which folders an agent can open:
 
-- A project folder the space may use is open as a whole, including other repositories inside it.
+- A project folder the space may use is open as a whole, including other repositories inside it. A folder inside it that you [bound](/docs/projects/#bound-by-you-bound-by-evidence) to a project of another space stays closed.
 - A folder that belongs to no project is open to every space.
+- Agents cannot make a new repository or a project marker inside a folder that another space uses, or around one.
 - Agents in `General` can open the folders of every project, as they could before you created a space.
 - A search is refused when a closed folder lies below the place it starts from. The agent is told to search a narrower one.
 - A project folder that you moved or renamed yourself counts as a folder without a project until a session opens there.
@@ -94,16 +95,17 @@ The separation covers what agents do through Caudra's own tools. A command in th
 
 ## Which space a session works in
 
-A session works in the space of its folder's project. A folder without a project belongs to `General`.
+A session works in the space of its folder's project. A folder without a project of its own belongs to the project folder around it that you bound, and otherwise to `General`.
 
 - `caudra --space Acme` picks a space for a folder that has no project, or whose project is shared with that space.
-- A repository that is new to Caudra becomes a project of the space where a session first opens it. `caudra --space Acme` puts it into `Acme`, and `caudra` alone into `General`.
+- A repository that is new to Caudra becomes a project of the space where a session first opens it. `caudra --space Acme` puts it into `Acme`, and `caudra` alone into `General`. Inside a project folder that you bound, it joins the space of that project instead.
+- A folder that already has notes or board cards in `General` stays there.
 - When a folder matches a project of another space only by its remote or its marker, Caudra asks you once whether it belongs to that project. A headless run stops with an error instead.
 - Forks, subagents, sessions that agents start and fresh sessions that implement a plan stay in the space they came from.
 - `/cd` moves a session only into folders its space may use.
 - A `caudra` that an agent starts in its shell works in the space of that agent.
 
-When you move a project, the sessions of its former space move along. Sessions of other spaces that worked on the shared project stay where they are. Apart from that, a session changes its space only when you [delete the space](#move-or-delete-a-space). If a session is open in a tab while it moves, its MCP servers keep running until you open it again.
+When you move a project, the sessions of its former space move along, those in its subfolders too. Sessions of other spaces that worked on the shared project stay where they are. Apart from that, a session changes its space only when you [delete the space](#move-or-delete-a-space). If a session is open in a tab while it moves, its MCP servers keep running until you open it again.
 
 ## Permission mode of a space
 
@@ -135,7 +137,7 @@ The status bar names the space of your session after the mode, as `[Release]`. A
 ## Move or delete a space
 
 - `caudra space set Release --in Website` moves a space into another one, and `--name` renames it.
-- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included.
+- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included. If the other space already has a saved secret of the same name, it keeps its own and the other one is deleted.
 - `caudra space history` lists who changed what and when. The [Spaces page](/docs/spaces/web/#see-who-changed-a-space) can also undo a change.
 
 `General` and the baseline of all spaces cannot be moved, renamed or deleted.

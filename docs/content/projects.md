@@ -89,11 +89,13 @@ An unlinked machine assigns its own project IDs. Each node still identifies fold
 
 | Node project | Result on the hub |
 | --- | --- |
-| One remote match, compatible or unknown roots, and a repository you own | The node's ID becomes an alias for the hub project. Existing references still work. |
+| One remote match in the same space, compatible or unknown roots, and a repository you own | The node's ID becomes an alias for the hub project. Existing references still work. |
 | No match | The project joins under its original ID. |
-| Multiple matches or a matching repository you do not own | The project joins separately. Review the suggested merge on `Projects`. |
+| Multiple matches, a match in another space, or a matching repository you do not own | The project joins separately. Review the suggested merge on `Projects`. |
 
-The node sends project names, remotes, root commits, folder bindings, and full paths. `Projects` shows those paths. The hub returns only the projects and aliases the node needs, never another node's evidence.
+A match in another space still counts if the node has the project in `General` and both repositories hold the same root commit.
+
+The node sends project names, remotes, root commits, folder bindings, and full paths. `Projects` shows those paths. The hub returns only the projects and aliases the node needs, never another node's evidence. A node with spaces of its own tells its hub only about the projects in `General`.
 
 ## The command line
 
