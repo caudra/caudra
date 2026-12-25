@@ -62,6 +62,11 @@ pub trait HookRules: Send + Sync {
         Ok(())
     }
 
+    /// Whether the space the session works in, or one above it, is paused.
+    fn space_paused(&self) -> bool {
+        false
+    }
+
     /// The session's decision engine, which `decide` and `rerank` ask without a prompt.
     fn decisions(&self) -> Option<Decisions> {
         None

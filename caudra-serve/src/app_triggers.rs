@@ -8,7 +8,10 @@
 //! leases waiting occurrences, and runs each handler as the trigger, with the grants its publish
 //! approved, recording what fell due again between handlers. A deny or an ask of the user's global
 //! permission rules refuses the handler, since no one is there to answer, and the ledger says
-//! which rule. One app or trigger that fails is logged and the others go on. Stopping the server
+//! which rule. While the space of an app is paused, its occurrences settle as skipped. A pass also
+//! tells the inbox when the budgets that are spent changed, and offers the mail queued for agents
+//! again once a space changed or a UTC day began. One app or
+//! trigger that fails is logged and the others go on. Stopping the server
 //! cancels the run in progress; an occurrence it leased and never started is leased again by the
 //! next server.
 //!
@@ -61,6 +64,7 @@ use caudra_apps::host::StopHandle;
 use caudra_apps::meta::AppMeta;
 use caudra_apps::notify::{PUSH_OFF, QUEUED as NOTICE_QUEUED};
 use caudra_apps::sessions::framed_prompt;
+use caudra_apps::triggers::SPACE_PAUSED;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
@@ -68,10 +72,12 @@ use caudra_apps::{
     McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest, Received,
     Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
+use caudra_config::limits::Refusal;
 use caudra_config::load_global_permissions;
 use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::apps::AppBinding;
+use caudra_storage::chains::day_of;
 use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -770,6 +776,8 @@ pub(crate) struct Triggers {
     routes: Mutex<HashMap<String, RouteWindow>>,
     /// What apps depended on at the last pass, which held-back occurrences wait to move.
     stamp: Mutex<Option<DependencyStamp>>,
+    /// The revision of the spaces and the UTC day that queued mail was last offered at.
+    offered: Mutex<Option<(u64, u64)>>,
     /// How many passes ended, which a test waits on for a run to settle.
     #[cfg(test)]
     passes: watch::Sender<u64>,
@@ -795,6 +803,7 @@ impl Triggers {
             deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
             routes: Mutex::default(),
             stamp: Mutex::default(),
+            offered: Mutex::default(),
             #[cfg(test)]
             passes: watch::Sender::new(0),
         }
@@ -894,6 +903,14 @@ impl Triggers {
             tracing::warn!(%error, "could not prune the apps' settled occurrences");
         }
         self.release_on_change(&apps, clock());
+        if let Some(mail) = &self.mail {
+            if let Err(error) = mail.budgets.tell() {
+                tracing::warn!(%error, "could not read the spent budgets for the inbox");
+            }
+            if let Err(error) = self.offer_on_change(mail, now_ms) {
+                tracing::warn!(%error, "could not offer the mail agents wait for again");
+            }
+        }
         let dependencies = Dependencies::read(&self.state_dir);
         let claim = match apps.claim(&self.holder, clock(), &policy, CLAIM_BATCH) {
             Ok(claim) => claim,
@@ -930,7 +947,11 @@ impl Triggers {
                 let context = dependencies.context(clock(), apps.stalled_after());
                 preflight(meta, revision, bindings, &context)
             };
-            match apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready) {
+            let fired = match host.host.space().check_running() {
+                Err(Refusal::Paused { .. }) => apps.skip(occurrence, &self.holder, SPACE_PAUSED),
+                _ => apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready),
+            };
+            match fired {
                 Ok(Fired::Ran(invocation)) => {
                     tracing::info!(%app, %trigger, occurrence = %key, run = %invocation.run, "an app's trigger ran");
                 }
@@ -983,6 +1004,23 @@ impl Triggers {
                 tracing::warn!(%error, "could not release the apps' occurrences that wait on a dependency");
             }
         }
+    }
+
+    /// Offers the mail queued for agents again at the first pass, and once the spaces or the UTC
+    /// day moved, since the pause or the budget that held it may be over.
+    fn offer_on_change(&self, mail: &MailIngress, now_ms: u64) -> Result<(), String> {
+        let spaces = (mail.budgets.spaces())
+            .and_then(SpaceContext::current)
+            .map_err(|error| error.to_string())?;
+        let now = Some((spaces.tree().revision(), day_of(now_ms)));
+        let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
+        if *offered != now {
+            if let Some(drains) = mail.router.offer_waiting()? {
+                self.commissioner.runtime.spawn(drains);
+            }
+            *offered = now;
+        }
+        Ok(())
     }
 
     /// Records the schedules due at `now_ms`, logging each app or trigger that could not be.
@@ -1212,15 +1250,18 @@ mod tests {
     use caudra_apps::sessions::framed_prompt;
     use caudra_apps::testing::TEST_MESSAGE_STATUS;
     use caudra_apps::webhook::{
-        HUB_SIGNATURE_HEADER, REPLAY_WINDOW_MS, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+        Delivery, HUB_SIGNATURE_HEADER, REPLAY_WINDOW_MS, SIGNATURE_HEADER, TIMESTAMP_HEADER,
         caudra_signature, hub_signature,
     };
-    use caudra_apps::{Apps, Bundle, CommissionFailure, CommissionRequest, FailureKind};
+    use caudra_apps::{
+        Apps, Bundle, CommissionFailure, CommissionOutcome, CommissionRequest, FailureKind,
+        Received,
+    };
     use caudra_config::InboundPolicy;
     use caudra_config::global_config_dir;
     use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
-    use caudra_storage::apps::{Principal, RunRecord, RunStatus};
+    use caudra_storage::apps::{OccurrenceKind, OccurrenceStatus, Principal, RunRecord, RunStatus};
     use caudra_storage::id::{SessionId, SpaceId};
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::secrets::save_remembered_secret;
@@ -1246,8 +1287,8 @@ mod tests {
         MAX_WORKING_COMMISSIONS, NO_CWD, NO_WEBHOOK, NOT_OPENED, NOT_PROMPTED, NOT_RECORDED,
         NOTICE_QUEUED, OPEN_TIMED_OUT, OUTSIDE_ROOTS, PERMISSIONS_OPTION, PUSH_OFF,
         ROUTE_DELIVERIES, ROUTE_LIMITED, ROUTE_WINDOW, SESSION_DELETE, SESSION_NEW, SESSION_PROMPT,
-        SESSION_RENAME, SET_CONFIG_OPTION, STOPPED, Triggers, UNKNOWN_OPENING, Unadmitted, Working,
-        now_ms,
+        SESSION_RENAME, SET_CONFIG_OPTION, SPACE_PAUSED, STOPPED, Triggers, UNKNOWN_OPENING,
+        Unadmitted, Working, now_ms,
     };
     use crate::events::{Activity, StatusFeed};
     use crate::link::HubSpaces;
@@ -2387,6 +2428,84 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         pass();
 
         assert!(told.now_or_never().is_some());
+    }
+
+    fn pause(state: &StateDir, space: SpaceId) {
+        SessionDatabase::open_state(state)
+            .unwrap()
+            .spaces()
+            .update(space, None, ACTOR, |space| space.paused = true)
+            .unwrap();
+    }
+
+    #[test_case(SOURCE, HOURLY, OccurrenceKind::Schedule ; "schedule")]
+    #[test_case(SOURCE, HUB, OccurrenceKind::Webhook ; "webhook")]
+    #[test_case(FINISHER_SOURCE, HOURLY, OccurrenceKind::Commission ; "commission")]
+    fn a_paused_space_skips_its_apps_triggers(source: &str, trigger: &str, kind: OccurrenceKind) {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let apps = shared(&triggers.state_dir).unwrap();
+        let source = source
+            .replace(FINISHER, APP)
+            .replace(ROOT_MARK, &root.path().to_string_lossy());
+        apps.publish(&bundle(&source), None, &[]).unwrap();
+        let home = move_out(&triggers.state_dir);
+        let secret = scoped(home, SECRET_NAME);
+        save_remembered_secret(&triggers.state_dir, &secret, SECRET_VALUE).unwrap();
+        pause(&triggers.state_dir, home);
+
+        match kind {
+            OccurrenceKind::Schedule => {}
+            OccurrenceKind::Webhook => {
+                let signature = hub_signature(SECRET_VALUE.as_bytes(), BODY.as_bytes()).unwrap();
+                let delivery = Delivery {
+                    method: Method::POST.as_str(),
+                    path: SIGNED_PATH,
+                    headers: &[(HUB_SIGNATURE_HEADER.to_owned(), signature)],
+                    body: BODY.as_bytes(),
+                    received_at: now_ms(),
+                };
+                let received = triggers.receive(APP, trigger, &delivery).unwrap();
+                assert!(
+                    matches!(received, Ok(Received::Accepted(_))),
+                    "{received:?}"
+                );
+            }
+            OccurrenceKind::Commission => {
+                let session = SessionId::generate().to_string();
+                apps.commissioned(APP, trigger, &session).unwrap();
+                apps.commission_finished(&session, CommissionOutcome::Completed, None, now_ms())
+                    .unwrap();
+            }
+        }
+        triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
+
+        let latest = apps
+            .occurrences(APP, trigger, None, PAGE)
+            .unwrap()
+            .into_iter()
+            .find(|occurrence| occurrence.kind == kind)
+            .unwrap();
+        assert_eq!(latest.status, OccurrenceStatus::Skipped);
+        assert_eq!(latest.detail.as_deref(), Some(SPACE_PAUSED));
+        assert_eq!(trigger_runs(&apps, APP), []);
+    }
+
+    #[test]
+    fn a_trigger_of_another_space_still_runs() {
+        let runtime = Runtime::new().unwrap();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let apps = shared(&triggers.state_dir).unwrap();
+        for source in [SOURCE, BELL_SOURCE] {
+            apps.publish(&bundle(source), None, &[]).unwrap();
+        }
+        pause(&triggers.state_dir, move_out(&triggers.state_dir));
+
+        triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
+
+        let [paused, running] = [APP, BELL].map(|app| trigger_runs(&apps, app).len());
+        assert_eq!([paused, running], [0, 1]);
     }
 
     fn signed_headers() -> Vec<(String, String)> {

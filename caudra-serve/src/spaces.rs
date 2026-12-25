@@ -667,7 +667,7 @@ mod tests {
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
     use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, SpaceSpend};
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL};
     use caudra_storage::tool_ledger::ToolOutcome;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};

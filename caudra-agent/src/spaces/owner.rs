@@ -33,8 +33,7 @@ use caudra_storage::spaces::{
 };
 use caudra_storage::{StateClass, StateDir};
 use color_eyre::eyre;
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
@@ -908,7 +907,8 @@ fn named_items(
 }
 
 /// What a space spent, with everything inside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SpentFields", into = "SpentFields")]
 pub struct Spent {
     pub amount: SpaceSpend,
     /// The period it counts, up to now.
@@ -937,13 +937,30 @@ impl Spent {
     }
 }
 
-impl Serialize for Spent {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut spent = serializer.serialize_struct("Spent", 3)?;
-        spent.serialize_field("usd", &self.amount.usd())?;
-        spent.serialize_field("tokens", &self.amount.tokens)?;
-        spent.serialize_field("per", &self.per)?;
-        spent.end()
+/// [`Spent`] as clients read it.
+#[derive(Serialize, Deserialize)]
+struct SpentFields {
+    usd: f64,
+    tokens: u64,
+    per: BudgetPeriod,
+}
+
+impl From<Spent> for SpentFields {
+    fn from(Spent { amount, per }: Spent) -> Self {
+        Self {
+            usd: amount.usd(),
+            tokens: amount.tokens,
+            per,
+        }
+    }
+}
+
+impl From<SpentFields> for Spent {
+    fn from(SpentFields { usd, tokens, per }: SpentFields) -> Self {
+        Self {
+            amount: SpaceSpend::new(usd, tokens),
+            per,
+        }
     }
 }
 

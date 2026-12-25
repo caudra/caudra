@@ -1037,6 +1037,7 @@ impl Server {
                 state_dir.clone(),
                 router,
                 links.own_mail_node(),
+                Arc::clone(links.budgets()),
             )))
         });
         if let Some(mail) = &mail {

@@ -129,6 +129,7 @@ use crate::connect::{
     DirectCandidate, PUNCH_IN, Punches, offered_candidates, punch_targets, told_candidates,
 };
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
+use crate::inbox::SpentBudgets;
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
 use crate::manage::Enrollments;
@@ -540,8 +541,9 @@ pub(crate) struct LinkHub {
     /// What keeps the global memory collections it shares in step with its
     /// nodes, while the server shares them.
     memory: OnceLock<Arc<memory::HubMemory>>,
-    /// Moves each time the hub's mail store writes what its inbox may list.
+    /// Moves each time what the hub's inbox lists may have changed.
     inbox: watch::Sender<u64>,
+    budgets: Arc<SpentBudgets>,
     /// The Moves asked of linked processes, by operation, until answered.
     moves: Mutex<HashMap<Locator, moves::Pending>>,
     /// Where the server's own sessions, and those of the processes sharing its state, are
@@ -626,7 +628,9 @@ impl LinkHub {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
         });
-        let spaces = Arc::new(HubSpaces::new(StateDir::from_path(root.clone())));
+        let store = StateDir::from_path(root);
+        let spaces = Arc::new(HubSpaces::new(store.clone()));
+        let inbox = watch::Sender::new(0);
         let hub = Self {
             acceptor: Acceptor::new(identity, Trust(Arc::clone(&pairing))),
             pairing,
@@ -648,9 +652,10 @@ impl LinkHub {
             own_projects: OnceLock::new(),
             mail: OnceLock::new(),
             memory: OnceLock::new(),
-            inbox: watch::channel(0).0,
+            budgets: Arc::new(SpentBudgets::new(store.clone(), inbox.clone())),
+            inbox,
             moves: Mutex::default(),
-            store: StateDir::from_path(root),
+            store,
             hub_provider_accounts,
             lent_env,
             hub_library,

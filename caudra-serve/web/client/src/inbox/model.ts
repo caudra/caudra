@@ -1,8 +1,10 @@
 import type { CommissionAction, CommissionState, CommissionView, Decision, InboxItem, InboxSender, InboxSummary, ItemKind, WorkAction } from "@/inbox/api"
+import type { Period } from "@/spaces/refusal"
 
 /** The kinds the inbox shows, in its order, each under its heading. */
 export const SECTIONS: { kind: ItemKind; title: string }[] = [
   { kind: "approval", title: "Waiting for you" },
+  { kind: "budget", title: "Spent budgets" },
   { kind: "commission", title: "Commissions to approve" },
   { kind: "commission_failed", title: "Failed commissions" },
   { kind: "work_review", title: "Paused group work" },
@@ -13,7 +15,7 @@ export const SECTIONS: { kind: ItemKind; title: string }[] = [
 ]
 
 /** The kinds the owner acts on, which the hub's summary counts in full, in the inbox's order. */
-export const ACTION_KINDS = ["approval", "commission", "commission_failed", "work_review", "held"] as const satisfies readonly ItemKind[]
+export const ACTION_KINDS = ["approval", "budget", "commission", "commission_failed", "work_review", "held"] as const satisfies readonly ItemKind[]
 export type ActionKind = (typeof ACTION_KINDS)[number]
 
 export const NO_COMMISSIONS = "No agent has commissioned another yet."
@@ -31,6 +33,10 @@ export const WORK_REVIEWED: Record<WorkAction, string> = {
   retry: "Retried. A member of the group takes it next.",
   cancel: "Cancelled.",
 }
+export const RAISE_BUDGET = "Raise the budget"
+/** The answer that lets the work wait, by the period of the budget. */
+export const PUT_OFF: Record<Period, string> = { day: "Continue tomorrow", week: "Continue next week", month: "Continue next month" }
+export const BUDGET_PUT_OFF = "The work waits until the budget starts over."
 export const WEBHOOK_LABEL = "Webhook"
 export const SCRIPT_LABEL = "Script"
 const BLOCKS: Record<NonNullable<InboxItem["block"]>, string> = {
@@ -74,9 +80,10 @@ export function senderKind(sender: InboxSender): string | null {
 }
 
 /** The agent the mail waits for, by the name it answers to when it has one,
- * or the consumer group whose work paused. */
-export function recipient(item: Pick<InboxItem, "alias" | "agent" | "work">): string {
+ * the consumer group whose work paused, or the space whose budget is spent. */
+export function recipient(item: Pick<InboxItem, "alias" | "agent" | "work" | "budget">): string {
   if (item.work) return `Group ${item.work.group}`
+  if (item.budget) return item.budget.name
   return item.alias ? `@${item.alias}` : (item.agent ?? NO_AGENT)
 }
 
@@ -148,8 +155,9 @@ export function isActionKind(kind: ItemKind): kind is ActionKind {
 }
 
 /** The identity of an item across lists. */
-export function itemKey(item: Pick<InboxItem, "kind" | "row" | "agent" | "session" | "commission" | "work">): string {
+export function itemKey(item: Pick<InboxItem, "kind" | "row" | "agent" | "session" | "commission" | "work" | "budget">): string {
   if (item.commission) return `${item.kind}:${item.commission.id}`
   if (item.work) return `${item.kind}:${item.work.name}`
+  if (item.budget) return `${item.kind}:${item.budget.space}`
   return item.row === null ? `${item.kind}:${item.agent}:${item.session ?? ""}` : `${item.kind}:${item.row}`
 }

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{slice, thread};
 
 use caudra_agent::AgentMode;
+use caudra_agent::cancel::CancelToken;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::commission::GuidanceFrom;
 use caudra_agent::peers::hub::{MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview};
@@ -22,16 +23,17 @@ use caudra_agent::projects::sync::SpacesReport;
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_link::Management;
 use caudra_storage::StateDir;
-use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
+use caudra_storage::agents::{AgentDefinition, AgentRegistry, Lifecycle, WakeLimits};
+use caudra_storage::chains::DAY_MS;
 use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef, SpaceId};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
     MessageSender, NewMessage, WorkState, Worker,
 };
 use caudra_storage::sessions::{OpenSession, PermissionMode, SessionDatabase};
-use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
-    ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, scoped,
+    ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, SpaceSpend, scoped,
 };
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future::{self, block_on};
@@ -63,9 +65,9 @@ use crate::commissions::{
 };
 use crate::events::{Activity, INBOX_EVENT};
 use crate::inbox::{
-    DECISION_PATH, DecisionRequest, INBOX_PATH, INBOX_SUMMARY_PATH, ITEM_NOT_FOUND, InboxItem,
-    InboxList, ItemKind, MAX_PAUSED_WORK, REVIEW_PATH, ReviewReply, STALE_REVIEW, Unlisted,
-    WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
+    BudgetItem, DECISION_PATH, DecisionRequest, INBOX_PATH, INBOX_SUMMARY_PATH, ITEM_NOT_FOUND,
+    InboxItem, InboxList, ItemKind, MAX_PAUSED_WORK, PUT_OFF_PATH, REVIEW_PATH, ReviewReply,
+    STALE_REVIEW, Unlisted, WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{NO_AGENT_HOST, NODE_REVOKED, NODE_STOPPED};
@@ -131,6 +133,10 @@ const NO_LOCATOR: &str = "a claimed commission must show where it runs";
 const TOKEN_KEY: &str = "\"token\"";
 const SPACE: &str = "Release";
 const OTHER_SPACE: &str = "Client";
+const SPACE_PLACEHOLDER: &str = "{space}";
+const DOLLAR: f64 = 1.0;
+const DOLLAR_SPENT: &str = "The space \"Release\" has spent its budget of $1 a day";
+const SPACE_PAUSED: &str = "The space \"Release\" is paused";
 const TESTER: &str = "tester";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
@@ -497,7 +503,7 @@ fn inbox_summary(rig: &Rig) -> Value {
 fn totals(held: usize, commission: usize, commission_failed: usize, work_review: usize) -> Value {
     json!({
         "held": held, "commission": commission, "commission_failed": commission_failed,
-        "work_review": work_review, "approvals": []
+        "work_review": work_review, "budget": 0, "approvals": []
     })
 }
 
@@ -868,6 +874,175 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
             .all(|item| item.kind != ItemKind::Held)
     });
     assert_eq!(inbox_summary(&rig), totals(0, 0, 0, 0));
+}
+
+/// Lets `space` spend `usd` a day.
+fn set_budget(rig: &Rig, space: SpaceId, usd: f64) {
+    let budget = Budget {
+        usd: Some(usd),
+        tokens: None,
+        per: BudgetPeriod::Day,
+    };
+    let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
+    (database.spaces())
+        .update(space, None, TESTER, |space| {
+            space.limits.budget = Some(budget);
+        })
+        .unwrap();
+}
+
+/// The space `SPACE`, whose budget of a dollar a day is spent.
+fn spent_space(rig: &Rig) -> SpaceId {
+    let space = new_space(rig, SPACE);
+    set_budget(rig, space, DOLLAR);
+    let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
+    let spend = SpaceSpend::new(DOLLAR, 0);
+    database.spaces().charge(space, spend).unwrap();
+    space
+}
+
+/// The spent budgets the inbox lists, which its summary counts.
+fn listed_budgets(rig: &Rig) -> Vec<BudgetItem> {
+    let items = listed_inbox(rig).items.into_iter();
+    let budgets: Vec<_> = items.filter_map(|item| item.budget).map(|it| *it).collect();
+    assert_eq!(inbox_summary(rig)["budget"], budgets.len());
+    budgets
+}
+
+#[test]
+fn a_spent_budget_waits_once_per_space() {
+    let rig = routing_mail(None);
+    set_budget(&rig, new_space(&rig, OTHER_SPACE), DOLLAR);
+    let space = spent_space(&rig);
+
+    let items = listed_inbox(&rig).items;
+
+    let [item] = items.as_slice() else {
+        panic!("{items:?}");
+    };
+    let budget = item.budget.as_deref().unwrap();
+    assert_eq!(
+        (item.kind, budget.space, budget.name.as_str()),
+        (ItemKind::Budget, space, SPACE)
+    );
+    let reason = item.reason.as_deref().unwrap();
+    assert!(reason.starts_with(DOLLAR_SPENT), "{reason}");
+    assert_eq!(listed_budgets(&rig).len(), 1);
+}
+
+#[test]
+fn a_raised_budget_leaves_the_inbox() {
+    let rig = routing_mail(None);
+    let space = spent_space(&rig);
+    let before = listed_budgets(&rig).len();
+
+    set_budget(&rig, space, 2.0 * DOLLAR);
+
+    assert_eq!(before, 1);
+    assert_eq!(listed_budgets(&rig), []);
+}
+
+#[test]
+fn a_budget_put_off_leaves_the_inbox() {
+    let rig = routing_mail(None);
+    let space = spent_space(&rig);
+    let later = |space: SpaceId| {
+        let path = PUT_OFF_PATH.replace(SPACE_PLACEHOLDER, &space.to_string());
+        rig.send(Method::POST, &path, None)
+    };
+
+    let unknown = later(SpaceId::generate());
+    let before = listed_budgets(&rig).len();
+    let known = later(space);
+
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    assert_eq!(reason(&unknown), ITEM_NOT_FOUND);
+    assert_eq!(before, 1);
+    assert_eq!(known.status, StatusCode::NO_CONTENT, "{}", known.body);
+    assert_eq!(listed_budgets(&rig), []);
+}
+
+/// One pass of the hub's app triggers at `now`.
+fn pass(rig: &Rig, now: u64) {
+    let triggers = rig.hub.server.triggers();
+    triggers.pass(now, &CancelToken::none());
+}
+
+#[test]
+fn a_spent_budget_moves_the_inbox_version() {
+    let rig = routing_mail(None);
+    let versions = rig.hub.server.links().unwrap().inbox_changes();
+    let after_a_pass = || {
+        pass(&rig, now_ms());
+        *versions.borrow()
+    };
+    let before = after_a_pass();
+
+    spent_space(&rig);
+
+    let told = after_a_pass();
+    assert!(told > before, "{told}");
+    assert_eq!(after_a_pass(), told);
+}
+
+/// Pauses the space of `agent`, or lets it run again.
+fn pause_home(rig: &Rig, agent: &AgentId, paused: bool) {
+    let registry = AgentRegistry::open(&rig.hub.state_dir).unwrap();
+    let space = registry.home(agent).unwrap();
+    (registry.spaces())
+        .update(space, None, TESTER, |space| space.paused = paused)
+        .unwrap();
+}
+
+/// A hub that holds mail for the agent it answers, whose space is paused.
+fn holding_for_a_paused_space() -> (Rig, AgentId) {
+    let rig = routing_mail(None);
+    let (agent, shared) = shared_agent(&rig);
+    pause_home(&rig, &agent, true);
+    mail(&Machine::linked(&rig), &shared);
+    noted(&rig, &agent, SPACE_PAUSED);
+    (rig, agent)
+}
+
+#[test]
+fn a_pass_offers_held_mail_again_after_a_resume() {
+    let (rig, agent) = holding_for_a_paused_space();
+    pass(&rig, now_ms());
+
+    pause_home(&rig, &agent, false);
+    pass(&rig, now_ms());
+
+    noted(&rig, &agent, NO_AGENT_HOST);
+}
+
+/// The agent's own pause, lifted without telling the hub, stands for a budget
+/// that starts over.
+#[test]
+fn a_pass_offers_held_mail_again_on_a_new_utc_day() {
+    let rig = routing_mail(None);
+    let (agent, shared) = shared_agent(&rig);
+    let set = |lifecycle| {
+        let mut registry = AgentRegistry::open(&rig.hub.state_dir).unwrap();
+        registry.set_lifecycle(&agent, lifecycle, now_ms()).unwrap();
+    };
+    set(Lifecycle::Paused);
+    mail(&Machine::linked(&rig), &shared);
+    pass(&rig, now_ms());
+    set(Lifecycle::Active);
+
+    pass(&rig, now_ms() + DAY_MS);
+
+    noted(&rig, &agent, NO_AGENT_HOST);
+}
+
+#[test]
+fn a_restarted_hub_offers_held_mail_again() {
+    let (rig, agent) = holding_for_a_paused_space();
+    pause_home(&rig, &agent, false);
+
+    let rig = Rig::around(rig.hub.restart_with_access(messaging(None)));
+
+    noted(&rig, &agent, NO_AGENT_HOST);
 }
 
 /// Queues work on the hub's history for a group of `space` that a member

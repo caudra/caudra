@@ -165,6 +165,7 @@ Only the server or `caudra node` on the pinned machine can open the conversation
 - The process is paused or `--cwd` falls outside its roots.
 - The process refuses new sessions on the first wake.
 - The agent is paused or disabled.
+- The [space](/docs/spaces/) of the agent is paused or has spent its budget. The mail goes out once the space can work again.
 
 ### Chains and budgets
 

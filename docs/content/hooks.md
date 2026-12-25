@@ -221,6 +221,8 @@ Pausing affects every hook in the session and survives a restart.
 | `Esc Esc`, `Ctrl+C` during a reply, cancel a question form, send an SDK or ACP interrupt, or press `p` in `/hooks` | Cancel running firings. New events end as `paused` firings. Queued messages wait |
 | Send a message or press `p` while paused | Resume hooks |
 
+Hooks do not run while the session's space is [paused](/docs/spaces/#pause-a-space). Events that come in then are recorded as paused and are not run later.
+
 ## The hooks modal
 
 Run `/hooks` or click the status chip to inspect the session's hooks. The first line shows running or paused status, the reason, and turns used this hour. Each row lists events, status including expiry or pending approval, next firing, and last outcome.

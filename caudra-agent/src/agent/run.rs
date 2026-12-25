@@ -1233,11 +1233,7 @@ impl<'h> Agent<'h> {
         caudra_providers::tokens::loaded().await;
         self.goal_blocks = 0;
         if let Some(name) = self.active_prompt_profile_name.as_deref() {
-            // A pause is left to the first request, by which the prompt is in the history.
-            self.space
-                .current()
-                .and_then(|view| Ok(view.limits().check(LimitPart::Profile, name)?))
-                .map_err(|refusal| self.space.refuse(refusal))?;
+            self.space.check_listed(LimitPart::Profile, name)?;
             self.prompt_profiles
                 .resolve(Some(name))
                 .map_err(|error| AgentError::Config {

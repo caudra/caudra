@@ -1121,6 +1121,11 @@ impl HookRules for PermissionManager {
         )])
     }
 
+    fn space_paused(&self) -> bool {
+        self.space()
+            .is_some_and(|space| matches!(space.check_running(), Err(Refusal::Paused { .. })))
+    }
+
     fn decisions(&self) -> Option<Decisions> {
         PermissionManager::decisions(self)
     }

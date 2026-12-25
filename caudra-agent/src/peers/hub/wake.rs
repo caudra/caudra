@@ -238,27 +238,36 @@ impl<S: MailStore> MailRouter<S> {
         Some(Arc::clone(&self.0).drain(pin))
     }
 
-    /// Offers the mail queued for the agents pinned to `node` again, waking
-    /// each that nothing holds without waiting out an earlier wake's backoff,
-    /// as once a process of that node linked. `None` when no mail waits.
+    /// Offers the mail queued for the agents pinned to `node` again, as once a
+    /// process of that node linked. `None` when no mail waits.
     pub fn wake_node(&self, node: &str) -> Option<MailTask> {
+        self.offer(|pin| pin.node == node)
+            .inspect_err(|error| warn!(%error, node, "mail waiting for the node unread"))
+            .ok()?
+    }
+
+    /// Offers the mail queued for every agent again, as once what held it may
+    /// be over. `None` when no mail waits.
+    pub fn offer_waiting(&self) -> Result<Option<MailTask>, String> {
+        self.offer(|_| true)
+    }
+
+    /// Offers the mail queued for the agents `wanted` picks again, waking each
+    /// that nothing holds without waiting out an earlier wake's backoff.
+    fn offer(&self, wanted: impl Fn(&AgentPin) -> bool) -> Result<Option<MailTask>, String> {
         let pins = {
             let mut state = lock(&self.0.state);
-            let waiting = state
-                .store
-                .waiting()
-                .inspect_err(|error| warn!(%error, node, "mail waiting for the node unread"))
-                .ok()?;
+            let waiting = state.store.waiting()?;
             waiting
                 .into_iter()
-                .filter(|pin| pin.node == node)
+                .filter(wanted)
                 .filter(|pin| {
                     state.wakes.forget_backoff(&pin.agent);
                     state.draining.insert(pin.agent)
                 })
                 .collect()
         };
-        self.drains(pins)
+        Ok(self.drains(pins))
     }
 }
 

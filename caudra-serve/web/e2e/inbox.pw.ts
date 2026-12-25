@@ -3,7 +3,10 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
+import { INBOX_PATH } from "../client/src/inbox/api"
 import { NO_COMMISSIONS } from "../client/src/inbox/model"
+import { partInSpace } from "../client/src/spaces/text"
+import { signIn } from "./linked-machine"
 import { hideSidebarSheet, openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -14,6 +17,8 @@ const SEND_PATH = "/mail/send"
 const TEXT = "Deploy 2210 is ready for review"
 const OK = 200
 const CREATED = 201
+const NOTHING_LEFT = "0/day"
+const RAISED_USD = "20"
 
 /** `body` sent to `path` as the browser signed in on `page`, answering the status and reply. */
 async function api(page: Page, path: string, body: unknown): Promise<{ status: number; reply: Record<string, unknown> }> {
@@ -28,6 +33,17 @@ async function api(page: Page, path: string, body: unknown): Promise<{ status: n
     },
     { key: DEVICE_TOKEN, path, body },
   )
+}
+
+/** Opens the Inbox from the settings menu, and answers its sheet once the hub answered what waits. */
+async function openInbox(page: Page) {
+  const read = page.waitForResponse((response) => new URL(response.url()).pathname === INBOX_PATH)
+  await openSettings(page)
+  await page.getByTestId("open-inbox").click()
+  await read
+  const sheet = page.getByRole("dialog", { name: "Inbox", exact: true })
+  await expect(sheet).toBeVisible()
+  return sheet
 }
 
 test("the Inbox lists a webhook message held for a persistent agent, approving it hands it over, and its Commissions filter reads the hub's commissions", async ({ page }, info) => {
@@ -64,10 +80,7 @@ test("the Inbox lists a webhook message held for a persistent agent, approving i
   })
   expect(webhook.status).toBe(CREATED)
 
-  await openSettings(page)
-  await page.getByTestId("open-inbox").click()
-  const sheet = page.getByRole("dialog", { name: "Inbox", exact: true })
-  await expect(sheet).toBeVisible()
+  const sheet = await openInbox(page)
   const sent = await fetch(`${runtime.origin}${SEND_PATH}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${webhook.reply.secret}`, "Content-Type": "application/json" },
@@ -94,5 +107,28 @@ test("the Inbox lists a webhook message held for a persistent agent, approving i
 
   await page.keyboard.press("Escape")
   await expect(sheet).not.toBeVisible()
+  await hideSidebarSheet(page)
+})
+
+test("a spent budget is raised from the Inbox in the editor of its space, and no longer waits there", async ({ page }, info) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const space = `Release ${info.project.name}`
+  await exec(runtime.binary, ["space", "new", space, "--budget", NOTHING_LEFT], { env: runtime.env, cwd: runtime.project })
+  await signIn(page, runtime)
+  const sheet = await openInbox(page)
+  const spent = sheet.getByTestId("inbox-item").filter({ hasText: space })
+  await expect(spent).toHaveAttribute("data-kind", "budget")
+
+  await spent.getByTestId("raise-budget").click()
+  await expect(sheet).not.toBeVisible()
+  const editor = page.getByRole("dialog", { name: partInSpace("budget", space), exact: true })
+  await editor.getByTestId("budget-usd").fill(RAISED_USD)
+  await editor.getByTestId("space-edit-save").click()
+  await expect(editor).not.toBeVisible()
+  await page.goBack()
+
+  await openInbox(page)
+  await expect(spent).toHaveCount(0)
+  await page.keyboard.press("Escape")
   await hideSidebarSheet(page)
 })
