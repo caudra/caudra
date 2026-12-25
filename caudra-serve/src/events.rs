@@ -2254,6 +2254,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn projects_are_told_again_as_another_space_shares_one() {
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let sharing = space(&database, SPACE);
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let session = Session::<Message, Value, Value>::new(MODEL, root.to_str().unwrap());
+        database.save(&session, None).unwrap();
+        let project = database
+            .project_registry()
+            .create(SPACE, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        bind(&server.state_dir, &root, project, DecidedBy::Operator).unwrap();
+        let mut events = Events::open(&server);
+        let mut told = || events.next_named(&server, PROJECTS_EVENT)["tree"][0]["spaces"].clone();
+        assert_eq!(told(), json!([GENERAL]));
+
+        let (item, access) = (project.to_string(), Some(Access::Use));
+        database
+            .spaces()
+            .share(ItemKind::Project, &item, sharing, access, SPACES_ACTOR)
+            .unwrap();
+
+        assert_eq!(told(), json!([GENERAL, sharing]));
+    }
+
     /// Someone who never used spaces reads a status byte for byte as it was
     /// before there were any.
     #[test]
