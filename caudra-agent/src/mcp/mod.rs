@@ -547,6 +547,10 @@ fn check_server(space: &SpaceContext, server: &str) -> Result<(), SpaceRefusal> 
     Ok(view.limits().check(LimitPart::McpServer, server)?)
 }
 
+fn of_project(server: &McpServerInfo) -> bool {
+    server.review.config_source == McpConfigSource::Project
+}
+
 /// Why `space` keeps `server` from starting, if it does.
 fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
     let refused = check_server(space, server).err()?;
@@ -1132,7 +1136,32 @@ impl McpSession {
         self
     }
 
-    /// [`McpHandle::read_resource`] on a server the agent's space allows.
+    /// Whether the folder that the project's servers in `snapshot` come from was closed to the
+    /// agent's space while they ran.
+    fn project_closed(&self, snapshot: &McpSnapshot) -> bool {
+        snapshot
+            .infos
+            .iter()
+            .find(|info| of_project(info))
+            .is_some_and(|info| {
+                readable(&self.space, &info.config_path)(&info.config_path).is_err()
+            })
+    }
+
+    /// Answers for a project's server that still runs after its folder was closed to the
+    /// agent's space as for one that does not run.
+    fn check_open(&self, server: &str) -> Result<(), McpError> {
+        let snapshot = self.handle.snapshot.load();
+        let known = |info: &McpServerInfo| info.name == server && of_project(info);
+        if snapshot.infos.iter().any(known) && self.project_closed(&snapshot) {
+            return Err(McpError::ServerDied {
+                server: server.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`McpHandle::read_resource`] on a server the agent's space allows and sees.
     pub async fn read_resource(
         &self,
         server: &str,
@@ -1140,11 +1169,12 @@ impl McpSession {
         scope: &CallScope,
     ) -> Result<Vec<ResourceContents>, McpError> {
         self.space.check(LimitPart::McpServer, server)?;
+        self.check_open(server)?;
         self.handle.read_resource(server, uri, scope).await
     }
 
-    /// [`McpHandle::get_prompt`] on a server the agent's space allows. A pause is left to the
-    /// request the prompt is for.
+    /// [`McpHandle::get_prompt`] on a server the agent's space allows and sees. A pause is left
+    /// to the request the prompt is for.
     pub async fn get_prompt(
         &self,
         qualified_name: &str,
@@ -1153,6 +1183,7 @@ impl McpSession {
     ) -> Result<Vec<protocol::PromptMessage>, McpError> {
         if let Some((server, _)) = qualified_name.split_once(SEPARATOR) {
             check_server(&self.space, server).map_err(|refusal| self.space.refuse(refusal))?;
+            self.check_open(server)?;
         }
         self.handle
             .get_prompt(qualified_name, arguments, scope)
@@ -1166,11 +1197,7 @@ impl McpSession {
         let index = self.handle.index.load();
         let snapshot = self.handle.snapshot.load();
         let space = self.space.shown();
-        let of_project =
-            |info: &&McpServerInfo| info.review.config_source == McpConfigSource::Project;
-        let closed = snapshot.infos.iter().find(of_project).is_some_and(|info| {
-            readable(&self.space, &info.config_path)(&info.config_path).is_err()
-        });
+        let closed = self.project_closed(&snapshot);
         snapshot
             .infos
             .iter()
@@ -3747,13 +3774,21 @@ mod tests {
         let (_inner, mut session) =
             setup(vec![server, fake_entry(OTHER_SERVER, FakeTransport::new())]);
         session.space = fixture.context(fixture.other);
-        let shared = |access| {
-            fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
-            listed(&session)
-        };
+        let share = |access| fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
+        let scope = CallScope::none();
+        let resource =
+            || smol::block_on(session.read_resource(RELOAD_SERVER, RESOURCE_URI, &scope));
+        let prompt = || smol::block_on(session.get_prompt(TOOL_NAME, &HashMap::new(), &scope));
 
-        assert_eq!(shared(Some(Access::Read)), ["srv.tool", "other.tool"]);
-        assert_eq!(shared(None), ["other.tool"]);
+        share(Some(Access::Read));
+        assert_eq!(listed(&session), ["srv.tool", "other.tool"]);
+        assert!(matches!(resource(), Err(McpError::Unsupported { .. })));
+        assert!(matches!(prompt(), Err(McpError::UnknownPrompt { .. })));
+
+        share(None);
+        assert_eq!(listed(&session), ["other.tool"]);
+        assert!(matches!(resource(), Err(McpError::ServerDied { .. })));
+        assert!(matches!(prompt(), Err(McpError::ServerDied { .. })));
     }
 
     #[test]
