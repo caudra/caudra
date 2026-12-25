@@ -59,8 +59,8 @@ use crate::compose::Composing;
 use crate::dispatch::ext_response;
 use crate::errors::{
     SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, control_error,
-    internal, invalid_params, json_str, request_cancelled, still_replaying, still_stopping,
-    unknown_session,
+    internal, invalid_params, json_str, not_entered, request_cancelled, still_replaying,
+    still_stopping, unknown_session,
 };
 use crate::fork::WriteFork;
 use crate::mcp_servers::{preflight_mcp, start_mcp};
@@ -106,7 +106,8 @@ pub(crate) const META_MODEL: &str = "model";
 /// The directory a loaded session works in, under `_meta.caudra`.
 pub(crate) const META_CWD: &str = "cwd";
 pub(crate) const MODEL_NOT_A_SPEC: &str = "_meta.caudra.model must be a model spec string";
-/// `_meta.caudra.space` on a `session/new`: the id of the space it works in.
+/// `_meta.caudra.space`: the id of the space a `session/new` works in, a `session/list` asks
+/// for, or a listed session works in.
 pub(crate) const META_SPACE: &str = "space";
 pub(crate) const SPACE_NOT_AN_ID: &str = "_meta.caudra.space must be the id of a space";
 /// `_meta.caudra.mode` on a `session/new`: the mode it opens in.
@@ -1898,7 +1899,7 @@ pub(crate) fn entered(
     asked: Option<SpaceId>,
     cwd: &Path,
 ) -> Result<SpaceContext, AcpError> {
-    spaces::enter(storage, Some(session), asked, cwd).map_err(|error| invalid_params(&error))
+    spaces::enter(storage, Some(session), asked, cwd).map_err(|error| not_entered(&error))
 }
 
 /// [`spaces::reenter`] for a request.
@@ -1908,10 +1909,10 @@ fn reentered(
     held: Option<SpaceId>,
     cwd: &Path,
 ) -> Result<SpaceContext, AcpError> {
-    spaces::reenter(storage, session, held, cwd).map_err(|error| invalid_params(&error))
+    spaces::reenter(storage, session, held, cwd).map_err(|error| not_entered(&error))
 }
 
-/// `_meta.caudra.space` on a `session/new`, the space its client chose, if it chose one.
+/// `_meta.caudra.space` on a request, the space its client chose, if it chose one.
 pub(crate) fn requested_space(meta: Option<&Meta>) -> Result<Option<SpaceId>, AcpError> {
     caudra_meta(meta, META_SPACE)
         .map(|requested| {

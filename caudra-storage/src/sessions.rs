@@ -1302,6 +1302,8 @@ pub struct SessionListing {
     pub model: String,
     pub updated_at: u64,
     pub arrangement: SessionArrangement,
+    /// The space it works in, `None` while nobody decided it.
+    pub space: Option<SpaceId>,
 }
 
 impl SessionListing {

@@ -16,7 +16,7 @@ use crate::holder::Holder;
 use crate::lifecycle::{
     StartContext, entered, requested_mode, requested_model, requested_space, require_credentials,
 };
-use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only, listed_title};
+use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only, listed_title, name_space};
 use crate::methods;
 use crate::policy::{NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Server, SessionSlot};
@@ -117,6 +117,7 @@ impl Server {
         if request.cursor.is_some() {
             return Err(invalid_params(INVALID_CURSOR));
         }
+        let space = requested_space(request.meta.as_ref())?;
         if archived_only(request.meta.as_ref())? {
             return Ok(ListSessionsResponse::new(Vec::new()));
         }
@@ -131,12 +132,18 @@ impl Server {
                 {
                     return None;
                 }
+                let view = state.space.shown();
+                if space.is_some_and(|space| !view.tree().within(space).contains(&view.space())) {
+                    return None;
+                }
                 let told = state.outbound.told_info().unwrap_or_default();
+                let mut meta = methods::session_meta(state, None, client);
+                name_space(&mut meta, view.tree(), Some(view.space()));
                 Some(
                     SessionInfo::new(id.clone(), state.cwd.clone())
                         .title(listed_title(told.title.value().map_or("", String::as_str)))
                         .updated_at(told.updated_at.take())
-                        .meta(methods::session_meta(state, None, client)),
+                        .meta(meta),
                 )
             })
             .collect();

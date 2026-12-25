@@ -3,6 +3,7 @@ use std::path::Path;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, ErrorCode, SessionId};
 use caudra_agent::session::control::ControlError;
+use caudra_agent::spaces::EnterError;
 use caudra_providers::UserFailure;
 use caudra_providers::provider_accounts::RefusedProviderAccount;
 use serde::de::DeserializeOwned;
@@ -58,6 +59,7 @@ pub(crate) const OBSERVING_KIND: &str = "observing";
 pub(crate) const PRIVATE_SESSION: &str =
     "the session is private on its host, so it cannot be observed";
 pub(crate) const PRIVATE_SESSION_KIND: &str = "private";
+pub(crate) const CONFIRM_PROJECT_KIND: &str = "confirmProject";
 
 pub(crate) fn json_str(e: &(impl Display + ?Sized)) -> Value {
     Value::String(e.to_string())
@@ -126,6 +128,27 @@ pub(crate) fn invalid_target(text: &str) -> AcpError {
         ErrorCode::InvalidParams,
         text,
         json!({ DATA_DETAILS: text }),
+    )
+}
+
+/// Why a session cannot work in its space, with what to ask the user where Caudra only guessed
+/// the project of its folder.
+pub(crate) fn not_entered(error: &EnterError) -> AcpError {
+    let EnterError::Unconfirmed(guess) = error else {
+        return invalid_params(error);
+    };
+    let text = error.to_string();
+    described(
+        ErrorCode::InvalidParams,
+        &text,
+        json!({
+            DATA_DETAILS: text,
+            DATA_KIND: CONFIRM_PROJECT_KIND,
+            "folder": guess.folder.to_string_lossy(),
+            "localId": guess.local_id,
+            "project": { "id": guess.project, "name": guess.name },
+            "space": { "id": guess.space, "path": guess.home },
+        }),
     )
 }
 
