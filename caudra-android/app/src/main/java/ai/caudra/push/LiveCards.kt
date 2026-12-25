@@ -314,13 +314,14 @@ internal object LiveCards {
       .setProgress(spec.progress)
   }
 
-  /** One pending intent per follow generation, so a newer card's update never rewrites what an older card sends. */
+  /** One pending intent per expiry of each follow, so a newer update never rewrites what the card on screen sends. */
   private fun dismissIntent(context: Context, action: String, request: Int, instance: String, snapshot: LiveSnapshot): PendingIntent {
     val intent = Intent(context, LiveDismissReceiver::class.java)
       .setAction(action)
       .setData(
         Uri.Builder().scheme(DISMISS_SCHEME).authority(instance)
-          .appendPath(snapshot.node).appendPath(snapshot.session).appendPath(snapshot.generation.toString()).build(),
+          .appendPath(snapshot.node).appendPath(snapshot.session).appendPath(snapshot.generation.toString())
+          .appendPath(snapshot.expires.toString()).build(),
       )
       .putExtra(EXTRA_INSTANCE, instance)
       .putExtra(EXTRA_NODE, snapshot.node)
