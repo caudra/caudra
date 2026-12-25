@@ -29,7 +29,7 @@ caudra space show Release
 | `history [<SPACE>]` | Print the last 50 changes to one space, or to all of them, newest first |
 | `export`, `import <FILE>` | [Copy spaces](#copy-spaces-with-a-file) to another setup |
 
-- Name a space by its name, by its path such as `Acme/Release`, or by its ID. If several spaces have the name, Caudra prints their paths and changes nothing.
+- Name a space by its ID, by its path such as `Acme/Release`, or by its name. If a top-level space has the name, Caudra takes that one. If several spaces inside others have it, Caudra prints their paths and changes nothing.
 - The baseline of all spaces is called `All spaces`.
 - `<KIND>` is `project`, `memory`, `computer`, `browser_profile`, `agent`, `topic`, `app` or `secret`. `<ITEM>` is its name or ID as `caudra space show` prints it. Outside `General`, the name of a topic or a secret starts with its space, such as `Acme/GH_TOKEN`.
 - Only you can run these commands. They are refused in the shell of an agent.

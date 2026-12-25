@@ -19,14 +19,14 @@ use axum::{Extension, Json, Router};
 use caudra_agent::env_report::{EnvReport, Forwarding, HostVariable, forwarding, host_environment};
 use caudra_agent::secrets::scope::{
     ForeignEntry, delete_remembered_against, remember_against, remembered_names,
-    save_remembered_against, space_of,
+    replace_remembered, save_remembered_against, space_of,
 };
 use caudra_agent::secrets::{SecretError, SecretValue, SecretVaults};
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::secrets::list_session_secrets;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{SpaceError, scoped};
@@ -62,10 +62,9 @@ const STALE: &str =
     "The environment changed since it was read. Read it again and make the change again";
 const INVALID_PATCH: &str = "Send {\"ops\": [...]} with 1 to 64 changes";
 const INVALID_REVEAL: &str = "Send {\"name\": ...}";
-const INVALID_SECRET: &str =
-    "Send {\"name\": ..., \"value\": ..., \"scope\": \"remembered\" or {\"session\": ...}}";
+const INVALID_SECRET: &str = "Send {\"name\": ..., \"value\": ..., \"scope\": \"remembered\", {\"space\": ...} or {\"session\": ...}}";
 const INVALID_TARGET: &str =
-    "Send {\"name\": ..., \"scope\": \"remembered\" or {\"session\": ...}}";
+    "Send {\"name\": ..., \"scope\": \"remembered\", {\"space\": ...} or {\"session\": ...}}";
 const INVALID: &str = "Some changes do not fit, so none was saved";
 const INVALID_NAME: &str =
     "A variable name uses letters, digits and _, and starts with a letter or _";
@@ -191,11 +190,13 @@ struct Named {
     name: String,
 }
 
-/// Where a secret lives: every session, or the session tree of one root session.
+/// Where a secret lives: every session of General, every session of another space that remembers
+/// it already, or the session tree of one root session.
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Scope {
     Remembered,
+    Space(SpaceId),
     Session(SessionId),
 }
 
@@ -705,6 +706,9 @@ async fn save_secret(
             Scope::Remembered => {
                 save_remembered_against(state_dir, file, &saving, &value, foreign(replace))
             }
+            Scope::Space(space) => {
+                replace_remembered(state_dir, file.path(), &scoped(space, &saving), &value)
+            }
             Scope::Session(session) => {
                 let secrets = SecretVaults::for_session(state_dir, session);
                 match secrets.listing().iter().any(|listed| listed.name == saving) {
@@ -740,6 +744,9 @@ async fn delete_secret(
                 delete_remembered_against(state_dir, file, &deleting)?;
                 withdraw(lending.as_deref(), &[deleting]);
                 Ok(())
+            }
+            Scope::Space(space) => {
+                delete_remembered_against(state_dir, file, &scoped(space, &deleting))
             }
             Scope::Session(session) => {
                 match SecretVaults::for_session(state_dir, session).remove(&deleting)? {
@@ -830,8 +837,7 @@ mod tests {
     use caudra_agent::secrets::scope::{remembered_reference, save_remembered};
     use caudra_agent::{StoredSession, spaces};
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
-    use caudra_storage::id::SpaceId;
-    use caudra_storage::secrets::{is_remembered_secret, remembered_path};
+    use caudra_storage::secrets::{is_remembered_secret, load_remembered_secret, remembered_path};
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use http::Method;
@@ -1451,17 +1457,40 @@ mod tests {
     }
 
     #[test]
-    fn a_session_outside_general_moves_its_secret_to_its_own_space() {
+    fn the_secret_of_a_space_is_listed_replaced_and_deleted_in_it() {
         let node = Node::serving();
-        let space = SpaceId::generate();
+        let space = node.second_space();
         let session = node.session_in(space);
 
         let moved = node.remember(session);
 
         assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
         assert!(!node.set().contains_key(SESSION_NAME));
+        assert_eq!(
+            node.report()["space_secrets"],
+            json!([{ "name": SESSION_NAME, "space": space, "path": SPACE }])
+        );
+
         let key = scoped(space, SESSION_NAME);
-        assert!(is_remembered_secret(node.state(), &key));
+        let scope = json!({ "space": space });
+        let save = |name: &str| {
+            let body = json!({ "name": name, "value": REPLACED, "scope": scope });
+            node.send(Method::POST, SECRETS_PATH, None, body)
+        };
+        assert_eq!(save(SESSION_NAME).status, StatusCode::OK);
+        assert_eq!(
+            load_remembered_secret(node.state(), &key)
+                .unwrap()
+                .as_deref(),
+            Some(REPLACED)
+        );
+        assert_eq!(kind(&save(NEW_NAME)), UNKNOWN_SECRET_KIND);
+
+        let body = json!({ "name": SESSION_NAME, "scope": scope });
+        let deleted = node.send(Method::DELETE, SECRETS_PATH, None, body);
+        assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+        assert!(!is_remembered_secret(node.state(), &key));
+        assert_eq!(node.report().get("space_secrets"), None);
     }
 
     /// An ephemeral server stores its sessions apart from the spaces.

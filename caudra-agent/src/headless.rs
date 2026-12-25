@@ -430,9 +430,15 @@ impl SessionStore {
         model_spec: &str,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let lease = Arc::new(SessionLease::acquire(&dir, session_id)?);
-        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease)
+        let mut store = Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease)?;
+        if store.created {
+            store.save()?;
+        }
+        Ok(store)
     }
 
+    /// Opens the stored session, or makes a new one that nothing stores before
+    /// it has [entered](Self::enter) its space.
     fn open_in_with_lease(
         dir: StateDir,
         session_id: SessionId,
@@ -455,9 +461,7 @@ impl SessionStore {
             )) => {
                 let mut session = StoredSession::new(model_spec, cwd);
                 session.id = session_id;
-                let mut store = Self::from_session(dir, session, true, lease);
-                store.save()?;
-                Ok(store)
+                Ok(Self::from_session(dir, session, true, lease))
             }
             Err(error) => Err(error),
         }
@@ -6187,6 +6191,24 @@ mod tests {
 
         drop(first);
         assert_eq!(store_in(&tmp).session.id, session_id());
+    }
+
+    #[test]
+    fn a_new_session_is_first_stored_with_its_space() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let lease = Arc::new(SessionLease::acquire(&dir, session_id()).unwrap());
+        let mut store =
+            SessionStore::open_in_with_lease(dir.clone(), session_id(), CWD, MODEL_SPEC, lease)
+                .unwrap();
+        assert!(!store.session.is_persisted());
+
+        store.enter(&SpaceContext::enter(&dir, None, GENERAL).unwrap());
+        store.save().unwrap();
+
+        let database = SessionDatabase::open_state(&dir).unwrap();
+        let stored = database.spaces().session_space(session_id()).unwrap();
+        assert_eq!(stored, Some(GENERAL));
     }
 
     fn write_version(tmp: &TempDir) -> i64 {

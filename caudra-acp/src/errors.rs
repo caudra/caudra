@@ -153,7 +153,7 @@ pub(crate) fn not_entered(error: &EnterError) -> AcpError {
     let EnterError::Unconfirmed(guess) = error else {
         return invalid_params(error);
     };
-    let text = error.to_string();
+    let text = guess.commands();
     described(
         ErrorCode::InvalidParams,
         &text,

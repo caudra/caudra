@@ -2637,8 +2637,9 @@ mod tests {
         TitleSource, UnrecordedCall,
     };
     use crate::StateDir;
-    use crate::id::{ItemId, MessageId, SessionId, SpaceId};
-    use crate::spaces::GENERAL;
+    use crate::id::{ItemId, MessageId, SessionId};
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -4112,7 +4113,16 @@ mod tests {
     #[test]
     fn the_latest_of_a_space_counts_one_without_a_space_as_generals() {
         let (_temp, state_dir) = state_dir();
-        let [other, empty] = [7, 8].map(|byte| SpaceId::from_bytes([byte; 16]));
+        let [other, empty] = ["Client", "Empty"].map(|name| {
+            let space = NewSpace {
+                name: name.into(),
+                parent: ALL_SPACES,
+                limits: Limits::default(),
+                default_mode: None,
+            };
+            let database = SessionDatabase::open(&state_dir).unwrap();
+            database.spaces().create(space, "test").unwrap().id
+        });
         let [unplaced, placed] = [(None, 1000), (Some(other), 2000)].map(|(space, time)| {
             let mut session = TestSession::new("m", "/project");
             session.set_space(space);

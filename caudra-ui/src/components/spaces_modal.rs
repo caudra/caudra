@@ -15,14 +15,17 @@ use ratatui::text::Line;
 use smol::Task;
 
 use crate::components::docs_link::DocsTopic;
+use crate::components::env_modal::CONFIRM_LABEL;
 use crate::components::keybindings::key;
 use crate::components::list_picker::{NO_MATCHES, PickerAction, PickerItem};
 use crate::components::read_list::{Read, ReadList, finished};
 use crate::components::tooltip::Tip;
-use crate::components::{Hint, Overlay};
+use crate::components::{Hint, Overlay, ascii_key, plain_char};
 use crate::repaint::{Cadence, Dirty};
 use crate::theme;
 
+/// Not Enter, which chose the space: a terminal repeats a key that is held.
+const CONFIRM_KEY: char = ascii_key(CONFIRM_LABEL);
 const TITLE: &str = " Spaces ";
 /// How the history names a change made here.
 const ACTOR: &str = "tui";
@@ -33,7 +36,7 @@ const PAUSED: &str = "paused";
 const SHOW_LIMITS: &str = "Run caudra space show NAME to see the limits of a space.";
 const ONLY_GENERAL: &str = "You have only General. Create a space with caudra space new NAME.";
 const PAUSE_OR_RESUME: &str = "pause or resume";
-const PAUSE: &str = "pause";
+const CONFIRM: &str = "confirm";
 const CANCEL: &str = "cancel";
 const CLOSE: &str = "close";
 const REFRESH: &str = "refresh";
@@ -56,7 +59,8 @@ struct Shown {
     /// The space of the session the modal was opened over.
     current: Option<SpaceId>,
     list: ReadList<SpaceRow>,
-    /// The space about to be paused, until that is confirmed and done.
+    /// The space about to be paused or resumed, until that is confirmed and
+    /// done.
     asked: Option<SpaceRow>,
     writing: Option<Task<Result<(), OwnerError>>>,
     /// Why the last choice changed nothing.
@@ -83,8 +87,8 @@ impl SpaceRow {
         self.id == other.id
     }
 
-    fn can_be_paused(&self) -> bool {
-        !self.paused && self.held_by.is_none() && self.id != ALL_SPACES
+    fn can_change(&self) -> bool {
+        self.paused || (self.held_by.is_none() && self.id != ALL_SPACES)
     }
 }
 
@@ -118,8 +122,8 @@ impl Shown {
 
     fn poll(&mut self) -> Dirty {
         if let Some(answer) = finished(&mut self.writing) {
-            // A pause that somebody's change overtook stays open, on the rows
-            // as they are now.
+            // A question that somebody's change overtook stays open, on the
+            // rows as they are now.
             if !matches!(answer, Err(OwnerError::Stale)) {
                 self.asked = None;
             }
@@ -133,7 +137,8 @@ impl Shown {
             let rows = self.list.rows();
             self.asked = self.asked.take().and_then(|asked| {
                 rows.iter()
-                    .find(|row| row.same(&asked) && row.can_be_paused())
+                    .find(|row| row.same(&asked) && row.paused == asked.paused)
+                    .filter(|row| row.can_change())
                     .cloned()
             });
             if first && let Some(current) = rows.iter().find(|row| row.current).cloned() {
@@ -143,20 +148,17 @@ impl Shown {
         read
     }
 
-    /// Resumes a paused space at once and asks before it pauses another.
     fn choose(&mut self, row: SpaceRow) {
         if self.is_busy() {
             return;
         }
         self.refused = None;
-        if row.paused {
-            self.write(&row, false);
+        if row.can_change() {
+            self.asked = Some(row);
         } else if let Some(outer) = &row.held_by {
             self.refused = Some(format!(
                 "{outer} is paused, so this space waits too. Resume {outer}."
             ));
-        } else if row.can_be_paused() {
-            self.asked = Some(row);
         } else {
             self.refused = Some(owner::sentence(&SpaceError::Baseline));
         }
@@ -167,13 +169,20 @@ impl Shown {
             && let Some(row) = self.asked.clone()
         {
             self.refused = None;
-            self.write(&row, true);
+            self.write(&row);
         }
     }
 
-    fn write(&mut self, row: &SpaceRow, paused: bool) {
+    fn cancel(&mut self) {
+        if self.writing.is_none() {
+            self.asked = None;
+            self.refused = None;
+        }
+    }
+
+    fn write(&mut self, row: &SpaceRow) {
         let state = self.state.clone();
-        let (space, revision) = (row.id, row.revision);
+        let (space, paused, revision) = (row.id, !row.paused, row.revision);
         self.writing = Some(smol::unblock(move || {
             let config = global_config_path().unwrap_or_default();
             let change = SpaceChange {
@@ -193,7 +202,7 @@ impl Shown {
             .map(|refused| Line::styled(refused.clone(), theme::current().error))
             .collect();
         match &self.asked {
-            Some(row) => lines.push(question(&row.name).into()),
+            Some(row) => lines.push(question(row).into()),
             None if lines.is_empty() => lines.push(self.hint().into()),
             None => {}
         }
@@ -297,11 +306,10 @@ impl SpacesModal {
             return SpacesAction::Consumed;
         }
         if shown.asked.is_some() {
-            if key::ENTER.matches(key) {
+            if plain_char(&key) == Some(CONFIRM_KEY) {
                 shown.confirm();
             } else if key::ESC.matches(key) || key::QUIT.matches(key) {
-                shown.asked = None;
-                shown.refused = None;
+                shown.cancel();
             }
             return SpacesAction::Consumed;
         }
@@ -417,11 +425,17 @@ fn rows(state: &StateDir, current: Option<SpaceId>) -> Result<Vec<SpaceRow>, Own
         .collect()
 }
 
-fn question(name: &str) -> String {
-    format!(
-        "Pause {name}? This stops the work in it and in the spaces inside it. Nothing starts \
-         there until you resume it. Press Enter to pause or Esc to cancel."
-    )
+fn question(SpaceRow { name, paused, .. }: &SpaceRow) -> String {
+    match paused {
+        true => format!(
+            "Resume {name}? Turns that the pause stopped go on. \
+             Press {CONFIRM_LABEL} to resume or Esc to cancel."
+        ),
+        false => format!(
+            "Pause {name}? This stops the work in it and in the spaces inside it. Nothing starts \
+             there until you resume it. Press {CONFIRM_LABEL} to pause or Esc to cancel."
+        ),
+    }
 }
 
 fn footer() -> Vec<Hint> {
@@ -433,7 +447,10 @@ fn footer() -> Vec<Hint> {
 }
 
 fn question_footer() -> Vec<Hint> {
-    vec![Hint::bind(key::ENTER, PAUSE), Hint::bind(key::ESC, CANCEL)]
+    vec![
+        Hint::char(CONFIRM_LABEL, CONFIRM),
+        Hint::bind(key::ESC, CANCEL),
+    ]
 }
 
 #[cfg(test)]
@@ -462,6 +479,7 @@ mod tests {
     const OUTER: &str = "Caudra";
     const INNER: &str = "Release";
     const RENAMED: &str = "Kernel";
+    const YES: KeyCode = KeyCode::Char(CONFIRM_KEY);
     const SPENT: SpaceSpend = SpaceSpend {
         micros: 12_300_000,
         tokens: 0,
@@ -596,32 +614,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_pause_is_asked_first_and_written_once() {
+    #[test_case(false, &asks_about(OUTER) ; "pause")]
+    #[test_case(true, "Resume Caudra?" ; "resume")]
+    fn a_held_enter_only_asks_and_yes_is_written_once(paused: bool, question: &str) {
         let nested = Nested::new();
+        nested.change(nested.outer, |space| space.paused = paused);
         let (mut modal, _) = opened(&nested.state, nested.outer);
         let before = nested.revision();
-        let asked = press(&mut modal, KeyCode::Enter);
-        assert!(asked.contains(&asks_about(OUTER)), "{asked}");
+        for _ in 0..3 {
+            let asked = press(&mut modal, KeyCode::Enter);
+            assert!(asked.contains(question), "{asked}");
+        }
         let cancelled = press(&mut modal, KeyCode::Esc);
-        assert!(!cancelled.contains(&asks_about(OUTER)), "{cancelled}");
+        assert!(!cancelled.contains(question), "{cancelled}");
         assert!(modal.is_open());
         assert_eq!(nested.revision(), before);
 
         press(&mut modal, KeyCode::Enter);
-        for _ in 0..2 {
-            let _ = modal.handle_key(key_event(KeyCode::Enter));
+        for code in [YES, YES, KeyCode::Esc] {
+            let _ = modal.handle_key(key_event(code));
         }
-        let paused = settle(&mut modal);
+        let writing = draw(&mut modal);
+        assert!(writing.contains(question), "{writing}");
+        let written = settle(&mut modal);
 
-        assert!(row_of(&paused, OUTER).contains(PAUSED), "{paused}");
-        assert!(nested.is_paused(nested.outer));
+        assert!(!written.contains(question), "{written}");
+        assert!(!written.contains(&owner::sentence(&OwnerError::Stale)));
+        assert_eq!(nested.is_paused(nested.outer), !paused);
         assert_eq!(nested.revision(), before + 1);
-
-        press(&mut modal, KeyCode::Enter);
-
-        assert!(!nested.is_paused(nested.outer));
-        assert_eq!(nested.revision(), before + 2);
     }
 
     #[test]
@@ -636,10 +656,11 @@ mod tests {
         assert!(!drawn.contains(&asks_about(INNER)), "{drawn}");
     }
 
-    #[test_case(|space| space.name = RENAMED.to_owned(), true ; "renamed")]
-    #[test_case(|space| space.paused = true, false ; "paused")]
+    #[test_case(|space| space.name = RENAMED.to_owned(), RENAMED, true ; "renamed")]
+    #[test_case(|space| space.paused = true, OUTER, false ; "paused")]
     fn a_space_changed_meanwhile_is_shown_again_and_not_paused(
         change: fn(&mut Space),
+        name: &str,
         still_asks: bool,
     ) {
         let nested = Nested::new();
@@ -648,17 +669,17 @@ mod tests {
         nested.change(nested.outer, change);
         let changed = nested.revision();
 
-        let drawn = press(&mut modal, KeyCode::Enter);
+        let drawn = press(&mut modal, YES);
 
         let refused = owner::sentence(&OwnerError::Stale);
         assert!(drawn.contains(&refused), "{drawn}");
-        assert_eq!(drawn.contains(&asks_about(RENAMED)), still_asks, "{drawn}");
+        assert_eq!(drawn.contains(&asks_about(name)), still_asks, "{drawn}");
         assert_eq!(nested.revision(), changed);
 
-        press(&mut modal, KeyCode::Enter);
+        press(&mut modal, YES);
 
-        assert_eq!(nested.is_paused(nested.outer), still_asks);
-        assert_eq!(nested.revision(), changed + 1);
+        assert!(nested.is_paused(nested.outer));
+        assert_eq!(nested.revision(), changed + u64::from(still_asks));
     }
 
     #[test]
@@ -675,7 +696,7 @@ mod tests {
         press(&mut modal, KeyCode::Enter);
         let before = database.spaces().revision().unwrap();
 
-        let drawn = press(&mut modal, KeyCode::Enter);
+        let drawn = press(&mut modal, YES);
 
         let refused = owner::sentence(&SpaceError::Managed);
         assert!(drawn.contains(&refused), "{drawn}");

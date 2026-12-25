@@ -653,9 +653,15 @@ fn keep_to_owner(command: &Command) -> Result<()> {
         Command::Acp { .. }
         | Command::Browser { .. }
         | Command::Computer { .. }
+        | Command::Decisions { .. }
         | Command::Memory { .. }
         | Command::Permissions { .. }
         | Command::Project { .. }
+        | Command::Serve {
+            action: Some(ServeAction::Sessions { .. }),
+            ..
+        }
+        | Command::Skills { .. }
         | Command::Storage { .. } => message::require_owner(&StateDir::resolve()?),
         _ => Ok(()),
     }

@@ -128,7 +128,7 @@ Pausing a space stops its running turns, subagents and background commands withi
 
 `/space` lists your spaces and shows what each one spent of its [budget](/docs/spaces/limits/#set-a-budget), or what it spent this month without one. The space your session works in is marked `current`.
 
-- `Enter` pauses the selected space. Caudra asks you first, because the pause also stops the work in the spaces inside it. On a paused space, `Enter` resumes it at once.
+- `Enter` pauses the selected space, or resumes it if it is paused. Caudra asks you first, because both also reach the spaces inside it. Press `y` to confirm.
 - Type to search the list. `Ctrl+R` reads it again.
 - For everything else, such as limits and budgets, use [`caudra space`](/docs/cli/spaces/).
 

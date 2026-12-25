@@ -86,7 +86,7 @@ export type SessionPlacement = z.infer<typeof sessionPlacementSchema>
 export const groupedSessionSchema = z.strictObject({
   id: z.string(), cwd: z.string(), title: z.string(), name: z.string(), updatedAt: z.string().optional(),
   model: z.string().optional(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(),
-  lastReply: z.string().optional(), ...arrangement,
+  lastReply: z.string().optional(), space: z.string().nullish(), ...arrangement,
 })
 export const sessionPageSchema = z.strictObject({
   sessions: z.array(groupedSessionSchema), nextCursor: z.string().nullable(),
@@ -123,7 +123,7 @@ export const sessionListSchema = z.strictObject({
 const sessionMatchSchema = z.strictObject({
   id: z.string(), title: z.string(), cwd: z.string(),
   snippet: z.array(z.strictObject({ text: z.string(), matched: z.boolean() })),
-  time: z.string(), ...arrangement,
+  time: z.string(), space: z.string().nullish(), ...arrangement,
 })
 export const sessionSearchSchema = z.strictObject({
   matches: z.array(sessionMatchSchema), indexing: z.boolean(),

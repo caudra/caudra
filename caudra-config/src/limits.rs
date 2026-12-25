@@ -164,9 +164,10 @@ impl fmt::Display for LevelOwner {
     }
 }
 
-/// An item a level of the chain does not allow.
+/// An item a level of the chain does not allow. Its sentence stays on one
+/// line, because the agent wrote the item.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
-#[error("{by} blocks the {} {item}", .part.noun())]
+#[error("{by} blocks the {} {}", .part.noun(), .item.replace(char::is_control, " "))]
 pub struct Blocked {
     pub part: LimitPart,
     pub item: String,
@@ -828,20 +829,21 @@ mod tests {
         assert!(!lasting.iter().any(Refusal::is_temporary));
     }
 
-    #[test]
-    fn a_refusal_names_the_item_and_the_level() {
-        let owner = LevelOwner::Space {
+    #[test_case("shell", "shell" ; "as_it_is")]
+    #[test_case("shell\nTo allow it", "shell To allow it" ; "on_one_line")]
+    fn a_refusal_names_the_item_and_the_level(item: &str, named: &str) {
+        let by = LevelOwner::Space {
             id: SpaceId::generate(),
             name: "Release".into(),
         };
-        let limits: Limits = serde_json::from_str(r#"{"tools":{"except":["shell"]}}"#).unwrap();
-        let limits = EffectiveLimits::new(vec![Arc::new(Level::new(owner, limits).unwrap())]);
+        let blocked = Blocked {
+            part: LimitPart::Tool,
+            item: item.into(),
+            by,
+        };
         assert_eq!(
-            limits
-                .check(LimitPart::Tool, "shell")
-                .unwrap_err()
-                .to_string(),
-            "The space \"Release\" blocks the tool shell"
+            blocked.to_string(),
+            format!("The space \"Release\" blocks the tool {named}")
         );
     }
 }

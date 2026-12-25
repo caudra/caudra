@@ -173,6 +173,7 @@ const SESSION_ARTIFACT_LOCK_FILE: &str = "caudra.db.artifacts.lock";
 /// How long a bounded state-lock wait sleeps between attempts. `flock`
 /// grants no queue and no fairness, so a waiter polls rather than blocks.
 const STATE_LOCK_POLL: Duration = Duration::from_millis(20);
+const DIGIT_GROUP: usize = 3;
 
 /// Where state lives. Normally one directory. An ephemeral run splits it:
 /// session data goes to a volatile root removed at exit, while credentials,
@@ -862,6 +863,20 @@ pub fn now_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// A whole number in full, such as `1,830,000`.
+pub fn format_integer(value: u64) -> String {
+    let digits = value.to_string();
+    let separators = digits.len().saturating_sub(1) / DIGIT_GROUP;
+    let mut grouped = String::with_capacity(digits.len().saturating_add(separators));
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 #[cfg(test)]

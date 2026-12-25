@@ -139,6 +139,9 @@ pub struct Request {
     /// Runs every call without asking, where the node allows it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub yolo: bool,
+    /// The space to work in, else the one of the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -316,6 +319,7 @@ async fn start(
     host.model = request.model;
     host.effort = request.effort;
     host.yolo = request.yolo;
+    host.space = request.space.or(host.space);
     let allows_yolo = host.allows_yolo();
     let (ctx, prefix) = setup::prepare(
         host,
@@ -570,21 +574,22 @@ pub fn text_only(event: &AgentEvent) -> Option<Update> {
 mod tests {
     use std::env;
 
+    use caudra_config::limits::Refusal;
     use caudra_providers::history::{
         HistoryItem, HistoryItemKind, expand_message, project_messages,
     };
     use caudra_providers::{ContentBlock, HarnessNotice, Message, Role};
     use caudra_storage::id::OutputId;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::tool_outputs::ToolOutputRef;
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::{
-        Exchange, INVALID_REQUEST, MAX_CHAT_BYTES, MAX_EFFORT_BYTES, MAX_QUESTION_BYTES,
-        PermissionMode, REMINDER, Request, TEXT_ONLY_VERSION, TOO_LARGE, VERSION, allows_yolo,
-        detach, distrust, text_only,
+        AgentConfig, AgentEvent, Arc, CancelToken, Exchange, Host, INVALID_REQUEST, MAX_CHAT_BYTES,
+        MAX_EFFORT_BYTES, MAX_QUESTION_BYTES, PermissionMode, REMINDER, Request, SpaceId, StateDir,
+        TEXT_ONLY_VERSION, TOO_LARGE, VERSION, allows_yolo, detach, distrust, start, text_only,
     };
-    use crate::AgentEvent;
 
     const QUESTION: &str = "What changed?";
     const EFFORT: &str = "high";
@@ -611,6 +616,7 @@ mod tests {
             question: QUESTION.into(),
             effort: None,
             yolo: false,
+            space: None,
         }
     }
 
@@ -699,10 +705,43 @@ mod tests {
         assert_eq!(request.validate(), expected);
     }
 
-    #[test]
-    fn an_unset_yolo_stays_off_the_wire() {
+    #[test_case("yolo")]
+    #[test_case("effort")]
+    #[test_case("space")]
+    fn what_a_request_leaves_open_stays_off_the_wire(field: &str) {
         let wire = serde_json::to_value(request()).unwrap();
-        assert!(wire.get("yolo").is_none() && wire.get("effort").is_none());
+        assert!(wire.get(field).is_none());
+    }
+
+    #[test_case(true; "over_the_space_of_the_host")]
+    #[test_case(false; "or_the_space_of_the_host")]
+    fn a_chat_works_in_the_space_its_request_names(named: bool) {
+        let state = tempfile::tempdir().unwrap();
+        let mut host = Host::new(
+            StateDir::from_path(state.path().to_path_buf()),
+            Arc::default(),
+            AgentConfig::default(),
+            Arc::default(),
+        );
+        let gone = SpaceId::generate();
+        host.space = Some(if named { GENERAL } else { gone });
+        let request = Request {
+            space: named.then_some(gone),
+            ..request()
+        };
+        let (events, _heard) = flume::unbounded();
+        let (_decide, decisions) = flume::unbounded();
+
+        let ended = smol::block_on(start(
+            host,
+            request,
+            &events,
+            decisions,
+            CancelToken::none(),
+            None,
+        ));
+
+        assert_eq!(ended.unwrap_err(), Refusal::Gone.to_string());
     }
 
     #[test_case(None, true ; "uncapped")]
