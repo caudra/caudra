@@ -72,7 +72,7 @@ const EFFORT: &str = "low";
 const SESSION_FIELD: &str = "session";
 const SPACE_FIELD: &str = "space";
 const NEVER_RELEASED: &str = "the machine never ended what its former hub decided";
-const NEVER_APPLIED: &str = "the machine never applied what its hub decided";
+pub(super) const NEVER_APPLIED: &str = "the machine never applied what its hub decided";
 pub(super) const NEVER_SYNCED: &str = "the machine's project never reached its hub";
 const NEVER_COUNTED: &str = "a hub and its machines never agreed on what was spent";
 const NEVER_TOLD: &str = "the other side of the projects channel fell silent";
@@ -195,12 +195,18 @@ fn machine_says(known: bool, managed: bool) -> impl FnOnce(&mut Hello) {
 /// A hub and a machine it manages, where `hub_says` and `machine_says` change
 /// what each says of itself.
 fn managed_saying(hub_says: fn(&mut Hello), machine_says: fn(&mut Hello)) -> Linked {
+    managed_node_saying(TestNode::local(Arc::default()), hub_says, machine_says)
+}
+
+/// [`managed_saying`] for the machine `node`.
+pub(super) fn managed_node_saying(
+    node: TestNode,
+    hub_says: fn(&mut Hello),
+    machine_says: fn(&mut Hello),
+) -> Linked {
     let rig = Rig::start();
     rig.hub.server.links().unwrap().say(hub_says);
-    let node = TestNode::local(Arc::default())
-        .with_store()
-        .saying(machine_says);
-    let linked = Linked::around(rig, node);
+    let linked = Linked::around(rig, node.with_store().saying(machine_says));
     manage(&linked.rig, &linked.node, &linked.open);
     linked
 }

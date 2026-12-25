@@ -360,9 +360,15 @@ async fn answer(state: &Arc<NodeState>, mut call: AgentCall) -> Result<Value, Co
     let service = service(state)?;
     let session = call.session.take();
     let caller = mem::take(&mut call.space);
+    let space = calling_space(&state.state_dir, session.as_deref(), caller)
+        .await
+        .map_err(|message| ComputerRefusal::Request {
+            status: StatusCode::FORBIDDEN,
+            message,
+        })?;
     let asker = Asker {
         user: call.user && session.is_none(),
-        space: calling_space(&state.state_dir, session.as_deref(), caller).await?,
+        space,
         session,
     };
     match perform(state, service, call, &asker).await {

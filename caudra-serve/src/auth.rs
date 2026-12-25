@@ -97,6 +97,7 @@ pub(crate) const HUB_OWN_WORK: &str =
     "Acting for no one, the hub may only read this machine's lists\n";
 const PERSON_ONLY: &str = "Only a person may do this, not an agent\n";
 const PERSON_ONLY_REFUSED: &str = "refused a session's agent a route of the user's";
+pub(crate) const UNKNOWN_SPACE: &str = "This machine does not know the space of this session yet. It takes its spaces from the hub that manages it.";
 /// How a node hears of the command line and of a device signed out since.
 const COMMAND_LINE: &str = "command line";
 const SIGNED_OUT_DEVICE: &str = "signed-out device";
@@ -1197,15 +1198,15 @@ pub(crate) async fn calling_space(
     state_dir: &StateDir,
     session: Option<&str>,
     caller: CallerSpace,
-) -> Result<SpaceContext, Refusal> {
+) -> Result<SpaceContext, String> {
     let state_dir = state_dir.clone();
     let session = session.and_then(|session| session.parse().ok());
     spawn_blocking(move || SpaceContext::enter_caller(&state_dir, session, caller))
         .await
-        .unwrap_or_else(|error| {
-            Err(Refusal::Unreadable {
-                error: error.to_string(),
-            })
+        .map_err(|error| error.to_string())?
+        .map_err(|refusal| match refusal {
+            Refusal::Gone => UNKNOWN_SPACE.to_owned(),
+            refusal => refusal.to_string(),
         })
 }
 

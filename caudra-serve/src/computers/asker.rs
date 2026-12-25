@@ -8,7 +8,7 @@ use caudra_config::limits::Refusal;
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::computers::ComputerStoreError;
 use caudra_storage::id::ComputerId;
-use caudra_storage::spaces::{Access, ItemKind};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use http::StatusCode;
 
 use super::{ComputerRefusal, ComputerService};
@@ -49,6 +49,19 @@ impl Asker {
             Some(view) => view.access(ItemKind::Computer, &id.to_string()),
             None => Some(Access::Home),
         })
+    }
+
+    /// [`Self::access`] to computer `id` of a linked machine, which keeps it `outside` General or
+    /// not. An agent sees none whose space this machine has not heard of.
+    pub fn linked_access(&self, id: ComputerId, outside: bool) -> Result<Option<Access>, Refusal> {
+        let unheard = outside
+            && self.view()?.is_some_and(|view| {
+                view.tree().home(ItemKind::Computer, &id.to_string()) == GENERAL
+            });
+        if unheard {
+            return Ok(None);
+        }
+        self.access(id)
     }
 
     /// Whether the caller has any [`Self::access`] to computer `id`, `false` when nobody can tell.

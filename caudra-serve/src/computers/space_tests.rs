@@ -11,7 +11,6 @@ use caudra_computer::registry::{
     AGENT_CREATOR, NO_ROOM, UPDATE_CHECK, UPDATE_DIRECT, update_command,
 };
 use caudra_config::computers::{ComputerNetwork, ComputersConfig};
-use caudra_config::limits::Refusal;
 use caudra_config::spaces::{CallerSpace, SpaceContext};
 use caudra_storage::computers::ComputerStore;
 use caudra_storage::id::{ComputerId, SessionId, SpaceId};
@@ -24,6 +23,7 @@ use test_case::test_case;
 use super::COMPUTERS_PATH;
 use super::asker::{Asker, READ_SHARE};
 use super::updates::UNKNOWN_JOB;
+use crate::auth::UNKNOWN_SPACE;
 use crate::client::Client;
 use crate::instance::{read_record, record_path};
 use crate::node::SELF_NODE;
@@ -342,7 +342,6 @@ fn read_share_cannot_mutate() {
         .into_iter()
         .filter(|action| {
             on_the_computer(action, terminal)
-                .filter(|request| !request.hub_only())
                 .is_some_and(|request| rig.by(&reader, request) != Err(READ_SHARE.to_owned()))
         })
         .collect();
@@ -446,21 +445,39 @@ fn an_update_without_room_is_anonymous(divided: bool) {
     assert_eq!((names, anonymous), (!divided, divided), "{failed}");
 }
 
-/// A session of the space may not ask at all, and one of General it is shared with hears why the
-/// computer stays.
+/// The plan names the computer, which stays because it is on that machine already.
 #[test]
-fn a_computer_outside_general_stays_on_its_machine() {
+fn an_agent_plans_the_transfer_of_a_computer_its_space_may_use() {
     let rig = Rig::start();
     let (owner, borrower, _) = rig.lent(Some(Access::Use));
-    let plan = |session| rig.by(session, on_the_computer("transfer_plan", 0).unwrap());
 
-    let shared = plan(&borrower).unwrap();
+    for session in [owner, borrower] {
+        let plan = rig.by(&session, on_the_computer("transfer_plan", 0).unwrap());
+        assert_eq!(plan.unwrap()["skipped"][0]["name"], NAME);
+    }
+}
 
-    assert_eq!(
-        (&shared["items"], &shared["skipped"][0]["name"]),
-        (&json!([]), &json!(NAME))
-    );
-    assert!(plan(&owner).is_err());
+/// Until this machine hears of the space, the computer counts as General's here.
+#[test_case(false, Some(Access::Home) ; "in_general_there")]
+#[test_case(true, None ; "outside_general_there")]
+fn an_agent_sees_no_linked_computer_of_a_space_unknown_here(
+    outside: bool,
+    expected: Option<Access>,
+) {
+    let rig = Rig::start();
+    let agent = Asker {
+        user: false,
+        session: None,
+        space: SpaceContext::enter(&rig.server.state_dir, None, GENERAL).unwrap(),
+    };
+    let access = |asker: &Asker| {
+        asker
+            .linked_access(ComputerId::generate(), outside)
+            .unwrap()
+    };
+
+    assert_eq!(access(&agent), expected);
+    assert_eq!(access(&Asker::the_user()), Some(Access::Home));
 }
 
 #[test_case(true ; "a_stored_session")]
@@ -488,7 +505,7 @@ fn a_call_from_an_unknown_space_is_refused() {
 
     let refused = rig.answer(from_space(SpaceId::generate(), AgentRequest::List));
 
-    assert_eq!(refused, Err(Refusal::Gone.to_string()));
+    assert_eq!(refused, Err(UNKNOWN_SPACE.to_owned()));
 }
 
 #[test]

@@ -29,8 +29,6 @@ const LINKED: &str = "Wait for the template mirror to sync, or choose its home m
 const NO_VERSION: &str = "Publish a template version first.";
 const BUSY: &str = "This computer is busy. Wait for it to finish, then review again.";
 const NO_DISK: &str = "Caudra cannot find this computer's disk on its machine.";
-const OUTSIDE_GENERAL: &str =
-    "Computers of a space other than General can't be moved or copied to another machine yet.";
 const RENAME_UNPLANNED: &str = "choose a new name only for a computer in this plan";
 
 #[derive(Deserialize)]
@@ -187,7 +185,13 @@ impl Choice {
         let nodes = nodes(state).await.unwrap_or_default();
         let label = |id: &str| machine_label(state, &nodes, id);
         let to_label = label(&self.to);
+        let links = state.nodes.links().ok();
+        let spaces_in_use = match links {
+            Some(links) => links.spaces().in_use().await,
+            None => false,
+        };
         let mut machines = HashMap::new();
+        let mut blocked = HashMap::new();
         for id in self.items.iter().map(|item| &item.node).chain([&self.to]) {
             if machines.contains_key(id) {
                 continue;
@@ -198,6 +202,12 @@ impl Choice {
                 Ok::<_, String>((remote.node, review))
             }
             .await;
+            if response.is_ok()
+                && let Some(links) = links
+                && let Err(reason) = links.ready(id).await
+            {
+                blocked.insert(id.as_str(), reason);
+            }
             machines.insert(id.clone(), response);
         }
         let hub = Remote::connect(state, caller, SELF_NODE)
@@ -244,6 +254,10 @@ impl Choice {
                     .unwrap_or(TemplateMode::Mirror)
             });
             let mirror = template_mode == Some(TemplateMode::Mirror);
+            let ungoverned = [&node, &self.to]
+                .into_iter()
+                .find_map(|id| blocked.get(id.as_str()))
+                .filter(|_| !explicit);
             let reason = match (source, target, computer) {
                 (Err(error), _, _) | (_, Err(error), _) => Some(error.clone()),
                 _ if explicit && template.is_none() => Some(MISSING.into()),
@@ -252,10 +266,13 @@ impl Choice {
                 (Ok((from, _)), Ok((to, _)), _) if node == self.to || Arc::ptr_eq(from, to) => {
                     Some(format!("already on {to_label}"))
                 }
-                (_, _, Some(c)) if c.outside_general => Some(OUTSIDE_GENERAL.into()),
                 (_, _, Some(c)) if c.kind == ComputerKind::Disposable => Some(DISPOSABLE.into()),
                 (_, _, Some(c)) if c.kind == ComputerKind::Draft && !explicit => {
                     Some(TEMPLATE.into())
+                }
+                _ if ungoverned.is_some() => ungoverned.cloned(),
+                (Ok((_, from)), _, _) if !spaces_in_use && from.outside_general.contains(&id) => {
+                    Some(own_space(&label(&node)))
                 }
                 (_, _, Some(c)) if c.missing && !mirror => Some(NO_DISK.into()),
                 (_, _, Some(c)) if c.enrolled && self.mode == Mode::Move => Some(ENROLLED.into()),
@@ -466,6 +483,13 @@ struct MirrorRoute<'a> {
     node: &'a str,
     target: &'a str,
     target_label: &'a str,
+}
+
+/// Why a computer stays on `machine`, whose spaces no other machine has.
+fn own_space(machine: &str) -> String {
+    format!(
+        "This computer belongs to a space that only {machine} knows. Move it to General on {machine} first."
+    )
 }
 
 /// The same id on both machines keeps linked computers on their template, so a copy there that

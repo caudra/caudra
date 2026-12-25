@@ -3741,18 +3741,24 @@ mod tests {
         });
     }
 
-    /// Copies computer [`NAME`] of `source` to `target`, up to the commit: the target's registry,
-    /// the copy and the job.
-    async fn adopted(
+    /// Sends a copy of computer [`NAME`], which is in `space` on `source`, to `target`: the
+    /// target's registry, the copy and the job. An older Caudra has not `told` it the space.
+    async fn received(
         source: &Fixture,
         target: &Fixture,
+        space: Option<SpaceId>,
+        told: bool,
     ) -> (Computers, ComputerId, Option<ComputerId>) {
         let computers = source.open().await;
-        computers.create(request(NAME, IMAGE)).await.unwrap();
+        let placed = CreateRequest {
+            space,
+            ..request(NAME, IMAGE)
+        };
+        computers.create(placed).await.unwrap();
         let claim = claimed(&computers).await;
         let job = Some(claim.job);
         let computer = claim.source.id;
-        let export = computers
+        let mut export = computers
             .export_for_job(
                 ExportSource::Computer { computer },
                 Default::default(),
@@ -3761,6 +3767,10 @@ mod tests {
             )
             .await
             .unwrap();
+        if !told {
+            let record = export.manifest.record.as_object_mut().unwrap();
+            assert!(record.remove("space").is_some());
+        }
         let receiver = target.open().await;
         let id = receiver
             .prepare_import(export.manifest.clone(), job, None)
@@ -3778,9 +3788,38 @@ mod tests {
                 .unwrap();
         }
         receiver.finish_import(id).await.unwrap();
+        (receiver, id, job)
+    }
+
+    /// Copies computer [`NAME`] of `source` to `target`, up to the commit: the target's registry,
+    /// the copy and the job.
+    async fn adopted(
+        source: &Fixture,
+        target: &Fixture,
+    ) -> (Computers, ComputerId, Option<ComputerId>) {
+        let (receiver, id, job) = received(source, target, None, true).await;
         receiver.adopt_import(id, NAME, job).await.unwrap();
         receiver.activate_import(id, false, job).await.unwrap();
         (receiver, id, job)
+    }
+
+    #[test_case(true, true => matches Ok(Some(Access::Home)) ; "the_space_it_had")]
+    #[test_case(true, false => matches Ok(None) ; "general_when_the_export_tells_no_space")]
+    #[test_case(false, true => matches Err(_) ; "nothing_when_the_target_has_no_such_space")]
+    fn a_copy_belongs_to(known: bool, told: bool) -> Result<Option<Access>, RegistryError> {
+        let (source, target) = (Fixture::new(), Fixture::new());
+        let release = space(&source.state, "Release");
+        if known {
+            let hub = SessionDatabase::open_state(&source.state).unwrap();
+            let tree = hub.spaces().tree_for(OTHER).unwrap();
+            let machine = SessionDatabase::open_state(&target.state).unwrap();
+            machine.spaces().install(OTHER, &tree).unwrap();
+        }
+        block_on(async {
+            let (receiver, id, job) = received(&source, &target, Some(release), told).await;
+            receiver.adopt_import(id, NAME, job).await?;
+            Ok(access(&target.state, release, id))
+        })
     }
 
     #[test]
@@ -3801,23 +3840,26 @@ mod tests {
         });
     }
 
-    #[test_case(false ; "in_general")]
-    #[test_case(true ; "elsewhere")]
-    fn a_review_tells_a_computer_outside_general(outside: bool) {
+    #[test]
+    fn a_review_tells_a_computer_outside_general() {
         let fixture = Fixture::new();
         block_on(async {
             let computers = fixture.open().await;
-            computers
-                .create(CreateRequest {
-                    space: outside.then(|| space(&fixture.state, "Release")),
-                    ..request(NAME, IMAGE)
-                })
-                .await
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let before = computers.transfer_review().await.unwrap();
+            assert!(before.outside_general.is_empty());
+            let id = before.computers[0].id;
+            let release = space(&fixture.state, "Release");
+            SessionDatabase::open_state(&fixture.state)
+                .unwrap()
+                .spaces()
+                .set_home(ItemKind::Computer, &id.to_string(), release, USER_CREATOR)
                 .unwrap();
 
-            let review = computers.transfer_review().await.unwrap();
+            let after = computers.transfer_review().await.unwrap();
 
-            assert_eq!(review.computers[0].outside_general, outside);
+            assert_eq!(after.outside_general, [id].into());
+            assert_eq!(after.computers, before.computers);
         });
     }
 

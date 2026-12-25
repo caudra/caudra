@@ -59,6 +59,8 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const THIS_NODE: &str = "";
 /// Who changed what a hub decided, in the history of a machine it manages.
 pub const HUB_ACTOR: &str = "hub";
+/// Who placed the copy that a transfer made, see [`Spaces::hand_on`].
+const TRANSFER_ACTOR: &str = "transfer";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
 /// Limits kept outside the tree: the field, how to read each with the two
@@ -1749,6 +1751,47 @@ impl Spaces<'_> {
         })
     }
 
+    /// Gives `copy`, which a transfer made of `source`, the home that `source`
+    /// has here now, and its shares too when it `moved`. This happens once, so
+    /// that a repeat undoes no change made since. A source that nobody placed
+    /// here tells nothing, and the copy stays where its own machine put it.
+    pub fn hand_on(
+        &self,
+        kind: ItemKind,
+        source: &str,
+        copy: &str,
+        moved: bool,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let mut changed = connection.prepare_cached(
+                "SELECT 1 FROM space_revisions
+                 WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = ?1
+                     AND change ->> '$.item' = ?2 AND actor = coalesce(?3, actor)",
+            )?;
+            let placed = changed.exists(params![kind.as_str(), source, None::<&str>])?;
+            let handed_on = changed.exists(params![kind.as_str(), copy, TRANSFER_ACTOR])?;
+            if !placed || handed_on {
+                return Ok(());
+            }
+            let mut rows = item_rows(connection, kind, source)?;
+            rows.retain(|held| moved || held.access == Access::Home);
+            for held in &mut rows {
+                copy.clone_into(&mut held.item);
+            }
+            let before = item_rows(connection, kind, copy)?;
+            let home = home_in(&rows);
+            Ok(replace_item(
+                connection,
+                kind,
+                copy,
+                home,
+                TRANSFER_ACTOR,
+                before,
+                rows,
+            )?)
+        })
+    }
+
     /// What was spent since the UTC day `from_day`, without what `peer` said
     /// itself, for [`Self::take_spend`] there.
     pub fn spent_for(&self, peer: &str, from_day: u64) -> Result<Vec<DaySpend>, SpaceError> {
@@ -2315,6 +2358,20 @@ fn change_item(
     if before == after {
         return Ok(());
     }
+    replace_item(connection, kind, item, space, actor, before, after)
+}
+
+/// Puts the rows `after` of `item` in place of `before`, and records it also
+/// when both are the same.
+fn replace_item(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    space: SpaceId,
+    actor: &str,
+    before: Vec<SpaceItem>,
+    after: Vec<SpaceItem>,
+) -> Result<(), SessionError> {
     connection.execute(DELETE_ITEM, params![kind.as_str(), item])?;
     let mut insert = connection.prepare_cached(
         "INSERT INTO space_items (kind, item, space, access) VALUES (?1, ?2, ?3, ?4)",
@@ -4005,6 +4062,81 @@ mod tests {
             [COMPUTER, OWN_COMPUTER].map(|computer| tree.home(ItemKind::Computer, computer)),
             [caudra, GENERAL]
         );
+    }
+
+    #[test_case(true, Some(Access::Use); "moved")]
+    #[test_case(false, None; "copied")]
+    fn a_transfer_hands_on_the_home_and_a_move_the_shares_too(moved: bool, shared: Option<Access>) {
+        let (_directory, hub) = database();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
+        let spaces = hub.spaces();
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, caudra, ACTOR)
+            .unwrap();
+        spaces
+            .share(
+                ItemKind::Computer,
+                COMPUTER,
+                client,
+                Some(Access::Use),
+                ACTOR,
+            )
+            .unwrap();
+
+        spaces
+            .hand_on(ItemKind::Computer, COMPUTER, OWN_COMPUTER, moved)
+            .unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let access = |computer| tree.access(client, ItemKind::Computer, computer);
+        assert_eq!(tree.home(ItemKind::Computer, OWN_COMPUTER), caudra);
+        assert_eq!(access(OWN_COMPUTER), shared);
+        assert_eq!(access(COMPUTER), Some(Access::Use));
+    }
+
+    /// The machine reported the home of the copy already, so the first time changes nothing.
+    #[test]
+    fn a_home_is_handed_on_once() {
+        let (_directory, hub) = database();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
+        let spaces = hub.spaces();
+        let place = |computer, space| {
+            spaces
+                .set_home(ItemKind::Computer, computer, space, ACTOR)
+                .unwrap();
+        };
+        let hand_on = || {
+            spaces
+                .hand_on(ItemKind::Computer, COMPUTER, OWN_COMPUTER, true)
+                .unwrap();
+        };
+        place(COMPUTER, caudra);
+        place(OWN_COMPUTER, caudra);
+        hand_on();
+        place(OWN_COMPUTER, client);
+
+        hand_on();
+
+        let tree = spaces.tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Computer, OWN_COMPUTER), client);
+    }
+
+    #[test]
+    fn a_source_that_nobody_placed_hands_nothing_on() {
+        let (_directory, hub) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let spaces = hub.spaces();
+        let homes = [(OWN_COMPUTER.to_owned(), caudra)].into();
+        spaces
+            .take_homes(ItemKind::Computer, &homes, MACHINE)
+            .unwrap();
+
+        spaces
+            .hand_on(ItemKind::Computer, COMPUTER, OWN_COMPUTER, true)
+            .unwrap();
+
+        let tree = spaces.tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Computer, OWN_COMPUTER), caudra);
     }
 
     #[test]

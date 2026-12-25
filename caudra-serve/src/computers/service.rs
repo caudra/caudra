@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
+use caudra_agent::projects::sync::tell_changed;
 use caudra_browser::codrive::Waiting;
 use caudra_computer::archive::{self, file_name};
 #[cfg(debug_assertions)]
@@ -555,6 +556,7 @@ impl ComputerService {
             seen.templates = templates;
             seen.firewalls = firewalls;
             self.changes.computers();
+            tell_changed();
         }
     }
 

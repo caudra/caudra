@@ -70,6 +70,12 @@ impl HubSpaces {
         }
         used
     }
+
+    /// [`Self::look`], off the async runtime.
+    pub(crate) async fn in_use(self: &Arc<Self>) -> bool {
+        let spaces = Arc::clone(self);
+        blocking(move || spaces.look()).await.unwrap_or(true)
+    }
 }
 
 /// Where a machine stands with the hub's spaces.
@@ -236,8 +242,7 @@ impl LinkHub {
                 () = self.stop.cancelled() => return,
                 _ = looks.tick() => {
                     if self.shares_spaces() && !self.linked_machines().is_empty() {
-                        let spaces = Arc::clone(&self.spaces);
-                        let _ = blocking(move || spaces.look()).await;
+                        self.spaces.in_use().await;
                     }
                 }
                 Ok(()) = used.changed() => {
@@ -260,6 +265,13 @@ impl LinkHub {
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Fails with why machine `id` does not apply the hub's spaces while they
+    /// are in use, as [`MachineGate::ready`] does.
+    pub(crate) async fn ready(&self, id: &str) -> Result<(), String> {
+        let gate = self.linked().get(id).map(|machine| self.gate(machine));
+        gate.unwrap_or_default().ready().await
     }
 
     /// Why machine `id` may hold no session now.
@@ -316,8 +328,7 @@ impl MachineGate {
         let Some(guarded) = &self.0 else {
             return Ok(());
         };
-        let spaces = Arc::clone(&guarded.spaces);
-        if !blocking(move || spaces.look()).await.unwrap_or(true) {
+        if !guarded.spaces.in_use().await {
             return Ok(());
         }
         let mut state = guarded.state.clone();
