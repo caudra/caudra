@@ -3,7 +3,7 @@ import { act, useState } from "react"
 
 import { PREVIEW_DELAY_MS, problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { buttonNamed, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
-import type { Limits, Written } from "@/spaces/api"
+import { SPACES_PATH, type Limits, type Written } from "@/spaces/api"
 import { partOf, spaceOf, withPart } from "@/spaces/model"
 import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
 import { useApp } from "@/store"
@@ -102,11 +102,12 @@ test("spaces that cannot be read again after that say it once, and are read when
   await draft("browser")
   await pause()
   hub.write = ({ revision }) => (revision === '"12"' ? stale() : written({ revision: 13 }))
-  hub.view = new Response("down", { status: SERVER_ERROR })
+  hub.view = withSpace(TEST_SPACES, RELEASE, { paused: true })
+  hub.down = [SPACES_PATH]
   await click(saveButton())
   expect(told()).toEqual([SPACE_CHANGED])
 
-  hub.view = withSpace(TEST_SPACES, RELEASE, { paused: true })
+  hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   await pause()
   await pause()

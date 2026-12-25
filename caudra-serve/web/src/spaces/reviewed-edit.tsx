@@ -130,19 +130,28 @@ export function problemAt({ failure }: ReviewedEdit, field: string): string | nu
   return failure?.field === field ? failure.message : null
 }
 
-/** What a reviewed edit does to the open sessions, `quiet` when it does nothing to them, and what else to know first. */
-export function ReviewedChanges({ review: { written, busy }, quiet }: { review: ReviewedEdit; quiet?: string }) {
+interface ChangesProps {
+  review: ReviewedEdit
+  /** What to say when no open session of this machine loses anything. */
+  quiet?: string
+  /** For an edit that no session can lose anything by, such as a new name. */
+  harmless?: boolean
+}
+
+/** What a reviewed edit does to the open sessions, and what else to know before it is saved. */
+export function ReviewedChanges({ review: { written, busy }, quiet, harmless = false }: ChangesProps) {
   const id = useId()
   const view = useApp((state) => state.spaces)
-  const linked = useApp((state) => remoteMachines(state).length > 0)
+  const linked = useApp((state) => remoteMachines(state).length > 0) && !harmless
   const { affected = [], warnings = [], machines = [] } = written ?? {}
-  const told = written !== null && (affected.length > 0 || quiet !== undefined)
+  const told = written !== null && (affected.length > 0 || quiet !== undefined || linked)
   return (
     <div role="status" className={cn("flex flex-col gap-3 text-xs transition-opacity motion-reduce:transition-none", busy && "opacity-60")} data-testid="space-review">
       {told && (
         <section aria-labelledby={id} className="flex flex-col gap-1.5">
           <h3 id={id} className="text-sm font-medium">{WHO_THIS_AFFECTS}</h3>
-          {affected.length === 0 ? <p className="text-muted-foreground">{quiet}</p> : (
+          {affected.length === 0 && quiet !== undefined && <p className="text-muted-foreground">{quiet}</p>}
+          {affected.length > 0 && (
             <ul className="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border px-2.5 py-2" data-testid="space-review-affected">
               {affected.slice(0, MOST_AFFECTED).map((session) => (
                 <li key={session.session} className="wrap-anywhere">{affectedText(session, view === null ? undefined : spaceOf(view, session.space)?.path)}</li>
@@ -164,15 +173,13 @@ export function ReviewedChanges({ review: { written, busy }, quiet }: { review: 
   )
 }
 
-interface ReviewedDialogProps {
+interface ReviewedDialogProps extends ChangesProps {
   title: string
   detail?: string
   /** What the button that saves says and shows. */
   action: string
   icon?: LucideIcon
   destructive?: boolean
-  review: ReviewedEdit
-  quiet?: string
   /** The fields of the edit whose controls show their own problem. */
   fields?: string[]
   /** For an editor with much in it. A phone shows it at full height, so it stays still while its content grows and
@@ -184,7 +191,7 @@ interface ReviewedDialogProps {
 }
 
 /** The one dialog every change of the spaces goes through: what to change, who that affects, and the button that saves. */
-export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, fields = [], fill = false, close, testId, children }: ReviewedDialogProps) {
+export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, harmless, fields = [], fill = false, close, testId, children }: ReviewedDialogProps) {
   const returnFocus = useFocusReturn(true)
   const { failure } = review
   return (
@@ -208,7 +215,7 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
                 {failure.message}
               </Notice>
             )}
-            <ReviewedChanges review={review} quiet={quiet} />
+            <ReviewedChanges review={review} quiet={quiet} harmless={harmless} />
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" className="pointer-coarse:min-h-11" disabled={review.saving} onClick={close}><XIcon aria-hidden />{CANCEL}</Button>

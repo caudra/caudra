@@ -9,7 +9,7 @@ const LOCALE = "en"
 const CENTS = new Intl.NumberFormat(LOCALE, { style: "currency", currency: "USD" })
 const DOLLARS = new Intl.NumberFormat(LOCALE, { style: "currency", currency: "USD", maximumFractionDigits: 0 })
 const COUNT = new Intl.NumberFormat(LOCALE)
-/** A longer list names one less than this and counts the rest. */
+/** A longer list names one less than this and counts the rest, unless it is asked for more. */
 const MOST_NAMES = 3
 
 export const CANCEL = "Cancel"
@@ -104,6 +104,7 @@ export const THEIR_SESSIONS_COME = "Their sessions, boards and notes come along.
 export const COMPUTERS_ONLY = "Commands only in computers"
 export const COMPUTERS_ONLY_DETAIL =
   "Blocks the shell, the file tools and local MCP servers on this machine. Agents can still run commands in computers and make documents here."
+export const COMPUTERS_ONLY_FAILED = `"${COMPUTERS_ONLY}" could not be loaded.`
 export const PREFERENCES = "Include your general preferences"
 export const PREFERENCES_DETAIL = "Agents here can read the notes in your default memory. They cannot change them."
 export const STARTS_IN_YOLO = "New sessions here start in YOLO. You can change this in the limits."
@@ -140,6 +141,7 @@ export const SHARED_HERE = "Shared with this space"
 export const belongsTo = (space: string) => `Belongs to ${space}`
 export const sharedWith = (spaces: string[]) => `Shared with ${listText(spaces)}`
 export const HOLDS_NOTHING = "This space holds nothing yet."
+export const COMPUTERS_AWAY = "The computers in this space are listed here once their machine is connected."
 export const READING_CONTENTS = "Reading the contents…"
 export const CONTENTS_FAILED = "The contents could not be loaded."
 export const ADD = "Add"
@@ -211,9 +213,9 @@ export const changePart = (part: Part) => `${CHANGE} ${partTitle(part)}`
 /** What stands under a limit whose change takes nothing from an open session. */
 export const quietText = (part: Part) => (RECORDED_PARTS.has(part) ? NOTHING_USED : HOLDS_FOR_OPEN)
 
-/** `names` as "a, b and c", or as "a, b and 9 more" when there are many. */
-export function listText(names: string[]): string {
-  const words = names.length > MOST_NAMES ? [...names.slice(0, MOST_NAMES - 1), `${names.length - MOST_NAMES + 1} more`] : names
+/** `names` as "a, b and c", or as "a, b and 9 more" when there are more than `most`. */
+export function listText(names: string[], most = MOST_NAMES): string {
+  const words = names.length > most ? [...names.slice(0, most - 1), `${names.length - most + 1} more`] : names
   return words.length < 2 ? words.join() : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`
 }
 
@@ -225,20 +227,20 @@ function budgetText({ usd, tokens, per }: Budget): string {
   return `${amounts.filter(Boolean).join(" or ")} a ${per}`
 }
 
-function setText(set: ItemSet): string {
-  if ("only" in set) return set.only.length === 0 ? "Nothing" : `Only ${listText(set.only)}`
-  return set.except.length === 0 ? "Everything" : `All except ${listText(set.except)}`
+function setText(set: ItemSet, most?: number): string {
+  if ("only" in set) return set.only.length === 0 ? "Nothing" : `Only ${listText(set.only, most)}`
+  return set.except.length === 0 ? "Everything" : `All except ${listText(set.except, most)}`
 }
 
-/** What one part of the limits says, in words. */
-export function partWords(value: PartValues[Part]): string {
+/** What one part of the limits says, in words. It names at most `most` entries. */
+export function partWords(value: PartValues[Part], most?: number): string {
   if (typeof value === "string") return value
-  if (Array.isArray(value)) return listText(value.map(({ tool, scope }) => `${tool} ${scope}`))
-  return "per" in value ? budgetText(value) : setText(value)
+  if (Array.isArray(value)) return listText(value.map(({ tool, scope }) => `${tool} ${scope}`), most)
+  return "per" in value ? budgetText(value) : setText(value, most)
 }
 
 /** What a space around another sets for a part of the limits: "Caudra: All except shell". */
-export const setBy = ({ name }: SpaceView, value: PartValues[Part]) => `${name}: ${partWords(value)}`
+export const setBy = ({ name }: SpaceView, value: PartValues[Part], most?: number) => `${name}: ${partWords(value, most)}`
 
 /** `title` as it stands inside a sentence. "MCP servers" stays as it is. */
 const inSentence = (title: string) => title.replace(/^[A-Z](?=[a-z])/, (letter) => letter.toLowerCase())

@@ -58,7 +58,7 @@ function RenameDialog({ space, close }: DialogProps) {
   )
   const problem = problemAt(review, "name")
   return (
-    <ReviewedDialog title={renameTitle(space.name)} action={SAVE} review={review} fields={["name"]} close={close} testId="space-rename">
+    <ReviewedDialog title={renameTitle(space.name)} action={SAVE} review={review} harmless fields={["name"]} close={close} testId="space-rename">
       <Field id={id} label={NAME} problem={problem}>
         <Input id={id} autoFocus autoComplete="off" value={written} aria-invalid={problem !== null} aria-describedby={problem === null ? undefined : `${id}-hint`} onChange={(event) => setWritten(event.target.value)} className="pointer-coarse:min-h-11" data-testid="space-name" />
       </Field>
@@ -100,7 +100,7 @@ export function SpaceMenu({ view, space, create, remove }: { view: SpacesView; s
   return (
     <div className="flex min-w-0 items-center gap-1">
       {paused !== null ? (
-        <Button size="sm" variant="outline" className="min-w-0 pointer-coarse:min-h-11" aria-disabled={saving} onClick={() => saving || void resume(paused)} data-testid="space-resume">
+        <Button size="sm" variant="outline" className="min-w-0 shrink pointer-coarse:min-h-11" aria-disabled={saving} onClick={() => saving || void resume(paused)} data-testid="space-resume">
           <BusyIcon busy={saving} icon={PlayIcon} />
           <span className="truncate">{paused.id === space.id ? RESUME : resumeNamed(paused.name)}</span>
         </Button>

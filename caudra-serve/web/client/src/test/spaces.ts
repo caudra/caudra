@@ -10,6 +10,7 @@ export const NEW_SPACE = "spc_01kd0000000000000000000005"
 const REVISION = 12
 export const SAVED_CHANGE = 41
 const OK = 200
+const SERVER_ERROR = 500
 const JSON_TYPE = "application/json"
 
 /** A space right in All spaces that limits nothing, but for `extra`. */
@@ -69,10 +70,12 @@ export interface SentEdit {
 
 /** The spaces of a hub, which a test changes between requests. `write` answers every edit and its preview. */
 export interface SpacesHub {
-  view: SpacesView | Response
+  view: SpacesView
   items: SpaceItems
   history: SpaceHistory
   choices: SpaceChoices
+  /** The paths where a GET finds that the server fails. */
+  down: string[]
   write: (sent: SentEdit) => Written | Response | Promise<Written | Response>
   /** Every path asked for with GET. */
   read: string[]
@@ -87,6 +90,7 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
     items: { revision: REVISION, items: [] },
     history: { changes: [], more: false },
     choices: { tools: [], efforts: [], computers_only: null },
+    down: [],
     write: () => written(),
     read: [],
     sent: [],
@@ -96,8 +100,8 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
       if (method === "GET") {
         hub.read.push(requested)
         const answers: Record<string, unknown> = { [SPACES_PATH]: hub.view, [SPACE_ITEMS_PATH]: hub.items, [SPACE_HISTORY_PATH]: hub.history, [SPACE_CHOICES_PATH]: hub.choices }
-        if (!(path in answers)) return new Promise(() => undefined)
-        return answers[path] instanceof Response ? answers[path].clone() : Response.json(answers[path])
+        if (hub.down.includes(path)) return new Response("down", { status: SERVER_ERROR })
+        return path in answers ? Response.json(answers[path]) : new Promise(() => undefined)
       }
       const headers = new Headers(init?.headers)
       const edit: SentEdit = {

@@ -1,13 +1,15 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { choose, click, flush, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
+import { buttonNamed, choose, click, flush, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
 import { SPACES_PATH, type Written } from "@/spaces/api"
 import {
   affectedText,
+  CANCEL,
   DELETE,
   DELETE_DETAIL,
   deletedSpace,
+  LINKED_SESSIONS,
   MOVE_SPACE,
   movedSpace,
   PAUSE_DETAIL,
@@ -17,8 +19,9 @@ import {
   renamedSpace,
   resumedSpace,
   resumeNamed,
+  WHO_THIS_AFFECTS,
 } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, withSpace, written } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written } from "@/test/spaces"
 
 const UNPROCESSABLE = 422
 const NAME_TAKEN = "Caudra already holds a space named Canary."
@@ -47,6 +50,19 @@ test("a pause says who stops before it is saved, and resuming asks nothing", asy
   await click(testId("space-resume"))
   expect(hub.sent.at(-1)).toEqual({ method: "PATCH", path: `${SPACES_PATH}/${RELEASE}`, revision: '"13"', preview: false, body: { paused: false } })
   expect(said()).toEqual([[resumedSpace("Release"), true]])
+})
+
+test("a pause says that linked machines follow it also when nobody here stops, and a new name says nothing of them", async () => {
+  await openSpaces(spacesHub(), { space: RELEASE }, [testMachine(["yolo"])])
+  await click(testId("space-pause-start"))
+  await pause()
+  expect(testId("space-review")?.textContent).toBe(`${WHO_THIS_AFFECTS}${LINKED_SESSIONS}`)
+  await click(buttonNamed(CANCEL))
+
+  await pick(RENAME)
+  await type(testId("space-name"), "Nightly")
+  await pause()
+  expect([saveButton().disabled, testId("space-review")?.textContent]).toEqual([false, ""])
 })
 
 test("a space inside a paused one names it, and its button resumes that one", async () => {

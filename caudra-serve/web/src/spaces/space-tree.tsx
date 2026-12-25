@@ -35,7 +35,8 @@ export function CountPills({ counts: { running, waiting } }: { counts: SpaceCoun
   )
 }
 
-export const PausedPill = ({ label = PAUSED }: { label?: string }) => <StatusPill size="sm" icon={PauseIcon} label={label} className="border-border" data-testid="space-paused" />
+/** Says that a space is paused, over several lines when the name of the space that pauses it is long. */
+export const PausedPill = ({ label = PAUSED }: { label?: string }) => <StatusPill size="sm" icon={PauseIcon} label={label} className="h-auto shrink border-border whitespace-normal wrap-anywhere [&>svg]:shrink-0" data-testid="space-paused" />
 
 /** How much of its budget a space spent, as a thin bar. The words beside it say the same. */
 function SpentBar({ share }: { share: number }) {

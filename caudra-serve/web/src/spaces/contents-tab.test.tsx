@@ -3,11 +3,13 @@ import { afterEach, expect, test } from "bun:test"
 
 import { buttonNamed, choose, click, menuOf, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
-import { SPACES_PATH, type SpaceItem } from "@/spaces/api"
+import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
 import {
   belongsTo,
+  COMPUTERS_AWAY,
   CONTENTS_FAILED,
+  HOLDS_NOTHING,
   ITS_SESSIONS_COME,
   MOVE_ITEM,
   movedItems,
@@ -23,7 +25,6 @@ import {
 import { NO_COMPUTERS } from "@/store/computers"
 import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, type SpacesHub } from "@/test/spaces"
 
-const SERVER_ERROR = 500
 const READ_HERE = `${belongsTo("Caudra")} · read only`
 
 const CAUDRA_PROJECT = testItem("project", "prj_1", "caudra", { home: RELEASE, detail: "~/caudra", shared: [{ space: CLIENT, access: "use" }] })
@@ -162,12 +163,20 @@ test("notes are proposed to be only read", async () => {
 
 test("a computer of a linked machine takes its name from there, and one that no machine lists is left out", async () => {
   const gpu = testMachine(["yolo"])
-  const hub = holding([testItem("computer", "cmp_2", "", { home: RELEASE }), testItem("computer", "cmp_3", "", { home: RELEASE })])
+  const hub = holding([testItem("computer", "cmp_2", "", { home: RELEASE }), testItem("computer", "cmp_3", "", { home: RELEASE }), testItem("computer", "cmp_4", "", { home: CLIENT })])
   const { store } = await openContents(hub, [gpu])
-  expect(rows()).toEqual([])
+  expect([rows(), shows("space-add-start")]).toEqual([[], false])
   expect(hub.read).toContain(computersPath(gpu.id))
   await act(async () => store.setState({ computers: { [gpu.id]: { ...NO_COMPUTERS, listing: [{ id: "cmp_2", name: "trainer" } as Computer] } } }))
   expect(testIds("space-item").map(({ textContent }) => textContent)).toEqual(["trainergpu"])
+})
+
+test.each<[string, SpaceItem[], string]>([
+  ["nothing", [WEBSITE], HOLDS_NOTHING],
+  ["only a computer that no machine lists", [testItem("computer", "cmp_2", "", { home: RELEASE })], COMPUTERS_AWAY],
+])("a space with %s in it says what there is", async (_, items, text) => {
+  await openContents(holding(items))
+  expect(testId("space-contents-none")?.textContent).toBe(text)
 })
 
 test("a machine that a hub manages still decides over what stays on it", async () => {
@@ -177,14 +186,10 @@ test("a machine that a hub manages still decides over what stays on it", async (
 })
 
 test("contents that do not load say so and are read again when asked", async () => {
-  const hub = spacesHub()
-  const { fetch } = hub
-  let down = true
-  hub.fetch = (path, init) => (down && path.endsWith("/items") ? Promise.resolve(new Response("down", { status: SERVER_ERROR })) : fetch(path, init))
+  const hub = holding([DEPLOYS], { down: [SPACE_ITEMS_PATH] })
   await openContents(hub)
   expect(testId("space-contents-failed")?.textContent).toBe(CONTENTS_FAILED)
-  down = false
-  hub.items = { revision: TEST_SPACES.revision, items: [DEPLOYS] }
+  hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect([shows("space-contents-failed"), rows()]).toEqual([false, [[itemKey(DEPLOYS), undefined]]])
 })

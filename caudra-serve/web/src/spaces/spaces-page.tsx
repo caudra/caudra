@@ -46,9 +46,9 @@ type Create = (parent: SpaceId) => void
 
 /** What a space is for, while there is none. */
 function NoSpaces({ create, go }: { create: Create | null; go: Go }) {
-  const actions = (
+  const actions = create && (
     <div className="flex flex-wrap justify-center gap-2">
-      {create && <Button className="pointer-coarse:min-h-11" onClick={() => create(ALL_SPACES)}><PlusIcon aria-hidden />{NEW_SPACE}</Button>}
+      <Button className="pointer-coarse:min-h-11" onClick={() => create(ALL_SPACES)}><PlusIcon aria-hidden />{NEW_SPACE}</Button>
       <Button variant="outline" className="pointer-coarse:min-h-11" onClick={() => go({ space: ALL_SPACES })}>{LIMIT_EVERYTHING}</Button>
     </div>
   )
@@ -120,7 +120,7 @@ function Details({ ref, header, id, counts, view, search, create, go }: SpacesPr
   const tabs = SPACE_TABS.filter((tab) => tab !== "contents" || id !== ALL_SPACES)
   const tab = tabs.find((known) => known === search.tab) ?? DEFAULT_TAB
   return (
-    <section ref={ref} tabIndex={-1} aria-label={space?.name ?? DETAILS} className={cn("flex flex-col gap-4 rounded-xl border p-4 outline-none", search.space === undefined && "max-lg:hidden")} data-testid="space-details" data-space={space?.id}>
+    <section ref={ref} tabIndex={-1} aria-label={space?.name ?? DETAILS} className={cn("flex min-w-0 flex-col gap-4 rounded-xl border p-4 outline-none", search.space === undefined && "max-lg:hidden")} data-testid="space-details" data-space={space?.id}>
       <Button variant="ghost" size="sm" className="-ml-2 self-start lg:hidden pointer-coarse:min-h-11" onClick={() => go({ space: undefined, edit: undefined })} data-testid="spaces-back">
         <ArrowLeftIcon />
         {BACK_TO_SPACES}

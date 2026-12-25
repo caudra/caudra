@@ -13,6 +13,7 @@ import {
   ADD_ITEMS,
   BELONGS_HERE,
   belongsTo,
+  COMPUTERS_AWAY,
   CONTENTS_FAILED,
   HOLDS_NOTHING,
   KIND_NAMES,
@@ -30,7 +31,7 @@ import { remoteMachines, useApp } from "@/store"
 const isUnnamed = ({ kind, name }: SpaceItem) => kind === "computer" && name === ""
 
 /** Every item, once they are read. The hub knows a computer of a linked machine by its id alone, so that machine tells
- * its name, and one that no machine lists is left out. */
+ * its name, and one that no machine lists has none. */
 function useItems(): SpaceItem[] | null {
   const items = useApp((state) => state.spaceItems)?.items ?? null
   const computers = useApp((state) => state.computers)
@@ -40,7 +41,7 @@ function useItems(): SpaceItem[] | null {
   useEffect(() => { for (const id of asked) void refreshComputers(id) }, [refreshComputers, asked.join()])
   if (items === null) return null
   const named = new Map(machines.flatMap(({ id, label }) => (computers[id]?.listing ?? []).map((computer) => [computer.id, { name: computer.name, detail: label }])))
-  return byName(items.map((item) => (isUnnamed(item) ? { ...item, ...named.get(item.item) } : item)).filter((item) => !isUnnamed(item)))
+  return byName(items.map((item) => (isUnnamed(item) ? { ...item, ...named.get(item.item) } : item)))
 }
 
 function Item({ item, note, actions }: { item: SpaceItem; note?: string; actions: RowAction[] }) {
@@ -67,8 +68,8 @@ function ItemList({ title, children }: { title: string; children: ReactNode[] })
 
 type Question = "move" | "share" | "stop"
 
-/** What belongs to `space` and what others share with it, by kind. A machine that a hub manages still decides over the
- * items that stay on it. */
+/** What belongs to `space` and what others share with it, by kind, but for what has no name. A machine that a hub manages
+ * still decides over the items that stay on it. */
 export function ContentsTab({ view, space }: { view: SpacesView; space: SpaceView }) {
   const items = useItems()
   const failed = useApp((state) => state.spaceItemsError !== null)
@@ -77,10 +78,11 @@ export function ContentsTab({ view, space }: { view: SpacesView; space: SpaceVie
   const [asked, setAsked] = useState<{ question: Question; item: string } | null>(null)
   const about = items?.find((item) => itemKey(item) === asked?.item)
   const close = () => setAsked(null)
-  const isHeld = (item: SpaceItem) => item.shared.some((share) => share.space === space.id)
+  const isHere = (item: SpaceItem) => item.home === space.id || item.shared.some((share) => share.space === space.id)
   const canChange = (kind: ItemKind) => view.managed_by === null || staysHere(kind)
-  const here = items?.filter((item) => item.home === space.id || isHeld(item)) ?? []
-  const elsewhere = items?.filter((item) => item.home !== space.id && canChange(item.kind)) ?? []
+  const named = items?.filter((item) => !isUnnamed(item)) ?? []
+  const here = named.filter(isHere)
+  const elsewhere = named.filter((item) => item.home !== space.id && canChange(item.kind))
   const pathOf = (id: string) => spaceOf(view, id)?.path ?? ""
   const asks = (question: Question, item: SpaceItem) => ({ movesFocus: true, onSelect: () => setAsked({ question, item: itemKey(item) }) })
   const own = (item: SpaceItem) => (
@@ -111,7 +113,7 @@ export function ContentsTab({ view, space }: { view: SpacesView; space: SpaceVie
       {items === null && !failed && <p role="status" className="text-muted-foreground">{READING_CONTENTS}</p>}
       {items !== null && (
         <div className="flex flex-wrap items-center gap-2">
-          {here.length === 0 && <p className="text-muted-foreground">{HOLDS_NOTHING}</p>}
+          {here.length === 0 && <p className="text-muted-foreground" data-testid="space-contents-none">{items.some(isHere) ? COMPUTERS_AWAY : HOLDS_NOTHING}</p>}
           {elsewhere.length > 0 && (
             <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11" onClick={() => setAdding(true)} data-testid="space-add-start">
               <PlusIcon aria-hidden />

@@ -4,7 +4,7 @@ import { act } from "react"
 import { nextSearch, SPACES_PAGE, spacesSearch } from "#web/spaces/search"
 import { buttonNamed, choose, click, flush, menuOf, openSpaces, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { undoHistory } from "@/lib/undo"
-import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACES_PATH, type SpacesView, type Written } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACES_PATH, type SpacesView, type Written } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import {
   CHANGE_ON_HUB,
@@ -31,12 +31,12 @@ import {
 } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, written } from "@/test/spaces"
 
-const SERVER_ERROR = 500
 const UNPROCESSABLE = 422
 const CONFLICT = 409
 const EMPTY_NAME = "The limit tools holds an empty name."
 const NOT_NOW = "The spaces are being written by another process."
 const LIMITS_CHANGED = "Release limits changed"
+const UNUSED: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
 const WITHOUT_CLIENT: SpacesView = { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== CLIENT) }
 const TOOLS = [{ group: "", names: ["file_read", "shell"] }, { group: "browser", names: ["browser:save"] }]
 
@@ -51,8 +51,7 @@ const listedNames = () => testIds("set-name").map((box) => `${box.dataset.name}$
 const says = (part: Part) => ({ own: testId("space-limit-value", limitRow(part))?.textContent, around: testIds("space-limit-around", limitRow(part)).map((line) => line.textContent) })
 
 test("without spaces the page says what they are for, and opens the limits of everything", async () => {
-  const unused = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
-  await openSpaces(spacesHub({ view: unused }))
+  await openSpaces(spacesHub({ view: UNUSED }))
   expect(testId("spaces-empty")?.textContent).toContain(KEEP_WORK_APART)
   expect(shows("space-tree")).toBe(false)
   await click(testId("spaces-empty")!.querySelector("button:last-of-type"))
@@ -188,10 +187,7 @@ test("a typed name that is not added is not saved without a word, and a filter k
 })
 
 test("a list that does not load leaves a set to typed names", async () => {
-  const hub = spacesHub()
-  const { fetch } = hub
-  hub.fetch = (path, init) => (path.endsWith("/choices") ? Promise.reject(new Error("down")) : fetch(path, init))
-  await openSpaces(hub, { space: RELEASE, edit: "tools" })
+  await openSpaces(spacesHub({ down: [SPACE_CHOICES_PATH] }), { space: RELEASE, edit: "tools" })
   expect(testId("set-list-failed")?.textContent).toContain(LIST_FAILED)
   expect(listedNames()).toEqual(["shell x"])
 })
@@ -304,6 +300,22 @@ test("a machine that a hub manages shows its spaces and offers no change", async
   expect(says("tools").own).toBe("All except shell")
 })
 
+test.each([
+  [null, "Only file_read, file_edit and 2 more"],
+  ["Home hub", "Only file_read, file_edit, file_write and shell"],
+])("a limit of four tools on a machine managed by %p reads %p", async (managed_by, words) => {
+  const limits = { tools: { only: ["file_read", "file_edit", "file_write", "shell"] } }
+  await openSpaces(spacesHub({ view: withSpace({ ...TEST_SPACES, managed_by }, CAUDRA, { limits }) }), { space: RELEASE })
+  expect(says("tools").around).toEqual([`Caudra: ${words}`])
+  await click(treeRow(CAUDRA))
+  expect(says("tools").own).toBe(words)
+})
+
+test("a machine that a hub manages offers nothing while it has no spaces", async () => {
+  await openSpaces(spacesHub({ view: { ...UNUSED, managed_by: "Home hub" } }))
+  expect(testId("spaces-empty")?.querySelectorAll("button").length).toBe(0)
+})
+
 test("a space deleted elsewhere says so where its details were, and only the user leaves it", async () => {
   const hub = spacesHub()
   const { router, store } = await openSpaces(hub, { space: CLIENT, edit: "tools" })
@@ -327,10 +339,10 @@ test("a space the page has not read yet is shown once it is, and said to be gone
   await open(CLIENT)
   expect(shownSpace()).toBe(CLIENT)
 
-  hub.view = new Response("down", { status: SERVER_ERROR })
+  hub.down = [SPACES_PATH]
   await open(NEW_SPACE)
   expect([testId("spaces-failed")?.textContent, shows("space-gone")]).toEqual([SPACES_FAILED, false])
-  hub.view = { ...TEST_SPACES, revision: 15 }
+  hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect([shows("spaces-failed"), testId("space-gone")?.textContent]).toEqual([false, SPACE_GONE])
 })

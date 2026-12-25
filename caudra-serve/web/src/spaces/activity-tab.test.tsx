@@ -7,7 +7,6 @@ import { andMore, CHANGE_FAILED, CHANGES_FAILED, TRY_AGAIN, UNDID } from "@/spac
 import { refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
-const SERVER_ERROR = 500
 const MINUTE_MS = 60_000
 const CHANGED_AGAIN = "Caudra/Release changed again after that, so this can no longer be undone."
 const OF_RELEASE = `${SPACE_HISTORY_PATH}?space=${RELEASE}`
@@ -18,15 +17,6 @@ const lastRead = (hub: SpacesHub) => hub.read.findLast((path) => path.startsWith
 const undoOf = (change: number) => testId("space-change-undo", document.querySelector(`[data-testid="space-change"][data-change="${change}"]`)!)
 
 afterEach(unmount)
-
-/** A hub whose history holds the change 9 and cannot be read until `repair`. */
-function brokenHistory() {
-  const hub = spacesHub({ history: { changes: [entry(9)], more: false } })
-  const { fetch } = hub
-  let down = true
-  hub.fetch = (path, init) => (down && path.startsWith(SPACE_HISTORY_PATH) ? Promise.resolve(new Response("down", { status: SERVER_ERROR })) : fetch(path, init))
-  return { hub, repair: () => { down = false } }
-}
 
 test("a change is undone after a look at what that does, unless it has no way back", async () => {
   const said = toastsSaid()
@@ -51,11 +41,11 @@ test("an undo that the server refuses says why and cannot be saved", async () =>
 })
 
 test("a change that does not load cannot be undone unseen", async () => {
-  const { hub, repair } = brokenHistory()
+  const hub = spacesHub({ history: { changes: [entry(9)], more: false }, down: [SPACE_HISTORY_PATH] })
   await openSpaces(hub, { undo: 9 })
   await pause()
   expect([testId("space-undo-failed")?.textContent, hub.sent.length, saveButton().disabled]).toEqual([CHANGE_FAILED, 0, true])
-  repair()
+  hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   await pause()
   expect([testId("space-undo-lines")?.textContent, saveButton().disabled]).toEqual(["change 9", false])
@@ -99,10 +89,10 @@ test("a change made since the page last read the time was made now", async () =>
 })
 
 test("changes that do not load say so and are read again when asked", async () => {
-  const { hub, repair } = brokenHistory()
+  const hub = spacesHub({ history: { changes: [entry(9)], more: false }, down: [SPACE_HISTORY_PATH] })
   await openSpaces(hub, { space: RELEASE, tab: "activity" })
   expect(testId("space-changes-failed")?.textContent).toBe(CHANGES_FAILED)
-  repair()
+  hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect([shows("space-changes-failed"), shown()]).toEqual([false, [9]])
 })
