@@ -3369,7 +3369,9 @@ mod tests {
         WorkFilter, WorkOutcome, WorkRefusal, WorkState,
     };
     use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
+    use caudra_storage::spaces::{
+        ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, SpaceSpend, scoped,
+    };
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -3379,7 +3381,8 @@ mod tests {
     #[cfg(unix)]
     use super::attach_remote;
     use super::budget::{
-        CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, TOKEN_SPENT, WAKES_CONCURRENT, WAKES_PER_HOUR,
+        CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, MODELS_LOOKED_UP, TOKEN_SPENT,
+        WAKES_CONCURRENT, WAKES_PER_HOUR,
     };
     use super::command::{NO_HUB_HISTORY, NOT_BOUND_HOLDER, SESSION_UNREACHABLE};
     use super::directory::directory_frame;
@@ -7876,6 +7879,41 @@ mod tests {
         assert!(asleep.wake());
         assert!(!asleep.hub.router.take_unread());
         assert_eq!(entered.try_recv(), Ok(asleep.agent));
+    }
+
+    #[test]
+    fn mail_waits_while_the_spend_that_counts_for_its_agent_cannot_be_read() {
+        let asleep = Asleep::new(Some(MODEL), 1);
+        spend_dollars(&asleep.state, GENERAL);
+        let past_any_sum = SpaceSpend {
+            micros: i64::MAX.unsigned_abs(),
+            tokens: 0,
+        };
+        (SessionDatabase::open_state(&asleep.state).unwrap().spaces())
+            .charge(asleep.space, past_any_sum)
+            .unwrap();
+        let (entered, release) = install(&asleep.hub, asleep.budgets());
+        release.send(()).unwrap();
+
+        assert!(!asleep.wake());
+        assert_eq!(asleep.problems(), [Some(LIMITS_UNREAD.to_owned())]);
+        assert!(entered.is_empty());
+    }
+
+    #[test]
+    fn a_model_is_looked_up_only_where_a_budget_may_have_to_pay_for_it() {
+        let asleep = Asleep::new(Some(MODEL), 0);
+        let budgets = asleep.budgets();
+        let looked_up = || {
+            let before = MODELS_LOOKED_UP.get();
+            let mut state = lock(&asleep.hub.router.0.state);
+            let home = budgets.check_home(&mut state.store, &asleep.agent);
+            (home.is_err(), MODELS_LOOKED_UP.get() - before)
+        };
+
+        assert_eq!(looked_up(), (false, 0));
+        spend_dollars(&asleep.state, asleep.space);
+        assert_eq!(looked_up(), (true, 1));
     }
 
     /// A wake host that gives these answers in turn.
