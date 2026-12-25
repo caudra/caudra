@@ -1,6 +1,8 @@
 //! OpenRouter's `POST /images`: one normalized request for every image model
 //! it routes to, and the exact charge in `usage.cost`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Map, Value, json};
 
 use super::http::{BAD_GATEWAY, count, fetch, image, post_json, text};
@@ -14,9 +16,11 @@ const NO_IMAGE: &str = "OpenRouter returned no image";
 pub(super) async fn generate(
     endpoint: &ImageEndpoint,
     request: &ImageRequest<'_>,
+    accepted: &AtomicBool,
 ) -> Result<GeneratedImage, AgentError> {
     let url = format!("{}{IMAGES_PATH}", endpoint.base_url);
     let reply = post_json(endpoint, &url, &build_body(request)).await?;
+    accepted.store(true, Ordering::Release);
     let source = reply
         .body
         .get("data")

@@ -283,6 +283,7 @@ pub(crate) fn perform(
         identity: binding.identity,
         operation,
         timeout: timeout.min(time_left),
+        follows_redirects: true,
     });
     let hidden_as = format!("{HIDDEN_PREFIX}{role}");
     for secret in &answer.hidden {
@@ -327,12 +328,14 @@ pub fn through_hub(hub: &Hub, call: ConnectionCall, cutoff: Arc<Cutoff>) -> Conn
         connection,
         identity,
         operation,
+        follows_redirects,
         ..
     } = call;
     let target = AppTarget {
         connection,
         identity,
         cutoff,
+        follows_redirects,
     };
     match operation {
         Operation::Request(request) => answered(hub.app_request(&target, request), |response| {
@@ -839,6 +842,7 @@ mod tests {
                     repo: Some(REPO.to_owned()),
                 },
                 timeout: MAX_HTTP_TIMEOUT,
+                follows_redirects: true,
             },
             Arc::new(Cutoff::new(Instant::now() + MAX_HTTP_TIMEOUT)),
         );

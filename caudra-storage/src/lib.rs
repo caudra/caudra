@@ -134,6 +134,7 @@ pub use sessions::{
 #[cfg(unix)]
 use rustix::process::getuid;
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::mem;
@@ -239,10 +240,26 @@ fn ephemeral_parent() -> PathBuf {
 pub fn ephemeral_root_of(path: &Path) -> Option<PathBuf> {
     let parent = paths::incremental_canonicalize(&ephemeral_parent())?;
     let name = path.strip_prefix(&parent).ok()?.components().next()?;
-    name.as_os_str()
-        .to_str()?
-        .starts_with(EPHEMERAL_DIR_PREFIX)
-        .then(|| parent.join(name))
+    names_ephemeral_root(name.as_os_str()).then(|| parent.join(name))
+}
+
+/// The volatile roots below the canonical folder `path`, of every ephemeral run
+/// on this machine.
+pub fn ephemeral_roots_below(path: &Path) -> Vec<PathBuf> {
+    paths::incremental_canonicalize(&ephemeral_parent())
+        .filter(|parent| parent.starts_with(path))
+        .and_then(|parent| fs::read_dir(parent).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| names_ephemeral_root(&entry.file_name()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn names_ephemeral_root(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with(EPHEMERAL_DIR_PREFIX))
 }
 
 pub struct SessionArtifactLock {
@@ -1025,6 +1042,21 @@ mod tests {
 
         drop(guard);
         assert!(!volatile.exists());
+    }
+
+    #[test]
+    fn an_ephemeral_root_is_found_from_above_and_from_inside() {
+        let persistent_root = tempfile::tempdir().unwrap();
+        let persistent = StateDir::from_path(persistent_root.path().to_path_buf());
+        let (state_dir, _guard) = StateDir::ephemeral_beside(&persistent).unwrap();
+        let root = fs::canonicalize(state_dir.path()).unwrap();
+
+        assert_eq!(
+            ephemeral_root_of(&root.join(TOOL_OUTPUT)),
+            Some(root.clone())
+        );
+        assert!(ephemeral_roots_below(root.parent().unwrap()).contains(&root));
+        assert_eq!(ephemeral_roots_below(&root), Vec::<PathBuf>::new());
     }
 
     /// macOS keeps its temp directory below `/var -> /private/var`.

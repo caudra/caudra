@@ -6,7 +6,9 @@
 use rusqlite::{Transaction, params};
 
 use crate::endpoint_usage::{EndpointOwner, endpoints_counted_under};
+use crate::provider_rename::RENAME_ACTOR;
 use crate::sessions::{SessionDatabase, SessionError};
+use crate::spaces::rewrite_limits;
 use crate::{StateClass, StateDir, StorageError};
 
 const RENAME_OPERATION: &str = "provider_account_rename";
@@ -26,6 +28,7 @@ pub struct HistoryMoved {
     pub usage_buckets: usize,
     pub switches: usize,
     pub cache_warm_episodes: usize,
+    pub limits: usize,
 }
 
 /// Moves every row recorded under `provider`'s `from` to `to`, and under
@@ -46,7 +49,11 @@ pub fn rename_provider_account_history(
         database.maintenance_transaction(RENAME_OPERATION, |transaction| {
             let mut providers = endpoints_counted_under(transaction, provider, owner)?;
             providers.push(provider.to_owned());
-            move_rows(transaction, &providers, from, to)
+            let moved = move_rows(transaction, &providers, from, to)?;
+            let limits = rewrite_limits(transaction, RENAME_ACTOR, |limits| {
+                limits.rename_provider_account(provider, from, to)
+            })?;
+            Ok(HistoryMoved { limits, ..moved })
         })?,
     )
 }
@@ -92,6 +99,7 @@ fn move_rows(
         usage_buckets,
         switches: switched_from + switched_to,
         cache_warm_episodes,
+        ..HistoryMoved::default()
     })
 }
 
@@ -145,6 +153,8 @@ mod tests {
         StoredProviderAccountHealth, load_provider_account_health, save_provider_account_health,
     };
     use crate::sessions::{SESSIONS_DB_FILE, Session};
+    use crate::spaces::GENERAL;
+    use crate::spaces::limits::{ItemSet, Limits};
     use crate::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 
     const ANTHROPIC: &str = "anthropic";
@@ -330,6 +340,7 @@ mod tests {
                 usage_buckets: 2,
                 switches: 4,
                 cache_warm_episodes: 2,
+                limits: 0,
             }
         );
         for provider in [ANTHROPIC, LINKED] {
@@ -347,6 +358,28 @@ mod tests {
                 "{KEPT}"
             );
         }
+    }
+
+    #[test]
+    fn limits_follow_the_rename() {
+        let (_temp, dir) = state();
+        let blocking = |name: &str| Limits {
+            provider_accounts: Some(ItemSet::Except([format!("{ANTHROPIC}:{name}")].into())),
+            ..Limits::default()
+        };
+        let database = SessionDatabase::open(&dir).unwrap();
+        let spaces = database.spaces();
+        spaces
+            .update(GENERAL, None, RENAME_ACTOR, |general| {
+                general.limits = blocking(PERSONAL);
+            })
+            .unwrap();
+
+        let moved =
+            rename_provider_account_history(&dir, ANTHROPIC, PERSONAL, TEAM, &owner).unwrap();
+
+        let general = spaces.tree().unwrap().get(GENERAL).unwrap().limits.clone();
+        assert_eq!((general, moved.limits), (blocking(TEAM), 1));
     }
 
     #[test]

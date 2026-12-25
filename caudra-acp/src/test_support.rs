@@ -12,6 +12,7 @@ use agent_client_protocol_schema::v1::{RequestId, SessionId};
 use arc_swap::ArcSwap;
 use caudra_agent::answers::PendingAnswer;
 use caudra_agent::command::{CommandScope, CommandSource, CustomCommand};
+use caudra_agent::engine::run_in_process;
 use caudra_agent::headless::{HeldRewinds, InteractiveHandle, Live};
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
@@ -27,7 +28,7 @@ use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::types::HOST_EVENT_RUN_ID;
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, AnswerBroker, Envelope, EventSender, PromptAdmission,
-    QueueItemId, SteeringQueue, SteeringQueueReceiver, SubagentInfo, steering_queue,
+    QueueItemId, SteeringQueue, SteeringQueueReceiver, SubagentInfo, projects, steering_queue,
 };
 use caudra_config::ModelPolicy;
 use caudra_config::spaces::SpaceContext;
@@ -39,8 +40,13 @@ use caudra_providers::{
     expand_message,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{ControllerId, MessageId, SessionId as CaudraSessionId, SessionRef};
-use caudra_storage::sessions::{SessionLease, StoredPlanTarget};
+use caudra_storage::id::{
+    ControllerId, MessageId, SessionId as CaudraSessionId, SessionRef, SpaceId,
+};
+use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+use caudra_storage::sessions::{SessionDatabase, SessionLease, StoredPlanTarget};
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -94,6 +100,9 @@ const SHOWN_ONLY: &str = "a remote tab's own model only shows, it never runs";
 pub(crate) const LOGIN_MISSING: &str =
     "no saved credentials for 'openai' — run `caudra auth login openai`";
 const PROJECT: &str = "/project";
+/// The space [`client_space`] makes, and the project it holds.
+pub(crate) const CLIENT_SPACE: &str = "Client";
+pub(crate) const ACTOR: &str = "test";
 /// How long a frame or a spawned task's report may take before the test
 /// fails instead of hanging.
 pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -591,6 +600,30 @@ pub(crate) fn state_dir() -> StateDir {
             .path()
             .to_path_buf(),
     )
+}
+
+/// A space holding the project `folder` belongs to, so no other space's session may work there.
+pub(crate) fn client_space(state: &StateDir, folder: &Path) -> SpaceId {
+    run_in_process();
+    let database = SessionDatabase::open_state(state).unwrap();
+    let project = database
+        .project_registry()
+        .create(CLIENT_SPACE, ProjectKind::Folder, LOCAL_NODE, false)
+        .unwrap()
+        .id;
+    projects::bind(state, folder, project, DecidedBy::Operator).unwrap();
+    let space = NewSpace {
+        name: CLIENT_SPACE.to_owned(),
+        parent: ALL_SPACES,
+        limits: Limits::default(),
+        default_mode: None,
+    };
+    let space = database.spaces().create(space, ACTOR).unwrap().id;
+    database
+        .spaces()
+        .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
+        .unwrap();
+    space
 }
 
 /// The directory every test session that starts runs in.

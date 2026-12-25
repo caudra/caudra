@@ -19,7 +19,6 @@ use crate::change_requests::{
     ChangeRequests, ViewedFiles,
 };
 use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Secret};
-use crate::cutoff::Cutoff;
 use crate::integration::{Descriptor, Integration, ViewedFilesMode};
 use crate::issues::IssueTracker;
 use crate::media::Media;
@@ -678,15 +677,10 @@ impl Hub {
         let mut hidden = Vec::new();
         let answer = self.app_record(target).and_then(|record| {
             let service = self.known(&record)?;
-            self.call_on(
-                service,
-                &record,
-                Some(Arc::clone(&target.cutoff)),
-                |connection| {
-                    hidden = api::hidden(service, connection);
-                    call(service, connection)
-                },
-            )
+            self.call_on(service, &record, Some(target), |connection| {
+                hidden = api::hidden(service, connection);
+                call(service, connection)
+            })
         });
         Sent { answer, hidden }
     }
@@ -773,17 +767,19 @@ impl Hub {
     }
 
     /// Runs `call` against the connection `record` saves, for an app's call when it has a
-    /// `cutoff`, and marks it unauthorized when the service refused its credential.
+    /// `target`, and marks it unauthorized when the service refused its credential.
     fn call_on<T>(
         &self,
         service: &dyn Integration,
         record: &ConnectionRecord,
-        cutoff: Option<Arc<Cutoff>>,
+        target: Option<&AppTarget>,
         call: impl FnOnce(&Connection) -> Result<T, IntegrationError>,
     ) -> Result<T, IntegrationError> {
         let connection = self.connection(service, record)?;
-        let connection = match cutoff {
-            Some(cutoff) => connection.for_app(cutoff),
+        let connection = match target {
+            Some(target) => {
+                connection.for_app(Arc::clone(&target.cutoff), target.follows_redirects)
+            }
             None => connection,
         };
         let answer = call(&connection);
@@ -1015,7 +1011,7 @@ mod tests {
 
     use super::*;
     use crate::connection::RequestPolicy;
-    use crate::cutoff::CUT_OFF;
+    use crate::cutoff::{CUT_OFF, Cutoff};
     use crate::integration::{ApiAccess, Capabilities, CredentialField, TemplateLocations};
     use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, http};
     use crate::transport::{AUTHORIZATION_HEADER, ApiBase, MAX_JSON_BYTES, Method, Request};
@@ -1292,6 +1288,7 @@ mod tests {
             connection: connection.to_owned(),
             identity: identity.to_owned(),
             cutoff: Arc::new(Cutoff::new(Instant::now() + FAR)),
+            follows_redirects: true,
         }
     }
 

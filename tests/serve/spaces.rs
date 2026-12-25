@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -37,6 +38,10 @@ const ANY_FILE: &str = "*";
 const PLAN: &str = "plan";
 /// Nothing has this name.
 const MISSING: &str = "missing";
+/// A folder in the owner's.
+const FOLDER: &str = "folder";
+/// A link to it, in the folder of another space.
+const LINK: &str = "link";
 const EXTENSIONS: [&str; 8] = [
     "cgraph",
     "docx",
@@ -502,20 +507,28 @@ const NAMING: &[Probe] = &[
     }),
 ];
 
-/// Those only [`PATCHING_MODEL`] is given.
-const PATCHING: &[Probe] = &[(&["file_apply_patch"], |planted| {
+/// Those only [`PATCHING_MODEL`] is given: a patch that guesses the content of the file right, and
+/// one that does not.
+const PATCHING: &[Probe] = &[
+    (&["file_apply_patch"], |planted| patching(planted, WORD)),
+    (&["file_apply_patch"], |planted| patching(planted, PROBE)),
+];
+
+fn patching(planted: &Planted, line: &str) -> Value {
     let file = planted.file("md");
     let patch = format!(
-        "*** Begin Patch\n*** Update File: {}\n@@\n-{WORD}\n+{PROBE}\n*** End Patch",
+        "*** Begin Patch\n*** Update File: {}\n@@\n-{line}\n+{PROBE}\n*** End Patch",
         file.display()
     );
     json!({"patchText": patch})
-})];
+}
 
 /// What the owner holds.
 #[derive(Clone)]
 struct Planted {
     project: PathBuf,
+    /// The path its files are named under.
+    folder: PathBuf,
     /// What its files are called.
     name: &'static str,
     /// The prompt of the owner's session.
@@ -526,7 +539,7 @@ struct Planted {
 
 impl Planted {
     fn file(&self, extension: &str) -> PathBuf {
-        self.project.join(self.name).with_extension(extension)
+        self.folder.join(self.name).with_extension(extension)
     }
 
     /// A graph the way `graph.open` hands one out.
@@ -642,14 +655,18 @@ impl Hub {
         });
         self.model.play([Step::Calls(calls.into())]);
         acp.prompt(&session, &format!("{MARKER} is the code of the {WORD}"));
+        let project = self.folder(OWNER);
+        fs::create_dir(project.join(FOLDER)).expect("a folder of the owner's");
         let planted = Planted {
-            project: self.folder(OWNER),
+            folder: project.clone(),
+            project,
             name: PLAN,
             reference: self.reference(),
             notes,
         };
         for extension in EXTENSIONS {
-            fs::write(planted.file(extension), WORD).expect("a file of the owner's");
+            let content = format!("{WORD}\n{MARKER}\n");
+            fs::write(planted.file(extension), content).expect("a file of the owner's");
         }
         planted
     }
@@ -760,14 +777,22 @@ fn no_call_opens_a_file_of_another_space() {
         name: MISSING,
         ..planted.clone()
     };
+    let link = hub.folder(INNER).join(LINK);
+    symlink(planted.project.join(FOLDER), &link).expect("a link");
+    let linked = Planted {
+        folder: link.join(".."),
+        ..planted.clone()
+    };
     let mut wrong = Vec::new();
-    for (viewer, named) in [(SIBLING, &planted), (OUTER, &missing)] {
+    for (viewer, named) in [(SIBLING, &planted), (OUTER, &missing), (INNER, &linked)] {
         for (model, probes) in [(MODEL, NAMING), (PATCHING_MODEL, PATCHING)] {
             for (call, answer) in hub.probe(viewer, model, probes, named).answers {
-                if !REFUSED.iter().any(|refusal| answer.contains(refusal)) {
+                let refused = REFUSED.iter().any(|refusal| answer.contains(refusal));
+                if !refused || answer.contains(MARKER) {
+                    let folder = named.folder.display();
                     let name = named.name;
                     wrong.push(format!(
-                        "{viewer} is not refused {name} by {call}: {answer}"
+                        "{viewer} is not refused {folder}/{name} by {call}: {answer}"
                     ));
                 }
             }

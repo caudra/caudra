@@ -590,7 +590,8 @@ impl ProjectRegistry<'_> {
     }
 
     /// Merges `from` into `into`: `into` takes its evidence, bindings and
-    /// candidacies, and `from` becomes an alias of it.
+    /// candidacies, and `from` becomes an alias of it. `into` stays shared with
+    /// the spaces it was shared with before.
     pub fn merge(&self, from: ProjectId, into: ProjectId) -> Result<(), ProjectRegistryError> {
         let transaction = self.transaction()?;
         let from = canonical(&transaction, from)?;
@@ -607,6 +608,12 @@ impl ProjectRegistry<'_> {
         if home(from)? != home(into)? {
             return Err(ProjectRegistryError::Apart { from, into });
         }
+        spaces::forget(
+            &transaction,
+            ItemKind::Project,
+            &from.to_string(),
+            SPACE_ACTOR,
+        )?;
         fold(&transaction, from, into)?;
         transaction.commit()?;
         Ok(())
@@ -1071,7 +1078,7 @@ mod tests {
     use crate::StateDir;
     use crate::id::SpaceId;
     use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace};
 
     const NAME: &str = "caudra";
     const OTHER_NAME: &str = "workcell";
@@ -1480,6 +1487,35 @@ mod tests {
         registry.merge(caudra, workcell).unwrap();
         assert_eq!(home_of(&database, workcell), space);
         assert_eq!(home_of(&database, caudra), GENERAL);
+    }
+
+    #[test]
+    fn a_merge_shares_the_project_with_no_further_space() {
+        let (_temp, database) = open();
+        let ([_, from], space) = apart(&database);
+        let registry = database.project_registry();
+        let into = registry
+            .create(NAME, ProjectKind::Git, HUB_NODE, false)
+            .unwrap()
+            .id;
+        database
+            .spaces()
+            .share(
+                ItemKind::Project,
+                &from.to_string(),
+                space,
+                Some(Access::Use),
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        registry.merge(from, into).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        for project in [from, into] {
+            assert_eq!(
+                tree.access(space, ItemKind::Project, &project.to_string()),
+                None
+            );
+        }
     }
 
     #[test]

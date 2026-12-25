@@ -17,6 +17,7 @@ use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionLease, StoredMode, hold_lease_catalog,
 };
+use caudra_storage::spaces::GENERAL;
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -905,10 +906,13 @@ fn a_natively_opened_session_shows_its_clients_no_prompt_its_native_client_sends
         let host = Host::start();
         let mut client = host.connect();
         let (cwd, script) = client.project(PROJECT);
-        let attachment = smol::block_on(
-            host.host
-                .open_native(Open::New { cwd: cwd.clone() }, TabParams::default()),
-        )
+        let attachment = smol::block_on(host.host.open_native(
+            Open::New {
+                cwd: cwd.clone(),
+                space: GENERAL,
+            },
+            TabParams::default(),
+        ))
         .unwrap();
         let sid = json!(attachment.events.snapshot.session_id.unwrap().to_string());
         client.reopen(methods::SESSION_RESUME, &sid, &cwd);

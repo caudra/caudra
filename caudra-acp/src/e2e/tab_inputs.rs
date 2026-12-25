@@ -23,6 +23,7 @@ use caudra_providers::model::Model;
 use caudra_providers::provider::Provider;
 use caudra_storage::StateDir;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
+use caudra_storage::spaces::GENERAL;
 use caudra_workcell::WorkcellHost;
 use serde_json::json;
 use test_case::test_case;
@@ -66,7 +67,13 @@ fn a_tab_opens_on_the_resolver_it_hands_over(handed: bool) {
             ..TabParams::default()
         };
 
-        let opened = smol::block_on(host.host.open_native(Open::New { cwd }, tab));
+        let opened = smol::block_on(host.host.open_native(
+            Open::New {
+                cwd,
+                space: GENERAL,
+            },
+            tab,
+        ));
         let refused = opened.as_ref().err().and_then(|error| error.data.clone());
         drop(opened);
         host.shutdown();
@@ -94,7 +101,14 @@ fn a_tab_session_records_its_changes_in_the_tabs_stores() {
             ..TabParams::default()
         };
 
-        let _attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        let _attachment = open_tab(
+            &host,
+            Open::New {
+                cwd: cwd.clone(),
+                space: GENERAL,
+            },
+            tab,
+        );
         host.shutdown();
 
         let asked = locked(&asked);
@@ -146,7 +160,14 @@ fn a_tab_session_records_its_changes_only_while_snapshots_are_on(enabled: bool) 
         });
         script.reply(Reply::Text(REPLY));
 
-        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        let attachment = open_tab(
+            &host,
+            Open::New {
+                cwd: cwd.clone(),
+                space: GENERAL,
+            },
+            tab,
+        );
         let id = attachment.events.snapshot.session_id.unwrap();
         queue(&attachment, PROMPT, AgentMode::Build);
         let mut heard = attachment.events.snapshot.sequence;
@@ -182,7 +203,14 @@ fn a_tab_session_runs_its_hooks_under_the_tabs_limits() {
             ..TabParams::default()
         };
 
-        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let attachment = open_tab(
+            &host,
+            Open::New {
+                cwd,
+                space: GENERAL,
+            },
+            tab,
+        );
         let controls = smol::block_on(attachment.control.hook_control(HookRequest::Resume));
         let read = attachment.reads.runtimes.hooks();
         let read_controls =
@@ -203,7 +231,14 @@ fn armed_script(tab: TabParams) -> Result<HookResponse, HookError> {
     let host = Host::start();
     let client = host.connect();
     let (cwd, _script) = client.project(PROJECT);
-    let attachment = open_tab(&host, Open::New { cwd }, tab);
+    let attachment = open_tab(
+        &host,
+        Open::New {
+            cwd,
+            space: GENERAL,
+        },
+        tab,
+    );
     let hooks = attachment.reads.runtimes.hooks().expect(UNREAD_HOOKS);
     smol::block_on(hooks.handle().booted());
     let armed = smol::block_on(hooks.handle().request(HookRequest::Arm {
@@ -254,7 +289,14 @@ fn a_tab_session_runs_autopilot_under_the_tabs_limits() {
             ..TabParams::default()
         };
 
-        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let attachment = open_tab(
+            &host,
+            Open::New {
+                cwd,
+                space: GENERAL,
+            },
+            tab,
+        );
         let running = attachment
             .reads
             .autopilot

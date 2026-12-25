@@ -2002,7 +2002,7 @@ mod auth_tests {
     };
     use caudra_agent::tools::report::{REASON_CODE_MODULE, REASON_CONFIG};
     use caudra_config::decisions::{COPILOT_ENTERPRISE_PRESET, COPILOT_PRESET};
-    use caudra_config::{Effect, PermissionRule, RawConfig};
+    use caudra_config::{Effect, ModelRefusal, PermissionRule, RawConfig};
     use caudra_providers::manifest::ManifestRegistry;
     use caudra_providers::tag_safe_literal;
     use caudra_workcell::WorkcellHost;
@@ -2369,7 +2369,8 @@ Title     default       provider/title\n"
 
         assert_eq!(row.binding, best);
         assert!(row.resolved.starts_with(MODEL_RESOLUTION_ERROR));
-        assert!(row.resolved.contains("not allowed"));
+        let refusal = ModelRefusal::Settings(best).to_string();
+        assert!(row.resolved.contains(&refusal), "{}", row.resolved);
     }
 
     #[test_case("1", Some(Protocol::Openai) ; "chat_by_number")]

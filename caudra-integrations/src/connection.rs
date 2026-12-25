@@ -31,6 +31,8 @@ const INVALID_HOST: &str =
 const NO_LOCATION: &str = "The service redirected without saying where";
 const REDIRECTED_AWAY: &str = "The service redirected to another host";
 const TOO_MANY_REDIRECTS: &str = "The service redirected too many times";
+pub const NOT_FOLLOWED: &str = "The service redirected the request, as it does when a repository \
+     has moved. The limits on repositories allow only requests that name the current path";
 const HTTPS: &str = "https";
 const INSECURE: &str = "Media must come over HTTPS from a URL without a user name";
 const CREDENTIAL_ELSEWHERE: &str = "A credential goes only to the connection's own host";
@@ -200,6 +202,7 @@ pub struct Connection {
     policy: RequestPolicy,
     /// Set for an app's call, which sends nothing past it and never uses kept answers.
     cutoff: Option<Arc<Cutoff>>,
+    follows_redirects: bool,
 }
 
 impl Connection {
@@ -217,14 +220,17 @@ impl Connection {
             http,
             policy,
             cutoff: None,
+            follows_redirects: true,
         }
     }
 
-    /// This connection for an app's call: it sends nothing once `cutoff` passes, and never
-    /// answers from, or keeps, an answer another call got.
-    pub(crate) fn for_app(self, cutoff: Arc<Cutoff>) -> Self {
+    /// This connection for an app's call: it sends nothing once `cutoff` passes, never
+    /// answers from, or keeps, an answer another call got, and only follows a redirect when
+    /// it `follows_redirects`.
+    pub(crate) fn for_app(self, cutoff: Arc<Cutoff>, follows_redirects: bool) -> Self {
         Self {
             cutoff: Some(cutoff),
+            follows_redirects,
             ..self
         }
     }
@@ -278,6 +284,9 @@ impl Connection {
             let Some(location) = redirect(&request, &response)? else {
                 return Ok(response);
             };
+            if !self.follows_redirects {
+                return Err(IntegrationError::Failed(NOT_FOLLOWED.to_owned()));
+            }
             request.url = location;
         }
         Err(IntegrationError::Failed(TOO_MANY_REDIRECTS.to_owned()))
@@ -500,7 +509,7 @@ mod tests {
                 ..RequestPolicy::DEFAULT
             },
         )
-        .for_app(Arc::new(cutoff))
+        .for_app(Arc::new(cutoff), true)
     }
 
     #[test]

@@ -138,7 +138,7 @@ pub struct SubagentTaskSpecCandidate {
     /// An exact `provider/model` spec, already resolved from what was asked.
     pub model: Option<String>,
     pub thinking: Option<StoredThinking>,
-    pub limits: Option<Limits>,
+    pub limits: Option<Box<Limits>>,
 }
 
 impl SubagentTaskSpecCandidate {

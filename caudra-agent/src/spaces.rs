@@ -13,17 +13,16 @@ use caudra_config::spaces::SpaceContext;
 use caudra_config::{CODE_HOSTED_TOOLS, ToolKey, all_builtin_tool_names, is_builtin_tool};
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::{ProjectId, ProjectMatch};
-use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::spaces::limits::{ItemSet, Limits};
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError, SpaceTree};
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 
-use crate::code::gateway::GUARD_NAME_SEPARATOR;
+use crate::code::gateway::{GUARD_NAME_SEPARATOR, member_call};
 use crate::code::names::APPS_MODULE;
 use crate::code::{MODULE_DOCS, pstack};
-use crate::projects;
+use crate::projects::{self, ProjectsError};
 
 /// Why a session cannot start in the space it was to work in.
 #[derive(Debug, Error)]
@@ -33,7 +32,7 @@ pub enum EnterError {
     #[error(transparent)]
     Space(#[from] SpaceError),
     #[error(transparent)]
-    Project(#[from] ProjectRegistryError),
+    Project(#[from] ProjectsError),
     #[error("this session works in {stored:?}; start a new session to work in {asked:?}")]
     Elsewhere { stored: String, asked: String },
     #[error(
@@ -109,6 +108,16 @@ pub fn of_session(
     Ok(open(state)?.spaces().session_space(session)?.or(given))
 }
 
+/// Whether the agents of `space` may work in `cwd`, for a session that moves
+/// there. Blocks as [`enter`] does.
+pub fn check_folder(space: &SpaceContext, cwd: &Path) -> Result<(), EnterError> {
+    let view = space.current()?;
+    if let Some(state) = space.state_dir() {
+        space_for(state, &open(state)?, view.tree(), Some(view.space()), cwd)?;
+    }
+    Ok(())
+}
+
 fn space_for(
     state: &StateDir,
     database: &SessionDatabase,
@@ -121,7 +130,7 @@ fn space_for(
     }
     let Some(ProjectMatch {
         project, confirmed, ..
-    }) = projects::shared(state).project_for(cwd)
+    }) = projects::find(state, cwd)?
     else {
         return Ok(asked.unwrap_or(GENERAL));
     };
@@ -155,7 +164,7 @@ pub fn tool_names() -> impl Iterator<Item = String> {
     let calls = modules.flat_map(|module| {
         module
             .member_names()
-            .map(|call| format!("{}{GUARD_NAME_SEPARATOR}{call}", module.namespace))
+            .map(|member| member_call(module, member))
     });
     own.chain(calls)
 }
@@ -194,10 +203,7 @@ fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
     SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
 }
 
-fn project_name(
-    database: &SessionDatabase,
-    project: ProjectId,
-) -> Result<String, ProjectRegistryError> {
+fn project_name(database: &SessionDatabase, project: ProjectId) -> Result<String, ProjectsError> {
     Ok(database
         .project_registry()
         .get(project)?
@@ -355,6 +361,21 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(fixture.enter(Some(fixture.other)).unwrap(), fixture.other);
+    }
+
+    #[test]
+    fn a_session_moves_only_where_its_space_may_work() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let checked = |space| {
+            let space = SpaceContext::enter(&fixture.state, None, space).unwrap();
+            check_folder(&space, &fixture.cwd)
+        };
+        checked(fixture.home).unwrap();
+        assert!(matches!(
+            checked(fixture.other),
+            Err(EnterError::NotShared { home, asked, .. }) if home == OUTER && asked == OTHER
+        ));
+        check_folder(&SpaceContext::detached(), &fixture.cwd).unwrap();
     }
 
     #[test]

@@ -822,7 +822,7 @@ impl Gateway {
         let name = row.qualified_name();
         let guarded = guard_name(module, &row);
         let input = row.input.clone();
-        let picked = self.0.ctx.permissions.picked(&row.server);
+        let picked = module == MCP_MODULE && self.0.ctx.permissions.picked(&row.server);
         let index = self.begin(row);
         let mut child = self.child(index);
         let started = Instant::now();
@@ -1348,14 +1348,38 @@ impl Gateway {
         )
     }
 
+    /// Refuses, in a row of its own, a call of a member `doc` lists that the session's space
+    /// blocks, before the module looks at anything for it. The tool of a server or an app is held
+    /// once its module planned it.
+    fn blocked(&self, doc: &ModuleDoc, call: &ScriptCall) -> Option<ScriptError> {
+        if call.namespace.as_deref() != Some(doc.namespace) {
+            return None;
+        }
+        let member = doc.member(&call.name)?;
+        let refusal = within_space(&self.0.ctx, &member_call(doc, member.name)).err()?;
+        if let Err(spent) = self.within_allowance() {
+            return Some(spent);
+        }
+        let params: Vec<&str> = member.params.iter().map(|param| param.name).collect();
+        let index = self.begin(CodeCall {
+            server: doc.namespace.to_owned(),
+            tool: member.name.to_owned(),
+            called_as: doc.qualified(member),
+            input: bind(member.name, &params, call).map_or(Value::Null, Value::Object),
+            ..CodeCall::default()
+        });
+        self.refused(index, Instant::now(), refusal).err()
+    }
+
     /// Which calls of the module `doc` describes the session's space blocks.
     fn blocked_in_space(&self, doc: &ModuleDoc) -> Option<String> {
         let space = self.0.ctx.space.shown();
         let blocked: Vec<&str> = doc
             .member_names()
             .filter(|member| {
-                let call = format!("{}{GUARD_NAME_SEPARATOR}{member}", doc.namespace);
-                !space.limits().allows(LimitPart::Tool, &call)
+                !space
+                    .limits()
+                    .allows(LimitPart::Tool, &member_call(doc, member))
             })
             .collect();
         (!blocked.is_empty()).then(|| format!("{BLOCKED_IN_SPACE}{}", blocked.join(", ")))
@@ -1610,7 +1634,10 @@ impl ScriptHost for Gateway {
             Ok(module) => module,
             Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
-        if let Some(refusal) = self.unread(module.doc(), &call) {
+        let refused = self
+            .blocked(module.doc(), &call)
+            .or_else(|| self.unread(module.doc(), &call));
+        if let Some(refusal) = refused {
             return ScriptInvocation::Ready(Err(refusal));
         }
         let namespace = module.doc().namespace;
@@ -1653,6 +1680,9 @@ impl ScriptHost for Gateway {
             Ok(module) => Arc::clone(module),
             Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
+        if let Some(refusal) = self.blocked(module.doc(), &call) {
+            return ScriptInvocation::Ready(Err(refusal));
+        }
         match module.prepare(&self.0.ctx, call) {
             Prepared::Durable(plan) => {
                 let gateway = self.clone();
@@ -1839,6 +1869,11 @@ fn guard_name(module: &str, row: &CodeCall) -> String {
     format!("{module}{GUARD_NAME_SEPARATOR}{call}")
 }
 
+/// The name limits and guards know a call of the `member` that `doc` lists by.
+pub(crate) fn member_call(doc: &ModuleDoc, member: &str) -> String {
+    format!("{}{GUARD_NAME_SEPARATOR}{member}", doc.namespace)
+}
+
 /// Refuses the module call a guard knows as `guarded` while the session's space is paused or its
 /// limits block the call.
 fn within_space(ctx: &ToolContext, guarded: &str) -> Result<(), ScriptError> {
@@ -1858,7 +1893,8 @@ pub(super) fn mode_refusal(ctx: &ToolContext, name: &str) -> Option<ScriptError>
 }
 
 /// Holds a call to the session's space, its mode and the plugins' tool guards, then asks as its
-/// plan says. Mode and permissions let a call to a `picked` MCP server through.
+/// plan says. The user consented to the calls of a `picked` MCP server, so no mode holds them and
+/// nobody is asked.
 async fn authorize(
     ctx: &ToolContext,
     name: &str,
@@ -1877,7 +1913,7 @@ async fn authorize(
     guard_tool_call(ctx, || guarded, input)
         .await
         .map_err(|denial| refuse(denial.to_string()))?;
-    let Some(enforcement) = permission.0.filter(|_| !picked) else {
+    let Some(enforcement) = permission.0 else {
         return Ok(());
     };
     let Enforcement {
@@ -1886,6 +1922,18 @@ async fn authorize(
         identity,
         context,
     } = *enforcement;
+    if picked {
+        let refusal = ctx.permissions.refusal_unasked(
+            &key,
+            &intent.scopes,
+            Some(&intent),
+            input,
+            identity,
+            false,
+            None,
+        );
+        return refusal.map_or(Ok(()), |refusal| Err(refuse(refusal.to_string())));
+    }
     if let Some(refusal) = ctx.outside_read_roots(&intent) {
         return Err(refuse(refusal.to_owned()));
     }
@@ -3153,6 +3201,7 @@ mod tests {
     #[test_case(FAKE_MODULE, FAKE_METHOD, PLANNED_CALL, PLANNED_CALL ; "a_planned_call")]
     #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOSTED_CALL, HOSTED_CALL ; "a_hosted_tool")]
     #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOST_MODULE, HOSTED_CALL ; "a_whole_module")]
+    #[test_case(MCP_MODULE, SEARCH_HELPER, "mcp:search", "mcp:search" ; "a_helper_of_mcp")]
     fn a_space_refuses_the_module_calls_it_blocks(
         namespace: &str,
         name: &str,
@@ -3170,6 +3219,66 @@ mod tests {
             panic!("one row: {rows:?}");
         };
         assert_eq!(row.status, CodeCallStatus::Refused);
+        assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
+    }
+
+    #[test_case(json!({}), Ok(()) ; "nobody_is_asked")]
+    #[test_case(json!({"blocked": [{"tool": "stub.lookup", "scope": "*"}]}), Err("blocks stub.lookup") ; "the_space_still_blocks")]
+    fn a_picked_server_answers_unasked_within_the_limits(
+        limits: Value,
+        expected: Result<(), &str>,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let picked = [NAMESPACE.to_owned()];
+        let permissions = Arc::new(PermissionManager::asking_for_changes(project, &picked));
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached().with_limits(LEVEL, limits).unwrap();
+        permissions.enter(&space);
+        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        ctx.space = space;
+        let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
+        let gateway = Gateway::new(ctx, vec![Arc::new(McpModule::new(server))]);
+        let answer = smol::block_on(invoke(&gateway, plain_call(NAMESPACE, LOOKUP)));
+        match expected {
+            Ok(()) => drop(answer.unwrap()),
+            Err(refusal) => {
+                let message = answer.unwrap_err().message;
+                assert!(message.contains(refusal), "{message}");
+            }
+        }
+    }
+
+    /// A module may look things up before it plans a call, so what is blocked never reaches it.
+    #[test]
+    fn a_blocked_call_never_reaches_its_module() {
+        let planned = Arc::new(AtomicUsize::new(0));
+        let module = Planned(Arc::clone(&planned));
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = held_to(PLANNED_CALL);
+        let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
+        let call = || plain_call(FAKE_MODULE, FAKE_METHOD);
+        smol::block_on(invoke(&gateway, call())).unwrap_err();
+        let ScriptInvocation::Ready(resumed) = gateway.reattach(call(), Value::Null) else {
+            panic!("a blocked call is not waited for");
+        };
+        resumed.unwrap_err();
+        assert_eq!(planned.load(Ordering::SeqCst), 0);
+        assert_eq!(gateway.finish().len(), 2);
+    }
+
+    /// A [`FakeModule`] that counts the calls it was asked to plan.
+    struct Planned(Arc<AtomicUsize>);
+
+    impl HostModule for Planned {
+        fn doc(&self) -> &'static ModuleDoc {
+            &FAKE_DOC
+        }
+
+        fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            FakeModule::default().prepare(ctx, call)
+        }
     }
 
     /// The registered tool behind a module call is hidden, so limits cannot mean it.

@@ -541,11 +541,12 @@ impl McpManagerInner {
     }
 }
 
-/// Why the limits of `space` keep `server` from starting, if they do.
+/// Why `space` keeps `server` from starting, if it does.
 fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
-    let space = space.shown();
-    let refused = space.limits().check(LimitPart::McpServer, server);
-    refused.err().map(|blocked| blocked.to_string())
+    let allowed = space
+        .current()
+        .and_then(|space| Ok(space.limits().check(LimitPart::McpServer, server)?));
+    allowed.err().map(|refusal| refusal.to_string())
 }
 
 #[derive(Default)]
@@ -3098,9 +3099,12 @@ mod tests {
     use crate::AgentMode;
     use async_lock::Mutex as AsyncMutex;
     use caudra_config::config_version::CONFIG_VERSION_KEY;
+    use caudra_config::limits::Refusal;
     use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
     use caudra_config::{PermissionsConfig, ToolKey};
     use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use caudra_storage::state::project_scope;
     use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, authority_digest};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3736,6 +3740,28 @@ mod tests {
             handle_toggle(&mut inner, RELOAD_SERVER, true).await;
             assert_eq!(inner.entries[0].status, blocked);
         });
+    }
+
+    #[test]
+    fn a_space_that_is_gone_starts_no_server() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let new = NewSpace {
+            name: LIMITED.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let id = spaces.create(new, LIMITED).unwrap().id;
+        let space = SpaceContext::enter(&state, None, id).unwrap();
+        assert_eq!(blocked_server(&space, RELOAD_SERVER), None);
+        spaces.delete(id, GENERAL, LIMITED).unwrap();
+        assert_eq!(
+            blocked_server(&space, RELOAD_SERVER),
+            Some(Refusal::Gone.to_string())
+        );
     }
 
     #[test]

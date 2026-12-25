@@ -53,7 +53,7 @@ pub(super) async fn prepare(
     let space = cancel
         .race(smol::unblock({
             let (state, cwd) = (host.state.clone(), cwd.to_path_buf());
-            move || spaces::enter(&state, None, None, &cwd)
+            move || spaces::enter(&state, None, host.space, &cwd)
         }))
         .await
         .map_err(|_| SETUP_STOPPED.to_owned())?

@@ -1,6 +1,8 @@
 //! Gemini image models through `generateContent`: the image comes back as an
 //! inline part, and the tokens it used in `usageMetadata`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Map, Value, json};
 
 use super::http::{BAD_GATEWAY, count, decode_base64, ignored, image, post_json, text};
@@ -15,6 +17,7 @@ const IGNORES_QUALITY: &str = "Gemini ignores quality";
 pub(super) async fn generate(
     endpoint: &ImageEndpoint,
     request: &ImageRequest<'_>,
+    accepted: &AtomicBool,
 ) -> Result<GeneratedImage, AgentError> {
     let url = format!(
         "{}/models/{}:generateContent",
@@ -23,6 +26,7 @@ pub(super) async fn generate(
     );
     let (body, warnings) = build_body(request);
     let reply = post_json(endpoint, &url, &body).await?;
+    accepted.store(true, Ordering::Release);
     let data = inline_image(&reply.body).ok_or_else(|| no_image(&reply.body))?;
     let usage = parse_usage(&reply.body).with_references(request.references);
     let model = text(&reply.body, "modelVersion").unwrap_or(request.model);
