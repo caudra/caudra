@@ -6850,22 +6850,9 @@ mod tests {
         texts.map(|text| mentions(last, text))
     }
 
-    /// What the runs that ended by the time the loop rests failed with.
+    /// What the work under way failed with. The loop can rest before the error is passed on.
     async fn errors_at_rest(handle: &InteractiveHandle) -> Vec<String> {
-        within(HELD_TURN, loop_rested(handle)).await;
-        errors(handle)
-    }
-
-    /// Prompts a session whose space is held, and answers what its run failed with.
-    async fn refused(handle: &InteractiveHandle, text: &str) -> Vec<String> {
-        handle.queue.prompt(prompt(text)).unwrap();
-        errors_at_rest(handle).await
-    }
-
-    /// Waits for the error a compaction ends with, which can come after the loop rests, and then
-    /// for the loop to rest.
-    async fn compaction_error(handle: &InteractiveHandle) -> String {
-        let told = within(HELD_TURN, async {
+        let first = within(HELD_TURN, async {
             loop {
                 let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
                 if let AgentEvent::Error { message } = envelope.event {
@@ -6875,7 +6862,13 @@ mod tests {
         })
         .await;
         within(HELD_TURN, loop_rested(handle)).await;
-        told
+        iter::once(first).chain(errors(handle)).collect()
+    }
+
+    /// Prompts a session whose space is held, and answers what its run failed with.
+    async fn refused(handle: &InteractiveHandle, text: &str) -> Vec<String> {
+        handle.queue.prompt(prompt(text)).unwrap();
+        errors_at_rest(handle).await
     }
 
     /// Waits for the run that takes up the turn `PROMPT` started, which ended with `notices`,
@@ -7051,6 +7044,7 @@ mod tests {
     #[test_case(false; "in_a_session_on_its_own")]
     #[test_case(true; "in_a_tab")]
     fn queued_prompts_are_answered_by_one_run(gated: bool) {
+        const PROMPTS: [&str; 3] = [PROMPT, SECOND_PROMPT, THIRD_PROMPT];
         smol::block_on(async {
             let (session, space) = in_a_space(TestSession::new(false));
             let _unanswered = hold_requests(&session);
@@ -7065,12 +7059,12 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let requested = session.started.recv_async();
             within(HELD_TURN, requested).await.unwrap();
-            for text in [SECOND_PROMPT, THIRD_PROMPT] {
+            for text in &PROMPTS[1..] {
                 handle.queue.prompt(prompt(text)).unwrap();
             }
             pause(&session.state_dir, space, true);
             let mut notices = Vec::new();
-            for _ in [PROMPT, SECOND_PROMPT, THIRD_PROMPT] {
+            while notices.len() < PROMPTS.len() {
                 notices.extend(errors_at_rest(&handle).await);
                 let_next_turn_go();
             }
@@ -7086,11 +7080,7 @@ mod tests {
                 "{notices:?}"
             );
             assert_eq!(runs, [false, false, false, true], "{HELD_TURN}");
-            assert_eq!(
-                last_mentions(&session, [PROMPT, SECOND_PROMPT, THIRD_PROMPT]),
-                [1, 1, 1],
-                "{HELD_TURN}"
-            );
+            assert_eq!(last_mentions(&session, PROMPTS), [1, 1, 1], "{HELD_TURN}");
         });
     }
 
@@ -7144,7 +7134,8 @@ mod tests {
                 handle = session.spawn_session(true).await;
             }
             within(DROPPED_TURN, person.act(&handle)).await;
-            errors_at_rest(&handle).await;
+            within(DROPPED_TURN, loop_rested(&handle)).await;
+            handle.event_rx.drain();
             let stored = stored_open_run(&session);
             pause(&session.state_dir, space, false);
             handle.queue.prompt(prompt(THIRD_PROMPT)).unwrap();
@@ -7378,12 +7369,15 @@ mod tests {
             Hold::SpentBudget.begin(&session.state_dir, space);
             handle.queue.allow_next_turn(controller, true);
             handle.queue.compact(None, None).unwrap();
-            let ended = compaction_error(&handle).await;
+            let ended = errors_at_rest(&handle).await;
             let running = tasks.running_shells();
             let paused = handle.queue.sender().controller_paused();
             shutdown_interactive(handle).await;
 
-            assert!(ended.starts_with(SPACE_SPENT), "{LEFT_ALONE}: {ended}");
+            assert!(
+                matches!(ended.as_slice(), [error] if error.starts_with(SPACE_SPENT)),
+                "{LEFT_ALONE}: {ended:?}"
+            );
             assert!(
                 matches!(running.as_slice(), [(task, _)] if *task == shell),
                 "{LEFT_ALONE}: {running:?}"
@@ -7405,10 +7399,10 @@ mod tests {
             let requested = session.started.recv_async();
             within(CUT_OFF, requested).await.unwrap();
             pause(&session.state_dir, space, true);
-            let ended = compaction_error(&handle).await;
+            let ended = errors_at_rest(&handle).await;
             shutdown_interactive(handle).await;
 
-            assert_eq!(ended, SPACE_PAUSED, "{CUT_OFF}");
+            assert_eq!(ended, [SPACE_PAUSED], "{CUT_OFF}");
         });
     }
 
