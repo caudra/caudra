@@ -78,7 +78,7 @@ A remembered secret belongs to the [space](/docs/spaces/) of the session it was 
 
 Moves and replacements apply to the next shell command. When you replace a remembered secret, all sessions in this Caudra process see the new value immediately. Other running processes pick it up when they reload their config.
 
-With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each machine's `Env & secrets` tab lists remembered secrets and all session secrets with their sessions and time left. You can replace, renew, move, or delete them. `Add secret` saves a new secret for all sessions. The machine never sends the value back to the browser.
+With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each machine's `Env & secrets` tab lists the remembered secrets of every [space](#secrets-and-spaces) and all session secrets with their sessions and time left. You can replace, renew, move, or delete them. `Add secret` saves a new secret for all sessions. The machine never sends the value back to the browser.
 
 ## Secrets from the hub
 

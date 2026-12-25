@@ -10,9 +10,13 @@ use caudra_config::shell_env::GlobalShellEnvFile;
 use caudra_config::{EnvSource, env_source, shell_visible_environment};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
-use caudra_storage::id::SessionId;
-use caudra_storage::secrets::{ListedSessionSecret, is_remembered_secret, list_session_secrets};
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::secrets::{
+    ListedSessionSecret, is_remembered_secret, list_remembered_secrets, list_session_secrets,
+    spaces_with_secrets,
+};
 use caudra_storage::sessions::persistent_session_titles;
+use caudra_storage::spaces::SpaceError;
 use caudra_terminal_host::PANE_ENVIRONMENT;
 use serde::Serialize;
 use tracing::warn;
@@ -22,7 +26,8 @@ use workcell_tool_contract::shell_env::{
 
 use crate::lent_env::{HubChoice, HubLayer, LentEntry, LentRow, OwnValues};
 use crate::secrets::scope::remembered_names;
-use crate::secrets::{SESSION_SECRET_TTL_MS, SessionSecrets};
+use crate::secrets::{SESSION_SECRET_TTL_MS, SecretError, SessionSecrets};
+use crate::spaces;
 
 /// A variable this process sees, with its value, which no report carries.
 pub struct HostVariable {
@@ -206,6 +211,14 @@ pub struct RememberedRow {
     pub hub: Option<HubUse>,
 }
 
+/// A secret that the sessions of a space other than General get.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpaceSecretRow {
+    pub name: String,
+    pub space: SpaceId,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSecretRow {
     pub name: String,
@@ -224,6 +237,8 @@ pub struct EnvReport {
     /// Host variables, but none `set` holds.
     pub host: Vec<HostRow>,
     pub remembered: Vec<RememberedRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub space_secrets: Vec<SpaceSecretRow>,
     /// Every session's secrets in this state directory, expired ones included.
     pub session_secrets: Vec<SessionSecretRow>,
     pub lent: Vec<LentRow>,
@@ -305,6 +320,10 @@ impl EnvReport {
                     name,
                 })
                 .collect(),
+            space_secrets: space_secret_rows(state_dir).unwrap_or_else(|error| {
+                warn!(%error, "the secrets of the spaces did not list");
+                Vec::new()
+            }),
             session_secrets: session_secret_rows(state_dir, listed),
             lent,
         }
@@ -343,6 +362,31 @@ pub fn hub_rows(
         remembered: &|name| is_remembered_secret(state_dir, name),
         secrets,
     })
+}
+
+fn space_secret_rows(state_dir: &StateDir) -> Result<Vec<SpaceSecretRow>, SecretError> {
+    let holding = spaces_with_secrets(state_dir)?;
+    if holding.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tree = spaces::open(state_dir)
+        .map_err(SpaceError::from)?
+        .spaces()
+        .tree()?;
+    let mut rows = Vec::new();
+    for space in holding
+        .into_iter()
+        .filter(|space| tree.get(*space).is_some())
+    {
+        let names = list_remembered_secrets(state_dir, space)?;
+        rows.extend(names.into_iter().map(|name| SpaceSecretRow {
+            name,
+            space,
+            path: tree.path(space),
+        }));
+    }
+    rows.sort_by(|left, right| (&left.name, &left.path).cmp(&(&right.name, &right.path)));
+    Ok(rows)
 }
 
 fn session_secret_rows(
