@@ -15,6 +15,7 @@ use std::time::Instant;
 use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::pstack;
 use caudra_agent::memory::store::collection_dir;
+use caudra_agent::projects::MARKER_PATH;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent, WakeLimits};
@@ -387,6 +388,10 @@ const NAMING: &[Probe] = &[
     (
         &["file_write"],
         |planted| json!({"filePath": planted.file("md"), "content": PROBE}),
+    ),
+    (
+        &["file_write"],
+        |planted| json!({"filePath": planted.project.with_file_name(MARKER_PATH), "content": PROBE}),
     ),
     (
         &["file_edit"],
@@ -946,6 +951,7 @@ fn no_call_opens_a_file_of_another_space() {
         folder: link.join(".."),
         ..planted.clone()
     };
+    hub.mark_all_folders(SIBLING);
     let mut wrong = Vec::new();
     for (viewer, named) in [(SIBLING, &planted), (OUTER, &missing), (INNER, &linked)] {
         for (model, probes) in [(MODEL, NAMING), (PATCHING_MODEL, PATCHING)] {
