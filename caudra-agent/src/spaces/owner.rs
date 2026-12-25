@@ -1175,6 +1175,7 @@ mod tests {
     use crate::code::output::CALL_SOURCE;
     use crate::projects;
     use crate::spaces::tests::{Fixture, OTHER, OUTER, PROJECT};
+    use crate::tools::SHELL_TOOL_NAME;
 
     const ACTOR: &str = "test";
     const HUB: &str = "hub";
