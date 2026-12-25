@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -61,8 +62,8 @@ use caudra_providers::{
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::sessions::{
-    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation, SessionMeta,
-    StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
+    SessionArrangement, SessionDatabase, SessionLease, SessionLocation, SessionMeta, StoredImage,
+    StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
     StoredSubagentOutcome, StoredSubagentTaskSpec, private_sessions,
 };
 use caudra_storage::worktrees::{self, CheckoutSessions};
@@ -225,7 +226,7 @@ pub(crate) struct PreparedLoad {
     conversation_permissions: ConversationPermissions,
 }
 
-fn reserve_failed(error: SessionError) -> String {
+fn reserve_failed(error: impl Display) -> String {
     format!("Failed to reserve new session: {error}")
 }
 
@@ -1474,7 +1475,7 @@ impl App {
         }
         let current = &self.state.session;
         let space = spaces::of_session(&self.storage, current.id, current.space())
-            .map_err(|error| error.to_string())?;
+            .map_err(reserve_failed)?;
         let mut session = AppSession::new(&current.model, &current.cwd);
         session.set_space(space);
         Ok(session)
