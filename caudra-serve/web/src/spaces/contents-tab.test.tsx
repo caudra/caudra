@@ -1,12 +1,13 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { buttonNamed, choose, click, menuOf, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, choose, click, menuOf, offeredBy, openSpaces, openTab, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
 import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
 import {
   belongsTo,
+  CANCEL,
   COMPUTERS_AWAY,
   CONTENTS_FAILED,
   HOLDS_NOTHING,
@@ -114,6 +115,24 @@ test("a space stops using what another shares with it", async () => {
   await click(saveButton())
   expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/items`, preview: false, body: { items: [{ kind: "memory", item: "mem_1" }], access: null } })
   expect(said()).toEqual([[stoppedSharing("Team notes", "Release"), true]])
+})
+
+test("the focus goes back to its row after a dialog, and to the tab when that row is gone", async () => {
+  const hub = holding([NOTES])
+  await openContents(hub)
+  more(NOTES)!.focus()
+  await pick(NOTES, STOP_SHARING)
+  await click(buttonNamed(CANCEL))
+  await pause()
+  expect(document.activeElement === more(NOTES)).toBe(true)
+
+  await pick(NOTES, STOP_SHARING)
+  await pause()
+  hub.view = { ...TEST_SPACES, revision: 13 }
+  hub.items = { revision: 13, items: [{ ...NOTES, shared: [] }] }
+  await click(saveButton())
+  await pause()
+  expect([rows(), document.activeElement === openTab()]).toEqual([[], true])
 })
 
 test("several items are added in one change, and one that is read only leaves out what cannot be", async () => {

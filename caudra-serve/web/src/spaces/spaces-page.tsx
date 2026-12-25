@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState, type Ref } from "react"
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type Ref, type RefObject } from "react"
 import { Link, useRouter, useRouterState } from "@tanstack/react-router"
 import { cn } from "cn"
 import { ArrowLeftIcon, LayersIcon, PlusIcon } from "lucide-react"
@@ -7,6 +7,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
+import { focusDropped } from "#web/composer/use-announcer"
 import { PageHeader } from "#web/fleet/layout"
 import { ActivityTab } from "#web/spaces/activity-tab"
 import { ContentsTab } from "#web/spaces/contents-tab"
@@ -114,18 +115,21 @@ interface SpacesProps {
 
 /** What the space `id` holds and allows. The dialog that deletes it stays when the space goes, until it shows where
  * everything went. */
-function Details({ ref, header, id, counts, view, search, create, go }: SpacesProps & { ref: Ref<HTMLElement>; header: Ref<HTMLElement>; id: SpaceId; counts: SpaceCounts }) {
+function Details({ ref, header, id, counts, view, search, create, go }: SpacesProps & { ref: RefObject<HTMLElement | null>; header: Ref<HTMLElement>; id: SpaceId; counts: SpaceCounts }) {
   const [deleting, setDeleting] = useState<SpaceView | null>(null)
   const space = spaceOf(view, id)
+  const unknown = space === undefined && deleting === null
   const tabs = SPACE_TABS.filter((tab) => tab !== "contents" || id !== ALL_SPACES)
   const tab = tabs.find((known) => known === search.tab) ?? DEFAULT_TAB
+  // What had the focus may have gone with the space.
+  useLayoutEffect(() => { if (unknown && focusDropped()) ref.current?.focus({ preventScroll: true }) }, [unknown])
   return (
     <section ref={ref} tabIndex={-1} aria-label={space?.name ?? DETAILS} className={cn("flex min-w-0 flex-col gap-4 rounded-xl border p-4 outline-none", search.space === undefined && "max-lg:hidden")} data-testid="space-details" data-space={space?.id}>
       <Button variant="ghost" size="sm" className="-ml-2 self-start lg:hidden pointer-coarse:min-h-11" onClick={() => go({ space: undefined, edit: undefined })} data-testid="spaces-back">
         <ArrowLeftIcon />
         {BACK_TO_SPACES}
       </Button>
-      {space === undefined && deleting === null && <UnknownSpace />}
+      {unknown && <UnknownSpace />}
       {space !== undefined && (
         <>
           <SpaceHeader ref={header} view={view} space={space} counts={counts} create={create} remove={() => setDeleting(space)} />

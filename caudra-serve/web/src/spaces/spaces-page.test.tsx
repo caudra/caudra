@@ -316,13 +316,14 @@ test("a machine that a hub manages offers nothing while it has no spaces", async
   expect(testId("spaces-empty")?.querySelectorAll("button").length).toBe(0)
 })
 
-test("a space deleted elsewhere says so where its details were, and only the user leaves it", async () => {
+test("a space deleted elsewhere says so where its details were, which take the focus, and only the user leaves it", async () => {
   const hub = spacesHub()
   const { router, store } = await openSpaces(hub, { space: CLIENT, edit: "tools" })
   hub.view = WITHOUT_CLIENT
   await act(async () => store.getState().refreshSpaces())
   await flush()
   expect([testId("space-gone")?.textContent, shows("space-limit"), shows("space-limit-change")]).toEqual([SPACE_GONE, false, false])
+  expect(document.activeElement === testId("space-details")).toBe(true)
   await click(testId("spaces-back"))
   expect([router.state.location.search, shownSpace()]).toEqual([{}, ALL_SPACES])
   expect(document.activeElement === testId("space-tree")!.parentElement).toBe(true)

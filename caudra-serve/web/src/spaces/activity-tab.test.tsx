@@ -1,7 +1,7 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { buttonNamed, click, openSpaces, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, click, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { ALL_SPACES, SPACE_HISTORY_PATH, type SpaceChange } from "@/spaces/api"
 import { andMore, CHANGE_FAILED, CHANGES_FAILED, TRY_AGAIN, UNDID } from "@/spaces/text"
 import { refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
@@ -95,4 +95,14 @@ test("changes that do not load say so and are read again when asked", async () =
   hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect([shows("space-changes-failed"), shown()]).toEqual([false, [9]])
+})
+
+test.each(["space-changes-older", "space-tab-activity"])("the focus stays at %s, or goes to the tab when that is gone", async (focused) => {
+  const hub = spacesHub({ history: { changes: [entry(9)], more: true } })
+  await openSpaces(hub, { space: RELEASE, tab: "activity" })
+  hub.history = { changes: [entry(8)], more: false }
+  testId("space-changes-older")!.focus()
+  testId(focused)!.focus()
+  await click(testId("space-changes-older"))
+  expect([shows("space-changes-older"), document.activeElement === (testId(focused) ?? openTab())]).toEqual([false, true])
 })

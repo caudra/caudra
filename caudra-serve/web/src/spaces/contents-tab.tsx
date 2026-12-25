@@ -5,6 +5,7 @@ import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Button } from "#web/components/ui/button"
 import { AddItemsDialog, MoveItemDialog, ShareItemDialog, StopSharingDialog } from "#web/spaces/item-dialogs"
 import { LoadFailed } from "#web/spaces/parts"
+import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { ITEM_KINDS, type ItemKind, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
 import { byName, isMovable, itemKey, spaceOf, staysHere } from "@/spaces/model"
@@ -72,6 +73,7 @@ type Question = "move" | "share" | "stop"
  * still decides over the items that stay on it. */
 export function ContentsTab({ view, space }: { view: SpacesView; space: SpaceView }) {
   const items = useItems()
+  const keepFocus = useKeptFocus()
   const failed = useApp((state) => state.spaceItemsError !== null)
   const reread = useApp((state) => state.refreshSpaceItems)
   const [adding, setAdding] = useState(false)
@@ -108,7 +110,7 @@ export function ContentsTab({ view, space }: { view: SpacesView; space: SpaceVie
     )
   }
   return (
-    <div className="flex flex-col gap-2" data-testid="space-contents">
+    <div className="flex flex-col gap-2" onFocus={keepFocus} data-testid="space-contents">
       {failed && <LoadFailed retry={() => void reread()} data-testid="space-contents-failed">{CONTENTS_FAILED}</LoadFailed>}
       {items === null && !failed && <p role="status" className="text-muted-foreground">{READING_CONTENTS}</p>}
       {items !== null && (

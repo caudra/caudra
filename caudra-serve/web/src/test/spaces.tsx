@@ -26,6 +26,7 @@ export const testId = (id: string, within: ParentNode = document) => within.quer
 export const shows = (id: string, within?: ParentNode) => testId(id, within) !== null
 export const testIds = (id: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)]
 export const saveButton = () => testId("space-edit-save") as HTMLButtonElement
+export const openTab = () => document.querySelector<HTMLElement>('[role="tabpanel"][data-state="active"]')
 export const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name) ?? null
 
 export async function flush() {

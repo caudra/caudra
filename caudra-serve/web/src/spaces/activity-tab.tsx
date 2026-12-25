@@ -7,6 +7,7 @@ import { useNow } from "#web/hooks/use-now"
 import { BusyIcon } from "#web/memory/busy-icon"
 import { Group, LoadFailed } from "#web/spaces/parts"
 import type { Go } from "#web/spaces/search"
+import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { relativeTime } from "@/apps/text"
 import { formatTime } from "@/devices/text"
 import { ALL_SPACES, type SpaceChange, type SpaceHistory, type SpaceId, type SpaceView } from "@/spaces/api"
@@ -85,8 +86,9 @@ function Change({ entry: { change, at_ms, actor, lines, undo }, now, go }: { ent
 export function ActivityTab({ space, go }: { space: SpaceView; go: Go }) {
   const now = useNow()
   const { shown, failed, reading, showOlder, retry } = useHistory(space.id === ALL_SPACES ? null : space.id)
+  const keepFocus = useKeptFocus()
   return (
-    <Group title={CHANGES}>
+    <Group title={CHANGES} onFocus={keepFocus}>
       {failed && <div className="py-2"><LoadFailed retry={retry} data-testid="space-changes-failed">{CHANGES_FAILED}</LoadFailed></div>}
       {shown === null ? !failed && <p role="status" className="py-2 text-muted-foreground">{READING_CHANGES}</p> : (
         <>

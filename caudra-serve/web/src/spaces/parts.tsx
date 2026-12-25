@@ -1,4 +1,4 @@
-import { useId, type ComponentProps, type ReactNode } from "react"
+import { useId, type ComponentProps } from "react"
 import { cn } from "cn"
 
 import { Notice } from "#web/components/surfaces/notice"
@@ -11,10 +11,10 @@ import type { SpaceId, SpaceItem, SpacesView, SpaceView } from "@/spaces/api"
 import { itemKey, spaceOf } from "@/spaces/model"
 import { CHOOSE_SPACE, TRY_AGAIN } from "@/spaces/text"
 
-export function Group({ title, children }: { title: string; children: ReactNode }) {
+export function Group({ title, children, ...props }: { title: string } & ComponentProps<"section">) {
   const id = useId()
   return (
-    <section aria-labelledby={id} className="flex flex-col">
+    <section aria-labelledby={id} className="flex flex-col" {...props}>
       <h3 id={id} className="text-xs font-medium text-muted-foreground">{title}</h3>
       {children}
     </section>
