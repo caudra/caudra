@@ -5,13 +5,15 @@
 //! folders on its own, offline too, and offers the hub each project it
 //! issued that no hub holds yet, with the evidence that ties folders to it
 //! and never a path. The hub matches each offer as a folder is matched: a
-//! sole match makes the node's id an alias of the hub's project, and
-//! anything else is adopted under the node's id, which an operator merges
-//! later when [`HubProjects::review`] names candidates. The node then
-//! reports every id it holds and each of its folders, which the hub keeps
-//! to show, and the hub answers the aliases of those ids and the projects
-//! they resolve to, again whenever either side changes. An operator's
-//! binding of a node's folder travels to the node as a frame of its own.
+//! sole match in the same space makes the node's id an alias of the hub's
+//! project, and so does one in another space while the node has its project
+//! in General and both hold the same root commit. Anything else is adopted
+//! under the node's id, which an operator merges later when
+//! [`HubProjects::review`] names candidates. The node then reports every id
+//! it holds and each of its folders, which the hub keeps to show, and the
+//! hub answers the aliases of those ids and the projects they resolve to,
+//! again whenever either side changes. An operator's binding of a node's
+//! folder travels to the node as a frame of its own.
 //!
 //! A hub whose node knows spaces sends its own ahead of every answer that
 //! names a project, which the node applies in one transaction with it. The
@@ -32,10 +34,12 @@ use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, Evidence, EvidenceKind, EvidenceRecord, LOCAL_NODE,
-    NodeBinding, ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
+    Matches, NodeBinding, ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::{SessionDatabase, SessionError};
-use caudra_storage::spaces::{Access, DaySpend, HubTree, ItemKind, SpaceError, SpaceTree, Spaces};
+use caudra_storage::spaces::{
+    Access, DaySpend, GENERAL, HubTree, ItemKind, SpaceError, SpaceTree, Spaces,
+};
 use caudra_storage::{StateClass, StateDir};
 use event_listener::{Event, EventListener};
 use futures_lite::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -396,9 +400,11 @@ impl HubProjects {
         Ok(offered
             .iter()
             .map(|offered| {
+                let home = homes.get_key_value(&offered.project.id);
+                let space = home.map_or(GENERAL, |(_, space)| *space);
                 registry.atomically(|registry| {
-                    let answer = merge_offered(registry, node, offered, now)?;
-                    take_projects(&database, node, homes.get_key_value(&offered.project.id))?;
+                    let answer = merge_offered(registry, node, offered, space, now)?;
+                    take_projects(&database, node, home)?;
                     Ok(answer)
                 })
             })
@@ -580,14 +586,16 @@ pub fn forget_node(state: &StateDir, node: &str) -> Result<usize, ProjectsSyncEr
     }
 }
 
-/// Merges one offered project: an id the registry knows resolves as it
-/// does, a sole trusted match takes the id as its alias, and anything else
-/// is adopted under it at its first revision. The evidence is recorded as
-/// `node`'s, for a known id only when `node` issued it.
+/// Merges one offered project, which `node` has in `space`: an id the
+/// registry knows resolves as it does, a sole trusted match that it
+/// [`may_join`] takes the id as its alias, and anything else is adopted under
+/// it at its first revision. The evidence is recorded as `node`'s, for a known
+/// id only when `node` issued it.
 fn merge_offered(
     registry: &ProjectRegistry<'_>,
     node: &str,
     offered: &Offered,
+    space: SpaceId,
     now: u64,
 ) -> Result<ProjectsFrame, ProjectRegistryError> {
     let id = offered.project.id;
@@ -596,8 +604,11 @@ fn merge_offered(
         Some(known) => (known.id, known.issued_by == node),
         None => {
             let fingerprint = fingerprint_of(offered.project.kind, &evidence, offered.trusted);
-            let project = match decide(&fingerprint, &registry.matches(&evidence)?, true) {
-                Verdict::Bind(project) => {
+            let matches = registry.matches(&evidence)?;
+            let project = match decide(&fingerprint, &matches, true) {
+                Verdict::Bind(project)
+                    if may_join(registry, space, project, &matches[&project])? =>
+                {
                     registry.add_alias(id, project)?;
                     project
                 }
@@ -632,6 +643,20 @@ fn merge_offered(
         from: id,
         project: record.into(),
     })
+}
+
+/// Whether a project that its node has in `space` becomes `project`, its sole
+/// match here, whose evidence it `found`. Any agent can write the remote of
+/// another repository into its own, so across spaces that takes a root commit
+/// both hold, and a node where nobody chose a space.
+fn may_join(
+    registry: &ProjectRegistry<'_>,
+    space: SpaceId,
+    project: ProjectId,
+    found: &Matches,
+) -> Result<bool, ProjectRegistryError> {
+    let home = registry.home(project)?;
+    Ok(space == home || space == GENERAL && !found.roots.is_empty())
 }
 
 fn registry_frame(
@@ -996,8 +1021,8 @@ mod tests {
     use caudra_storage::project_identity::ProjectResolver;
     use caudra_storage::project_registry::ProjectEdit;
     use caudra_storage::projects::local_project_id;
+    use caudra_storage::spaces::SpaceSpend;
     use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
-    use caudra_storage::spaces::{GENERAL, SpaceSpend};
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::TempDir;
@@ -1560,6 +1585,52 @@ mod tests {
         assert_eq!(report.applied, Some(tree.revision()));
     }
 
+    /// The hub's project holds the remote of the node's clone, and its root
+    /// commit only with the `same_history`.
+    #[test_case(|[_, other]| other, false, false ; "a_remote_for_a_clone_in_another_space")]
+    #[test_case(|[_, other]| other, true, false ; "a_history_for_a_clone_in_another_space")]
+    #[test_case(|_| GENERAL, false, false ; "a_remote_for_a_clone_in_general")]
+    #[test_case(|_| GENERAL, true, true ; "a_history_for_a_clone_in_general")]
+    #[test_case(|[theirs, _]| theirs, false, true ; "a_remote_for_a_clone_in_the_same_space")]
+    fn a_match_in_another_space_takes_no_project_of_a_node(
+        of: fn([SpaceId; 2]) -> SpaceId,
+        same_history: bool,
+        merged: bool,
+    ) {
+        let fixture = Fixture::new();
+        let node = fixture.node(NODE_A);
+        let spaces = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let hub = open(&fixture.hub_state).unwrap();
+        let registry = hub.project_registry();
+        let theirs = registry
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        let mut known = evidence(&fingerprint(REMOTE, true));
+        known.retain(|item| same_history || item.kind == EvidenceKind::Remote);
+        registry
+            .record_evidence(theirs, LOCAL_NODE, &known, NOW)
+            .unwrap();
+        registry.place(theirs, spaces[0]).unwrap();
+        link(&fixture.hub, NODE_A, &node);
+        let state = fixture.state(NODE_A);
+        let own = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let machine = open(&state).unwrap();
+        machine.project_registry().place(own, of(spaces)).unwrap();
+
+        link(&fixture.hub, NODE_A, &node);
+
+        let (project, space, candidates) = match merged {
+            true => (theirs, spaces[0], Vec::new()),
+            false => (own, of(spaces), vec![theirs]),
+        };
+        for state in [&fixture.hub_state, &state] {
+            assert_eq!(canonical(state, own), project);
+            assert_eq!(home(state, project), space);
+        }
+        assert_eq!(fixture.hub.review(own).unwrap(), candidates);
+    }
+
     #[test_case(|fixture| fixture.adopted(NODE_A, REMOTE), true ; "its_own")]
     #[test_case(|fixture| fixture.hub_project(REMOTE), false ; "one_of_the_hub")]
     #[test_case(|fixture| fixture.adopted(NODE_B, REMOTE), false ; "one_of_another_node")]
@@ -1588,19 +1659,13 @@ mod tests {
         let theirs = fixture.hub_project(REMOTE);
         let local = fixture.node_project(NODE_A, FIRST, REMOTE, true);
         let state = fixture.state(NODE_A);
-        let own = space(&state, FIRST);
-        open(&state)
-            .unwrap()
-            .project_registry()
-            .place(local, own)
-            .unwrap();
+        space(&state, FIRST);
 
         let report = link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
 
         assert_eq!(report.refused, Some(TreeRefusal::OwnSpaces));
         assert_eq!(report.applied, None);
         assert_eq!(canonical(&state, local), theirs);
-        assert_eq!(home(&state, theirs), own);
     }
 
     /// A hub that lost a space, as one restored from a backup, has nowhere to
