@@ -45,7 +45,7 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
         tone={said === null ? "warning" : "info"}
         action={
           view && space && said === null && (edit && words ? (
-            <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">{allowIn(spaceLabel(view, space.id))}</Button>
+            <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">{allowIn(spaceLabel(view, space.id)!)}</Button>
           ) : opens && (
             <Button asChild size="sm" variant="outline" className={OPEN_LINK}><Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} aria-describedby={id} data-testid="refusal-open">{openNamed(space.name)}</Link></Button>
           ))

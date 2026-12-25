@@ -361,11 +361,10 @@ export function actorName(actor: string): string {
   return actor.startsWith(WEB_ACTOR) ? actor.slice(WEB_ACTOR.length) : (ACTORS[actor] ?? "Caudra")
 }
 
-/** What to call the space `id` where nothing else shows which spaces it is in: its name, or its path when another space has
- * the same name. */
-export function spaceLabel(view: SpacesView, id: SpaceId): string {
-  const { name, path } = spaceOf(view, id)!
-  return view.spaces.some((other) => other.id !== id && other.name === name) ? path : name
+/** What the space `id` is called: its name, or its path where another space has the same name. */
+export function spaceLabel(view: SpacesView, id: SpaceId): string | undefined {
+  const space = spaceOf(view, id)
+  return space && (view.spaces.some((other) => other.id !== id && other.name === space.name) ? space.path : space.name)
 }
 
 /** `place` after the name of the space `space`, unless that is General or not known. */

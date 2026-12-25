@@ -40,15 +40,15 @@ export const TEST_SPACES: SpacesView = {
   ],
 }
 
+/** {@link TEST_SPACES} with a second Release, {@link NEW_SPACE}, in Client. */
+export const TWO_RELEASES: SpacesView = { ...TEST_SPACES, spaces: [...TEST_SPACES.spaces, testSpace(NEW_SPACE, "Release", { parent: CLIENT, path: "Client/Release", depth: 2 })] }
+
 /** `view` with `change` in the space `id`, at the next revision. */
 export const withSpace = (view: SpacesView, id: string, change: Partial<SpaceView>): SpacesView => ({
   ...view,
   revision: view.revision + 1,
   spaces: view.spaces.map((space) => (space.id === id ? { ...space, revision: view.revision + 1, ...change } : space)),
 })
-
-/** The spaces where Canary has the name Release too. */
-export const TWO_RELEASES = withSpace(TEST_SPACES, CANARY, { name: "Release", path: "Caudra/Release/Release" })
 
 /** An item that belongs to General and is shared with no space, but for `extra`. */
 export const testItem = (kind: ItemKind, item: string, name: string, extra: Partial<SpaceItem> = {}): SpaceItem => ({ kind, item, name, detail: "", home: GENERAL, shared: [], ...extra })

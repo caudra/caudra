@@ -18,7 +18,7 @@ export function SuggestedLimits({ view, space, tools }: { view: SpacesView; spac
     <>
       {(offered ?? reviewed) !== null && (
         <Notice tone="info" action={<Button size="sm" className="pointer-coarse:min-h-11" onFocus={keepFocus} onClick={() => setReviewed(offered)} data-testid="space-offer-review">{REVIEW_LIMITS}</Button>} data-testid="space-offer">
-          <h3 className="text-sm font-medium text-foreground">{limitToUsed(spaceLabel(view, space.id))}</h3>
+          <h3 className="text-sm font-medium text-foreground">{limitToUsed(spaceLabel(view, space.id)!)}</h3>
           <p>{noNewTool(space.name)}</p>
         </Notice>
       )}

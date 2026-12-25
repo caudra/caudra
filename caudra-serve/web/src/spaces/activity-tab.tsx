@@ -178,7 +178,7 @@ function Blocked({ view, entry: { refusal, text, session }, now, allow }: { view
       </div>
       {allowed && (
         <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={allow} data-testid="space-allow-start">
-          {allowIn(spaceLabel(view, allowed.space.id))}
+          {allowIn(spaceLabel(view, allowed.space.id)!)}
         </Button>
       )}
     </li>
