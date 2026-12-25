@@ -51,7 +51,7 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const TOUCH_AFTER_MS: u64 = HOUR_MS;
 /// How old a folder's fingerprint gets before a lookup takes it again.
 const RECHECK_AFTER_MS: u64 = 24 * HOUR_MS;
-/// How long an absent folder is kept before it is forgotten.
+/// How long an absent folder of General is kept before it is forgotten.
 const PRUNE_AFTER_MS: u64 = 90 * 24 * HOUR_MS;
 /// The issuer of a project first known from a checkout's marker.
 const MARKER_ISSUER: &str = "marker";
@@ -151,8 +151,8 @@ fn kept(state: &StateDir) -> Arc<Resolver> {
     Arc::clone(resolver)
 }
 
-/// Marks absent the folders whose checkout is gone, and forgets the absent
-/// ones not seen for 90 days.
+/// Marks absent the folders whose checkout is gone, and forgets those of
+/// General that were absent for 90 days.
 pub fn sweep(state: &StateDir, now: u64) -> Result<(), ProjectsError> {
     sweep_registry(&open(state)?.project_registry(), now)
 }
