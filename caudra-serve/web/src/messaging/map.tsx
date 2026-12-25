@@ -23,7 +23,7 @@ import { useReadNames, useTrace, type MessagingProps } from "./model"
 
 const loadRenderer = () => import("./map-render")
 
-const ITEM = "flex min-w-0 flex-1 items-baseline gap-1.5 truncate rounded px-2 py-1 text-left text-sm hover:bg-accent aria-pressed:bg-accent aria-pressed:font-medium focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:py-2.5"
+const ITEM = "flex max-w-full min-w-0 flex-1 items-baseline gap-1.5 truncate rounded px-2 py-1 text-left text-sm hover:bg-accent aria-pressed:bg-accent aria-pressed:font-medium focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:py-2.5"
 const ITEM_SELECTOR = "[data-map-item]"
 const EMPTY: ReadonlySet<string> = new Set()
 const LAYERS = Object.keys(LAYER_NAMES) as Layer[]

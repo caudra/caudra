@@ -317,7 +317,7 @@ interface SecretRow {
 /** Says whose sessions get a saved secret: all of them, or those of its space once there is one besides General. */
 function SavedFor({ space }: Pick<SecretRow, "space">) {
   const label = useApp(({ spaces }) => (spaces !== null && divided(spaces) && spaceLabel(spaces, space?.id ?? GENERAL)) || space?.path || null)
-  return <StatusPill size="sm" label={inSpace(ALL_SESSIONS, label)} data-testid="env-secret-scope" />
+  return <StatusPill size="sm" label={inSpace(ALL_SESSIONS, label)} className={label === null ? undefined : "h-auto max-w-full whitespace-normal wrap-anywhere"} data-testid="env-secret-scope" />
 }
 
 function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows: readonly SecretRow[] }) {

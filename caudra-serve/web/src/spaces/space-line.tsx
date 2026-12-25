@@ -4,7 +4,7 @@ import { cn } from "cn"
 import { PLACE_SEPARATOR } from "@/projects/api"
 
 /** One line that says `rest` after the name of a space, if there is one. Where both do not fit, each gets half of the
- * line and what the other leaves free, so a long name never hides the folder after it. */
+ * line and what the other leaves free, so a long name never hides what comes after it. */
 export function SpaceLine({ space, rest, className, ...props }: { space: string | null; rest: string } & ComponentProps<"span">) {
   if (space === null) return <span className={cn("truncate", className)} {...props}>{rest}</span>
   return (

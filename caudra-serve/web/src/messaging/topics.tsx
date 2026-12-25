@@ -2,11 +2,14 @@ import { useState, type SubmitEvent } from "react"
 import { ArchiveIcon, HashIcon, MailIcon, NetworkIcon, RadioIcon } from "lucide-react"
 
 import { splitName } from "@/spaces/names"
+import { spaceBefore } from "@/spaces/text"
+import { useApp } from "@/store"
 import type { Snapshot, Topic } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { Textarea } from "#web/components/ui/textarea"
+import { SpaceLine } from "#web/spaces/space-line"
 import { matchingGroups, matches, matchingPatterns, MembershipEditor, placeOf, recipients, SELECT, validTopic, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
 import { Directory, Recent, ROW, stateOf } from "./participants"
@@ -173,6 +176,7 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
 
 export function Topics(props: MessagingProps) {
   const { data, search, go, compose, newTopic } = props
+  const spaces = useApp(state => state.spaces)
   const read = useReadNames()
   const [query, setQuery] = useState("")
   const [edit, setEdit] = useState<CatalogEdit>()
@@ -191,13 +195,16 @@ export function Topics(props: MessagingProps) {
       </div>
       {search.node && <p className="text-xs text-muted-foreground">Topics belong to the hub. The machine filter applies to subscribers.</p>}
       <div className="divide-y rounded-xl border">
-        {shown.map(topic => <button key={topic.name} aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
-          <HashIcon className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1"><span className="block truncate font-medium">{read(topic.name)}</span>
-            <span className="block truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
-          </span>
-          <span className="shrink-0 text-right text-xs text-muted-foreground">{topic.count} messages{topic.latest_ms !== null && <span className="block">{new Date(topic.latest_ms).toLocaleDateString()}</span>}</span>
-        </button>)}
+        {shown.map(topic => {
+          const { space, name } = splitName(topic.name)
+          return <button key={topic.name} aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
+            <HashIcon className="size-4 shrink-0 text-muted-foreground" />
+            <span className="grid min-w-0 flex-1"><SpaceLine space={spaceBefore(spaces, space)} rest={name} className="font-medium" />
+              <span className="truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
+            </span>
+            <span className="shrink-0 text-right text-xs text-muted-foreground">{topic.count} messages{topic.latest_ms !== null && <span className="block">{new Date(topic.latest_ms).toLocaleDateString()}</span>}</span>
+          </button>
+        })}
         {!shown.length && <div className="space-y-2 p-4 text-center text-muted-foreground"><p>{data.topics.length ? "No matching topics." : "No topics yet."}</p><Button variant="outline" onClick={newTopic}>New topic</Button></div>}
       </div>
       <Button variant="ghost" onClick={() => compose("broadcast")}><RadioIcon /> Compose a broadcast</Button>

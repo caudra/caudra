@@ -141,6 +141,16 @@ test.each<[string, string[]]>([
   expect(text()).not.toContain(CLIENT)
 })
 
+test.each<[string, string[]]>([
+  ["participants", ["Laptop · Session · s-builder", "Laptop · Agent"]],
+  ["topics", [TOPIC]],
+])("the %s view cuts a long space name apart from what comes after it", async (view, rest) => {
+  await open({ view }, CLIENT)
+
+  const names = [...document.querySelectorAll("button .truncate")].filter(({ textContent }) => textContent === "Client")
+  expect(names.map(({ parentElement }) => parentElement!.lastElementChild!.textContent)).toEqual(rest)
+})
+
 test("a topic counts the subscribers and groups of its own space alone, and removes a pattern by its bare name", async () => {
   const { sent } = await open({ view: "topics", topic: `${CLIENT}/${TOPIC}` }, CLIENT)
   expect(text()).toContain(`Consumer groups · 1`)
