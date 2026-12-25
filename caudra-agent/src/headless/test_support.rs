@@ -335,6 +335,7 @@ pub(super) async fn enforce_test_permission(
             None,
             false,
             None,
+            None,
         )
         .await
 }

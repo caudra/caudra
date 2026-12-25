@@ -613,7 +613,8 @@ pub(crate) mod tests {
 
     /// The tool that the prompt of `call` offers to block in General. There is
     /// no offer while spaces are not in use, and once the tool is blocked, the
-    /// same call is refused. `call` answers the error of a call the user denied.
+    /// same call is refused. `call` answers its error, which fails the test when
+    /// nobody was asked.
     pub(crate) async fn offered_block(
         state: &StateDir,
         permissions: &PermissionManager,
@@ -629,12 +630,18 @@ pub(crate) mod tests {
                 }
             }
         };
-        assert_eq!(future::zip(call(), deny()).await.1, None);
+        let asked = async || {
+            let unasked = async { Err::<_, String>(call().await) };
+            future::or(async { Ok(deny().await) }, unasked)
+                .await
+                .unwrap()
+        };
+        assert_eq!(asked().await, None);
 
         change(state, GENERAL, |space| {
             space.limits.skills = Some(ItemSet::Except([LIBRARY.to_owned()].into()));
         });
-        let offer = future::zip(call(), deny()).await.1.unwrap();
+        let offer = asked().await.unwrap();
         assert_eq!((offer.space, offer.path.as_str()), (GENERAL, "General"));
 
         change(state, GENERAL, |space| {
@@ -1020,6 +1027,15 @@ pub(crate) mod tests {
             mcp_servers: ["lab".to_owned()].into(),
         };
         assert_eq!(used_tool(tool, source, &installed), names);
+    }
+
+    #[test_case("shell", true; "a_tool")]
+    #[test_case("batch", false; "not_a_carrier")]
+    #[test_case(STRUCTURED_OUTPUT_TOOL, false; "not_what_no_limit_applies_to")]
+    fn a_prompt_offers_only_tools_that_a_limit_can_block(tool: &str, offered: bool) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let context = fixture.context(fixture.home);
+        assert_eq!(space_block(&context, tool).is_some(), offered);
     }
 
     #[test]

@@ -2083,8 +2083,10 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::spaces::limits::{ItemSet, Limits};
     use caudra_storage::spaces::{GENERAL, Space};
+    use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
@@ -2127,11 +2129,13 @@ mod tests {
     };
     use std::borrow::Cow;
 
-    use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
+    use crate::code::names::{HOST_MODULE, IMAGE_MODULE, RENDER_MODULE};
+    use crate::code::render::RenderHost;
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::session::persist::tool_calls;
     use crate::spaces::activity::tests::offered;
     use crate::spaces::tests::offered_block;
+    use crate::tools::native;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::image_generate::ImageGenerate;
     use crate::tools::registry::{
@@ -3286,12 +3290,14 @@ mod tests {
         let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
         let server = server.within(&ctx.space);
         let host = ToolModule::host(&ctx);
+        let render = ToolModule::render(&ctx);
         Gateway::new(
             ctx,
             vec![
                 Arc::new(McpModule::new(server)),
                 Arc::new(FakeModule::default()),
                 Arc::new(host),
+                Arc::new(render),
             ],
         )
     }
@@ -3332,10 +3338,19 @@ mod tests {
         assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
     }
 
-    #[test_case(NAMESPACE, LOOKUP, SERVER_CALL ; "a_servers_tool")]
-    #[test_case(FAKE_MODULE, FAKE_METHOD, PLANNED_CALL ; "a_planned_call")]
-    #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOSTED_CALL ; "a_hosted_tool")]
-    fn a_prompt_names_what_a_limit_would_block(namespace: &str, name: &str, known_as: &str) {
+    /// Runs only once the agent read `help("render")`.
+    fn render_page() -> ScriptCall {
+        ScriptCall {
+            args: vec![json!("<p>Release</p>")],
+            ..plain_call(RENDER_MODULE, "html")
+        }
+    }
+
+    #[test_case(plain_call(NAMESPACE, LOOKUP), SERVER_CALL ; "of_a_servers_tool")]
+    #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), PLANNED_CALL ; "of_a_planned_call")]
+    #[test_case(plain_call(HOST_MODULE, ENVIRONMENT_METHOD), HOSTED_CALL ; "of_a_hosted_tool")]
+    #[test_case(render_page(), "render:html" ; "of_a_hosted_tool_that_names_only_its_scopes")]
+    fn a_prompt_names_what_a_limit_would_block(call: ScriptCall, known_as: &str) {
         let (_state_dir, state, space) = general();
         let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
         permissions.enter(&space);
@@ -3352,9 +3367,15 @@ mod tests {
         ctx.permissions = Arc::clone(&permissions);
         ctx.answers = Some(Arc::default());
         ctx.space = space;
+        native::register(&ctx.registry).unwrap();
+        let session = SessionId::generate();
+        let _shows_pages = RenderHost::new(session, || true);
+        ctx.session_id = Some(SessionRef::from(session));
+        ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state.clone())));
         let gateway = to_every_kind_of_call(ctx);
+        help(&gateway, Some(RENDER_MODULE)).unwrap();
         let call = async || {
-            let reply = invoke(&gateway, plain_call(namespace, name)).await;
+            let reply = invoke(&gateway, call.clone()).await;
             reply.unwrap_err().message
         };
 

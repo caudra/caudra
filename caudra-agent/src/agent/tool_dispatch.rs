@@ -2239,6 +2239,7 @@ async fn enforce_permission(
                 identity,
                 include_builtin_allows,
                 hosted_action.as_deref(),
+                ctx.space_block(name),
             )
             .await
             .map_err(|error| permission_refusal(ctx, &error))?;
@@ -2695,6 +2696,7 @@ pub(crate) mod tests {
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::peers::{COMMISSION_NAME, CommissionTool};
     use crate::tools::native::skill::SKILL_FILE;
+    use crate::tools::native::view_image::ViewImage;
     use crate::tools::registry::{PermissionIntent, ToolSource};
     use crate::tools::test_support::{
         GUARDED_TOOL_NAME, GuardedMock, guarded_permissions, stub_ctx_asking, stub_ctx_in,
@@ -7755,6 +7757,8 @@ pub(crate) mod tests {
     const PUSH: &str = "git push origin";
     const PUSHES: &str = "git push *";
     const PAGE: &str = "https://example.com/guide";
+    /// A file outside the project, which no builtin rule lets an agent read.
+    const DIAGRAM: &str = "/srv/diagram.png";
     const DEPLOY: &str = "deploy";
     const REVIEWER: &str = "reviewer";
 
@@ -7829,8 +7833,9 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_prompt_names_what_a_limit_would_block() {
+    #[test_case(Arc::new(Asking { tool: SHELL_TOOL, kind: PermissionResourceKind::Command, resource: PUSH }), json!({}); "of_a_call_that_names_its_resources")]
+    #[test_case(Arc::new(ViewImage), json!({"path": DIAGRAM}); "of_a_call_that_names_only_its_scopes")]
+    fn a_prompt_names_what_a_limit_would_block(tool: Arc<dyn Tool>, input: Value) {
         let dir = TempDir::new().unwrap();
         let state = StateDir::from_path(dir.path().join("state"));
         let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
@@ -7843,21 +7848,17 @@ pub(crate) mod tests {
             &EventSender::new(event_tx, 0),
         );
         ctx.space = space;
-        let command = Asking {
-            tool: SHELL_TOOL,
-            kind: PermissionResourceKind::Command,
-            resource: PUSH,
-        };
+        let name = tool.name().to_owned();
         ctx.registry
-            .register(Arc::new(command), trusted_native_source())
+            .register(tool, trusted_native_source())
             .unwrap();
-        let push = async || {
+        let call = async || {
             let done = run(
                 &ctx.registry,
                 None,
                 "asked".into(),
-                SHELL_TOOL,
-                &json!({}),
+                &name,
+                &input,
                 &ctx,
                 Emit::Silent,
             )
@@ -7865,9 +7866,9 @@ pub(crate) mod tests {
             done.output.as_text()
         };
 
-        let offered = smol::block_on(offered_block(&state, &permissions, &events, push));
+        let offered = smol::block_on(offered_block(&state, &permissions, &events, call));
 
-        assert_eq!(offered, SHELL_TOOL);
+        assert_eq!(offered, name);
     }
 
     /// Each text is what the model read before a refusal came with it.
