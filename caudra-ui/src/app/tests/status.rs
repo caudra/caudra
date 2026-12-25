@@ -425,6 +425,8 @@ fn a_space_change_reaches_the_chip(change: fn(&Spaces<'_>, SessionId, SpaceId), 
 
     change(&spaces, session, space);
 
+    // The change may have taken longer than the interval.
+    app.last_space_read = app.last_space_read.map(|_| Instant::now());
     assert_eq!(app.poll_space(), Dirty::NO, "{SPACE_READ_EARLY}");
     app.last_space_read = None;
     assert_eq!(app.poll_space(), Dirty::YES);
