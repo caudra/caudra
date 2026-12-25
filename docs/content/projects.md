@@ -66,7 +66,7 @@ When a folder's project belongs to a space other than `General` and the binding 
 
 - `Cancel` in the web UI starts no session and leaves the folder as it is. Your prompt stays in the message box.
 - A session that you start in a space that may use the project opens without the question. Pick the space with `--space`, or [in the web UI](/docs/spaces/#in-the-web-ui).
-- Where Caudra cannot ask, such as in a headless run, a new terminal tab or the Android app, you get an error that names the project and its space.
+- Where Caudra cannot ask, such as in a headless run, a new terminal tab, an incognito chat in the web UI or the Android app, you get an error that names the project and its space.
 - `caudra project merge` refuses two projects of different spaces. Move one of them first.
 
 ## The project marker
