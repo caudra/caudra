@@ -75,7 +75,7 @@ internal data class ToolCall(
     val body: ToolBody? = null,
     val scriptPreview: Boolean = false,
     val liveLines: Int? = null,
-    val refusal: SpaceBlock? = null,
+    val refusals: List<SpaceBlock> = emptyList(),
 ) : Entry
 
 internal fun blockText(block: JSONObject?): String = when (block?.text("type")) {
@@ -555,7 +555,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
                 structured.opt("deferred") == true -> null
                 else -> toolBody(structured)
             },
-            refusal = if (structured != null) outputRefusal(structured) else existing?.refusal,
+            refusals = if (structured != null) outputRefusals(structured) else existing?.refusals.orEmpty(),
         )
         if (position == null) put(call) else replace(position, call)
         val chars = ((call.body as? ToolBody.Media)?.image as? ToolImage.Inline)?.data?.length

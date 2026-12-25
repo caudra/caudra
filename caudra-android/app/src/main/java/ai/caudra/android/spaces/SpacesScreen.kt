@@ -53,8 +53,6 @@ private const val PAUSE_DETAIL = "This stops the work in it and in the spaces in
     "A linked machine that is offline pauses the space when it connects."
 private const val RESUME = "Resume"
 private const val RAISE_BUDGET = "Raise budget"
-private const val NOT_DOLLARS = "Write the dollars as a number, such as 20 or 7.50."
-private const val NOT_TOKENS = "Write the tokens as a whole number, such as 5,000,000."
 private val indent = 16.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -145,10 +143,10 @@ private fun RaiseDialog(spaces: SpacesModel, tree: SpaceTree, space: Space, clos
     ) {
         Text("Spent so far: ${spendText(space)}.")
         if (dollars != null) ProblemField(
-            "New budget in USD $each", dollars, { typedDollars = it }, NOT_DOLLARS.takeIf { raised.usd == null }, enabled = true, keyboard = KeyboardType.Decimal,
+            "New budget in USD $each", dollars, { typedDollars = it }, dollarsProblem(space, raised.usd), enabled = true, keyboard = KeyboardType.Decimal,
         )
         if (tokens != null) ProblemField(
-            "New budget in tokens $each", tokens, { typedTokens = it }, NOT_TOKENS.takeIf { raised.tokens == null }, enabled = true, keyboard = KeyboardType.Number,
+            "New budget in tokens $each", tokens, { typedTokens = it }, tokensProblem(space, raised.tokens), enabled = true, keyboard = KeyboardType.Number,
         )
     }
 }
