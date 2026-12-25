@@ -145,7 +145,7 @@ function BlockedWebsites({ hosts }: { hosts: string[] }) {
     <section aria-labelledby={id} className="flex flex-col gap-2" data-testid="firewall-blocked-websites">
       <div className="flex flex-col">
         <h3 id={id} className="text-sm font-medium">{BLOCKED_WEBSITES}</h3>
-        <p className="text-xs text-muted-foreground">{BLOCKED_WEBSITES_DETAIL}</p>
+        <p className="text-xs text-muted-foreground"><ServerText message={BLOCKED_WEBSITES_DETAIL} /></p>
       </div>
       <ul aria-labelledby={id} className="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border px-2.5 py-2 font-mono text-xs break-all">
         {hosts.map((host) => <li key={host}>{deniedText(host)}</li>)}
