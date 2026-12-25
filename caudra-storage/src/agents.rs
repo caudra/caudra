@@ -1221,6 +1221,18 @@ mod tests {
             .id
     }
 
+    /// Records that `session` held the alias of `agent`.
+    fn hold(registry: &AgentRegistry, agent: &AgentId, session: SessionId) {
+        registry
+            .database
+            .connection()
+            .execute(
+                "UPDATE agents SET holder_session = ?2 WHERE agent_id = ?1",
+                params![agent.to_string(), session.to_string()],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn move_preserves_pins_and_rolls_back_clashes() {
         let (_temp, _, mut registry) = fixture();
@@ -1238,14 +1250,7 @@ mod tests {
         let pin = new_agent();
         registry.register(&pin).unwrap();
         registry.bind_alias(OTHER_ALIAS, &pin.id, NOW).unwrap();
-        registry
-            .database
-            .connection()
-            .execute(
-                "UPDATE agents SET holder_session = ?2 WHERE agent_id = ?1",
-                params![pin.id.to_string(), session.id.to_string()],
-            )
-            .unwrap();
+        hold(&registry, &pin.id, session.id);
         registry
             .database
             .spaces()
@@ -1469,6 +1474,32 @@ mod tests {
         assert_eq!([first, second], full);
         assert_eq!(placed(&registry, &kept), (GENERAL, ALIAS.to_owned()));
         assert_eq!(placed(&registry, &moved), (private, scoped(private, ALIAS)));
+    }
+
+    /// A machine may refuse to open the conversation that the hub bound.
+    #[test_case(|_, _, _| {}, true ; "that_no_machine_opened")]
+    #[test_case(|registry, agent, session| hold(registry, agent, session), false ; "that_a_machine_opened")]
+    #[test_case(|registry, _, session| {
+        let mut stored = Session::<Value, Value, Value>::new("test/model", CWD);
+        stored.id = session;
+        registry.database.save(&stored, None).unwrap();
+    }, false ; "that_is_stored_here")]
+    fn a_conversation_keeps_its_agent_in_its_space(
+        open: fn(&mut AgentRegistry, &AgentId, SessionId),
+        moves: bool,
+    ) {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let (agent, session) = with_conversation(&mut registry, GENERAL, NODE, ALIAS);
+        open(&mut registry, &agent, session);
+
+        let moved = registry.spaces().move_agent(agent, private, USER);
+
+        assert!(
+            matches!(moved, Err(SpaceError::Bound)) != moves,
+            "{moved:?}"
+        );
+        assert_eq!(registry.home(&agent).unwrap() == private, moves);
     }
 
     #[test]

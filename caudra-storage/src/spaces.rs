@@ -2343,10 +2343,23 @@ fn rehome(rows: &mut BTreeMap<SpaceId, Access>, space: SpaceId) {
     }
 }
 
+/// Whether `agent` ever held the conversation it is bound to, or this machine
+/// stores it. A hub binds one before it asks a machine, which may refuse it.
 fn has_conversation(connection: &Connection, agent: &str) -> Result<bool, SessionError> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM agent_conversations WHERE agent_id = ?1")?
-        .exists([agent])?)
+    let mut bound = connection.prepare_cached(
+        "SELECT agent_id, session_id, generation, bound_ms, holder_session IS session_id
+         FROM agent_conversations JOIN agents USING(agent_id) WHERE agent_id = ?1",
+    )?;
+    let mut rows = bound.query([agent])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let held: bool = row.get(4)?;
+    let session = conversation_row(row)?.session;
+    Ok(held
+        || connection
+            .prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")?
+            .exists([session.as_bytes().as_slice()])?)
 }
 
 /// Rewrites whom `item` belongs to and is shared with, recording the change
