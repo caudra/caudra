@@ -152,7 +152,7 @@ export interface SessionsApi {
   /** A page of the sessions a project's or a worktree's row groups, newest
    * first, from where `cursor` says the last one ended. */
   grouped: (path: string, cursor?: string, archived?: boolean) => Promise<SessionPage>
-  /** The sessions that hold `words`, in one project where it is named, and in a space and those in it where that is. */
+  /** The sessions that hold `words`. `project` keeps those of one project, `space` those of a space and of the spaces in it. */
   search: (words: string, project: string | null, archived?: boolean, space?: SpaceId | null) => Promise<SessionSearch>
   patch: (id: string, patch: SessionPatch) => Promise<SessionPlacement>
   /** Asks the terminal holding a session to let go of it as `when` says,
