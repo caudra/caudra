@@ -3,8 +3,9 @@ import { z } from "zod"
 import type { InstallProgress, Tab } from "@/browser/schema"
 import type { TodoStatus } from "@/chat/todos/model"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
-import { instanceSchema } from "@/nodes/api"
+import { instanceSchema, nodeSpacesSchema } from "@/nodes/api"
 import type { Project } from "@/projects/api"
+import type { SpaceId } from "@/spaces/api"
 import { DEVICE_TOKEN, type Fetch, type ServerInfo, type TokenStorage } from "@/store/shell"
 import type { TerminalInfo } from "@/terminal/api"
 
@@ -40,6 +41,8 @@ export const APPS_EVENT = "apps_changed"
 export const APPS_SNAPSHOT_EVENT = "apps"
 /** The hub's inbox may have changed: its version moved. Told only by a hub that routes mail. */
 export const INBOX_EVENT = "inbox"
+/** The spaces or what they hold changed. Told only while spaces are in use, and once more as the last one goes. */
+export const SPACES_EVENT = "spaces"
 const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
@@ -132,6 +135,8 @@ export interface SessionStatus {
   /** The store of the session's node saved it, so the node's lists hold it.
    * A session is told open before its holder first saves it. */
   saved?: boolean
+  /** The space it works in: General when absent, null while nobody decided it. */
+  space?: SpaceId | null
 }
 
 const nodePresenceSchema = z.object({
@@ -145,6 +150,7 @@ const nodePresenceSchema = z.object({
   management: z.enum(["managing", "operational", "opted_out"]).optional(),
   /** A process of the node last tried to link speaking another link wire version. */
   incompatible: z.boolean().optional(),
+  spaces: nodeSpacesSchema.optional(),
 })
 /** Whether a node is linked, whether it was revoked, each instance's policy, and whether it lets the server manage it. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
@@ -188,6 +194,7 @@ export type StreamEvent =
   | { kind: typeof APPS_EVENT; change: AppChange }
   | { kind: typeof APPS_SNAPSHOT_EVENT; apps: AppChange[] }
   | { kind: typeof INBOX_EVENT; version: number }
+  | { kind: typeof SPACES_EVENT; revision: number }
   | { kind: typeof RENEW_EVENT }
 
 /** The presences among `values` that have a node event's shape, as one
@@ -259,6 +266,8 @@ export function parseEvents(text: string): { events: StreamEvent[]; rest: string
       if (apps.success) events.push({ kind: APPS_SNAPSHOT_EVENT, apps: apps.data })
     } else if (name === INBOX_EVENT) {
       events.push({ kind: INBOX_EVENT, version: (value as { version: number }).version })
+    } else if (name === SPACES_EVENT) {
+      events.push({ kind: SPACES_EVENT, revision: (value as { revision: number }).revision })
     } else if (name === RENEW_EVENT) {
       events.push({ kind: RENEW_EVENT })
     }
