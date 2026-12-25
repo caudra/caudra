@@ -5,7 +5,7 @@ import { Notice } from "#web/components/surfaces/notice"
 import { Choice, Group, ItemChecks, SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
-import { ALL_SPACES, ITEM_KINDS, type Access, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
+import { ALL_SPACES, ITEM_KINDS, type Access, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
 import { isMovable, isReadable, itemKey, proposedAccess } from "@/spaces/model"
 import {
   ACCESS,
@@ -20,6 +20,7 @@ import {
   movedItems,
   moveItemTitle,
   NOTHING_TO_ADD,
+  notReadOnly,
   SHARE,
   sharedItems,
   shareItemTitle,
@@ -100,9 +101,10 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
   const [checked, setChecked] = useState<string[]>([])
   const [asked, setAsked] = useState<Access | null>(null)
   const offered = items.filter(({ kind, shared }) => (way === "move" ? isMovable(kind) : !shared.some((share) => share.space === space.id)))
-  const chosen = offered.filter((item) => checked.includes(itemKey(item)))
-  const readable = chosen.every(({ kind }) => isReadable(kind))
-  const access = readable ? (asked ?? proposedAccess(chosen)) : "use"
+  const ticked = offered.filter((item) => checked.includes(itemKey(item)))
+  const access = asked ?? (ticked.every(({ kind }) => isReadable(kind)) ? proposedAccess(ticked) : "use")
+  const isOff = (kind: ItemKind) => way === "share" && access === "read" && !isReadable(kind)
+  const chosen = ticked.filter(({ kind }) => !isOff(kind))
   const review = useReviewedEdit(
     chosen.length === 0 ? null : { kind: "hold", id: space.id, items: chosen.map(refOf), access: way === "move" ? "home" : access },
     ({ change }) => {
@@ -115,7 +117,7 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
     <ReviewedDialog title={addTitle(space.name)} action={ADD} icon={PlusIcon} review={review} fill close={close} testId="space-add">
       <div className="flex flex-wrap gap-2">
         <Choice label={MOVE_OR_SHARE} value={way} choices={ADD_WAYS} onChange={setWay} testId="space-add-way" />
-        {way === "share" && <Choice label={ACCESS} value={access} choices={ACCESS_NAMES} off={readable ? undefined : "read"} onChange={setAsked} testId="space-item-access" />}
+        {way === "share" && <Choice label={ACCESS} value={access} choices={ACCESS_NAMES} off={chosen.every(({ kind }) => isReadable(kind)) ? undefined : "read"} onChange={setAsked} testId="space-item-access" />}
       </div>
       {offered.length === 0 && <p className="text-muted-foreground">{NOTHING_TO_ADD[way]}</p>}
       {ITEM_KINDS.map((kind) => {
@@ -123,7 +125,8 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
         return some.length > 0 && (
           <Group key={kind} title={KIND_NAMES[kind]}>
             {kind === "project" && <p className="text-xs text-muted-foreground">{way === "move" ? THEIR_SESSIONS_COME : SHARES_BROWSER}</p>}
-            <ItemChecks view={view} items={some} checked={checked} onChange={setChecked} />
+            {isOff(kind) && <p className="text-xs text-muted-foreground">{notReadOnly(kind)}</p>}
+            <ItemChecks view={view} items={some} checked={checked} disabled={isOff(kind)} onChange={setChecked} />
           </Group>
         )
       })}

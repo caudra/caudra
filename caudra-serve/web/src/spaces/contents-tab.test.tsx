@@ -11,6 +11,7 @@ import {
   ITS_SESSIONS_COME,
   MOVE_ITEM,
   movedItems,
+  notReadOnly,
   SHARE_ITEM,
   sharedItems,
   sharedWith,
@@ -114,7 +115,7 @@ test("a space stops using what another shares with it", async () => {
   expect(said()).toEqual([[stoppedSharing("Team notes", "Release"), true]])
 })
 
-test("several items are added in one change, and only what can be read alone offers it", async () => {
+test("several items are added in one change, and one that is read only leaves out what cannot be", async () => {
   const said = toastsSaid()
   const hub = holding(ITEMS)
   await openContents(hub)
@@ -125,15 +126,22 @@ test("several items are added in one change, and only what can be read alone off
 
   const readOnly = testId("space-item-access-read") as HTMLButtonElement
   await click(itemBox(WEBSITE))
-  await click(readOnly)
-  await pause()
-  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "project", item: "prj_2" }], access: "read" })
   await click(itemBox(BUILDER))
   await pause()
   expect(readOnly.disabled).toBe(true)
+  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "computer", item: "cmp_1" }, { kind: "project", item: "prj_2" }], access: "use" })
+
+  await click(itemBox(BUILDER))
+  await click(readOnly)
+  expect((itemBox(BUILDER) as HTMLButtonElement).disabled).toBe(true)
+  expect(testId("space-add")?.textContent).toContain(notReadOnly("computer"))
+  await click(testId("space-add-way-move"))
+  await click(itemBox(BUILDER))
+  await click(testId("space-add-way-share"))
+  await pause()
   await click(saveButton())
-  expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/items`, preview: false, body: { items: [{ kind: "computer", item: "cmp_1" }, { kind: "project", item: "prj_2" }], access: "use" } })
-  expect(said()).toEqual([[sharedItems(["builder", "website"], "Release"), true]])
+  expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/items`, preview: false, body: { items: [{ kind: "project", item: "prj_2" }], access: "read" } })
+  expect(said()).toEqual([[sharedItems(["website"], "Release"), true]])
 })
 
 test("what can be added stands by name, and two projects of one name in one space with their folders", async () => {

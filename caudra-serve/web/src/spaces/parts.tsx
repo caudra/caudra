@@ -1,4 +1,5 @@
 import { useId, type ComponentProps, type ReactNode } from "react"
+import { cn } from "cn"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
@@ -78,8 +79,8 @@ export function Choice<T extends string>({ label, value, choices, off, onChange,
 }
 
 /** Items to check, each beside the space it is in now. Two of one name there also show their detail, such as the folder
- * of a project. `checked` holds their keys. */
-export function ItemChecks({ view, items, checked, onChange }: { view: SpacesView; items: SpaceItem[]; checked: string[]; onChange: (checked: string[]) => void }) {
+ * of a project. `checked` holds their keys, which count for nothing while `disabled`. */
+export function ItemChecks({ view, items, checked, disabled = false, onChange }: { view: SpacesView; items: SpaceItem[]; checked: string[]; disabled?: boolean; onChange: (checked: string[]) => void }) {
   const isTwin = ({ name, home }: SpaceItem) => items.filter((item) => item.name === name && item.home === home).length > 1
   return (
     <ul className="flex flex-col">
@@ -87,8 +88,8 @@ export function ItemChecks({ view, items, checked, onChange }: { view: SpacesVie
         const key = itemKey(item)
         return (
           <li key={key}>
-            <label className="flex min-h-8 cursor-pointer items-center gap-2 py-1 pointer-coarse:min-h-11">
-              <Checkbox checked={checked.includes(key)} onCheckedChange={(on) => onChange(on === true ? [...checked, key] : checked.filter((known) => known !== key))} data-testid="space-item-check" data-item={key} />
+            <label className={cn("flex min-h-8 cursor-pointer items-center gap-2 py-1 pointer-coarse:min-h-11", disabled && "cursor-not-allowed opacity-60")}>
+              <Checkbox checked={checked.includes(key) && !disabled} disabled={disabled} onCheckedChange={(on) => onChange(on === true ? [...checked, key] : checked.filter((known) => known !== key))} data-testid="space-item-check" data-item={key} />
               <span className="min-w-0 flex-1 wrap-anywhere">
                 {item.name}
                 {isTwin(item) && <span className="block text-xs text-muted-foreground">{item.detail}</span>}

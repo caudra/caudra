@@ -154,6 +154,7 @@ export const SHARE = "Share"
 export const SHARE_ITEM = "Share with another space…"
 export const ACCESS = "Access"
 export const ACCESS_NAMES: Record<Access, string> = { use: "Can use", read: "Read only" }
+export const notReadOnly = (kind: ItemKind) => `${KIND_NAMES[kind]} cannot be shared read only.`
 export const SHARES_BROWSER = "Sharing a project also shares its browser, with everything you are signed in to there."
 export const shareItemTitle = (item: string) => `${SHARE} ${item} with`
 export const sharedItems = (items: string[], space: string) => `Shared ${listText(items)} with ${space}.`
