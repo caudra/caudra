@@ -83,16 +83,11 @@ const NETWORK_EVENTS: &str = "Network.";
 const NETWORK_SENT: &str = "Network.requestWillBeSent";
 const REQUEST_PAUSED: &str = "Fetch.requestPaused";
 /// Sends a page's requests past its service worker, which would send them where none pauses.
+/// Chromium ignores it in a session without [`NETWORK_ENABLE`].
 const BYPASS_SERVICE_WORKER: &str = "Network.setBypassServiceWorker";
 /// The mark a tab's watcher reads once it read every event Chromium sent before a hand-back.
 const HANDED_BACK: &str = "Caudra.handedBack";
-const TAB_DOMAINS: &[&str] = &[
-    "Page.enable",
-    "Runtime.enable",
-    NETWORK_ENABLE,
-    "Log.enable",
-    "DOM.enable",
-];
+const TAB_DOMAINS: &[&str] = &["Page.enable", "Runtime.enable", "Log.enable", "DOM.enable"];
 /// Reads the icon the page declares, inside the page, so the UI shows it as a `data:` URL and
 /// never loads anything from the page's origin. Chromium requests `/favicon.ico` itself, so a
 /// guess at it here would only add a second request to the page's console and network lists.
@@ -2274,6 +2269,8 @@ impl Browser {
             }
         });
         self.sync_sockets(&id);
+        self.cdp
+            .notify(NETWORK_ENABLE, network::enable_params(), Some(&session));
         if locked(&self.registry).popups.contains_key(&id) {
             self.sync_interception(&id).await;
             self.cdp
@@ -2284,11 +2281,7 @@ impl Browser {
         self.identify(&session).await?;
         let session = Some(session.as_str());
         for method in TAB_DOMAINS {
-            let params = match *method {
-                NETWORK_ENABLE => network::enable_params(),
-                _ => json!({}),
-            };
-            self.cdp.call(method, params, session).await?;
+            self.cdp.call(method, json!({}), session).await?;
         }
         for (method, params) in [
             (
@@ -2625,18 +2618,16 @@ impl Browser {
     async fn prepare_child(&self, id: &str, child: &str, kind: ChildKind) {
         self.sync_sockets(id);
         let session = Some(child);
-        let prepared = async {
-            self.cdp
-                .call(NETWORK_ENABLE, network::enable_params(), session)
-                .await?;
-            if kind == ChildKind::Frame {
-                self.sync_interception(id).await;
-            }
-            self.cdp
-                .call(AUTO_ATTACH, child::auto_attach(true), session)
-                .await
-        };
-        if let Err(error) = prepared.await {
+        self.cdp
+            .notify(NETWORK_ENABLE, network::enable_params(), session);
+        if kind == ChildKind::Frame {
+            self.sync_interception(id).await;
+        }
+        if let Err(error) = self
+            .cdp
+            .call(AUTO_ATTACH, child::auto_attach(true), session)
+            .await
+        {
             tracing::debug!(%error, tab = id, ?kind, "a tab's worker or frame runs without all it should record");
         }
         self.cdp.notify(RESUME, json!({}), session);
@@ -3865,13 +3856,14 @@ mod tests {
     use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast, mpsc, watch};
 
     use super::{
-        APPROVAL_ASKED, Approval, Browser, ContextUse, Files, MAX_ENDED_HOLDS, Owner, Registry,
-        Reopen, Tab, TabContext, normalize_url, upload_name,
+        APPROVAL_ASKED, Approval, Browser, ContextUse, Enforced, Files, MAX_ENDED_HOLDS, Owner,
+        Registry, Reopen, Tab, TabChild, TabContext, normalize_url, upload_name,
     };
     use crate::BrowserError;
     use crate::approval::Gate;
     use crate::capture::{Captures, DEFAULT_QUOTA};
     use crate::cdp::Cdp;
+    use crate::child::{ChildKind, RESUME};
     use crate::discover::Flavor;
     use crate::hold::{Held, PageMark, Resolution, USED_MEANWHILE};
     use crate::names::TabNames;
@@ -3888,6 +3880,7 @@ mod tests {
     const REASON: &str = "solve the check";
     const PAGE: &str = "https://example.com/";
     const PAUSE_REQUESTS: &str = "Fetch.enable";
+    const FRAME: &str = "frame-session";
     const INCOGNITO_CONTEXT: &str = "c1";
     const DEFAULT_CONTEXT: &str = "c0";
     const OTHER_CONTEXT: &str = "c2";
@@ -3909,40 +3902,20 @@ mod tests {
         )
     }
 
-    /// How often a sync of what tab [`TAB`] intercepts asks Chromium to pause its requests, each
-    /// time answered with `answer`.
-    async fn asked_to_pause(
-        browser: &Browser,
-        sent: &mut mpsc::UnboundedReceiver<String>,
-        answer: Value,
-    ) -> usize {
-        let mut asked = 0;
-        let mut syncing = pin!(browser.sync_interception(TAB));
-        loop {
-            tokio::select! {
-                () = &mut syncing => return asked,
-                message = sent.recv() => {
-                    let message: Value = serde_json::from_str(&message.unwrap()).unwrap();
-                    if message["method"] == PAUSE_REQUESTS {
-                        asked += 1;
-                        let mut answer = answer.clone();
-                        answer["id"] = message["id"].clone();
-                        browser.cdp.receive(&answer);
-                    }
-                }
-            }
-        }
+    /// [`TAB`], held to a policy.
+    fn policed() -> Tab {
+        let mut policed = tab(TAB, PROJECT, TabContext::Default);
+        policed.policy = Some(Arc::new(|_: &Paused<'_>| Verdict::Allow));
+        policed
     }
 
-    #[tokio::test]
-    async fn a_tab_whose_requests_chromium_did_not_pause_is_asked_for_again() {
-        let (cdp, mut sent) = Cdp::fake();
-        let mut held = tab(TAB, PROJECT, TabContext::Default);
-        held.policy = Some(Arc::new(|_: &Paused<'_>| Verdict::Allow));
+    /// A browser that has `tabs` and speaks to no Chromium, and what it sends.
+    fn browser(tabs: Vec<Tab>) -> (Arc<Browser>, mpsc::UnboundedReceiver<String>) {
+        let (cdp, sent) = Cdp::fake();
         let browser = Browser {
             cdp,
             registry: Mutex::new(Registry {
-                tabs: vec![held],
+                tabs,
                 ..Registry::default()
             }),
             events: broadcast::Sender::new(1),
@@ -3965,6 +3938,40 @@ mod tests {
             user_agent: Value::Null,
             captures: Arc::new(Captures::new(PathBuf::new(), DEFAULT_QUOTA)),
         };
+        (Arc::new(browser), sent)
+    }
+
+    async fn next(sent: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        serde_json::from_str(&sent.recv().await.unwrap()).unwrap()
+    }
+
+    /// How often a sync of what tab [`TAB`] intercepts asks Chromium to pause its requests, each
+    /// time answered with `answer`.
+    async fn asked_to_pause(
+        browser: &Browser,
+        sent: &mut mpsc::UnboundedReceiver<String>,
+        answer: Value,
+    ) -> usize {
+        let mut asked = 0;
+        let mut syncing = pin!(browser.sync_interception(TAB));
+        loop {
+            tokio::select! {
+                () = &mut syncing => return asked,
+                message = next(sent) => {
+                    if message["method"] == PAUSE_REQUESTS {
+                        asked += 1;
+                        let mut answer = answer.clone();
+                        answer["id"] = message["id"].clone();
+                        browser.cdp.receive(&answer);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_whose_requests_chromium_did_not_pause_is_asked_for_again() {
+        let (browser, mut sent) = browser(vec![policed()]);
         let refused = json!({ "error": { "message": REASON } });
         let paused = json!({ "result": {} });
 
@@ -4075,6 +4082,44 @@ mod tests {
             registry.tab(&target("created")).map(|tab| tab.id.as_str()),
             Some(TAB)
         );
+    }
+
+    /// A busy renderer leaves what the session asks of it unanswered.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_whose_renderer_is_busy_is_held_to_the_policy_before_it_runs() {
+        let mut held = policed();
+        let frame = TabChild {
+            kind: ChildKind::Frame,
+            parent: String::new(),
+            enforced: Enforced::default(),
+        };
+        held.children.insert(FRAME.to_owned(), frame);
+        let (browser, mut sent) = browser(vec![held]);
+        let answering = async {
+            let mut asked = Vec::new();
+            loop {
+                let message = next(&mut sent).await;
+                if message["method"] == PAUSE_REQUESTS {
+                    browser
+                        .cdp
+                        .receive(&json!({ "id": message["id"], "result": {} }));
+                }
+                if message["sessionId"] != FRAME {
+                    continue;
+                }
+                if message["method"] == RESUME {
+                    return asked;
+                }
+                asked.push(message["method"].clone());
+            }
+        };
+
+        let (asked, ()) = tokio::join!(
+            answering,
+            browser.prepare_child(TAB, FRAME, ChildKind::Frame)
+        );
+
+        assert!(asked.contains(&json!(PAUSE_REQUESTS)), "{asked:?}");
     }
 
     #[test]

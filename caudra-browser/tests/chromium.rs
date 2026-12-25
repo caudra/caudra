@@ -5135,8 +5135,10 @@ async fn a_page_the_policy_blocks_is_refused_until_the_agent_leaves_it() {
 }
 
 /// A page's service worker sends its requests where interception never sees them.
+#[test_case(FETCH_SECOND_UNCACHED ; "in_the_page")]
+#[test_case(OPEN_SECOND ; "in_a_popup")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_policy_holds_a_page_its_service_worker_controls() {
+async fn a_policy_holds_a_page_its_service_worker_controls(asking: &str) {
     let Some(lab) = lab() else { return };
     let site = Recorder::new(vec![
         (LAB, html(LAB_PAGE)),
@@ -5149,10 +5151,7 @@ async fn a_policy_holds_a_page_its_service_worker_controls() {
 
     lab.block(SECOND);
 
-    assert_eq!(
-        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
-        FETCH_REFUSED
-    );
+    assert_eq!(evaluate(&lab, &tab, asking).await, FETCH_REFUSED);
     assert_eq!(site.heads_for(SECOND).len(), 1);
 }
 
