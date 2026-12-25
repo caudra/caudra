@@ -368,7 +368,7 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
                 : <SavedFor space={savedIn(row)} />}
               {row.session && <StatusPill size="sm" tone={row.session.expired ? "error" : "muted"} label={row.session.expired ? EXPIRED : timeLeft(row.session.expiresAtMs, now)} data-testid="env-secret-expiry" />}
               <HubUsePill hub={row.hub} />
-              {env.canWrite && <span className="ml-auto"><RowMenu label={ACTIONS_FOR(row.name)} actions={actions(row)} testId="env-secret-menu" /></span>}
+              {env.canWrite && <span className="ml-auto"><RowMenu label={inSpace(ACTIONS_FOR(row.name), savedIn(row))} actions={actions(row)} testId="env-secret-menu" /></span>}
             </li>
           ))}
         </ul>

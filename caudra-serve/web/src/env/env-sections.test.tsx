@@ -17,6 +17,8 @@ const ENV: EnvReply = {
   revision: "7", set: [], pass: [], host: [], remembered: [{ name: TOKEN }], session_secrets: [], lent: [],
   space_secrets: [{ name: TOKEN, space: AWAY, path: "Away" }, { name: TOKEN, space: RELEASE, path: "Old/Release" }, { name: TOKEN, space: NEW_SPACE, path: "Old/Release" }],
 }
+/** Every space with a secret of that name, as the list says it. */
+const HOLDERS = ["General", "Away", "Caudra/Release", "Client/Release"]
 const ANSWERS: Record<string, unknown> = {
   [capabilitiesPath(SELF_NODE)]: { version: 1, operations: [ENV_READ_OPERATION, ENV_WRITE_OPERATION] },
   [envPath(SELF_NODE)]: ENV,
@@ -37,7 +39,8 @@ test("a secret that several spaces saved under one name has a row for each, whic
   const errors = spyOn(console, "error")
   const menu = (row: number) => testIds("env-secret-menu")[row]!
 
-  expect(testIds("env-secret-scope").map(({ textContent }) => textContent)).toEqual(["General", "Away", "Caudra/Release", "Client/Release"].map((space) => `All sessions in ${space}`))
+  expect(testIds("env-secret-scope").map(({ textContent }) => textContent)).toEqual(HOLDERS.map((space) => `All sessions in ${space}`))
+  expect(testIds("env-secret-menu").map((each) => each.getAttribute("aria-label"))).toEqual(HOLDERS.map((space) => `Actions for ${TOKEN} in ${space}`))
 
   await pickFromMenu(menu(3), REPLACE)
   expect(dialogTitle()).toBe("Replace secret in Client/Release")
