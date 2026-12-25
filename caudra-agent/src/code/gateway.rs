@@ -309,7 +309,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         .iter()
         .flat_map(|module| module.namespaces())
         .collect();
-    modules.push(apps::module(taken).await);
+    modules.push(apps::module(taken, ctx.space.clone()).await);
     Some(modules)
 }
 

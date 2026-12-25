@@ -2,9 +2,12 @@
 //! `sessions/<id>/secrets/`, one owner-only JSON file per variable name, and go
 //! with the session. Remembered ones live in `secrets/` under the persistent
 //! root, the raw value only, so `[agent.shell_env] set NAME = "{file:…}"` reads
-//! them as they are.
+//! them as they are. Those of a space other than General live in
+//! `secrets/<space>/`, and every function here takes their [`scoped`] key.
+//!
+//! [`scoped`]: crate::spaces::scoped
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 #[cfg(unix)]
@@ -19,9 +22,10 @@ use tracing::warn;
 #[cfg(unix)]
 use crate::auth::AUTH_FILE_MODE;
 use crate::auth::{now_millis, read_private_credential};
-use crate::id::SessionId;
+use crate::id::{SessionId, SpaceId};
 use crate::paths::ensure_private_dir;
 use crate::sessions::SESSIONS_DIR;
+use crate::spaces::{GENERAL, split_scoped};
 use crate::{StateDir, StorageError, durable_rename, sync_parent_dir};
 
 pub const SESSION_SECRETS_DIR: &str = "secrets";
@@ -57,9 +61,18 @@ pub fn remembered_secrets_dir(state_dir: &StateDir) -> PathBuf {
     state_dir.persistent_path().join(REMEMBERED_SECRETS_DIR)
 }
 
+fn space_secrets_dir(state_dir: &StateDir, space: SpaceId) -> PathBuf {
+    let directory = remembered_secrets_dir(state_dir);
+    if space == GENERAL {
+        return directory;
+    }
+    directory.join(space.to_string())
+}
+
 /// The one file a remembered secret lives in, for both the writer and the `{file:…}` reference.
-pub fn remembered_path(state_dir: &StateDir, name: &str) -> Result<PathBuf, StorageError> {
-    Ok(remembered_secrets_dir(state_dir).join(checked(name)?))
+pub fn remembered_path(state_dir: &StateDir, key: &str) -> Result<PathBuf, StorageError> {
+    let (space, name) = split_scoped(key);
+    Ok(space_secrets_dir(state_dir, space).join(checked(name)?))
 }
 
 /// The session's secrets as their files hold them, expired ones included, deleting nothing, so
@@ -230,37 +243,58 @@ pub fn delete_session_secret(
 
 pub fn save_remembered_secret(
     state_dir: &StateDir,
-    name: &str,
+    key: &str,
     value: &str,
 ) -> Result<(), StorageError> {
-    write_private(
-        &remembered_secrets_dir(state_dir),
-        checked(name)?,
-        value.as_bytes(),
-    )
+    let (space, name) = split_scoped(key);
+    let name = checked(name)?;
+    private_directory(&remembered_secrets_dir(state_dir))?;
+    write_private(&space_secrets_dir(state_dir, space), name, value.as_bytes())
 }
 
 pub fn load_remembered_secret(
     state_dir: &StateDir,
-    name: &str,
+    key: &str,
 ) -> Result<Option<String>, StorageError> {
     read_private_credential(
-        &remembered_path(state_dir, name)?,
+        &remembered_path(state_dir, key)?,
         MAX_SECRET_FILE_BYTES,
         StorageError::InvalidSecret,
     )
 }
 
-pub fn delete_remembered_secret(state_dir: &StateDir, name: &str) -> Result<bool, StorageError> {
-    remove_if_present(&remembered_path(state_dir, name)?)
+pub fn delete_remembered_secret(state_dir: &StateDir, key: &str) -> Result<bool, StorageError> {
+    remove_if_present(&remembered_path(state_dir, key)?)
 }
 
-/// Whether `name` has a remembered file, a regular one and not a link.
-pub fn is_remembered_secret(state_dir: &StateDir, name: &str) -> bool {
-    remembered_path(state_dir, name)
-        .ok()
-        .and_then(|path| fs::symlink_metadata(path).ok())
-        .is_some_and(|metadata| metadata.is_file())
+/// Whether `key` has a remembered file, a regular one and not a link.
+pub fn is_remembered_secret(state_dir: &StateDir, key: &str) -> bool {
+    remembered_path(state_dir, key).is_ok_and(|path| is_regular_file(&path))
+}
+
+/// The names remembered in `space`.
+pub fn list_remembered_secrets(
+    state_dir: &StateDir,
+    space: SpaceId,
+) -> Result<BTreeSet<String>, StorageError> {
+    Ok(secret_files(&space_secrets_dir(state_dir, space))?
+        .into_iter()
+        .filter(|(_, path)| is_regular_file(path))
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Deletes everything `space`, which is not General, remembers.
+pub fn delete_space_secrets(state_dir: &StateDir, space: SpaceId) -> Result<(), StorageError> {
+    let directory = remembered_secrets_dir(state_dir).join(space.to_string());
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 fn checked(name: &str) -> Result<&str, StorageError> {
@@ -343,6 +377,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::spaces::scoped;
 
     const NAME: &str = "CLOUDFLARE_API_TOKEN";
     const VALUE: &str = "secret-canary-4711";
@@ -391,16 +426,42 @@ mod tests {
     #[test]
     fn files_are_owner_only_in_an_owner_only_directory() {
         let (_temp, state, id) = state();
+        let space = SpaceId::generate();
         save_session_secret(&state, id, NAME, &stored(VALUE, now_millis())).unwrap();
-        save_remembered_secret(&state, NAME, VALUE).unwrap();
+        save_remembered_secret(&state, &scoped(space, NAME), VALUE).unwrap();
 
+        assert_eq!(mode(&remembered_secrets_dir(&state)), SECRETS_DIR_MODE);
         for directory in [
             session_secrets_dir(&state, id),
-            remembered_secrets_dir(&state),
+            space_secrets_dir(&state, space),
         ] {
             assert_eq!(mode(&directory), SECRETS_DIR_MODE);
             assert_eq!(mode(&directory.join(NAME)), FILE_MODE);
         }
+    }
+
+    #[test]
+    fn spaces_remember_one_name_apart() {
+        let (_temp, state, _id) = state();
+        let space = SpaceId::generate();
+        let own = scoped(space, NAME);
+        save_remembered_secret(&state, NAME, VALUE).unwrap();
+        save_remembered_secret(&state, &own, REPLACED).unwrap();
+        save_remembered_secret(&state, &scoped(space, OTHER_NAME), VALUE).unwrap();
+
+        assert_eq!(
+            list_remembered_secrets(&state, GENERAL).unwrap(),
+            BTreeSet::from([NAME.to_owned()])
+        );
+        assert_eq!(
+            list_remembered_secrets(&state, space).unwrap(),
+            BTreeSet::from([NAME.to_owned(), OTHER_NAME.to_owned()])
+        );
+        assert!(delete_remembered_secret(&state, NAME).unwrap());
+        assert_eq!(
+            load_remembered_secret(&state, &own).unwrap().as_deref(),
+            Some(REPLACED)
+        );
     }
 
     /// A partial write named as another process's would be.
@@ -504,6 +565,7 @@ mod tests {
     }
 
     #[test_case("../escape"; "traversal")]
+    #[test_case("spc_00000000000000000000000003/../escape"; "traversal_from_a_space")]
     #[test_case("A.partial"; "dot")]
     #[test_case(""; "empty")]
     fn a_name_that_is_not_a_variable_never_becomes_a_path(name: &str) {

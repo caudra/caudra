@@ -185,10 +185,7 @@ fn on_this_machine(
             .unwrap()
             .unwrap()
     });
-    shell_result(
-        execution,
-        &LocalShell::capture(&ctx.config.shell_env, None).redactor,
-    )
+    shell_result(execution, &LocalShell::capture(&ctx).redactor)
 }
 
 /// What `computer.exec` answers for `command` in a computer whose backend replays `canned`.

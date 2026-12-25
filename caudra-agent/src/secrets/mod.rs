@@ -16,13 +16,14 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, fs};
 
-use caudra_config::shell_env::{ShellEnvConfig, ShellEnvFileError};
+use caudra_config::shell_env::ShellEnvFileError;
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::SessionId;
 use caudra_storage::secrets::{
     StoredSecret, delete_session_secret, is_remembered_secret, load_remembered_secret,
     load_session_secrets, save_session_secret, session_secrets_dir, sweep_session_secrets,
 };
+use caudra_storage::spaces::{GENERAL, SpaceError, split_scoped};
 use caudra_storage::{StateDir, StorageError};
 use thiserror::Error;
 use tracing::warn;
@@ -33,6 +34,7 @@ use workcell_tool_contract::shell_env::{
 
 use crate::mcp::elicitation::MASKED_ANSWER;
 use redact::Redactor;
+use scope::SpaceShellEnv;
 
 /// How long a session secret lives after it was last saved.
 pub const SESSION_SECRET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -67,12 +69,16 @@ pub enum SecretError {
     /// before calling again with [`scope::ForeignEntry::Replace`].
     #[error("[agent.shell_env] already sets {0}")]
     ForeignEntry(String),
+    #[error("a secret named {0} is already saved there")]
+    Taken(String),
     #[error("{} cannot be named in a {{file:…}} reference", .0.display())]
     UnreferenceablePath(PathBuf),
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
     Config(#[from] ShellEnvFileError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
 }
 
 /// A secret's value. It has no `Display` and no `Serialize`, and `Debug` masks it, so it reaches
@@ -117,7 +123,7 @@ impl fmt::Debug for SecretValue {
 pub enum SecretScope {
     /// This session tree, until [`SESSION_SECRET_TTL`] runs out.
     Session,
-    /// Every session, through `[agent.shell_env] set NAME = "{file:…}"`.
+    /// Every session of the space, in General through `[agent.shell_env] set NAME = "{file:…}"`.
     Remembered,
 }
 
@@ -187,9 +193,9 @@ struct Vault {
     /// that time is old enough that a later write in another process must change it. `None`
     /// reads the directory again.
     settled: Mutex<Option<Modified>>,
-    /// Names this session moved to every session or replaced there. The running config holds
-    /// their values only from its next reload, which waits for the turn to end, so until then
-    /// they are read from their files.
+    /// General's names this session moved to every session or replaced there. The running config
+    /// holds their values only from its next reload, which waits for the turn to end, so until
+    /// then they are read from their files.
     remembered: Mutex<BTreeSet<String>>,
 }
 
@@ -361,15 +367,15 @@ impl SessionSecrets {
             .collect()
     }
 
-    /// Hides this session's secrets and the remembered ones `shell_env` resolved, each shown as
+    /// Hides this session's secrets and the remembered ones in `shell_env`, each shown as
     /// `${NAME}`.
-    pub fn redactor(&self, shell_env: &ShellEnvConfig) -> Redactor {
+    pub fn redactor(&self, shell_env: &SpaceShellEnv) -> Redactor {
         let mut redactor = Redactor::default();
         for (name, entry) in self.read().iter() {
             redactor.hide_variable(name, entry.value.expose());
         }
-        for (name, value) in &shell_env.set {
-            if is_remembered_secret(&self.0.state_dir, name) {
+        for (name, value) in &shell_env.config.set {
+            if shell_env.secrets.contains(name) {
                 redactor.hide_variable(name, value);
             }
         }
@@ -392,12 +398,17 @@ impl SessionSecrets {
                 && is_remembered_secret(&self.0.state_dir, name)
     }
 
-    pub(crate) fn note_remembered(&self, name: &str) {
-        self.0
-            .remembered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_owned());
+    /// Only General's secrets wait for the config: those of other spaces are always read from
+    /// their files.
+    pub(crate) fn note_remembered(&self, key: &str) {
+        let (space, name) = split_scoped(key);
+        if space == GENERAL {
+            self.0
+                .remembered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(name.to_owned());
+        }
     }
 
     /// The values of the secrets this session remembered, from their files. A name whose file
@@ -449,7 +460,8 @@ impl SessionSecrets {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::secrets::{save_remembered_secret, session_secrets_dir};
+    use caudra_config::shell_env::ShellEnvConfig;
+    use caudra_storage::secrets::session_secrets_dir;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -633,13 +645,15 @@ mod tests {
         let (_temp, state) = state();
         let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
-        save_remembered_secret(&state, REMEMBERED_NAME, REMEMBERED_VALUE).unwrap();
-        let shell_env = ShellEnvConfig {
-            set: BTreeMap::from([
-                (REMEMBERED_NAME.to_owned(), REMEMBERED_VALUE.to_owned()),
-                (CONFIGURED_NAME.to_owned(), CONFIGURED_VALUE.to_owned()),
-            ]),
-            ..ShellEnvConfig::default()
+        let shell_env = SpaceShellEnv {
+            config: ShellEnvConfig {
+                set: BTreeMap::from([
+                    (REMEMBERED_NAME.to_owned(), REMEMBERED_VALUE.to_owned()),
+                    (CONFIGURED_NAME.to_owned(), CONFIGURED_VALUE.to_owned()),
+                ]),
+                ..ShellEnvConfig::default()
+            },
+            secrets: BTreeSet::from([REMEMBERED_NAME.to_owned()]),
         };
         let text = format!("{VALUE} {REMEMBERED_VALUE} {CONFIGURED_VALUE}");
 

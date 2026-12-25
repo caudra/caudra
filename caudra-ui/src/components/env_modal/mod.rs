@@ -1083,6 +1083,11 @@ mod tests {
                 .collect(),
             credentials: HashSet::new(),
             secrets: secrets.to_vec(),
+            references: secrets
+                .iter()
+                .filter(|secret| secret.scope == SecretScope::Remembered)
+                .map(|secret| secret.name.clone())
+                .collect(),
             lent: Vec::new(),
             hub_uses: BTreeMap::new(),
         })

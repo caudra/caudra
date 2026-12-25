@@ -43,8 +43,7 @@ use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::apps::health::Dependencies;
-use caudra_agent::apps::host::AgentAppHost;
-use caudra_agent::apps::{connections, shared, web_secrets};
+use caudra_agent::apps::{home_host, shared};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::web_call_refusal;
 use caudra_agent::code::names::is_reserved;
@@ -606,7 +605,7 @@ async fn list(
         let now = now_ms();
         let dependencies = Dependencies::read(&frames.state_dir);
         let context = dependencies.context(now, apps.stalled_after());
-        let views = apps.installed().and_then(|installed| {
+        let views = apps.installed(|_| true).and_then(|installed| {
             let mut activities = apps.activities(now)?;
             installed
                 .into_iter()
@@ -1010,8 +1009,10 @@ fn called(
             }
         }
     }
-    let host = AgentAppHost::new(web_secrets(), Some(connections(state_dir)), cancel)
-        .serving_in(Some(state_dir.clone()));
+    let host = match home_host(state_dir, name, cancel) {
+        Ok(host) => host,
+        Err(refusal) => return Ok(refused_call(json!(DENIED_KIND), &refusal.to_string())),
+    };
     let invocation = apps.invoke_ui(
         name,
         &request.tool,

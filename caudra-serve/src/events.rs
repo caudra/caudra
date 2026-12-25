@@ -1519,7 +1519,7 @@ mod tests {
     use std::thread;
 
     use axum::body::to_bytes;
-    use caudra_agent::apps::host::{AgentAppHost, SecretSources};
+    use caudra_agent::apps::home_host;
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::peers::MAX_LABEL_BYTES;
     use caudra_apps::{AppClock, Bundle, Caller};
@@ -2929,7 +2929,7 @@ mod tests {
             events.next_named(&server, APPS_EVENT),
             json!({ "app": APP_NAME, "revision": revision, "state_clock": 0, "activity_clock": 0, "health_clock": 0 })
         );
-        let host = AgentAppHost::new(SecretSources::default(), None, CancelToken::none());
+        let host = home_host(&server.state_dir, APP_NAME, CancelToken::none()).unwrap();
         let caller = Caller {
             principal: RunPrincipal::Session,
             id: None,

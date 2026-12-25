@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use caudra_config::global_config_path;
-use caudra_config::shell_env::ShellEnvConfig;
+use caudra_storage::spaces::{GENERAL, scoped, split_scoped};
 use futures_lite::FutureExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ Usage notes:
 - `name` is the variable the command reads, such as CLOUDFLARE_API_TOKEN or GH_TOKEN.
 - `reason` says what the secret is for and where the user gets it.
 - Reference the secret as `$NAME` in commands. Never print, echo or log it.
-- The user may save it for this session or for all sessions, or decline.";
+- The user may save it for this session only or for later ones too, or decline.";
 
 /// Injected into the `tool_usage` prompt slot whenever this tool is offered.
 pub const TOOL_USAGE: &str = "- When a command needs a token, API key or password, call **request_secret** yourself. Never ask for it in chat, and never explain how to provide it instead.";
@@ -228,20 +228,25 @@ impl SecretReply {
 }
 
 /// Moves the user's reply where it belongs and words what the model reads. A save goes to the
-/// vault through [`store`]; a hub reply waits for the hub's lease of its entry as saved, and says
-/// when this machine's own value of `name` under `config` wins over it.
+/// vault through [`settle`]; a hub reply waits for the hub's lease of its entry as saved, and
+/// says when `ctx`'s own value of `name` wins over it.
 pub async fn take_reply(
+    ctx: &ToolContext,
     secrets: &SessionSecrets,
-    config: &ShellEnvConfig,
     name: &str,
     reply: SecretReply,
 ) -> Result<String, SecretError> {
+    let space = ctx.space.shown().space();
     let SecretReply::Hub { entry, digest } = reply else {
-        return store(secrets, name, reply);
+        let config = global_config_path();
+        return settle(secrets, config.as_deref(), &scoped(space, name), reply);
     };
+    if space != GENERAL {
+        return Ok(kept_from_space(name));
+    }
     let lease = await_lease(&entry, &digest, HUB_LEASE_WAIT, || HubLayer::current().lent).await;
     let own = lease.as_ref().ok().and_then(|held| {
-        lent_rows(config, Some(secrets), &HubLayer::current())
+        lent_rows(&ctx.shell_env(), Some(secrets), &HubLayer::current())
             .into_iter()
             .find(|row| row.entry.id == held.id)
             .and_then(|row| match row.status {
@@ -338,23 +343,23 @@ fn lent_by_hub(name: &str) -> String {
     )
 }
 
-/// [`settle`] against the global config file, where remembering writes.
-pub fn store(
-    secrets: &SessionSecrets,
-    name: &str,
-    reply: SecretReply,
-) -> Result<String, SecretError> {
-    settle(secrets, global_config_path().as_deref(), name, reply)
+fn kept_from_space(name: &str) -> String {
+    format!(
+        "The user saved ${name} on the hub, but the hub lends only to sessions in the General \
+         space, so ${name} is not set here."
+    )
 }
 
-/// Moves the user's reply into `secrets` and words what the model reads. Remembering for all
-/// sessions writes `config`; where that cannot happen the secret stays saved for this session.
-pub fn settle(
+/// Moves the user's reply into `secrets` and words what the model reads. `key` is the secret's
+/// [`scoped`] name. Saving it for later sessions too writes the file of its space, and in General
+/// `config`; where that cannot happen the secret stays saved for this session.
+fn settle(
     secrets: &SessionSecrets,
     config: Option<&Path>,
-    name: &str,
+    key: &str,
     reply: SecretReply,
 ) -> Result<String, SecretError> {
+    let (_, name) = split_scoped(key);
     let SecretReply::Save { value, scope } = reply else {
         return Ok(declined(name));
     };
@@ -365,7 +370,7 @@ pub fn settle(
     let Some(config) = config else {
         return Ok(not_remembered(name, NO_CONFIG_DIR));
     };
-    match scope::remember(secrets, config, name, ForeignEntry::Refuse) {
+    match scope::remember(secrets, config, key, ForeignEntry::Refuse) {
         Ok(()) => Ok(remembered(name)),
         Err(SecretError::ForeignEntry(_)) => Ok(format!(
             "{} It is saved for this session only, because [agent.shell_env] already sets {name}. \
@@ -373,7 +378,7 @@ pub fn settle(
             saved(name)
         )),
         Err(error) => {
-            warn!(name, %error, "a secret could not be remembered for all sessions");
+            warn!(name, %error, "a secret was not saved for later sessions");
             Ok(not_remembered(name, &error.to_string()))
         }
     }
@@ -395,15 +400,14 @@ pub fn saved(name: &str) -> String {
 
 fn remembered(name: &str) -> String {
     format!(
-        "${name} is set for this session's shell commands and remembered for all sessions. \
-         Use it as ${name} and never print it."
+        "${name} is set for this session's shell commands and saved for later sessions. Use it \
+         as ${name} and never print it."
     )
 }
 
 fn not_remembered(name: &str, why: &str) -> String {
     format!(
-        "{} It is saved for this session only, because remembering it for all sessions failed: \
-         {why}",
+        "{} It is saved for this session only, because saving it for later sessions failed: {why}",
         saved(name)
     )
 }
@@ -443,8 +447,8 @@ impl ToolInvocation for SecretRequest {
             let taken = ctx
                 .cancel
                 .race(take_reply(
+                    ctx,
                     secrets,
-                    &ctx.config.shell_env,
                     &self.name,
                     SecretReply::decode(&raw),
                 ))
@@ -473,8 +477,10 @@ mod tests {
     use caudra_config::PermissionsConfig;
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_config::shell_env::GlobalShellEnvFile;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
-    use caudra_storage::id::SessionId;
+    use caudra_storage::id::{SessionId, SpaceId};
+    use caudra_storage::secrets::is_remembered_secret;
     use flume::Receiver;
     use futures_lite::future;
     use tempfile::TempDir;
@@ -489,6 +495,7 @@ mod tests {
     use crate::permissions::PermissionManager;
     use crate::secrets::SecretVaults;
     use crate::secrets::scope::remembered_reference;
+    use crate::spaces::tests::space;
     use crate::tools::test_support::stub_ctx_with_permissions;
     use crate::types::QUESTION_DISMISSED_REPLY;
     use crate::{AgentMode, Envelope, EventSender};
@@ -508,6 +515,7 @@ mod tests {
     const OTHER_NAME: &str = "GH_TOKEN";
     const REFUSAL: &str = "not_leasable";
     const REPLACED_DIGEST: &str = "replaced-digest";
+    const SPACE: &str = "Client";
     /// Long enough that only the change, never the bound, ends a wait.
     const LONG_WAIT: Duration = Duration::from_secs(3600);
 
@@ -557,6 +565,13 @@ mod tests {
 
         fn secrets(&self) -> &SessionSecrets {
             self.ctx.secrets.as_ref().unwrap()
+        }
+
+        /// Moves the session to a new space.
+        fn leave_general(&mut self) -> SpaceId {
+            let space = space(&self.state, SPACE);
+            self.ctx.space = SpaceContext::enter(&self.state, None, space).unwrap();
+            space
         }
 
         fn injected(&self) -> Option<String> {
@@ -823,6 +838,31 @@ mod tests {
             Some(&FOREIGN.to_owned())
         );
         assert!(asked.secrets().contains(NAME));
+    }
+
+    #[test]
+    fn a_secret_for_later_sessions_is_saved_in_the_space_of_this_one() {
+        let mut asked = Asked::new();
+        let space = asked.leave_general();
+
+        let (result, _) = asked.ask(Some(save(SecretScope::Remembered)));
+
+        assert_eq!(text(&result), remembered(NAME));
+        assert!(is_remembered_secret(&asked.state, &scoped(space, NAME)));
+        assert!(!is_remembered_secret(&asked.state, NAME));
+    }
+
+    #[test]
+    fn a_value_kept_on_the_hub_reaches_no_other_space() {
+        let mut asked = Asked::new();
+        asked.leave_general();
+
+        let (result, _) = asked.ask(Some(SecretReply::Hub {
+            entry: PROD_ID.to_owned(),
+            digest: PROD_DIGEST.to_owned(),
+        }));
+
+        assert_eq!(text(&result), kept_from_space(NAME));
     }
 
     #[test_case(save(SecretScope::Session) ; "session")]

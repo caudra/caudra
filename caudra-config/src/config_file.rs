@@ -16,6 +16,7 @@ use crate::interpolation::{self, ConfigTextError, InterpolationError, Lookup};
 use crate::link::LINK_TABLE;
 use crate::link_limits;
 use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadError, Step, Upgrade};
+use crate::shell_env::written_set;
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
 
 pub const CONFIG_FILE: &str = "caudra.toml";
@@ -294,8 +295,12 @@ fn parse(
         .map(|table| FeatureFlags::deserialize(table.into_deserializer()))
         .transpose()
         .map_err(located)?;
+    let written = written_set(root.get_ref());
     interpolation::expand(root.get_mut(), text, lookup)?;
-    let settings = RawConfig::deserialize(TomlDeserializer::from(root)).map_err(located)?;
+    let mut settings = RawConfig::deserialize(TomlDeserializer::from(root)).map_err(located)?;
+    if let Some(shell_env) = &mut settings.agent.shell_env {
+        shell_env.written = written;
+    }
     Ok((features, settings))
 }
 

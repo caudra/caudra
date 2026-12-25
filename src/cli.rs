@@ -2680,7 +2680,7 @@ pub struct SpaceItemArgs {
     /// What to move or share: project, memory, computer, browser_profile, agent, topic, app, or secret
     #[arg(value_name = "KIND")]
     pub kind: ItemKind,
-    /// Its name or id
+    /// Its name or id. A secret saved in a space other than General is SPACE/NAME, such as Caudra/Release/GH_TOKEN
     #[arg(value_name = "ITEM")]
     pub item: String,
 }
