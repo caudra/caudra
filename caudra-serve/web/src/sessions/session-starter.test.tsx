@@ -304,7 +304,7 @@ test("a chat the person gives up leaves what was written in the starter, without
 })
 
 test("the chip names the space the chat asks for, else the home of its project, and an incognito chat asks for the same one", async () => {
-  const { store, container } = mountStarter({ projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }], offersIncognito: true })
+  const { store, container } = mountStarter({ cwd: APP.root, projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }], offersIncognito: true })
   await act(async () => store.setState({ spaces: TEST_SPACES }))
   const incognito = container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!
   const named = (space: SpaceId) => {
@@ -322,8 +322,12 @@ test("the chip names the space the chat asks for, else the home of its project, 
   expect(Object.values(store.getState().incognito.getState()).map((chat) => chat.space)).toEqual([RELEASE, undefined])
 })
 
-test("with no place known it asks for one, and cannot start until one is picked", () => {
-  const { container } = mountStarter({ projectTree: [] })
+test.each<[string, Project[], SpaceId | null]>([
+  ["no place known", [], null],
+  ["no project of the picked space", [{ ...APP, spaces: [CLIENT, RELEASE] }], CAUDRA],
+])("with %s it asks for one, and cannot start until one is picked", (_, projectTree, space) => {
+  const { store, container } = mountStarter({ projectTree: null })
+  act(() => store.setState({ projectTree, space, spaces: TEST_SPACES }))
 
   expect(chip(container).textContent).toBe(CHOOSE_PLACE)
   expect(chip(container).getAttribute("aria-expanded")).toBe("true")

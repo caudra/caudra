@@ -22,6 +22,8 @@ const SHOWN: Partial<AppState> = { activeSessionId: ACTIVE, sessions: { [ACTIVE]
 const OWN: Project = { ...PLAIN, id: "own", root: "/work/own", spaces: [CAUDRA] }
 const INNER: Project = { ...APP, spaces: [RELEASE] }
 const ELSEWHERE: Project = { ...APP, id: "elsewhere", spaces: [CLIENT] }
+/** A chat in it opens in Client, unless Release itself is picked. */
+const SHARED: Project = { ...APP, id: "shared", spaces: [CLIENT, RELEASE] }
 
 function state(overrides: Partial<AppState>): AppState {
   return { group: null, space: null, spaces: TEST_SPACES, activeSessionId: null, sessions: {}, projectTree: [PLAIN, APP], nodeProjects: {}, nodeListing: { kind: "listed", nodes: [] }, ...overrides } as unknown as AppState
@@ -51,7 +53,9 @@ test.each<[string, Partial<AppState>, Parameters<typeof defaultPlace>[1], Return
   ["then the latest checkout", {}, undefined, { node: SELF_NODE, cwd: FEATURE.root }],
   ["else none", { projectTree: [] }, undefined, null],
   ["a picked space offers its own checkout before a later one of a space in it", { ...SHOWN, space: CAUDRA, projectTree: [ELSEWHERE, INNER, OWN] }, undefined, { node: SELF_NODE, cwd: OWN.root }],
+  ["or one shared with it", { ...SHOWN, space: RELEASE, projectTree: [ELSEWHERE, SHARED] }, undefined, { node: SELF_NODE, cwd: FEATURE.root }],
   ["then the latest one of a space in it", { ...SHOWN, space: CAUDRA, projectTree: [ELSEWHERE, INNER] }, undefined, { node: SELF_NODE, cwd: FEATURE.root }],
+  ["but none that is only shared with a space in it", { ...SHOWN, space: CAUDRA, projectTree: [SHARED] }, undefined, null],
   ["and no folder of another space", { ...SHOWN, space: CAUDRA, projectTree: [ELSEWHERE, PLAIN] }, undefined, null],
   ["nor one on a machine it was asked for", { space: CAUDRA, projectTree: [OWN], nodeProjects: { [NODE]: [ELSEWHERE] } }, { node: NODE }, null],
 ])("a new session's place: %s", (_, overrides, place, expected) => {
