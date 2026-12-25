@@ -472,6 +472,14 @@ impl SpaceContext {
             .map_err(|blocked| self.refuse(blocked.into()))
     }
 
+    /// Whether every level allows `item`, paused or not. A run asks this as it
+    /// starts and leaves a pause to its first request, when it is on record.
+    pub fn check_listed(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
+        self.current()
+            .and_then(|view| Ok(view.limits.check(part, item)?))
+            .map_err(|refusal| self.refuse(refusal))
+    }
+
     /// Whether the agent may reach the website of `url` now.
     pub fn check_url(&self, url: &Url) -> Result<(), Refusal> {
         self.running()?

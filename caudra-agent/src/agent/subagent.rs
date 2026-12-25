@@ -1258,7 +1258,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
     let ctx = held.as_ref().unwrap_or(ctx);
 
     ctx.space
-        .check(LimitPart::Profile, &spec.profile_name)
+        .check_listed(LimitPart::Profile, &spec.profile_name)
         .map_err(|refusal| refusal.to_string())?;
     let bindings = ctx
         .prompt_profiles

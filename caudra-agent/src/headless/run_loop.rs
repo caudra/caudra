@@ -2290,10 +2290,12 @@ impl RunLoop {
             NextInput::Hook
         };
         // While the space is paused or out of budget nothing starts by itself, and group work
-        // the session was offered goes back to the members that can do it.
+        // the session was offered goes back to the members that can do it. Its peers still hear
+        // of a mode a person changes.
         let held = || {
             let held = self.space_held();
             if held && let Some(steward) = peer.steward() {
+                steward.sync();
                 steward.offer_work(false);
             }
             held
@@ -6807,6 +6809,30 @@ mod tests {
         });
     }
 
+    /// The hub of the group knows General too.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_session_tells_its_peers_its_new_mode() {
+        const MODE_UNTOLD: &str = "the peers of a held session must hear of a changed mode";
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = TestSession {
+                space: Some(GENERAL),
+                ..group_member(&source, false)
+            };
+            pause(&session.state_dir, GENERAL, true);
+            let handle = session.spawn().await;
+            let peer = handle.peer().current().expect(MODE_UNTOLD);
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            handle
+                .select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None)
+                .await
+                .unwrap();
+            within(MODE_UNTOLD, told(&peer, |peer| peer.mode == plan)).await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
     const HELD_TURN: &str =
         "a turn a limit stopped goes on by itself once, as soon as the limit lets it";
 
@@ -6988,6 +7014,30 @@ mod tests {
             let (report, _) = within(HELD_TURN, reported).await;
             shutdown_interactive(handle).await;
 
+            assert!(report.contains(SPACE_PAUSED), "{report}");
+        });
+    }
+
+    /// The main chat is told that the task goes on, so it waits for the report.
+    #[test]
+    fn a_task_reopened_in_a_paused_space_reports_after_the_resume() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                seed_store: Some(cut_off_task),
+                ..TestSession::new(false)
+            });
+            pause(&session.state_dir, space, true);
+            let handle = session.spawn_session(true).await;
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            within(HELD_TURN, tasks.notified()).await;
+            let early = started_at_rest(&handle).await;
+            pause(&session.state_dir, space, false);
+            let reported = wait_for_task_injection(&handle.event_rx);
+            let (report, origin) = within(HELD_TURN, reported).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(early, 0, "{HELD_BACK}");
+            assert_eq!(origin.task_id, CUT_OFF_TASK, "{HELD_TURN}");
             assert!(report.contains(SPACE_PAUSED), "{report}");
         });
     }
