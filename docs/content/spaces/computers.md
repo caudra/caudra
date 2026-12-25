@@ -1,0 +1,45 @@
+---
+title: "Computers and browser"
+description: "Which computers and browser profiles the agents of a space see, and how its limits hold there."
+---
+
+The agents of a [space](/docs/spaces/) see only the [computers](/docs/computers/) and [browser profiles](/docs/serve/browser/#browser-profiles) that belong to it or that you share with it. You see all of them.
+
+## Computers of a space
+
+A computer belongs to one space, together with its terminals, screenshots and downloads.
+
+- A computer that an agent creates belongs to the space of that agent.
+- A computer that you create belongs to `General`. `caudra space move computer devbox Acme` moves it to `Acme`.
+- A clone belongs to the space of the computer it was made from, and is shared with nobody.
+
+Agents of a space you share a computer with can use it like one of their own. If you share it for reading, they can see its screen and read its files and terminals. They cannot run commands in it or change it.
+
+Every space can start computers from your [templates](/docs/computers/#publish-a-template). As soon as you have a second space, agents can no longer copy or update a template. Agents outside `General` cannot [move or copy](/docs/computers/#move-and-copy-computers) computers to another machine.
+
+## Websites a computer can reach
+
+If a space [limits websites](/docs/spaces/limits/#limit-websites), a computer that one of its agents creates gets the list as its [firewall](/docs/computers/#change-a-firewall).
+
+- With a list of allowed websites, the computer reaches only those hosts and their subdomains, on ports 80 and 443. The list can hold up to 64 hosts.
+- With a list of blocked websites, the computer reaches the rest of the internet.
+
+If a firewall cannot hold the list, the agent can only create computers without a network.
+
+Computers you create yourself and computers that exist already keep the firewall they have. Change it on the **Computers** page after you move such a computer to the space or change the list.
+
+## Sessions in a computer of a space
+
+A [session in a computer](/docs/computers/sessions/) follows the limits and the budget of the space its computer belongs to.
+
+- The agent's shell and file tools in the computer count as `computer:exec`. An agent can still run commands in a computer when its space blocks the `shell` tool. Block `computer` to prevent that.
+- A turn that runs in a computer stops when you change the limits of the space or pause it. It does not go on by itself. Send a prompt to continue.
+- If Caudra in the computer is too old to hold the limits, the session asks you to [update it](/docs/computers/sessions/#update-caudra-in-a-computer) first.
+
+## Browser profiles of a space
+
+The profile of a project belongs to the space of the project. If you share the project, agents of the other space use the same cookies and logins. If you share it for reading, they can read open pages but cannot open or click anything.
+
+A named profile belongs to the space of the agent that created it, or to `General` if you created it.
+
+If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Tabs you open yourself are not limited.
