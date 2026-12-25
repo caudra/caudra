@@ -1,13 +1,19 @@
 //! What an agent is told of the space it works in and of the limits there.
 //! General without limits is what a user who has no spaces works in, so
-//! nothing is said about it.
+//! nothing is said about it. The space is named only where there are several.
+//! A session inside a computer works in the computer's own tree, which has
+//! only General, so it hears of the limits alone, each with the space they
+//! come from.
 
 use caudra_config::spaces::SpaceView;
 use caudra_providers::Message;
 use caudra_storage::spaces::GENERAL;
 
 use super::{last_announced, standing_notice};
-use crate::prompt::{LIMITS_SLOT, SPACE_LIMITS_PROMPT, SPACE_MARKER, SPACE_PROMPT, SPACE_SLOT};
+use crate::prompt::{
+    LIMITS_SLOT, SPACE_LIMITS_PROMPT, SPACE_MARKER, SPACE_PROMPT, SPACE_SLOT,
+    SPACE_UNLIMITED_PROMPT,
+};
 
 /// How much of one part is spelled out. The agent is not offered the tools,
 /// models and skills it may not use either way.
@@ -24,14 +30,18 @@ pub(super) fn notice(history: &[Message], view: &SpaceView) -> Option<Message> {
     if unlimited && last_announced(history, &[SPACE_MARKER]).is_none() {
         return None;
     }
-    let limits = if lines.is_empty() {
-        String::new()
-    } else {
-        SPACE_LIMITS_PROMPT.replace(LIMITS_SLOT, &lines.join(LINE_SEPARATOR))
-    };
-    let text = SPACE_PROMPT
-        .replace(SPACE_SLOT, &view.tree().path(view.space()))
-        .replace(LIMITS_SLOT, &limits);
+    let tree = view.tree();
+    let mut says = String::new();
+    if tree.is_divided() {
+        says += &SPACE_PROMPT.replace(SPACE_SLOT, &tree.path(view.space()));
+    }
+    if !lines.is_empty() {
+        says += &SPACE_LIMITS_PROMPT.replace(LIMITS_SLOT, &lines.join(LINE_SEPARATOR));
+    }
+    if says.is_empty() {
+        says += SPACE_UNLIMITED_PROMPT;
+    }
+    let text = format!("<system-reminder>\n{SPACE_MARKER}{says}</system-reminder>\n");
     standing_notice(history, SPACE_MARKER, Some(&text))
 }
 
@@ -61,8 +71,10 @@ fn shortened(mut says: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::limits::LevelOwner;
     use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
+    use caudra_storage::id::SpaceId;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
@@ -72,6 +84,7 @@ mod tests {
 
     const ACTOR: &str = "test";
     const RELEASE: &str = "Release";
+    const GENERAL_NAME: &str = "\"General\"";
     const ONE_SITE: &str = r#"{"websites":{"only":["docs.rs"]},"budget":{"usd":20.0,"per":"day"}}"#;
 
     fn parsed(limits: &str) -> Limits {
@@ -83,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn general_is_named_only_once_something_is_limited_there() {
+    fn general_is_stated_only_once_something_is_limited_there() {
         let general = SpaceContext::detached();
         assert!(notice(&[], &general.held()).is_none());
 
@@ -92,6 +105,24 @@ mod tests {
 
         let line = "- The task \"scout\": websites only docs.rs; budget $20 a day\n";
         assert!(text(&stated).contains(line), "{}", text(&stated));
+    }
+
+    #[test]
+    fn a_session_inside_a_computer_hears_of_limits_but_not_of_general() {
+        let own = SpaceContext::detached();
+        let release = LevelOwner::Space {
+            id: SpaceId::generate(),
+            name: RELEASE.to_owned(),
+        };
+        let limited = own.with_level(release, parsed(ONE_SITE)).unwrap();
+
+        let stated = notice(&[], &limited.held()).unwrap();
+        assert!(text(&stated).contains("- The space \"Release\": websites only docs.rs"));
+        assert!(!text(&stated).contains(GENERAL_NAME));
+
+        let freed = notice(&[stated], &own.held()).unwrap();
+        assert!(text(&freed).contains(SPACE_UNLIMITED_PROMPT));
+        assert!(!text(&freed).contains(GENERAL_NAME));
     }
 
     #[test]
@@ -118,8 +149,9 @@ mod tests {
         history.push(notice(&history, &space.shown()).unwrap());
         assert!(text(&history[1]).contains("websites only docs.rs"));
 
-        let general = notice(&history, &SpaceContext::detached().held()).unwrap();
-        assert!(text(&general).contains("\"General\""));
+        let general = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let general = notice(&history, &general.held()).unwrap();
+        assert!(text(&general).contains(GENERAL_NAME));
         assert!(!text(&general).contains("docs.rs"));
     }
 
