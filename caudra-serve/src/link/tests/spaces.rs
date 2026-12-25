@@ -73,7 +73,7 @@ const SESSION_FIELD: &str = "session";
 const SPACE_FIELD: &str = "space";
 const NEVER_RELEASED: &str = "the machine never ended what its former hub decided";
 const NEVER_APPLIED: &str = "the machine never applied what its hub decided";
-const NEVER_SYNCED: &str = "the machine's project never reached its hub";
+pub(super) const NEVER_SYNCED: &str = "the machine's project never reached its hub";
 const NEVER_COUNTED: &str = "a hub and its machines never agreed on what was spent";
 const NEVER_TOLD: &str = "the other side of the projects channel fell silent";
 const NEVER_FOUND: &str = "the hub does not route to the machine";
@@ -293,7 +293,7 @@ fn the_same_hub_takes_over_again_and_another_is_refused() {
     assert!(tree(node).get(space).unwrap().paused);
 }
 
-fn project(database: &SessionDatabase) -> ProjectId {
+pub(super) fn project(database: &SessionDatabase) -> ProjectId {
     database
         .project_registry()
         .create(PROJECT, ProjectKind::Git, LOCAL_NODE, false)

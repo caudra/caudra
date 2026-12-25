@@ -11,8 +11,8 @@ use caudra_providers::{ContentBlock, Message};
 use caudra_storage::StateDir;
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail_journal::{MailJournal, WokenAgent};
-use caudra_storage::sessions::StoredOpenRun;
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::sessions::{SessionDatabase, StoredOpenRun};
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use test_case::test_case;
@@ -37,6 +37,8 @@ const ALIAS: &str = "builder";
 const PROMPT: &str = "Ship it.";
 const REPLY: &str = "Shipped.";
 const TOOL_ID: &str = "toolu_guarded";
+const SPACE: &str = "Release";
+const ACTOR: &str = "test";
 
 /// One agent's conversation, as its hub's agent host names them.
 struct Agent {
@@ -153,6 +155,35 @@ fn an_open_after_a_restart_resumes_the_conversation_it_created() {
         let mut client = host.connect_agent_host(CONTROLLER);
 
         assert!(agent.opened(&agent.open(&mut client, GENERATION, &cwd)));
+    });
+}
+
+/// The user moved the conversation on this machine, and its hub still asks for
+/// the space it had before.
+#[test]
+fn a_stored_conversation_opens_in_the_space_it_is_in() {
+    isolated(|| {
+        let agent = Agent::new();
+        let host = Host::start();
+        let mut client = host.connect_agent_host(CONTROLLER);
+        let (cwd, _script) = client.project(PROJECT);
+        let mut database = SessionDatabase::open_state(&StateDir::resolve().unwrap()).unwrap();
+        let space = NewSpace {
+            name: SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Default::default(),
+            default_mode: None,
+        };
+        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let mut moved = StoredSession::new(SELECTED_SPEC, cwd.to_str().unwrap());
+        moved.id = agent.conversation;
+        moved.set_space(Some(space));
+        database.save(&moved, None).unwrap();
+
+        assert!(agent.opened(&agent.open(&mut client, GENERATION, &cwd)));
+
+        let stored = database.spaces().session_space(moved.id).unwrap();
+        assert_eq!(stored, Some(space));
     });
 }
 

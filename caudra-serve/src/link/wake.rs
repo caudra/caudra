@@ -324,14 +324,8 @@ fn recheck(
         .alias_of(agent)
         .map_err(unavailable)?
         .map(|binding| split_scoped(&binding.alias).1.to_owned());
-    let space = registry.home(agent).map_err(unavailable)?;
-    if space != GENERAL && found.node != found.origin_hub {
-        return Err(refused(
-            "This machine cannot open an agent outside General.",
-        ));
-    }
     Ok(Wake {
-        space,
+        space: registry.home(agent).map_err(unavailable)?,
         node: found.node,
         definition: current.definition,
         alias,

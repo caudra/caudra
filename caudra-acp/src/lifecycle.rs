@@ -1160,11 +1160,11 @@ impl Starter<'_> {
             }
             other => other,
         };
-        let held = handed.as_ref().and_then(HandedSession::space);
-        let space = match &ctx.agent {
-            Some(agent) => entered(&ctx.storage, session.id(), Some(agent.space), &cwd)?,
-            None => reentered(&ctx.storage, session.id(), held, &cwd)?,
+        let held = match &ctx.agent {
+            Some(agent) => Some(agent.space),
+            None => handed.as_ref().and_then(HandedSession::space),
         };
+        let space = reentered(&ctx.storage, session.id(), held, &cwd)?;
         let policy = ctx.params.model_policy.within(&space);
         let model = stored_model(&policy, &restored.model, &ctx.default_model);
         require_credentials(ctx, &model).await?;

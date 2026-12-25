@@ -17,8 +17,9 @@
 //!
 //! A hub whose node knows spaces sends its own ahead of every answer that
 //! names a project, which the node applies in one transaction with it. The
-//! node says what became of them and which space each thing it made is in,
-//! and both tell each other what was spent.
+//! node says what became of them and which space each thing it made and each
+//! conversation of an agent is in, which the agent follows on the hub. Both
+//! tell each other what was spent.
 //!
 //! Every call blocks on the database, so callers keep them off async
 //! executors.
@@ -30,7 +31,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind};
 use caudra_storage::chains::day_of;
-use caudra_storage::id::SpaceId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, Evidence, EvidenceKind, EvidenceRecord, LOCAL_NODE,
@@ -248,6 +249,8 @@ pub struct SpacesReport {
     pub computers: BTreeMap<String, SpaceId>,
     /// The projects outside General.
     pub projects: BTreeMap<ProjectId, SpaceId>,
+    /// The conversations of persistent agents.
+    pub agents: BTreeMap<SessionId, SpaceId>,
 }
 
 /// Why a node does not apply the spaces of its hub.
@@ -489,13 +492,18 @@ impl HubProjects {
     }
 
     /// Gives what node `node` made the space it has there, unless this hub
-    /// decided about it.
-    pub fn take_homes(&self, node: &str, report: &SpacesReport) -> Result<(), ProjectsSyncError> {
+    /// decided about it, and its agents the spaces of their conversations.
+    /// Answers why an agent stayed where it was.
+    pub fn take_homes(
+        &self,
+        node: &str,
+        report: &SpacesReport,
+    ) -> Result<Vec<SpaceError>, ProjectsSyncError> {
         let database = self.database();
-        database
-            .spaces()
-            .take_homes(ItemKind::Computer, &report.computers, node)?;
-        Ok(take_projects(&database, node, &report.projects)?)
+        let spaces = database.spaces();
+        spaces.take_homes(ItemKind::Computer, &report.computers, node)?;
+        take_projects(&database, node, &report.projects)?;
+        Ok(spaces.follow_sessions(node, &report.agents)?)
     }
 
     /// Counts what node `node` says was spent there.
@@ -876,6 +884,11 @@ impl NodeProjects {
                 _ => last.applied,
             },
             refused,
+            agents: spaces
+                .agent_spaces()?
+                .into_iter()
+                .take(MAX_LISTED)
+                .collect(),
             ..SpacesReport::default()
         };
         for held in spaces.tree()?.items() {
@@ -1055,11 +1068,13 @@ mod tests {
     use caudra_storage::auth::now_millis;
     use caudra_storage::chains::DAY_MS;
     use caudra_storage::fault::{self, Fault};
+    use caudra_storage::id::AgentId;
+    use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::project_identity::ProjectResolver;
     use caudra_storage::project_registry::ProjectEdit;
     use caudra_storage::projects::local_project_id;
     use caudra_storage::spaces::SpaceSpend;
-    use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
+    use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::TempDir;
@@ -1067,6 +1082,7 @@ mod tests {
 
     use super::super::resolve::Resolver;
     use super::*;
+    use crate::StoredSession;
     use crate::spaces::tests::space;
 
     const HUB: &str = "hub";
@@ -1095,6 +1111,7 @@ mod tests {
     const SHARED_COMPUTER: &str = "pc_two";
     const SPACES_FIRST: &str = "a hub sends its spaces first";
     const DISK_FULL: &str = "disk full";
+    const MODEL: &str = "test/model";
 
     struct Fixture {
         _temp: TempDir,
@@ -1814,6 +1831,37 @@ mod tests {
         assert_eq!(machine.spaces().tree().unwrap(), SpaceTree::default());
     }
 
+    /// One in General too: its agent may have to come back there.
+    #[test]
+    fn a_node_tells_the_space_of_each_conversation_of_an_agent() {
+        let fixture = Fixture::new();
+        let state = fixture.state(NODE_A);
+        let cwd = state.persistent_path().to_str().unwrap();
+        let agents = [GENERAL, space(&state, FIRST)].map(|space| {
+            let mut session = StoredSession::new(MODEL, cwd);
+            session.set_space(Some(space));
+            open(&state).unwrap().save(&session, None).unwrap();
+            let agent = WokenAgent {
+                id: &AgentId::generate(),
+                generation: 1,
+                name: NAME,
+                space,
+                limits: &Limits::default(),
+            };
+            MailJournal::open(&state)
+                .and_then(|mut journal| journal.bind_session(&agent, &session.id, NOW))
+                .unwrap();
+            (session.id, space)
+        });
+
+        let told = fixture
+            .node(NODE_A)
+            .install(None, &[], &SpacesReport::default())
+            .unwrap();
+
+        assert_eq!(told.agents, BTreeMap::from(agents));
+    }
+
     /// The hub ends every session on a machine that refuses its spaces.
     #[test]
     fn spaces_that_could_not_be_stored_are_not_refused() {
@@ -1904,6 +1952,7 @@ mod tests {
                 refused: Some(TreeRefusal::Failed),
                 computers: [(COMPUTER.to_owned(), heir)].into(),
                 projects: [(project, heir)].into(),
+                agents: [(SessionId::generate(), heir)].into(),
             }),
         ];
 

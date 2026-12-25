@@ -137,14 +137,17 @@ impl MachineSpaces {
     }
 
     /// Takes what the machine says. A report that names neither a revision nor
-    /// a refusal says nothing new.
-    fn hear(&mut self, report: &SpacesReport) {
-        self.confirmed = report.applied.or(self.confirmed);
+    /// a refusal says nothing new. True when the machine came to another
+    /// revision, which may let in what it refused before.
+    fn hear(&mut self, report: &SpacesReport) -> bool {
+        let before = self.confirmed;
+        self.confirmed = report.applied.or(before);
         self.reported = match report.refused {
             Some(TreeRefusal::OwnSpaces) => Some(TreeState::OwnSpaces),
             Some(TreeRefusal::Failed) => Some(TreeState::Failed),
             None => report.applied.map(|_| TreeState::Applied).or(self.reported),
         };
+        self.confirmed != before
     }
 
     /// Works out where the machine stands, managed by this hub as `management`
@@ -265,15 +268,16 @@ impl LinkHub {
     }
 
     /// Notes what machine `id` says became of the hub's spaces there, and
-    /// offers it the mail that waited until it applied them.
+    /// offers it the mail that waited until it applied them, or that it refused
+    /// under older ones.
     pub(super) fn note_spaces(&self, id: &str, report: &SpacesReport) {
         let applied = {
             let mut linked = self.linked();
             let Some(machine) = linked.get_mut(id) else {
                 return;
             };
-            machine.spaces.hear(report);
-            machine.spaces.settle(machine.management)
+            let applied = machine.spaces.hear(report);
+            machine.spaces.settle(machine.management) || applied
         };
         if applied {
             self.offer_waiting_mail(id);
@@ -399,6 +403,23 @@ mod tests {
 
         assert_eq!(machine.settle(management), expected == TreeState::Applied);
         assert_eq!(state(&machine), expected);
+    }
+
+    #[test_case(Some(REVISION), false; "the_same_one")]
+    #[test_case(Some(REVISION + 1), true; "another_one")]
+    #[test_case(None, false; "none")]
+    fn a_machine_that_came_to_another_revision_is_offered_mail_again(
+        applied: Option<u64>,
+        offered: bool,
+    ) {
+        let mut machine = MachineSpaces::default();
+        machine.hear(&report(None));
+
+        let next = SpacesReport {
+            applied,
+            ..SpacesReport::default()
+        };
+        assert_eq!(machine.hear(&next), offered);
     }
 
     #[test]
