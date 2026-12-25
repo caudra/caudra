@@ -972,18 +972,18 @@ impl AppsModule {
             let holders = holders(peer).await.map_err(runtime)?;
             let (apps, name, binding) = smol::unblock(move || {
                 check_installed(&apps, &space, &name, Access::Home)?;
+                let bindable = Bindable {
+                    space: &space,
+                    connections: connections.as_ref(),
+                    holders: Ok(&holders),
+                    chosen: &BTreeMap::new(),
+                    mcp: mcp.as_deref(),
+                    chosen_mcp: &BTreeMap::new(),
+                    cancel: &cancel,
+                };
                 let binding = match is_messaging_name(&role) {
                     true => rebind_session(&apps, &holders, &name, &role, &given)?,
-                    false => rebind(
-                        &apps,
-                        &space,
-                        connections.as_ref(),
-                        mcp.as_deref(),
-                        &cancel,
-                        &name,
-                        &role,
-                        &given,
-                    )?,
+                    false => rebind(&apps, &bindable, &name, &role, &given)?,
                 };
                 Ok::<_, ToolError>((apps, name, binding))
             })
@@ -1133,7 +1133,7 @@ struct Change {
     read: Vec<AppBinding>,
 }
 
-/// What a publish or rollback may bind a revision's roles and messaging names to.
+/// What a publish, rollback or bind may bind a revision's roles and messaging names to.
 struct Bindable<'a> {
     /// Whose limits say which MCP servers a role may be bound to.
     space: &'a SpaceContext,
@@ -1700,10 +1700,7 @@ fn source_diff(before: &str, after: &str, label: &str) -> String {
 /// it is now, granting the tools the revision declares.
 fn rebind(
     apps: &Apps,
-    space: &SpaceContext,
-    connections: Option<&SpaceConnections>,
-    mcp: Option<&McpPool>,
-    cancel: &CancelToken,
+    bindable: &Bindable,
     name: &str,
     role: &str,
     given: &str,
@@ -1713,8 +1710,10 @@ fn rebind(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("app `{name}` has no active revision"))?;
     if let Some(declared) = active.meta.uses.mcp_role(role) {
-        let server = mcp
-            .map(|pool| pool.server(space, given, Instant::now() + DISCOVERY_TIMEOUT, cancel))
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let server = bindable
+            .mcp
+            .map(|pool| pool.server(bindable.space, given, deadline, bindable.cancel))
             .transpose()
             .map_err(|failed| failed.failure.message)?
             .flatten()
@@ -1731,7 +1730,8 @@ fn rebind(
     let declared = active.meta.uses.role(role).ok_or_else(|| {
         format!("app `{name}` declares no role `{role}` in meta.uses.connections or meta.uses.mcp")
     })?;
-    let available = connections
+    let available = bindable
+        .connections
         .map(Connections::available)
         .transpose()?
         .unwrap_or_default();
