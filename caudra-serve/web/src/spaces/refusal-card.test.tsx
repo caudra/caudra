@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
-import { AllowRefusedHost } from "#web/App"
+import { AllowRefusedHost, App } from "#web/App"
 import { ChatPane } from "#web/chat/chat-pane"
 import RefusalCard from "#web/spaces/refusal-card"
 import { SPACES_PAGE } from "#web/spaces/search"
@@ -13,9 +13,9 @@ import type { ChatEvent } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { SPACES_PATH, type SpacesView } from "@/spaces/api"
-import type { SpaceRefusal } from "@/spaces/model"
+import { spaceOf, type SpaceRefusal } from "@/spaces/model"
 import type { LimitPart, Refusal } from "@/spaces/refusal"
-import { andMore, CANCEL, removesEntry } from "@/spaces/text"
+import { allowWords, andMore, CANCEL, removesEntry } from "@/spaces/text"
 import { CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const SESSION = "s1"
@@ -208,6 +208,19 @@ test.each(OUT_OF_REACH)("the question about a space that %s stays open and says 
   await click(buttonNamed(CANCEL))
   await pause()
   expect([shows("space-allow"), document.activeElement === testId("refusal-card")]).toEqual([false, true])
+})
+
+test("the app asks what a card in a chat wants to allow, but not while the browser is signed out", async () => {
+  const { store } = await mount(spacesHub(), <App />)
+  const allowance = { part: "tool", item: "shell" } as const
+  act(() => store.getState().askToAllow({ kind: "allow", id: RELEASE, allowance }, allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)))
+  const shown = []
+  for (const connection of ["connecting", "signed-out", "connecting"] as const) {
+    await act(async () => store.setState({ connection }))
+    await flush()
+    shown.push(shows("space-allow"))
+  }
+  expect(shown).toEqual([true, false, true])
 })
 
 test("the question stays open when the card leaves the page, and is gone after a no", async () => {

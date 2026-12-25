@@ -6,10 +6,9 @@ import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, s
 import { SPACES_PATH, type Limits, type Written } from "@/spaces/api"
 import { partOf, spaceOf, withPart } from "@/spaces/model"
 import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
-import { useApp } from "@/store"
+import { INFO_PATH, SIGNED_OUT, UNAUTHORIZED, useApp } from "@/store"
 import { refused, RELEASE, spacesHub, TEST_SPACES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
-const SIGNED_OUT = 401
 const NOT_FOUND = 404
 const CONFLICT = 409
 const PRECONDITION_FAILED = 412
@@ -18,6 +17,7 @@ const SERVER_ERROR = 500
 const UNKNOWN_SPACE = `No space ${RELEASE}.`
 const BAD_NAME = "The entry has an empty name."
 const NOT_NOW = "The spaces are being written by another process."
+const DISK_FULL = "The disk is full."
 const STOPPED = { session: "s1", name: "Fix the build", space: RELEASE, stops: false, loses: ["the tool shell"] }
 
 afterEach(unmount)
@@ -25,6 +25,7 @@ afterEach(unmount)
 const draft = (text: string) => type(testId("draft"), text)
 const drafted = () => (testId("draft") as HTMLInputElement).value
 const stale = () => refused(PRECONDITION_FAILED, { error: SPACE_CHANGED, kind: "stale_revision" })
+const signedOut = () => refused(UNAUTHORIZED, { error: "Sign in first.", kind: "signed_out" })
 /** What the dialog says of a refusal and of a change elsewhere. */
 const told = () => [...testIds("space-changed"), ...testIds("space-edit-failed")].map(({ textContent }) => textContent)
 
@@ -192,15 +193,18 @@ test("a space that is gone is said, and the spaces are read again without it", a
   expect(hub.read.length).toBe(before + 1)
 })
 
-test.each<[string, () => Promise<Response>]>([
-  ["no server answered", () => Promise.reject(new Error("The disk is full."))],
-  ["the server failed", async () => refused(SERVER_ERROR, { error: "The disk is full.", kind: "unreadable" })],
-])("a preview can be asked for again when %s", async (_, write) => {
+test.each<[string, () => Promise<Response>, string]>([
+  ["no server answered", () => Promise.reject(new Error(DISK_FULL)), DISK_FULL],
+  ["the server failed", async () => refused(SERVER_ERROR, { error: DISK_FULL, kind: "unreadable" }), DISK_FULL],
+  ["another window signed this browser in again", async () => signedOut(), SIGNED_OUT],
+])("a preview can be asked for again when %s", async (_, write, why) => {
   const hub = spacesHub({ write })
+  const { fetch } = hub
+  hub.fetch = async (path, init) => (path === INFO_PATH ? Response.json({}) : fetch(path, init))
   await open(hub)
   await draft("shell")
   await pause()
-  expect(told()).toEqual(["The disk is full."])
+  expect(told()).toEqual([why])
   hub.write = () => written()
   await click(buttonNamed(TRY_AGAIN))
   await pause()
@@ -208,7 +212,7 @@ test.each<[string, () => Promise<Response>]>([
 })
 
 test("a browser that was signed out shows no reason, as the sign-in page says it", async () => {
-  await open(spacesHub({ write: () => refused(SIGNED_OUT, { error: "Sign in first.", kind: "signed_out" }) }))
+  await open(spacesHub({ write: signedOut }))
   await draft("shell")
   await pause()
   expect([told(), saveButton().disabled]).toEqual([[], true])

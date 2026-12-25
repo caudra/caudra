@@ -45,9 +45,9 @@ export function ProjectQuestionHost() {
   return request === undefined ? null : <Suspense fallback={null}><ProjectQuestion key={request} request={request} /></Suspense>
 }
 
-/** Asks before a card in a chat allows what a space blocked. */
+/** Asks before a card in a chat allows what a space blocked. A signed-out page asks once it is signed in again. */
 export function AllowRefusedHost() {
-  const asked = useApp((state) => state.allowing !== null)
+  const asked = useApp((state) => state.connection !== "signed-out" && state.allowing !== null)
   return asked ? <Suspense fallback={null}><AllowRefused /></Suspense> : null
 }
 
