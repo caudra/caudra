@@ -229,13 +229,13 @@ impl HubHistory {
         async move { answered(decided.await) }
     }
 
-    /// Records `note` for `session`, or for `durable`, the queue of the
-    /// persistent agent the session runs as, when the message went there.
+    /// Records `note` for `session`, or for the queue of one of `agents`, the
+    /// persistent agents it ran as, when the message went there.
     fn note(
         &self,
         session: String,
         node: String,
-        durable: Option<String>,
+        agents: Vec<AgentId>,
         origin: NoteOrigin,
         note: HistoryNote,
         now_ms: u64,
@@ -276,15 +276,19 @@ impl HubHistory {
                             return Ok(());
                         };
                         Some(session)
+                    } else if agents.is_empty() {
+                        None
                     } else {
-                        match (durable, log.recorded(&sender_route, &message_id)?) {
-                            (Some(durable), Some(seq)) => log
-                                .deliveries(&[seq])?
-                                .into_iter()
-                                .any(|delivery| delivery.recipient_session == durable)
-                                .then_some(durable),
-                            _ => None,
-                        }
+                        let recorded = log.recorded(&sender_route, &message_id)?;
+                        log.deliveries(recorded.as_slice())?
+                            .into_iter()
+                            .map(|delivery| delivery.recipient_session)
+                            .find(|queue| {
+                                queue
+                                    .split_once(AGENT_SEPARATOR)
+                                    .and_then(|(_, agent)| agent.parse().ok())
+                                    .is_some_and(|agent| agents.contains(&agent))
+                            })
                     };
                     log.transition_on_node(
                         &sender_route,
@@ -759,19 +763,17 @@ impl<S: MailStore> RouterState<S> {
         })
     }
 
-    /// The queue a publication reaches the persistent agent at that the
-    /// session `route` names runs as, while it holds the agent's alias.
-    fn durable_queue(&self, endpoint: u64, route: &Route) -> Option<String> {
-        let peer = self
-            .endpoints
-            .get(&endpoint)?
-            .roster
-            .iter()
-            .find(|peer| peer.session_id == route.session && self.owns(endpoint, peer))?;
-        Some(Destination::durable_target(
-            peer.handle.as_deref()?,
-            peer.agent?,
-        ))
+    /// The persistent agents whose names `session` held last, even once it
+    /// closed.
+    fn agents_of(&mut self, session: SessionId) -> Vec<AgentId> {
+        let held = self.store.held_by(session).unwrap_or_default();
+        held.into_iter()
+            .map(|pin| pin.agent)
+            .filter(|agent| {
+                let agent = self.store.agent(agent).ok().flatten();
+                agent.is_some_and(|agent| agent.persistent)
+            })
+            .collect()
     }
 }
 
@@ -899,19 +901,18 @@ impl<S: MailStore> MailConnection<S> {
 
     pub(super) fn note(&self, route: &str, note: HistoryNote) -> Result<(), MailError> {
         let router = &self.router.0;
-        let (session, durable, origin, node) = {
+        let (session, agents, origin, node) = {
             let mut state = lock(&router.state);
             state.helloed(self.endpoint)?;
             let Ok(route) = state.attested_route(self.endpoint, route) else {
                 return Ok(());
             };
-            let durable = state.durable_queue(self.endpoint, &route);
             let Some(origin) = state.note_origin(self.endpoint, &route, &note) else {
                 return Ok(());
             };
             (
                 route.session.to_string(),
-                durable,
+                state.agents_of(route.session),
                 origin,
                 state.endpoints[&self.endpoint].node.id.clone(),
             )
@@ -924,7 +925,7 @@ impl<S: MailStore> MailConnection<S> {
             ledger.note(
                 session,
                 node,
-                durable,
+                agents,
                 origin,
                 note,
                 (router.options.clock)(),

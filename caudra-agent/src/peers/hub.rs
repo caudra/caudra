@@ -3337,8 +3337,9 @@ mod tests {
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
     use caudra_storage::agents::{
-        Agent, AgentBudget, AgentDefinition, AgentRegistry, ConversationBinding, DEFAULT_MAX_HOPS,
-        Lifecycle, NewAgent, Resolution, Revision, WakeLimits,
+        Agent, AgentBudget, AgentDefinition, AgentRegistry, AgentSubscriptions,
+        ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle, NewAgent, Resolution, Revision,
+        WakeLimits,
     };
     use caudra_storage::chains::{
         CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend,
@@ -5197,6 +5198,43 @@ mod tests {
         fixture.caller.note_reached(&post, STATUS_CONSUMED);
 
         assert!(fixture.owner_log(LogChannel::All)[0].deliveries.is_empty());
+    }
+
+    #[test]
+    fn a_closed_sessions_note_finds_the_copy_its_agent_subscribed_to() {
+        let mut fixture = Divided::new();
+        let subscribed = AgentDefinition {
+            subscriptions: AgentSubscriptions {
+                topics: vec![TOPIC.into()],
+                ..AgentSubscriptions::default()
+            },
+            ..definition("accept")
+        };
+        fixture
+            .registry
+            .update(&fixture.agent, 1, &subscribed, wall_ms())
+            .unwrap();
+        fixture.admit_caller(None);
+        publish(
+            &fixture.caller,
+            Delivery {
+                audience: topic(),
+                ..delivery(&fixture.caller.route)
+            },
+        );
+        let received = fixture.owner.take();
+        fixture.caller.published().0.unwrap();
+        fixture.owner.receive(MailFrame::roster(Vec::new()));
+
+        fixture.owner.note_reached(&received, STATUS_CONSUMED);
+
+        let entries = fixture.owner_log(LogChannel::All);
+        let statuses: Vec<_> = entries[0]
+            .deliveries
+            .iter()
+            .map(|delivery| delivery.status.as_str())
+            .collect();
+        assert_eq!(statuses, [STATUS_CONSUMED]);
     }
 
     #[test]
