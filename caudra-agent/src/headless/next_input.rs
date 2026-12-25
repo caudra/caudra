@@ -22,7 +22,8 @@ pub(super) enum NextInput {
     Closed,
     Transition(TransitionRequest),
     Stop,
-    /// A controller lifted its pause or its turn hold, so what waits on it is weighed again.
+    /// A controller lifted its pause or its turn hold, or the space held back the run picked, so
+    /// what waits on it is weighed again.
     PauseLifted,
     /// A save that failed after a delivery is due another try.
     RetrySave,

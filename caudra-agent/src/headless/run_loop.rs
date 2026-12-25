@@ -15,6 +15,7 @@ use caudra_hooks::request::{OutboxClaim, SessionSignal};
 use caudra_hooks::snapshot::SettleBlocker;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{self, Provider};
+use caudra_providers::spending::held_back;
 use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
@@ -60,6 +61,7 @@ use crate::code::CodeSession;
 use crate::code::render::RenderHost;
 use crate::code::resume as interrupted_code;
 use crate::context::{ContextKey, ContextStore};
+use crate::hold;
 use crate::hooks::authorization::HookRules;
 use crate::hooks::frontend::{run_end as run_outcome, wake_origin};
 use crate::hooks::outbox::claim_message;
@@ -2240,18 +2242,37 @@ impl RunLoop {
             .await;
             NextInput::Hook
         };
+        let space = &assembler.base().space;
+        // While the space is paused or out of budget nothing starts by itself, and group work
+        // the session was offered goes back to the members that can do it.
+        let held = || {
+            let held = held_back(space, &assembler.effective_model_slot().load().model).is_some();
+            if held && let Some(steward) = peer.steward() {
+                steward.offer_work(false);
+            }
+            held
+        };
         // A front end that selects its own mode does so before any run it did not prompt starts,
         // so none starts in a mode it is about to replace.
         let scheduled = async {
             mode_route.front_end_selected().await;
-            futures_lite::future::or(
+            hold::opened(held).await;
+            let next = futures_lite::future::or(
                 futures_lite::future::or(
                     background_wake,
                     futures_lite::future::or(mailbox_wake, peer_wake),
                 ),
                 futures_lite::future::or(resume, futures_lite::future::or(goal_turn, hook)),
             )
-            .await
+            .await;
+            if !held() {
+                return next;
+            }
+            // Only the news behind a hook's turn is gone once it is picked.
+            if matches!(next, NextInput::Hook) {
+                let _ = hook_rewake.try_send(());
+            }
+            NextInput::PauseLifted
         };
         // The id the run picked next takes, held as it is picked and let go when
         // nothing is.
@@ -2337,6 +2358,31 @@ impl RunLoop {
                 .await;
             }
         };
+        // No turn waits for a background shell, so a pause stops it from here. The space is
+        // looked at only while one runs.
+        let paused_shells = async {
+            let Some(tasks) = background else {
+                return future::pending().await;
+            };
+            loop {
+                let changed = tasks.listen();
+                let paused = async {
+                    if tasks.running_shells().is_empty() {
+                        future::pending::<()>().await;
+                    }
+                    hold::paused(space).await;
+                    true
+                };
+                let moved = async {
+                    changed.await;
+                    false
+                };
+                if future::or(paused, moved).await {
+                    tasks.cancel_shells().await;
+                }
+            }
+        };
+        let plan_settled = future::or(plan_settled, paused_shells);
         let (next, armed) = futures_lite::future::or(
             async {
                 if cancel_rx.recv_async().await.is_err() {
@@ -3848,14 +3894,16 @@ mod tests {
     #[cfg(unix)]
     use caudra_providers::{ModelPurpose, model_registry};
     use caudra_storage::autopilot::StoredAutopilot;
-    use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
+    use caudra_storage::background::{
+        ShellJobMetadata, StoredTranscript, TaskRecord, TranscriptWrite,
+    };
     use caudra_storage::goal_log::GoalEnd;
     use caudra_storage::hub_managed::{
         HUB_MANAGED_DIR, SKILLS_DIR as HUB_SKILLS_DIR, SYSTEM_PROMPTS_DIR,
     };
     #[cfg(unix)]
     use caudra_storage::id::SessionId;
-    use caudra_storage::id::{ControllerId, ItemId, MessageId};
+    use caudra_storage::id::{ControllerId, ItemId, MessageId, SpaceId};
     use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
     use caudra_storage::memory_journal::MemoryJournal;
     #[cfg(unix)]
@@ -3945,6 +3993,7 @@ mod tests {
         next_selection, plan_ready, select_plan, sender, told, tool_done,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
+    use crate::hold::tests::{Hold, pause};
     use crate::hooks::handle::HookHandle;
     use crate::hooks::manager::GOAL_ACTIVE;
     use crate::library::{self, Library, LibraryRoots, LiveSession};
@@ -3986,6 +4035,7 @@ mod tests {
     use crate::session::turn::PromptSlotSource;
     use crate::session::{ClientHooks, NativeSubscription, PlanEntry, SelectedMode, SessionEvent};
     use crate::session_fork::{BeforePrompt, last_prompt};
+    use crate::spaces::tests::space;
     use crate::task_guidance::GuidanceEnd;
     #[cfg(unix)]
     use crate::{
@@ -4004,7 +4054,7 @@ mod tests {
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
     use crate::tools::test_support::{NamedMock, stub_ctx_with};
     use crate::tools::{TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
-    use crate::types::{QuestionEvent, SubagentInfo};
+    use crate::types::{QuestionEvent, SubagentInfo, ToolDoneEvent};
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
         McpServerStatus, PermissionsConfig, PromptAdmission, QueueChangeRefusal, QueueDelivery,
@@ -6490,6 +6540,220 @@ mod tests {
                 [0, 1],
                 "{WAKE_AFTER_A_FAILED_SAVE}"
             );
+        });
+    }
+
+    const SPACE: &str = "Release";
+
+    const HELD_BACK: &str =
+        "a held space starts nothing by itself, and what waited runs once it opens";
+
+    const PAUSED_SHELL: &str = "a pause cancels a background shell, which reports after the resume";
+
+    const SHELL_CALL: &str = "background-shell";
+
+    const SHELL_COMMAND: &str = "make watch";
+
+    const SHELL_TIMEOUT_MS: u64 = 120_000;
+
+    /// Puts `session` into a space of its own.
+    fn in_a_space(session: TestSession) -> (TestSession, SpaceId) {
+        let space = space(&session.state_dir, SPACE);
+        let session = TestSession {
+            space: Some(space),
+            ..session
+        };
+        (session, space)
+    }
+
+    /// How many runs started by the time the loop rests.
+    async fn started_at_rest(handle: &InteractiveHandle) -> usize {
+        within(HELD_BACK, loop_rested(handle)).await;
+        handle.run_rx.drain().count()
+    }
+
+    /// Starts a background shell of the main agent that runs until something cancels it, and
+    /// names its task.
+    async fn background_shell(tasks: &BackgroundTasks) -> String {
+        let metadata = ShellJobMetadata {
+            call_id: SHELL_CALL.into(),
+            root_call_id: SHELL_CALL.into(),
+            command: SHELL_COMMAND.into(),
+            workdir: CWD.into(),
+            timeout_ms: SHELL_TIMEOUT_MS,
+            mode: AgentMode::Build.name().into(),
+            eta: None,
+        };
+        let history = SubagentHistoryStore::default();
+        let admitted = tasks
+            .main_scope()
+            .admit_shell(metadata, &history, |cancel, _| async move {
+                cancel.cancelled().await;
+                ToolDoneEvent::error(SHELL_CALL.into(), CANCELLED)
+            })
+            .await
+            .unwrap();
+        let launched = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: SHELL_CALL.into(),
+                content: String::new(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        };
+        tasks.settle_launches(&[launched]).await.unwrap();
+        admitted.task_id
+    }
+
+    #[test_case(Hold::Pause; "paused")]
+    #[test_case(Hold::SpentBudget; "spent")]
+    fn a_wake_waits_while_its_space_is_held(hold: Hold) {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            hold.begin(&session.state_dir, space);
+            let handle = session.spawn_session(true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            let early = started_at_rest(&handle).await;
+            hold.end(&session.state_dir, space);
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(early, 0, "{HELD_BACK}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[0], MAILED), 1, "{HELD_BACK}");
+        });
+    }
+
+    /// The loop was past the space when it paused, so only the look at the pick holds the
+    /// second wake.
+    #[test]
+    fn a_pause_between_two_wakes_holds_the_second() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let handle = session.spawn_session(true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            let first = started_at_rest(&handle).await;
+            pause(&session.state_dir, space, true);
+            SessionMailbox::notify(session_id(), MAILED_AGAIN.into(), true).unwrap();
+            let early = started_at_rest(&handle).await;
+            pause(&session.state_dir, space, false);
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!([first, early], [1, 0], "{HELD_BACK}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[1], MAILED_AGAIN), 1, "{HELD_BACK}");
+        });
+    }
+
+    /// How many runs started by the time the loop took up all hook news, which reaches it before
+    /// the firing of a hook armed after that news goes out.
+    async fn started_after_hook_news(
+        session: &AutomatedSession,
+        handle: &InteractiveHandle,
+    ) -> usize {
+        let hooks = handle.hooks.current().expect(NO_HOOKS);
+        hooks.request(session.arming(WATCHER)).await.unwrap();
+        let fired = firing(&handle.event_rx, WATCHER, FiringStatus::Completed);
+        within(HELD_BACK, fired).await;
+        started_at_rest(handle).await
+    }
+
+    /// The turn rate holds the second message until the clock moves on, so all news of it reaches
+    /// a loop that was past the space as the hold began. A budget holds the space, since a paused
+    /// one would not let hooks run.
+    #[test]
+    fn a_hook_prompt_held_after_its_pick_runs_after_the_raise() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let state = session.state_dir.clone();
+            let session = AutomatedSession::serving(session);
+            session.script(WATCHER, &[ARMED_TRIGGER], &[], LOG_BODY);
+            for messenger in [COURIER, GREETER] {
+                session.script(
+                    messenger,
+                    &[ARMED_TRIGGER],
+                    &[ARM_AT_SPAWN],
+                    &message_body(),
+                );
+            }
+            let one_turn = HooksConfig {
+                turns_per_hour: 1,
+                ..HooksConfig::default()
+            };
+            let handle = session.spawn(one_turn).await;
+            let sent = firing(&handle.hook_events, GREETER, FiringStatus::Completed);
+            within(HELD_BACK, sent).await;
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            let first = started_after_hook_news(&session, &handle).await;
+            Hold::SpentBudget.begin(&state, space);
+            session.clock.advance(TURN_WINDOW);
+            let early = started_after_hook_news(&session, &handle).await;
+            Hold::SpentBudget.end(&state, space);
+            let run = within(HELD_BACK, handle.run_rx.recv_async()).await.unwrap();
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            eof(handle).await;
+
+            assert_eq!([first, early], [1, 0], "{HELD_BACK}");
+            assert_eq!(run.hook_events.len(), 1, "{HELD_BACK}");
+        });
+    }
+
+    #[test]
+    fn a_pause_cancels_the_shells_of_an_idle_session() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let handle = session.spawn_session(true).await;
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            let shell = background_shell(tasks).await;
+            pause(&session.state_dir, space, true);
+            within(PAUSED_SHELL, tasks.notified()).await;
+            let state = tasks.resident_status(&shell).unwrap().state;
+            let early = started_at_rest(&handle).await;
+            pause(&session.state_dir, space, false);
+            let reported = wait_for_task_injection(&handle.event_rx);
+            let (_, origin) = within(PAUSED_SHELL, reported).await;
+            within(PAUSED_SHELL, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(state, CANCELLED_STATE, "{PAUSED_SHELL}");
+            assert_eq!(early, 0, "{HELD_BACK}");
+            assert_eq!(origin.task_id, shell, "{PAUSED_SHELL}");
+        });
+    }
+
+    /// The session claims an item as its poll does. It works in General, which the hub of the
+    /// group knows too.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_session_gives_its_group_work_back() {
+        const GIVEN_BACK: &str = "a held session leaves the work of its group to other members";
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = TestSession {
+                space: Some(GENERAL),
+                ..group_member(&source, false)
+            };
+            pause(&session.state_dir, GENERAL, true);
+            let handle = session.spawn().await;
+            source.publish().await;
+            let peer = handle.peer().current().expect(GIVEN_BACK);
+            let offered = peer.acquire_work().await.unwrap();
+            within(GIVEN_BACK, async {
+                while peer.has_pending() {
+                    loop_rested(&handle).await;
+                }
+            })
+            .await;
+            let early = started_at_rest(&handle).await;
+            let taken = source.member().acquire_work().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(early, 0, "{HELD_BACK}");
+            assert!(offered && taken, "{GIVEN_BACK}: {offered}, {taken}");
         });
     }
 

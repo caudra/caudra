@@ -1,4 +1,5 @@
-//! How a paused space stops the work that runs in it.
+//! How a paused space stops the work that runs in it, and how what would start by itself waits
+//! while a space is held.
 
 use std::pin::pin;
 use std::time::Duration;
@@ -51,17 +52,27 @@ pub(crate) async fn until_paused<T>(
     }
 }
 
+/// Waits as long as `held` says that a space holds back what no person asked for.
+pub(crate) async fn opened(held: impl Fn() -> bool) {
+    while held() {
+        Timer::after(LOOK).await;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::SpaceId;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::Space;
+    use caudra_storage::spaces::{Space, SpaceSpend};
+    use serde_json::{from_value, json};
 
     use super::*;
     use crate::cancel::CancelToken;
 
     const ACTOR: &str = "test";
+    const SPENT: u64 = 10;
+    const RAISED: u64 = 1_000;
 
     pub(crate) fn change(state: &StateDir, space: SpaceId, edit: impl FnOnce(&mut Space)) {
         let database = SessionDatabase::open_state(state).unwrap();
@@ -71,6 +82,46 @@ pub(crate) mod tests {
     /// Pauses `space`, or lets it run again.
     pub(crate) fn pause(state: &StateDir, space: SpaceId, paused: bool) {
         change(state, space, |space| space.paused = paused);
+    }
+
+    /// Gives `space` a budget of `tokens` a month.
+    fn budget(state: &StateDir, space: SpaceId, tokens: u64) {
+        let limits = json!({"budget": {"tokens": tokens, "per": "month"}});
+        change(state, space, |space| {
+            space.limits = from_value(limits).unwrap();
+        });
+    }
+
+    /// What holds a space back.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Hold {
+        Pause,
+        SpentBudget,
+    }
+
+    impl Hold {
+        pub(crate) fn begin(self, state: &StateDir, space: SpaceId) {
+            match self {
+                Self::Pause => pause(state, space, true),
+                Self::SpentBudget => {
+                    budget(state, space, SPENT);
+                    let spent = SpaceSpend {
+                        micros: 0,
+                        tokens: SPENT,
+                    };
+                    let context = SpaceContext::enter(state, None, space).unwrap();
+                    context.charge(spent).unwrap();
+                }
+            }
+        }
+
+        /// Resumes `space`, or raises its budget.
+        pub(crate) fn end(self, state: &StateDir, space: SpaceId) {
+            match self {
+                Self::Pause => pause(state, space, false),
+                Self::SpentBudget => budget(state, space, RAISED),
+            }
+        }
     }
 
     /// What the work handed its token to may outlive it.
