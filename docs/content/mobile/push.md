@@ -49,7 +49,7 @@ A spent [budget](/docs/spaces/limits/#set-a-budget) also waits in the inbox. Its
 - The server skips session alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.
 - Tap a session alert to open the chat.
 
-The public Android lock screen alert shows the session title, or `Caudra session` if there is none, and a generic message. A summary shows only counts. After you unlock, the app can use the first line of the prompt to name an untitled session. Expand the alert to see the command or question.
+The public Android lock screen alert shows the session title, or `Caudra session` if there is none, and a generic message. A summary shows only counts. The alert of a spent budget shows the space and the amount there too. After you unlock, the app can use the first line of the prompt to name an untitled session. Expand the alert to see the command or question.
 
 ## Answer from a notification
 
