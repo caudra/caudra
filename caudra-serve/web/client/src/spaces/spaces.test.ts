@@ -4,8 +4,10 @@ import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionSt
 import type { LinkedNode } from "@/nodes/api"
 import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { ancestors, countsBySpace, divided, inherited, modeCap, PARTS, partOf, pausedBy, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
-import { actorName, affectedText, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, spaceSummary, spendText } from "@/spaces/text"
+import refusals from "@/spaces/fixtures/refusals.json"
+import { allowanceOf, ancestors, countsBySpace, divided, inherited, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { refusalSchema, type LevelOwner, type Refusal } from "@/spaces/refusal"
+import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
 import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
@@ -86,6 +88,34 @@ test("a session counts in its space and every space around it, and nowhere while
     [CANARY]: { running: 0, waiting: 0 },
     [CLIENT]: { running: 0, waiting: 0 },
   })
+})
+
+const PUSH = { tool: "shell", scope: "git push *" }
+const blockedBy = (by: LevelOwner): Refusal => ({ refusal: "blocked", part: "tool", item: "shell", by })
+
+test("what a space blocks can be allowed there, whatever the space was called then", () => {
+  const by = { space: { id: RELEASE, name: "Launch" } }
+  const allowed = (refusal: Refusal) => {
+    const { space, allowance } = allowanceOf(TEST_SPACES, refusal)!
+    return [space.path, allowance]
+  }
+  expect(allowed(blockedBy(by))).toEqual(["Caudra/Release", { part: "tool", item: "shell" }])
+  expect(allowed({ refusal: "blocked_call", call: PUSH, by })).toEqual(["Caudra/Release", { call: PUSH }])
+})
+
+test("nothing else that the limits refused can be allowed in a space", () => {
+  const allowed = refusals.map((refusal) => refusalSchema.parse(refusal)).filter((refusal) => allowanceOf(TEST_SPACES, refusal) !== null)
+  expect(new Set(allowed.map(({ refusal }) => refusal))).toEqual(new Set(["blocked", "blocked_call"]))
+  for (const by of [{ task: "scout" }, { agent: "reviewer" }, { space: { id: "spc_gone", name: "Release" } }]) expect(allowanceOf(TEST_SPACES, blockedBy(by))).toBeNull()
+  expect(allowanceOf({ ...TEST_SPACES, managed_by: "Home hub" }, blockedBy({ space: { id: RELEASE, name: "Release" } }))).toBeNull()
+})
+
+test.each([
+  [{ part: "tool", item: "shell" }, "shell", SHELL_GETS_AROUND],
+  [{ part: "skill", item: "shell" }, "shell", undefined],
+  [{ call: PUSH }, "shell git push *", undefined],
+] as const)("allowing %j is asked about %p", (allowance, item, warning) => {
+  expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${item} in Caudra/Release?`, warning, saved: `Release allows ${item} now.` })
 })
 
 test("a part goes into the document and out of it without touching the others", () => {

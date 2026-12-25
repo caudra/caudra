@@ -12,7 +12,7 @@ import { useSaidSaved } from "#web/spaces/saved"
 import { SetEditor, type Choices } from "#web/spaces/set-editor"
 import type { SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { inherited, partOf, withPart, type Part, type PartValues, type SetPart } from "@/spaces/model"
+import { inherited, partOf, SHELL, withPart, type Part, type PartValues, type SetPart } from "@/spaces/model"
 import type { BlockedCall } from "@/spaces/refusal"
 import {
   ADD_PATTERN,
@@ -36,7 +36,6 @@ import {
 } from "@/spaces/text"
 import { remoteMachines, StoreContext, useApp } from "@/store"
 
-const SHELL = "shell"
 /** The choice of no effort, which no effort is called. */
 const UNSET = "unset"
 const TARGET = "pointer-coarse:min-h-11"

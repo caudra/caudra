@@ -1,9 +1,11 @@
 import type { LinkedNode } from "@/nodes/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
-import { ALL_SPACES, GENERAL, MODES, type Access, type ItemKind, type ItemRef, type ItemSet, type Limits, type Mode, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import type { BlockedCall, Budget } from "@/spaces/refusal"
+import { ALL_SPACES, GENERAL, MODES, type Access, type Allowance, type ItemKind, type ItemRef, type ItemSet, type Limits, type Mode, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
+import type { BlockedCall, Budget, Refusal } from "@/spaces/refusal"
 import type { AppState } from "@/store"
 
+/** The tool that runs commands on this machine. */
+export const SHELL = "shell"
 const MODEL_PARTS = { "models.chat": "chat", "models.decisions": "decisions", "models.embeddings": "embeddings", "models.images": "images" } as const
 type ModelPart = keyof typeof MODEL_PARTS
 export type SetPart = "tools" | "mcp_servers" | "skills" | "profiles" | "websites" | "connections" | "repositories" | "provider_accounts" | ModelPart
@@ -84,6 +86,15 @@ export function modeCap({ default_mode }: SpaceView, machine: LinkedNode): Mode 
   if (default_mode === null) return null
   const below = MODES.slice(0, MODES.indexOf(default_mode))
   return below.find((mode) => machine.instances.some(({ policy }) => policy.max_permission_mode === mode)) ?? null
+}
+
+/** What allows again what `refusal` blocked, and the space that blocked it, as the tree has it now. Null for any other
+ * refusal, for one by a task or an agent, once the space is gone, and where a hub decides over the spaces. */
+export function allowanceOf(view: SpacesView, refusal: Refusal): { space: SpaceView; allowance: Allowance } | null {
+  if (view.managed_by !== null || (refusal.refusal !== "blocked" && refusal.refusal !== "blocked_call")) return null
+  const space = "space" in refusal.by ? spaceOf(view, refusal.by.space.id) : undefined
+  if (space === undefined) return null
+  return { space, allowance: refusal.refusal === "blocked" ? { part: refusal.part, item: refusal.item } : { call: refusal.call } }
 }
 
 /** How much of its budget `space` spent, from 0 to 1 and beyond, null without one. */
