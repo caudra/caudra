@@ -35,7 +35,7 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::project_identity::ProjectId;
-use caudra_storage::spaces::{DaySpend, HubTree, SpaceError};
+use caudra_storage::spaces::{DaySpend, HubTree};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{Notify, mpsc, watch};
@@ -437,9 +437,7 @@ impl HubChannel {
             }
             ProjectsFrame::SpacesReport(report) => {
                 self.spaces = Arc::new(report);
-                for clash in self.take_homes().await? {
-                    tracing::warn!(%node, %clash, "an agent stays in another space than its conversation");
-                }
+                self.take_homes().await?;
                 self.syncing.links.note_spaces(&node, &self.spaces);
                 Ok(())
             }
@@ -450,9 +448,8 @@ impl HubChannel {
         }
     }
 
-    /// Gives what the node made, and its agents, the spaces it last reported,
-    /// and answers why an agent stayed where it was.
-    async fn take_homes(&self) -> Result<Vec<SpaceError>, ProjectsSyncError> {
+    /// Gives what the node made, and its agents, the spaces it last reported.
+    async fn take_homes(&self) -> Result<(), ProjectsSyncError> {
         let (node, spaces) = (self.syncing.node.clone(), Arc::clone(&self.spaces));
         off(&self.sync, move |sync| sync.take_homes(&node, &spaces)).await
     }

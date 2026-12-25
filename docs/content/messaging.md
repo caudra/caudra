@@ -109,7 +109,7 @@ Once you have a second [space](/docs/spaces/), sessions and agents reach only wh
 | Thing | What applies |
 | --- | --- |
 | Names | A name is unique within its space. Two spaces can each have an agent `@release` and a topic `builds`. |
-| Persistent agents | An agent belongs to the space of the project it works in, and moves along with that project. `caudra space move agent <ID> <SPACE>` moves an agent that never had a conversation. |
+| Persistent agents | An agent belongs to the space of the project it works in, and moves along with that project. If the new space already has an agent of that name, an agent on a linked machine gets a number, as in `@release-2`. `caudra space move agent <ID> <SPACE>` moves an agent that never had a conversation. |
 | Topics | A shared topic keeps its name. When `Acme` shares `builds` with `Client`, agents in `Client` that publish to `builds` reach the topic of `Acme`. |
 | Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space its token was created for. That is `General` unless you add `--space`. |
 

@@ -493,12 +493,7 @@ impl HubProjects {
 
     /// Gives what node `node` made the space it has there, unless this hub
     /// decided about it, and its agents the spaces of their conversations.
-    /// Answers why an agent stayed where it was.
-    pub fn take_homes(
-        &self,
-        node: &str,
-        report: &SpacesReport,
-    ) -> Result<Vec<SpaceError>, ProjectsSyncError> {
+    pub fn take_homes(&self, node: &str, report: &SpacesReport) -> Result<(), ProjectsSyncError> {
         let database = self.database();
         let spaces = database.spaces();
         spaces.take_homes(ItemKind::Computer, &report.computers, node)?;
