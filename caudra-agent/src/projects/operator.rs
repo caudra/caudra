@@ -21,7 +21,7 @@ use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, Spac
 use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{
-    BoundFolder, BoundFolders, Folder, ProjectsError, bound, open, project_kind, refused,
+    BoundFolder, BoundFolders, Folder, ProjectsError, answer, bound, open, project_kind, refused,
     sweep_registry,
 };
 use crate::secrets::scope::hand_over_after_hub;
@@ -371,6 +371,18 @@ pub fn unbind_folder(state: &StateDir, local_id: &str) -> Result<(), ProjectsErr
     }
 }
 
+/// Stores whether this machine's folder `local_id` `belongs` to `project`, as
+/// [`answer`] does for a folder by its path.
+pub fn answer_folder(
+    state: &StateDir,
+    local_id: &str,
+    project: ProjectId,
+    belongs: bool,
+) -> Result<bool, ProjectsError> {
+    let folder = own_folder(&open(state)?.project_registry(), local_id)?;
+    answer(state, Path::new(&folder.root), project, belongs)
+}
+
 /// Binds this machine's folder `local_id` to a new project of its own,
 /// named after it. The project takes no evidence, so it draws no other
 /// folder and suggests no merge back.
@@ -394,6 +406,27 @@ pub fn node_folder(
     local_id: &str,
 ) -> Result<NodeBinding, ProjectsError> {
     reported(&open(state)?.project_registry(), node, local_id)
+}
+
+/// Whether node `node` last reported its folder `local_id` as matched to
+/// `project` by Caudra alone.
+pub fn node_folder_guessed(
+    state: &StateDir,
+    node: &str,
+    local_id: &str,
+    project: ProjectId,
+) -> Result<bool, ProjectsError> {
+    let database = open(state)?;
+    let registry = database.project_registry();
+    let decision = reported(&registry, node, local_id)?.decision;
+    let guessed = matches!(decision.state, BindingState::Bound | BindingState::Stale)
+        && decision.decided_by != Some(DecidedBy::Operator);
+    match decision.project {
+        Some(matched) if guessed => {
+            Ok(registry.canonical(matched)? == registry.canonical(project)?)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// A new project for node `node`'s folder `local_id`, named after it, of
