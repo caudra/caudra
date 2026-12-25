@@ -3867,6 +3867,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     rows.iter().map(CodeCall::ledger_name).collect::<Vec<_>>()
                 };
                 let filed = call_each_way().await;
+                assert!(filed.iter().all(|(_, source)| source == "code:apps"));
                 let tools = offered(&fixture.state(), owner, |session| {
                     for (tool, source) in &filed {
                         session.add_tool_usage(tool, source, ToolOutcome::Ok, 1, 1);

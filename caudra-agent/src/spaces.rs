@@ -32,7 +32,7 @@ use crate::code::gateway::{GUARD_NAME_SEPARATOR, guard_name, member_call};
 use crate::code::hosted::hosted_module;
 use crate::code::module::ModuleDoc;
 use crate::code::names::{APPS_MODULE, HISTORY_MODULE, MCP_MODULE};
-use crate::code::output::CALL_SOURCE;
+use crate::code::output::{CALL_SOURCE, SOURCE_SEPARATOR};
 use crate::code::{MODULE_DOCS, pstack};
 use crate::learning::runner::BACKGROUND_TOOLS;
 use crate::mcp::SEPARATOR;
@@ -64,10 +64,9 @@ const ROWLESS_TOOLS: [&str; 5] = [
     "mcp:search",
     "mcp:servers",
 ];
-/// Where the usage of a session says a tool came from, before the name of its
-/// plugin or owner.
+/// Where the usage of a session says a tool of a plugin came from, before the
+/// name of the plugin.
 const SOURCE_LUA: &str = "lua";
-const SOURCE_SEPARATOR: char = ':';
 
 /// Why a session cannot start in the space it was to work in.
 #[derive(Debug, Error)]
@@ -341,20 +340,33 @@ pub fn used_tool(tool: &str, source: &str, installed: &InstalledNames) -> Vec<St
     if let Some(module) = hosted_module(tool) {
         return vec![module.to_owned()];
     }
-    let origin = source.split(SOURCE_SEPARATOR).next().unwrap_or_default();
+    let (origin, module) = match source.split_once(SOURCE_SEPARATOR) {
+        Some((origin, rest)) => (origin, Some(rest)),
+        None => (source, None),
+    };
     match origin {
-        CALL_SOURCE => used_call(tool, installed),
+        CALL_SOURCE => used_call(tool, module, installed),
         SOURCE_LUA | SOURCE_LOCAL => vec![tool.to_owned()],
         SOURCE_NATIVE if tool_names().any(|name| name == tool) => vec![tool.to_owned()],
         _ => Vec::new(),
     }
 }
 
-/// [`used_tool`] for a `call` in a snippet, such as `history.search`.
-fn used_call(call: &str, installed: &InstalledNames) -> Vec<String> {
+/// [`used_tool`] for a `call` in a snippet, such as `history.search`. An older
+/// row has no `module`, so what is installed now decides what it can have been.
+fn used_call(call: &str, module: Option<&str>, installed: &InstalledNames) -> Vec<String> {
     let Some((server, member)) = call.split_once(SEPARATOR) else {
         return Vec::new();
     };
+    if let Some(module) = module {
+        let name = guard_name(module, server, member);
+        let is_there = match module {
+            MCP_MODULE => true,
+            APPS_MODULE if server != APPS_MODULE => installed.apps.contains_key(server),
+            _ => tool_names().any(|known| known == name),
+        };
+        return is_there.then_some(name).into_iter().collect();
+    }
     let of_module = [server, member].join(GUARD_NAME_SEPARATOR);
     if tool_names().any(|name| name == of_module) {
         return vec![of_module];
@@ -924,6 +936,12 @@ pub(crate) mod tests {
     #[test_case("history.gone", CALL_SOURCE, &[]; "a_module_call_that_is_gone")]
     #[test_case("builds.run", CALL_SOURCE, &["apps:builds.run"]; "an_app")]
     #[test_case("lab.run", CALL_SOURCE, &["apps:lab.run", "mcp:lab.run"]; "an_app_named_like_a_server")]
+    #[test_case("lab.run", "code:apps", &["apps:lab.run"]; "a_call_of_the_app_of_two_named_alike")]
+    #[test_case("lab.run", "code:mcp", &["mcp:lab.run"]; "a_call_of_the_server_of_two_named_alike")]
+    #[test_case("history.search", "code:mcp", &["mcp:history.search"]; "a_server_named_like_a_module")]
+    #[test_case("history.search", "code:history", &["history:search"]; "a_module_call_that_names_its_module")]
+    #[test_case("history.gone", "code:history", &[]; "a_module_call_that_is_gone_since")]
+    #[test_case("gone.run", "code:apps", &[]; "an_app_that_is_gone")]
     #[test_case("github.list_issues", CALL_SOURCE, &["mcp:github.list_issues"]; "a_server_only_a_project_has")]
     #[test_case("deploy", "lua:ship", &["deploy"]; "a_plugin")]
     #[test_case("shell", "native:workcell", &["shell"]; "a_tool_of_caudra")]

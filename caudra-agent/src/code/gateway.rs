@@ -683,7 +683,8 @@ impl Gateway {
         (printed, result_repeats(&output.result, &answers))
     }
 
-    fn begin(&self, call: CodeCall) -> usize {
+    fn begin(&self, module: &str, mut call: CodeCall) -> usize {
+        call.module = Some(module.to_owned());
         let index = {
             let mut calls = self.calls();
             calls.push(call.clone());
@@ -830,7 +831,7 @@ impl Gateway {
         let guarded = guard_name(module, &row.server, &row.tool);
         let input = row.input.clone();
         let picked = module == MCP_MODULE && self.0.ctx.permissions.picked(&row.server);
-        let index = self.begin(row);
+        let index = self.begin(module, row);
         let mut child = self.child(index);
         let started = Instant::now();
         let authorized = authorize(
@@ -983,7 +984,7 @@ impl Gateway {
         } = plan;
         row.title = Some(format!("{}{RESUMED_SUFFIX}", row.called_as));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        let index = self.begin(row);
+        let index = self.begin(module.doc().namespace, row);
         self.wait_out(module, index, Instant::now(), &call, handle)
             .await
     }
@@ -1088,7 +1089,7 @@ impl Gateway {
             });
         }
         if let Some(error) = refusal {
-            let index = self.begin(row);
+            let index = self.begin(module, row);
             return Err(self.refused(index, Instant::now(), error));
         }
         row.title = Some(self.0.ctx.registry.resolve_header(
@@ -1097,7 +1098,7 @@ impl Gateway {
             &self.0.ctx.permissions.project_cwd(),
         ));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        Ok(self.begin(row))
+        Ok(self.begin(module, row))
     }
 
     /// Runs `tool` with `input` through tool dispatch for the row at `index`, for at most
@@ -1368,7 +1369,7 @@ impl Gateway {
         if let Err(spent) = self.within_allowance() {
             return Some(spent);
         }
-        let index = self.begin(unplanned_row(doc, call));
+        let index = self.begin(doc.namespace, unplanned_row(doc, call));
         self.refused(index, Instant::now(), refusal).err()
     }
 
@@ -1381,7 +1382,7 @@ impl Gateway {
             && !ctx.call_allowance.is_spent()
             && ctx.space.refusal_in(&error.message).is_some()
         {
-            let index = self.begin(unplanned_row(doc, call));
+            let index = self.begin(doc.namespace, unplanned_row(doc, call));
             self.settle(
                 index,
                 Instant::now(),
@@ -3601,6 +3602,19 @@ mod tests {
                     HOSTED_TOOL,
                     "history.search",
                     "stub.read_resource",
+                ]
+            );
+            let in_code = filed
+                .iter()
+                .filter(|(_, source, _)| source.starts_with(CALL_SOURCE));
+            assert_eq!(
+                in_code
+                    .map(|(tool, source, _)| (tool.as_str(), source.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    (LOOKUP_TOOL, "code:mcp"),
+                    ("history.search", "code:history"),
+                    ("stub.read_resource", "code:mcp"),
                 ]
             );
             let tools = offered(&state, GENERAL, |session| {
