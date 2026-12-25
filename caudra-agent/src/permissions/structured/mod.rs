@@ -49,12 +49,11 @@ pub use matching::{
 };
 use matching::{
     filesystem_subtree_digest, is_filesystem_browse_subject, is_filesystem_read_access,
-    is_filesystem_read_kind, is_filesystem_read_subject, normalized_filesystem_path,
-    resource_value_digest, strict_http_url, url_origin_digest, url_subtree_digest,
-    url_subtree_roots,
+    is_filesystem_read_subject, normalized_filesystem_path, resource_value_digest, strict_http_url,
+    url_origin_digest, url_subtree_digest, url_subtree_roots,
 };
 pub(in crate::permissions) use matching::{
-    kind_noun, trusted_command_observation, trusted_shell_request,
+    is_filesystem_read_kind, kind_noun, trusted_command_observation, trusted_shell_request,
 };
 pub use opacity::{OPACITY_ATTRIBUTE, ScriptLanguage, ShellOpacity, UnknownShellOpacity};
 pub(super) use options::BROAD_SHELL_PHRASE;

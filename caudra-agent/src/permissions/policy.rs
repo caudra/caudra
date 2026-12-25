@@ -1,21 +1,22 @@
 use super::enforce::{AutoEligibility, UnaskedStanding};
 use super::pattern_matching::CompiledPattern;
+use super::structured::is_filesystem_read_kind;
 use super::{
     DECISION_SOURCE_AUTO, DECISION_SOURCE_AUTOPILOT_ONCE, DECISION_SOURCE_RULE,
     DECISION_SOURCE_YOLO, NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint,
     PermissionBroker, PermissionExecutorKind, PermissionLifetime, PermissionManager,
-    PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
-    PermissionResourceKind, PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
-    PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX,
-    StructuredPermissionEffect, StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
-    normalize_configured_selector, permission_rule_intersects_request,
+    PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceConstraint,
+    PermissionResourceKind, PermissionResourceSelector, PermissionRisk, PermissionRuleRecord,
+    PermissionSubject, PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE,
+    SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect, StructuredPermissionRule, ToolGuard,
+    command_pattern, hex_encode, normalize_configured_selector, permission_rule_intersects_request,
 };
 use crate::decisions::{DecisionContext, Decisions};
 use crate::hooks::authorization::{
     ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, is_arming, registrations_of,
 };
 use crate::session::prompt_submit::PromptSubmitHook;
-use crate::tools::{CODE_TOOL_NAME, native};
+use crate::tools::{CODE_TOOL_NAME, PermissionIntent, PermissionScopes, native};
 use caudra_config::limits::Refusal;
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
@@ -36,12 +37,14 @@ use futures_lite::future::{self, Boxed};
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::MutexGuard;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use thiserror::Error;
@@ -103,13 +106,15 @@ pub(super) const PROJECT_READ_TOOLS: &[&str] = &[
     "view_image",
 ];
 
+const FILE_READ_TOOL: &str = "file_read";
+const FILE_WRITE_TOOL: &str = "file_write";
 /// The file tools whose deny rules on a file also hold the tools that read files on their own,
 /// by the names rules give them and by their contracts.
-const FILE_READ_RULE_TOOLS: &[&str] = &["file_read", "read"];
+const FILE_READ_RULE_TOOLS: &[&str] = &[FILE_READ_TOOL, "read"];
 const FILE_READ_RULE_CONTRACTS: &[&str] = &["file.read.v1"];
 /// The file tools whose deny rules on a file also hold the tools that write files on their own.
 const FILE_WRITE_RULE_TOOLS: &[&str] = &[
-    "file_write",
+    FILE_WRITE_TOOL,
     "file_edit",
     "file_apply_patch",
     "write",
@@ -947,13 +952,11 @@ fn file_denial(
     request: &PermissionRequest,
 ) -> Option<StructuredPermissionRule> {
     rule.resources.retain(|constraint| {
-        matches!(
-            constraint.kind,
-            PermissionResourceKind::File | PermissionResourceKind::Directory
-        ) && constraint
-            .access
-            .as_ref()
-            .is_none_or(|held| *held == access)
+        is_filesystem_read_kind(&constraint.kind)
+            && constraint
+                .access
+                .as_ref()
+                .is_none_or(|held| *held == access)
     });
     if rule.resources.is_empty() {
         return None;
@@ -966,6 +969,24 @@ fn file_denial(
     rule.arguments = PermissionArgumentConstraint::Unconstrained;
     rule.family = None;
     Some(rule)
+}
+
+/// The files and folders of `request` as the file tools would ask for them, looking through a
+/// folder being a way to read it.
+fn on_files(request: &PermissionRequest) -> PermissionRequest {
+    let mut files = request.clone();
+    files
+        .resources
+        .retain(|resource| is_filesystem_read_kind(&resource.kind));
+    for resource in &mut files.resources {
+        if matches!(
+            resource.access,
+            Some(PermissionResourceAccess::List | PermissionResourceAccess::Search)
+        ) {
+            resource.access = Some(PermissionResourceAccess::Read);
+        }
+    }
+    files
 }
 
 /// One constraint per resource kind the request carries, because a configured
@@ -1395,8 +1416,31 @@ impl PermissionManager {
         Ok(rules)
     }
 
+    /// Refuses `file` when the walls or the limits around the agent keep the file tools off it,
+    /// for a call that reads or writes a file it does not ask for.
+    pub(crate) fn check_file(&self, file: PermissionResource) -> Result<(), PermissionPolicyError> {
+        self.check_walls(slice::from_ref(&file))?;
+        let tool = match file.access {
+            Some(PermissionResourceAccess::Write) => FILE_WRITE_TOOL,
+            _ => FILE_READ_TOOL,
+        };
+        let intent = PermissionIntent::new(
+            PermissionScopes::single(file.value.clone()),
+            vec![file],
+            PermissionRisk::Low,
+        );
+        self.check_limits(&PermissionRequest::from_intent(
+            String::new(),
+            ToolKey::native(tool),
+            &intent,
+            Value::Null,
+            &self.project_cwd(),
+        ))
+    }
+
     /// Refuses `request` when it asks for a website or makes a call that the
-    /// limits of the agent's space, or of its task, block.
+    /// limits of the agent's space, or of its task, block. A file a limit keeps
+    /// from a file tool is kept from every tool that asks for it.
     pub(super) fn check_limits(
         &self,
         request: &PermissionRequest,
@@ -1416,15 +1460,13 @@ impl PermissionManager {
             allowed.map_err(|blocked| refused(blocked.into()))?;
         }
         let project = self.project_cwd();
+        let files = LazyCell::new(|| on_files(request));
         for (owner, call, denial) in view.limits().blocked_calls() {
-            let files = holds_file_denials(&request.tool)
-                .then(|| configured_file_denial(denial, request, &project))
-                .transpose()?
-                .flatten();
-            if compile_configured_rule(denial, request, &project)?
-                .iter()
-                .chain(&files)
-                .any(|denial| permission_rule_intersects_request(denial, request))
+            let named = compile_configured_rule(denial, request, &project)?
+                .is_some_and(|denial| permission_rule_intersects_request(&denial, request));
+            if named
+                || configured_file_denial(denial, &files, &project)?
+                    .is_some_and(|denial| permission_rule_intersects_request(&denial, &files))
             {
                 return Err(PermissionPolicyError(format!("{owner} blocks {call}")));
             }
@@ -2515,16 +2557,27 @@ mod tests {
         tool: &str,
         access: PermissionResourceAccess,
     ) -> PermissionRequest {
-        let cwd = manager.project_cwd();
-        let resource = filesystem_permission_resource(
+        path_request(
+            manager,
+            tool,
             PermissionResourceKind::File,
-            Path::new(OUTSIDE_DOCUMENT),
+            OUTSIDE_DOCUMENT,
             access,
-            &cwd,
-        );
+        )
+    }
+
+    fn path_request(
+        manager: &PermissionManager,
+        tool: &str,
+        kind: PermissionResourceKind,
+        path: &str,
+        access: PermissionResourceAccess,
+    ) -> PermissionRequest {
+        let cwd = manager.project_cwd();
+        let resource = filesystem_permission_resource(kind, Path::new(path), access, &cwd);
         let intent = PermissionIntent::new(
             PermissionScopes {
-                scopes: vec![OUTSIDE_DOCUMENT.to_owned()],
+                scopes: vec![path.to_owned()],
                 ..PermissionScopes::default()
             },
             vec![resource],
@@ -2627,6 +2680,8 @@ mod tests {
     #[test_case("file_write", "drawing", PermissionResourceAccess::Read, false; "no_read_with_a_write")]
     #[test_case("file_read", "docs", PermissionResourceAccess::Read, true; "a_read_by_another_tool")]
     #[test_case("file_read", "file_read", PermissionResourceAccess::Read, true; "a_read")]
+    #[test_case("file_read", "view_image", PermissionResourceAccess::Read, true; "a_look_at_an_image")]
+    #[test_case("file_write", "file_edit", PermissionResourceAccess::Write, true; "a_change_by_another_file_tool")]
     fn a_space_blocks_files(
         blocked: &str,
         tool: &str,
@@ -2637,6 +2692,41 @@ mod tests {
         block_calls(&manager, blocked, OUTSIDE_DOCUMENT);
         let request = file_request(&manager, tool, access);
         assert_eq!(manager.check_limits(&request).is_err(), refused);
+    }
+
+    #[test_case("/elsewhere", true; "the_folder")]
+    #[test_case("/elsewhere/deep", true; "a_folder_in_it")]
+    #[test_case("/", false; "a_folder_above_it")]
+    fn a_space_that_blocks_reading_a_folder_blocks_a_search_in_it(folder: &str, refused: bool) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, "file_read", "/elsewhere/**");
+        let request = path_request(
+            &manager,
+            "file_grep",
+            PermissionResourceKind::Directory,
+            folder,
+            PermissionResourceAccess::Search,
+        );
+        assert_eq!(manager.check_limits(&request).is_err(), refused);
+    }
+
+    #[test_case("file_read", PermissionResourceAccess::Read, true; "a_read")]
+    #[test_case("file_read", PermissionResourceAccess::Write, false; "no_write_with_a_read")]
+    #[test_case("file_edit", PermissionResourceAccess::Write, true; "a_write")]
+    fn a_space_blocks_a_file_nobody_asks_for(
+        blocked: &str,
+        access: PermissionResourceAccess,
+        refused: bool,
+    ) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, blocked, OUTSIDE_DOCUMENT);
+        let file = filesystem_permission_resource(
+            PermissionResourceKind::File,
+            Path::new(OUTSIDE_DOCUMENT),
+            access,
+            &manager.project_cwd(),
+        );
+        assert_eq!(manager.check_file(file).is_err(), refused);
     }
 
     #[test_case("https://docs.example.com/guide", false; "a_page_of_the_website")]

@@ -34,6 +34,7 @@ use image::ImageFormat;
 use jiff::Timestamp;
 use serde_json::Value;
 
+use crate::permissions::PermissionResourceAccess;
 use crate::tools::image_bytes::{prepare, tokens_of_pixels};
 use crate::tools::json_repair::ToolSpend;
 use crate::tools::registry::{
@@ -251,7 +252,8 @@ impl ToolInvocation for ImageGenerateCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             for reference in &self.local(ctx)?.references {
-                ctx.check_open(reference).await?;
+                ctx.check_unasked(reference, PermissionResourceAccess::Read)
+                    .await?;
             }
             Ok(None)
         })

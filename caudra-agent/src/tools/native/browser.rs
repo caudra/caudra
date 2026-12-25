@@ -846,6 +846,10 @@ impl ToolInvocation for BrowserCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             let Request::Upload(upload) = &self.request else {
+                if let Some(path) = self.writes() {
+                    ctx.check_unasked(path, PermissionResourceAccess::Write)
+                        .await?;
+                }
                 return Ok(None);
             };
             let accesses: Vec<(&Path, PermissionResourceAccess)> = upload

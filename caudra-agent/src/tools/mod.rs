@@ -39,6 +39,7 @@ use crate::AnswerBroker;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -56,8 +57,8 @@ use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
 use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
 use crate::permissions::{
-    PermissionManager, PermissionResourceAccess, PermissionResourceKind,
-    filesystem_permission_resource,
+    PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
+    PermissionResourceKind, filesystem_permission_resource,
 };
 use crate::secrets::SessionSecrets;
 use crate::template::Vars;
@@ -716,7 +717,32 @@ impl ToolContext {
 
     /// Refuses the file a call names as `named` when the agent's space does
     /// not open it, for calls that look at a file before they ask for it.
-    pub(crate) async fn check_open(&self, named: &str) -> Result<(), ToolError> {
+    pub async fn check_open(&self, named: &str) -> Result<(), ToolError> {
+        self.check_file(
+            named,
+            PermissionResourceAccess::Read,
+            |permissions, file| permissions.check_walls(slice::from_ref(&file)),
+        )
+        .await
+    }
+
+    /// Refuses `access` to the file a call names as `named` where the file
+    /// tools would be refused it, for calls that never ask for that file.
+    pub(crate) async fn check_unasked(
+        &self,
+        named: &str,
+        access: PermissionResourceAccess,
+    ) -> Result<(), ToolError> {
+        self.check_file(named, access, PermissionManager::check_file)
+            .await
+    }
+
+    async fn check_file(
+        &self,
+        named: &str,
+        access: PermissionResourceAccess,
+        check: fn(&PermissionManager, PermissionResource) -> Result<(), PermissionPolicyError>,
+    ) -> Result<(), ToolError> {
         let cwd = self.permissions.project_cwd();
         let Ok(path) = resolve_path(named, &cwd) else {
             return Ok(());
@@ -724,11 +750,11 @@ impl ToolContext {
         let file = filesystem_permission_resource(
             PermissionResourceKind::File,
             Path::new(&path),
-            PermissionResourceAccess::Read,
+            access,
             &cwd,
         );
         let permissions = Arc::clone(&self.permissions);
-        smol::unblock(move || permissions.check_walls(&[file]))
+        smol::unblock(move || check(&permissions, file))
             .await
             .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))
     }

@@ -2251,6 +2251,7 @@ pub async fn unasked_read_target(ctx: &ToolContext, name: &str, input: &Value) -
     if ctx.local_tools.contains_key(name)
         || ctx.permissions.tool_guard().is_some()
         || !ctx.tool_available(name)
+        || ctx.space.check(LimitPart::Tool, name).is_err()
     {
         return None;
     }

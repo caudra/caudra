@@ -370,6 +370,7 @@ impl TypstCall {
         if let Some(created) = self.created.get() {
             return Ok(created);
         }
+        ctx.check_open(&self.raw_path).await?;
         let (raw, template, cwd) = (
             self.raw_path.clone(),
             self.template.clone().unwrap_or_default(),

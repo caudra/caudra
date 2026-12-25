@@ -5,6 +5,7 @@ use super::diagnostics::{prompt_reason, prompt_reason_message};
 use super::manager::{ObservedPatterns, PERMISSION_POLL_INTERVAL};
 use super::policy::TRUSTED_UNSCOPED_TOOLS;
 use super::structured::trusted_shell_request;
+use super::walls::places;
 use super::{
     AutoNote, AutopilotNote, DECISION_SOURCE_AUTO, DECISION_SOURCE_RULE,
     DECISION_SOURCE_USER_ABORT, DECISION_SOURCE_YOLO, DEFAULT_DENY_GUIDANCE,
@@ -15,8 +16,8 @@ use super::{
     PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionSubject,
     PolicyRule, PromptReason, ResourceCoverage, RuleOrigin, ShellOpacity,
     StructuredPermissionDecision, StructuredPermissionEffect, answer_log_fields, command_pattern,
-    normalize_scope_path, permission_rule_intersects_request, permission_rules_resource_standing,
-    prompt_forcing_reason, remove_pending, subject_kind_and_contract, uncovered_resource_summary,
+    permission_rule_intersects_request, permission_rules_resource_standing, prompt_forcing_reason,
+    remove_pending, subject_kind_and_contract, uncovered_resource_summary,
     update_presentation_coverage,
 };
 use crate::AnswerBroker;
@@ -113,8 +114,7 @@ pub(super) fn exact_local_plan_write(
             && !resources.is_empty()
             && resources.iter().all(|resource| {
                 resource.access == Some(PermissionResourceAccess::Write)
-                    && normalize_scope_path(&resource.value, cwd)
-                        == normalize_scope_path(&plan_path.display().to_string(), cwd)
+                    && places(&resource.value, cwd) == places(&plan_path.to_string_lossy(), cwd)
             })
     })
 }

@@ -893,6 +893,25 @@ impl Input {
         }
     }
 
+    /// The files and folders Workcell looks at before the call asks for them.
+    fn paths(&self) -> Vec<&str> {
+        match self {
+            Self::FileRead(input) => vec![input.file_path.as_str()],
+            Self::FileGlob(input) => input.path.as_deref().into_iter().collect(),
+            Self::FileGrep(input) => input.path.as_deref().into_iter().collect(),
+            Self::FileWrite(input) => vec![input.file_path.as_str()],
+            Self::FileEdit(input) => vec![input.file_path.as_str()],
+            Self::FileApplyPatch(input) => patch::paths(&input.patch_text),
+            Self::Index(input) => vec![input.path.as_str()],
+            Self::Websearch(_)
+            | Self::Webfetch(_)
+            | Self::Shell(_)
+            | Self::SourceCodeContext(_)
+            | Self::SourceCodeRefs(_)
+            | Self::Environment => Vec::new(),
+        }
+    }
+
     fn parse(kind: ToolKind, input: Value) -> Result<Self, String> {
         match kind {
             ToolKind::FileRead => parse_input("file_read", input).map(Self::FileRead),
@@ -966,6 +985,9 @@ impl WorkcellInvocation {
             .as_ref()
         {
             return Ok(prepared.intent.clone());
+        }
+        for path in self.input.paths() {
+            ctx.check_open(path).await?;
         }
         let project = ctx.permissions.project_cwd();
         let prepared = match &self.input {

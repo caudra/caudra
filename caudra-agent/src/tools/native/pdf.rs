@@ -276,6 +276,9 @@ impl PdfCall {
         if let Some(files) = self.files.get() {
             return Ok(files);
         }
+        for named in self.raw.iter().chain(&self.options.out) {
+            ctx.check_open(named).await?;
+        }
         let (raw, out, cwd) = (
             self.raw.clone(),
             self.options.out.clone(),
