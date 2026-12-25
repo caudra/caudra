@@ -21,6 +21,7 @@ pub mod nudge;
 pub use child_guard::ChildGuard;
 pub mod headless;
 pub mod history;
+pub mod hold;
 pub mod incognito;
 pub mod learning;
 pub mod mailbox;

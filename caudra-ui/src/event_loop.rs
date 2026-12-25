@@ -98,6 +98,7 @@ use caudra_agent::incognito::Host as IncognitoHost;
 use caudra_agent::native::QueueNotice;
 use caudra_agent::permissions::{PermissionManager, PluginRuleStore};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
+use caudra_agent::restart::is_held_notice;
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, HostImplemented, PlanImplementation, QueueControl,
     QueueOutcome, QueuePrompt, QueueRequest, SessionCommand as ControlRequest, Transition,
@@ -497,7 +498,8 @@ impl SessionStatus {
 }
 
 enum PendingCompletion {
-    WaitingForQueueDrain(Notification),
+    /// `None` for a turn that goes on by itself, whose end nobody is alerted to.
+    WaitingForQueueDrain(Option<Notification>),
     Due(Notification),
 }
 
@@ -529,9 +531,9 @@ impl RunNotificationState {
     fn on_done(&mut self, event: &AgentEvent) {
         let (notification, outcome) = match event {
             AgentEvent::Done { reason, .. } => (
-                Notification::TurnComplete {
+                Some(Notification::TurnComplete {
                     response: self.response_candidate.take(),
-                },
+                }),
                 match reason {
                     DoneReason::EndTurn => Some(PaneState::Done),
                     DoneReason::Cancelled => None,
@@ -540,9 +542,16 @@ impl RunNotificationState {
                     }
                 },
             ),
-            AgentEvent::Error { .. } => {
+            AgentEvent::Error { message } => {
                 self.response_candidate = None;
-                (Notification::error_completion(), Some(PaneState::Error))
+                if is_held_notice(message) {
+                    (None, None)
+                } else {
+                    (
+                        Some(Notification::error_completion()),
+                        Some(PaneState::Error),
+                    )
+                }
             }
             _ => return,
         };
@@ -553,7 +562,7 @@ impl RunNotificationState {
     fn on_drain(&mut self) {
         self.pending_completion = match self.pending_completion.take() {
             Some(PendingCompletion::WaitingForQueueDrain(notification)) => {
-                Some(PendingCompletion::Due(notification))
+                notification.map(PendingCompletion::Due)
             }
             pending => pending,
         };
@@ -6503,7 +6512,7 @@ mod tests {
     use super::*;
     use crate::app::queue::REMOTE_PROMPT;
     use crate::app::tests::hook_runtime::LinkedHooks;
-    use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
+    use crate::app::tests::{paused_notice, plan_app, private_tempdir, queued_run, test_app};
     use crate::app::{Mode, PlanState, RESTORE_RUN_ID};
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::computers_modal::tests::no_machines;
@@ -7620,6 +7629,26 @@ mod tests {
             PaneState::Error
         );
         state.on_queue_item_consumed();
+        assert_eq!(
+            state
+                .pane_status(PaneStatus::new(PaneState::Idle), false)
+                .state,
+            PaneState::Idle
+        );
+    }
+
+    #[test]
+    fn a_held_end_is_no_failed_pane() {
+        let mut state = RunNotificationState::default();
+        state.on_done(&AgentEvent::Error {
+            message: paused_notice(),
+        });
+        assert!(state.waiting_for_drain());
+        state.on_drain();
+        assert_eq!(
+            state.reconcile(None, SessionStatus::Idle, true, false),
+            None
+        );
         assert_eq!(
             state
                 .pane_status(PaneStatus::new(PaneState::Idle), false)

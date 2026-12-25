@@ -83,6 +83,7 @@ use crate::decisions::{
     memory_nudge as memory_nudge_decision, push_fitting, question_tool_nudge, redact_decision_text,
     redacted_excerpt, todo_nudge as todo_nudge_decision,
 };
+use crate::hold;
 use crate::hooks::handle::HookHandle;
 use crate::hooks::outbox::claim_message;
 use crate::mcp::McpSession;
@@ -94,7 +95,7 @@ use crate::nudge::Nudge;
 use crate::peers::{PeerClaim, PeerSession};
 use crate::permissions::PermissionManager;
 use crate::prompt::{HOOKS_MARKER, HostContract};
-use crate::restart::is_resume_nudge;
+use crate::restart::{held_end, is_resume_nudge};
 use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
 use crate::session::prompt_submit::{
@@ -121,7 +122,7 @@ use crate::{
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
 use caudra_config::decisions::{DecisionThresholds, FeatureMode};
-use caudra_config::limits::LimitPart;
+use caudra_config::limits::{LimitPart, Refusal};
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
@@ -1230,11 +1231,11 @@ impl<'h> Agent<'h> {
         caudra_providers::tokens::loaded().await;
         self.goal_blocks = 0;
         if let Some(name) = self.active_prompt_profile_name.as_deref() {
-            self.space
+            // A pause is left to the first request, by which the prompt is in the history.
+            let view = self.space.current()?;
+            view.limits()
                 .check(LimitPart::Profile, name)
-                .map_err(|refusal| AgentError::Config {
-                    message: refusal.to_string(),
-                })?;
+                .map_err(Refusal::from)?;
             self.prompt_profiles
                 .resolve(Some(name))
                 .map_err(|error| AgentError::Config {
@@ -1385,7 +1386,19 @@ impl<'h> Agent<'h> {
         if let Some(peers) = &self.peers {
             peers.resume_commission();
         }
-        let mut result = self.run_retrying(peer_wake).await;
+        let space = self.space.clone();
+        let (trigger, token) = self.cancel.child();
+        let outer = mem::replace(&mut self.cancel, token);
+        let (mut result, pause) =
+            hold::until_paused(&space, trigger, self.run_retrying(peer_wake)).await;
+        self.cancel = outer;
+        // A person who stopped the run meanwhile has the last word.
+        if let Some(refusal) = pause
+            && matches!(result, Err(AgentError::Cancelled))
+            && !self.cancel.is_cancelled()
+        {
+            result = Err(refusal.into());
+        }
         if let Some(peers) = &self.peers {
             peers.end_turn();
         }
@@ -1407,6 +1420,13 @@ impl<'h> Agent<'h> {
             .peers
             .as_ref()
             .is_some_and(PeerSession::take_interrupted);
+        // A turn that goes on by itself leaves the wakes on.
+        let held = held_end(
+            &result,
+            self.config.resume_interrupted,
+            self.cancel.is_cancelled(),
+        )
+        .is_some();
         let reason = match result {
             Ok(reason) => reason,
             Err(AgentError::Cancelled) => {
@@ -1478,11 +1498,13 @@ impl<'h> Agent<'h> {
                     });
                 }
                 self.publish_prepared_context();
-                if let Some(background) = &self.background {
+                if !held && let Some(background) = &self.background {
                     background.suppress_wakes();
                 }
                 self.settle_peer_work(None).await;
-                self.suppress_peer_wakes();
+                if !held {
+                    self.suppress_peer_wakes();
+                }
                 self.close_peer_session();
                 return Err(e);
             }
@@ -6925,6 +6947,7 @@ mod tests {
     use crate::agent::RefreshedContext;
     use crate::agent::SettingsChange;
     use crate::agent::goal_progress::MAX_STALLED_TURNS;
+    use crate::agent::history::RUN_FAILED_PREFIX;
     use crate::agent::mention_preamble::test_support::{pdf_bytes, register_text_read};
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
@@ -6933,6 +6956,7 @@ mod tests {
     use crate::code::typst::skill::typst_skill;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
+    use crate::hold::tests::{change, pause};
     use crate::mcp::tool_names;
     use crate::media::load_stored_media;
     use crate::memory::relevance::RECALL_OPEN;
@@ -6951,8 +6975,8 @@ mod tests {
     use crate::tools::registry::ToolSource;
     use crate::tools::test_support::{NamedMock, SERVING_ACCOUNT, api_key_account};
     use crate::tools::{
-        CODE_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect,
-        audited_local_tool, local_tool,
+        CODE_TOOL_NAME, LocalToolResult, SHELL_TOOL_NAME, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME,
+        ToolEffect, audited_local_tool, local_tool,
     };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId, StoredSession};
@@ -14969,6 +14993,158 @@ mod tests {
             )));
             tasks.shutdown().await.unwrap();
         });
+    }
+
+    #[track_caller]
+    fn assert_paused(ended: Result<DoneReason, AgentError>) {
+        assert!(
+            matches!(
+                &ended,
+                Err(AgentError::Refused(refusal)) if matches!(**refusal, Refusal::Paused { .. })
+            ),
+            "{ended:?}"
+        );
+    }
+
+    #[test]
+    fn a_pause_during_a_reply_ends_the_run_as_refused() {
+        const PARTIAL: &str = "partial answer";
+        smol::block_on(async {
+            let fixture = Fixture::new(DecidedBy::Operator);
+            let provider = StubStreamProvider {
+                delta: Some(PARTIAL),
+                ..Default::default()
+            };
+            let mut history = History::new(Vec::new());
+            let (mut agent, events) = make_agent_configured(provider, &mut history, |params| {
+                params.space = fixture.context(fixture.home);
+            });
+
+            let (ended, ()) = future::zip(agent.run(default_input()), async {
+                while !matches!(
+                    events.recv_async().await.unwrap().event,
+                    AgentEvent::TextDelta { .. }
+                ) {}
+                pause(&fixture.state, fixture.home, true);
+            })
+            .await;
+            drop(agent);
+
+            assert_paused(ended);
+            let texts: Vec<_> = history
+                .as_slice()
+                .iter()
+                .filter_map(Message::first_text_content)
+                .collect();
+            assert!(
+                matches!(
+                    texts[..],
+                    [.., partial, marker]
+                        if partial.starts_with(PARTIAL) && marker.starts_with(RUN_FAILED_PREFIX)
+                ),
+                "{texts:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_prompt_with_a_profile_stays_in_the_history_of_a_paused_space() {
+        smol::block_on(async {
+            let fixture = Fixture::new(DecidedBy::Operator);
+            pause(&fixture.state, fixture.home, true);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _events) =
+                make_agent_configured(StubStreamProvider::default(), &mut history, |params| {
+                    params.space = fixture.context(fixture.home);
+                });
+
+            let ended = agent.run(default_input()).await;
+            drop(agent);
+
+            assert_paused(ended);
+            let prompt = default_input().message;
+            assert!(
+                history
+                    .as_slice()
+                    .iter()
+                    .any(|message| message.first_text_content() == Some(&prompt))
+            );
+        });
+    }
+
+    /// Ends the turn of `space` whose one tool call is `shell`.
+    async fn run_with_shell(
+        space: SpaceContext,
+        cancel: CancelToken,
+        shell: impl Fn(Value, ToolContext) -> LocalToolResult + Send + Sync + 'static,
+    ) -> Result<DoneReason, AgentError> {
+        let provider = MockProvider::new(vec![
+            tool_use_response(SHELL_TOOL_NAME, json!({})),
+            text_response(StopReason::EndTurn),
+        ]);
+        let mut history = History::new(Vec::new());
+        let (agent, _events) =
+            make_agent_configured(provider, &mut history, |params| params.space = space);
+        let shell = HashMap::from([(SHELL_TOOL_NAME.to_owned(), local_tool(shell))]);
+        agent
+            .with_cancel(cancel)
+            .with_local_tools(Arc::new(shell))
+            .run(default_input())
+            .await
+    }
+
+    #[test]
+    fn a_pause_stops_a_shell_of_the_turn() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, home) = (fixture.state.clone(), fixture.home);
+        let run = run_with_shell(fixture.context(home), CancelToken::none(), move |_, ctx| {
+            let state = state.clone();
+            Box::pin(async move {
+                pause(&state, home, true);
+                ctx.cancel.cancelled().await;
+                Err(TEST_TOOL_ERROR.into())
+            })
+        });
+
+        assert_paused(smol::block_on(run));
+    }
+
+    #[test]
+    fn a_pause_of_an_inner_space_leaves_an_outer_run_alone() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, outer, inner) = (fixture.state.clone(), fixture.home, fixture.other);
+        change(&state, inner, |space| space.parent = Some(outer));
+        let inner_context = fixture.context(inner);
+        let run = run_with_shell(fixture.context(outer), CancelToken::none(), move |_, _| {
+            let (state, inner_context) = (state.clone(), inner_context.clone());
+            Box::pin(async move {
+                pause(&state, inner, true);
+                hold::paused(&inner_context).await;
+                Ok(TEST_TOOL_RESULT.into())
+            })
+        });
+
+        assert_eq!(smol::block_on(run).unwrap(), DoneReason::EndTurn);
+    }
+
+    #[test]
+    fn a_person_who_stops_a_pausing_run_ends_it_as_cancelled() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, home) = (fixture.state.clone(), fixture.home);
+        let (stop, cancel) = CancelToken::new();
+        let stop = Mutex::new(Some(stop));
+        let run = run_with_shell(fixture.context(home), cancel, move |_, ctx| {
+            let state = state.clone();
+            let stop = stop.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                pause(&state, home, true);
+                ctx.cancel.cancelled().await;
+                stop.cancel();
+                Err(TEST_TOOL_ERROR.into())
+            })
+        });
+
+        assert_eq!(smol::block_on(run).unwrap(), DoneReason::Cancelled);
     }
 
     #[test]

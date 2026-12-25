@@ -1,6 +1,7 @@
 //! A session reopened after Caudra stopped in the middle of work: what the previous process left
 //! unfinished, what each call that never settled says now, and the one-shot reminder a resumed
-//! agent reads before it carries on.
+//! agent reads before it carries on. A turn that a paused space or a spent budget ended goes on
+//! by the same reminder.
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -8,7 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use caudra_config::ResumeInterrupted;
-use caudra_providers::{ContentBlock, HistoryItem, HistoryItemKind, Message, Role, expand_message};
+use caudra_config::limits::Refusal;
+use caudra_providers::{
+    AgentError, ContentBlock, HistoryItem, HistoryItemKind, Message, Role, expand_message,
+};
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::sessions::StoredOpenRun;
 use caudra_storage::shell_history::ShellExecutionRecord;
@@ -18,6 +22,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tracing::warn;
 
+use crate::DoneReason;
 use crate::background::BROWSER_WAIT_INTERRUPTED;
 use crate::code::resume::{self, CodeResume};
 
@@ -30,6 +35,10 @@ const SHUT_DOWN: &str = "Caudra was shut down";
 const WHILE_WORKING: &str = "while you were working";
 const WHILE_WAITING: &str = "while you were waiting on background work";
 const REOPENED: &str = "The session has been reopened.";
+const LIMIT_STOPPED: &str = "This turn stopped because of a limit";
+const LIMIT_LIFTED: &str = "The limit no longer holds.";
+const GOES_ON_RESUMED: &str = "This turn goes on when the space is resumed.";
+const GOES_ON_RAISED: &str = "This turn goes on then, or as soon as the budget is raised.";
 const INTERRUPTED_HEADING: &str = "Interrupted:";
 const LINE_MARK: &str = "- ";
 pub const CALL_INTERRUPTED: &str = "Interrupted: Caudra stopped while this call ran. Its effects are unknown and it was not run again.";
@@ -267,13 +276,15 @@ pub trait Resumer {
     fn resume_code(&mut self, code_resume: CodeResume);
 }
 
-/// The main chat's reminder after a restart, held for its next run.
+/// The main chat's reminder after a restart or a limit, held for its next run.
 pub(crate) struct HeldResume {
     pub(crate) nudge: Message,
     /// Whether the session starts that run on its own.
     pub(crate) starts: bool,
     /// Whether that run picks the cut-off turn back up.
     pub(crate) resume: bool,
+    /// Whether a limit ended that turn. It then goes on beside work that still runs.
+    pub(crate) limited: bool,
 }
 
 impl RestoredInterruption {
@@ -311,6 +322,16 @@ impl RestoredInterruption {
             restored.reminder = reminder;
         }
         self.0.changed.notify(usize::MAX);
+    }
+
+    /// Holds the turn `refusal` ended until the limit lets it go on. A reminder no run read yet
+    /// stays the one it reads.
+    pub fn hold_turn(&self, refusal: &Refusal) {
+        let mut held = held_turn(refusal);
+        if let Some((unread, _)) = self.take_reminder() {
+            held.nudge = unread;
+        }
+        self.hold(Some(held));
     }
 
     /// Resolves once the session owes a run of its own that resumes what was cut off. A resume a
@@ -481,11 +502,19 @@ impl RestoredInterruption {
     }
 
     /// Whether the session owes a run of its own that resumes what was cut off.
-    pub(crate) fn resume_owed(&self) -> bool {
+    pub fn resume_owed(&self) -> bool {
         self.restored()
             .reminder
             .as_ref()
             .is_some_and(|held| held.starts)
+    }
+
+    /// Whether what it owes is a turn a limit ended.
+    pub(crate) fn limited(&self) -> bool {
+        self.restored()
+            .reminder
+            .as_ref()
+            .is_some_and(|held| held.limited)
     }
 
     /// The reminder the starting run reads, and whether it picks the cut-off turn back up.
@@ -503,6 +532,7 @@ impl RestoredInterruption {
             nudge,
             starts: false,
             resume: false,
+            limited: false,
         }));
     }
 }
@@ -632,6 +662,7 @@ impl Interruption {
             nudge: Message::synthetic(self.main_nudge(true)?),
             starts: self.resumes_at_once(),
             resume: self.main == MainState::Working,
+            limited: false,
         })
     }
 
@@ -942,7 +973,54 @@ pub fn job_line(job: &InterruptedJob, resumed: bool) -> String {
     }
 }
 
-/// Whether `text` is the reminder [`nudge`] writes.
+/// The limit that ended a turn the session takes up again by itself, unless a person stopped it.
+pub(crate) fn held_end(
+    result: &Result<DoneReason, AgentError>,
+    resume_interrupted: ResumeInterrupted,
+    cancelled: bool,
+) -> Option<&Refusal> {
+    match result {
+        Err(AgentError::Refused(refusal))
+            if refusal.is_temporary()
+                && resume_interrupted == ResumeInterrupted::Auto
+                && !cancelled =>
+        {
+            Some(refusal)
+        }
+        _ => None,
+    }
+}
+
+/// What resumes the turn `refusal` ended.
+fn held_turn(refusal: &Refusal) -> HeldResume {
+    HeldResume {
+        nudge: Message::synthetic(format!(
+            "{NUDGE_OPEN}{HEADING_DETAIL_SEPARATOR}{MAIN_TURN}\n{LIMIT_STOPPED}: {refusal}. {LIMIT_LIFTED}\n{RECONCILE}\n{NUDGE_CLOSE}"
+        )),
+        starts: true,
+        resume: true,
+        limited: true,
+    }
+}
+
+/// What a person reads when `refusal` ends a turn that goes on by itself.
+pub fn held_notice(refusal: &Refusal) -> String {
+    let goes_on = match refusal {
+        Refusal::Paused { .. } => GOES_ON_RESUMED,
+        _ => GOES_ON_RAISED,
+    };
+    format!("{refusal}. {goes_on}")
+}
+
+/// Whether `message` is a [`held_notice`], for a front end that hears of the end by its text
+/// alone.
+pub fn is_held_notice(message: &str) -> bool {
+    [GOES_ON_RESUMED, GOES_ON_RAISED]
+        .iter()
+        .any(|goes_on| message.ends_with(goes_on))
+}
+
+/// Whether `text` is the reminder a resumed agent reads first.
 pub fn is_resume_nudge(text: &str) -> bool {
     text.strip_prefix(NUDGE_OPEN)
         .is_some_and(|rest| rest.starts_with('\n') || rest.starts_with(HEADING_DETAIL_SEPARATOR))
@@ -1055,14 +1133,16 @@ pub fn agent_lines(
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::{ExecutionId, InvocationId};
+    use caudra_config::limits::LevelOwner;
+    use caudra_storage::id::{ExecutionId, InvocationId, SpaceId};
     use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionState};
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Wake, Waker};
 
     use futures_lite::future;
-    use serde_json::json;
+    use jiff::civil::Date;
+    use serde_json::{from_value, json};
     use test_case::test_case;
 
     use super::*;
@@ -1292,6 +1372,57 @@ mod tests {
     #[test_case(listing_reminder().replacen(LISTED, &format!("{LISTED}\n{PASTED_QUESTION}"), 1); "a_question_among_the_listed_lines")]
     fn a_prompt_quoting_a_reminder_is_no_task_reminder(text: String) {
         assert!(!is_task_nudge(&text));
+    }
+
+    const SPACE: &str = "Acme";
+
+    fn acme() -> LevelOwner {
+        LevelOwner::Space {
+            id: SpaceId::generate(),
+            name: SPACE.into(),
+        }
+    }
+
+    fn paused() -> Refusal {
+        Refusal::Paused { by: acme() }
+    }
+
+    fn spent() -> Refusal {
+        Refusal::Spent {
+            by: acme(),
+            budget: from_value(json!({"usd": 20, "per": "day"})).unwrap(),
+            next: Date::constant(2026, 12, 25),
+        }
+    }
+
+    #[test_case(paused(), "The space \"Acme\" is paused. This turn goes on when the space is resumed."; "paused")]
+    #[test_case(spent(), "The space \"Acme\" has spent its budget of $20 a day; it starts over on 2026-12-25 (UTC). This turn goes on then, or as soon as the budget is raised."; "spent")]
+    fn a_held_notice_is_recognised(refusal: Refusal, text: &str) {
+        let notice = held_notice(&refusal);
+        assert_eq!(notice, text);
+        assert!(is_held_notice(&notice));
+        assert!(!is_held_notice(&refusal.to_string()));
+    }
+
+    #[test]
+    fn a_held_turn_names_its_limit() {
+        const LIMIT_LINE: &str = "This turn stopped because of a limit: The space \"Acme\" is paused. The limit no longer holds.";
+        let held = held_turn(&paused());
+        let nudge = held.nudge.first_text_content().unwrap();
+        assert!(is_resume_nudge(nudge), "{nudge}");
+        assert_eq!(nudge.lines().nth(2), Some(LIMIT_LINE));
+    }
+
+    #[test_case(paused(), ResumeInterrupted::Auto, false => true; "a_pause")]
+    #[test_case(paused(), ResumeInterrupted::Auto, true => false; "a_pause_beside_a_persons_stop")]
+    #[test_case(paused(), ResumeInterrupted::Ask, false => false; "a_pause_under_ask")]
+    #[test_case(Refusal::Gone, ResumeInterrupted::Auto, false => false; "a_lasting_limit")]
+    fn only_a_passing_limit_holds_a_turn(
+        refusal: Refusal,
+        resume_interrupted: ResumeInterrupted,
+        cancelled: bool,
+    ) -> bool {
+        held_end(&Err(refusal.into()), resume_interrupted, cancelled).is_some()
     }
 
     #[test_case("<system-reminder>\n# Background work\n</system-reminder>"; "another_reminder")]

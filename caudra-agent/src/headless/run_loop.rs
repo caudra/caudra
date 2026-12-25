@@ -9,12 +9,14 @@ use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
+use caudra_config::limits::Refusal;
 use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_hooks::event::StartedBy;
 use caudra_hooks::request::{OutboxClaim, SessionSignal};
 use caudra_hooks::snapshot::SettleBlocker;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{self, Provider};
+use caudra_providers::spending::held_back;
 use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
@@ -36,8 +38,8 @@ use super::{
     SessionChoices, SessionShares, SessionStore, SessionSwaps, StoredTaskHistories, SwapLedger,
     SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest,
     announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
-    count_autopilot_continuation, goal_kickoff_input, implement_message, let_flushes_go,
-    lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
+    count_autopilot_continuation, drop_held_turn, goal_kickoff_input, implement_message,
+    let_flushes_go, lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
     prepare_background_transition, publish_stored_permissions, record_aside_spend, record_plan,
     record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, restored_modes, resume_choice, routed_mode, save_mode_in_force,
@@ -60,6 +62,7 @@ use crate::code::CodeSession;
 use crate::code::render::RenderHost;
 use crate::code::resume as interrupted_code;
 use crate::context::{ContextKey, ContextStore};
+use crate::hold;
 use crate::hooks::authorization::HookRules;
 use crate::hooks::frontend::{run_end as run_outcome, wake_origin};
 use crate::hooks::outbox::claim_message;
@@ -69,7 +72,9 @@ use crate::peers::hub::{ControlSave, ControlSaver, ControlSaving};
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
 use crate::permissions::PermissionManager;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
-use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, RestoredWork};
+use crate::restart::{
+    self, HeldNotice, Interruption, RestoredInterruption, RestoredWork, held_end, held_notice,
+};
 use crate::secrets::SecretVaults;
 use crate::session::changes::{ChangeStores, RevertPending, SessionChanges};
 use crate::session::control::{
@@ -1617,7 +1622,12 @@ impl RunLoop {
             NextInput::Implement => self.implement().await?,
             NextInput::Hook => self.hook_input()?,
             NextInput::Transition(request) => {
-                return ControlFlow::Break(self.transition(request).await);
+                let head = self.history.item_head();
+                let cut = self.transition(request).await;
+                if self.history.item_head() != head {
+                    drop_held_turn(&self.held_resume, &self.store).await;
+                }
+                return ControlFlow::Break(cut);
             }
         };
         self.settle_input(&mut input, &mut batched, picked.automatic, keeps_stamp)
@@ -1683,28 +1693,33 @@ impl RunLoop {
         let result = self
             .run_turn(turn, batched, event_tx, &cancel, run_kind)
             .await;
-        let cancelled = self.end_turn(run, stop, &cancel, &result).await;
+        let (cancelled, held) = self.end_turn(run, stop, &cancel, &result).await;
 
         if let Err(ref e) = result {
             error!(error = %e, "agent error");
             let _ = error_tx.send(AgentEvent::Error {
-                message: e.user_message(),
+                message: held.map_or_else(|| e.user_message(), held_notice),
             });
-            queued_run
-                .iter_mut()
-                .for_each(|run| run.fail(&self.session_queue));
+            if held.is_none() {
+                queued_run
+                    .iter_mut()
+                    .for_each(|run| run.fail(&self.session_queue));
+            }
         }
 
         let ended_badly = match &result {
             _ if cancelled && self.session_queue.stopping() => None,
             _ if cancelled => Some(WAKES_SUPPRESSED_STOP_REQUESTED),
             Ok(reason) => suppression_after_done(*reason),
-            Err(_) => Some(WAKES_SUPPRESSED_RUN_ERROR),
+            Err(_) => held.is_none().then_some(WAKES_SUPPRESSED_RUN_ERROR),
         };
         if let Some(reason) = ended_badly {
             change_wakes(&mut self.held_wakes, &self.host_events, |wakes| {
                 wakes.suppress(reason);
             });
+        }
+        if cancelled && !self.session_queue.stopping() {
+            drop_held_turn(&self.held_resume, &self.store).await;
         }
 
         self.save_run(
@@ -1849,6 +1864,12 @@ impl RunLoop {
         (next, armed)
     }
 
+    /// Whether the session's space is paused, or out of budget for the model it runs on.
+    fn space_held(&self) -> bool {
+        let slot = self.assembler.effective_model_slot().load();
+        held_back(&self.assembler.base().space, &slot.model).is_some()
+    }
+
     /// Waits for the input the scheduler admits next, with the run it armed and the id held
     /// for that run.
     async fn wait_for_pick(&self) -> (NextInput, Option<ArmedRun>, u64) {
@@ -1988,7 +2009,11 @@ impl RunLoop {
             mailbox.as_ref().is_some_and(SessionMailbox::wake_pending)
                 && admitted(AutomaticInput::Wake)
         };
-        let resume_due = || held_resume.resume_owed() && admitted(AutomaticInput::Resume);
+        let resume_due = || {
+            held_resume.resume_owed()
+                && (admitted(AutomaticInput::Resume)
+                    || held_resume.limited() && admitted(AutomaticInput::Wake))
+        };
         let peer_pending = || peer.current().is_some_and(|peer| peer.has_pending());
         let peer_due = || {
             peer.steward()
@@ -2240,18 +2265,36 @@ impl RunLoop {
             .await;
             NextInput::Hook
         };
+        // While the space is paused or out of budget nothing starts by itself, and group work
+        // the session was offered goes back to the members that can do it.
+        let held = || {
+            let held = self.space_held();
+            if held && let Some(steward) = peer.steward() {
+                steward.offer_work(false);
+            }
+            held
+        };
         // A front end that selects its own mode does so before any run it did not prompt starts,
         // so none starts in a mode it is about to replace.
         let scheduled = async {
             mode_route.front_end_selected().await;
-            futures_lite::future::or(
+            hold::opened(held).await;
+            let next = futures_lite::future::or(
                 futures_lite::future::or(
                     background_wake,
                     futures_lite::future::or(mailbox_wake, peer_wake),
                 ),
                 futures_lite::future::or(resume, futures_lite::future::or(goal_turn, hook)),
             )
-            .await
+            .await;
+            if !held() {
+                return next;
+            }
+            // Only the news behind a hook's turn is gone once it is picked.
+            if matches!(next, NextInput::Hook) {
+                let _ = hook_rewake.try_send(());
+            }
+            NextInput::PauseLifted
         };
         // The id the run picked next takes, held as it is picked and let go when
         // nothing is.
@@ -2337,6 +2380,31 @@ impl RunLoop {
                 .await;
             }
         };
+        // No turn waits for a background shell, so a pause stops it from here. The space is
+        // looked at only while one runs.
+        let paused_shells = async {
+            let Some(tasks) = background else {
+                return future::pending().await;
+            };
+            loop {
+                let changed = tasks.listen();
+                let paused = async {
+                    if tasks.running_shells().is_empty() {
+                        future::pending::<()>().await;
+                    }
+                    hold::paused(&assembler.base().space).await;
+                    true
+                };
+                let moved = async {
+                    changed.await;
+                    false
+                };
+                if future::or(paused, moved).await {
+                    tasks.cancel_shells().await;
+                }
+            }
+        };
+        let plan_settled = future::or(plan_settled, paused_shells);
         let (next, armed) = futures_lite::future::or(
             async {
                 if cancel_rx.recv_async().await.is_err() {
@@ -2535,13 +2603,15 @@ impl RunLoop {
         raced
     }
 
-    /// Stops the session's work between runs, and holds its wakes unless the stop closes the
-    /// session: a session closed with its process wakes on the next load as it would have.
+    /// Stops the session's work between runs, and holds its wakes and drops the turn it owes
+    /// unless the stop closes the session: a session closed with its process wakes on the next
+    /// load as it would have.
     async fn stop(&mut self) {
         let Self {
             background,
             cancels,
             goal,
+            held_resume,
             held_wakes,
             host_events,
             peer,
@@ -2558,6 +2628,7 @@ impl RunLoop {
             change_wakes(held_wakes, host_events, |wakes| {
                 wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
             });
+            drop_held_turn(held_resume, store).await;
         }
         let barrier = store.lock().await.as_mut().map(|store| {
             held_wakes.save(&mut store.session.meta);
@@ -3338,6 +3409,7 @@ impl RunLoop {
         started: Instant,
         deliveries: &mut Deliveries,
     ) {
+        let space_held = self.space_held();
         let Self {
             client_hooks,
             hooks,
@@ -3389,7 +3461,9 @@ impl RunLoop {
         }
         let closes_interruption = run_notice.close();
         held_resume.supersede();
-        let resumed = held_resume.take_reminder().is_some_and(|(nudge, resume)| {
+        // A run the space refuses leaves the reminder to the one that goes on.
+        let reminder = (!space_held).then(|| held_resume.take_reminder()).flatten();
+        let resumed = reminder.is_some_and(|(nudge, resume)| {
             input.preamble.insert(0, nudge);
             input.resume |= resume;
             resume
@@ -3567,19 +3641,21 @@ impl RunLoop {
     }
 
     /// Ends the run, and stops the session's work when the run did not end its turn. Whether
-    /// the run was cancelled.
-    async fn end_turn(
+    /// the run was cancelled, and the limit that ended a turn that goes on by itself, whose work
+    /// goes on too.
+    async fn end_turn<'result>(
         &mut self,
         run: ArmedRun,
         stop: Task<bool>,
         cancel: &CancelToken,
-        result: &Result<DoneReason, AgentError>,
-    ) -> bool {
+        result: &'result Result<DoneReason, AgentError>,
+    ) -> (bool, Option<&'result Refusal>) {
         let Self {
             assembler,
             background,
             cancel_rx,
             cancels,
+            held_resume,
             sidecars,
             work_stop,
             ..
@@ -3590,12 +3666,20 @@ impl RunLoop {
         run.finish();
         sidecars.after_turn(assembler);
 
-        if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
+        let held = held_end(
+            result,
+            assembler.base().config.resume_interrupted,
+            cancelled,
+        );
+        if let Some(refusal) = held {
+            cancels.bump_epoch();
+            held_resume.hold_turn(refusal);
+        } else if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
             cancels.bump_epoch();
             cancel_rx.drain();
             work_stop.stop(background.as_ref()).await;
         }
-        cancelled
+        (cancelled, held)
     }
 
     /// Saves the run, and settles or owes what it delivered.
@@ -3614,6 +3698,7 @@ impl RunLoop {
             #[cfg(test)]
             forward_hold,
             forwarder_flush,
+            held_resume,
             held_wakes,
             history,
             peer,
@@ -3641,9 +3726,10 @@ impl RunLoop {
                 store.kill_unfinished_subagents();
             }
             store.settle_open_run(
-                background
-                    .as_ref()
-                    .is_some_and(BackgroundTasks::interrupting),
+                held_resume.resume_owed()
+                    || background
+                        .as_ref()
+                        .is_some_and(BackgroundTasks::interrupting),
             );
             held_wakes.save(&mut store.session.meta);
             Some(store.stage_run(
@@ -3799,7 +3885,9 @@ mod tests {
     use super::*;
     use crate::agent::subagent::BUILD_FROM_READ_ONLY;
     use crate::background::RestartSeen;
-    use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer, StopCause, nudge};
+    use crate::restart::{
+        NOTHING_AWAITS_RESUME, NUDGE_OPEN, ResumeOffer, StopCause, is_held_notice, nudge,
+    };
     use crate::session::control::{PENDING_MESSAGE_ERR, QueueControl, STORED_MESSAGE_ERR};
 
     use std::collections::{HashMap, HashSet};
@@ -3848,14 +3936,16 @@ mod tests {
     #[cfg(unix)]
     use caudra_providers::{ModelPurpose, model_registry};
     use caudra_storage::autopilot::StoredAutopilot;
-    use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
+    use caudra_storage::background::{
+        ShellJobMetadata, StoredTranscript, TaskRecord, TranscriptWrite,
+    };
     use caudra_storage::goal_log::GoalEnd;
     use caudra_storage::hub_managed::{
         HUB_MANAGED_DIR, SKILLS_DIR as HUB_SKILLS_DIR, SYSTEM_PROMPTS_DIR,
     };
     #[cfg(unix)]
     use caudra_storage::id::SessionId;
-    use caudra_storage::id::{ControllerId, ItemId, MessageId};
+    use caudra_storage::id::{ControllerId, ItemId, MessageId, SpaceId};
     use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
     use caudra_storage::memory_journal::MemoryJournal;
     #[cfg(unix)]
@@ -3945,6 +4035,7 @@ mod tests {
         next_selection, plan_ready, select_plan, sender, told, tool_done,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
+    use crate::hold::tests::{Hold, pause};
     use crate::hooks::handle::HookHandle;
     use crate::hooks::manager::GOAL_ACTIVE;
     use crate::library::{self, Library, LibraryRoots, LiveSession};
@@ -3986,6 +4077,7 @@ mod tests {
     use crate::session::turn::PromptSlotSource;
     use crate::session::{ClientHooks, NativeSubscription, PlanEntry, SelectedMode, SessionEvent};
     use crate::session_fork::{BeforePrompt, last_prompt};
+    use crate::spaces::tests::space;
     use crate::task_guidance::GuidanceEnd;
     #[cfg(unix)]
     use crate::{
@@ -4004,7 +4096,7 @@ mod tests {
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
     use crate::tools::test_support::{NamedMock, stub_ctx_with};
     use crate::tools::{TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
-    use crate::types::{QuestionEvent, SubagentInfo};
+    use crate::types::{QuestionEvent, SubagentInfo, ToolDoneEvent};
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
         McpServerStatus, PermissionsConfig, PromptAdmission, QueueChangeRefusal, QueueDelivery,
@@ -6490,6 +6582,674 @@ mod tests {
                 [0, 1],
                 "{WAKE_AFTER_A_FAILED_SAVE}"
             );
+        });
+    }
+
+    const SPACE: &str = "Release";
+
+    const HELD_BACK: &str =
+        "a held space starts nothing by itself, and what waited runs once it opens";
+
+    const PAUSED_SHELL: &str = "a pause cancels a background shell, which reports after the resume";
+
+    const SHELL_CALL: &str = "background-shell";
+
+    const SHELL_COMMAND: &str = "make watch";
+
+    const SHELL_TIMEOUT_MS: u64 = 120_000;
+
+    /// Puts `session` into a space of its own.
+    fn in_a_space(session: TestSession) -> (TestSession, SpaceId) {
+        let space = space(&session.state_dir, SPACE);
+        let session = TestSession {
+            space: Some(space),
+            ..session
+        };
+        (session, space)
+    }
+
+    /// How many runs started by the time the loop rests.
+    async fn started_at_rest(handle: &InteractiveHandle) -> usize {
+        within(HELD_BACK, loop_rested(handle)).await;
+        handle.run_rx.drain().count()
+    }
+
+    /// Starts a background shell of the main agent that runs until something cancels it, and
+    /// names its task.
+    async fn background_shell(tasks: &BackgroundTasks) -> String {
+        let metadata = ShellJobMetadata {
+            call_id: SHELL_CALL.into(),
+            root_call_id: SHELL_CALL.into(),
+            command: SHELL_COMMAND.into(),
+            workdir: CWD.into(),
+            timeout_ms: SHELL_TIMEOUT_MS,
+            mode: AgentMode::Build.name().into(),
+            eta: None,
+        };
+        let history = SubagentHistoryStore::default();
+        let admitted = tasks
+            .main_scope()
+            .admit_shell(metadata, &history, |cancel, _| async move {
+                cancel.cancelled().await;
+                ToolDoneEvent::error(SHELL_CALL.into(), CANCELLED)
+            })
+            .await
+            .unwrap();
+        let launched = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: SHELL_CALL.into(),
+                content: String::new(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        };
+        tasks.settle_launches(&[launched]).await.unwrap();
+        admitted.task_id
+    }
+
+    #[test_case(Hold::Pause; "paused")]
+    #[test_case(Hold::SpentBudget; "spent")]
+    fn a_wake_waits_while_its_space_is_held(hold: Hold) {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            hold.begin(&session.state_dir, space);
+            let handle = session.spawn_session(true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            let early = started_at_rest(&handle).await;
+            hold.end(&session.state_dir, space);
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(early, 0, "{HELD_BACK}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[0], MAILED), 1, "{HELD_BACK}");
+        });
+    }
+
+    /// The loop was past the space when it paused, so only the look at the pick holds the
+    /// second wake.
+    #[test]
+    fn a_pause_between_two_wakes_holds_the_second() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let handle = session.spawn_session(true).await;
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            let first = started_at_rest(&handle).await;
+            pause(&session.state_dir, space, true);
+            SessionMailbox::notify(session_id(), MAILED_AGAIN.into(), true).unwrap();
+            let early = started_at_rest(&handle).await;
+            pause(&session.state_dir, space, false);
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!([first, early], [1, 0], "{HELD_BACK}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(mentions(&requests[1], MAILED_AGAIN), 1, "{HELD_BACK}");
+        });
+    }
+
+    /// How many runs started by the time the loop took up all hook news, which reaches it before
+    /// the firing of a hook armed after that news goes out.
+    async fn started_after_hook_news(
+        session: &AutomatedSession,
+        handle: &InteractiveHandle,
+    ) -> usize {
+        let hooks = handle.hooks.current().expect(NO_HOOKS);
+        hooks.request(session.arming(WATCHER)).await.unwrap();
+        let fired = firing(&handle.event_rx, WATCHER, FiringStatus::Completed);
+        within(HELD_BACK, fired).await;
+        started_at_rest(handle).await
+    }
+
+    /// The turn rate holds the second message until the clock moves on, so all news of it reaches
+    /// a loop that was past the space as the hold began. A budget holds the space, since a paused
+    /// one would not let hooks run.
+    #[test]
+    fn a_hook_prompt_held_after_its_pick_runs_after_the_raise() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let state = session.state_dir.clone();
+            let session = AutomatedSession::serving(session);
+            session.script(WATCHER, &[ARMED_TRIGGER], &[], LOG_BODY);
+            for messenger in [COURIER, GREETER] {
+                session.script(
+                    messenger,
+                    &[ARMED_TRIGGER],
+                    &[ARM_AT_SPAWN],
+                    &message_body(),
+                );
+            }
+            let one_turn = HooksConfig {
+                turns_per_hour: 1,
+                ..HooksConfig::default()
+            };
+            let handle = session.spawn(one_turn).await;
+            let sent = firing(&handle.hook_events, GREETER, FiringStatus::Completed);
+            within(HELD_BACK, sent).await;
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            let first = started_after_hook_news(&session, &handle).await;
+            Hold::SpentBudget.begin(&state, space);
+            session.clock.advance(TURN_WINDOW);
+            let early = started_after_hook_news(&session, &handle).await;
+            Hold::SpentBudget.end(&state, space);
+            let run = within(HELD_BACK, handle.run_rx.recv_async()).await.unwrap();
+            within(HELD_BACK, wait_for_turn(&handle.event_rx)).await;
+            eof(handle).await;
+
+            assert_eq!([first, early], [1, 0], "{HELD_BACK}");
+            assert_eq!(run.hook_events.len(), 1, "{HELD_BACK}");
+        });
+    }
+
+    #[test]
+    fn a_pause_cancels_the_shells_of_an_idle_session() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let handle = session.spawn_session(true).await;
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            let shell = background_shell(tasks).await;
+            pause(&session.state_dir, space, true);
+            within(PAUSED_SHELL, tasks.notified()).await;
+            let state = tasks.resident_status(&shell).unwrap().state;
+            let early = started_at_rest(&handle).await;
+            pause(&session.state_dir, space, false);
+            let reported = wait_for_task_injection(&handle.event_rx);
+            let (_, origin) = within(PAUSED_SHELL, reported).await;
+            within(PAUSED_SHELL, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(state, CANCELLED_STATE, "{PAUSED_SHELL}");
+            assert_eq!(early, 0, "{HELD_BACK}");
+            assert_eq!(origin.task_id, shell, "{PAUSED_SHELL}");
+        });
+    }
+
+    /// The session claims an item as its poll does. It works in General, which the hub of the
+    /// group knows too.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_session_gives_its_group_work_back() {
+        const GIVEN_BACK: &str = "a held session leaves the work of its group to other members";
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = TestSession {
+                space: Some(GENERAL),
+                ..group_member(&source, false)
+            };
+            pause(&session.state_dir, GENERAL, true);
+            let handle = session.spawn().await;
+            source.publish().await;
+            let peer = handle.peer().current().expect(GIVEN_BACK);
+            let offered = peer.acquire_work().await.unwrap();
+            within(GIVEN_BACK, async {
+                while peer.has_pending() {
+                    loop_rested(&handle).await;
+                }
+            })
+            .await;
+            let early = started_at_rest(&handle).await;
+            let taken = source.member().acquire_work().await.unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(early, 0, "{HELD_BACK}");
+            assert!(offered && taken, "{GIVEN_BACK}: {offered}, {taken}");
+        });
+    }
+
+    const HELD_TURN: &str =
+        "a turn a limit stopped goes on by itself once, as soon as the limit lets it";
+
+    const DROPPED_TURN: &str =
+        "a turn a person stopped or took back never goes on, not after a reopening either";
+
+    const OFFER_KEPT: &str = "a stop leaves what `ask` offers to continue";
+
+    const SPACE_PAUSED: &str = "The space \"Release\" is paused";
+
+    const FAILED_MARKER: &str = "[Run failed: ";
+
+    const RESUMED_SUMMARY: &str = "main turn";
+
+    /// Which of the runs started so far nobody prompted.
+    fn automatic_runs(handle: &InteractiveHandle) -> Vec<bool> {
+        handle.run_rx.try_iter().map(|run| run.automatic).collect()
+    }
+
+    fn stored_open_run(session: &TestSession) -> Option<StoredOpenRun> {
+        StoredSession::load(session_id(), &session.state_dir)
+            .unwrap()
+            .meta
+            .open_run
+    }
+
+    /// How often the last request says each of `texts`.
+    fn last_mentions<const TEXTS: usize>(
+        session: &TestSession,
+        texts: [&str; TEXTS],
+    ) -> [usize; TEXTS] {
+        let requests = session.provider.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        texts.map(|text| mentions(last, text))
+    }
+
+    /// What the runs that ended by the time the loop rests failed with.
+    async fn errors_at_rest(handle: &InteractiveHandle) -> Vec<String> {
+        within(HELD_TURN, loop_rested(handle)).await;
+        errors(handle)
+    }
+
+    /// Prompts a session whose space is held, and answers what its run failed with.
+    async fn refused(handle: &InteractiveHandle, text: &str) -> Vec<String> {
+        handle.queue.prompt(prompt(text)).unwrap();
+        errors_at_rest(handle).await
+    }
+
+    /// Waits for the run that takes up the turn `PROMPT` started, which ended with `notices`,
+    /// and checks that it is the only one and reads why the turn stopped.
+    async fn goes_on_once(session: &TestSession, handle: InteractiveHandle, notices: &[String]) {
+        within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+        within(HELD_TURN, loop_rested(&handle)).await;
+        let runs = automatic_runs(&handle);
+        shutdown_interactive(handle).await;
+
+        assert!(
+            matches!(notices, [notice] if is_held_notice(notice)),
+            "{HELD_TURN}: {notices:?}"
+        );
+        assert_eq!(runs, [false, true], "{HELD_TURN}");
+        assert_eq!(
+            last_mentions(session, [PROMPT, NUDGE_OPEN, FAILED_MARKER]),
+            [1, 1, 0],
+            "{HELD_TURN}"
+        );
+        assert_eq!(stored_open_run(session), None, "{HELD_TURN}");
+    }
+
+    #[test]
+    fn a_cut_turn_goes_on_after_the_resume() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let _unanswered = hold_requests(&session);
+            let handle = session.spawn_session(true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let requested = session.started.recv_async();
+            within(HELD_TURN, requested).await.unwrap();
+            pause(&session.state_dir, space, true);
+            let notices = errors_at_rest(&handle).await;
+            *session.provider.responses.lock().unwrap() = None;
+            pause(&session.state_dir, space, false);
+            goes_on_once(&session, handle, &notices).await;
+        });
+    }
+
+    #[test]
+    fn a_refused_turn_goes_on_after_a_raise() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            Hold::SpentBudget.begin(&session.state_dir, space);
+            let handle = session.spawn_session(true).await;
+            let notices = refused(&handle, PROMPT).await;
+            Hold::SpentBudget.end(&session.state_dir, space);
+            goes_on_once(&session, handle, &notices).await;
+        });
+    }
+
+    /// A turn that failed stops the session's work, which starts none until a person's prompt.
+    #[test]
+    fn a_resumed_turn_can_start_tasks() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            crate::tools::native::register(&session.registry).unwrap();
+            let answers = hold_requests(&session);
+            let call = task_call(FIRST_CALL, TASK_PROMPTS[0]);
+            answers.send(calling(vec![call])).unwrap();
+            answers.send(text_answer()).unwrap();
+            route(&session, TASK_PROMPTS[0], vec![text_answer()]);
+            Hold::SpentBudget.begin(&session.state_dir, space);
+            let handle = session.spawn_session(true).await;
+            refused(&handle, PROMPT).await;
+            Hold::SpentBudget.end(&session.state_dir, space);
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            let asked = session.provider.user_prompts();
+            assert!(
+                asked.iter().any(|asked| asked == TASK_PROMPTS[0]),
+                "{HELD_TURN}: {asked:?}"
+            );
+        });
+    }
+
+    /// The pause cuts off a turn beside the task, whose end leaves the wakes of the session on.
+    #[test]
+    fn a_task_that_a_pause_ended_reports_after_the_resume() {
+        const REQUESTS: usize = 4;
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            crate::tools::native::register(&session.registry).unwrap();
+            let answers = hold_requests(&session);
+            let (_unanswered, task_answers) = flume::unbounded();
+            session
+                .provider
+                .routes
+                .lock()
+                .unwrap()
+                .push((TASK_PROMPTS[0].to_owned(), task_answers));
+            let task = serde_json::json!({
+                "description": TASK_DESCRIPTION,
+                "prompt": TASK_PROMPTS[0],
+                "background": true,
+            });
+            let call = ContentBlock::tool_use(FIRST_CALL, TASK_TOOL_NAME, task);
+            answers.send(calling(vec![call])).unwrap();
+            answers.send(text_answer()).unwrap();
+            let handle = session.spawn_session(true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            for _ in 0..REQUESTS {
+                let requested = session.started.recv_async();
+                within(HELD_TURN, requested).await.unwrap();
+            }
+            pause(&session.state_dir, space, true);
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            within(HELD_TURN, tasks.notified()).await;
+            errors_at_rest(&handle).await;
+            *session.provider.responses.lock().unwrap() = None;
+            pause(&session.state_dir, space, false);
+            let reported = wait_for_task_injection(&handle.event_rx);
+            let (report, _) = within(HELD_TURN, reported).await;
+            shutdown_interactive(handle).await;
+
+            assert!(report.contains(SPACE_PAUSED), "{report}");
+        });
+    }
+
+    /// The turn goes on while the shell runs, which a budget leaves alone.
+    #[test]
+    fn a_spent_budget_leaves_background_shells_running() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let handle = session.spawn_session(true).await;
+            let tasks = handle.background.clone().expect(NO_RUNTIME);
+            let shell = background_shell(&tasks).await;
+            Hold::SpentBudget.begin(&session.state_dir, space);
+            refused(&handle, PROMPT).await;
+            Hold::SpentBudget.end(&session.state_dir, space);
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            let running = tasks.running_shells();
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false, true], "{HELD_TURN}");
+            assert!(
+                matches!(running.as_slice(), [(task, _)] if *task == shell),
+                "{HELD_TURN}: {running:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_second_prompt_leaves_the_reminder_to_the_resumed_run() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            pause(&session.state_dir, space, true);
+            let handle = session.spawn_session(true).await;
+            for text in [PROMPT, SECOND_PROMPT] {
+                refused(&handle, text).await;
+            }
+            pause(&session.state_dir, space, false);
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [false, false, true], "{HELD_TURN}");
+            assert_eq!(
+                last_mentions(&session, [PROMPT, SECOND_PROMPT, NUDGE_OPEN]),
+                [1, 1, 1],
+                "{HELD_TURN}"
+            );
+        });
+    }
+
+    /// A tab lets each turn of its session go, and finds the queue paused after a run that
+    /// failed.
+    #[test_case(false; "in_a_session_on_its_own")]
+    #[test_case(true; "in_a_tab")]
+    fn queued_prompts_are_answered_by_one_run(gated: bool) {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let _unanswered = hold_requests(&session);
+            let handle = session.spawn_session(true).await;
+            let controller = gated.then(ControllerId::generate);
+            let let_next_turn_go = || {
+                if let Some(controller) = controller {
+                    handle.queue.allow_next_turn(controller, true);
+                }
+            };
+            let_next_turn_go();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let requested = session.started.recv_async();
+            within(HELD_TURN, requested).await.unwrap();
+            for text in [SECOND_PROMPT, THIRD_PROMPT] {
+                handle.queue.prompt(prompt(text)).unwrap();
+            }
+            pause(&session.state_dir, space, true);
+            let mut notices = Vec::new();
+            for _ in [PROMPT, SECOND_PROMPT, THIRD_PROMPT] {
+                notices.extend(errors_at_rest(&handle).await);
+                let_next_turn_go();
+            }
+            *session.provider.responses.lock().unwrap() = None;
+            pause(&session.state_dir, space, false);
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            within(HELD_TURN, loop_rested(&handle)).await;
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert!(
+                notices.iter().all(|notice| is_held_notice(notice)),
+                "{notices:?}"
+            );
+            assert_eq!(runs, [false, false, false, true], "{HELD_TURN}");
+            assert_eq!(
+                last_mentions(&session, [PROMPT, SECOND_PROMPT, THIRD_PROMPT]),
+                [1, 1, 1],
+                "{HELD_TURN}"
+            );
+        });
+    }
+
+    /// What a person does to a session that holds a turn.
+    #[derive(Clone, Copy)]
+    enum Intervenes {
+        Stops,
+        StopsThroughTheSdk,
+        StopsTheNextPrompt,
+        Rewinds,
+    }
+
+    impl Intervenes {
+        async fn act(self, handle: &InteractiveHandle) {
+            match self {
+                Self::Stops => handle.stop_work().unwrap(),
+                Self::StopsThroughTheSdk => handle.interrupt().await.unwrap(),
+                Self::StopsTheNextPrompt => {
+                    let next = CancelTarget::Run(handle.cancels.min_run_id());
+                    let stopped = handle.cancels.cancel(next);
+                    assert!(
+                        matches!(stopped, CancelOutcome::Cancelled { .. }),
+                        "{stopped:?}"
+                    );
+                    handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+                }
+                Self::Rewinds => {
+                    handle.rewind(None).await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test_case(Intervenes::Stops, false; "stopped")]
+    #[test_case(Intervenes::Stops, true; "stopped_after_a_reopening")]
+    #[test_case(Intervenes::StopsThroughTheSdk, false; "stopped_through_the_sdk")]
+    #[test_case(Intervenes::StopsTheNextPrompt, false; "stopped_at_the_next_prompt")]
+    #[test_case(Intervenes::Rewinds, false; "rewound")]
+    #[test_case(Intervenes::Rewinds, true; "rewound_after_a_reopening")]
+    fn a_stop_or_a_rewind_drops_a_held_turn(person: Intervenes, reopened: bool) {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                resume_stored: true,
+                ..TestSession::new(false)
+            });
+            pause(&session.state_dir, space, true);
+            let mut handle = session.spawn_session(true).await;
+            refused(&handle, PROMPT).await;
+            if reopened {
+                shutdown_interactive(handle).await;
+                handle = session.spawn_session(true).await;
+            }
+            within(DROPPED_TURN, person.act(&handle)).await;
+            errors_at_rest(&handle).await;
+            let stored = stored_open_run(&session);
+            pause(&session.state_dir, space, false);
+            handle.queue.prompt(prompt(THIRD_PROMPT)).unwrap();
+            within(DROPPED_TURN, wait_for_turn(&handle.event_rx)).await;
+            within(DROPPED_TURN, loop_rested(&handle)).await;
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(stored, None, "{DROPPED_TURN}");
+            assert!(!runs.contains(&true), "{DROPPED_TURN}: {runs:?}");
+            assert_eq!(last_mentions(&session, [NUDGE_OPEN]), [0], "{DROPPED_TURN}");
+        });
+    }
+
+    #[test]
+    fn a_stop_leaves_what_ask_offers_to_continue() {
+        smol::block_on(async {
+            let session = TestSession {
+                history: vec![Message::user(PROMPT.into())],
+                resume_interrupted: ResumeInterrupted::Ask,
+                ..TestSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(true).await;
+            handle.stop_work().unwrap();
+            within(OFFER_KEPT, loop_rested(&handle)).await;
+            let stored = stored_open_run(&session);
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            within(OFFER_KEPT, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert!(stored.is_some(), "{OFFER_KEPT}");
+            assert_eq!(last_mentions(&session, [NUDGE_OPEN]), [1], "{OFFER_KEPT}");
+        });
+    }
+
+    #[test]
+    fn a_closed_session_goes_on_when_opened_again() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                resume_stored: true,
+                ..TestSession::new(false)
+            });
+            pause(&session.state_dir, space, true);
+            let handle = session.spawn_session(true).await;
+            refused(&handle, PROMPT).await;
+            shutdown_interactive(handle).await;
+            pause(&session.state_dir, space, false);
+            let handle = session.spawn_session(true).await;
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            within(HELD_TURN, loop_rested(&handle)).await;
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [true], "{HELD_TURN}");
+            assert_eq!(
+                last_mentions(&session, [PROMPT, NUDGE_OPEN, FAILED_MARKER]),
+                [1, 1, 0],
+                "{HELD_TURN}"
+            );
+            assert_eq!(stored_open_run(&session), None, "{HELD_TURN}");
+        });
+    }
+
+    /// The prompt after the reopening is refused too, and leaves the reminder of the reopening
+    /// to the run that goes on.
+    #[test]
+    fn a_session_reopened_while_held_goes_on_after_the_resume() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                resume_stored: true,
+                ..TestSession::new(false)
+            });
+            pause(&session.state_dir, space, true);
+            let handle = session.spawn_session(true).await;
+            refused(&handle, PROMPT).await;
+            shutdown_interactive(handle).await;
+            let handle = session.spawn_session(true).await;
+            let early = started_at_rest(&handle).await;
+            refused(&handle, SECOND_PROMPT).await;
+            pause(&session.state_dir, space, false);
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(early, 0, "{HELD_BACK}");
+            assert_eq!(runs, [false, true], "{HELD_TURN}");
+            let reopened = nudge(StopCause::Shutdown, true, &[], Some(RESUMED_SUMMARY)).unwrap();
+            assert_eq!(
+                last_mentions(&session, [PROMPT, SECOND_PROMPT, NUDGE_OPEN, &reopened]),
+                [1, 1, 1, 1],
+                "{HELD_TURN}"
+            );
+        });
+    }
+
+    #[test_case(ResumeInterrupted::Ask; "ask")]
+    #[test_case(ResumeInterrupted::Off; "off")]
+    fn without_auto_a_refused_turn_only_ends(resume_interrupted: ResumeInterrupted) {
+        const ONLY_ENDS: &str = "without `auto` a turn a limit stopped ends like a failed one";
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                resume_interrupted,
+                ..TestSession::new(false)
+            });
+            pause(&session.state_dir, space, true);
+            let handle = session.spawn_session(true).await;
+            let errors = refused(&handle, PROMPT).await;
+            let owed = handle.restored.resume_owed();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(errors, [SPACE_PAUSED], "{ONLY_ENDS}");
+            assert!(!owed, "{ONLY_ENDS}");
+            assert_eq!(stored_open_run(&session), None, "{ONLY_ENDS}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_turn_leaves_the_messages_of_peers_on() {
+        const PEERS_STILL_WAKE: &str =
+            "a message of a peer still wakes a session that holds a turn";
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = TestSession {
+                space: Some(GENERAL),
+                ..group_member(&source, false)
+            };
+            pause(&session.state_dir, GENERAL, true);
+            let handle = session.spawn().await;
+            refused(&handle, PROMPT).await;
+            let peer = handle.peer().current().expect(PEERS_STILL_WAKE);
+            let suppressed = peer.wakes_suppressed();
+            shutdown_interactive(handle).await;
+
+            assert!(!suppressed, "{PEERS_STILL_WAKE}");
         });
     }
 

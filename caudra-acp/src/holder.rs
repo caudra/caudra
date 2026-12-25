@@ -125,6 +125,7 @@ impl SessionState {
             || handle.answers.has_pending()
             || handle.permissions.pending_count() != 0
             || handle.goal.snapshot().is_some()
+            || handle.restored.resume_owed()
             || SessionWork::capture(
                 self.owner.background().as_ref(),
                 handle.subagent_cancels.active_count(),
@@ -201,6 +202,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_agent::CancelToken;
+    use caudra_config::limits::{LevelOwner, Refusal};
+    use caudra_storage::spaces::GENERAL;
     use serde_json::json;
     use test_case::test_case;
 
@@ -211,6 +214,7 @@ mod tests {
 
     const TASK: &str = "task";
     const GOAL: &str = "the build passes";
+    const SPACE: &str = "General";
 
     fn holder() -> TestServer {
         let mut test = TestServer::with_session();
@@ -238,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_waits_for_answers_tasks_and_goals() {
+    fn a_holder_waits_for_answers_tasks_goals_and_held_turns() {
         let mut test = holder();
         let now = Instant::now();
         assert!(test.server.check_holder(true, false, now).unwrap().busy);
@@ -253,6 +257,14 @@ mod tests {
         goal.set_pending_kickoff(GOAL).unwrap();
         assert!(test.server.check_holder(true, false, now).unwrap().busy);
         goal.clear();
+        let restored = test.session().owner.handle().restored.clone();
+        let by = LevelOwner::Space {
+            id: GENERAL,
+            name: SPACE.into(),
+        };
+        restored.hold_turn(&Refusal::Paused { by });
+        assert!(test.server.check_holder(true, false, now).unwrap().busy);
+        restored.hand_over(None);
         let status = test.server.check_holder(true, false, now).unwrap();
         assert!(status.stopped);
         assert!(test.session().owner.handle().queue.stopping());

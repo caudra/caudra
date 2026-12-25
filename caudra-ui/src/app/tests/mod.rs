@@ -122,6 +122,8 @@ use caudra_agent::permissions::{
     PermissionResourceSelector, PermissionRuleRecord, RuleOrigin,
 };
 
+use caudra_agent::restart::held_notice;
+
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
@@ -172,6 +174,8 @@ use caudra_agent::{
 
 use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol, DecisionsConfig};
 
+use caudra_config::limits::{LevelOwner, Refusal};
+
 use caudra_config::{
     Effect, FeatureFlags, InboundPolicy, PermissionReviewCandidate, PermissionReviewKind,
     PermissionRule, PermissionSource, PermissionsConfig, ToolKey, UiConfig,
@@ -219,6 +223,8 @@ use caudra_storage::sessions::{
     StoredPeerControls, StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt,
     StoredSubagent, StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
 };
+
+use caudra_storage::spaces::GENERAL;
 
 use caudra_storage::state::{self as stored_state, SCOPE_GLOBAL, StateKey};
 
@@ -681,6 +687,16 @@ pub(crate) fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
 
 pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
     agent_msg_with_run_id(event, 1)
+}
+
+/// What a turn that a pause stopped ends with when it goes on by itself.
+pub(crate) fn paused_notice() -> String {
+    held_notice(&Refusal::Paused {
+        by: LevelOwner::Space {
+            id: GENERAL,
+            name: "General".into(),
+        },
+    })
 }
 
 /// Reports `run_id` started on a queued prompt, as the session reports a run it starts before

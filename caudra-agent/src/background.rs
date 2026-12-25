@@ -2766,6 +2766,34 @@ impl BackgroundTasks {
         self.status_invocation_async(task_id, invocation_id).await
     }
 
+    /// The task and the invocation of every running shell nobody stopped yet.
+    pub(crate) fn running_shells(&self) -> Vec<(String, String)> {
+        let state = self.lock();
+        state
+            .records
+            .values()
+            .filter(|record| {
+                record.kind() == JobKind::Shell
+                    && record.active()
+                    && state.cancels.contains_key(&record.invocation_id)
+            })
+            .map(|record| (record.task_id.clone(), record.invocation_id.clone()))
+            .collect()
+    }
+
+    /// Cancels every running shell. Each still reports how it ended.
+    pub(crate) async fn cancel_shells(&self) {
+        let generation = self.generation();
+        for (task_id, invocation_id) in self.running_shells() {
+            if let Err(error) = self
+                .cancel_invocation(&task_id, &invocation_id, generation)
+                .await
+            {
+                warn!(%error, task_id, "a running shell was not cancelled");
+            }
+        }
+    }
+
     /// Queues `message` for a running agent task to read at its next step,
     /// or, with `interrupt`, stops its current turn and runs the next on it.
     pub(crate) async fn guide(

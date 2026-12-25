@@ -39,9 +39,9 @@ use super::{
     PERSIST_UNAVAILABLE, RevertAction, RewindError, RunStarts, SavedRun, Selected, SelectionNews,
     SessionChoices, SessionRun, SessionShares, SessionStore, SharedSession, SubmissionRefusal,
     Submitting, TASK_NOT_RUNNING, TaskConversations, TaskSwitch, TitleError, TransitionRequest,
-    WorkStop, WorkTest, announce_goal, announce_host, cancel_session_run, fork_session,
-    goal_kickoff_input, hold_siblings, kept, lock_selected, picking_mode, read_in_everything,
-    restored, running_prompt, stored_plan, user_title,
+    WorkStop, WorkTest, announce_goal, announce_host, cancel_session_run, drop_held_turn,
+    fork_session, goal_kickoff_input, hold_siblings, kept, lock_selected, picking_mode,
+    read_in_everything, restored, running_prompt, stored_plan, user_title,
 };
 #[cfg(debug_assertions)]
 use super::{Broadcast, HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
@@ -1659,6 +1659,9 @@ impl InteractiveHandle {
         }
         self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
+        if let Some(store) = self.store.upgrade() {
+            drop_held_turn(&self.restored, &store).await;
+        }
         let background = self.live_background();
         let stopped = self.work_stop.stop_live(background.as_ref()).await;
         self.mode_route.changed.notify(usize::MAX);
