@@ -46,4 +46,4 @@ The profile of a project belongs to the space of the project. If you share the p
 
 A named profile belongs to the space of the agent that created it, or to `General` if you created it.
 
-If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared or service workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.
+If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared or service workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Signing in with a passkey or with FedCM, the browser's own sign-in through another website, does not work there while an agent uses the page. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.

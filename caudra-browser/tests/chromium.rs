@@ -833,6 +833,12 @@ const UNSEEN_IN_A_DOCUMENT: [&str; 8] = [
     "fetchLater",
 ];
 const UNSEEN_IN_A_WORKER: [&str; 3] = ["WebSocket", "WebSocketStream", "WebTransport"];
+/// Signs in through `{other}` with FedCM, whose requests interception never sees.
+const SIGN_IN: &str = "navigator.credentials.get({ identity: { providers: [{ configURL: '{other}/id.json', clientId: 'page' }] } })";
+const MAKE_A_CREDENTIAL: &str = "navigator.credentials.create()";
+const TAKEN_FROM_THE_PAGE: &str = "SecurityError: Caudra blocks";
+const SIGN_INS_OFFERED: &str =
+    "['IdentityCredential', 'PublicKeyCredential'].filter(name => name in window)";
 /// Runs `{code}` in a blank popup as soon as it opened it, then loads `/second` and `/asked` in
 /// frames of the popup.
 const THROUGH_A_POPUP: &str = "(async () => { const popup = open('about:blank'); const started = popup.eval({code}); for (const path of ['/second', '/asked']) { const frame = popup.document.createElement('iframe'); const loaded = new Promise(done => frame.onload = done); frame.src = location.origin + path; popup.document.body.append(frame); await loaded; } return started; })()";
@@ -8249,6 +8255,32 @@ async fn a_tab_under_a_policy_starts_nothing_interception_never_sees() {
 
     assert_eq!(started, nothing());
     assert_eq!(other.connections(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_under_a_policy_asks_no_site_for_a_sign_in() {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let sign_in = SIGN_IN.replace(OTHER_SITE, &other.site);
+    lab.block(SECOND);
+    let tab = open(&lab, REALMS).await;
+
+    for asking in [&*sign_in, MAKE_A_CREDENTIAL] {
+        let answer = evaluate(&lab, &tab, &format!("{asking}.catch(String)")).await;
+        assert!(
+            answer.as_str().unwrap().starts_with(TAKEN_FROM_THE_PAGE),
+            "{answer}"
+        );
+    }
+    assert_eq!(evaluate(&lab, &tab, SIGN_INS_OFFERED).await, json!([]));
+    assert_eq!(other.connections(), 0);
+
+    lab.hold_to(None);
+    run(&lab, navigating(&tab, &format!("{}{REALMS}", lab.site)))
+        .await
+        .unwrap();
+    evaluate(&lab, &tab, &format!("void {sign_in}")).await;
+    eventually(|| async { (other.connections() > 0).then_some(()) }).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
