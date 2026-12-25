@@ -70,7 +70,7 @@ fn project_with_remote(state: &StateDir) -> ProjectId {
 }
 
 /// A folder of this machine's own user bound to `project`.
-fn bound_folder(state: &StateDir, project: ProjectId) {
+pub(super) fn bound_folder(state: &StateDir, project: ProjectId) {
     folder(state, LOCAL_ID, bound(project, DecidedBy::Auto));
 }
 

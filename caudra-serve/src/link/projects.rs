@@ -11,7 +11,7 @@
 //! Where both offer the `spaces` feature, the channel also carries the
 //! hub's spaces to the node. They are read after every frame that names a
 //! project and go out ahead of it, so the node knows where each project
-//! belongs before it takes it.
+//! belongs before it takes it. The node names none before it has them.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
@@ -383,6 +383,7 @@ impl HubChannel {
         };
         write_frame(writer, &welcome).await?;
         let mut changed = sync::changed();
+        self.send_spaces(writer).await?;
         let mut rescans = rescans();
         loop {
             tokio::select! {
@@ -506,7 +507,7 @@ pub(super) async fn keep_projects(link: &Link, store: &Arc<LinkStore>, hub: &str
     if let Ok(negotiated) = link.ready().await
         && negotiated.peer.features.contains(PROJECTS_FEATURE)
     {
-        let takes_spaces = negotiated.peer.features.contains(SPACES_FEATURE);
+        let takes_spaces = negotiated.selected.features.contains(SPACES_FEATURE);
         keep_in_step(link, store, hub, takes_spaces).await;
     }
     future::pending().await
@@ -626,7 +627,7 @@ async fn sync_over(
 struct NodeChannel {
     sync: Arc<NodeProjects>,
     store: Arc<LinkStore>,
-    /// Whether the hub takes frames about spaces.
+    /// Whether the hub sends its spaces and takes frames about them.
     takes_spaces: bool,
     /// The spaces the hub last sent, and what it last said was spent.
     tree: Option<Arc<HubTree>>,
@@ -689,11 +690,16 @@ impl NodeChannel {
     }
 
     /// Offers every project no hub holds yet that is not in flight, once the
-    /// hub heard which space each is in, then reports.
+    /// hub heard which space each is in, then reports. Until the spaces of the
+    /// hub are here the report would leave out all but General, and the hub
+    /// forgets a folder that a report leaves out.
     async fn wake(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
+        if self.takes_spaces && self.tree.is_none() {
+            return Ok(());
+        }
         loop {
             let (skip, applied) = (self.in_flight.clone(), self.applied());
             let projects = off(&self.sync, move |sync| sync.offer(&skip, applied)).await?;

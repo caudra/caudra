@@ -20,7 +20,7 @@ use caudra_config::limits::{ModelUse, Refusal};
 use caudra_config::spaces::{Price, SpaceContext};
 use caudra_link::control::{Hello, Message, Policy, SPACES_FEATURE};
 use caudra_link::identity::random_id;
-use caudra_link::{Channel, ChannelKind, CloseCode, Management, OpenHeader};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, Management, OpenHeader};
 use caudra_storage::StateDir;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::id::{SessionId, SessionRef, SpaceId};
@@ -30,7 +30,7 @@ use caudra_storage::secrets::{list_remembered_secrets, save_remembered_secret};
 use caudra_storage::sessions::{Session, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
-    ALL_SPACES, GENERAL, ItemKind, NewSpace, SpaceError, SpaceSpend, SpaceTree, scoped,
+    ALL_SPACES, GENERAL, HubTree, ItemKind, NewSpace, SpaceError, SpaceSpend, SpaceTree, scoped,
 };
 use futures_lite::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader, empty, sink};
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ use super::agents::hide_spaces;
 use super::hub_provider_accounts::{manage, managed, tell_management};
 use super::memory::bare_link;
 use super::native::Echo;
+use super::projects::bound_folder;
 use super::relay::{Paired, Process, ended, hub_hosting};
 use super::{
     CWD, ID_FIELD, INITIALIZE, Linked, MODEL, NEVER_FETCHED, NODE_FIELD, NODES_EVENT, ONLINE_FIELD,
@@ -312,17 +313,61 @@ pub(super) fn project(database: &SessionDatabase) -> ProjectId {
         .id
 }
 
-/// What the next `count` frames on `channel` are.
-async fn told(channel: &mut Channel, count: usize) -> Vec<String> {
-    let mut kinds = Vec::new();
+/// The next `count` frames on `channel`.
+async fn heard(channel: &mut Channel, count: usize) -> Vec<Value> {
+    let mut frames = Vec::new();
     for _ in 0..count {
         let frame = time::timeout(WAIT, read_frame(channel))
             .await
             .expect(NEVER_TOLD);
-        let frame = serde_json::to_value(frame.unwrap()).unwrap();
-        kinds.push(frame["type"].as_str().unwrap().to_owned());
+        frames.push(serde_json::to_value(frame.unwrap()).unwrap());
     }
-    kinds
+    frames
+}
+
+/// What the next `count` frames on `channel` are.
+async fn told(channel: &mut Channel, count: usize) -> Vec<String> {
+    let frames = heard(channel, count).await;
+    let kinds = frames.iter().map(|frame| frame["type"].as_str().unwrap());
+    kinds.map(str::to_owned).collect()
+}
+
+/// A machine that keeps its projects in step with a hub the test speaks for:
+/// the hub's end of their link, the hub's id and the machine's state.
+async fn keeping_projects() -> (Link, String, TempDir) {
+    let (hub, machine, state) = bare_link(knows_spaces).await;
+    let root = state.path().canonicalize().unwrap();
+    let store = Arc::new(LinkStore::open(&root).unwrap());
+    let id = store.pins().unwrap().pop().unwrap().id;
+    assert!(store.set_management(&id, Management::Managing).unwrap());
+    let manager = id.clone();
+    tokio::spawn(async move { keep_projects(&machine, &store, &manager).await });
+    (hub, id, state)
+}
+
+/// The projects channel that a machine opens on `link`, whose hub welcomes it
+/// and sends `tree`.
+async fn welcomed(link: &Link, tree: HubTree) -> Channel {
+    let opened = time::timeout(WAIT, link.accept()).await.expect(NEVER_TOLD);
+    let mut channel = opened.unwrap().1.accept().await.unwrap();
+    let welcome = ProjectsFrame::Welcome {
+        v: PROJECTS_SYNC_VERSION,
+    };
+    for frame in [welcome, ProjectsFrame::Spaces(tree)] {
+        write_frame(&mut channel, &frame).await.unwrap();
+    }
+    channel
+}
+
+/// Adds a space to the hub `id` that `machine` has too, and answers what the
+/// hub sends of its spaces.
+fn space_of_hub(id: &str, machine: &SessionDatabase) -> (SpaceId, HubTree) {
+    let directory = private_dir();
+    let hub = database(directory.path());
+    let space = space(&hub, NAME, ALL_SPACES, Limits::default());
+    let tree = hub.spaces().tree_for(MACHINE).unwrap();
+    machine.spaces().install(id, &tree).unwrap();
+    (space, tree)
 }
 
 /// Otherwise the machine would hold a project in another space than the hub
@@ -358,7 +403,7 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
         v: PROJECTS_SYNC_VERSION,
     };
     write_frame(&mut channel, &hello).await.unwrap();
-    assert_eq!(told(&mut channel, 1).await, ["welcome"]);
+    assert_eq!(told(&mut channel, 2).await, ["welcome", "spaces"]);
 
     change(NAME);
     write_frame(&mut channel, &report).await.unwrap();
@@ -382,20 +427,10 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
 /// until the report reaches it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_tells_which_space_its_projects_are_in_before_it_offers_them() {
-    let (hub, machine, state) = bare_link(knows_spaces).await;
-    let root = state.path().canonicalize().unwrap();
-    project(&database(&root));
-    let store = Arc::new(LinkStore::open(&root).unwrap());
-    let pin = store.pins().unwrap().pop().unwrap();
-    assert!(store.set_management(&pin.id, Management::Managing).unwrap());
-    tokio::spawn(async move { keep_projects(&machine, &store, &pin.id).await });
+    let (hub, _, state) = keeping_projects().await;
+    project(&database(state.path()));
 
-    let opened = time::timeout(WAIT, hub.accept()).await.expect(NEVER_TOLD);
-    let mut channel = opened.unwrap().1.accept().await.unwrap();
-    let welcome = ProjectsFrame::Welcome {
-        v: PROJECTS_SYNC_VERSION,
-    };
-    write_frame(&mut channel, &welcome).await.unwrap();
+    let mut channel = welcomed(&hub, HubTree::default()).await;
 
     assert_eq!(
         told(&mut channel, 3).await,
@@ -403,16 +438,35 @@ async fn a_machine_tells_which_space_its_projects_are_in_before_it_offers_them()
     );
 }
 
+/// Its hub forgets a folder that a report leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_report_of_a_machine_has_its_folders_of_every_space() {
+    let (hub, id, state) = keeping_projects().await;
+    let machine = database(state.path());
+    let (space, tree) = space_of_hub(&id, &machine);
+    let project = project(&machine);
+    let registry = machine.project_registry();
+    registry.place(project, space).unwrap();
+    registry.mark_synced(project).unwrap();
+    bound_folder(&StateDir::from_path(state.path().to_owned()), project);
+
+    let mut channel = welcomed(&hub, tree).await;
+
+    let opening = ["hello", "spaces_report", "spent"];
+    assert_eq!(told(&mut channel, 3).await, opening);
+    let report = heard(&mut channel, 1).await;
+    assert_eq!(report[0]["folders"][0]["project"], project.to_string());
+}
+
 /// The machine's project reaches its hub whatever either knows of spaces, and
 /// only after every frame before it.
-#[test_case(knows_spaces, knows_spaces, true, true; "both know spaces")]
-#[test_case(knows_spaces, |_| {}, true, false; "an older machine")]
-#[test_case(|_| {}, knows_spaces, false, true; "an older hub")]
+#[test_case(knows_spaces, knows_spaces, true; "both know spaces")]
+#[test_case(knows_spaces, |_| {}, false; "an older machine")]
+#[test_case(|_| {}, knows_spaces, false; "an older hub")]
 fn a_peer_without_the_feature_gets_no_new_frame(
     hub_says: fn(&mut Hello),
     machine_says: fn(&mut Hello),
-    hub_hears: bool,
-    machine_hears: bool,
+    told: bool,
 ) {
     let Linked {
         rig, node, open, ..
@@ -441,8 +495,8 @@ fn a_peer_without_the_feature_gets_no_new_frame(
         .tree()
         .unwrap()
         .home(ItemKind::Computer, COMPUTER);
-    assert_eq!(home == first, hub_hears);
-    assert_eq!(tree(&node).get(second).is_some(), machine_hears);
+    assert_eq!(home == first, told);
+    assert_eq!(tree(&node).get(second).is_some(), told);
 }
 
 /// Another process writes the change, so nothing tells the hub of it.

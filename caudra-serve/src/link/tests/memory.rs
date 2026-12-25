@@ -1172,9 +1172,9 @@ async fn a_revoked_node_loses_its_memory_channel_and_cannot_open_another() {
     assert_eq!(wire.store().file(NAME).unwrap().as_deref(), Some(BODY));
 }
 
-/// A node's link to a server whose hello `says` changes, and that serves
-/// nothing on it: the server's end, then the node's.
-pub(super) async fn bare_link(says: impl FnOnce(&mut Hello)) -> (Link, Link, TempDir) {
+/// A node's link to a server that serves nothing on it, where `says` changes
+/// both hellos: the server's end, then the node's.
+pub(super) async fn bare_link(says: impl Fn(&mut Hello)) -> (Link, Link, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     let paired = Paired::with(&hub).await;
@@ -1189,12 +1189,13 @@ pub(super) async fn bare_link(says: impl FnOnce(&mut Hello)) -> (Link, Link, Tem
         random_id().unwrap(),
         ProcessKind::Server,
     );
-    says(&mut server_hello);
-    let node_hello = hello(
+    let mut node_hello = hello(
         paired.identity.public(),
         random_id().unwrap(),
         ProcessKind::Headless,
     );
+    says(&mut server_hello);
+    says(&mut node_hello);
     let (server, server_driver) = Link::start(paired.hub_session, options(server_hello)).unwrap();
     let (node, node_driver) = Link::start(paired.node_session, options(node_hello)).unwrap();
     tokio::spawn(server_driver);
