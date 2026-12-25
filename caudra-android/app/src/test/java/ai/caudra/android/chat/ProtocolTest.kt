@@ -43,6 +43,15 @@ class ProtocolTest {
         assertEquals(-32000, error.code)
     }
 
+    @Test fun aGuessedFolderSaysWhereToAnswer() = runTest(UnconfinedTestDispatcher()) {
+        val asked = async { runCatching { peer.request("a", JSONObject()) } }
+        val text = "The folder /work/website looks like the project Website"
+        peer.receive("""{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"$text","data":{"details":"$text","kind":"confirmProject",
+            "folder":"/work/website","localId":"l","project":{"id":"p","name":"Website"},"space":{"id":"spc_a","path":"Client"}}}}""")
+        assertEquals("This folder looks like the project \"Website\" in \"Client\". " +
+            "Open it in the web UI or in a terminal and say whether it belongs to that project.", asked.await().exceptionOrNull()?.message)
+    }
+
     @Test fun closingFailsEveryWaitingRequestAndRefusesNewOnes() = runTest(UnconfinedTestDispatcher()) {
         val asked = async { runCatching { peer.request("a", JSONObject()) } }
         peer.close(ConnectionLost(NOT_SENT))

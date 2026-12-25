@@ -544,16 +544,16 @@ internal class ChatController(
                         connection.admission = null
                         mutableState.update { it.copy(sending = false) }
                     }
-                    if (!finishPrompt(connection, pending.prompt, error = reason(failure))) mutableState.update { it.copy(notice = reason(failure)) }
+                    if (!finishPrompt(connection, pending.prompt, failure = failure)) mutableState.update { it.copy(notice = reason(failure)) }
                 }
             }
         }
     }
 
-    private fun finishPrompt(connection: Connection, id: String, stopReason: String? = null, error: String? = null): Boolean {
+    private fun finishPrompt(connection: Connection, id: String, stopReason: String? = null, failure: Exception? = null): Boolean {
         if (current !== connection || connection.activePrompt != id) return false
         connection.activePrompt = null
-        transcript.turnEnded(id, stopReason, error)
+        transcript.turnEnded(id, stopReason, failure?.let(::reason), (failure as? RpcError)?.refusal)
         mutableState.update { it.copy(running = false, stopping = false) }
         flush()
         return true
@@ -1066,8 +1066,9 @@ internal class ChatController(
             throw cancelled
         } catch (failure: RpcError) {
             if (current === connection) {
+                if (failure.limited) connection.received.add(attempt.messageId)
                 val refused = attempt in state.value.pending && attempt.messageId !in connection.received
-                val told = finishPrompt(connection, entry.promptId, error = reason(failure).takeUnless { refused })
+                val told = finishPrompt(connection, entry.promptId, failure = failure.takeUnless { refused })
                 if (refused || !told) mutableState.update { it.copy(notice = reason(failure)) }
                 if (refused) {
                     transcript.withdraw(attempt.messageId)
@@ -1240,7 +1241,8 @@ internal class ChatController(
             }
             TURN_ENDED -> if (ours(params)) {
                 connection.activePrompt = null
-                transcript.turnEnded(params.text("promptId"), params.text("stopReason"), params.text("error") ?: params.optJSONObject("error")?.text("message"))
+                val failure = params.optJSONObject("error")?.let(RpcError::of)
+                transcript.turnEnded(params.text("promptId"), params.text("stopReason"), params.text("error") ?: failure?.message, failure?.refusal)
                 mutableState.update { it.copy(running = false, stopping = false) }
             }
             REQUEST_RESOLVED, CANCEL_REQUEST -> RpcId.of(params.opt("requestId"))?.let(::withoutAsk)

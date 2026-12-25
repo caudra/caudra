@@ -3,6 +3,9 @@ package ai.caudra.android
 import ai.caudra.android.chat.nextWaiting
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
+import ai.caudra.android.network.SessionStates
+import ai.caudra.android.spaces.parseSpaces
+import ai.caudra.android.spaces.spaceFixtures
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,6 +71,20 @@ class HomeTest {
         assertEquals(second, nextWaiting(rows, first.key))
         assertEquals(first, otherSessions(rows, last.key, "").first())
         assertEquals(Filter.Waiting, openingFilter(listOf(failed)))
+    }
+
+    @Test fun aSessionNamesItsSpace() {
+        val spaces = parseSpaces(File(spaceFixtures, "spaces.json").readText())
+        val statuses = JSONObject(File(spaceFixtures, "events.json").readText()).getJSONArray("snapshot")
+        val states = SessionStates().apply { accept("snapshot", statuses.toString()) }
+        val row = last.copy(project = "app", machine = "Studio", node = "other")
+        val open = states.applyTo(List(statuses.length()) { last.copy(id = statuses.getJSONObject(it).getString("session"), project = "app") })
+        assertEquals(listOf("app", "Caudra · app", "app"), open.map { it.contextLabel(spaces) })
+        assertEquals(listOf("app", "app", "app"), open.map { it.contextLabel(null) })
+        val labels = spaces.spaces.associate { it.name to row.copy(space = it.id).contextLabel(spaces) }
+        assertEquals("Release · app · Studio", labels["Release"])
+        assertEquals("app · Studio", labels["General"])
+        assertEquals("app · Studio", row.copy(space = "spc_elsewhere").contextLabel(spaces))
     }
 
     @Test fun nativeFocusAgreesWithTheSharedVectorsAndFitsNarrowWindows() {

@@ -219,6 +219,31 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun aTurnALimitEndedKeepsItsPromptAndOffersWhatASpaceBlocks() = runTest {
+        val chat = controller()
+        chat.start()
+        runCurrent()
+        val by = """{"space":{"id":"spc_a","name":"Release"}}"""
+        fun error(refusal: String) = JSONObject("""{"code":-32603,"message":"$REFUSED","data":{"details":"$REFUSED","kind":"limitRefused","refusal":$refusal}}""")
+        val blocked = error("""{"refusal":"blocked","part":{"model":"chat"},"item":"openai/gpt-5","by":$by}""")
+        for ((text, error) in listOf("first" to blocked, "second" to error("""{"refusal":"paused","by":$by}"""))) {
+            assertTrue(chat.send(text))
+            advanceUntilIdle()
+            server.push(JSONObject().put("id", server.sentFor(SESSION_PROMPT).last().get("id")).put("error", error))
+            advanceUntilIdle()
+        }
+        told(TURN_ENDED, JSONObject().put("promptId", "elsewhere").put("error", blocked).toString())
+        runCurrent()
+        val rows = chat.state.value.entries
+        assertEquals(listOf("first", "second"), rows.filterIsInstance<Message>().map { it.text })
+        val told = rows.filterIsInstance<Notices>().map { it.items.single() }
+        assertEquals(listOf(REFUSED, REFUSED, REFUSED), told.map { it.text })
+        assertEquals(listOf("openai/gpt-5", null, "openai/gpt-5"), told.map { it.refusal?.item })
+        assertEquals(emptyList<PendingPrompt>(), chat.state.value.pending)
+        assertNull(chat.state.value.notice)
+        chat.close()
+    }
+
     private fun TestScope.changeable(pending: Boolean = false): ChatController {
         val features = listOf(FORK_FEATURE, REWIND_FEATURE, RETRY_FEATURE, REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE, "queue")
         server.settings.put("_meta", JSONObject().put("caudra", JSONObject().put("features", JSONArray(features)).put("pendingRevert", pending)))

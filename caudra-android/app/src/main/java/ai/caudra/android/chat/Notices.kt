@@ -1,5 +1,7 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.spaces.AllowInSpace
+import ai.caudra.android.spaces.SpaceBlock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -56,7 +58,9 @@ internal enum class NoticeTone {
 }
 
 /** What the session says about itself. An [observation] is what the harness wrote for the agent to read. */
-internal data class SystemNotice(val text: String, val tone: NoticeTone = NoticeTone.Info, val observation: Boolean = false) {
+internal data class SystemNotice(
+    val text: String, val tone: NoticeTone = NoticeTone.Info, val observation: Boolean = false, val refusal: SpaceBlock? = null,
+) {
     val quiet get() = observation && tone == NoticeTone.Info
 }
 
@@ -122,7 +126,10 @@ private fun SingleNotice(notice: SystemNotice, modifier: Modifier = Modifier) {
     if (!notice.observation) {
         Row(modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(icon, null, Modifier.size(18.dp), tint = tint)
-            NoticeText(readable(notice.text), if (notice.tone == NoticeTone.Error) colors.error else colors.onSurfaceVariant)
+            Column {
+                NoticeText(readable(notice.text), if (notice.tone == NoticeTone.Error) colors.error else colors.onSurfaceVariant)
+                notice.refusal?.let { AllowInSpace(it) }
+            }
         }
         return
     }
