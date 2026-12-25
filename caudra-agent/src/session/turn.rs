@@ -698,7 +698,7 @@ impl TurnAssembler {
     /// The prefix of the turn whose last input is `inputs`'s, on `route`:
     /// instructions and memory as they stand, the prompt slots collected now,
     /// and the cached prefix kept unless it went stale, the memory view was
-    /// taken again or the session no longer reads what Caudra learned.
+    /// taken again or the session may no longer read a file the prefix quotes.
     pub async fn prepare(
         &mut self,
         history: &History,
@@ -724,7 +724,7 @@ impl TurnAssembler {
             cwd: self.cwd(),
         };
         let epoch = history.epoch();
-        let rebuild = self.instructions.unlearns(&current)
+        let rebuild = self.instructions.withdraws(&current)
             || self.surface.stale(
                 &key,
                 epoch,
@@ -992,6 +992,7 @@ impl TurnAssembler {
             )
             .within(self.base.space.shown().limits());
         let filter = self.effective_tool_filter();
+        let cwd = PathBuf::from(self.cwd());
         let inventory = ContextInventory::configured(
             &self.base.registry,
             &self.base.prompt_profiles,
@@ -1005,6 +1006,7 @@ impl TurnAssembler {
                 session_plan: self.has_session_plan(),
                 audience: ToolAudience::MAIN,
                 space: &self.base.space,
+                cwd: &cwd,
             }),
             self.mcp.as_ref(),
         );
@@ -1016,7 +1018,7 @@ impl TurnAssembler {
             system: Cow::Borrowed(&self.context_system),
             tools: Cow::Borrowed(&self.tools),
             messages,
-            cwd: PathBuf::from(self.cwd()),
+            cwd,
             space: self.base.space.clone(),
             inventory,
         })
@@ -1061,10 +1063,7 @@ impl TurnAssembler {
     /// reads them.
     async fn read_instructions(&self) -> Instructions {
         let (cwd, space) = (self.cwd(), self.base.space.clone());
-        smol::unblock(move || {
-            agent::load_instructions(&cwd, agent::sees_learned_instructions(&space))
-        })
-        .await
+        smol::unblock(move || agent::load_instructions(&cwd, &space)).await
     }
 
     fn compose_system(
@@ -1535,9 +1534,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_session_that_no_longer_reads_what_was_learned_gets_a_new_prompt() {
+    fn a_session_gets_a_new_prompt_once_it_may_not_read_what_the_old_one_quotes() {
         let fixture = Fixture::new(DecidedBy::Operator);
-        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, Some(Access::Read));
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, Some(Access::Read));
         let mut session = assembler(&fixture, fixture.other, |base| {
             base.tool_output_store = None
         });
@@ -1555,9 +1555,8 @@ pub(crate) mod tests {
         assert!(quotes(FIRST_RULE));
         assert!(!quotes(SECOND_RULE));
 
-        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, None);
+        fixture.share(ItemKind::Project, &project, None);
 
-        assert!(quotes(SECOND_RULE));
         assert!(!quotes(FIRST_RULE));
     }
 

@@ -87,7 +87,8 @@ pub struct DescriptionContext<'a> {
     pub filter: &'a ToolFilter,
     pub audience: ToolAudience,
     /// Whose approved `read_only` vouches admit a plugin tool to a read-only
-    /// agent, or `None` to admit none.
+    /// agent and whose space leaves out the skills of closed folders, or `None`
+    /// to admit no such tool and leave out no skill.
     pub permissions: Option<&'a PermissionManager>,
     /// What the agent's space allows, or `None` when the tools are described
     /// to no agent in particular.

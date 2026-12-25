@@ -553,7 +553,7 @@ pub async fn task_host(
         ToolFilter::ceiling_from_config(&base.config, assembler.excluded_tools()),
     );
     let loaded_instructions =
-        agent::load_instructions(&params.task_environment.apply(CWD_VAR), true).loaded;
+        agent::load_instructions(&params.task_environment.apply(CWD_VAR), &params.space).loaded;
     TaskHostContext::from_agent_params(
         &params,
         HostExtras {
@@ -774,6 +774,7 @@ impl ToolsPreviewSource {
                 session_plan,
                 audience: ToolAudience::MAIN,
                 space: &self.space,
+                cwd: Path::new(cwd),
             }
             .inventory(&self.profile),
             mcp: mcp

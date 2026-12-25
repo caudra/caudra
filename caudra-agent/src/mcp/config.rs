@@ -17,12 +17,13 @@ use super::error::{HIDDEN_URL, McpError};
 use super::kind::McpServerKind;
 use super::protocol::ServerDiscovery;
 use super::revocation::Revocation;
-use crate::permissions::canonical_json_sha256;
+use crate::permissions::{canonical_json_sha256, readable};
 use crate::tools::is_builtin_tool;
 use caudra_config::atomic_file::{self, AtomicFileError, Locking};
 use caudra_config::interpolation::{self, Lookup};
 use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MCP_FILE, MCP_FORMAT};
 use caudra_config::migration::{self, ConfigFormat, ReadError};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::toml_document::set_value;
 use caudra_config::{global_config_dir, is_valid_server_name};
 use caudra_providers::provider_accounts::hub::{LentMcp, lent_mcp};
@@ -801,13 +802,16 @@ fn merge_config(
     }
 }
 
-pub fn load_config(cwd: &Path) -> (McpConfig, McpConfigErrors) {
-    load_config_from(cwd, global_config_dir().as_deref())
+/// The servers the agents of `space` in `cwd` find: the user's own, those the
+/// hub lends, and the project's unless its folder is closed to them.
+pub fn load_config(cwd: &Path, space: &SpaceContext) -> (McpConfig, McpConfigErrors) {
+    load_config_from(cwd, global_config_dir().as_deref(), space)
 }
 
 pub(super) fn load_config_from(
     cwd: &Path,
     global_dir: Option<&Path>,
+    space: &SpaceContext,
 ) -> (McpConfig, McpConfigErrors) {
     let mut merged = McpConfig {
         project_root: cwd.canonicalize().ok(),
@@ -825,12 +829,14 @@ pub(super) fn load_config_from(
         );
     }
     let project_path = cwd.join(".caudra").join(MCP_FILE);
-    merge_config(
-        &mut merged,
-        &mut errors,
-        &project_path,
-        McpConfigSource::Project,
-    );
+    if readable(space, cwd)(&project_path).is_ok() {
+        merge_config(
+            &mut merged,
+            &mut errors,
+            &project_path,
+            McpConfigSource::Project,
+        );
+    }
     merge_lent(&mut merged, &mut errors, lent_mcp());
     (merged, errors)
 }
@@ -939,8 +945,8 @@ pub fn server_authority(
 
 /// `load_config` for a reload. One unreadable or invalid file fails the whole
 /// load, so the caller keeps the servers it runs instead of dropping that file's.
-pub fn try_load_config(cwd: &Path) -> Result<McpConfig, McpConfigErrors> {
-    complete(load_config(cwd))
+pub fn try_load_config(cwd: &Path, space: &SpaceContext) -> Result<McpConfig, McpConfigErrors> {
+    complete(load_config(cwd, space))
 }
 
 pub(super) fn complete(
@@ -1212,8 +1218,12 @@ timeout = 5000
         )
         .unwrap();
 
-        let (partial, _) = load_config_from(&project, Some(&global));
-        let Err(errors) = complete(load_config_from(&project, Some(&global))) else {
+        let (partial, _) = load_config_from(&project, Some(&global), &SpaceContext::detached());
+        let Err(errors) = complete(load_config_from(
+            &project,
+            Some(&global),
+            &SpaceContext::detached(),
+        )) else {
             panic!("a broken global file must fail the reload load");
         };
 
@@ -1250,7 +1260,8 @@ timeout = 5000
             format!("[mcp.{PROJECT_CANARY}]\ncommand = ['true']\n"),
         )
         .unwrap();
-        let (mut merged, mut errors) = load_config_from(&project, Some(&global));
+        let (mut merged, mut errors) =
+            load_config_from(&project, Some(&global), &SpaceContext::detached());
         let lent = LentMcp {
             servers: [GLOBAL_SERVER, PROJECT_CANARY, LENT_SERVER]
                 .map(lent_server)

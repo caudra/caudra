@@ -19,6 +19,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AgentEvent;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -176,8 +177,14 @@ pub(crate) struct Btw(Arc<Mutex<Option<u64>>>);
 /// What an ACP client asks: a summary, a catch-up, a question, a new thread, or a question
 /// about the form `clarify` names, or a suggested answer to it, asked in the thread of its own a
 /// clarification keeps. A question naming one of the `custom` commands asks the command's text,
-/// headed by the line as typed, as the TUI's `/btw` asks it.
-fn asked(ask: Ask, custom: &[CustomCommand]) -> AsidePrompt {
+/// headed by the line as typed, as the TUI's `/btw` asks it, unless a session of `space` in `cwd`
+/// may not run the command.
+fn asked(
+    ask: Ask,
+    custom: &[CustomCommand],
+    space: &SpaceContext,
+    cwd: &Path,
+) -> Result<AsidePrompt, AcpError> {
     let Ask {
         question,
         new_thread,
@@ -188,16 +195,16 @@ fn asked(ask: Ask, custom: &[CustomCommand]) -> AsidePrompt {
         ..
     } = ask;
     if let Some(Summarize { target }) = summarize {
-        return AsidePrompt::Question(match target {
+        return Ok(AsidePrompt::Question(match target {
             SummaryTarget::Chat => AsideAsk::summary(),
             SummaryTarget::Plan => AsideAsk::refine_plan(),
-        });
+        }));
     }
     if let Some(CatchUp { focus }) = catch_up {
-        return AsidePrompt::CatchUp(AsideAsk::catch_up(focus.trim()));
+        return Ok(AsidePrompt::CatchUp(AsideAsk::catch_up(focus.trim())));
     }
     if let Some(Clarify { context, questions }) = clarify {
-        return match suggest {
+        return Ok(match suggest {
             true => AsidePrompt::Suggest {
                 context,
                 form: SuggestForm { questions },
@@ -206,20 +213,22 @@ fn asked(ask: Ask, custom: &[CustomCommand]) -> AsidePrompt {
                 ask: question.into(),
                 context,
             },
-        };
+        });
     }
-    let ask = match custom_question(custom, &question) {
+    let text = custom_question(custom, &question, space, cwd)
+        .map_err(|refusal| invalid_params(&refusal.to_string()))?;
+    let ask = match text {
         Some(text) => AsideAsk {
             header: question,
             question: AsideQuestion::text(text),
         },
         None => question.into(),
     };
-    if new_thread {
+    Ok(if new_thread {
         AsidePrompt::NewThread(ask)
     } else {
         AsidePrompt::Question(ask)
-    }
+    })
 }
 
 /// The run the owner started for a question, or why it started none.
@@ -640,7 +649,11 @@ impl Server {
                 })
             })
         });
-        let prompt = asked(ask, &state.runtime.custom_commands);
+        let custom = &state.runtime.custom_commands;
+        let prompt = match asked(ask, custom, &state.space, &state.cwd) {
+            Ok(prompt) => prompt,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
         let starting = state.owner.command(|reply| {
             SessionCommand::Aside(AsideRequest::Start {
                 task_id,
@@ -931,7 +944,8 @@ mod tests {
         extend(&mut params, &extra);
         let ask: Ask = serde_json::from_value(params).unwrap();
         let new_thread = ask.new_thread;
-        match (asked(ask, &[]), clarifies) {
+        let asked = asked(ask, &[], &SpaceContext::detached(), Path::new(""));
+        match (asked.unwrap(), clarifies) {
             (AsidePrompt::Clarify { ask, context }, Some(form)) => {
                 assert_eq!(context, form);
                 assert_eq!(ask.question.text, QUESTION);
@@ -994,7 +1008,8 @@ mod tests {
         let mut params = json!({"sessionId": SID});
         extend(&mut params, &extra);
         let ask: Ask = serde_json::from_value(params).unwrap();
-        shown(asked(ask, &[custom_command()]))
+        let space = SpaceContext::detached();
+        shown(asked(ask, &[custom_command()], &space, Path::new("")).unwrap())
     }
 
     #[test_case(Ok(AsideAdmission::Refused(AsideRefusal::NothingToCatchUp)), NOTHING_TO_CATCH_UP ; "nothing_to_catch_up")]

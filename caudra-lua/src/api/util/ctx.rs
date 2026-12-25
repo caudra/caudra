@@ -765,7 +765,8 @@ impl UserData for LuaCtx {
         methods.add_async_method(
             "find_instructions",
             |lua, this, dir_path: String| async move {
-                let Some(loaded) = this.loaded_instructions().cloned() else {
+                let space = this.agent().map(|agent| agent.space.clone());
+                let Some((loaded, space)) = this.loaded_instructions().cloned().zip(space) else {
                     return Ok(this.cap_err_pair("find_instructions"));
                 };
                 let session_dir = this.session_dir.clone();
@@ -777,7 +778,7 @@ impl UserData for LuaCtx {
                     let cwd =
                         session_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                     let abs = resolve_abs_with_cwd(dir_path, &cwd);
-                    caudra_agent::find_subdirectory_instructions(&abs, &cwd, &loaded)
+                    caudra_agent::find_subdirectory_instructions(&abs, &cwd, &loaded, &space)
                 })
                 .await;
                 let tbl = lua.create_table()?;

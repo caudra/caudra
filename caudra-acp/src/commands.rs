@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
@@ -9,11 +10,12 @@ use caudra_agent::McpPromptInfo;
 use caudra_agent::agent::COMPACT_DESCRIPTION;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::permissions::PermissionPolicyError;
 use caudra_agent::session::cd::{CD_DESCRIPTION, CD_HINT};
 use caudra_agent::session::control::CONTINUE_DESCRIPTION;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill::{self, SkillInventoryEntry};
-use caudra_config::limits::EffectiveLimits;
+use caudra_config::spaces::SpaceContext;
 use serde_json::json;
 
 use crate::translate::META_NAMESPACE;
@@ -115,12 +117,13 @@ impl Command<'_> {
 impl CommandCatalog {
     pub(crate) fn of(
         registry: &ToolRegistry,
-        limits: &EffectiveLimits,
+        space: &SpaceContext,
+        cwd: &Path,
         mcp: Option<&McpHandle>,
         custom: Arc<[CustomCommand]>,
     ) -> Self {
         Self {
-            skills: skill::allowed(registry, limits),
+            skills: skill::allowed(registry, space, cwd),
             prompts: mcp
                 .map(|mcp| mcp.reader().load().prompts.clone())
                 .unwrap_or_default(),
@@ -206,12 +209,20 @@ pub(crate) fn cd_args(blocks: &[ContentBlock]) -> Option<&str> {
 
 /// The text a side question runs for `text` that names one of `custom`, as the TUI's `/btw`
 /// asks it; `None` for any other text, which is asked as typed.
-pub(crate) fn custom_question(custom: &[CustomCommand], text: &str) -> Option<String> {
-    let (name, args) = parse_command(text)?;
+pub(crate) fn custom_question(
+    custom: &[CustomCommand],
+    text: &str,
+    space: &SpaceContext,
+    cwd: &Path,
+) -> Result<Option<String>, PermissionPolicyError> {
+    let Some((name, args)) = parse_command(text) else {
+        return Ok(None);
+    };
     custom
         .iter()
         .find(|command| custom_name(command) == name)
-        .map(|command| command.render(args))
+        .map(|command| command.render(args, space, cwd))
+        .transpose()
 }
 
 /// A custom command's name as a client lists it, without the slash.
@@ -379,7 +390,8 @@ mod tests {
                 format!("{PROMPT_KIND} {} {args}", prompt.display_name)
             }
             Invocation::Custom { command, args } => {
-                format!("{CUSTOM_KIND} {}", command.render(args))
+                let text = command.render(args, &SpaceContext::detached(), Path::new(""));
+                format!("{CUSTOM_KIND} {}", text.unwrap())
             }
         });
         assert_eq!(routed, expected);
@@ -402,10 +414,9 @@ mod tests {
     #[test_case(format!("/{COMPACT_COMMAND}"), None ; "session_command")]
     #[test_case(CUSTOM_COMMAND_NAME.to_owned(), None ; "no_slash")]
     fn a_side_question_runs_only_a_custom_commands_text(text: String, expected: Option<&str>) {
-        assert_eq!(
-            custom_question(&[custom_command()], &text).as_deref(),
-            expected
-        );
+        let space = SpaceContext::detached();
+        let asked = custom_question(&[custom_command()], &text, &space, Path::new(""));
+        assert_eq!(asked.unwrap().as_deref(), expected);
     }
 
     #[test]

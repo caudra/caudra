@@ -649,6 +649,7 @@ mod tests {
     use caudra_agent::{McpServerInfo, McpSnapshot};
     use caudra_config::PROJECT_DIR;
     use caudra_config::mcp::MCP_FILE;
+    use caudra_config::spaces::SpaceContext;
     use crossterm::event::{KeyCode, KeyEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -886,7 +887,7 @@ mod tests {
         let config_dir = project.path().join(PROJECT_DIR);
         fs::create_dir(&config_dir).unwrap();
         fs::write(config_dir.join(MCP_FILE), BROKEN_MCP_TOML).unwrap();
-        let (_, errors) = load_config(project.path());
+        let (_, errors) = load_config(project.path(), &SpaceContext::detached());
         assert!(!errors.is_empty());
         errors
     }

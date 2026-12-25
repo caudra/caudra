@@ -157,11 +157,7 @@ async fn system_prompt(
     let instructions = match instructions_val {
         LuaValue::Boolean(true) => {
             let cwd = vars.apply("{cwd}").into_owned();
-            smol::unblock(move || {
-                let learned = caudra_agent::agent::sees_learned_instructions(&space);
-                caudra_agent::agent::load_instruction_text(&cwd, learned)
-            })
-            .await
+            smol::unblock(move || caudra_agent::agent::load_instruction_text(&cwd, &space)).await
         }
         LuaValue::Boolean(false) | LuaValue::Nil => String::new(),
         LuaValue::String(s) => s.to_str()?.to_owned(),
@@ -231,7 +227,7 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
     let ctx_desc = DescriptionContext {
         filter: &filter,
         audience,
-        permissions: None,
+        permissions: Some(&agent.permissions),
         space: Some(&space),
     };
     // MCP servers reach the model through the `code` tool and its reminder,

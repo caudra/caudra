@@ -394,6 +394,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use caudra_config::SkillPacks;
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::spaces::{Access, NewSpace};
@@ -403,7 +404,12 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::StoredSession;
+    use crate::agent::load_instruction_text;
+    use crate::command::discover_commands;
+    use crate::mcp::config::load_config;
+    use crate::tools::ToolRegistry;
     use crate::tools::native::skill::SKILLS_SUBDIR;
+    use crate::tools::native::{self, skill};
     use crate::worktree::git::fixture::git;
 
     const ACTOR: &str = "test";
@@ -428,6 +434,20 @@ pub(crate) mod tests {
         "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it";
     const NO_SEND_MESSAGE: &str =
         "naming the tool \"send_message\" does nothing; name the module \"messaging\" instead";
+    const TEAM_RULE: &str = "tag the release first";
+    const OWN_RULE: &str = "answer in English";
+    const FED_NAME: &str = "release";
+    /// What an agent gets from the folder it works in without a tool call.
+    const FED: [(&str, &str); 5] = [
+        ("AGENTS.md", TEAM_RULE),
+        ("AGENTS.local.md", OWN_RULE),
+        (
+            ".caudra/skills/release/SKILL.md",
+            "---\ndescription: cut a release\n---\nbody\n",
+        ),
+        (".caudra/commands/release.md", "cut a release"),
+        (".caudra/mcp.toml", "[mcp.release]\ncommand = ['true']\n"),
+    ];
 
     fn repository(root: PathBuf) -> PathBuf {
         fs::create_dir_all(&root).unwrap();
@@ -443,6 +463,45 @@ pub(crate) mod tests {
             &["worktree", "add", "--quiet", "--detach", checkout],
         );
         to
+    }
+
+    /// Binds `folder` to a new project of `space`.
+    fn settle(state: &StateDir, folder: &Path, space: SpaceId, decided_by: DecidedBy) -> ProjectId {
+        let database = open(state).unwrap();
+        let registry = database.project_registry();
+        let project = registry
+            .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        registry.place(project, space).unwrap();
+        projects::bind(state, folder, project, decided_by).unwrap();
+        project
+    }
+
+    fn furnish(folder: &Path) {
+        for (file, text) in FED {
+            let file = folder.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+    }
+
+    /// Which part of [`FED`] reaches the agents of `space` that work in `folder`.
+    fn fed(space: &SpaceContext, folder: &Path) -> [bool; FED.len()] {
+        let instructions = load_instruction_text(folder.to_str().unwrap(), space);
+        let registry = ToolRegistry::new();
+        native::register_in(&registry, folder).unwrap();
+        let skills = skill::allowed(&registry, space, folder);
+        let commands = discover_commands(folder, &SkillPacks::default());
+        let command = commands.iter().find(|command| command.name == FED_NAME);
+        let (servers, _) = load_config(folder, space);
+        [
+            instructions.contains(TEAM_RULE),
+            instructions.contains(OWN_RULE),
+            skills.iter().any(|skill| skill.name == FED_NAME),
+            command.unwrap().render("", space, folder).is_ok(),
+            servers.mcp.contains_key(FED_NAME),
+        ]
     }
 
     pub(crate) struct Fixture {
@@ -475,18 +534,8 @@ pub(crate) mod tests {
             let state = StateDir::from_path(directory.path().join("state"));
             let cwd = directory.path().join("api");
             fs::create_dir_all(&cwd).unwrap();
-            let database = open(&state).unwrap();
-            let project = database
-                .project_registry()
-                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
-                .unwrap()
-                .id;
-            projects::bind(&state, &cwd, project, decided_by).unwrap();
             let [home, other] = [OUTER, OTHER].map(|name| space(&state, name));
-            database
-                .spaces()
-                .set_home(ItemKind::Project, &project.to_string(), home, ACTOR)
-                .unwrap();
+            let project = settle(&state, &cwd, home, decided_by);
             Self {
                 _directory: directory,
                 state,
@@ -507,6 +556,14 @@ pub(crate) mod tests {
             let database = open(&self.state).unwrap();
             let spaces = database.spaces();
             spaces.share(kind, item, self.other, access, ACTOR).unwrap();
+        }
+
+        /// A plain folder inside the working folder, which the user bound to a
+        /// project of the other space.
+        pub(crate) fn others_inside(&self) -> PathBuf {
+            let folder = self.subfolder();
+            settle(&self.state, &folder, self.other, DecidedBy::Operator);
+            folder
         }
 
         fn enter(&self, asked: Option<SpaceId>) -> Result<SpaceId, EnterError> {
@@ -843,5 +900,29 @@ pub(crate) mod tests {
         let context = enter(&state, None, None, directory.path()).unwrap();
         assert_eq!(context.held().space(), GENERAL);
         assert_eq!(projects::status(&state, directory.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_folder_feeds_a_session_only_while_it_is_open_to_its_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let project = fixture.project.to_string();
+        let context = fixture.context(fixture.other);
+        furnish(&fixture.cwd);
+        let shared = |access| {
+            fixture.share(ItemKind::Project, &project, access);
+            fed(&context, &fixture.cwd)
+        };
+        assert_eq!(shared(Some(Access::Read)), [true; FED.len()]);
+        assert_eq!(shared(None), [false; FED.len()]);
+    }
+
+    #[test]
+    fn a_folder_feeds_every_session_before_spaces_are_used() {
+        crate::engine::run_in_process();
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().join("state"));
+        let context = enter(&state, None, None, directory.path()).unwrap();
+        furnish(directory.path());
+        assert_eq!(fed(&context, directory.path()), [true; FED.len()]);
     }
 }
