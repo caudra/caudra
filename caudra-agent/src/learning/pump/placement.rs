@@ -827,7 +827,7 @@ mod tests {
                 assert!(from.file(name).unwrap().is_none());
                 assert_eq!(to.file(name).unwrap().as_deref(), Some(RAW));
             }
-            assert_eq!(revert_run(&learning, run, &store_for).unwrap(), (3, 0));
+            assert_eq!(revert_run(&learning, run, cwd, &store_for).unwrap(), (3, 0));
             assert_eq!(local.file("authored.md").unwrap().as_deref(), Some(RAW));
             assert!(a.file("authored.md").unwrap().is_none());
             return;

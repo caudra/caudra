@@ -444,7 +444,7 @@ fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
         return NOT_OPEN.to_owned();
     };
     let label = format!("{OP_LABEL}{}", op + 1);
-    match dream::revert_op_edits(store, run_id, op, &edits, &|at| place.store(at)) {
+    match dream::revert_op_edits(store, run_id, op, &edits, &place.cwd, &|at| place.store(at)) {
         Ok(Reverted::Reverted) => format!("{REVERTED}{label}"),
         Ok(Reverted::Changed) => format!("{label}{LEFT_ALONE}"),
         Err(error) => format!("{REVERT_FAILED}{error}"),
@@ -472,7 +472,7 @@ fn revert_run(place: &LearnPlace, store: &LearningStore, run_id: i64) -> String 
     let Ok(Some(edits)) = store.inspect_edits(run_id, || place.sees(store, run_id)) else {
         return NOT_OPEN.to_owned();
     };
-    match dream::revert_run_edits(store, run_id, &edits, &|at| place.store(at)) {
+    match dream::revert_run_edits(store, run_id, &edits, &place.cwd, &|at| place.store(at)) {
         Ok((0, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
         Ok((reverted, changed)) => {
             let unit = if reverted == 1 { OPERATION } else { OPERATIONS };
