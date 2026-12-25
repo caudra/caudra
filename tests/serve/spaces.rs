@@ -933,23 +933,32 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
     assert_eq!(told, exist);
 }
 
+/// Whether `command` in the shell of a session tells its agent to leave it to the owner.
+fn refused_in_a_session(home: &Home, command: &[&str]) -> bool {
+    let mut command = home.caudra(command);
+    let session = SessionId::generate().to_string();
+    let output = command.env(SESSION_VARIABLE, session).output();
+    String::from_utf8_lossy(&output.expect("caudra runs").stderr).contains(OWNER_ONLY)
+}
+
 #[test_case(&["message", "log"]; "message_log")]
 #[test_case(&["message", "check"]; "message_check")]
 #[test_case(&["agents", "list"]; "agents_list")]
 #[test_case(&["commissions", "list"]; "commissions_list")]
 fn a_session_manages_messages_only_while_general_is_the_only_space(command: &[&str]) {
     let home = Home::new();
-    let session = SessionId::generate().to_string();
-    let refused = || {
-        let mut command = home.caudra(command);
-        let output = command.env(SESSION_VARIABLE, &session).output();
-        String::from_utf8_lossy(&output.expect("caudra runs").stderr).contains(OWNER_ONLY)
-    };
 
-    let alone = refused();
+    let alone = refused_in_a_session(&home, command);
     run(&mut home.caudra(&["space", "new", OWNER]));
 
-    assert_eq!((alone, refused()), (false, true));
+    assert_eq!((alone, refused_in_a_session(&home, command)), (false, true));
+}
+
+#[test_case(&["agents", "create", "--cwd", "/", "--limits", "limits.toml"]; "create")]
+#[test_case(&["agents", "edit", "deployer", "--limits", "limits.toml"]; "edit")]
+#[test_case(&["agents", "edit", "deployer", "--no-limits"]; "edit_to_none")]
+fn a_session_never_sets_the_limits_of_an_agent(command: &[&str]) {
+    assert!(refused_in_a_session(&Home::new(), command));
 }
 
 #[test]

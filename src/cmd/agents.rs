@@ -1,10 +1,13 @@
 //! `caudra agents`: the persistent agents of the hub this machine's server
 //! runs, reached as `caudra message tokens` reaches its ingress tokens.
 
+use std::env;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
 
+use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::peers::handle_address;
+use caudra_agent::peers::hub::OWNER_ONLY;
 use caudra_serve::agents::{
     AgentView, CreateAgent, EditAgent, LifecycleChange, ReclaimAlias, change_agent, create_agent,
     edit_agent, list_agents, reclaim_alias, show_agent,
@@ -15,7 +18,7 @@ use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{SpaceTree, scoped};
 use clap::ValueEnum;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail, eyre};
+use color_eyre::eyre::{Context, bail, ensure, eyre};
 
 use super::limits;
 use super::message::{SEPARATOR, local_time, naming_spaces, require_owner};
@@ -45,9 +48,26 @@ pub fn run(action: AgentAction, cli: &Cli) -> Result<()> {
     if cli.ephemeral {
         bail!(LOCAL_ONLY);
     }
+    ensure!(
+        !sets_limits(&action) || env::var_os(SESSION_VARIABLE).is_none(),
+        OWNER_ONLY
+    );
     let state = StateDir::resolve().context("resolve data directory")?;
     require_owner(&state)?;
     on_hub(&state, action, &mut io::stdout().lock())
+}
+
+/// Whether `action` could lift the limits of the agent whose shell runs it.
+fn sets_limits(action: &AgentAction) -> bool {
+    match action {
+        AgentAction::Create { definition, .. } => definition.limits.is_some(),
+        AgentAction::Edit {
+            definition,
+            no_limits,
+            ..
+        } => *no_limits || definition.limits.is_some(),
+        _ => false,
+    }
 }
 
 fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result<()> {
