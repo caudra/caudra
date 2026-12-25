@@ -2464,46 +2464,25 @@ mod tests {
         journal.spaces().create(new, NODE).unwrap().id
     }
 
-    /// Checks that a collection `make` makes in `space` while `read` runs shows
-    /// the next time, and there.
-    fn shows_next_in(
-        space: SpaceId,
-        make: impl FnOnce(&Collection) + 'static,
-        read: impl Fn() -> Vec<SharedMeta>,
-    ) {
-        fault::at(Fault::SpacesRead, || {
-            make(&asked());
-            Ok(())
-        });
-        let shown = || {
-            let mut shown = read().into_iter();
-            shown.find(|meta| meta.name == ASKED).map(|meta| meta.space)
-        };
-
-        assert_eq!(shown(), None);
-        assert_eq!(shown(), Some(Some(space)));
-    }
-
     #[test]
     fn a_collection_made_meanwhile_is_shared_in_its_space() {
         let hub = Hub::new();
         let journal = MemoryJournal::open(&hub.state).unwrap();
         let space = made_space(&journal, ASKED);
+        fault::at(Fault::SpacesRead, move || {
+            let draft = CollectionDraft::default();
+            journal
+                .collections()
+                .create_for(&asked(), draft, CreatedBy::Agent, space, NODE)
+                .unwrap();
+            Ok(())
+        });
 
-        shows_next_in(
-            space,
-            move |collection| {
-                let draft = CollectionDraft::default();
-                journal
-                    .collections()
-                    .create_for(collection, draft, CreatedBy::Agent, space, NODE)
-                    .unwrap();
-            },
-            || {
-                let shared = hub.sync.shared_with(NODE).unwrap();
-                shared.into_values().collect()
-            },
-        );
+        let shared = || {
+            let mut shared = hub.sync.shared_with(NODE).unwrap();
+            shared.remove(&asked()).map(|meta| meta.space)
+        };
+        assert_eq!([shared(), shared()], [None, Some(Some(space))]);
     }
 
     fn holding(version: u64) -> Held {
@@ -3004,32 +2983,40 @@ mod tests {
     }
 
     #[test]
-    fn a_collection_made_meanwhile_is_asked_for_in_its_space() {
+    fn a_collection_made_anew_meanwhile_is_asked_for_in_its_space() {
         let (hub, node) = (Hub::new(), Node::new());
         let hub_journal = MemoryJournal::open(&hub.state).unwrap();
         let space = made_space(&hub_journal, ASKED);
         let sent = hub_journal.spaces().tree_for(NODE).unwrap();
         let journal = MemoryJournal::open(&node.state).unwrap();
         journal.spaces().install(HUB, &sent).unwrap();
+        let request = |journal: &MemoryJournal, everywhere, space| {
+            let draft = CollectionDraft {
+                everywhere,
+                ..CollectionDraft::default()
+            };
+            let collections = journal.collections();
+            collections
+                .request(&asked(), &draft, CreatedBy::Agent, space)
+                .unwrap()
+        };
+        let old = request(&journal, false, GENERAL);
+        fault::at(Fault::SpacesRead, move || {
+            let collections = journal.collections();
+            collections
+                .retire(&asked().scope(), old.revision, || Ok(()))
+                .unwrap();
+            request(&journal, true, space);
+            Ok(())
+        });
 
-        shows_next_in(
-            space,
-            move |collection| {
-                let draft = CollectionDraft::default();
-                journal
-                    .collections()
-                    .request(collection, &draft, CreatedBy::Agent, space)
-                    .unwrap();
-            },
-            || {
-                let asked = node.sync.creates().unwrap().into_iter();
-                asked
-                    .map(|frame| match frame {
-                        SyncFrame::Create { collection } => collection,
-                        frame => panic!("{frame:?}"),
-                    })
-                    .collect()
-            },
+        let asked_for = || match &node.sync.creates().unwrap()[..] {
+            [SyncFrame::Create { collection }] => (collection.everywhere, collection.space),
+            frames => panic!("{frames:?}"),
+        };
+        assert_eq!(
+            [asked_for(), asked_for()],
+            [(false, None), (true, Some(space))]
         );
     }
 
