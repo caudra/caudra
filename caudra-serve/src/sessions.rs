@@ -675,7 +675,6 @@ pub(crate) fn search_path(words: &str, project: Option<&str>) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::env;
-    use std::fs;
     use std::io::{self, BufRead, BufReader, Write};
     use std::ops::Range;
     use std::path::Path;
@@ -696,7 +695,7 @@ pub(crate) mod tests {
     use crate::projects::{self, SESSION_PATH};
     use crate::removals::IdleClose;
     use crate::take_over::TAKE_OVER_PATH;
-    use crate::test_server::{Echo, Reply, TestServer, self_path};
+    use crate::test_server::{Echo, Reply, TestServer, self_path, web_fixture};
 
     const MODEL: &str = "test/model";
     const BEST: &str = "rotate the deploy keys before the deploy";
@@ -724,8 +723,6 @@ pub(crate) mod tests {
     const UNKNOWN_FIELD_STATUS: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
     /// Where the web client's tests read the session rows the API answers.
     const WEB_FIXTURES: &str = "web/src/sessions/fixtures/serve";
-    /// Set to `1`, rewrites the web client's fixtures instead of checking them.
-    const BLESS: &str = "CAUDRA_SERVE_BLESS";
     const FIXTURE_ID: &str = "ses_01k8zpx2scfn79y451pb1x9sfp";
     const FIXTURE_CWD: &str = "/work/project";
     const FIXTURE_REPLY: &str = "The deploy keys are rotated.";
@@ -859,25 +856,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Checks `value` against the web client's fixture `name`, so its parsers
-    /// read what the API answers.
-    fn web_fixture(name: &str, value: &Value) {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(WEB_FIXTURES)
-            .join(format!("{name}.json"));
-        let expected = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
-        if env::var(BLESS).as_deref() == Ok("1") {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, &expected).unwrap();
-        }
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            expected,
-            "{} differs; {BLESS}=1 rewrites it",
-            path.display()
-        );
-    }
-
     /// What the web client parses: the change it sends, where the change
     /// left the session, and the rows a search and a sidebar page list.
     #[test]
@@ -885,14 +863,14 @@ pub(crate) mod tests {
         let id: SessionId = FIXTURE_ID.parse().unwrap();
         let change =
             json!({"pinned": true, "pinOrder": PIN_PLACE, "archived": false, "title": RENAMED});
-        web_fixture("session-change", &change);
+        web_fixture(WEB_FIXTURES, "session-change", &change);
         assert!(serde_json::from_value::<SessionChange>(change).is_ok());
         let placement = SessionPlacement {
             id: SessionRef::from(id).to_string(),
             title: Some(RENAMED.to_owned()),
             arrangement: pinned_at(PIN_PLACE),
         };
-        web_fixture("session-placement", &json!(placement));
+        web_fixture(WEB_FIXTURES, "session-placement", &json!(placement));
         let found = SessionMatch {
             id,
             title: RENAMED.to_owned(),
@@ -915,6 +893,7 @@ pub(crate) mod tests {
             },
         };
         web_fixture(
+            WEB_FIXTURES,
             "session-search",
             &json!(SearchAnswer {
                 matches: vec![found],
@@ -937,7 +916,7 @@ pub(crate) mod tests {
             next_cursor: None,
         };
 
-        web_fixture("session-page", &json!(page));
+        web_fixture(WEB_FIXTURES, "session-page", &json!(page));
     }
 
     #[test_case(json!({"pinned": true}), pinned_at(0) ; "pinned_goes_after_the_others")]

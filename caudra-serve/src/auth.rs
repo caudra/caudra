@@ -1337,6 +1337,10 @@ pub(crate) mod tests {
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::session_hosts::SESSION_HOSTS_PATH;
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
+    use crate::spaces::{
+        ALLOW_PATH, CHOICES_PATH, HISTORY_PATH, ITEMS_PATH, SPACE_ITEMS_PATH, SPACE_PATH,
+        SPACES_PATH, UNDO_PATH,
+    };
     use crate::take_over::TAKE_OVER_PATH;
     use crate::terminal::{
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
@@ -1387,7 +1391,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 83] = [
+    const HUB_ROUTES: [(Method, &str); 93] = [
         (Method::GET, ADDRESSES_PATH),
         (Method::POST, DIRECT_PUNCH_PATH),
         (Method::POST, DIRECT_GATHER_PATH),
@@ -1471,6 +1475,16 @@ pub(crate) mod tests {
         (Method::GET, OWNERS_PATH),
         (Method::POST, TICKETS_PATH),
         (Method::GET, PAIRING_PATH),
+        (Method::GET, SPACES_PATH),
+        (Method::POST, SPACES_PATH),
+        (Method::PATCH, SPACE_PATH),
+        (Method::DELETE, SPACE_PATH),
+        (Method::GET, ITEMS_PATH),
+        (Method::PUT, SPACE_ITEMS_PATH),
+        (Method::POST, ALLOW_PATH),
+        (Method::GET, HISTORY_PATH),
+        (Method::POST, UNDO_PATH),
+        (Method::GET, CHOICES_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 33] = [

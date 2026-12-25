@@ -449,6 +449,16 @@ impl ComputerService {
         Ok(computers)
     }
 
+    /// The registry, if this machine runs computers and keeps their templates. `None` also while
+    /// the kernel is missing.
+    pub(crate) async fn with_templates(&self) -> Result<Option<Arc<Computers>>, ComputerRefusal> {
+        match self.computers().await {
+            Ok(computers) => Ok(computers.supports_templates().then_some(computers)),
+            Err(ComputerRefusal::RuntimeMissing) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn backend(&self) -> Result<Arc<dyn ComputerBackend>, ComputerRefusal> {
         #[cfg(debug_assertions)]
         if let Some(fake) = &self.fake {
