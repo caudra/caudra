@@ -3,6 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { spacesClient, type AllowEdit, type SpaceId, type SpaceItems, type SpacesClient, type SpacesView, type Written } from "@/spaces/api"
 import { divided, spaceOf } from "@/spaces/model"
+import type { ItemWords } from "@/spaces/text"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -30,11 +31,11 @@ export interface SpacesState {
   askSpaceOffer: (session: string, space: SpaceId) => Promise<void>
   /** Hides the offer of `space` in this browser until it holds other tools. */
   putOffSpaceOffer: (space: SpaceId) => void
-  /** What a card in a chat asks to allow, while the dialog is open. The card may leave the page before that closes. */
-  allowing: AllowEdit | null
+  /** What a card in a chat asked to allow, while the dialog is open. The card may leave the page before that closes. */
+  allowing: { edit: AllowEdit; words: ItemWords } | null
   /** What such dialogs saved, by `JSON.stringify` of the edit, for every card about the same thing. */
   allowed: Record<string, Written>
-  askToAllow: (edit: AllowEdit) => void
+  askToAllow: (edit: AllowEdit, words: ItemWords) => void
   /** Closes the dialog, with what it saved unless the user left it. */
   settleAllowing: (written?: Written) => void
 }
@@ -111,8 +112,8 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
       },
       allowing: null,
       allowed: {},
-      askToAllow: (allowing) => set({ allowing }),
-      settleAllowing: (written) => set(({ allowing, allowed }) => ({ allowing: null, allowed: written ? { ...allowed, [JSON.stringify(allowing)]: written } : allowed })),
+      askToAllow: (edit, words) => set({ allowing: { edit, words } }),
+      settleAllowing: (written) => set(({ allowing, allowed }) => ({ allowing: null, allowed: written ? { ...allowed, [JSON.stringify(allowing?.edit)]: written } : allowed })),
     }
   }
 }

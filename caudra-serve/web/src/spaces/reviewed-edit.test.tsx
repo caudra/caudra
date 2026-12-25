@@ -125,7 +125,7 @@ test("spaces that cannot be read again after that say it once, and are read when
   expect([told(), saveButton().disabled]).toEqual([[SPACE_CHANGED], false])
 })
 
-test("a draft that is being saved is not previewed again, as it would clash with itself", async () => {
+test("a draft that is being saved is not previewed again, as it would clash with itself, nor told as a change elsewhere", async () => {
   const save = Promise.withResolvers<Written>()
   const hub = spacesHub({ write: ({ preview }) => (preview ? written() : save.promise) })
   const { store, saved } = await open(hub)
@@ -134,7 +134,7 @@ test("a draft that is being saved is not previewed again, as it would clash with
   await click(saveButton())
   await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { limits: { tools: { except: ["browser"] } } }))
   await pause()
-  expect(hub.sent.map(({ preview }) => preview)).toEqual([true, false])
+  expect([hub.sent.map(({ preview }) => preview), told()]).toEqual([[true, false], []])
   await act(async () => save.resolve(written({ revision: 13, change: 40 })))
   await flush()
   expect(saved).toHaveLength(1)

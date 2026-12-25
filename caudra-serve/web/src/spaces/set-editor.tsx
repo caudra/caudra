@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type KeyboardEvent } from "react"
+import { useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import { PlusIcon } from "lucide-react"
 
@@ -55,17 +55,19 @@ function Names({ names, chosen, toggle }: { names: string[]; chosen: string[]; t
  * The one control for a limit that names items: leave it to the spaces around, allow only some names, or all but some.
  * Names are checked in the list or typed. Those that match no choice stay at its top, also once they are unchecked.
  */
-export function SetEditor({ label, value, onChange, groups, unset, spelling, problem }: {
+export function SetEditor({ label, value, onChange, groups, unset, spelling, problem, children }: {
   label: string
   /** What the editor starts from, undefined for a space that sets nothing itself. */
   value: ItemSet | undefined
-  /** Takes null while the field holds a name that is neither listed nor added, so no save drops it. */
-  onChange: (value: ItemSet | undefined | null) => void
+  /** Takes the set as `unfinished` while the field holds a name that is neither listed nor added, so no save drops it. */
+  onChange: (value: ItemSet | undefined, unfinished: boolean) => void
   groups: Choices
   /** What setting nothing means here. */
   unset: { label: string; detail?: string }
   spelling?: string
   problem: string | null
+  /** What else to say of the list. */
+  children?: ReactNode
 }) {
   const id = useId()
   const focusChosen = useAutoFocus<HTMLInputElement>(undefined, true)
@@ -87,7 +89,7 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
     except: { label: ALL_EXCEPT_THESE, detail: ALL_EXCEPT_THESE_DETAIL },
   }
 
-  useEffect(() => { onChange(waiting ? null : setOf(form, names)) }, [form, names, waiting])
+  useEffect(() => { onChange(setOf(form, names), waiting) }, [form, names, waiting])
 
   const toggle = (name: string) => setNames(names.includes(name) ? names.filter((known) => known !== name) : [...names, name].sort())
   const add = () => {
@@ -102,10 +104,12 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
     event.preventDefault()
     add()
   }
+  /** The dialog opens on the radios, where an Enter that is still held down would save it unseen. */
+  const saveNothing = (event: KeyboardEvent) => { if (event.key === "Enter") event.preventDefault() }
 
   return (
     <div className="flex flex-col gap-3" data-testid="set-editor">
-      <div role="radiogroup" aria-label={label} className="flex flex-col gap-1.5">
+      <div role="radiogroup" aria-label={label} onKeyDown={saveNothing} className="flex flex-col gap-1.5">
         {FORMS.map((known) => (
           <label key={known} className="flex min-h-11 cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-sm has-checked:border-primary has-checked:bg-primary/5 has-focus-visible:ring-2 has-focus-visible:ring-ring">
             <input
@@ -125,6 +129,7 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
           </label>
         ))}
       </div>
+      {children}
       {form !== "unset" && (
         <div className="flex flex-col gap-2">
           <Sticky className="-mx-1 flex flex-col gap-1.5 px-1 py-1">

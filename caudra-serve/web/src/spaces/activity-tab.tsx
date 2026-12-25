@@ -16,8 +16,7 @@ import { relativeTime } from "@/apps/text"
 import { formatTime } from "@/devices/text"
 import { UNTITLED } from "@/sessions/send-to"
 import { ALL_SPACES, type SpaceActivity, type SpaceChange, type SpaceHistory, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { allowanceOf, holdsComputer, PARTS, type Part } from "@/spaces/model"
-import type { Refusal } from "@/spaces/refusal"
+import { allowanceOf, mayHoldComputer, PARTS, type Part } from "@/spaces/model"
 import {
   actorName,
   allowIn,
@@ -29,6 +28,7 @@ import {
   COMMANDS_NEVER_LIMIT,
   FIRST_USED_IN,
   INSIDE_COMPUTERS,
+  LAST_ACTIVE,
   LATEST_COMMANDS,
   NO_CHANGES,
   notCounted,
@@ -41,6 +41,7 @@ import {
   sessionsText,
   SHOW_OLDER,
   showAll,
+  spaceLabel,
   UNDO,
   USED_FAILED,
   USED_SO_FAR,
@@ -142,12 +143,13 @@ function SessionLink({ id, title }: { id: string; title: string }) {
 
 /** What sessions used of one part of the limits, the first ten until all are asked for. */
 function Uses({ part, uses }: { part: Part; uses: SpaceActivity["used"] }) {
+  const id = useId()
   const [whole, setWhole] = useState(false)
   const keepFocus = useKeptFocus()
   const shown = whole ? uses : uses.slice(0, MOST_USES)
   return (
     <li className="grid gap-x-3 py-2 sm:grid-cols-[9.5rem_minmax(0,1fr)]" onFocus={keepFocus} data-testid="space-uses" data-part={part}>
-      <h4 className="py-1 font-medium">{partTitle(part)}</h4>
+      <h4 id={id} className="py-1 font-medium">{partTitle(part)}</h4>
       <div className="flex min-w-0 flex-col items-start gap-1">
         {part === "websites" && <p className="py-1 text-xs text-muted-foreground">{PAGES_OPENED}</p>}
         <ul className="w-full">
@@ -159,7 +161,7 @@ function Uses({ part, uses }: { part: Part; uses: SpaceActivity["used"] }) {
             </li>
           ))}
         </ul>
-        {shown.length < uses.length && <Button size="sm" variant="outline" className="relative pointer-coarse:min-h-11" onClick={() => setWhole(true)} data-testid="space-uses-all">{showAll(uses.length)}</Button>}
+        {shown.length < uses.length && <Button size="sm" variant="outline" className="relative pointer-coarse:min-h-11" aria-describedby={id} onClick={() => setWhole(true)} data-testid="space-uses-all">{showAll(uses.length)}</Button>}
       </div>
     </li>
   )
@@ -172,11 +174,11 @@ function Blocked({ view, entry: { refusal, text, session }, now, allow }: { view
     <li className="flex flex-wrap items-start gap-x-3 gap-y-2 py-2.5" data-testid="space-blocked">
       <div className="flex min-w-0 flex-1 basis-60 flex-col gap-0.5">
         <p id={id} className="wrap-anywhere">{text}</p>
-        <p className="text-xs text-muted-foreground"><SessionLink {...session} />, <Ago at={session.at} now={now} /></p>
+        <p className="text-xs text-muted-foreground"><SessionLink {...session} />, {LAST_ACTIVE} <Ago at={session.at} now={now} /></p>
       </div>
       {allowed && (
         <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={allow} data-testid="space-allow-start">
-          {allowIn(allowed.space.name)}
+          {allowIn(spaceLabel(view, allowed.space.id)!)}
         </Button>
       )}
     </li>
@@ -188,12 +190,11 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
   const now = useNow()
   const nameOf = useMachineName()
   const client = useApp((state) => state.spacesClient)
-  const items = useApp((state) => state.spaceItems)
+  const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const [activity, setActivity] = useState<SpaceActivity | null>(null)
   const { failed, retry } = useReadAgain(() => client.activity(space.id), setActivity, [client, space.id])
-  const [refusal, setRefusal] = useState<Refusal | null>(null)
-  const allowed = refusal && allowanceOf(view, refusal)
-  const keepFocus = useKeptFocus()
+  const [allowing, setAllowing] = useState<ReturnType<typeof allowanceOf>>(null)
+  const keepFocus = useKeptFocus(allowing !== null)
   return (
     <div className="flex flex-col gap-4" onFocus={keepFocus} data-testid="space-usage">
       {failed && <LoadFailed retry={retry} data-testid="space-usage-failed">{USED_FAILED}</LoadFailed>}
@@ -202,7 +203,7 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
           <SuggestedLimits view={view} space={space} tools={activity.offer?.tools ?? null} />
           <Group title={USED_SO_FAR}>
             {activity.nodes.length > 0 && <p className="pt-2 text-xs text-muted-foreground" data-testid="space-not-counted">{notCounted(activity.nodes.map((node) => nameOf(node)))}</p>}
-            {items !== null && holdsComputer(view, space.id, items.items) && <p className="pt-2 text-xs text-muted-foreground" data-testid="space-computers">{INSIDE_COMPUTERS}</p>}
+            {computers && <p className="pt-2 text-xs text-muted-foreground" data-testid="space-computers">{INSIDE_COMPUTERS}</p>}
             {activity.used.length === 0 && <p className="py-2 text-muted-foreground">{NOTHING_USED_YET}</p>}
             <ul className="flex flex-col divide-y">
               {PARTS.map((part) => {
@@ -222,12 +223,12 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
           <Group title={BLOCKED_LATELY}>
             {activity.blocked.length === 0 && <p className="py-2 text-muted-foreground">{NOTHING_BLOCKED}</p>}
             <ul className="flex flex-col divide-y">
-              {activity.blocked.map((entry) => <Blocked key={JSON.stringify([entry.refusal, entry.session.id])} view={view} entry={entry} now={now} allow={() => setRefusal(entry.refusal)} />)}
+              {activity.blocked.map((entry) => <Blocked key={JSON.stringify([entry.refusal, entry.session.id])} view={view} entry={entry} now={now} allow={() => setAllowing(allowanceOf(view, entry.refusal))} />)}
             </ul>
           </Group>
         </>
       )}
-      {allowed && <AllowDialog edit={{ kind: "allow", id: allowed.space.id, allowance: allowed.allowance }} words={allowWords(allowed.space, allowed.allowance)} close={() => setRefusal(null)} />}
+      {allowing && <AllowDialog edit={{ kind: "allow", id: allowing.space.id, allowance: allowing.allowance }} words={allowWords(allowing.space, allowing.allowance)} close={() => setAllowing(null)} />}
     </div>
   )
 }

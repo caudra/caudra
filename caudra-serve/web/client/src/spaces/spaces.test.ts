@@ -3,15 +3,15 @@ import { expect, test } from "bun:test"
 import { PERMISSIONS_OPTION } from "@/acp/wire"
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
-import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, holdsComputer, inherited, isBySpace, limitToOpen, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
-import { activityPath, CANARY, CAUDRA, CLIENT, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
 const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
@@ -104,7 +104,12 @@ test.each<[Partial<SpaceItem>, boolean]>([
   [{ home: CAUDRA, shared: [{ space: CLIENT, access: "use" }] }, false],
   [{ home: CANARY, kind: "project" }, false],
 ])("that Release or a space in it holds a computer, given %j, is %p", (item, held) => {
-  expect(holdsComputer(TEST_SPACES, RELEASE, [testItem("computer", "c", "build-box", item)])).toBe(held)
+  expect(mayHoldComputer(TEST_SPACES, RELEASE, { spaceItems: { revision: 12, items: [testItem("computer", "c", "build-box", item)] }, spaceItemsError: null })).toBe(held)
+})
+
+test("a space may hold a computer once the items could not be read, and does not count as one while they are being read", () => {
+  const may = (spaceItems: SpaceItems | null, spaceItemsError: string | null) => mayHoldComputer(TEST_SPACES, RELEASE, { spaceItems, spaceItemsError })
+  expect([may(null, null), may(null, "down"), may({ revision: 12, items: [] }, "down")]).toEqual([false, true, true])
 })
 
 test("only a chat that asks before a tool can hear of an offer, for a space that sets no tools itself", () => {
@@ -162,12 +167,21 @@ test("every part that holds names has a limit of its own to change", () => {
   expect(new Set(limits)).toEqual(new Set(PARTS.filter((part) => !nameless.includes(part))))
 })
 
-test.each([
-  [{ part: "tool", item: "shell" }, "shell", SHELL_GETS_AROUND],
-  [{ part: "skill", item: "shell" }, "shell", undefined],
-  [{ call: PUSH }, "shell git push *", undefined],
-] as const)("allowing %j is asked about %p", (allowance, item, warning) => {
-  expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${item} in Caudra/Release?`, warning, saved: `Release allows ${item} now.` })
+test.each<[Allowance, string]>([
+  [{ part: "tool", item: "shell" }, "shell"],
+  [{ call: PUSH }, "shell git push *"],
+  [{ part: "skill", item: "shell" }, "the skill shell"],
+  [{ part: "website", item: "docs.rs" }, "the website docs.rs"],
+  [{ part: "provider_account", item: "work" }, "the provider account work"],
+  [{ part: "profile", item: "review" }, "the prompt profile review"],
+  [{ part: "mcp_server", item: "github" }, "the MCP server github"],
+  [{ part: "connection", item: "github" }, "the connection github"],
+  [{ part: "repository", item: "caudra/caudra" }, "the repository caudra/caudra"],
+  [{ part: { model: "embedding" }, item: "openai/*" }, "the model openai/*"],
+])("allowing %j is asked about %p", (allowance, named) => {
+  const item = "call" in allowance ? named : allowance.item
+  const warning = named === "shell" ? SHELL_GETS_AROUND : undefined
+  expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning, saved: `Release allows ${named} now.` })
 })
 
 test("a part goes into the document and out of it without touching the others", () => {
@@ -447,6 +461,12 @@ test.each([
   ["agent:x", "Caudra"],
 ])("the actor %s reads %p", (actor, name) => {
   expect(actorName(actor)).toBe(name)
+})
+
+test("a space goes by its name, and by its path where another space has the same name", () => {
+  const labels = (view: SpacesView) => [RELEASE, NEW_SPACE, CLIENT].map((id) => spaceLabel(view, id))
+  expect(labels(TEST_SPACES)).toEqual(["Release", undefined, "Client"])
+  expect(labels(TWO_RELEASES)).toEqual(["Caudra/Release", "Client/Release", "Client"])
 })
 
 test("a place is named after its space, unless that is General or not known", () => {

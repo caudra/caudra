@@ -257,7 +257,7 @@ test.each([
   ["budget-usd", NOT_DOLLARS, ["a lot", "-5", "0x10", "1,50", "1.000"]],
   ["budget-tokens", NOT_TOKENS, ["500.000", "-5", "0x10", "1e6", "5,"]],
 ])("%s says %j of an amount that cannot be meant, and saves none", async (field, problem, texts) => {
-  const hub = spacesHub()
+  const hub = spacesHub({ view: withSpace(TEST_SPACES, CLIENT, { limits: { budget: { usd: 5, tokens: 1000, per: "day" } } }) })
   await openSpaces(hub, { space: CLIENT, edit: "budget" })
   for (const text of texts) {
     await type(testId(field), text)

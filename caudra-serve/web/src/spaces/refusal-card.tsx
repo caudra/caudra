@@ -11,7 +11,7 @@ import { ServicesContext } from "@/chat/transcript"
 import { SEND_AGAIN } from "@/hub-provider-accounts/text"
 import type { AllowEdit } from "@/spaces/api"
 import { allowanceOf, limitToOpen, spaceOf, type SpaceRefusal } from "@/spaces/model"
-import { allowIn, allowWords, blockedBy, openNamed, thingText } from "@/spaces/text"
+import { allowIn, allowWords, blockedBy, openNamed, spaceLabel, thingText } from "@/spaces/text"
 import { followsSpaces, useApp } from "@/store"
 
 /** Gives a link the height that `timeline.css` gives the buttons of the chat, and their centered text. */
@@ -22,7 +22,8 @@ const OPEN_LINK = cn(SPACE_BUTTON, "min-h-8 text-center")
  * manages this machine, the card can open the limits and allow nothing. */
 export default function RefusalCard({ refusal, text, ended = false }: { refusal: SpaceRefusal; text?: string; ended?: boolean }) {
   const id = useId()
-  const keepFocus = useKeptFocus()
+  const asking = useApp((state) => state.allowing !== null)
+  const keepFocus = useKeptFocus(asking)
   const { sessionId = "", rootSessionId = sessionId } = useContext(ServicesContext)
   const view = useApp((state) => {
     const session = state.sessions[rootSessionId]
@@ -43,8 +44,8 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
         id={id}
         tone={said === null ? "warning" : "info"}
         action={
-          space && said === null && (edit ? (
-            <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => askToAllow(edit)} data-testid="refusal-allow">{allowIn(space.name)}</Button>
+          view && space && said === null && (edit && words ? (
+            <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">{allowIn(spaceLabel(view, space.id)!)}</Button>
           ) : opens && (
             <Button asChild size="sm" variant="outline" className={OPEN_LINK}><Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} aria-describedby={id} data-testid="refusal-open">{openNamed(space.name)}</Link></Button>
           ))
@@ -61,8 +62,7 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
 /** Asks before the thing that a card showed is allowed. It stands apart from the card, which leaves the page when the chat
  * scrolls on. */
 export function AllowRefused() {
-  const edit = useApp((state) => state.allowing)
-  const space = useApp((state) => (edit && state.spaces ? spaceOf(state.spaces, edit.id) : undefined))
+  const allowing = useApp((state) => state.allowing)
   const settle = useApp((state) => state.settleAllowing)
-  return edit && space ? <AllowDialog edit={edit} words={allowWords(space, edit.allowance)} close={settle} /> : null
+  return allowing && <AllowDialog {...allowing} close={settle} />
 }

@@ -3,7 +3,7 @@ import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
 import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Part, type PartValues } from "@/spaces/model"
-import type { BlockedCall, Budget, Period } from "@/spaces/refusal"
+import type { BlockedCall, Budget, LimitPart, Period } from "@/spaces/refusal"
 
 const LOCALE = "en"
 const CENTS = new Intl.NumberFormat(LOCALE, { style: "currency", currency: "USD" })
@@ -187,13 +187,16 @@ export const LATEST_COMMANDS = "Latest shell commands"
 export const COMMANDS_NEVER_LIMIT = "These commands are shown for information. They never become a limit."
 export const BLOCKED_LATELY = "Blocked lately"
 export const NOTHING_BLOCKED = "No recent call is blocked here."
+/** Stands before how long ago that was. */
+export const LAST_ACTIVE = "last active"
 
 export const REVIEW_LIMITS = "Review limits"
 export const NOT_NOW = "Not now"
 export const limitToUsed = (space: string) => `Limit ${space} to the tools it used?`
 export const noNewTool = (space: string) => `The last five sessions in ${space} needed no new tool.`
-export const ALSO_CAUDRAS_TOOLS = "The list also holds the tools Caudra needs to find other tools and to learn from your sessions."
-export const REST_STAYS_OPEN = "Websites, models, accounts and connections stay open. You can limit them in Limits."
+/** `count` is never one, as Caudra's own tools are among them. */
+export const suggestedTools = (count: number) => `The ${countText(count)} tools that Caudra suggests are at the top of the list. They include the tools Caudra needs to find other tools and to learn from your sessions.`
+export const LIMITS_ONLY_TOOLS = "The list limits only tools. Other limits stay as they are. You can change them in Limits."
 export const STOP_ASKING = "Stop asking (YOLO)"
 export const stopAskingDetail = (space: string) => `New sessions in ${space} start in YOLO and use these tools without asking. Open sessions keep their mode.`
 
@@ -302,6 +305,19 @@ export function affectedText({ name, loses, stops }: AffectedSession, path?: str
   return stops ? `${session} stops.` : `${session} loses ${listText(loses)}.`
 }
 
+type NamedPart = Exclude<LimitPart, "tool">
+const NOUNS: Record<Extract<NamedPart, string>, string> = {
+  website: "website",
+  provider_account: "provider account",
+  profile: "prompt profile",
+  skill: "skill",
+  mcp_server: "MCP server",
+  connection: "connection",
+  repository: "repository",
+}
+/** What a thing of `part` is called, as in the sentence of its refusal. */
+const nounOf = (part: NamedPart) => (typeof part === "string" ? NOUNS[part] : "model")
+
 /** What the dialog says that allows or blocks one thing in a space. */
 export interface ItemWords {
   /** The thing, as the limits write it. */
@@ -316,12 +332,13 @@ export interface ItemWords {
 
 export function allowWords({ name, path }: SpaceView, allowance: Allowance): ItemWords {
   const item = thingText(allowance)
+  const named = "call" in allowance || allowance.part === "tool" ? item : `the ${nounOf(allowance.part)} ${item}`
   return {
     item,
-    title: `${ALLOW} ${item} in ${path}?`,
+    title: `${ALLOW} ${named} in ${path}?`,
     action: ALLOW,
     warning: "part" in allowance && allowance.part === "tool" && item === SHELL ? SHELL_GETS_AROUND : undefined,
-    saved: `${name} allows ${item} now.`,
+    saved: `${name} allows ${named} now.`,
     unchanged: `${name} allows this already.`,
   }
 }
@@ -342,6 +359,12 @@ const ACTORS: Record<string, string> = { cli: "Command line", tui: "Terminal" }
 /** Who changed the spaces: a signed-in browser by its name, the user's own terminal, or Caudra itself. */
 export function actorName(actor: string): string {
   return actor.startsWith(WEB_ACTOR) ? actor.slice(WEB_ACTOR.length) : (ACTORS[actor] ?? "Caudra")
+}
+
+/** What the space `id` is called: its name, or its path where another space has the same name. */
+export function spaceLabel(view: SpacesView, id: SpaceId): string | undefined {
+  const space = spaceOf(view, id)
+  return space && (view.spaces.some((other) => other.id !== id && other.name === space.name) ? space.path : space.name)
 }
 
 /** `place` after the name of the space `space`, unless that is General or not known. */
