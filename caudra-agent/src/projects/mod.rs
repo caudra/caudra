@@ -469,7 +469,7 @@ mod tests {
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_storage::board::NewCard;
     use caudra_storage::id::SessionId;
-    use caudra_storage::project_registry::{EvidenceKind, ProjectRecord};
+    use caudra_storage::project_registry::{EvidenceKind, NodeBinding, ProjectRecord};
     use caudra_storage::projects::project_document_dirs;
     use caudra_storage::secrets::{
         list_remembered_secrets, load_remembered_secret, save_remembered_secret,
@@ -942,6 +942,39 @@ mod tests {
         };
         assert_eq!(open_to(&folder), [false, true]);
         assert_eq!(open_to(&inside), [holds, true]);
+    }
+
+    #[test_case(bind_apart ; "through_its_own_project")]
+    #[test_case(|fixture, folder| { refuse(fixture, folder); bind_around(fixture, folder) } ; "through_the_folder_around_it")]
+    fn a_folder_split_off_stays_in_the_space_that_had_it(own: fn(&Fixture, &Path) -> SpaceId) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
+        let had_it = own(&fixture, &folder);
+
+        let split = operator::split_folder(&fixture.state, &local_project_id(&folder)).unwrap();
+
+        assert_eq!(fixture.home_of(split.id), had_it);
+    }
+
+    #[test]
+    fn a_folder_split_off_on_a_linked_machine_stays_in_the_space_that_had_it() {
+        let fixture = Fixture::new();
+        let (project, space) = (fixture.create_project(), space(&fixture.state, NAME));
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        registry.place(project, space).unwrap();
+        let folder = NodeBinding {
+            node: MACHINE.to_owned(),
+            local_id: PLAIN.to_owned(),
+            decision: bound(project, DecidedBy::Auto),
+            display_path: PLAIN.to_owned(),
+            updated_ms: START,
+        };
+        registry.upsert_node_binding(&folder).unwrap();
+
+        let split = operator::project_for_node_folder(&fixture.state, MACHINE, PLAIN).unwrap();
+
+        assert_eq!(fixture.home_of(split.id), space);
     }
 
     #[test]

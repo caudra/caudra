@@ -55,7 +55,7 @@ Caudra never switches a bound folder to another project on its own.
 
 ## The space of a project
 
-Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first. `caudra space move project <project> <space>` moves it, together with its sessions, boards and notes.
+Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first. A project that you make with `Split off` on the `Projects` page stays in the space that had the folder. `caudra space move project <project> <space>` moves it, together with its sessions, boards and notes.
 
 When a folder's project belongs to a space other than `General` and the binding is not [confirmed](#bound-by-you-bound-by-evidence), Caudra asks once before it starts a session there:
 

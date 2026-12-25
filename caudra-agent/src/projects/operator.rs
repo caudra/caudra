@@ -373,9 +373,9 @@ pub fn unbind_folder(state: &StateDir, local_id: &str) -> Result<(), ProjectsErr
     }
 }
 
-/// Binds this machine's folder `local_id` to a new project of its own,
-/// named after it. The project takes no evidence, so it draws no other
-/// folder and suggests no merge back.
+/// Binds this machine's folder `local_id` to a new project of its own, in the
+/// space that had the folder. The project takes no evidence, so it draws no
+/// other folder and suggests no merge back.
 pub fn split_folder(state: &StateDir, local_id: &str) -> Result<ProjectRecord, ProjectsError> {
     let now = now_millis();
     open(state)?.project_registry().atomically(|registry| {
@@ -383,7 +383,9 @@ pub fn split_folder(state: &StateDir, local_id: &str) -> Result<ProjectRecord, P
         let kind = fingerprint_of(&binding).map_or(ProjectKind::Folder, |fingerprint| {
             project_kind(&fingerprint)
         });
-        let created = registry.create(&folder_name(&binding.root), kind, LOCAL_NODE, false)?;
+        let place = Path::new(&binding.root);
+        let keeper = BoundFolders::read(registry)?.keeper(local_id, Some(place));
+        let created = create_for(registry, &binding.root, kind, keeper)?;
         registry.set_state(local_id, &bound(created.id, DecidedBy::Operator), now)?;
         Ok(created)
     })
@@ -398,8 +400,8 @@ pub fn node_folder(
     reported(&open(state)?.project_registry(), node, local_id)
 }
 
-/// A new project for node `node`'s folder `local_id`, named after it, of
-/// the kind of the project it is bound to, for the operator to bind it to.
+/// A new project for node `node`'s folder `local_id`, of the kind and in the
+/// space of the project it is bound to, for the operator to bind it to.
 pub fn project_for_node_folder(
     state: &StateDir,
     node: &str,
@@ -407,12 +409,30 @@ pub fn project_for_node_folder(
 ) -> Result<ProjectRecord, ProjectsError> {
     open(state)?.project_registry().atomically(|registry| {
         let folder = reported(registry, node, local_id)?;
-        let kind = match folder.decision.project {
-            Some(project) => existing(registry, project)?.kind,
-            None => ProjectKind::Folder,
+        let (kind, keeper) = match folder.decision.project {
+            Some(project) => {
+                let keeper = existing(registry, project)?;
+                (keeper.kind, Some(keeper.id))
+            }
+            None => (ProjectKind::Folder, None),
         };
-        Ok(registry.create(&folder_name(&folder.display_path), kind, LOCAL_NODE, false)?)
+        Ok(create_for(registry, &folder.display_path, kind, keeper)?)
     })
+}
+
+/// A new project named after the folder at `path`, in the space of the project
+/// that kept it, else in General.
+fn create_for(
+    registry: &ProjectRegistry<'_>,
+    path: &str,
+    kind: ProjectKind,
+    keeper: Option<ProjectId>,
+) -> Result<ProjectRecord, ProjectRegistryError> {
+    let created = registry.create(&folder_name(path), kind, LOCAL_NODE, false)?;
+    if let Some(keeper) = keeper {
+        registry.place(created.id, registry.home(keeper)?)?;
+    }
+    Ok(created)
 }
 
 /// Shows the operator's decision about node `node`'s folder `local_id` at
