@@ -3,10 +3,12 @@ import { act } from "react"
 
 import { AllowRefusedHost, App } from "#web/App"
 import { ChatPane } from "#web/chat/chat-pane"
+import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
 import RefusalCard from "#web/spaces/refusal-card"
 import { SPACES_PAGE } from "#web/spaces/search"
 import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import type { DeferredOutput, ToolOutput } from "@/acp/structured"
+import { ERROR_HEADING, sectionsMarkdown, USER_HEADING } from "@/chat/copy-markdown"
 import { emptySession, reduce } from "@/chat/reducer"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import type { ChatEvent } from "@/chat/types"
@@ -24,6 +26,7 @@ const BY = { space: { id: RELEASE, name: "Launch" } }
 const blocks = (item: string, part: LimitPart = "tool"): SpaceRefusal => ({ refusal: "blocked", part, item, by: BY })
 const SHELL = blocks("shell")
 const PUSH: SpaceRefusal = { refusal: "blocked_call", call: { tool: "shell", scope: "git push *" }, by: BY }
+const PAUSED: SpaceRefusal = { refusal: "paused", by: BY }
 const GPU = testMachine([], { spaces: { confirmed: 12, blocked: null } })
 
 afterEach(unmount)
@@ -74,7 +77,7 @@ test.each<[SpaceRefusal, string, string, string | null]>([
   [{ refusal: "unnamed", part: "repository", by: BY }, REASON, "Open Release", "&edit=repositories"],
   [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: BY }, REASON, "Open Release", "&edit=budget"],
   [{ refusal: "unpriced", model: "local/qwen", by: BY }, REASON, "Open Release", "&edit=budget"],
-  [{ refusal: "paused", by: BY }, REASON, "Open Release", ""],
+  [PAUSED, REASON, "Open Release", ""],
 ])("the card of a call that a space refused with %j says %p, by the name the space has now, and offers %p", async (refusal, told, action, search) => {
   await chat(spacesHub(), [refusedCall(refusal)])
 
@@ -88,7 +91,7 @@ test("the card and the toast tell two spaces of one name apart by their path", a
   const toasts = toastsSaid()
   const hub = releaseHub()
   hub.view = TWO_RELEASES
-  await chat(hub, [refusedCall(SHELL), refusedCall({ refusal: "paused", by: BY }, "c2")])
+  await chat(hub, [refusedCall(SHELL), refusedCall(PAUSED, "c2")])
   expect([cards(), testId("refusal-allow")?.textContent, testId("refusal-open")?.textContent]).toEqual([
     [["Blocked by Caudra/Release", "shell"], ["Blocked by Caudra/Release", REASON]], "Allow in Caudra/Release", "Open Caudra/Release",
   ])
@@ -111,12 +114,12 @@ test.each<[string, Partial<SpacesView>, LinkedNode | null]>([
   ["a machine with spaces of its own", {}, testMachine([], { spaces: { confirmed: null, blocked: "gpu has spaces of its own." } })],
   ["a machine that is offline", {}, { ...GPU, online: false }],
 ])("what %s blocked is told without a button", async (_, view, machine) => {
-  await chat(spacesHub({ view: { ...TEST_SPACES, ...view } }), [refusedCall(SHELL), refusedCall({ refusal: "paused", by: BY }, "c2")], machine)
+  await chat(spacesHub({ view: { ...TEST_SPACES, ...view } }), [refusedCall(SHELL), refusedCall(PAUSED, "c2")], machine)
   expect([cards(), document.querySelectorAll('[data-testid="refusal-card"] :is(button, a)').length]).toEqual([[["Blocked by Launch", "shell"], ["Blocked by Launch", REASON]], 0])
 })
 
 test("while a hub manages this machine, the limits can be opened and nothing can be allowed", async () => {
-  await chat(spacesHub({ view: { ...TEST_SPACES, managed_by: "Home hub" } }), [refusedCall(SHELL), refusedCall({ refusal: "paused", by: BY }, "c2")])
+  await chat(spacesHub({ view: { ...TEST_SPACES, managed_by: "Home hub" } }), [refusedCall(SHELL), refusedCall(PAUSED, "c2")])
   expect([cards(), testIds("refusal-allow").length, testIds("refusal-open").length]).toEqual([[["Blocked by Release", "shell"], ["Blocked by Release", REASON]], 0, 1])
 })
 
@@ -178,6 +181,17 @@ test("a turn that a space refused shows its reason once, and once that is allowe
   expect([cards(), shows("notice")]).toEqual([[["Blocked by Release", REASON]], false])
   await allow()
   expect(said()).toEqual(["Release allows shell now. Send your message again."])
+})
+
+test("a turn that a space refused is copied as an error, without what its card offers", async () => {
+  await chat(spacesHub(), refusedTurn(PAUSED))
+  const list = document.querySelector(`[${MESSAGE_LIST}]`)!
+  const everything = document.createRange()
+  everything.selectNodeContents(list)
+  expect(selectionMarkdown(everything, list)).toBe(sectionsMarkdown([
+    { heading: USER_HEADING, body: "Ship it" },
+    { heading: ERROR_HEADING, body: `Blocked by Release\n${REASON}`, fenced: true },
+  ]))
 })
 
 test("what the space allows already says so", async () => {

@@ -2,6 +2,7 @@ import { useContext, useId } from "react"
 import { Link } from "@tanstack/react-router"
 import { cn } from "cn"
 
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { AllowDialog } from "#web/spaces/allow-dialog"
@@ -44,7 +45,7 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
   const opens = limitToOpen(refusal)
   const told = !ended && ("item" in refusal || "call" in refusal) ? namedThing(refusal) : text
   return (
-    <div tabIndex={-1} className="@container my-1 rounded-lg" onFocus={keepFocus} data-testid="refusal-card">
+    <div tabIndex={-1} className="@container my-1 rounded-lg" onFocus={keepFocus} data-ended={ended ? "error" : undefined} data-testid="refusal-card">
       <Notice
         id={id}
         tone={said === null ? "warning" : "info"}
@@ -55,7 +56,7 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
             </Button>
           ) : opens && (
             <Button asChild size="sm" variant="outline" className={LINK}>
-              <Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} title={openNamed(label)} aria-describedby={id} data-testid="refusal-open">
+              <Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} title={openNamed(label)} aria-describedby={id} data-testid="refusal-open" {...{ [COPY_SKIP]: true }}>
                 <span className="truncate">{openNamed(label)}</span>
               </Link>
             </Button>
