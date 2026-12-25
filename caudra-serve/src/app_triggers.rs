@@ -3,10 +3,10 @@
 //! sessions a handler commissions.
 //!
 //! The scheduler passes over the apps when the next schedule falls due, when a delivery was
-//! received, and at least every [`POLL_INTERVAL`], so an app published or rolled back in any
-//! process takes effect by its next pass. A pass records what fell due, leases waiting
-//! occurrences, and runs each handler as the trigger, with the grants its publish approved,
-//! recording what fell due again between handlers. A deny or an ask of the user's global
+//! received or a space changed, and at least every [`POLL_INTERVAL`], so an app published or
+//! rolled back in any process takes effect by its next pass. A pass records what fell due,
+//! leases waiting occurrences, and runs each handler as the trigger, with the grants its publish
+//! approved, recording what fell due again between handlers. A deny or an ask of the user's global
 //! permission rules refuses the handler, since no one is there to answer, and the ledger says
 //! which rule. One app or trigger that fails is logged and the others go on. Stopping the server
 //! cancels the run in progress; an occurrence it leased and never started is leased again by the
@@ -38,6 +38,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(test)]
+use std::pin::pin;
 use std::process;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -759,7 +761,7 @@ pub(crate) struct Triggers {
     /// When this server started, unix milliseconds: a schedule missed before it was missed
     /// while no server ran.
     started_at: u64,
-    received: Notify,
+    woken: Notify,
     deliveries: Arc<Semaphore>,
     routes: Mutex<HashMap<String, RouteWindow>>,
     /// What apps depended on at the last pass, which held-back occurrences wait to move.
@@ -783,7 +785,7 @@ impl Triggers {
             notices,
             holder: format!("{HOLDER_PREFIX}{}", process::id()),
             started_at: now_ms(),
-            received: Notify::new(),
+            woken: Notify::new(),
             deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
             routes: Mutex::default(),
             stamp: Mutex::default(),
@@ -826,10 +828,21 @@ impl Triggers {
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
-                () = self.received.notified() => {}
+                () = self.woken.notified() => {}
                 () = self.commissioner.ended.notified() => {}
             }
         }
+    }
+
+    /// Starts the next pass now, because something that waited may go on.
+    pub(crate) fn wake(&self) {
+        self.woken.notify_one();
+    }
+
+    /// Whether [`Self::wake`] was called since the last pass or the last time this was asked.
+    #[cfg(test)]
+    pub(crate) fn was_woken(&self) -> bool {
+        pin!(self.woken.notified()).enable()
     }
 
     /// Records every commission no server saw end as cancelled. Blocks.
@@ -1092,7 +1105,7 @@ async fn webhook(
     match received {
         Ok(Some(Ok(Received::Accepted(key)))) => {
             tracing::info!(%app, %trigger, occurrence = %key, "an app's webhook was delivered");
-            triggers.received.notify_one();
+            triggers.wake();
             (StatusCode::ACCEPTED, Json(json!({ "occurrence": key }))).into_response()
         }
         Ok(Some(Ok(Received::Duplicate(key)))) => (

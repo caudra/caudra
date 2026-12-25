@@ -1,4 +1,5 @@
 use std::mem;
+use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,6 +84,7 @@ use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
 use crate::restart::{self, RESTART_PATH, Restarts};
 use crate::route::Route;
+use crate::spaces;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
 use crate::workbench::page::PAGE_SEGMENT;
@@ -293,6 +295,8 @@ pub(crate) struct AppState {
     pub triggers: Arc<Triggers>,
     /// Where the sessions a command-line caller proves it acts for keep their leases.
     pub state_dir: StateDir,
+    /// The global `caudra.toml`, `None` when this machine has no place for one.
+    pub config_path: Option<PathBuf>,
 }
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
@@ -346,6 +350,11 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(command_line);
     #[cfg(caudra_computers)]
     let api = api.merge(transfers::routes(&state));
+    let api = if cfg!(debug_assertions) {
+        api.merge(spaces::routes())
+    } else {
+        api
+    };
     let api = api.route_layer(middleware::from_fn_with_state(
         Arc::clone(&state),
         require_credential,
