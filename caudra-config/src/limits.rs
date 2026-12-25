@@ -179,6 +179,8 @@ pub struct Blocked {
 pub enum Refusal {
     #[error(transparent)]
     Blocked(#[from] Blocked),
+    #[error("{by} blocks {call}")]
+    BlockedCall { call: BlockedCall, by: LevelOwner },
     #[error("{by} does not allow every {}, and this call does not say which one it uses", .part.noun())]
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]

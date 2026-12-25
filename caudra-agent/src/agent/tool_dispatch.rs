@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::mem;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,8 +47,8 @@ use crate::tools::{
     output_so_far,
 };
 use crate::{
-    AgentError, AgentEvent, CancelToken, LuaToolProvenance, ToolAccounting, ToolDoneEvent,
-    ToolOutput, ToolStartEvent,
+    AgentError, AgentEvent, CancelToken, LuaToolProvenance, TextOutput, ToolAccounting,
+    ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use caudra_config::limits::LimitPart;
 use caudra_config::{ToolKey, resolve_shell_background};
@@ -645,6 +646,14 @@ pub(crate) async fn run_screened(
         DispatchResult::Completed(done, label) => (done, false, label),
         DispatchResult::ShellAdmission(done) => (done, true, None),
     };
+    if done.is_error
+        && let ToolOutput::Plain(output) = &mut done.output
+        && output.state.is_none()
+        && output.lua_provenance.is_none()
+        && let Some(refusal) = ctx.space.refusal_in(&output.text)
+    {
+        *output = TextOutput::refused(mem::take(&mut output.text), &refusal);
+    }
     if !ctx.is_incognito()
         && done.holds_unstored_media()
         && let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref())
@@ -2623,12 +2632,14 @@ fn report(done: &ToolDoneEvent, name: &str, source: &str, input: &Value, took: D
 mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use std::collections::{BTreeSet, HashMap};
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::slice;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Weak};
 
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
+    use caudra_config::limits::{Blocked, LevelOwner, Refusal};
     use caudra_config::{
         DefaultEffect, Effect, PermissionRule, PermissionsConfig, SHELL_SYNC_REQUIRED, ToolKey,
     };
@@ -2644,6 +2655,7 @@ mod tests {
     use caudra_storage::shell_history::ShellExecutionState;
     use caudra_storage::shell_runs::reading::read;
     use caudra_storage::shell_runs::{RunOutcome, ShellRun, ShellRuns};
+    use caudra_storage::spaces::limits::BlockedCall;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_workspace::{RecordScope, WorkspaceError, WorkspacePath};
     use futures_lite::future::poll_once;
@@ -2667,12 +2679,17 @@ mod tests {
         PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     };
     use crate::shell_eta::MIN_TRAINING_RUNS;
+    use crate::tools::native;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::peers::{COMMISSION_NAME, CommissionTool};
+    use crate::tools::native::skill::SKILL_FILE;
     use crate::tools::registry::{PermissionIntent, ToolSource};
-    use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, guarded_permissions};
+    use crate::tools::test_support::{
+        GUARDED_TOOL_NAME, GuardedMock, guarded_permissions, stub_ctx_in,
+    };
     use crate::tools::{
-        BATCH_TOOL_NAME, CODE_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING, ToolAudience,
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING, SKILL_TOOL_NAME,
+        TASK_TOOL_NAME, ToolAudience,
     };
     use crate::{
         AgentMode, Envelope, EventSender, PeerOutput, SharedBuf, ShellOutput, SnapshotLine,
@@ -7642,6 +7659,207 @@ mod tests {
             assert!(executed.load(Ordering::SeqCst));
             assert!(guard.calls().is_empty());
         });
+    }
+
+    const SCOUT: &str = "scout";
+    const PUSH: &str = "git push origin";
+    const PUSHES: &str = "git push *";
+    const PAGE: &str = "https://example.com/guide";
+    const DEPLOY: &str = "deploy";
+    const REVIEWER: &str = "reviewer";
+
+    /// A tool whose calls ask for one resource.
+    #[derive(Clone)]
+    struct Asking {
+        tool: &'static str,
+        kind: PermissionResourceKind,
+        resource: &'static str,
+    }
+
+    impl Tool for Asking {
+        fn name(&self) -> &str {
+            self.tool
+        }
+
+        fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+            self.tool.into()
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl ToolInvocation for Asking {
+        fn start_header(&self, _: &Path) -> HeaderFuture {
+            HeaderFuture::Ready(HeaderResult::plain(self.tool.into()))
+        }
+
+        fn preflight<'a>(
+            &'a self,
+            _: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
+            let resource = PermissionResource {
+                kind: self.kind.clone(),
+                value: self.resource.into(),
+                access: None,
+                protected: false,
+                requires_prompt: false,
+                attributes: BTreeMap::new(),
+            };
+            let scopes = PermissionScopes::single(self.resource.into());
+            let intent = PermissionIntent::new(scopes, vec![resource], PermissionRisk::Low);
+            Box::pin(std::future::ready(Ok(Some(intent))))
+        }
+
+        fn execute<'a>(self: Box<Self>, _: &'a ToolContext) -> ExecFuture<'a> {
+            unreachable!("every call is refused before it runs")
+        }
+    }
+
+    fn blocked(part: LimitPart, item: &str) -> Refusal {
+        Refusal::Blocked(Blocked {
+            part,
+            item: item.to_owned(),
+            by: LevelOwner::Task(SCOUT.to_owned()),
+        })
+    }
+
+    fn blocked_push() -> Refusal {
+        Refusal::BlockedCall {
+            call: BlockedCall {
+                tool: SHELL_TOOL.to_owned(),
+                scope: PUSHES.to_owned(),
+            },
+            by: LevelOwner::Task(SCOUT.to_owned()),
+        }
+    }
+
+    /// Each text is what the model read before a refusal came with it.
+    #[test_case(GUARDED_TOOL_NAME, json!({}), json!({"tools": {"except": [GUARDED_TOOL_NAME]}}), blocked(LimitPart::Tool, GUARDED_TOOL_NAME), r#"The task "scout" blocks the tool guarded_mock"#; "a_tool")]
+    #[test_case(SHELL_TOOL, json!({}), json!({"blocked": [{"tool": SHELL_TOOL, "scope": PUSHES}]}), blocked_push(), r#"Permission denied for `shell` (git push origin). User guidance: The task "scout" blocks shell git push *"#; "a_command")]
+    #[test_case(WEB_FETCH, json!({}), json!({"websites": {"except": ["example.com"]}}), blocked(LimitPart::Website, "example.com"), r#"Permission denied for `webfetch` (https://example.com/guide). User guidance: The task "scout" blocks the website example.com"#; "a_website")]
+    #[test_case(BATCH_TOOL_NAME, json!({"tool_calls": [{"tool": GUARDED_TOOL_NAME, "parameters": {}}]}), json!({"tools": {"except": [GUARDED_TOOL_NAME]}}), blocked(LimitPart::Tool, GUARDED_TOOL_NAME), r#"The task "scout" blocks the tool guarded_mock"#; "a_tool_in_a_batch")]
+    #[test_case(SKILL_TOOL_NAME, json!({"name": DEPLOY}), json!({"skills": {"except": [DEPLOY]}}), blocked(LimitPart::Skill, DEPLOY), r#"The task "scout" blocks the skill deploy"#; "a_skill")]
+    #[test_case(TASK_TOOL_NAME, json!({"description": REVIEWER, "prompt": REVIEWER, "profile": REVIEWER}), json!({"profiles": {"except": [REVIEWER]}}), blocked(LimitPart::Profile, REVIEWER), r#"The task "scout" blocks the prompt profile reviewer"#; "a_task")]
+    fn a_refused_call_keeps_its_refusal(
+        tool: &str,
+        input: Value,
+        limits: Value,
+        refusal: Refusal,
+        text: &str,
+    ) {
+        smol::block_on(async {
+            let project = TempDir::new().unwrap();
+            let skill = project.path().join(".caudra/skills").join(DEPLOY);
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join(SKILL_FILE), DEPLOY).unwrap();
+            let ctx = stub_ctx_in(project.path(), Vec::new())
+                .held_to(SCOUT, serde_json::from_value(limits).unwrap())
+                .unwrap();
+            native::register_in(&ctx.registry, project.path()).unwrap();
+            let command = Asking {
+                tool: SHELL_TOOL,
+                kind: PermissionResourceKind::Command,
+                resource: PUSH,
+            };
+            let website = Asking {
+                tool: WEB_FETCH,
+                kind: PermissionResourceKind::Url,
+                resource: PAGE,
+            };
+            let others: [Arc<dyn Tool>; 3] =
+                [Arc::new(GuardedMock), Arc::new(command), Arc::new(website)];
+            for other in others {
+                ctx.registry
+                    .register(other, trusted_native_source())
+                    .unwrap();
+            }
+
+            let done = run(
+                &ctx.registry,
+                None,
+                "refused".into(),
+                tool,
+                &input,
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+
+            let output = match &done.output {
+                ToolOutput::Batch { entries, .. } => entries[0].output.as_ref().unwrap(),
+                output => output,
+            };
+            assert_eq!(output.as_text(), text);
+            assert!(done.composed_model_output().contains(text));
+            assert_eq!(output.refusal(), Some(refusal));
+        });
+    }
+
+    /// A plugin writes the text and the state of its own results.
+    #[test_case(None; "in_its_text")]
+    #[test_case(TextOutput::refused("", &Refusal::Gone).state; "in_its_state")]
+    fn a_plugin_cannot_name_a_refusal(state: Option<Value>) {
+        smol::block_on(async {
+            let mut fixture = ShellDispatchFixture::new(None, Effect::Allow).await;
+            let tool = Arc::clone(&fixture.ctx.registry.get(CONTROLLED_SHELL).unwrap().tool);
+            fixture.ctx.registry = Arc::new(ToolRegistry::new());
+            fixture
+                .ctx
+                .registry
+                .register(
+                    tool,
+                    ToolSource::Lua {
+                        plugin: CONTROLLED_SHELL.into(),
+                        contract: CONTROLLED_SHELL.into(),
+                        bundled: false,
+                    },
+                )
+                .unwrap();
+
+            let output = fixture.quoting_a_refusal(&state, true).await;
+
+            assert_eq!(output.refusal(), None);
+            assert!(
+                matches!(&output, ToolOutput::Plain(text) if text.state == state),
+                "{output:?}"
+            );
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test_case(false, None; "an_answer")]
+    #[test_case(true, Some(json!({ "kind": SCOUT })); "an_error_with_a_state")]
+    fn a_result_that_only_quotes_a_refusal_stays_as_it_is(is_error: bool, state: Option<Value>) {
+        smol::block_on(async {
+            let fixture = ShellDispatchFixture::new(None, Effect::Allow).await;
+
+            let output = fixture.quoting_a_refusal(&state, is_error).await;
+
+            assert!(
+                matches!(&output, ToolOutput::Plain(text) if text.state == state),
+                "{output:?}"
+            );
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    impl ShellDispatchFixture {
+        async fn quoting_a_refusal(&self, state: &Option<Value>, is_error: bool) -> ToolOutput {
+            let refusal = self.ctx.space.refuse(Refusal::Gone);
+            let mut result = ToolExecResult::from(Ok(ToolOutput::Plain(TextOutput {
+                state: state.clone(),
+                ..TextOutput::from(refusal.to_string())
+            })));
+            result.is_error = is_error;
+            self.results.send(result).unwrap();
+            self.dispatch().await.output
+        }
     }
 }
 

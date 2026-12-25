@@ -664,6 +664,7 @@ mod tests {
     use std::sync::Mutex;
 
     use caudra_apps::host::{ConnectionAnswer, ConnectionReply, HttpAnswer, Secret};
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
     use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_integrations::api::UNSETTABLE_HEADER;
@@ -1076,6 +1077,30 @@ mod tests {
         assert_eq!(error.kind, ScriptErrorKind::Permission);
         assert!(error.message.contains("blocks the connection"), "{error:?}");
         assert_eq!(fixture.sent(), 0);
+    }
+
+    #[test_case(json!({ "repositories": { "except": ["o/r"] } }), LimitPart::Repository, "o/r", r#"The task "alice" blocks the repository o/r"# ; "a_repository")]
+    #[test_case(json!({ "connections": { "except": ["github:*"] } }), LimitPart::Connection, "github:alice on github.com", r#"The task "alice" blocks the connection github:alice on github.com"# ; "a_connection")]
+    fn a_refused_call_keeps_its_refusal(limits: Value, part: LimitPart, item: &str, text: &str) {
+        let limits = serde_json::from_value(limits).unwrap();
+        let fixture = fixture_in(
+            SpaceContext::detached().with_limits(ALICE, limits).unwrap(),
+            AgentMode::Build,
+            PermissionMode::Yolo,
+            Vec::new(),
+            connections(),
+        );
+
+        let error = fixture.invoke(REQUEST, request("GET")).unwrap_err();
+
+        assert_eq!(error.message, text);
+        let refusal = Refusal::Blocked(Blocked {
+            part,
+            item: item.to_owned(),
+            by: LevelOwner::Task(ALICE.to_owned()),
+        });
+        let rows = fixture.gateway.finish();
+        assert_eq!(rows[0].refusal.as_deref(), Some(&refusal));
     }
 
     #[test]

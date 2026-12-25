@@ -3832,8 +3832,12 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     .unwrap()
                     .check_running()
                     .unwrap_err();
-                let refused = fixture.attempt(fixture.module(), "standup.notes({})").await;
-                assert_eq!(refused, json!(paused.to_string()));
+                let gateway = Gateway::new(fixture.ctx.clone(), vec![Arc::new(fixture.module())]);
+                let call = gateway.javascript_call(Some(APP), NOTES, vec![json!({})]);
+                let refused = gateway.call(call).reply().await.unwrap_err();
+                assert_eq!(refused.message, paused.to_string());
+                let rows = gateway.finish();
+                assert_eq!(rows[0].refusal.as_deref(), Some(&paused));
             });
         }
 

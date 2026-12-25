@@ -2,6 +2,7 @@ import { z } from "zod"
 import { documentSchema, drawingOutputSchema, graphOutputSchema, htmlRenderSchema, sheetOutputSchema, storedMediaSchema, svgRenderSchema } from "../media/schema"
 import { commissionStateSchema } from "@/inbox/api"
 import { taskOutputSchema } from "@/acp/tasks"
+import { refusalSchema } from "@/spaces/refusal"
 
 export const STRUCTURED_OUTPUT_CAPABILITY = { "caudra/structuredOutput": 1 } as const
 export const STRUCTURED_OUTPUT_INLINE_BYTES = 256 * 1024
@@ -89,7 +90,7 @@ const mcpOutput = z.strictObject({
 export const codeCallSchema = z.strictObject({
   server: z.string(), tool: z.string(), called_as: z.string().optional(), title: z.string().optional(), input: json,
   status: z.enum(["running", "success", "error", "refused"]), output: mcpOutput.optional(), error: z.string().optional(),
-  failure: z.string().optional(), duration_ms: count.optional(), interactions: z.array(mcpInteraction).optional(), helper: z.string().optional(),
+  failure: z.string().optional(), refusal: refusalSchema.optional().catch(undefined), duration_ms: count.optional(), interactions: z.array(mcpInteraction).optional(), helper: z.string().optional(),
   hosted: z.strictObject({ tool: z.string(), source: z.string().optional(), effect, input: toolInput.optional(), output: nestedOutput.optional(), annotation: z.string().optional() }).optional(),
 })
 const codeOutput = z.strictObject({

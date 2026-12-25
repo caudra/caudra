@@ -1152,7 +1152,7 @@ impl McpSession {
         scope: &CallScope,
     ) -> Result<Vec<protocol::PromptMessage>, McpError> {
         if let Some((server, _)) = qualified_name.split_once(SEPARATOR) {
-            check_server(&self.space, server)?;
+            check_server(&self.space, server).map_err(|refusal| self.space.refuse(refusal))?;
         }
         self.handle
             .get_prompt(qualified_name, arguments, scope)
@@ -3768,6 +3768,7 @@ mod tests {
             blocked_server(&space, RELOAD_SERVER),
             Some(Refusal::Gone.to_string())
         );
+        assert!(space.refusal_in(&Refusal::Gone.to_string()).is_some());
     }
 
     #[test]

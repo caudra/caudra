@@ -123,7 +123,7 @@ use crate::{
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
 use caudra_config::decisions::{DecisionThresholds, FeatureMode};
-use caudra_config::limits::{LimitPart, Refusal};
+use caudra_config::limits::LimitPart;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
@@ -1234,10 +1234,10 @@ impl<'h> Agent<'h> {
         self.goal_blocks = 0;
         if let Some(name) = self.active_prompt_profile_name.as_deref() {
             // A pause is left to the first request, by which the prompt is in the history.
-            let view = self.space.current()?;
-            view.limits()
-                .check(LimitPart::Profile, name)
-                .map_err(Refusal::from)?;
+            self.space
+                .current()
+                .and_then(|view| Ok(view.limits().check(LimitPart::Profile, name)?))
+                .map_err(|refusal| self.space.refuse(refusal))?;
             self.prompt_profiles
                 .resolve(Some(name))
                 .map_err(|error| AgentError::Config {
@@ -6924,6 +6924,7 @@ mod tests {
 
     use caudra_config::client::{TransportError, TransportErrorKind};
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
+    use caudra_config::limits::Refusal;
     use caudra_config::steering::SteeringConfig;
     use caudra_config::{
         CompactionBuffer, DEFAULT_WORK_NUDGE_COMPACTIONS, DefaultEffect, PermissionsConfig,
@@ -12600,14 +12601,13 @@ mod tests {
                     params.space = params.space.with_limits("scout", limits).unwrap();
                 });
 
-            let refused = agent.run(default_input()).await.unwrap_err();
+            let refused = agent.run(default_input()).await.unwrap_err().to_string();
 
             assert!(
-                refused
-                    .to_string()
-                    .contains("blocks the prompt profile builtin"),
+                refused.contains("blocks the prompt profile builtin"),
                 "{refused}"
             );
+            assert!(agent.space.refusal_in(&refused).is_some());
         });
     }
 

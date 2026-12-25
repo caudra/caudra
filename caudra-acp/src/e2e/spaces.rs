@@ -1,7 +1,10 @@
 //! The space a `session/new` works in: the one its client named, else General.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use caudra_config::limits::{Blocked, LevelOwner, LimitPart, ModelUse, Refusal};
+use caudra_providers::timing::timed_for_tests;
 use caudra_storage::StateDir;
 use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
@@ -11,12 +14,16 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::methods::SESSION_NEW;
-use super::{Client, Reply, isolated, params};
-use crate::AcpParams;
+use super::{Client, Host, Models, Reply, ScriptedModel, isolated, params, runtime_for};
+use crate::errors::{DATA_DETAILS, DATA_KIND, DATA_REFUSAL, LIMIT_REFUSED_KIND};
 use crate::lifecycle::{META_MODEL, META_SPACE, SPACE_NOT_AN_ID};
 use crate::methods::{PERMISSIONS_CONFIG_ID, permission_mode_id};
+use crate::observe::SESSION_OBSERVE;
+use crate::outbound::TURN_ENDED_METHOD;
+use crate::server::CONNECTION_BUDGET_BYTES;
 use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
+use crate::{AcpParams, AcpRuntime, locked};
 
 const PROJECT: &str = "spaces";
 const SPACE: &str = "Release";
@@ -25,17 +32,40 @@ const MODEL_CATEGORY: &str = "model";
 const PROMPT: &str = "Say hello.";
 const REPLY: &str = "Hello.";
 const MODEL_BLOCKED: &str = "The space \"Release\" blocks the model openai/gpt-5.6-sol";
+const PROVIDER: &str = "openai";
+const ACCOUNT: &str = "openai:work";
+const ACCOUNT_BLOCKED: &str = "The space \"Release\" blocks the provider account openai:work";
+
+/// Limits that let agents chat with `model` alone.
+fn only(model: &str) -> Limits {
+    serde_json::from_value(json!({"models": {"chat": {"only": [model]}}})).unwrap()
+}
 
 /// A space whose agents may chat with `model` alone.
 fn space_with(model: &str) -> SpaceId {
-    let limits = json!({"models": {"chat": {"only": [model]}}});
     let space = NewSpace {
         name: SPACE.to_owned(),
         parent: ALL_SPACES,
-        limits: serde_json::from_value::<Limits>(limits).unwrap(),
+        limits: only(model),
         default_mode: None,
     };
     database().spaces().create(space, ACTOR).unwrap().id
+}
+
+/// Params whose sessions ask their space before each request, as they do of every real provider.
+fn asking_first(models: &Models) -> AcpParams {
+    let scripted = Arc::clone(models);
+    AcpParams {
+        runtime_resolver: Arc::new(move |cwd| {
+            let runtime = runtime_for(&scripted, &cwd)?;
+            let model = ScriptedModel::clone(&locked(&scripted)[&cwd]);
+            Ok(AcpRuntime {
+                provider: Some(timed_for_tests(PROVIDER, Box::new(model)).into()),
+                ..runtime
+            })
+        }),
+        ..params(SELECTED_SPEC, models)
+    }
 }
 
 fn database() -> SessionDatabase {
@@ -165,5 +195,58 @@ fn a_start_its_space_cannot_take_is_refused(meta: fn(SpaceId) -> Value, reason: 
         let refused = start(&mut client, &cwd, meta(space));
 
         assert_eq!(refused["error"]["data"], reason, "{refused}");
+    });
+}
+
+/// A turn that ends on a refusal names it to its sender and to whoever observes the session.
+#[test_case(only(OFFLINE_SPEC), LimitPart::Model(ModelUse::Chat), SELECTED_SPEC, MODEL_BLOCKED; "a_model")]
+#[test_case(Limits::default(), LimitPart::ProviderAccount, ACCOUNT, ACCOUNT_BLOCKED; "a_provider_account")]
+fn a_blocked_model_ends_the_turn_with_its_refusal(
+    limits: Limits,
+    part: LimitPart,
+    item: &str,
+    sentence: &str,
+) {
+    isolated(|| {
+        let space = space_with(SELECTED_SPEC);
+        let blocked = |part, item: &str| {
+            Refusal::Blocked(Blocked {
+                part,
+                item: item.to_owned(),
+                by: LevelOwner::Space {
+                    id: space,
+                    name: SPACE.to_owned(),
+                },
+            })
+        };
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, asking_first);
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let started = start(&mut client, &cwd, json!({META_SPACE: space}));
+        let sid = &started["result"]["sessionId"];
+        let mut observer = host.connect();
+        let observing = observer.request(SESSION_OBSERVE, json!({"sessionId": sid}));
+        observer.response(observing);
+        database()
+            .spaces()
+            .update(space, None, ACTOR, |space| space.limits = limits)
+            .unwrap();
+        script.reply(Reply::Refused(blocked(LimitPart::ProviderAccount, ACCOUNT)));
+
+        let prompt = client.prompt(sid, PROMPT);
+        let error = client.response(prompt)["error"].take();
+        let ended = observer.until(|frame| frame["method"] == TURN_ENDED_METHOD);
+
+        assert_eq!(error["message"], sentence, "{error}");
+        assert_eq!(
+            error["data"],
+            json!({
+                DATA_DETAILS: sentence,
+                DATA_KIND: LIMIT_REFUSED_KIND,
+                DATA_REFUSAL: blocked(part, item),
+            })
+        );
+        assert_eq!(ended.last().unwrap()["params"]["error"], error);
+        host.shutdown();
     });
 }

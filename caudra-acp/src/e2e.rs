@@ -28,6 +28,7 @@ use caudra_agent::tools::{
     ToolExecResult, ToolInvocation, ToolRegistry, VIEW_IMAGE_TOOL_NAME,
 };
 use caudra_agent::{AgentConfig, ToolOutput};
+use caudra_config::limits::Refusal;
 use caudra_config::{ModelPolicy, ResumeInterrupted};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -240,10 +241,13 @@ enum Reply {
         name: &'static str,
         input: Value,
     },
+    /// Fails, as a provider does whose only account a space blocks.
+    Refused(Refusal),
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
 /// one when none is queued. A request for a title is answered at once.
+#[derive(Clone)]
 struct ScriptedModel {
     replies: Receiver<Reply>,
     requests: Sender<()>,
@@ -384,6 +388,7 @@ impl Provider for ScriptedModel {
                     smol::future::pending().await
                 }
                 Reply::Hang => smol::future::pending().await,
+                Reply::Refused(refusal) => return Err(refusal.into()),
             };
             Ok(scripted_response(vec![content], stop_reason))
         })
@@ -1419,8 +1424,8 @@ mod tests {
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
     use crate::dispatch::{SESSION_CANCEL_FENCED, SESSION_SET_MODE};
     use crate::errors::{
-        BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
-        TRY_AGAIN_ERROR_CODE,
+        BEING_REMOVED, DATA_DETAILS, DATA_KIND, LIMIT_REFUSED_KIND, PROMPT_ACTIVE, SHUTTING_DOWN,
+        START_FAILED, STILL_STOPPING, TRY_AGAIN_ERROR_CODE,
     };
     use crate::lifecycle::{
         META_INTERRUPTED, META_INTERRUPTION_OPEN, META_LEAVE_INTERRUPTED, META_MODEL, StartStep,
@@ -5418,6 +5423,7 @@ mod tests {
 
             let message = ended["error"]["message"].as_str().unwrap();
             assert!(is_held_notice(message), "{ended:#?}");
+            assert_eq!(ended["error"]["data"][DATA_KIND], LIMIT_REFUSED_KIND);
             host.shutdown();
         });
     }

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use caudra_config::InboundPolicy;
 use caudra_config::decisions::FeatureMode;
+use caudra_config::limits::Refusal;
 use caudra_hooks::event::WorkOutcome;
 use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::provider_accounts::{
@@ -185,6 +186,7 @@ carried!(
     ToolOutputRef,
     ToolOutcome,
     ToolFailure,
+    Refusal,
     BatchToolStatus,
     Provenance,
     AbandonReason,

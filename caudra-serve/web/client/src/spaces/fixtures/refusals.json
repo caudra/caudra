@@ -1,0 +1,200 @@
+[
+  {
+    "refusal": "blocked",
+    "part": "tool",
+    "item": "shell",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": "website",
+    "item": "example.com",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": {
+      "model": "chat"
+    },
+    "item": "openai/gpt-5",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": {
+      "model": "decision"
+    },
+    "item": "openai/gpt-5",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": {
+      "model": "embedding"
+    },
+    "item": "openai/gpt-5",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": {
+      "model": "image"
+    },
+    "item": "openai/gpt-5",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": "provider_account",
+    "item": "openai:work",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": "profile",
+    "item": "reviewer",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": "skill",
+    "item": "deploy",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": "mcp_server",
+    "item": "github",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": "connection",
+    "item": "jira:alice",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked",
+    "part": "repository",
+    "item": "caudra/caudra",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "blocked_call",
+    "call": {
+      "tool": "shell",
+      "scope": "git push *"
+    },
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000001",
+        "name": "All spaces"
+      }
+    }
+  },
+  {
+    "refusal": "unnamed",
+    "part": "repository",
+    "by": {
+      "agent": "reviewer"
+    }
+  },
+  {
+    "refusal": "paused",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
+    "refusal": "spent",
+    "by": {
+      "task": "scout"
+    },
+    "budget": {
+      "usd": 2.5,
+      "tokens": 200000,
+      "per": "week"
+    },
+    "next": "2026-11-02"
+  },
+  {
+    "refusal": "unpriced",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    },
+    "model": "openai/gpt-5"
+  },
+  {
+    "refusal": "gone"
+  },
+  {
+    "refusal": "unreadable",
+    "error": "database is locked"
+  }
+]

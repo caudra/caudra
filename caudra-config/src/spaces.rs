@@ -4,7 +4,7 @@
 //! the tree once a revision passed, so a tightened limit, a withdrawn share or
 //! a pause reaches work that is already running.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::iter;
 use std::path::PathBuf;
@@ -22,6 +22,9 @@ use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree, S
 use caudra_storage::{StateClass, StateDir};
 
 use crate::limits::{EffectiveLimits, Level, LevelOwner, LimitPart, ModelUse, Refusal};
+
+/// How many refusals a context remembers.
+const MOST_REFUSALS: usize = 32;
 
 static TREES: LazyLock<Mutex<HashMap<PathBuf, Weak<LiveTree>>>> = LazyLock::new(Mutex::default);
 
@@ -264,6 +267,8 @@ pub struct SpaceContext {
     through: Vec<(ItemKind, String)>,
     own: Vec<OwnLevel>,
     view: Arc<RwLock<Arc<SpaceView>>>,
+    /// The newest first, shared with every context made from this one.
+    refusals: Arc<Mutex<VecDeque<Refusal>>>,
 }
 
 impl fmt::Debug for SpaceContext {
@@ -327,6 +332,7 @@ impl SpaceContext {
             through: Vec::new(),
             own: Vec::new(),
             view: Arc::new(RwLock::new(Arc::new(view))),
+            refusals: Arc::default(),
         }
     }
 
@@ -356,7 +362,10 @@ impl SpaceContext {
         let mut through = self.through.clone();
         through.push((kind, item.to_owned()));
         let context = self.under(through, self.own.clone())?;
-        context.held().check_running()?;
+        context
+            .held()
+            .check_running()
+            .map_err(|refusal| self.refuse(refusal))?;
         Ok(context)
     }
 
@@ -367,6 +376,7 @@ impl SpaceContext {
         Ok(Self {
             through,
             own,
+            refusals: Arc::clone(&self.refusals),
             ..Self::holding(self.live.clone(), self.session, view)
         })
     }
@@ -420,24 +430,54 @@ impl SpaceContext {
         view.tree.get(view.space)?.default_mode.clone()
     }
 
+    /// Notes `refusal`, so [`Self::refusal_in`] finds it. The checks below note
+    /// their own; whoever refuses by the limits of a view notes it here.
+    pub fn refuse(&self, refusal: Refusal) -> Refusal {
+        let mut refusals = held(&self.refusals);
+        refusals.retain(|known| *known != refusal);
+        refusals.push_front(refusal.clone());
+        refusals.truncate(MOST_REFUSALS);
+        refusal
+    }
+
+    /// The noted refusal `text` quotes. One sentence may be the start of
+    /// another, so the longest wins, and among equals the newest.
+    pub fn refusal_in(&self, text: &str) -> Option<Refusal> {
+        held(&self.refusals)
+            .iter()
+            .rev()
+            .map(|refusal| (refusal, refusal.to_string()))
+            .filter(|(_, sentence)| text.contains(sentence))
+            .max_by_key(|(_, sentence)| sentence.len())
+            .map(|(refusal, _)| refusal.clone())
+    }
+
     /// Refuses while the space, or one above it, is paused.
     pub fn check_running(&self) -> Result<(), Refusal> {
-        self.current()?.check_running()
+        self.running().map(drop)
+    }
+
+    fn running(&self) -> Result<Arc<SpaceView>, Refusal> {
+        self.current()
+            .and_then(|view| view.check_running().map(|()| view))
+            .map_err(|refusal| self.refuse(refusal))
     }
 
     /// Whether the agent may use `item` now: its space runs, and every level
     /// allows the item.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
-        let view = self.current()?;
-        view.check_running()?;
-        Ok(view.limits.check(part, item)?)
+        self.running()?
+            .limits
+            .check(part, item)
+            .map_err(|blocked| self.refuse(blocked.into()))
     }
 
     /// Whether the agent may reach the website of `url` now.
     pub fn check_url(&self, url: &Url) -> Result<(), Refusal> {
-        let view = self.current()?;
-        view.check_running()?;
-        Ok(view.limits.check_url(url)?)
+        self.running()?
+            .limits
+            .check_url(url)
+            .map_err(|blocked| self.refuse(blocked.into()))
     }
 
     /// Whether the agent may send `model` a request now, as a model of `kind`
@@ -445,6 +485,16 @@ impl SpaceContext {
     /// no budget is spent. Several requests may pass at once and overshoot a
     /// budget together.
     pub fn check_request(
+        &self,
+        kind: ModelUse,
+        model: &str,
+        price: Price,
+    ) -> Result<Arc<SpaceView>, Refusal> {
+        self.may_send(kind, model, price)
+            .map_err(|refusal| self.refuse(refusal))
+    }
+
+    fn may_send(
         &self,
         kind: ModelUse,
         model: &str,
@@ -789,6 +839,75 @@ mod tests {
     }
 
     #[test]
+    fn every_check_notes_what_it_refuses() {
+        let (_directory, state) = state();
+        let (home, caller, session) = lent_app(&state);
+        let app = session.through(ItemKind::App, APP).unwrap();
+        edit(&state, home, |space| space.paused = true);
+        edit(&state, caller, |space| {
+            space.limits = limits(
+                r#"{"tools":{"except":["shell"]},"websites":{"except":["example.com"]},"models":{"chat":{"except":["lab/*"]}}}"#,
+            );
+        });
+        let website = Url::parse("https://example.com/").unwrap();
+        let checks: [&dyn Fn() -> Result<(), Refusal>; 5] = [
+            &|| app.check_running(),
+            &|| session.through(ItemKind::App, APP).map(drop),
+            &|| session.check(LimitPart::Tool, SHELL),
+            &|| session.check_url(&website),
+            &|| ask(&session, Price::Known),
+        ];
+        for check in checks {
+            let refusal = check().unwrap_err();
+            assert_eq!(held(&session.refusals).pop_front(), Some(refusal));
+        }
+        assert!(held(&session.refusals).is_empty());
+    }
+
+    #[test]
+    fn a_context_finds_the_refusal_a_text_is_about() {
+        let (_directory, state) = state();
+        let outer = create(&state, "Release", ALL_SPACES);
+        let inner = create(&state, "Release", outer);
+        edit(&state, outer, |space| {
+            space.limits = limits(r#"{"tools":{"only":["read"]}}"#);
+        });
+        let session = SpaceContext::enter(&state, None, inner).unwrap();
+        let child = session
+            .with_limits("scout", limits(r#"{"skills":{"except":["deploy"]}}"#))
+            .unwrap();
+        let refused = |context: &SpaceContext, part, item| context.check(part, item).unwrap_err();
+        let refusals = [
+            refused(&session, LimitPart::Tool, "browser:open"),
+            refused(&session, LimitPart::Tool, "browser"),
+            refused(&child, LimitPart::Skill, "deploy"),
+        ];
+        for refusal in &refusals {
+            let text = format!("Error: {refusal}\nNothing ran.");
+            for context in [&session, &child, &session.without_session()] {
+                assert_eq!(context.refusal_in(&text).as_ref(), Some(refusal));
+            }
+        }
+        assert_eq!(session.refusal_in("Error: no such file"), None);
+
+        let by_outer = refused(&session, LimitPart::Tool, SHELL);
+        edit(&state, outer, |space| space.limits = Limits::default());
+        edit(&state, inner, |space| space.limits = limits(NO_SHELL));
+        let by_inner = refused(&session, LimitPart::Tool, SHELL);
+        let sentence = by_inner.to_string();
+        assert_eq!(by_outer.to_string(), sentence);
+        assert_eq!(session.refusal_in(&sentence), Some(by_inner));
+
+        for number in 1..MOST_REFUSALS {
+            session.refuse(Refusal::unreadable(number));
+            session.refuse(Refusal::unreadable(number));
+        }
+        assert!(session.refusal_in(&sentence).is_some());
+        session.refuse(Refusal::unreadable(MOST_REFUSALS));
+        assert_eq!(session.refusal_in(&sentence), None);
+    }
+
+    #[test]
     fn pausing_a_space_pauses_everything_inside_it() {
         let (_directory, state) = state();
         let outer = create(&state, "Caudra", ALL_SPACES);
@@ -916,6 +1035,9 @@ mod tests {
         assert!(within.is_restrictive());
         assert!(within.allows("lab/small"));
         assert!(!within.allows("other/small") && !within.allows(MODEL));
+        assert!(held(&session.refusals).is_empty());
+        let refused = within.check("other/small").unwrap_err().to_string();
+        assert!(session.refusal_in(&refused).is_some());
     }
 
     #[test]

@@ -85,7 +85,8 @@ use crate::commands::{CommandCatalog, Invocation};
 use crate::compose::Composing;
 use crate::dispatch::ext_response;
 use crate::errors::{
-    STOP_FAILED_KIND, agent_failure, invalid_params, invalid_target, session_ended, sign_in_refused,
+    STOP_FAILED_KIND, agent_failure, invalid_params, invalid_target, limit_refused, session_ended,
+    sign_in_refused,
 };
 use crate::goal_state::GoalWatch;
 use crate::methods::SessionSettings;
@@ -1803,7 +1804,13 @@ impl EventPump {
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
-                        turn.answer(TurnEnd::Failed(agent_failure(&message)));
+                        let refusal = permissions
+                            .space()
+                            .and_then(|space| space.refusal_in(&message));
+                        turn.answer(TurnEnd::Failed(match refusal {
+                            Some(refusal) => limit_refused(&message, &refusal),
+                            None => agent_failure(&message),
+                        }));
                     }
                     continue;
                 }
