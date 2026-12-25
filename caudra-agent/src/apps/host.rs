@@ -90,6 +90,11 @@ impl AgentAppHost {
         }
     }
 
+    /// The space whose limits hold for the call.
+    pub fn space(&self) -> &SpaceContext {
+        &self.space
+    }
+
     fn lookup(&self, name: &str) -> Option<String> {
         let session = self.secrets.session.as_ref().and_then(|secrets| {
             secrets
