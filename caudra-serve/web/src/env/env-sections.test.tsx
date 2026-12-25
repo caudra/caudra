@@ -22,6 +22,9 @@ const ANSWERS: Record<string, unknown> = {
   [envPath(SELF_NODE)]: ENV,
 }
 
+/** What a screen reader calls the open dialog. */
+const dialogTitle = () => document.getElementById(document.querySelector("[role=dialog], [role=alertdialog]")!.getAttribute("aria-labelledby")!)!.textContent
+
 afterEach(() => {
   unmount()
   mock.restore()
@@ -37,9 +40,11 @@ test("a secret that several spaces saved under one name has a row for each, whic
   expect(testIds("env-secret-scope").map(({ textContent }) => textContent)).toEqual(["General", "Away", "Caudra/Release", "Client/Release"].map((space) => `All sessions in ${space}`))
 
   await pickFromMenu(menu(3), REPLACE)
+  expect(dialogTitle()).toBe("Replace secret in Client/Release")
   await type(testId("env-secret-value"), NEW_VALUE)
   await click(testId("env-secret-save"))
   await pickFromMenu(menu(2), DELETE)
+  expect(dialogTitle()).toBe(`Delete secret ${TOKEN} in Caudra/Release?`)
   await click(testId("env-secret-delete-confirm"))
 
   expect(spaces.sent.map(({ method, path, body }) => [method, path, body])).toEqual([

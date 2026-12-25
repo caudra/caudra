@@ -75,7 +75,7 @@ export const hubUseText = (hub: HubUse) =>
 
 export const deleteVariableTitle = (name: string) => `Delete ${name}?`
 export const DELETE_VARIABLE_DETAIL = "Shell commands stop getting it. Commands already running keep what they have."
-export const deleteSecretTitle = (name: string) => `Delete secret ${name}?`
+export const deleteSecretTitle = (name: string, space: string | null) => `${inSpace(`Delete secret ${name}`, space)}?`
 export const DELETE_SECRET_DETAIL = "Its value is gone for good. Commands already running keep what they have."
 export const FOREIGN_ENTRY = "A variable of this name is already set. Replace it with the secret?"
 
