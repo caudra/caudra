@@ -49,7 +49,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal sealed interface LaunchLink
 internal data class NotificationLink(val server: Server, val target: NotificationTarget) : LaunchLink
-internal data class ShortcutLink(val id: String) : LaunchLink
+internal data class ShortcutLink(val id: String, val text: String = "") : LaunchLink
 
 internal data class HubState(
     val ready: Boolean = false,
@@ -144,11 +144,11 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         mutable.update { it.copy(link = NotificationLink(server, destination)) }
     }
 
-    fun openShortcut(id: String) {
+    fun openShortcut(id: String, text: String = "") {
         viewModelScope.launch {
             state.first { it.ready }
             if (state.value.busy || state.value.pairing || shares.active) return@launch
-            mutable.update { it.copy(link = ShortcutLink(id)) }
+            mutable.update { it.copy(link = ShortcutLink(id, text)) }
         }
     }
 

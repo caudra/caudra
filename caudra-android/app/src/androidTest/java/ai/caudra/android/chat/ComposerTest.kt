@@ -2,15 +2,26 @@ package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
 import ai.caudra.android.workspace.Place
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.core.app.ActivityOptionsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
@@ -44,6 +55,28 @@ class ComposerTest {
         ui.waitUntil(5000) { ui.onAllNodesWithText("docs/Release notes.md").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("docs/Release notes.md").performClick()
         ui.runOnIdle { assertEquals(Draft("Check @\"docs/Release notes.md\" "), draft.value) }
+    }
+
+    @Test fun dictationFillsAnEmptyDraftAndMakesRoomForSend() {
+        val state = ChatState(Phase.Ready, "session", place = Place("App", "/app", "project"), queueReady = true)
+        val draft = mutableStateOf(Draft())
+        val recognizer = object : ActivityResultRegistry(), ActivityResultRegistryOwner {
+            override val activityResultRegistry get() = this
+            override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>, input: I, options: ActivityOptionsCompat?) {
+                assertEquals(RecognizerIntent.ACTION_RECOGNIZE_SPEECH, (input as Intent).action)
+                dispatchResult(requestCode, Activity.RESULT_OK, Intent().putStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS, arrayListOf("fix the build")))
+            }
+        }
+        ui.setContent { CaudraTheme {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides recognizer) {
+                Column { Composer(draft.value, { draft.value = it }, state, null, SideConversation(), { error("Sent") }, { error("Queued") }, { error("Stopped") }) }
+            }
+        } }
+        ui.onNodeWithContentDescription("Send").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Dictate").performClick()
+        ui.runOnIdle { assertEquals("fix the build", draft.value.text) }
+        ui.onNodeWithContentDescription("Send").assertIsEnabled()
+        ui.onNodeWithContentDescription("Dictate").assertDoesNotExist()
     }
 
     @Test fun encryptedDraftAndFileReopenInAFreshStoreAndForgetErasesThem() = runBlocking {

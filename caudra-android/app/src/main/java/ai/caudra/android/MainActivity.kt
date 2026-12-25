@@ -5,6 +5,7 @@ import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.ChatScreen
 import ai.caudra.android.chat.Draft
 import ai.caudra.android.chat.Incognito
+import ai.caudra.android.chat.NEW_DRAFT
 import ai.caudra.android.computers.COMPUTERS
 import ai.caudra.android.computers.Computers
 import ai.caudra.android.files.ProjectFiles
@@ -169,6 +170,11 @@ class MainActivity : GuardedActivity() {
         if (incoming.action == shortcutAction) {
             setIntent(Intent(Intent.ACTION_MAIN))
             incoming.getStringExtra(SHORTCUT_ID)?.let(model::openShortcut)
+            return
+        }
+        if (incoming.action == Intent.ACTION_ASSIST || incoming.action == Intent.ACTION_PROCESS_TEXT) {
+            setIntent(Intent(Intent.ACTION_MAIN))
+            model.openShortcut(NEW_SESSION, incoming.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty())
             return
         }
         if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
@@ -370,7 +376,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
             if (conversation == null) ProjectFiles(browser, checkout, draft = { text ->
                 if (model.state.value.active == server) {
                     val drafts = model.drafts(server).messages
-                    val route = "new:${checkout.key}"
+                    val route = NEW_DRAFT + checkout.key
                     try {
                         drafts[route] = mergeShare(drafts[route] ?: Draft(), Draft(text))
                         destinationKey = checkout.key
@@ -428,6 +434,15 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                 val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this hub."
                 Toast.makeText(model.getApplication(), message, Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
+            }
+            if (link.text.isNotBlank()) {
+                val drafts = model.drafts(server).messages
+                try {
+                    drafts[NEW_DRAFT] = mergeShare(drafts[NEW_DRAFT] ?: Draft(), Draft(link.text))
+                } catch (error: AttachmentException) {
+                    Toast.makeText(model.getApplication(), error.message, Toast.LENGTH_LONG).show()
+                    return@LaunchedEffect
+                }
             }
             menu = false
             overlay = null

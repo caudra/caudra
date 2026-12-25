@@ -66,6 +66,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.ListAlt
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.Search
@@ -162,6 +163,9 @@ private class ServerLink(private val client: ServerClient, private val server: S
         client.socket(server, path, protocols, listener)
 }
 
+/** Where the draft of a session that does not exist yet is kept, followed by its project if one was chosen. */
+internal const val NEW_DRAFT = "new:"
+
 internal class ChatDrafts(val messages: DraftStore) {
     val notes = mutableStateMapOf<String, List<PassageNote>>()
     val sides = mutableMapOf<String, SideConversation>()
@@ -241,7 +245,7 @@ internal fun ChatScreen(
     LaunchedEffect(choices, current?.key, state.controls) {
         choices.used(current?.node ?: return@LaunchedEffect, current.key, state.controls ?: return@LaunchedEffect)
     }
-    val draftKey = if (handoff == null) "new:${destination.orEmpty()}" else "queue:${destination}:${handoff.shown.item.key}"
+    val draftKey = if (handoff == null) NEW_DRAFT + destination.orEmpty() else "queue:${destination}:${handoff.shown.item.key}"
     val route = current?.key ?: draftKey
     LaunchedEffect(controller, route) {
         if (current != null) drafts.sides[route] = controller.side
@@ -859,6 +863,7 @@ internal fun Composer(
     var loading by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     val field = rememberComposerField(draft.text) { onDraft(draft.copy(text = it)) }
+    val dictate = rememberDictation { onDraft(draft.copy(text = listOf(draft.text, it).filter(String::isNotBlank).joinToString(" "))) }
     problem?.let { Notice(it) { problem = null } }
     if (draft.files.isNotEmpty()) AttachmentStrip(draft.files, enabled = !state.sending) { onDraft(draft.copy(files = draft.files - it)) }
     if (!loading && !state.sending && state.phase == Phase.Ready && field.focused) {
@@ -868,6 +873,8 @@ internal fun Composer(
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
             ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier.focusRequester(focus))
+            val empty = !draft.sendable && !loading && !state.sending
+            if (dictate != null && empty && (!state.running || state.canQueue)) IconButton(dictate) { Icon(Icons.Rounded.Mic, "Dictate") }
             when {
                 sideCommand(draft.text) != null && !state.sending -> {
                     FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }
@@ -882,7 +889,7 @@ internal fun Composer(
                 state.sending -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 }
-                else -> FilledIconButton(onClick = onSend, enabled = state.canCompose && draft.sendable && !loading) {
+                dictate == null || !empty -> FilledIconButton(onClick = onSend, enabled = state.canCompose && draft.sendable && !loading) {
                     if (state.phase is Phase.Offline || state.pending.isNotEmpty()) Icon(Icons.Rounded.CloudOff, "Queue message")
                     else Icon(Icons.Rounded.ArrowUpward, SEND)
                 }
