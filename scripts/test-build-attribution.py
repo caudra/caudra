@@ -1873,6 +1873,19 @@ class AttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(attribution.AttributionError, "symlink"):
             attribution.package_licenses(package, self.root, policy)
 
+    def test_policy_reviews_every_locked_git_package_on_every_platform(self):
+        repository = Path(__file__).resolve().parent.parent
+        reviewed = attribution.load_policy(repository)["git_sources"]
+        lock = tomllib.loads((repository / "Cargo.lock").read_text())
+        unreviewed = [
+            f"{package['name']}@{package['version']}"
+            for package in lock["package"]
+            if package.get("source", "").startswith("git+")
+            and f"{package['name']}@{package['version']}"
+            not in reviewed.get(package["source"], {}).get("packages", {})
+        ]
+        self.assertEqual(unreviewed, [])
+
     def test_unreviewed_vendored_git_never_guesses_parent_license(self):
         package = self.package()
         package["source"] = "git+https://example.invalid/source#" + "b" * 40
