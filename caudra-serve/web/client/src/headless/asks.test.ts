@@ -12,6 +12,7 @@ import {
   PREVIEW_MIME,
   SHELL_BATCH_QUESTION,
   SHELL_QUESTION,
+  spaceBlock,
   UNKNOWN_WORKDIR,
   WORKDIR,
   type PermissionAsk,
@@ -63,6 +64,17 @@ test("a call in a computer names the computer", () => {
 
 test.each([[null], [42], ["  "], ["In computer `a\u202e`"]])("a place the sheet cannot show safely is left out: %p", (place) => {
   expect(permissionReview(placed(place)).place).toBeNull()
+})
+
+test.each<[unknown, ReturnType<typeof spaceBlock>]>([
+  [{ space: "spc_1", path: "Caudra/Release", tool: "computer:exec" }, { space: "spc_1", tool: "computer:exec" }],
+  [undefined, null],
+  [{ space: "spc_1" }, null],
+  [{ space: 1, tool: "shell" }, null],
+  [{ space: "spc_1", tool: "sh\u202eell" }, null],
+])("the limit that %j names is read as %j", (sent, read) => {
+  const { toolCall } = ask({ command: "pwd" })
+  expect(spaceBlock({ ...toolCall, _meta: { caudra: { ...CAUDRA_META, spaceBlock: sent } } })).toEqual(read)
 })
 
 const PREVIEW_PNG = "iVBORw0KGgo="

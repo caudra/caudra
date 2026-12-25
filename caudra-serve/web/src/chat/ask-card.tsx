@@ -2,6 +2,7 @@ import type { EnumOption } from "@agentclientprotocol/sdk"
 import { useState, type FormEvent, type ReactNode } from "react"
 
 import { AskFooter, type AskSeat } from "#web/chat/ask-actions"
+import { BlockInSpace } from "#web/chat/block-in-space"
 import { DISMISS, DISMISS_HINT, SKIP, SUBMIT, TIP_DISMISS, TIP_SKIP } from "@/chat/ask-words"
 import { choiceKey } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
@@ -60,9 +61,9 @@ function ShellCommand({ command }: { command: string }) {
 
 /** The call to allow as the agent asked about it: what it runs or writes,
  * the scopes and cautions the agent sent, its whole input, and the options
- * by the agent's own names. One that stands in for a call too long to show
- * can only be rejected or dismissed. */
-export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: Answer }) {
+ * by the agent's own names, with `children` after them. One that stands in
+ * for a call too long to show can only be rejected or dismissed. */
+export function PermissionCard({ ask, answer, children }: { ask: PermissionAsk; answer: Answer; children?: ReactNode }) {
   const { toolCall } = ask
   const options = shownOptions(ask)
   const command = commandOf(toolCall.rawInput)
@@ -106,6 +107,7 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
             {DISMISS}
           </Button>
         )}
+        {children}
       </CardFooter>
     </Card>
   )
@@ -270,7 +272,9 @@ export function AskCard({ ask, answer, seat }: { ask: Ask; answer: Answer; seat:
     case "permission":
       return (
         <>
-          <PermissionCard ask={ask} answer={answer} />
+          <PermissionCard ask={ask} answer={answer}>
+            <BlockInSpace sessionId={seat.sessionId} ask={ask} answer={answer} />
+          </PermissionCard>
           <LimitsHint sessionId={seat.sessionId} />
         </>
       )

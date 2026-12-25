@@ -13,7 +13,7 @@ import { SEND_AGAIN } from "@/hub-provider-accounts/text"
 import type { AllowEdit } from "@/spaces/api"
 import { allowanceOf, limitToOpen, type SpaceRefusal } from "@/spaces/model"
 import { allowIn, allowWords, blockedBy, namedThing, openNamed, spaceLabel } from "@/spaces/text"
-import { followsSpaces, useApp } from "@/store"
+import { spacesOn, useApp } from "@/store"
 
 /** Leaves half of a wide card to its text. In a narrow one a long name takes a row of its own. */
 const BUTTON = "max-w-full @md:max-w-[50cqw] pointer-coarse:min-h-11"
@@ -26,19 +26,16 @@ const LINK = cn(BUTTON, "min-h-8")
  * machine, the card can open the limits and allow nothing. */
 export default function RefusalCard({ refusal, text, ended = false }: { refusal: SpaceRefusal; text?: string; ended?: boolean }) {
   const id = useId()
-  const asking = useApp((state) => state.allowing !== null)
+  const asking = useApp((state) => state.limitQuestion !== null)
   const keepFocus = useKeptFocus(asking)
   const { node, sessionId = "", rootSessionId = sessionId } = useContext(ServicesContext)
-  const view = useApp((state) => {
-    const machine = node ?? state.sessions[rootSessionId]?.node
-    return machine !== undefined && followsSpaces(state, machine) ? state.spaces : null
-  })
-  const askToAllow = useApp((state) => state.askToAllow)
+  const view = useApp((state) => spacesOn(state, node ?? state.sessions[rootSessionId]?.node))
+  const askAboutLimit = useApp((state) => state.askAboutLimit)
   const { space } = refusal.by
   const label = view ? spaceLabel(view, space.id) : undefined
   const allowed = view && allowanceOf(view, refusal)
   const edit: AllowEdit | null = allowed && { kind: "allow", id: space.id, allowance: allowed.allowance }
-  const written = useApp((state) => state.allowed[JSON.stringify(edit)])
+  const written = useApp((state) => state.limitAnswers[JSON.stringify(edit)])
   const words = view && allowed && allowWords(view, allowed.space, allowed.allowance)
   // A later change of the space, such as the undo, may have blocked it again.
   const said = words && written && allowed.space.revision <= written.revision ? (written.change === null ? words.unchanged : words.saved) : null
@@ -51,7 +48,7 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
         tone={said === null ? "warning" : "info"}
         action={
           label !== undefined && said === null && (edit && words ? (
-            <Button size="sm" variant="outline" className={BUTTON} title={allowIn(label)} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">
+            <Button size="sm" variant="outline" className={BUTTON} title={allowIn(label)} aria-describedby={id} onClick={() => askAboutLimit({ edit, words })} data-testid="refusal-allow">
               <span className="truncate">{allowIn(label)}</span>
             </Button>
           ) : opens && (
@@ -71,10 +68,10 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
   )
 }
 
-/** Asks before the thing that a card showed is allowed. It stands apart from the card, which leaves the page when the chat
- * scrolls on. */
-export function AllowRefused() {
-  const allowing = useApp((state) => state.allowing)
-  const settle = useApp((state) => state.settleAllowing)
-  return allowing && <AllowDialog {...allowing} close={settle} />
+/** Asks before the thing that a card showed is allowed or blocked. It stands apart from the card, which leaves the page when
+ * the chat scrolls on or somebody else answers it. */
+export function LimitQuestion() {
+  const question = useApp((state) => state.limitQuestion)
+  const settle = useApp((state) => state.settleLimitQuestion)
+  return question && <AllowDialog edit={question.edit} words={question.words} close={settle} />
 }

@@ -1,10 +1,11 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { nodeOf, SELF_NODE } from "@/lib/node"
-import { spacesClient, type AllowEdit, type SpaceId, type SpaceItems, type SpacesClient, type SpacesView, type Written } from "@/spaces/api"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { spacesClient, type LimitEdit, type SpaceId, type SpaceItems, type SpacesClient, type SpacesView, type Written } from "@/spaces/api"
 import { divided, spaceOf } from "@/spaces/model"
 import type { ItemWords } from "@/spaces/text"
 import type { AppState } from "@/store"
+import { followsSpaces } from "@/store/nodes"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 /** Where the browser keeps the offer of a space that the user put off, followed by the id of the space. */
@@ -31,13 +32,19 @@ export interface SpacesState {
   askSpaceOffer: (session: string, space: SpaceId) => Promise<void>
   /** Hides the offer of `space` in this browser until it holds other tools. */
   putOffSpaceOffer: (space: SpaceId) => void
-  /** What a card in a chat asked to allow, while the dialog is open. The card may leave the page before that closes. */
-  allowing: { edit: AllowEdit; words: ItemWords } | null
+  /** What a card in a chat asked to allow or to block, while the dialog is open. The card may leave the page before that
+   * closes. `saved` runs once the edit is saved. */
+  limitQuestion: { edit: LimitEdit; words: ItemWords; saved?: () => void } | null
   /** What such dialogs saved, by `JSON.stringify` of the edit, for every card about the same thing. */
-  allowed: Record<string, Written>
-  askToAllow: (edit: AllowEdit, words: ItemWords) => void
+  limitAnswers: Record<string, Written>
+  askAboutLimit: (question: NonNullable<SpacesState["limitQuestion"]>) => void
   /** Closes the dialog, with what it saved unless the user left it. */
-  settleAllowing: (written?: Written) => void
+  settleLimitQuestion: (written?: Written) => void
+}
+
+/** The spaces of this server where they hold on `node`, or null. */
+export function spacesOn(state: Pick<AppState, "nodeListing" | "spaces">, node: NodeId | undefined): SpacesView | null {
+  return node !== undefined && followsSpaces(state, node) ? state.spaces : null
 }
 
 /** Runs `read` and hands on what it gave, unless a read that began later already did. */
@@ -110,10 +117,14 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
         }
         showOffer(space, null)
       },
-      allowing: null,
-      allowed: {},
-      askToAllow: (edit, words) => set({ allowing: { edit, words } }),
-      settleAllowing: (written) => set(({ allowing, allowed }) => ({ allowing: null, allowed: written ? { ...allowed, [JSON.stringify(allowing?.edit)]: written } : allowed })),
+      limitQuestion: null,
+      limitAnswers: {},
+      askAboutLimit: (limitQuestion) => set({ limitQuestion }),
+      settleLimitQuestion: (written) => {
+        const { limitQuestion, limitAnswers } = get()
+        set({ limitQuestion: null, ...(written && { limitAnswers: { ...limitAnswers, [JSON.stringify(limitQuestion?.edit)]: written } }) })
+        if (written) limitQuestion?.saved?.()
+      },
     }
   }
 }
