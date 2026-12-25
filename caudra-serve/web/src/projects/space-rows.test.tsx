@@ -95,6 +95,17 @@ test("the switcher lists each space in the one around it", async () => {
   ])
 })
 
+test("the switcher lists the spaces, and so counts their sessions, only while it is open", async () => {
+  await open()
+  const listed = () => testIds("switcher-space").length > 0
+
+  expect(listed()).toBe(false)
+  await click(testId("scope-switcher"))
+  expect(listed()).toBe(true)
+  await click(testId("scope-switcher"))
+  expect(listed()).toBe(false)
+})
+
 test("the switcher and its button tell two spaces of one name apart", async () => {
   const { store } = await open()
   await act(async () => store.setState({ spaces: TWO_RELEASES }))
