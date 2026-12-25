@@ -1,6 +1,6 @@
 //! What becomes of the spaces a hub gave a machine once that hub no longer
 //! manages it, and what the machine tells its hub of the spaces of its
-//! sessions.
+//! sessions and projects.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,13 +12,14 @@ use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::{Session, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, SpaceError, SpaceTree};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::hub_provider_accounts::{manage, managed, tell_management};
 use super::{
     CWD, Linked, MODEL, NEVER_FETCHED, Probe, Rig, SAVED_FIELD, Showing, StatusStream,
-    StoredMessage, TestNode, eventually, now_ms,
+    StoredMessage, TREE_FIELD, TestNode, eventually, now_ms,
 };
+use crate::events::PROJECTS_EVENT;
 use crate::link::dial::LinkStore;
 use crate::manage::library::mirror::MirrorLock;
 use crate::projects::PROJECTS_PATH;
@@ -28,6 +29,7 @@ const NAME: &str = "Caudra";
 const EFFORT: &str = "low";
 const SESSION_FIELD: &str = "session";
 const SPACE_FIELD: &str = "space";
+const SPACES_FIELD: &str = "spaces";
 const NEVER_RELEASED: &str = "the machine never ended what its former hub decided";
 
 fn database(state: &Path) -> SessionDatabase {
@@ -183,4 +185,25 @@ fn a_machines_lists_are_fetched_again_as_its_spaces_change() {
     fetched(2);
     database.spaces().delete(space, GENERAL, ACTOR).unwrap();
     fetched(3);
+}
+
+#[test]
+fn a_machines_projects_name_only_spaces_the_hub_has() {
+    let rig = Rig::start();
+    let hub = database(rig.hub.state_dir.persistent_path());
+    let deleted = space(&hub);
+    hub.spaces().delete(deleted, GENERAL, ACTOR).unwrap();
+    let (known, unknown) = (space(&hub), SpaceId::generate());
+    let projects = json!([
+        { SPACES_FIELD: [known, deleted, GENERAL, unknown] },
+        { SPACES_FIELD: [unknown] },
+    ]);
+    let linked = Linked::around(rig, TestNode::probing(Probe::listing(projects)));
+
+    let mut stream = StatusStream::open(&linked.rig);
+    let told = stream.lists(&linked.rig, &linked.id, &[PROJECTS_EVENT]);
+    let tree = &told[PROJECTS_EVENT][TREE_FIELD];
+
+    assert_eq!(tree[0][SPACES_FIELD], json!([known, GENERAL]));
+    assert_eq!(tree[1].get(SPACES_FIELD), None);
 }

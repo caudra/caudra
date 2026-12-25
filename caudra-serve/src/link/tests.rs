@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
@@ -1016,8 +1017,8 @@ fn answer(request: &Value) -> Vec<Value> {
 
 /// A node that answers every request with no content, counts the requests
 /// for each path, and keeps the headers of the last one for
-/// [`PROBED_PATH`]. A gated one answers only as the test adds permits, and
-/// an accepting one answers `202 Accepted`.
+/// [`PROBED_PATH`]. A gated one answers only as the test adds permits, an
+/// accepting one answers `202 Accepted`, and a listing one its projects.
 #[derive(Default)]
 struct Probe(Mutex<Probed>);
 
@@ -1028,6 +1029,7 @@ struct Probed {
     asked: BTreeMap<String, usize>,
     gate: Option<Arc<Semaphore>>,
     accepting: bool,
+    projects: Option<Value>,
     /// The session each ACP client the node took was kept to, in order.
     acp_sessions: Vec<Option<SessionId>>,
 }
@@ -1036,6 +1038,12 @@ impl Probe {
     fn accepting() -> Arc<Self> {
         let probe = Self::default();
         probe.probed().accepting = true;
+        Arc::new(probe)
+    }
+
+    fn listing(projects: Value) -> Arc<Self> {
+        let probe = Self::default();
+        probe.probed().projects = Some(projects);
         Arc::new(probe)
     }
 
@@ -1087,6 +1095,7 @@ impl Node for Probe {
                 .and_then(|caller| caller.principal.as_ref())
                 .and_then(Principal::acting);
         }
+        let projects = probed.projects.clone().filter(|_| path == PROJECTS_PATH);
         *probed.asked.entry(path).or_default() += 1;
         let gate = probed.gate.clone();
         let status = if probed.accepting {
@@ -1098,7 +1107,10 @@ impl Node for Probe {
             if let Some(gate) = gate {
                 drop(gate.acquire().await);
             }
-            status.into_response()
+            match projects {
+                Some(projects) => Json(projects).into_response(),
+                None => status.into_response(),
+            }
         }
         .boxed()
     }
