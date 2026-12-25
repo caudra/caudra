@@ -621,7 +621,7 @@ impl AppsModule {
             .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                check_directory(&child, &scratch).await?;
+                check_directory(&child, &scratch, PermissionResourceAccess::Write).await?;
                 let session = session_of(&child);
                 let value = smol::unblock(move || {
                     let root = checkouts_root(&scratch)?;
@@ -652,7 +652,7 @@ impl AppsModule {
         let (arguments, dir) = draft_arguments(ctx, VALIDATE, DIR_PARAMS, call)?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                check_directory(&child, &dir).await?;
+                check_directory(&child, &dir, PermissionResourceAccess::Read).await?;
                 let report = smol::unblock(move || validate_dir(&dir))
                     .await
                     .map_err(|error| other(error.to_string()))?;
@@ -671,7 +671,7 @@ impl AppsModule {
         let (arguments, dir) = draft_arguments(ctx, TEST, DIR_PARAMS, call)?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                check_directory(&child, &dir).await?;
+                check_directory(&child, &dir, PermissionResourceAccess::Read).await?;
                 let results = smol::unblock(move || {
                     let bundle = Bundle::read(&dir).map_err(|error| error.to_string())?;
                     run_tests(&bundle).map_err(|error| error.to_string())
@@ -706,7 +706,7 @@ impl AppsModule {
         let state_dir = self.state_dir.clone();
         let ctx = ctx.clone();
         Prepared::Later(Box::pin(async move {
-            check_directory(&ctx, &dir).await?;
+            check_directory(&ctx, &dir, PermissionResourceAccess::Read).await?;
             let (bundle, meta, state, apps) = smol::unblock(move || {
                 let (bundle, meta) = draft(&dir)?;
                 let space = ctx.space.current().map_err(|refusal| refusal.to_string())?;
@@ -803,7 +803,7 @@ impl AppsModule {
         let mcp = self.mcp.clone();
         let ctx = ctx.clone();
         Prepared::Later(Box::pin(async move {
-            check_directory(&ctx, &dir).await?;
+            check_directory(&ctx, &dir, PermissionResourceAccess::Read).await?;
             let holders = holders(peers::session(&ctx).ok()).await;
             let staged = smol::unblock(move || {
                 let bindable = Bindable {
@@ -2012,9 +2012,14 @@ fn check_publish(apps: &Apps, space: &SpaceContext, name: &str) -> Result<SpaceI
     }
 }
 
-/// Refuses a directory this agent's files may not be in, before anything in it is looked at.
-async fn check_directory(ctx: &ToolContext, dir: &Path) -> Result<(), ToolError> {
-    ctx.check_open(&dir.to_string_lossy()).await
+/// Refuses a directory the file tools would be refused `access` to, before anything in it is
+/// looked at.
+async fn check_directory(
+    ctx: &ToolContext,
+    dir: &Path,
+    access: PermissionResourceAccess,
+) -> Result<(), ToolError> {
+    ctx.check_unasked(&dir.to_string_lossy(), access).await
 }
 
 /// The draft directory a call names, refused when it lies outside what this agent may read.
@@ -3112,6 +3117,7 @@ mod tests {
         };
         use crate::peers::NO_HUB;
         use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
+        use crate::tools::FILE_READ_TOOL_NAME;
         use crate::tools::test_support::stub_ctx_asking;
         use crate::{AgentEvent, AgentMode, Envelope, EventSender};
 
@@ -3329,8 +3335,12 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
 
             /// Moves the session to `space`.
             fn enter(&mut self, space: SpaceId) {
-                self.ctx.space = SpaceContext::enter(&self.state(), None, space).unwrap();
-                self.permissions.enter(&self.ctx.space);
+                self.hold_to(SpaceContext::enter(&self.state(), None, space).unwrap());
+            }
+
+            fn hold_to(&mut self, space: SpaceContext) {
+                self.permissions.enter(&space);
+                self.ctx.space = space;
             }
 
             fn share(&self, space: SpaceId, access: Option<Access>) {
@@ -3810,6 +3820,25 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 let refused = fixture.attempt(fixture.module(), &call).await;
                 assert!(refused.to_string().contains(CLOSED), "{refused}");
                 assert_eq!(refused, missing);
+            });
+        }
+
+        #[test]
+        fn a_draft_kept_from_the_file_tools_is_not_read() {
+            smol::block_on(async {
+                let mut fixture = Fixture::yolo();
+                let scope = format!("{}*", fixture.draft().display());
+                let limits =
+                    json!({ "blocked": [{ "tool": FILE_READ_TOOL_NAME, "scope": scope }] });
+                let limits = serde_json::from_value(limits).unwrap();
+                fixture.hold_to(fixture.ctx.space.with_limits(GUEST, limits).unwrap());
+                let refused = fixture
+                    .attempt(fixture.module(), r#"apps.validate("DRAFT")"#)
+                    .await;
+                assert!(
+                    refused.to_string().contains(FILE_READ_TOOL_NAME),
+                    "{refused}"
+                );
             });
         }
 
