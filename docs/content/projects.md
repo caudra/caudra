@@ -108,3 +108,5 @@ caudra project unbind
 caudra project rename "Billing API" --description "Payments and invoices"
 caudra project merge prj_01kd… prj_01kc… --yes
 ```
+
+In a subfolder of a repository, `bind` and `unbind` decide for the whole repository.

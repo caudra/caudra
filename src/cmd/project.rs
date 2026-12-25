@@ -55,13 +55,14 @@ pub(super) fn run(action: Option<ProjectAction>, path: &Path, json: bool, cli: &
         } => {
             let matched = projects::bind_named(&state, &cwd, &project, marker.then_some(force))?;
             let id = matched.project;
+            let root = bound_root(&state, &cwd)?;
             if json {
                 print_json(
                     out,
-                    &json!({"project": id, "path": cwd, "confirmed": matched.confirmed, "marker": marker.then_some(MARKER_PATH)}),
+                    &json!({"project": id, "path": cwd, "root": root, "confirmed": matched.confirmed, "marker": marker.then_some(MARKER_PATH)}),
                 )
             } else {
-                writeln!(out, "Bound {} to {id} (confirmed).", cwd.display())?;
+                writeln!(out, "Bound {root} to {id} (confirmed).")?;
                 if marker {
                     writeln!(out, "Checkout marker: {MARKER_PATH}")?;
                 }
@@ -70,17 +71,14 @@ pub(super) fn run(action: Option<ProjectAction>, path: &Path, json: bool, cli: &
         }
         ProjectAction::Unbind => {
             projects::unbind(&state, &cwd)?;
+            let root = bound_root(&state, &cwd)?;
             if json {
                 print_json(
                     out,
-                    &json!({"state": BindingState::Refused, "path": cwd, "undo": UNDO}),
+                    &json!({"state": BindingState::Refused, "path": cwd, "root": root, "undo": UNDO}),
                 )
             } else {
-                Ok(writeln!(
-                    out,
-                    "Refused all projects for {}. {UNDO}",
-                    cwd.display()
-                )?)
+                Ok(writeln!(out, "Refused all projects for {root}. {UNDO}")?)
             }
         }
         ProjectAction::Rename { name, description } => {
@@ -133,6 +131,12 @@ pub(super) fn run(action: Option<ProjectAction>, path: &Path, json: bool, cli: &
             }
         }
     }
+}
+
+/// The folder a choice made in `cwd` holds for, which is the whole repository.
+fn bound_root(state: &StateDir, cwd: &Path) -> Result<String> {
+    let binding = projects::status(state, cwd)?;
+    Ok(binding.map_or_else(|| cwd.display().to_string(), |binding| binding.root))
 }
 
 fn print_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
