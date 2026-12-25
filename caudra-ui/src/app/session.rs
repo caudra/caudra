@@ -1460,8 +1460,8 @@ impl App {
         self.prepared_reset(session, lease, true)
     }
 
-    /// The fresh session a reset puts in place, refused while a change that
-    /// a reset would cut short is under way.
+    /// The fresh session a reset puts in place, in the space of this one,
+    /// refused while a change that a reset would cut short is under way.
     fn replacement_session(&self) -> Result<AppSession, String> {
         if self.being_removed {
             return Err(BEING_REMOVED.into());
@@ -1472,10 +1472,12 @@ impl App {
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
-        Ok(AppSession::new(
-            &self.state.session.model,
-            &self.state.session.cwd,
-        ))
+        let current = &self.state.session;
+        let space = spaces::of_session(&self.storage, current.id, current.space())
+            .map_err(|error| error.to_string())?;
+        let mut session = AppSession::new(&current.model, &current.cwd);
+        session.set_space(space);
+        Ok(session)
     }
 
     fn prepared_reset(

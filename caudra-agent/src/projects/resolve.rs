@@ -65,17 +65,18 @@ impl Resolver {
         self.database.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn find(
+        &self,
+        folder: &Folder,
+        now: u64,
+    ) -> Result<Option<ProjectMatch>, ProjectsError> {
+        let auto_bind = self.auto_bind.load(Ordering::Relaxed);
+        self.with_registry(|registry| resolve(registry, folder, auto_bind, now))
+    }
+
     pub(super) fn project_at(&self, cwd: &Path, now: u64) -> Option<ProjectMatch> {
         let folder = Folder::of(cwd);
-        self.with_registry(|registry| {
-            resolve(
-                registry,
-                &folder,
-                self.auto_bind.load(Ordering::Relaxed),
-                now,
-            )
-        })
-        .unwrap_or_else(|error| {
+        self.find(&folder, now).unwrap_or_else(|error| {
             warn!(
                 local_id = folder.local_id,
                 cwd = %cwd.display(),
@@ -150,8 +151,14 @@ fn serve(
     if now.saturating_sub(binding.fingerprinted_ms) >= RECHECK_AFTER_MS {
         return refresh(registry, folder, binding, project, now);
     }
-    if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS {
-        registry.touch(&folder.local_id, now)?;
+    if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS
+        && let Err(error) = registry.touch(&folder.local_id, now)
+    {
+        warn!(
+            local_id = folder.local_id,
+            %error,
+            "cannot record that the folder was seen"
+        );
     }
     Ok(Some(folder.matched(
         registry.canonical(project)?,

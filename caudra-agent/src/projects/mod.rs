@@ -111,6 +111,12 @@ pub fn shared(state: &StateDir) -> Arc<dyn ProjectResolver> {
     kept(state)
 }
 
+/// `cwd`'s project as [`shared`] answers it, or why it cannot be told, for a
+/// caller that must not take the one for the other. Blocks.
+pub(crate) fn find(state: &StateDir, cwd: &Path) -> Result<Option<ProjectMatch>, ProjectsError> {
+    kept(state).find(&Folder::of(cwd), now_millis())
+}
+
 /// Resolves the folder a session starts in, so the registry knows it even
 /// when nothing else asks, binding as `config` says. Blocks.
 pub fn resolve_session(
@@ -385,7 +391,7 @@ mod tests {
 
     use caudra_storage::id::{SessionId, SpaceId};
     use caudra_storage::project_registry::ProjectRecord;
-    use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
+    use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace};
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -802,6 +808,16 @@ mod tests {
             fixture.binding(&plain).decision.state,
             BindingState::Refused
         );
+    }
+
+    #[test]
+    fn a_registry_nobody_can_read_is_not_taken_for_a_folder_without_a_project() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        fs::create_dir_all(fixture.state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
+
+        assert!(find(&fixture.state, &plain).is_err());
+        assert_eq!(shared(&fixture.state).project_for(&plain), None);
     }
 
     #[test]

@@ -2031,29 +2031,6 @@ fn resolve_session(
         });
     }
 
-    let summaries = StoredSession::list(cwd, &storage)?;
-    if cli.continue_session
-        && let Some(summary) = summaries.into_iter().next()
-    {
-        let session_ref = SessionRef::from(summary.id);
-        let session_lease = Arc::new(SessionLease::acquire(&storage, summary.id)?);
-        let session = crate::setup::load_session(summary.id, &storage)?;
-        let history = crate::setup::active_session_history(&session)?;
-        let (structured_permission_rules, session_permission_mode) =
-            session_permissions(&session, false);
-        return Ok(ResolvedSession {
-            session_id: session_ref,
-            session_lease,
-            expected_write_version: session.persisted_write_version(),
-            initial_history: history,
-            structured_permission_rules,
-            session_permission_mode,
-            stored_system_prompt_profile: session.meta.system_prompt_profile.clone(),
-            restored_plan: restored_plan(&session),
-            restored_plan_mode: session.meta.mode == Some(StoredMode::Plan),
-        });
-    }
-
     let session_id = cli_session_id.unwrap_or_else(SessionRef::generate);
     let session_lease = Arc::new(SessionLease::acquire(&storage, session_id.id())?);
     Ok(ResolvedSession {

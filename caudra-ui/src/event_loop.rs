@@ -1659,6 +1659,7 @@ impl SpawnCtx {
     /// A file that fails to load denies every tool call there until it loads.
     fn session_permissions(&self, session: &AppSession, space: &SpaceContext) -> PermissionManager {
         let permissions = self.permissions.fork_session(session.id);
+        permissions.enter(space);
         permissions.set_seed_mode(self.starting_mode(space));
         let Some(root) = self.foreign_root(session) else {
             return permissions;
@@ -1675,6 +1676,25 @@ impl SpawnCtx {
             .persisted_mode()
             .or_else(|| space.default_mode())
             .unwrap_or_else(|| self.permissions.mode())
+    }
+
+    /// What an incognito chat opened from the tab `source` runs with.
+    fn incognito_host(&self, source: &SessionRuntime) -> IncognitoHost {
+        let mut host = IncognitoHost::new(
+            self.storage.clone(),
+            Arc::clone(ToolRegistry::global_arc()),
+            self.config.clone(),
+            Arc::clone(&self.model_policy),
+        );
+        host.timeouts = self.timeouts;
+        host.plugin_rules = Arc::clone(&self.plugin_rules);
+        host.mcp = source.mcp.handle.clone();
+        host.space = source
+            .app
+            .permissions
+            .space()
+            .map(|space| space.shown().space());
+        host
     }
 
     /// The permissions file in `root`, every tool call there denied while it
@@ -5225,7 +5245,8 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Holds the tabs [`tabs_moving_with_cd`] picks still off the loop, for
-    /// [`Self::land_cd`] to move the process and them to `cwd`; a refusal is flashed.
+    /// [`Self::land_cd`] to move the process and them to `cwd`, unless the space of one may
+    /// not work there; a refusal is flashed.
     fn change_working_directory(&mut self, idx: usize, cwd: PathBuf) {
         let moving = tabs_moving_with_cd(
             self.sessions
@@ -5238,8 +5259,23 @@ impl<'t> EventLoop<'t> {
             self.sessions[idx].app.flash(error.to_string());
             return;
         }
-        let reserved =
-            SessionTransition::reserve_off_loop(moving.iter().map(|&index| &self.sessions[index]));
+        let tab_spaces: Vec<_> = moving
+            .iter()
+            .filter_map(|&index| self.sessions[index].app.permissions.space())
+            .collect();
+        let held =
+            SessionTransition::reserve_all(moving.iter().map(|&index| &self.sessions[index]));
+        let folder = cwd.clone();
+        let reserved = answer_off_loop(async move {
+            smol::unblock(move || {
+                tab_spaces
+                    .iter()
+                    .try_for_each(|space| spaces::check_folder(space, &folder))
+            })
+            .await
+            .map_err(|error| format!("cd: {error}"))?;
+            held.await
+        });
         let moving = moving
             .iter()
             .map(|&index| self.sessions[index].id())
@@ -5571,17 +5607,8 @@ impl<'t> EventLoop<'t> {
             }
             Action::OpenIncognito => {
                 let source = &self.sessions[idx];
-                let mut host = IncognitoHost::new(
-                    self.ctx.storage.clone(),
-                    Arc::clone(ToolRegistry::global_arc()),
-                    self.ctx.config.clone(),
-                    Arc::clone(&self.ctx.model_policy),
-                );
-                host.timeouts = self.ctx.timeouts;
-                host.plugin_rules = Arc::clone(&self.ctx.plugin_rules);
-                host.mcp = source.mcp.handle.clone();
                 self.incognito.open(
-                    host,
+                    self.ctx.incognito_host(source),
                     source.app.state.session.cwd.clone(),
                     Some(source.app.state.model.spec()),
                 );
@@ -6485,7 +6512,9 @@ mod tests {
     use crate::test_host;
 
     use caudra_agent::McpConfigErrors;
+    use caudra_agent::engine::run_in_process;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
+    use caudra_agent::projects;
     use caudra_agent::session::control::{ControlReply, Leave, SessionCommand};
     use caudra_agent::session::{BacklogLimits, SessionEvents};
     use caudra_agent::tools::native::plan::PlanTarget;
@@ -6502,10 +6531,11 @@ mod tests {
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
 
-    use caudra_storage::id::{ControllerId, MessageId};
+    use caudra_storage::id::{ControllerId, MessageId, SpaceId};
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
-    use caudra_storage::spaces::Space;
-    use caudra_storage::spaces::limits::ItemSet;
+    use caudra_storage::spaces::limits::{ItemSet, Limits};
+    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace, Space};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
@@ -6519,6 +6549,7 @@ mod tests {
 
     pub(super) const NO_BACKGROUND: &str = "the tab runs no background tasks";
     const ACTOR: &str = "test";
+    const CLIENT: &str = "Client";
     const MADE_UP_KEY: &str = "made-up-key";
     pub(super) const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
     const SPACE_MODEL_TEST: &str =
@@ -7004,6 +7035,62 @@ mod tests {
         assert_eq!(app.state.session.cwd, tab);
         drop(held);
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A space that is home to the project kept in `folder`.
+    fn client_space(storage: &StateDir, folder: &Path) -> SpaceId {
+        run_in_process();
+        let database = SessionDatabase::open_state(storage).unwrap();
+        let project = database
+            .project_registry()
+            .create(CLIENT, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        projects::bind(storage, folder, project, DecidedBy::Operator).unwrap();
+        let client = NewSpace {
+            name: CLIENT.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let client = database.spaces().create(client, ACTOR).unwrap().id;
+        database
+            .spaces()
+            .set_home(ItemKind::Project, &project.to_string(), client, ACTOR)
+            .unwrap();
+        client
+    }
+
+    #[test]
+    fn a_local_cd_into_a_project_of_another_space_is_refused() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let destination = tempfile::tempdir().unwrap();
+        let folder = canonical_cwd(destination.path()).unwrap();
+        client_space(&ctx.storage, &folder);
+        let tab = runtime.app.state.session.cwd.clone();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&tab));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let moved = event_loop.change_working_directory_now(0, folder);
+
+        let app = &event_loop.sessions[0].app;
+        assert!(!moved);
+        let refusal = app.status_bar.flash_text().unwrap();
+        assert!(refusal.contains(CLIENT), "{refusal}");
+        assert_eq!(app.state.session.cwd, tab);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn an_incognito_chat_works_in_the_space_of_its_tab() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let folder = tempfile::tempdir().unwrap();
+        let client = client_space(&ctx.storage, folder.path());
+        let space = SpaceContext::enter(&ctx.storage, None, client).unwrap();
+        runtime.app.permissions.enter(&space);
+        assert_eq!(ctx.incognito_host(&runtime).space, Some(client));
+        runtime.handles.cancel();
     }
 
     const TRANSITION_KEPT: &str = "a tab's transition must let its session's tasks go once dropped";

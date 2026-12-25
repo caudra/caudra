@@ -2389,6 +2389,9 @@ fn open_print_store(
     );
     store.goal = params.goal.clone();
     store.autopilot = params.autopilot.clone();
+    store
+        .save()
+        .map_err(|error| unavailable(error.to_string()))?;
     Ok(store)
 }
 
@@ -5850,6 +5853,7 @@ mod tests {
         PermissionMutation, PermissionRecordIdentity, prepare_mutation,
     };
     use caudra_storage::sessions::{RecordCoverage, generate_title};
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::UsageLedger;
     use caudra_workspace::WorkspaceChangeService;
@@ -5993,7 +5997,8 @@ mod tests {
 
         let _store = open_print_store(&params, state_dir.clone(), CWD).unwrap();
 
-        assert_eq!(StoredSession::load(session, &state_dir).unwrap().cwd, CWD);
+        let stored = StoredSession::load(session, &state_dir).unwrap();
+        assert_eq!((stored.cwd.as_str(), stored.space()), (CWD, Some(GENERAL)));
         let outputs = ToolOutputStore::new(state_dir);
         let output = outputs.put(session, CHANGE_PROMPT).unwrap();
         assert_eq!(

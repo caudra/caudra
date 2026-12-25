@@ -890,6 +890,16 @@ fn enter_space(
     Ok(space)
 }
 
+/// Has `--continue` name the session it resumes, which works in the space it is
+/// stored under.
+fn continue_latest(cli: &mut Cli, cwd: &Path, storage: &StateDir) -> Result<()> {
+    if cli.continue_session && cli.session.is_none() {
+        let latest = SessionDatabase::open_state(storage)?.latest_id(&cwd.to_string_lossy())?;
+        cli.session = latest.map(|session| session.to_string());
+    }
+    Ok(())
+}
+
 fn resolve_session(
     continue_session: bool,
     session_id: Option<&str>,
@@ -1590,6 +1600,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let configured_mode = super::permission_mode_seed(&stack.config);
 
     if cli.is_sdk_mode() {
+        continue_latest(&mut cli, &cwd, &storage)?;
         let resumed = cli.session.as_deref().and_then(|id| id.parse().ok());
         let space = enter_space(&cli, &mut stack, &storage, resumed, &cwd)?;
         let fast = stack.config.always_fast && stack.model.supports_fast();
@@ -2292,6 +2303,7 @@ mod tests {
     const TEST_MODEL: &str = "test/model";
     const TEST_CWD: &str = "/tmp";
     const PATTERN_TEST_WAIT: Duration = Duration::from_secs(10);
+    const NAMED: &str = "named";
     const OUTER_SPACE: &str = "Caudra";
     const OTHER_SPACE: &str = "Client";
     const PATTERN_TEST_SOURCE: &str = "history-test";
@@ -2884,6 +2896,25 @@ mod tests {
         asked_space(named, called.then_some(session.id), &storage)
             .map(|asked| asked.map(|space| space == outer))
             .transpose()
+    }
+
+    #[test_case(&[], |_| None ; "a_new_session")]
+    #[test_case(&["--continue"], |latest| Some(latest.to_string()) ; "the_latest")]
+    #[test_case(&["--continue", "--session", NAMED], |_| Some(NAMED.to_owned()) ; "the_one_named")]
+    fn an_sdk_session_knows_what_it_resumes(
+        flags: &[&str],
+        resumed: fn(SessionId) -> Option<String>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("storage"));
+        fs::create_dir(storage.path()).unwrap();
+        let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
+        session.save(&storage).unwrap();
+        let mut cli = Cli::parse_from(["caudra"].iter().chain(flags));
+
+        continue_latest(&mut cli, Path::new(TEST_CWD), &storage).unwrap();
+
+        assert_eq!(cli.session, resumed(session.id));
     }
 
     fn relocation_test_tab(storage: &StateDir, cwd: &Path) -> SessionTab {
