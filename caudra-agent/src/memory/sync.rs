@@ -171,11 +171,13 @@ pub enum Refusal {
 
 impl Refusal {
     /// Whether a change refused so is kept to send again later: a Forget
-    /// always is, unless it can never be taken.
-    pub fn kept(self, forget: bool) -> bool {
+    /// always is, unless it can never be taken. For a collection this node
+    /// has `left`, that is once the hub no longer knows it was a member.
+    pub fn kept(self, forget: bool, left: bool) -> bool {
         match self {
             Self::Unavailable => true,
             Self::Invalid => false,
+            Self::NotMember => forget && !left,
             _ => forget,
         }
     }
@@ -2611,8 +2613,8 @@ mod tests {
                 code: Refusal::Invalid
             }]
         );
-        assert!(!Refusal::Invalid.kept(false));
-        assert!(!Refusal::Invalid.kept(true));
+        assert!(!Refusal::Invalid.kept(false, false));
+        assert!(!Refusal::Invalid.kept(true, false));
         assert!(hub.files().is_empty());
     }
 
