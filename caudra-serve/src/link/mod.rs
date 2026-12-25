@@ -89,9 +89,9 @@ use caudra_link::control::FIREWALL_FEATURE;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
     HubEndpoint, HubProvider, HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE,
-    LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
-    PROJECTS_FEATURE, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
-    StatusActivity, StatusShell, StatusSubagent, origin_renames,
+    LeaseOutcome, LeaseResource, MAIL_ACTOR_FEATURE, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
+    MEMORY_FEATURE, Message, PROJECTS_FEATURE, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
+    QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent, origin_renames,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
@@ -2439,6 +2439,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             PROJECTS_FEATURE.to_owned(),
             #[cfg(caudra_computers)]
             FIREWALL_FEATURE.to_owned(),
+            MAIL_ACTOR_FEATURE.to_owned(),
             ChannelKind::ComputerRevocations.as_str().to_owned(),
             #[cfg(caudra_computers)]
             ChannelKind::ComputerTunnel.as_str().to_owned(),

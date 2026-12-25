@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_agent::AgentMode;
+use caudra_agent::peers::mail::MailActor;
 use caudra_agent::peers::{
     PeerDescriptor, PeerHost, PeerSession, RequestIdentity, STATUS_QUEUED, SendReceipt,
 };
@@ -19,7 +20,9 @@ use caudra_serve::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::PermissionMode;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase};
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{ALL_SPACES, NewSpace};
 use clap::Parser;
 use http::Method;
 use serde_json::Value;
@@ -44,6 +47,11 @@ const NO_MESSAGING: &str = "the node started no messaging host";
 const NEVER_LISTED: &str = "the hub never listed the other machine's session";
 const NOT_A_MESSAGE_COMMAND: &str = "expected a message command";
 const TOPIC: &str = "ci.failures";
+const OTHER_TOPIC: &str = "ci.releases";
+const SPACE: &str = "Release";
+const GENERAL_NAME: &str = "General";
+const SCOPES_FIELD: &str = "scopes";
+const SPACE_FIELD: &str = "space";
 const GROUP: &str = "build-fixes";
 const SENDER_LABEL: &str = "nightly-ci";
 const TEXT_FIELD: &str = "text";
@@ -110,7 +118,15 @@ pub(super) fn message(
         panic!("{NOT_A_MESSAGE_COMMAND}");
     };
     let (mut out, mut warnings) = (Vec::new(), Vec::new());
-    let code = on_machine(state, link, action, &mut out, &mut warnings).unwrap();
+    let code = on_machine(
+        state,
+        link,
+        MailActor::Owner,
+        action,
+        &mut out,
+        &mut warnings,
+    )
+    .unwrap();
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -203,6 +219,55 @@ fn caudra_message_tokens_show_a_secret_once_on_the_hub_of_this_machine() {
 }
 
 #[test]
+fn a_token_keeps_the_space_it_was_created_for() {
+    isolated(|| {
+        let state_root = private_dir();
+        let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
+        let _hub = Hub::start(&state, ANY_PORT);
+        let link = LinkConfig::default();
+        let space = NewSpace {
+            name: SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let space = database.spaces().create(space, SENDER_LABEL).unwrap().id;
+        let token = |extra: &[&str]| {
+            let create = ["tokens", "create", "--label", SENDER_LABEL, "--json"];
+            let (_, created, _) = message(&state, &link, &[&create, extra].concat());
+            json_lines(&created).remove(0)[TOKEN_FIELD].take()
+        };
+
+        let unnamed = token(&["--topic", TOPIC]);
+        let general = token(&["--space", GENERAL_NAME, "--topic", TOPIC]);
+        let sender = token(&["--space", SPACE, "--topic", TOPIC]);
+        let subscriber = token(&["--space", SPACE, "--subscribe"]);
+        let id = sender[ID_FIELD].as_str().unwrap();
+        let change = ["tokens", "change", id, "--topic", OTHER_TOPIC, "--json"];
+        let (_, changed, _) = message(&state, &link, &change);
+        let (_, listed, _) = message(&state, &link, &["tokens", "list"]);
+
+        for token in [&unnamed, &general] {
+            assert_eq!(token[SCOPES_FIELD].get(SPACE_FIELD), None, "{token}");
+        }
+        for token in [&sender, &subscriber, &json_lines(&changed)[0]] {
+            assert_eq!(token[SCOPES_FIELD][SPACE_FIELD], space.to_string());
+        }
+        for (token, shown) in [
+            (unnamed, false),
+            (general, false),
+            (sender, true),
+            (subscriber, true),
+        ] {
+            let id = token[ID_FIELD].as_str().unwrap();
+            let line = listed.lines().find(|line| line.starts_with(id)).unwrap();
+            assert_eq!(line.contains(&format!("in {SPACE}")), shown, "{line}");
+        }
+    });
+}
+
+#[test]
 fn a_script_retry_with_a_key_sends_once() {
     isolated(|| {
         let state_root = private_dir();
@@ -280,7 +345,14 @@ fn caudra_message_subscriptions_belong_to_a_subscribe_token() {
         let Some(Command::Message { action }) = cli.command else {
             panic!("{NOT_A_MESSAGE_COMMAND}");
         };
-        let refused = on_machine(&state, &link, action, &mut Vec::new(), &mut Vec::new());
+        let refused = on_machine(
+            &state,
+            &link,
+            MailActor::Owner,
+            action,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
 
         let created = &json_lines(&created)[0];
         assert_eq!(created[FILTER_FIELD][KINDS_FIELD][0], KIND);
@@ -305,6 +377,7 @@ fn caudra_message_tokens_need_the_server_of_this_machine() {
     let refused = on_machine(
         &state,
         &LinkConfig::default(),
+        MailActor::Owner,
         action,
         &mut Vec::new(),
         &mut Vec::new(),

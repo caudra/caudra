@@ -6,7 +6,8 @@
 //! that keeps the old agent id forever, so a recycled name never receives
 //! someone else's mail. Only an explicit reclaim naming the old and the new
 //! agent binds the name again, and mail to a reclaimed name must name the
-//! agent id.
+//! agent id. An agent that moves to another space keeps its name there, and
+//! the tombstones of that name step aside under a new one.
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -1106,6 +1107,7 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::num::NonZeroU32;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -1122,15 +1124,16 @@ mod tests {
         MAX_PERSISTENT_AGENTS, MAX_REVISIONS, NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
     };
     use crate::StateDir;
-    use crate::id::{AgentId, SessionId, SpaceId};
+    use crate::id::{AgentId, PeerName, SessionId, SpaceId, canonical_slug};
     use crate::sessions::Session;
     use crate::spaces::limits::{Budget, BudgetPeriod, Limits};
-    use crate::spaces::{self, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
+    use crate::spaces::{self, Access, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
 
     const ALIAS: &str = "ci-watcher";
     const OTHER_ALIAS: &str = "release-watcher";
     const NODE: &str = "laptop";
     const HUB: &str = "hub";
+    const USER: &str = "user";
     const CWD: &str = "/home/user/project";
     const WINDOWS_CWD: &str = r"C:\Users\user\project";
     const MODE: &str = "build";
@@ -1171,6 +1174,10 @@ mod tests {
         let state = StateDir::from_path(temp.path().to_owned());
         let registry = AgentRegistry::open(&state).unwrap();
         (temp, state, registry)
+    }
+
+    fn newest_batch(registry: &AgentRegistry) -> u64 {
+        registry.spaces().history(None, None, 1).unwrap()[0].batch
     }
 
     fn private_space(registry: &AgentRegistry) -> SpaceId {
@@ -1233,7 +1240,7 @@ mod tests {
             registry
                 .database
                 .spaces()
-                .move_sessions(&[session.id], GENERAL, HUB),
+                .move_sessions(&[session.id], GENERAL, USER),
             Err(SpaceError::AliasConflict { .. })
         ));
         assert_eq!(
@@ -1278,9 +1285,11 @@ mod tests {
         );
     }
 
-    #[test_case(true; "with_its_session")]
-    #[test_case(false; "alone")]
-    fn an_undone_move_returns_an_agent_with_its_alias(bound: bool) {
+    #[test_case(true, None; "with_its_session")]
+    #[test_case(false, None; "alone")]
+    #[test_case(true, Some(Access::Use); "with_its_session_while_shared")]
+    #[test_case(false, Some(Access::Use); "alone_while_shared")]
+    fn an_undone_move_returns_an_agent_with_its_alias(bound: bool, shared: Option<Access>) {
         let (_temp, _, mut registry) = fixture();
         let space = private_space(&registry);
         let mut session = Session::<Value, Value, Value>::new("test/model", CWD);
@@ -1289,6 +1298,11 @@ mod tests {
         let agent = new_agent();
         registry
             .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        let key = agent.id.to_string();
+        registry
+            .spaces()
+            .share(ItemKind::Agent, &key, space, shared, HUB)
             .unwrap();
         if bound {
             registry
@@ -1301,14 +1315,226 @@ mod tests {
         } else {
             registry
                 .spaces()
-                .set_home(ItemKind::Agent, &agent.id.to_string(), space, HUB)
+                .set_home(ItemKind::Agent, &key, space, HUB)
                 .unwrap();
         }
         assert_eq!(registry.home(&agent.id).unwrap(), space);
-        let move_batch = registry.spaces().history(None, None, 1).unwrap()[0].batch;
-        registry.spaces().undo(move_batch, HUB).unwrap();
-        assert_eq!(registry.home(&agent.id).unwrap(), GENERAL);
+        let returning = [session.id].into();
+        registry
+            .spaces()
+            .undo(newest_batch(&registry), &returning, HUB)
+            .unwrap();
+        let tree = registry.spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Agent, &key), GENERAL);
+        assert_eq!(tree.access(space, ItemKind::Agent, &key), shared);
         assert_eq!(registry.alias_of(&agent.id).unwrap().unwrap().alias, ALIAS);
+    }
+
+    #[test]
+    fn an_undone_move_leaves_an_agent_with_the_conversation_that_stays() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let mut session = Session::<Value, Value, Value>::new("test/model", CWD);
+        session.set_space(Some(GENERAL));
+        registry.database.save(&session, None).unwrap();
+        let agent = new_agent();
+        registry
+            .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry
+            .bind_conversation(&agent.id, &session.id, None, NOW)
+            .unwrap();
+        registry
+            .spaces()
+            .move_sessions(&[session.id], space, HUB)
+            .unwrap();
+
+        registry
+            .spaces()
+            .undo(newest_batch(&registry), &BTreeSet::new(), HUB)
+            .unwrap();
+
+        assert_eq!(
+            registry.spaces().session_space(session.id).unwrap(),
+            Some(space)
+        );
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+    }
+
+    #[test]
+    fn the_move_of_a_retired_agent_has_no_undo() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let agent = new_agent();
+        registry
+            .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry
+            .spaces()
+            .set_home(ItemKind::Agent, &agent.id.to_string(), space, HUB)
+            .unwrap();
+        registry
+            .set_lifecycle(&agent.id, Lifecycle::Retired, NOW)
+            .unwrap();
+        assert!(matches!(
+            registry
+                .spaces()
+                .undo(newest_batch(&registry), &BTreeSet::new(), HUB),
+            Err(SpaceError::Changed)
+        ));
+    }
+
+    #[test]
+    fn a_moved_agent_displaces_every_generation_of_a_retired_name() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let retired = [(); 2].map(|()| new_agent());
+        for agent in &retired {
+            registry.register(agent).unwrap();
+        }
+        let [first, second] = retired.map(|agent| agent.id);
+        registry.bind_alias(ALIAS, &first, NOW).unwrap();
+        registry.retire_alias(ALIAS, NOW).unwrap();
+        registry.reclaim_alias(ALIAS, &first, &second, NOW).unwrap();
+        registry.retire_alias(ALIAS, NOW).unwrap();
+        let moved = new_agent();
+        registry
+            .create_in(private, &moved, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+
+        registry
+            .spaces()
+            .move_agent(moved.id, GENERAL, USER)
+            .unwrap();
+
+        assert_eq!(registry.alias_of(&moved.id).unwrap().unwrap().alias, ALIAS);
+        for old in [first, second] {
+            let resolved = registry.resolve(&format!("{ALIAS}-2"), Some(&old)).unwrap();
+            assert!(
+                matches!(resolved, Resolution::Retired { agent, .. } if agent == old),
+                "{resolved:?}"
+            );
+        }
+    }
+
+    #[test_case(USER, None; "refused_for_the_user")]
+    #[test_case(HUB, Some("ci-watcher-2"); "aside_in_a_tree_from_the_hub")]
+    fn two_persistent_agents_of_one_name_meet(actor: &str, aside: Option<&str>) {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let [kept, moved] = [GENERAL, private].map(|space| {
+            let agent = new_agent();
+            registry
+                .create_in(space, &agent, Some(ALIAS), &definition(), NOW)
+                .unwrap();
+            agent.id
+        });
+
+        let result = registry.spaces().move_agent(moved, GENERAL, actor);
+
+        let alias = |id| registry.alias_of(&id).unwrap().unwrap().alias;
+        assert_eq!(alias(kept), ALIAS);
+        match aside {
+            Some(name) => {
+                result.unwrap();
+                assert_eq!(alias(moved), name);
+                assert_eq!(registry.home(&moved).unwrap(), GENERAL);
+            }
+            None => {
+                let Err(SpaceError::AliasConflict { first, second, .. }) = result else {
+                    panic!("{result:?}");
+                };
+                let tree = registry.spaces().tree().unwrap();
+                let full = [private, GENERAL].map(|space| format!("{}/{ALIAS}", tree.path(space)));
+                assert_eq!([first, second], full);
+                assert_eq!(alias(moved), scoped(private, ALIAS));
+            }
+        }
+    }
+
+    #[test]
+    fn the_tree_of_a_hub_arrives_where_two_agents_have_one_name() {
+        let (_hub_temp, _, hub) = fixture();
+        let (_temp, _, mut machine) = fixture();
+        let doomed = private_space(&hub);
+        let install = |machine: &AgentRegistry| {
+            let tree = hub.spaces().tree_for(NODE).unwrap();
+            machine.spaces().install(HUB, &tree).unwrap();
+        };
+        install(&machine);
+        let [kept, moved] = [GENERAL, doomed].map(|space| {
+            let agent = new_agent();
+            machine
+                .create_in(space, &agent, Some(ALIAS), &definition(), NOW)
+                .unwrap();
+            agent.id
+        });
+
+        hub.spaces().delete(doomed, GENERAL, USER).unwrap();
+        install(&machine);
+
+        assert!(machine.spaces().tree().unwrap().get(doomed).is_none());
+        assert_eq!(machine.home(&moved).unwrap(), GENERAL);
+        assert_eq!(
+            [kept, moved].map(|id| machine.alias_of(&id).unwrap().unwrap().alias),
+            [ALIAS.to_owned(), format!("{ALIAS}-2")]
+        );
+    }
+
+    #[test]
+    fn an_owner_names_an_agent_in_full_or_by_a_name_only_one_space_has() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let [alias, other] = [ALIAS, OTHER_ALIAS].map(canonical_slug::<PeerName>);
+        let named = |registry: &AgentRegistry, name: &str, persistent| {
+            registry.spaces().owner_alias(name, persistent)
+        };
+        registry
+            .create_in(private, &new_agent(), Some(&alias), &definition(), NOW)
+            .unwrap();
+        let key = scoped(private, &alias);
+        let path = registry.spaces().tree().unwrap().path(private);
+        let in_full = format!("{path}/{ALIAS}");
+
+        assert_eq!(named(&registry, &in_full, true).unwrap(), key);
+        assert_eq!(named(&registry, ALIAS, true).unwrap(), key);
+        assert_eq!(named(&registry, OTHER_ALIAS, true).unwrap(), other);
+        assert!(matches!(
+            named(&registry, &format!("{OTHER_ALIAS}/{ALIAS}"), true),
+            Err(SpaceError::Unknown(_))
+        ));
+
+        let session = new_agent();
+        registry.register(&session).unwrap();
+        registry.bind_alias(&alias, &session.id, NOW).unwrap();
+        assert_eq!(named(&registry, ALIAS, true).unwrap(), key);
+        assert_eq!(named(&registry, ALIAS, false).unwrap(), alias);
+
+        registry.retire_alias(&alias, NOW).unwrap();
+        let elsewhere = registry
+            .spaces()
+            .create(
+                NewSpace {
+                    name: OTHER_ALIAS.into(),
+                    parent: GENERAL,
+                    limits: Default::default(),
+                    default_mode: None,
+                },
+                USER,
+            )
+            .unwrap()
+            .id;
+        registry
+            .create_in(elsewhere, &new_agent(), Some(&alias), &definition(), NOW)
+            .unwrap();
+        let Err(SpaceError::AmbiguousAlias { names, .. }) = named(&registry, ALIAS, true) else {
+            panic!("two spaces have an agent of this name");
+        };
+        for space in [private, elsewhere] {
+            let tree = registry.spaces().tree().unwrap();
+            assert!(names.contains(&tree.name(&scoped(space, &alias))));
+        }
+        assert_eq!(named(&registry, &in_full, true).unwrap(), key);
     }
 
     #[test]

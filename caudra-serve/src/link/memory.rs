@@ -790,6 +790,8 @@ async fn sync_over(
 struct InFlight {
     collection: Collection,
     forget: bool,
+    /// Whether this node had left the collection when it was sent.
+    left: bool,
 }
 
 /// A node's end of its memory channel.
@@ -873,6 +875,7 @@ impl NodeChannel {
                     InFlight {
                         collection: collection(name)?,
                         forget: true,
+                        left: true,
                     },
                 );
             }
@@ -1050,6 +1053,7 @@ impl NodeChannel {
                 InFlight {
                     collection: collection.clone(),
                     forget,
+                    left: false,
                 },
             );
             waiting = true;
@@ -1074,7 +1078,7 @@ impl NodeChannel {
         };
         let settle = match answer {
             Ok(answer) => Settle::Taken(answer),
-            Err(code) if code.kept(sent.forget) => {
+            Err(code) if code.kept(sent.forget, sent.left) => {
                 tracing::info!(
                     id,
                     ?code,

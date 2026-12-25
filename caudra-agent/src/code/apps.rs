@@ -11,6 +11,7 @@
 //! other app as of one nobody installed. What it calls runs within the limits of both spaces,
 //! and its own pays.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -1981,11 +1982,18 @@ fn app_secrets(ctx: &ToolContext, name: &str) -> Result<SecretSources, Refusal> 
     })
 }
 
-/// The installed apps an agent in `space` may know of.
+/// The installed apps an agent in `space` may know of. The space is asked once the names are
+/// read: a tree read before them takes an app installed meanwhile for one of General's.
 fn seen(apps: &Apps, space: &SpaceContext) -> Result<Vec<Installed>, String> {
-    let view = space.current().map_err(|refusal| refusal.to_string())?;
-    apps.installed(|name| view.sees(ItemKind::App, name))
-        .map_err(|error| error.to_string())
+    let view = LazyCell::new(|| space.current());
+    let installed = apps.installed(|name| {
+        view.as_ref()
+            .is_ok_and(|view| view.sees(ItemKind::App, name))
+    });
+    if let Err(refusal) = view.as_ref() {
+        return Err(refusal.to_string());
+    }
+    installed.map_err(|error| error.to_string())
 }
 
 /// Refuses the app `name` to an agent whose space may do less with it than `needs`, as an app
@@ -2005,8 +2013,9 @@ fn check_installed(
     name: &str,
     needs: Access,
 ) -> Result<(), ToolError> {
+    let installed = apps.is_installed(name).map_err(|error| error.to_string())?;
     check_access(space, name, needs)?;
-    match apps.is_installed(name).map_err(|error| error.to_string())? {
+    match installed {
         true => Ok(()),
         false => Err(not_installed(name)),
     }
@@ -2015,8 +2024,8 @@ fn check_installed(
 /// The space that gets the app `name` when an agent in `space` publishes it: its own, unless an
 /// app of another space has the name. Blocks.
 fn check_publish(apps: &Apps, space: &SpaceContext, name: &str) -> Result<SpaceId, ToolError> {
-    let view = space.current()?;
     let installed = apps.is_installed(name).map_err(|error| error.to_string())?;
+    let view = space.current()?;
     match view.access(ItemKind::App, name) {
         _ if !installed => Ok(view.space()),
         Some(Access::Home) => Ok(view.space()),
@@ -3823,8 +3832,12 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     .unwrap()
                     .check_running()
                     .unwrap_err();
-                let refused = fixture.attempt(fixture.module(), "standup.notes({})").await;
-                assert_eq!(refused, json!(paused.to_string()));
+                let gateway = Gateway::new(fixture.ctx.clone(), vec![Arc::new(fixture.module())]);
+                let call = gateway.javascript_call(Some(APP), NOTES, vec![json!({})]);
+                let refused = gateway.call(call).reply().await.unwrap_err();
+                assert_eq!(refused.message, paused.to_string());
+                let rows = gateway.finish();
+                assert_eq!(rows[0].refusal.as_deref(), Some(&paused));
             });
         }
 

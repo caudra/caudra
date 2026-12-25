@@ -6,32 +6,25 @@ import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
+import { BudgetFields } from "#web/spaces/budget-fields"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
 import { SetEditor, type Choices } from "#web/spaces/set-editor"
 import type { SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import { inherited, partOf, withPart, type Part, type PartValues, type SetPart } from "@/spaces/model"
-import { periodSchema, type BlockedCall, type Budget, type Period } from "@/spaces/refusal"
+import type { BlockedCall } from "@/spaces/refusal"
 import {
   ADD_PATTERN,
-  countText,
-  IN_DOLLARS,
-  IN_TOKENS,
   limitsSaved,
   LIST_FAILED,
-  NO_BUDGET_HERE,
   NO_LIMIT,
-  NOT_DOLLARS,
-  NOT_TOKENS,
   OFFLINE_SPENDING,
   partInSpace,
   partTitle,
   PATTERN,
   PATTERN_EXAMPLE,
   PATTERNS_WORK,
-  PER,
-  PERIOD_NAMES,
   quietText,
   REMOVE_PATTERN,
   SAME_AS_ABOVE,
@@ -47,8 +40,6 @@ const SHELL = "shell"
 /** The choice of no effort, which no effort is called. */
 const UNSET = "unset"
 const TARGET = "pointer-coarse:min-h-11"
-const DIGIT_SEPARATORS = /[,\s]/g
-const DEFAULT_PERIOD: Period = "month"
 
 interface EditorProps<P extends Part> {
   part: P
@@ -158,46 +149,11 @@ function EffortEditor({ part, value, onChange, unset, problem }: EditorProps<"ef
   )
 }
 
-/** The amount `text` writes, undefined for an empty field and null for one that holds no amount of zero or more. */
-function amountIn(text: string, whole: boolean): number | undefined | null {
-  const written = text.trim()
-  if (written === "") return undefined
-  const amount = Number(whole ? written.replace(DIGIT_SEPARATORS, "") : written)
-  return amount >= 0 && (whole ? Number.isSafeInteger(amount) : Number.isFinite(amount)) ? amount : null
-}
-
 function BudgetEditor({ value, onChange, problem }: EditorProps<"budget">) {
-  const id = useId()
   const linked = useApp((state) => remoteMachines(state).length > 0)
-  const [draft, setDraft] = useState({ usd: String(value?.usd ?? ""), tokens: value?.tokens === undefined ? "" : countText(value.tokens), per: value?.per ?? DEFAULT_PERIOD })
-  const read = ({ usd, tokens }: typeof draft) => ({ usd: amountIn(usd, false), tokens: amountIn(tokens, true) })
-  const change = (next: Partial<typeof draft>) => {
-    const edited = { ...draft, ...next }
-    const { usd, tokens } = read(edited)
-    setDraft(edited)
-    onChange(usd === null || tokens === null ? null : usd === undefined && tokens === undefined ? undefined : { usd, tokens, per: edited.per })
-  }
-  const { usd, tokens } = read(draft)
   return (
     <div className="flex flex-col gap-3">
-      <div className="grid items-start gap-3 sm:grid-cols-3">
-        <Field id={`${id}-usd`} label={IN_DOLLARS} problem={usd === null ? NOT_DOLLARS : null}>
-          <Input id={`${id}-usd`} inputMode="decimal" autoComplete="off" value={draft.usd} aria-invalid={usd === null} aria-describedby={`${id}-usd-hint`} onChange={(event) => change({ usd: event.target.value })} className={TARGET} data-testid="budget-usd" />
-        </Field>
-        <Field id={`${id}-tokens`} label={IN_TOKENS} problem={tokens === null ? NOT_TOKENS : null}>
-          <Input id={`${id}-tokens`} inputMode="numeric" autoComplete="off" value={draft.tokens} aria-invalid={tokens === null} aria-describedby={`${id}-tokens-hint`} onChange={(event) => change({ tokens: event.target.value })} className={TARGET} data-testid="budget-tokens" />
-        </Field>
-        <Field id={`${id}-per`} label={PER} problem={null}>
-          <Select value={draft.per} onValueChange={(per) => change({ per: per as Budget["per"] })}>
-            <SelectTrigger id={`${id}-per`} className={`w-full ${TARGET}`} data-testid="budget-per"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              {periodSchema.options.map((period) => <SelectItem key={period} value={period} className={TARGET}>{PERIOD_NAMES[period]}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        </Field>
-      </div>
-      {problem !== null && <p role="alert" className="text-xs text-destructive">{problem}</p>}
-      <p className="text-xs text-muted-foreground">{NO_BUDGET_HERE}</p>
+      <BudgetFields value={value} onChange={onChange} problem={problem} />
       <p className="text-xs text-muted-foreground">{linked ? OFFLINE_SPENDING : SLIGHTLY_OVER}</p>
     </div>
   )

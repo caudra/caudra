@@ -381,8 +381,8 @@ pub(super) fn settle(plan: &mut DreamPlan, exists: &HashSet<String>, ground: &Co
 /// `dreamer`'s, or records it as a proposal. A new collection is created on
 /// this machine, and asked of the hub when this machine mirrors collections
 /// from one, then joins `stores`; a retired one leaves them, with its
-/// folder. False when the run lost its lease or the row changed since the
-/// dream read it.
+/// folder. False when the run lost its lease, or the row changed or the
+/// collection left the dream's space since the dream read it.
 pub(super) fn apply(
     op: &PlannedOp,
     change: &CollectionChange,
@@ -390,6 +390,12 @@ pub(super) fn apply(
     dreamer: &Dreamer<'_>,
     stores: &mut HashMap<Place, Arc<MemoryStore>>,
 ) -> Result<bool, ChangeError> {
+    if let CollectionChange::Edit { collection, .. } | CollectionChange::Retire { collection, .. } =
+        change
+        && !stores.contains_key(&Place::Collection(collection.clone()))
+    {
+        return Ok(false);
+    }
     let journal = MemoryJournal::open(dreamer.state)?;
     let now = now_ms();
     let edits = match change {
@@ -456,9 +462,10 @@ pub(super) fn apply(
             collection,
             revision,
         } => {
-            let retired = unless_moved(rows.retire_in_run(&collection.scope(), *revision, &run))?;
+            let remove = || sync::remove_folder(dreamer.state, collection);
+            let retired = rows.retire_in_run(&collection.scope(), *revision, &run, remove);
+            let retired = unless_moved(retired)?;
             if retired {
-                sync::remove_folder(dreamer.state, collection)?;
                 stores.remove(&Place::Collection(collection.clone()));
             }
             retired
@@ -512,10 +519,9 @@ pub(super) fn undo(
         }
         (None, Some(_), Some(row)) => {
             let store = store_for(&place)?;
-            match rows.retire(&edit.path, row.revision) {
+            let remove = || remove_folder(&store, &collection);
+            match rows.retire(&edit.path, row.revision, remove) {
                 Ok(_) => {
-                    drop(journal);
-                    remove_folder(&store, &collection)?;
                     sync::tell_changed();
                     Ok(true)
                 }
@@ -591,11 +597,10 @@ pub(super) fn accept(
         }
         None => {
             let store = store_for(&Place::Collection(collection.clone()))?;
-            if !unless_moved(rows.retire(&edit.path, row.revision).map(Some))? {
+            let remove = || remove_folder(&store, &collection);
+            if !unless_moved(rows.retire(&edit.path, row.revision, remove).map(Some))? {
                 return Ok(false);
             }
-            drop(journal);
-            remove_folder(&store, &collection)?;
         }
     }
     sync::tell_changed();
@@ -1073,6 +1078,29 @@ mod tests {
 
         assert!(fixture.row(NEW).is_some(), "{:?}", reasons(&dreamt));
         assert_eq!(fixture.home(NEW), fixture.space);
+    }
+
+    #[test]
+    fn a_collection_moved_while_the_model_ran_is_left_alone() {
+        let fixture = Fixture::elsewhere();
+        let work = fixture.collection(WORK, false);
+        let ground = fixture.ground(&[(WORK, false)], None);
+        let mut ops = fixture.moves(WORK, NOTES.len());
+        ops.push(json!({"op": "edit_collection", "name": WORK, "description": BETTER}));
+        let asked = ops.len();
+        fixture
+            .memory
+            .journal()
+            .spaces()
+            .set_home(ItemKind::Memory, WORK, GENERAL, OWNER)
+            .unwrap();
+
+        let dreamt = fixture.dream(ops, &ground);
+
+        assert_eq!(dreamt.counts.conflicted, asked, "{:?}", reasons(&dreamt));
+        assert!(work.current().unwrap().is_empty());
+        assert_eq!(fixture.memory.current().unwrap().len(), NOTES.len());
+        assert_eq!(fixture.row(WORK).unwrap().description, DESCRIPTION);
     }
 
     #[test]

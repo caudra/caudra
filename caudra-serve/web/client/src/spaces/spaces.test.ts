@@ -7,9 +7,8 @@ import { choicesFor } from "@/spaces/choices"
 import { ancestors, countsBySpace, divided, inherited, modeCap, PARTS, partOf, pausedBy, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { actorName, affectedText, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
-import { testNodeId } from "@/test/ids"
 import { TEST_PAGE } from "@/test/page"
-import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
 const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
@@ -31,15 +30,6 @@ function storeOn(hub: Pick<SpacesHub, "fetch">, extra: Partial<StoreDeps> = {}) 
 
 const status = (session: string, state: SessionStatus["state"], space?: string | null): SessionStatus => ({
   session, state, subagents: [], more: 0, holder: "server", ...(space !== undefined && { space }),
-})
-
-/** A linked machine whose processes start sessions in `modes` at most. */
-const machine = (modes: string[], extra: Partial<LinkedNode> = {}): LinkedNode => ({
-  id: testNodeId("gpu"), label: "gpu", kind: "remote", online: true, sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null, ...extra,
-  instances: modes.map((mode, index) => ({
-    instance: `i-${index}`, process_kind: "server", pid: 1, app_version: "0.3.0", linked_at: 0,
-    policy: { revision: 1, paused: false, allow_new_sessions: true, max_permission_mode: mode, services: [], roots: [] },
-  })),
 })
 
 /** A stream of events whose text the test writes. */
@@ -82,7 +72,7 @@ test.each<[Mode | null, string[], Mode | null]>([
   ["auto", ["auto"], null],
   [null, ["ask"], null],
 ])("sessions of a space that starts in %p on a machine that allows %j start in %p", (default_mode, modes, capped) => {
-  expect(modeCap(testSpace(CLIENT, "Client", { default_mode }), machine(modes))).toBe(capped)
+  expect(modeCap(testSpace(CLIENT, "Client", { default_mode }), testMachine(modes))).toBe(capped)
 })
 
 test("a session counts in its space and every space around it, and nowhere while undecided", () => {
@@ -252,7 +242,7 @@ test.each([
 
 test("a machine that does not follow the spaces says why, and one that has not heard of a pause that it still works", () => {
   const paused = withSpace(TEST_SPACES, CAUDRA, { paused: true })
-  const notes = (extra: Partial<LinkedNode>, space = RELEASE) => machineNotes(paused, space, machine([], extra))
+  const notes = (extra: Partial<LinkedNode>, space = RELEASE) => machineNotes(paused, space, testMachine([], extra))
   expect(notes({ spaces: { confirmed: null, blocked: "Update Caudra on gpu." } }, CLIENT)).toEqual(["Update Caudra on gpu."])
   expect(notes({ spaces: { confirmed: 12, blocked: null } })).toEqual(["Caudra is pausing this space. gpu has not confirmed revision 13 yet."])
   expect(notes({ online: false, spaces: { confirmed: 12, blocked: null } })).toEqual(["gpu is offline. It pauses this space when it connects."])
@@ -303,6 +293,7 @@ test("a session that loses something, stops, or moves into a space still to be m
   expect(affectedText(affected[0]!, "Caudra/Release")).toBe("Fix the build in Caudra/Release loses the tool shell and the model openai/gpt-5.")
   expect(affectedText({ ...affected[0]!, stops: true }, "Caudra/Release")).toBe("Fix the build in Caudra/Release stops.")
   expect(affectedText({ ...affected[0]!, stops: true })).toBe("Fix the build stops.")
+  expect(affectedText({ ...affected[0]!, name: "", stops: true }, "Client")).toBe("Untitled session in Client stops.")
 })
 
 test("only a part whose use sessions record says that none of them used it", () => {

@@ -179,6 +179,8 @@ pub struct Blocked {
 pub enum Refusal {
     #[error(transparent)]
     Blocked(#[from] Blocked),
+    #[error("{by} blocks {call}")]
+    BlockedCall { call: BlockedCall, by: LevelOwner },
     #[error("{by} does not allow every {}, and this call does not say which one it uses", .part.noun())]
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
@@ -205,6 +207,12 @@ impl Refusal {
         Self::Unreadable {
             error: error.to_string(),
         }
+    }
+
+    /// Whether the same work is let through once the space is resumed or the
+    /// budget starts over, so it waits instead of failing.
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Self::Paused { .. } | Self::Spent { .. })
     }
 }
 
@@ -461,7 +469,7 @@ impl EffectiveLimits {
     }
 
     /// Whether every level allows `item`, which a level may also know as
-    /// `alias`. A refusal names `item`.
+    /// `alias`. A refusal names `item`, unless the level blocks it as `alias`.
     pub fn check_either(
         &self,
         part: LimitPart,
@@ -471,11 +479,14 @@ impl EffectiveLimits {
         let refuses = |level: &&Arc<Level>| !level.allows(part, item, alias);
         match self.levels.iter().find(refuses) {
             None => Ok(()),
-            Some(level) => Err(Blocked {
-                part,
-                item: item.to_owned(),
-                by: level.owner.clone(),
-            }),
+            Some(level) => {
+                let alias = alias.filter(|_| level.allows(part, item, None));
+                Err(Blocked {
+                    part,
+                    item: alias.unwrap_or(item).to_owned(),
+                    by: level.owner.clone(),
+                })
+            }
         }
     }
 
@@ -732,6 +743,20 @@ mod tests {
             .unwrap();
     }
 
+    #[test_case("work", "work"; "its_first_name")]
+    #[test_case("work-hub", "work-hub"; "its_other_name")]
+    #[test_case("*", "work"; "both")]
+    fn a_refusal_names_what_allow_can_take_back(blocked: &str, named: &str) {
+        let part = LimitPart::ProviderAccount;
+        let limits = json!({"provider_accounts": {"except": [blocked]}});
+        let refused = chain(&limits.to_string(), "{}").check_either(part, "work", Some("work-hub"));
+        let item = refused.unwrap_err().item;
+        assert_eq!(item, named);
+        let what = Allowance::Item { part, item };
+        let (limits, _) = allow(&from_value(limits).unwrap(), &what).unwrap();
+        assert!(limits.is_empty());
+    }
+
     #[test]
     fn a_kind_of_model_is_limited_on_its_own() {
         let limits = chain(r#"{"models":{"chat":{"only":["anthropic/*"]}}}"#, "{}");
@@ -747,6 +772,36 @@ mod tests {
             Some("medium")
         );
         assert_eq!(chain("{}", "{}").max_effort(), None);
+    }
+
+    #[test]
+    fn only_a_pause_and_a_spent_budget_pass_by_themselves() {
+        let by = || LevelOwner::Task(OUTER.into());
+        let part = LimitPart::Model(ModelUse::Chat);
+        let temporary = [
+            Refusal::Paused { by: by() },
+            Refusal::Spent {
+                by: by(),
+                budget: from_value(json!({"tokens": 10, "per": "day"})).unwrap(),
+                next: Date::constant(2026, 12, 25),
+            },
+        ];
+        let lasting = [
+            Refusal::Blocked(Blocked {
+                part,
+                item: String::new(),
+                by: by(),
+            }),
+            Refusal::Unnamed { part, by: by() },
+            Refusal::Unpriced {
+                by: by(),
+                model: String::new(),
+            },
+            Refusal::Gone,
+            Refusal::unreadable(""),
+        ];
+        assert!(temporary.iter().all(Refusal::is_temporary));
+        assert!(!lasting.iter().any(Refusal::is_temporary));
     }
 
     #[test]

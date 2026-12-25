@@ -1048,6 +1048,7 @@ mod tests {
                         token: None,
                         node_label: None,
                         hold: false,
+                        space: None,
                     },
                     text: STATE_VALUE.into(),
                     reply_to: None,
@@ -1058,6 +1059,7 @@ mod tests {
                     session: SESSION_B.into(),
                     name: None,
                     handle: None,
+                    space: None,
                 }],
             )
             .unwrap();

@@ -285,6 +285,7 @@ mod tests {
                 token: None,
                 node_label: None,
                 hold: false,
+                space: None,
             },
             text: TOPIC.to_owned(),
             reply_to: None,

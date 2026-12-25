@@ -21,7 +21,7 @@ use caudra_storage::agents::{
 };
 use caudra_storage::id::{AgentId, Node, PeerName, SpaceId, canonical_id, canonical_slug};
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredMode};
-use caudra_storage::spaces::{GENERAL, split_scoped};
+use caudra_storage::spaces::{GENERAL, SpaceError, scoped, split_scoped};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -31,12 +31,13 @@ use crate::client::Client;
 use crate::link::{MAIL_OFF, local_hub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
+use crate::workbench::page::encoded;
 use crate::{ServeError, ServeRecord};
 
 pub(crate) const AGENTS_PATH: &str = "/api/agents";
 pub(crate) const AGENT_PATH: &str = "/api/agents/{id}";
-const PAUSE_PATH: &str = "/api/agents/{id}/pause";
-const RESUME_PATH: &str = "/api/agents/{id}/resume";
+pub(crate) const PAUSE_PATH: &str = "/api/agents/{id}/pause";
+pub(crate) const RESUME_PATH: &str = "/api/agents/{id}/resume";
 const RETIRE_PATH: &str = "/api/agents/{id}/retire";
 const RECLAIM_PATH: &str = "/api/agents/{id}/reclaim";
 pub(crate) const MESSAGING_STATUS_PATH: &str = "/api/messaging/status";
@@ -59,16 +60,24 @@ const INVALID_ALIAS: &str = "invalid_alias";
 const INVALID_DEFINITION: &str = "invalid_definition";
 const STALE_GENERATION: &str = "stale_generation";
 const UNKNOWN_NODE: &str = "unknown_node";
+pub(crate) const SPACE_REFUSED: &str = "space_refused";
 pub const NO_AGENT_HUB: &str = "Persistent agents live on the hub, and no Caudra server runs on this machine. Start caudra serve here, or run the command on the hub's machine";
 
 /// A persistent agent as the hub holds it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentView {
     pub agent: Agent,
-    /// Its live alias, which a retired agent no longer holds.
+    /// The space it works in, which a server from before spaces leaves out.
+    #[serde(default = "general")]
+    pub space: SpaceId,
+    /// Its live alias within `space`, which a retired agent no longer holds.
     pub alias: Option<AliasBinding>,
     pub revision: Option<Revision>,
     pub conversation: Option<ConversationBinding>,
+}
+
+fn general() -> SpaceId {
+    GENERAL
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,7 +303,9 @@ async fn change_lifecycle(
     .await?;
     if change == LifecycleChange::Resume
         && let Some(alias) = &view.alias
-        && let Some(drain) = mail.router.wake(&alias.alias, &view.agent.id)
+        && let Some(drain) = mail
+            .router
+            .wake(&scoped(view.space, &alias.alias), &view.agent.id)
     {
         tokio::spawn(drain);
     }
@@ -331,14 +342,14 @@ async fn registry<T: Send + 'static>(
     .map_err(refusal)
 }
 
-/// The agent `name` names: its id, or the alias it answers to or last did.
-/// The owner reaches a reclaimed alias's agent by the alias alone, which
-/// senders may not.
+/// The agent `name` names: its id, or the alias it answers to or last did,
+/// after `Space/` for an agent outside General. The owner reaches a reclaimed
+/// alias's agent by the alias alone, which senders may not.
 pub(crate) fn named(registry: &AgentRegistry, name: &str) -> Result<AgentId, AgentError> {
     if let Ok(id) = name.parse::<AgentId>() {
         return Ok(id);
     }
-    let name = &canonical_slug::<PeerName>(name);
+    let name = &registry.spaces().owner_alias(name, true)?;
     match registry.resolve(name, None)? {
         Resolution::Agent { agent, .. } => Ok(agent.id),
         Resolution::Retired { agent } => Ok(agent),
@@ -363,6 +374,7 @@ fn view(registry: &AgentRegistry, id: &AgentId) -> Result<AgentView, AgentError>
         .filter(|agent| agent.persistent)
         .ok_or(AgentError::UnknownAgent(*id))?;
     Ok(AgentView {
+        space: registry.home(id)?,
         alias: registry.alias_of(id)?.map(|mut binding| {
             binding.alias = split_scoped(&binding.alias).1.to_owned();
             binding
@@ -392,8 +404,12 @@ fn parsed<T: DeserializeOwned>(name: &str) -> Result<T, MailError> {
 
 pub(crate) fn refusal(error: AgentError) -> MailError {
     let (status, reason) = match error {
-        AgentError::Space(_) => (StatusCode::BAD_REQUEST, INVALID_DEFINITION),
-        AgentError::Session(error) => return MailError::internal(error),
+        AgentError::Session(error) | AgentError::Space(SpaceError::Storage(error)) => {
+            return MailError::internal(error);
+        }
+        AgentError::Space(error) => {
+            return MailError::bad(SPACE_REFUSED).with_detail(error.to_string());
+        }
         AgentError::UnknownAgent(_) => (StatusCode::NOT_FOUND, AGENT_NOT_FOUND),
         AgentError::UnknownAlias(_) => (StatusCode::NOT_FOUND, ALIAS_NOT_FOUND),
         AgentError::InvalidAlias(_) => (StatusCode::BAD_REQUEST, INVALID_ALIAS),
@@ -423,7 +439,7 @@ pub enum AgentsError {
     NotTheHub,
     #[error("{MAIL_OFF}")]
     MailOff,
-    #[error("{}", describe(.0))]
+    #[error("{0}")]
     Refused(String),
     #[error(transparent)]
     Serve(ServeError),
@@ -434,6 +450,7 @@ impl From<ServeError> for AgentsError {
         #[derive(Deserialize)]
         struct Said {
             reason: String,
+            detail: Option<String>,
         }
         match error {
             ServeError::Refused { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE => {
@@ -441,7 +458,7 @@ impl From<ServeError> for AgentsError {
             }
             ServeError::Refused { pid, status, said } => {
                 match serde_json::from_str::<Said>(&said) {
-                    Ok(said) => Self::Refused(said.reason),
+                    Ok(Said { reason, detail }) => Self::Refused(describe(&reason, detail)),
                     Err(_) => Self::Serve(ServeError::Refused { pid, status, said }),
                 }
             }
@@ -450,7 +467,7 @@ impl From<ServeError> for AgentsError {
     }
 }
 
-fn describe(reason: &str) -> String {
+fn describe(reason: &str, detail: Option<String>) -> String {
     let text = match reason {
         AGENT_NOT_FOUND => "The hub has no persistent agent by that name or id",
         ALIAS_NOT_FOUND => "No agent ever answered to that messaging name",
@@ -477,7 +494,7 @@ fn describe(reason: &str) -> String {
             "The agent's definition changed since it was read; show it again and retry the edit"
         }
         STALE_GENERATION => "The agent's conversation was bound again meanwhile; retry",
-        other => return format!("The hub refused: {other}"),
+        other => return detail.unwrap_or_else(|| format!("The hub refused: {other}")),
     };
     text.to_owned()
 }
@@ -498,7 +515,7 @@ fn call<T: DeserializeOwned, B: Serialize>(
 }
 
 fn at(template: &str, agent: &str) -> String {
-    template.replace(ID_PLACEHOLDER, agent)
+    template.replace(ID_PLACEHOLDER, &encoded(agent))
 }
 
 /// The hub's persistent agents that are not retired, oldest first.

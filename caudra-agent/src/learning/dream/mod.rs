@@ -12,7 +12,7 @@ pub mod prompt;
 pub mod report;
 pub mod worklist;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,13 +21,14 @@ use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::id::SpaceId;
 use caudra_storage::learning::{LearningEdit, LearningStore, Proposal, StoredEdit};
-use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_collections::{Collection, CollectionStoreError};
 use caudra_storage::memory_groups::{
     BodyChange, ChangeGroup, Expected, Holds, Ledger, Moved, NoteChange, Verified,
 };
 use caudra_storage::memory_index::IndexWriter;
-use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
+use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal, Provenance, body_hash};
 use caudra_storage::sessions::SessionError;
+use caudra_storage::spaces::ItemKind;
 use thiserror::Error;
 use tracing::warn;
 
@@ -271,10 +272,25 @@ pub struct Dreamer<'a> {
     pub space: SpaceId,
 }
 
+/// The shared collections that belong to `dreamer`'s space now.
+fn own_collections(dreamer: &Dreamer<'_>) -> Result<HashSet<Collection>, CollectionStoreError> {
+    let journal = MemoryJournal::open(dreamer.state)?;
+    let tree = journal.spaces().tree()?;
+    let own =
+        |collection: &Collection| tree.home(ItemKind::Memory, collection.as_str()) == dreamer.space;
+    let rows = journal.collections().list_shared()?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| Collection::from_scope(&row.scope))
+        .filter(own)
+        .collect())
+}
+
 /// Applies each planned operation as `dreamer`'s in the stores its places
-/// name. An operation whose notes moved since the dream read them, or that
-/// the run no longer holds, is left out and counted as conflicted; one that
-/// fails is left out, counted as failed, and the rest still apply. A
+/// name, once `stores` is left with the collections its space still has. An
+/// operation whose notes or collection moved since the dream read them, or
+/// that the run no longer holds, is left out and counted as conflicted; one
+/// that fails is left out, counted as failed, and the rest still apply. A
 /// collection the rows refuse to create is skipped, with every move into
 /// it, which leaves those notes where they are. Returns what was skipped.
 pub fn apply(
@@ -289,6 +305,14 @@ pub fn apply(
     let mut skipped = Vec::new();
     let mut refused: HashMap<&Collection, &'static str> = HashMap::new();
     let run = dreamer.run_id;
+    let own = own_collections(dreamer).unwrap_or_else(|error| {
+        warn!(run, %error, "memory collections unreadable, so the dream changes none");
+        HashSet::new()
+    });
+    stores.retain(|place, _| match place {
+        Place::Project => true,
+        Place::Collection(collection) => own.contains(collection),
+    });
     for (index, op) in plan.ops.iter().enumerate() {
         if let Some((to @ Place::Collection(collection), arrival)) = &op.arrival
             && let Some(reason) = refused.get(collection)

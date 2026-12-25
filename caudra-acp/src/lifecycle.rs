@@ -32,8 +32,8 @@ use caudra_agent::session_fork::{
 use caudra_agent::tools::LocalTools;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{History, StoredSession, open_stored_session, spaces};
+use caudra_config::ModelPolicy;
 use caudra_config::spaces::SpaceContext;
-use caudra_config::{ModelPolicy, ResumeInterrupted};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
@@ -1357,15 +1357,12 @@ impl Starter<'_> {
             transcript,
         } = restore;
         // What a resume leaves for the next client stays open for that client to resume.
-        if matches!(
+        runtime.config.leaves_interrupted = matches!(
             restoring,
             Restoring::Resume {
                 leaves_notice: true
             }
-        ) && runtime.config.resume_interrupted == ResumeInterrupted::Auto
-        {
-            runtime.config.resume_interrupted = ResumeInterrupted::Ask;
-        }
+        );
         let mut tab_plan = None;
         let attached = matches!(restoring, Restoring::Attach(_));
         let mut span = None;

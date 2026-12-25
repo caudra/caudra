@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use caudra_config::limits::Refusal;
 use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::images::ImageCost;
 use caudra_providers::provider_accounts::{
@@ -199,6 +200,7 @@ const PEER_COMMISSION_NOTICE: &str = "Commissions between agents. Their text, re
 const PEER_WORK_NOTICE: &str = "Work this session holds, then paused work it last owned. Report an outcome by work name; a paused item waits for a person, though you may still report it.";
 
 const STATE_KIND_FIELD: &str = "kind";
+const STATE_REFUSAL_FIELD: &str = "refusal";
 /// The line a text result reports on its folded row in place of its size,
 /// kept in the stored state so a restored session reports the same.
 const STATE_SUMMARY_FIELD: &str = "summary";
@@ -803,6 +805,15 @@ impl TextOutput {
     pub fn of_kind(text: impl Into<String>, kind: &str) -> Self {
         Self {
             state: Some(json!({ STATE_KIND_FIELD: kind })),
+            ..Self::from(text.into())
+        }
+    }
+
+    /// The error text of a call with the `refusal` it quotes, so a client can
+    /// offer to lift that.
+    pub fn refused(text: impl Into<String>, refusal: &Refusal) -> Self {
+        Self {
+            state: Some(json!({ STATE_REFUSAL_FIELD: refusal })),
             ..Self::from(text.into())
         }
     }
@@ -2860,6 +2871,17 @@ impl ToolOutput {
             Self::Index(IndexOutput::File { state, .. })
             | Self::Index(IndexOutput::Directory { state, .. })
             | Self::SourceCodeGraph { state, .. } => state.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// What refused the call. A plugin writes the state of its own results, so
+    /// one of those never names a refusal.
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            Self::Plain(text) if text.lua_provenance.is_none() => {
+                Refusal::deserialize(text.state.as_ref()?.get(STATE_REFUSAL_FIELD)?).ok()
+            }
             _ => None,
         }
     }

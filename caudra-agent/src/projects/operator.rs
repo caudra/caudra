@@ -255,6 +255,22 @@ pub(crate) fn bring_along(
     Ok(database.spaces().move_sessions(&along, space, actor)?)
 }
 
+/// Those of `sessions` that work in a folder of `project`, in whichever space.
+pub(crate) fn working_on(
+    database: &SessionDatabase,
+    sessions: &SessionsByFolder,
+    project: ProjectId,
+) -> Result<Vec<SessionId>, ProjectRegistryError> {
+    let mut folders = database.project_registry().bindings()?;
+    folders.retain(|folder| folder.decision.project == Some(project));
+    Ok(sessions
+        .iter()
+        .filter(|((worked_in, _), _)| folders.iter().any(|folder| folder.local_id == *worked_in))
+        .flat_map(|(_, sessions)| sessions)
+        .copied()
+        .collect())
+}
+
 fn sessions_by_folder(
     database: &SessionDatabase,
 ) -> Result<SessionsByFolder, ProjectRegistryError> {

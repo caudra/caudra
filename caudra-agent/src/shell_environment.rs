@@ -211,7 +211,14 @@ mod tests {
 
         /// What a command receives under the fixture's name, the last value winning.
         fn received(&self) -> Option<String> {
-            let shell_env = SpaceShellEnv::of(&self.config, &SpaceContext::detached());
+            self.received_in(GENERAL)
+        }
+
+        fn received_in(&self, space: SpaceId) -> Option<String> {
+            let shell_env = SpaceShellEnv {
+                space,
+                ..SpaceShellEnv::of(&self.config, &SpaceContext::detached())
+            };
             LocalShell::of(&shell_env, Some(&self.secrets), &self.hub)
                 .command_environment()
                 .into_iter()
@@ -268,6 +275,15 @@ mod tests {
         let fixture = Fixture::new(name).with(lower).with(higher);
 
         assert_eq!(fixture.received().as_deref(), Some(expected));
+    }
+
+    /// A session that moved to another space leaves what it remembered in General there.
+    #[test]
+    fn what_general_remembers_reaches_no_command_elsewhere() {
+        let fixture = Fixture::new("CAUDRA_TEST_ELSEWHERE").with(Layer::JustRemembered);
+
+        assert_eq!(fixture.received().as_deref(), Some(REMEMBERED));
+        assert_eq!(fixture.received_in(SpaceId::generate()), None);
     }
 
     #[test_case(true, false; "of_its_own")]

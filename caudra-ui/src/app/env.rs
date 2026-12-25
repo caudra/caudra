@@ -4,12 +4,11 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use caudra_agent::secrets::scope::{delete, forget_to_session, remember, replace};
+use caudra_agent::secrets::scope::{delete, forget_to_session, remember, replace, space_of};
 use caudra_agent::secrets::{SecretError, SecretScope, SecretVaults, SessionSecrets};
-use caudra_agent::spaces;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
 use caudra_storage::id::SpaceId;
-use caudra_storage::spaces::{GENERAL, scoped};
+use caudra_storage::spaces::scoped;
 use flume::{Receiver, TryRecvError};
 
 use super::App;
@@ -20,6 +19,7 @@ use crate::repaint::Dirty;
 const NO_CONFIG_DIRECTORY: &str =
     "Caudra cannot resolve its configuration directory, so there is no global caudra.toml to edit.";
 const WORKER_STOPPED: &str = "The background read stopped before it answered; reopen /env.";
+const MOVED: &str = "This session works in another space now. Nothing was changed, and the list shows the secrets of that space.";
 
 /// What `/env` edits for this session, and the work it has in flight.
 pub(crate) struct ShellEnvLink {
@@ -57,6 +57,8 @@ enum Effect {
     EditSecret {
         path: Option<PathBuf>,
         edit: SecretEdit,
+        /// The space whose secrets the user saw.
+        listed: Option<SpaceId>,
     },
 }
 
@@ -107,6 +109,7 @@ impl App {
             EnvRequest::Secret(edit) => Effect::EditSecret {
                 path: link.config_path.clone(),
                 edit,
+                listed: self.env_modal.listed_space(),
             },
         };
         let vault = self.session_secrets();
@@ -114,8 +117,8 @@ impl App {
         let (session, held) = (session.id, session.space());
         let (sender, receiver) = flume::bounded(1);
         smol::unblock(move || {
-            let completion = match spaces::of_session(vault.state_dir(), session, held) {
-                Ok(space) => run(effect, &vault, space.unwrap_or(GENERAL)),
+            let completion = match space_of(vault.state_dir(), session, held) {
+                Ok(space) => run(effect, &vault, space),
                 Err(error) => unavailable(error.to_string()),
             };
             let _ = sender.send(completion);
@@ -165,9 +168,12 @@ fn unavailable(reason: impl Into<String>) -> Completion {
 
 fn run(effect: Effect, vault: &SessionSecrets, space: SpaceId) -> Completion {
     match effect {
-        Effect::LoadLocal { path } => local(load_local(path, vault, space)),
+        Effect::LoadLocal { path } => local(load_local(path, vault, space, None)),
         Effect::EditLocal { file, edit } => local(edit_local(&file, edit, vault, space)),
-        Effect::EditSecret { path, edit } => edit_secret(path, vault, space, edit),
+        Effect::EditSecret { path, listed, .. } if listed != Some(space) => {
+            local(load_local(path, vault, space, Some(MOVED.to_owned())))
+        }
+        Effect::EditSecret { path, edit, .. } => edit_secret(path, vault, space, edit),
     }
 }
 
@@ -178,12 +184,17 @@ fn local(reply: EnvReply) -> Completion {
     }
 }
 
-fn load_local(path: Option<PathBuf>, vault: &SessionSecrets, space: SpaceId) -> EnvReply {
+fn load_local(
+    path: Option<PathBuf>,
+    vault: &SessionSecrets,
+    space: SpaceId,
+    error: Option<String>,
+) -> EnvReply {
     EnvReply::Local {
         environment: path
             .ok_or_else(|| NO_CONFIG_DIRECTORY.to_owned())
             .and_then(|path| capture(&path, vault, space)),
-        error: None,
+        error,
     }
 }
 
@@ -277,6 +288,7 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
+    use caudra_storage::spaces::GENERAL;
     use tempfile::TempDir;
     use test_case::test_case;
 

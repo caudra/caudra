@@ -4,7 +4,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use caudra_config::limits::ModelUse;
+use caudra_config::limits::{ModelUse, Refusal};
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{Price, SpaceContext, SpaceView};
 use caudra_storage::spaces::SpaceSpend;
@@ -86,9 +86,22 @@ async fn admit(
     Ok((space, held_to(&view, model, opts)))
 }
 
+/// Why requests to `model` wait in `space` now, which is paused or has spent a
+/// budget. Any other refusal lasts, so the request that meets it fails instead.
+/// Blocks on storage.
+pub fn held_back(space: &SpaceContext, model: &Model) -> Option<Refusal> {
+    let spec = model.spec();
+    let refusal = |price| space.check_request(ModelUse::Chat, &spec, price).err();
+    let refused = match refusal(Price::Known)? {
+        Refusal::Spent { .. } => refusal(price(model))?,
+        refused => refused,
+    };
+    refused.is_temporary().then_some(refused)
+}
+
 /// Whether anyone knows what `model` costs. Only one that runs on the user's
 /// own hardware, or that a provider lists or the user declares as free, is.
-pub(crate) fn price(model: &Model) -> Price {
+pub fn price(model: &Model) -> Price {
     if model.billed_cost(&TokenUsage::default(), false).is_some() {
         return Price::Known;
     }
@@ -119,7 +132,7 @@ fn spend(model: &Model, usage: &TokenUsage, fast: bool) -> SpaceSpend {
 
 /// A request a space let out, until it is charged.
 pub(crate) struct Bill<'a> {
-    space: SpaceContext,
+    pub(crate) space: SpaceContext,
     model: &'a Model,
     fast: bool,
     messages: &'a [Message],
@@ -229,7 +242,7 @@ impl CacheWarm for ChargedWarm {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use caudra_config::limits::Refusal;
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart};
     use caudra_storage::StateDir;
     use caudra_storage::chains::day_of;
     use caudra_storage::sessions::SessionDatabase;
@@ -248,6 +261,7 @@ mod tests {
 
     const SLUG: &str = "anthropic";
     const SPEC: &str = "anthropic/claude-sonnet-4-5";
+    const LOCAL_SPEC: &str = "ollama/qwen3";
     const ACTOR: &str = "test";
     const PROMPT: &str = "eight by";
     const USAGE: TokenUsage = TokenUsage {
@@ -264,6 +278,8 @@ mod tests {
         Uses(TokenUsage),
         /// Begins to answer and hangs.
         Hangs,
+        /// Finds its only account blocked.
+        Refuses,
     }
 
     struct Fake {
@@ -293,6 +309,7 @@ mod tests {
                         event_tx.send(ProviderEvent::ResponseHead)?;
                         future::pending().await
                     }
+                    Reply::Refuses => Err(blocked_account().into()),
                 }
             })
         }
@@ -332,10 +349,14 @@ mod tests {
             }
         }
 
+        fn space(&self) -> SpaceContext {
+            SpaceContext::enter(&self.state, None, GENERAL).unwrap()
+        }
+
         fn opts(&self) -> RequestOptions {
             RequestOptions {
                 thinking: ThinkingConfig::Effort("high".into()),
-                space: Some(SpaceContext::enter(&self.state, None, GENERAL).unwrap()),
+                space: Some(self.space()),
                 ..RequestOptions::default()
             }
         }
@@ -361,6 +382,14 @@ mod tests {
                 .spend(&[GENERAL].into(), day_of(0))
                 .unwrap()
         }
+    }
+
+    fn blocked_account() -> Refusal {
+        Refusal::Blocked(Blocked {
+            part: LimitPart::ProviderAccount,
+            item: "anthropic:work".into(),
+            by: LevelOwner::Task("scout".into()),
+        })
     }
 
     fn prompt_estimate() -> u64 {
@@ -392,6 +421,18 @@ mod tests {
             Err(AgentError::Refused(refusal)) if matches!(*refusal, Refusal::Spent { .. })
         ));
         assert_eq!(fixture.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_space_finds_the_blocked_account_a_provider_answered_with() {
+        let fixture = Fixture::new("{}", Reply::Refuses);
+        let opts = fixture.opts();
+        let space = opts.space.clone().unwrap();
+        let refused = smol::block_on(fixture.send(opts)).unwrap_err();
+        assert_eq!(
+            space.refusal_in(&refused.user_message()),
+            Some(blocked_account())
+        );
     }
 
     #[test]
@@ -429,8 +470,34 @@ mod tests {
         assert_eq!(sent.resolve(&model), low.resolve(&model));
     }
 
+    #[test_case(SPEC, true; "listed_price")]
+    #[test_case(LOCAL_SPEC, false; "own_hardware")]
+    fn a_free_model_is_not_held_by_a_budget_in_dollars(spec: &str, held: bool) {
+        let budget = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
+        let fixture = Fixture::new(budget, Reply::Uses(USAGE));
+        let space = fixture.space();
+        let model = Model::from_spec(spec).unwrap();
+        assert_eq!(held_back(&space, &model), None);
+        space.charge(SpaceSpend::new(1.0, 1)).unwrap();
+        assert_eq!(held_back(&space, &model).is_some(), held);
+    }
+
+    #[test]
+    fn a_blocked_model_is_not_held() {
+        let limits = r#"{"models":{"chat":{"except":["anthropic/*"]}}}"#;
+        let fixture = Fixture::new(limits, Reply::Uses(USAGE));
+        let space = fixture.space();
+        let model = Model::from_spec(SPEC).unwrap();
+        assert!(
+            space
+                .check_request(ModelUse::Chat, SPEC, Price::Known)
+                .is_err()
+        );
+        assert_eq!(held_back(&space, &model), None);
+    }
+
     #[test_case(SPEC, Price::Known; "listed_price")]
-    #[test_case("ollama/qwen3", Price::Free; "own_hardware")]
+    #[test_case(LOCAL_SPEC, Price::Free; "own_hardware")]
     #[test_case("anthropic/claude-nobody-knows", Price::Unknown; "a_model_nobody_lists")]
     fn a_price_is_known_or_free_or_neither(spec: &str, expected: Price) {
         assert_eq!(price(&Model::from_spec(spec).unwrap()), expected);

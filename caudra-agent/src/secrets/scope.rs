@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use caudra_config::interpolation::FILE_OPEN;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvConfig, ShellEnvEdit};
 use caudra_config::spaces::SpaceContext;
-use caudra_storage::id::SpaceId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::secrets::{
     delete_remembered_secret, delete_space_secrets, is_remembered_secret, list_remembered_secrets,
     load_remembered_secret, remembered_path, save_remembered_secret, spaces_with_secrets,
@@ -27,6 +27,7 @@ use tracing::warn;
 
 use super::{SecretError, SecretScope, SecretValue, SessionSecrets, check_name};
 use crate::lent_env::HubLayer;
+use crate::spaces;
 
 const SPACE_ACTOR: &str = "secrets";
 const REFERENCE_CLOSE: char = '}';
@@ -118,6 +119,22 @@ impl SpaceShellEnv {
             Ok(None) => {}
             Err(error) => warn!(name, %error, "a remembered secret did not load"),
         }
+    }
+}
+
+/// The space `session` remembers secrets for: the one it is stored under, else the one whoever
+/// holds it opened it in, which is `held`. Without a second space that is General, known or not.
+pub fn space_of(
+    state: &StateDir,
+    session: SessionId,
+    held: Option<SpaceId>,
+) -> Result<SpaceId, SecretError> {
+    let database = spaces::open(state).map_err(SpaceError::from)?;
+    let spaces = database.spaces();
+    match spaces.session_space(session)?.or(held) {
+        Some(space) => Ok(space),
+        None if spaces.tree()?.is_divided() => Err(SecretError::Undecided),
+        None => Ok(GENERAL),
     }
 }
 
@@ -416,19 +433,45 @@ pub fn hand_over_remembered(
     Ok(dropped)
 }
 
+/// Whether the space `into` has a secret of its own under the name of the remembered secret
+/// `key`, which therefore cannot move there.
+pub(crate) fn stays_behind(
+    state_dir: &StateDir,
+    config: &Path,
+    key: &str,
+    into: SpaceId,
+) -> Result<bool, SecretError> {
+    let (_, name) = split_scoped(key);
+    match movable(state_dir, key, into) {
+        Err(SecretError::Taken(_)) => Ok(true),
+        Ok(_) if into == GENERAL => {
+            let file = GlobalShellEnvFile::load(config)?;
+            let entry = file.set().get(name);
+            Ok(entry.is_some() && entry != Some(&remembered_reference(state_dir, name)?))
+        }
+        moved => moved.map(|_| false),
+    }
+}
+
+/// The value of the remembered secret `key`, unless `into` remembers another one under its name.
+fn movable(state_dir: &StateDir, key: &str, into: SpaceId) -> Result<SecretValue, SecretError> {
+    let (_, name) = split_scoped(key);
+    let value = remembered_value(state_dir, key)?;
+    let own = load_remembered_secret(state_dir, &scoped(into, name))?;
+    match own.is_some_and(|own| own != value.expose()) {
+        true => Err(SecretError::Taken(name.to_owned())),
+        false => Ok(value),
+    }
+}
+
 fn copy_remembered(
     state_dir: &StateDir,
     config: &Path,
     key: &str,
     into: SpaceId,
 ) -> Result<(), SecretError> {
-    let (_, name) = split_scoped(key);
-    let value = remembered_value(state_dir, key)?;
-    let target = scoped(into, name);
-    let own = load_remembered_secret(state_dir, &target)?;
-    if own.is_some_and(|own| own != value.expose()) {
-        return Err(SecretError::Taken(name.to_owned()));
-    }
+    let value = movable(state_dir, key, into)?;
+    let target = scoped(into, split_scoped(key).1);
     save_remembered(state_dir, config, &target, &value, ForeignEntry::Refuse)
 }
 
@@ -438,7 +481,6 @@ mod tests {
     use std::path::PathBuf;
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
-    use caudra_storage::id::SessionId;
     use caudra_storage::spaces::Access;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -567,6 +609,22 @@ mod tests {
                 .find(|(name, _)| name == NAME)
                 .map(|(_, value)| value.into_string().unwrap())
         }
+    }
+
+    /// The state of an ephemeral run holds its sessions, and the spaces are beside it.
+    #[test]
+    fn a_session_nobody_knows_remembers_nothing_once_there_are_two_spaces() {
+        let temp = TempDir::new().unwrap();
+        let persistent = StateDir::from_path(temp.path().join("state"));
+        let state = StateDir::split(temp.path().join("volatile"), temp.path().join("state"));
+        let session = SessionId::generate();
+        assert_eq!(space_of(&state, session, None).unwrap(), GENERAL);
+
+        let client = space(&persistent, BORROWER);
+
+        let unknown = space_of(&state, session, None);
+        assert!(matches!(unknown, Err(SecretError::Undecided)));
+        assert_eq!(space_of(&state, session, Some(client)).unwrap(), client);
     }
 
     #[test]

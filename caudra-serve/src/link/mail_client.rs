@@ -16,12 +16,13 @@ use caudra_agent::peers::mail::{
 use caudra_agent::peers::setup::HubReach;
 use caudra_agent::peers::{NO_HUB, NO_HUB_STATUS, PeerHost};
 use caudra_config::{LinkConfig, LinkService};
-use caudra_link::control::{Counter, Hello, ProcessKind};
+use caudra_link::control::{Counter, Hello, MAIL_ACTOR_FEATURE, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, OpenHeader, Session,
 };
 use caudra_storage::id::{MailTokenId, SubscriptionId};
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::{StateDir, try_serve_lock};
 use http::{Method, StatusCode};
 use serde_json::Value;
@@ -67,6 +68,7 @@ const MAIL_DEFAULTS: LimitDefaults = LimitDefaults {
 };
 pub const NOT_THE_HUB: &str = "Ingress tokens live on the hub that takes the webhooks, and no Caudra server runs on this machine. Start caudra serve here, or run the command on the hub's machine";
 pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail because its mail router did not start. Its output says why. Fix that, then restart it with caudra serve --replace";
+pub const HUB_BEFORE_SPACES: &str = "The hub that holds this machine's mail runs an older Caudra that knows no spaces, so only sessions in General can use it. Update Caudra on the hub's machine and restart its server";
 pub const NO_SUCH_TOKEN: &str =
     "The hub has no ingress token with that id. caudra message tokens list shows its tokens";
 pub const NOT_A_SUBSCRIBE_TOKEN: &str = "Only a subscribe token holds subscriptions. Create one with caudra message tokens create --subscribe";
@@ -101,6 +103,8 @@ pub enum MailHubError {
     NotTheHub,
     #[error("{MAIL_OFF}")]
     MailOff,
+    #[error("{HUB_BEFORE_SPACES}")]
+    HubBeforeSpaces,
     #[error("{NO_SUCH_TOKEN}")]
     NoSuchToken,
     /// The hub refused a subscription change, for the reason it says.
@@ -260,7 +264,10 @@ pub fn mail_command(
         && link.auto_local
         && let Some(record) = local_hub(state_dir)?
     {
-        return Ok(Client::new()?.mail_command(&record, &command, MAIL_COMMAND_TIMEOUT)?);
+        let client = Client::new()?;
+        return local_command(command, |command| {
+            client.mail_command(&record, command, MAIL_COMMAND_TIMEOUT)
+        });
     }
     let store = Arc::new(LinkStore::open(state_dir.persistent_path()).map_err(NodeError::from)?);
     let hubs = chosen(&store, &link.hubs, false, state_dir)?;
@@ -276,13 +283,40 @@ pub fn mail_command(
         .block_on(paired_command(store, &id, label, command))
 }
 
+/// What the server of this machine answers to `command` over `send`. One of a
+/// build before spaces cannot read whose command it is, and runs nothing then.
+fn local_command(
+    command: MailCommand,
+    send: impl Fn(&MailCommand) -> Result<CommandAnswer, ServeError>,
+) -> Result<CommandAnswer, MailHubError> {
+    match send(&command) {
+        Err(ServeError::Refused { status, .. }) if status == StatusCode::UNPROCESSABLE_ENTITY => {
+            Ok(send(&without_spaces(command)?)?)
+        }
+        answered => Ok(answered?),
+    }
+}
+
+/// `command` as a hub of a build before spaces reads it. Everything such a hub
+/// has is in General.
+fn without_spaces(command: MailCommand) -> Result<MailCommand, MailHubError> {
+    match command {
+        MailCommand::As {
+            actor: MailActor::Session { space, .. },
+            ..
+        } if space != GENERAL => Err(MailHubError::HubBeforeSpaces),
+        MailCommand::As { request, .. } => Ok(*request),
+        command => Ok(command),
+    }
+}
+
 /// The hub that holds this machine's mail, as [`mail_command`] chooses it,
-/// and its status, or why none answered, for the setup check.
-pub fn hub_reach(state_dir: &StateDir, link: &LinkConfig) -> HubReach {
+/// and the status it tells `actor`, or why none answered, for the setup check.
+pub fn hub_reach(state_dir: &StateDir, link: &LinkConfig, actor: MailActor) -> HubReach {
     let local =
         link.mail_hub.is_none() && link.auto_local && matches!(local_hub(state_dir), Ok(Some(_)));
     let status = MailCommand::As {
-        actor: MailActor::Owner,
+        actor,
         request: Box::new(MailCommand::Status),
     };
     match mail_command(state_dir, link, status) {
@@ -313,19 +347,40 @@ async fn paired_command(
             return Err(MailHubError::Unreachable { hub: label, source });
         }
     };
+    let instance = random_id().map_err(|source| MailHubError::Unreachable {
+        hub: label.clone(),
+        source,
+    })?;
+    let options = mail_only_options(&store, instance, FIRST_EPOCH);
+    command_over(session, options, label, command).await
+}
+
+/// Runs `command` on the hub `label` over the link `session` opens under
+/// `options`, and closes it.
+pub(super) async fn command_over(
+    session: Session,
+    options: LinkOptions,
+    label: String,
+    command: MailCommand,
+) -> Result<CommandAnswer, MailHubError> {
     let unreachable = |source| MailHubError::Unreachable {
         hub: label.clone(),
         source,
     };
-    let instance = random_id().map_err(unreachable)?;
-    let options = mail_only_options(&store, instance.clone(), FIRST_EPOCH);
+    let controller = options.hello.instance.to_string();
     let (link, driver) = Link::start(session, options).map_err(unreachable)?;
     let driven = tokio::spawn(driver);
     let answered = time::timeout(MAIL_COMMAND_TIMEOUT, async {
+        let hub = link.ready().await.map_err(unreachable)?.peer;
+        let command = if hub.features.contains(MAIL_ACTOR_FEATURE) {
+            command
+        } else {
+            without_spaces(command)?
+        };
         let header = OpenHeader::new(
             ChannelKind::Mail,
             random_id().map_err(unreachable)?.to_string(),
-            instance.to_string(),
+            controller,
         );
         let mut channel = link.open(header).await.map_err(unreachable)?;
         ask(&mut channel, command)
@@ -343,7 +398,7 @@ async fn paired_command(
 
 /// What a link that carries only mail says and takes: its hello lists the
 /// mail service alone, and it takes no channel the hub opens.
-fn mail_only_options(store: &LinkStore, instance: Locator, epoch: u64) -> LinkOptions {
+pub(super) fn mail_only_options(store: &LinkStore, instance: Locator, epoch: u64) -> LinkOptions {
     LinkOptions {
         addresses: Vec::new(),
         hello: Hello {
@@ -622,17 +677,23 @@ async fn ask(channel: &mut Channel, command: MailCommand) -> Result<CommandAnswe
 
 #[cfg(test)]
 mod tests {
+    use std::process;
+
     use caudra_agent::peers::NO_HUB;
-    use caudra_agent::peers::mail::{LogChannel, MailCommand};
+    use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailActor, MailCommand};
     use caudra_config::LinkConfig;
     use caudra_link::{HubPin, HubTrust, NodeIdentity, TrustState};
     use caudra_storage::StateDir;
+    use caudra_storage::id::{SessionId, SpaceId};
+    use caudra_storage::spaces::GENERAL;
+    use http::StatusCode;
     use tempfile::TempDir;
     use test_case::test_case;
 
     #[cfg(unix)]
     use super::held_by;
-    use super::{MailHubError, mail_command};
+    use super::{HUB_BEFORE_SPACES, MailHubError, local_command, mail_command};
+    use crate::ServeError;
     #[cfg(unix)]
     use crate::link::dial::Hub;
     use crate::link::mail::{MAIL_HUB_AMBIGUOUS, MAIL_HUB_UNKNOWN};
@@ -713,6 +774,45 @@ mod tests {
             expected
                 .map(|hub| hub.map(str::to_owned))
                 .map_err(str::to_owned)
+        );
+    }
+
+    fn session_in(space: SpaceId) -> MailActor {
+        MailActor::Session {
+            session: SessionId::generate(),
+            space,
+        }
+    }
+
+    /// What the server of a build before spaces answers.
+    fn answered_before_spaces(command: &MailCommand) -> Result<CommandAnswer, ServeError> {
+        match command {
+            MailCommand::As { .. } => Err(ServeError::Refused {
+                pid: process::id(),
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                said: String::new(),
+            }),
+            _ => Ok(CommandAnswer::Deleted),
+        }
+    }
+
+    #[test_case(MailActor::Owner, None; "the_owner")]
+    #[test_case(session_in(GENERAL), None; "a_session_in_general")]
+    #[test_case(session_in(SpaceId::generate()), Some(HUB_BEFORE_SPACES); "a_session_of_another_space")]
+    fn a_server_before_spaces_serves_only_what_is_in_general(
+        actor: MailActor,
+        refused: Option<&str>,
+    ) {
+        let command = MailCommand::As {
+            actor,
+            request: Box::new(MailCommand::Status),
+        };
+
+        let answer = local_command(command, answered_before_spaces);
+
+        assert_eq!(
+            answer.map_err(|error| error.to_string()),
+            refused.map_or(Ok(CommandAnswer::Deleted), |why| Err(why.to_owned()))
         );
     }
 

@@ -314,7 +314,7 @@ impl ImageGenerateCall {
         })
         .await
         .map_err(|error| match error {
-            AgentError::Refused(refusal) => ToolError::from(*refusal),
+            AgentError::Refused(refusal) => ToolError::from(ctx.space.refuse(*refusal)),
             error => ToolError::from(error.to_string()),
         })?;
         let entry = image_entry(&spec.backend, &[&spec.model]);
@@ -592,7 +592,8 @@ mod tests {
     use caudra_config::images::ImageWire;
     use caudra_storage::chains::day_of;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use test_case::test_case;
 
     use super::*;
@@ -928,6 +929,29 @@ mod tests {
             .unwrap();
         let spec = ImageSpec::new("bfl", "nobody-lists-this");
         assert_eq!(smol::block_on(admit(&space, &spec, None)).is_ok(), sent);
+    }
+
+    #[test]
+    fn a_space_finds_what_refused_an_image_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let new = NewSpace {
+            name: PROMPT.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let deleted = spaces.create(new, PROMPT).unwrap().id;
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = SpaceContext::enter(&state, None, deleted).unwrap();
+        spaces.delete(deleted, GENERAL, PROMPT).unwrap();
+
+        let call = parse_call(&serde_json::json!({"prompt": PROMPT, "out": SESSION_OUT})).unwrap();
+        let refused = smol::block_on(call.run(&ctx)).unwrap_err();
+
+        assert!(ctx.space.refusal_in(&refused.message).is_some());
     }
 
     #[test]

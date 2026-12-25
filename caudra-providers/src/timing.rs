@@ -160,6 +160,9 @@ impl Timed {
             }
         };
         let (result, ()) = future::zip(send, forward).await;
+        if let (Err(AgentError::Refused(refusal)), Some(bill)) = (&result, &probe.bill) {
+            bill.space.refuse(refusal.as_ref().clone());
+        }
         probe.finish(&result).await;
         result
     }

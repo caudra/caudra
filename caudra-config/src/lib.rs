@@ -3644,7 +3644,7 @@ pub struct AgentConfig {
         default = ResumeInterrupted::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "What reopening a session does with work cut off when Caudra stopped (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed",
+        desc = "What reopening a session does with work cut off when Caudra stopped (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed. The same setting decides whether a turn that a paused space or a spent budget stopped goes on by itself",
         choices = ["auto", "ask", "off"],
     )]
     pub resume_interrupted: ResumeInterrupted,
@@ -3655,6 +3655,11 @@ pub struct AgentConfig {
         desc = "Hours after which `resume_interrupted = \"auto\"` asks before resuming interrupted work instead of resuming it"
     )]
     pub resume_max_age_hours: u64,
+
+    /// Set on a session a host opens ahead of another client: what a restart cut off is left
+    /// for that client to resume.
+    #[config(skip, default = false)]
+    pub leaves_interrupted: bool,
 
     #[config(
         default = true,
@@ -3801,6 +3806,7 @@ impl AgentConfig {
             resume_max_age_hours: file
                 .resume_max_age_hours
                 .unwrap_or(DEFAULT_RESUME_MAX_AGE_HOURS),
+            leaves_interrupted: false,
             continual_learning: file.continual_learning.unwrap_or(true),
             learning_targets: file
                 .learning_targets
@@ -4020,11 +4026,20 @@ impl ModelPolicy {
                 .is_some_and(|space| space.held().limits().limits_part(CHAT_MODEL))
     }
 
+    /// [`Self::check`] for picking from many models, which notes no refusal.
     pub fn allows(&self, spec: &str) -> bool {
-        self.check(spec).is_ok()
+        self.judge(spec).is_ok()
     }
 
     pub fn check(&self, spec: &str) -> Result<(), ModelRefusal> {
+        self.judge(spec).inspect_err(|refusal| {
+            if let (ModelRefusal::Space(blocked), Some(space)) = (refusal, &self.space) {
+                space.refuse(blocked.clone().into());
+            }
+        })
+    }
+
+    fn judge(&self, spec: &str) -> Result<(), ModelRefusal> {
         let listed = !self.has_allowed_models || self.allowed.is_match(spec);
         if !listed || self.excluded.is_match(spec) {
             return Err(ModelRefusal::Settings(spec.to_owned()));

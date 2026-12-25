@@ -224,7 +224,7 @@ use caudra_agent::permissions::{
     AutopilotNote, PermissionManager, PermissionPolicyError, PermissionRequest,
 };
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::restart::{ReopenedView, RestoredInterruption};
+use caudra_agent::restart::{ReopenedView, RestoredInterruption, is_held_notice};
 use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
     ClientImplement, ClientSpend, ControlError, ControlReply, GoalRequest, RunControl,
@@ -6277,6 +6277,20 @@ impl App {
                     self.escalate_questions();
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Success;
+                    }
+                }
+                // A turn that goes on by itself offers no `/continue`, and the session goes
+                // through the queue as before.
+                ChatEventResult::Error(message) if is_held_notice(&message) => {
+                    self.mark_open_run_shut_down();
+                    self.bind_main_chat_sources();
+                    self.status = Status::Idle;
+                    self.escalate_questions();
+                    self.terminalize_turn(&message);
+                    self.retain_session_task_routes();
+                    self.flash(message);
+                    if self.exit_on_done {
+                        self.exit_request = ExitRequest::Error;
                     }
                 }
                 ChatEventResult::Error(message) => {

@@ -1,0 +1,31 @@
+{
+  "output": {
+    "Code": {
+      "code": "6 * 7",
+      "calls": [
+        {
+          "server": "sheet",
+          "tool": "set",
+          "input": {},
+          "status": "refused",
+          "error": "The space \"General\" blocks the tool sheet:set",
+          "failure": "denied",
+          "refusal": {
+            "refusal": "blocked",
+            "part": "tool",
+            "item": "sheet:set",
+            "by": {
+              "space": {
+                "id": "spc_00000000000000000000000002",
+                "name": "General"
+              }
+            }
+          }
+        }
+      ],
+      "outcome": {
+        "status": "running"
+      }
+    }
+  }
+}

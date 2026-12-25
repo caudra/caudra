@@ -14,6 +14,7 @@ use arc_swap::ArcSwap;
 use async_lock::{Mutex, MutexGuard as AsyncMutexGuard};
 use caudra_config::ToolKey;
 use caudra_config::decisions::DecisionsConfig;
+use caudra_config::limits::ModelUse;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{
@@ -26,6 +27,7 @@ use caudra_hooks::snapshot::{ArmOrigin, FiringStatus, FiringSummary, HookEvent};
 use caudra_hooks::spec::HookSpec;
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::provider::Provider;
+use caudra_providers::spending::price;
 use caudra_providers::{
     AgentError, CacheKey, HistoryItem, Message, ProviderEvent, RequestOptions, StopReason,
     StreamResponse, Timeouts, TokenUsage, active_history_items, expand_message,
@@ -33,7 +35,7 @@ use caudra_providers::{
 use caudra_providers::{ContentBlock, Role};
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::GoalEnd;
-use caudra_storage::id::{ControllerId, SessionId, SessionRef};
+use caudra_storage::id::{ControllerId, SessionId, SessionRef, SpaceId};
 #[cfg(unix)]
 use caudra_storage::sessions::StoredPeerControls;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionLease, StoredMode};
@@ -383,7 +385,8 @@ pub(super) const SESSION_NEVER_STOPPED: &str = "the session never stopped";
 
 /// Answers every request with `ANSWER`, or parks forever once built to
 /// hang. Each request's messages are kept, and `started` fires per
-/// request so a test can wait for an agent to be in flight.
+/// request so a test can wait for an agent to be in flight. A request the
+/// space it is sent for refuses fails before either.
 pub(super) struct ScriptedProvider {
     hang: bool,
     /// Whether each request streams `ANSWER` before it waits for its response.
@@ -456,6 +459,9 @@ impl Provider for ScriptedProvider {
             if let Some(hold) = title_hold {
                 let _ = hold.send_async(()).await;
                 futures_lite::future::pending::<()>().await;
+            }
+            if let Some(space) = &options.space {
+                space.check_request(ModelUse::Chat, &model.spec(), price(model))?;
             }
             self.requests.lock().unwrap().push(messages.to_vec());
             self.models.lock().unwrap().push(model.id.clone());
@@ -538,6 +544,8 @@ pub(super) struct TestSession {
     pub(super) handed: bool,
     /// The configured permission rules the session works under.
     pub(super) permission_rules: Vec<PermissionRule>,
+    /// The space the session works in, `None` for one that nothing limits.
+    pub(super) space: Option<SpaceId>,
 }
 
 impl TestSession {
@@ -584,6 +592,7 @@ impl TestSession {
             resume_stored: false,
             handed: false,
             permission_rules: Vec::new(),
+            space: None,
             _temp: temp,
         }
     }
@@ -644,8 +653,11 @@ impl TestSession {
         if let Some(seed) = self.seed_store {
             seed(&mut store);
         }
+        let space = self.space.map_or_else(SpaceContext::detached, |space| {
+            SpaceContext::enter(&self.state_dir, Some(session_id()), space).unwrap()
+        });
         let mut params = InteractiveParams {
-            space: SpaceContext::detached(),
+            space,
             model: self.model.clone(),
             config: self.config(),
             permissions_config: PermissionsConfig {

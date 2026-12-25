@@ -7,22 +7,23 @@ use std::time::Duration;
 use agent_client_protocol_schema::v1::{InitializeRequest, SessionId};
 use caudra_agent::card::{CardPolicy, Tense};
 use caudra_agent::code::CODE_LANGUAGE;
-use caudra_agent::code::output::CodeProgressEvent;
+use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, CodeProgressEvent};
 use caudra_agent::decisions::{
     DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision, PendingPhase,
     ScreeningVerdict,
 };
 use caudra_agent::notice::NoticeLogs;
-use caudra_agent::tools::{CODE_TOOL_NAME, ToolEffect, ToolRegistry};
+use caudra_agent::tools::{CODE_TOOL_NAME, ToolEffect, ToolFailure, ToolRegistry};
 use caudra_agent::types::{AutopilotEvent, ToolInput};
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, BatchProgressEvent, GuidanceOrigin, History, ImageMediaType,
-    ImageSource, QueueItemId, RequestWait, StoredSession, ToolDoneEvent, ToolOutput,
+    ImageSource, QueueItemId, RequestWait, StoredSession, TextOutput, ToolDoneEvent, ToolOutput,
     ToolStartEvent,
 };
 use caudra_config::UiConfig;
 use caudra_config::config_file::project_config_path;
 use caudra_config::decisions::FeatureMode;
+use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
 use caudra_providers::{
     Billing, ContentBlock, Message, PeerAudience, PeerMessageOrigin, PeerScreening,
     PeerScreeningKind, Role, TokenUsage,
@@ -31,6 +32,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::MessageId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_terminal_host::status::RequestDelay;
 use rusqlite::Connection;
@@ -62,6 +64,10 @@ const EVENT_SESSION: &str = "event-session";
 const GOAL: &str = "finish the review";
 const EVENT_RUN: u64 = 7;
 const SHELL: &str = "shell";
+const SPACE: &str = "General";
+const MODULE: &str = "sheet";
+const MODULE_TOOL: &str = "set";
+const MODULE_CALL: &str = "sheet:set";
 const DRAFTING: &str = "drafting";
 const WRITING_COMMAND: &str = "Writing command";
 const CALL_UPDATE: &str = "tool_call_update";
@@ -333,6 +339,44 @@ fn structured_output_contract(_: ()) {
 #[test_case("code-timed_out", json!({"Code": {"code": SNIPPET, "outcome": {"status": "timed_out", "after_secs": 120}}}); "code_timed_out")]
 fn structured_output_shape_contract(name: &str, sample: Value) {
     let output: ToolOutput = serde_json::from_value(sample).unwrap();
+    transports(|wire| golden(wire, name, json!({"output": output})));
+}
+
+/// A refused call carries its refusal, whether the model made it or a snippet did.
+#[test_case(
+    "refused",
+    SHELL,
+    |refusal| ToolOutput::Plain(TextOutput::refused(refusal.to_string(), &refusal));
+    "a_call"
+)]
+#[test_case(
+    "code-refused",
+    MODULE_CALL,
+    |refusal| ToolOutput::Code(CodeOutput {
+        code: SNIPPET.into(),
+        calls: vec![CodeCall {
+            server: MODULE.into(),
+            tool: MODULE_TOOL.into(),
+            input: json!({}),
+            status: CodeCallStatus::Refused,
+            error: Some(refusal.to_string()),
+            failure: Some(ToolFailure::Denied),
+            refusal: Some(Box::new(refusal)),
+            ..CodeCall::default()
+        }],
+        ..CodeOutput::default()
+    });
+    "a_call_in_code"
+)]
+fn structured_refusal_contract(name: &str, tool: &str, refused: fn(Refusal) -> ToolOutput) {
+    let output = refused(Refusal::Blocked(Blocked {
+        part: LimitPart::Tool,
+        item: tool.into(),
+        by: LevelOwner::Space {
+            id: GENERAL,
+            name: SPACE.into(),
+        },
+    }));
     transports(|wire| golden(wire, name, json!({"output": output})));
 }
 

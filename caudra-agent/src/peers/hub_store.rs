@@ -140,6 +140,12 @@ impl MailStore for SqliteMailStore {
             .map_err(|error| error.to_string())
     }
 
+    fn held_by(&mut self, session: SessionId) -> Result<Vec<AgentPin>, String> {
+        self.queue
+            .held_by(session)
+            .map_err(|error| error.to_string())
+    }
+
     fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String> {
         self.queue
             .prune(seen_before_ms)
