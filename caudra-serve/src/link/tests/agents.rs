@@ -18,7 +18,9 @@ use caudra_agent::peers::{
     HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
     STATUS_HELD, handle_address, history_retention,
 };
+use caudra_agent::projects::sync::SpacesReport;
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
+use caudra_link::Management;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
 use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef};
@@ -26,7 +28,9 @@ use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
     MessageSender, NewMessage, WorkState, Worker,
 };
-use caudra_storage::sessions::{OpenSession, PermissionMode};
+use caudra_storage::sessions::{OpenSession, PermissionMode, SessionDatabase};
+use caudra_storage::spaces::ALL_SPACES;
+use caudra_storage::spaces::limits::Limits;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -35,9 +39,11 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
+use tokio::task::spawn_blocking;
 
 use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
+use super::spaces::{BLOCKED_FIELD, SPACES_FIELD, knows_spaces, space};
 use super::{
     HUB_LABEL, INSTANCES_FIELD, Linked, PAUSED_FIELD, POLICY_FIELD, Rig, Showing, StatusStream,
     TestNode, eventually, now_ms,
@@ -79,6 +85,7 @@ const AGENT_OPEN: &str = "_caudra/agent/open";
 const MAIL_CONTROLLER: &str = "mail:";
 const REASON_FIELD: &str = "reason";
 const SCOPES_FIELD: &str = "scopes";
+const SPACE_NAME: &str = "Caudra";
 const CHANGED_MODEL: &str = "anthropic/claude-test";
 const NEVER_WOKEN: &str = "the hub never woke the agent";
 const NEVER_DELIVERED: &str = "the woken agent's inbox never got the mail";
@@ -612,6 +619,51 @@ fn mail_queued_while_its_agents_node_was_stopped_wakes_the_agent_once_the_node_l
 
     let woken = host.session();
     eventually(NEVER_DELIVERED, || woken.has_pending());
+}
+
+/// The wake that found the machine without the spaces backs off longer than
+/// [`super::WAIT`], so only the machine applying them wakes the agent in time.
+#[test]
+fn mail_for_an_agent_waits_until_its_machine_applied_the_spaces() {
+    let rig = routing_mail(None);
+    let links = rig.hub.server.links().unwrap();
+    links.say(knows_spaces);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let _node = machine.start(&host);
+    rig.until_online(&machine.id, true);
+    let agent = machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+    let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
+    space(&database, SPACE_NAME, ALL_SPACES, Limits::default());
+    assert!(links.spaces().look());
+
+    mail(&sender, ALIAS);
+
+    let listed = rig.node(&machine.id).unwrap();
+    let blocked = listed[SPACES_FIELD][BLOCKED_FIELD].as_str().unwrap();
+    noted(&rig, &agent.agent.id, blocked);
+    assert!(host.opens().is_empty());
+
+    if let Some(linked) = links.linked().get_mut(&machine.id) {
+        linked.spaces.relinked(true);
+        linked.management = Management::Managing;
+    }
+    let applied = SpacesReport {
+        applied: Some(1),
+        ..SpacesReport::default()
+    };
+    // The wake runs on this runtime, which only `block_on` drives.
+    rig.hub
+        .block_on(async {
+            links.note_spaces(&machine.id, &applied);
+            spawn_blocking(move || {
+                let woken = host.session();
+                eventually(NEVER_DELIVERED, || woken.has_pending());
+            })
+            .await
+        })
+        .unwrap();
 }
 
 #[test]

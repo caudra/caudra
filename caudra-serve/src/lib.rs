@@ -1060,6 +1060,7 @@ impl Server {
             commissioner,
             mail.clone(),
             notices,
+            links.as_ref().ok().map(|links| Arc::clone(links.spaces())),
         ));
         if !idle {
             runtime.spawn(Arc::clone(&triggers).run(stop.clone()));

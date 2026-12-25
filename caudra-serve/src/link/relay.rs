@@ -21,6 +21,7 @@ use tokio::task::JoinSet;
 
 use super::channels::{NativeHost, SessionSource, native_target, serve_native};
 use super::mail::MAX_MAIL_CHANNELS_PER_LINK;
+use super::spaces::MachineGate;
 use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
@@ -198,9 +199,12 @@ impl LinkHub {
             .and_then(|(node, session)| self.holder(&node.to_string(), session));
         let requester = Requester::Local;
         match (holder, own) {
-            (Some(Ok(holder)), _) => {
-                relay(header, responder, control, holder, future::pending()).await
-            }
+            (Some(Ok((holder, gate))), _) => match gate.ready().await {
+                Ok(()) => relay(header, responder, control, holder, gate.lost()).await,
+                Err(_) => {
+                    let _ = responder.refuse(CloseCode::PolicyDenied);
+                }
+            },
             (Some(Err(refusal)), _) => {
                 let _ = responder.refuse(refusal.close_code());
             }
@@ -226,10 +230,14 @@ impl LinkHub {
         }
     }
 
-    /// The link of the process of node `node` that announced `session`,
-    /// while it is linked, once the hub lets a process of this machine
-    /// attach to the node's sessions.
-    fn holder(&self, node: &str, session: SessionId) -> Option<Result<Link, Refusal>> {
+    /// The link of the process of node `node` that announced `session`, and
+    /// the gate to it, while it is linked, once the hub lets a process of
+    /// this machine attach to the node's sessions.
+    fn holder(
+        &self,
+        node: &str,
+        session: SessionId,
+    ) -> Option<Result<(Link, MachineGate), Refusal>> {
         let linked = self.linked();
         let holding = linked.get(node)?;
         let link = holding.holder(session)?.link.link.clone();
@@ -237,7 +245,11 @@ impl LinkHub {
             id: node,
             scopes: &holding.scopes,
         };
-        Some(authorize(Requester::Local, target, Resource::Native, Action::Change).map(|()| link))
+        let gate = self.gate(holding);
+        Some(
+            authorize(Requester::Local, target, Resource::Native, Action::Change)
+                .map(|()| (link, gate)),
+        )
     }
 }
 

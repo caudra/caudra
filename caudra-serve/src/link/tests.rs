@@ -2582,11 +2582,13 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         node.to_owned(),
         LinkedNode {
             kind,
+            label: node.to_owned(),
             scopes: Scope::all(),
             instances: Vec::new(),
             sessions: BTreeMap::from([(session, announced)]),
             watched: Watched::default(),
             management: Management::Operational,
+            spaces: Default::default(),
         },
     );
 }

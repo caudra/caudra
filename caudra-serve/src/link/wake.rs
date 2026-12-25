@@ -105,11 +105,14 @@ impl LinkHub {
                     .map_err(|refusal| refused(refusal.to_string()))?;
                 linked
                     .agent_host(cwd, new)
-                    .map(|attached| attached.node(&self.auth))
+                    .map(|attached| attached.node(&self.auth, self.gate(linked)))
                     .map_err(|refusal| deferred(refusal.to_string()))
             });
         match placed {
-            Some(Ok(node)) => return Ok(Arc::new(node)),
+            Some(Ok(node)) => {
+                node.gate.ready().await.map_err(deferred)?;
+                return Ok(Arc::new(node));
+            }
             Some(Err(refusal)) => return Err(refusal),
             None => {}
         }

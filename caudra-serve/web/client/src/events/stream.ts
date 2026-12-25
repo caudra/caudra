@@ -3,7 +3,7 @@ import { z } from "zod"
 import type { InstallProgress, Tab } from "@/browser/schema"
 import type { TodoStatus } from "@/chat/todos/model"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
-import { instanceSchema } from "@/nodes/api"
+import { instanceSchema, nodeSpacesSchema } from "@/nodes/api"
 import type { Project } from "@/projects/api"
 import { DEVICE_TOKEN, type Fetch, type ServerInfo, type TokenStorage } from "@/store/shell"
 import type { TerminalInfo } from "@/terminal/api"
@@ -145,6 +145,7 @@ const nodePresenceSchema = z.object({
   management: z.enum(["managing", "operational", "opted_out"]).optional(),
   /** A process of the node last tried to link speaking another link wire version. */
   incompatible: z.boolean().optional(),
+  spaces: nodeSpacesSchema.optional(),
 })
 /** Whether a node is linked, whether it was revoked, each instance's policy, and whether it lets the server manage it. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>

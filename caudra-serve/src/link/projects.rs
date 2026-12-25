@@ -328,15 +328,20 @@ async fn serve_hub(
     let id = channel.id();
     let (reader, mut writer) = split(channel);
     let (frames, reading) = incoming(reader);
+    let Admitted {
+        syncing,
+        pushes,
+        close,
+    } = admitted;
     let mut hub = HubChannel {
         sync,
-        node: admitted.syncing.node.clone(),
+        syncing,
         takes_spaces,
         reported: None,
         spaces: Arc::default(),
         sent: Latest::default(),
     };
-    let serving = hub.serve(frames, admitted.pushes, &admitted.close, &mut writer);
+    let serving = hub.serve(frames, pushes, &close, &mut writer);
     let served = future::or(reading, serving).await;
     ended(&served, id, &control);
 }
@@ -350,7 +355,7 @@ struct Reported {
 /// The hub's end of one node's projects channel.
 struct HubChannel {
     sync: Arc<HubProjects>,
-    node: String,
+    syncing: Syncing,
     takes_spaces: bool,
     /// What the node last reported, which what it is sent follows.
     reported: Option<Arc<Reported>>,
@@ -405,7 +410,7 @@ impl HubChannel {
         frame: ProjectsFrame,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
-        let node = self.node.clone();
+        let node = self.syncing.node.clone();
         match frame {
             ProjectsFrame::Offer { projects } => {
                 let spaces = Arc::clone(&self.spaces);
@@ -430,7 +435,9 @@ impl HubChannel {
             }
             ProjectsFrame::SpacesReport(report) => {
                 self.spaces = Arc::new(report);
-                self.take_homes().await
+                self.take_homes().await?;
+                self.syncing.links.note_spaces(&node, &self.spaces);
+                Ok(())
             }
             ProjectsFrame::Spent { days } => {
                 off(&self.sync, move |sync| sync.take_spent(&node, &days)).await
@@ -441,7 +448,7 @@ impl HubChannel {
 
     /// Gives what the node made the spaces it last reported.
     async fn take_homes(&self) -> Result<(), ProjectsSyncError> {
-        let (node, spaces) = (self.node.clone(), Arc::clone(&self.spaces));
+        let (node, spaces) = (self.syncing.node.clone(), Arc::clone(&self.spaces));
         off(&self.sync, move |sync| sync.take_homes(&node, &spaces)).await
     }
 
@@ -479,7 +486,7 @@ impl HubChannel {
         if !self.takes_spaces {
             return Ok(());
         }
-        let node = self.node.clone();
+        let node = self.syncing.node.clone();
         let (spaces, spent) = off(&self.sync, move |sync| sync.spaces(&node, now_millis())).await?;
         self.sent.send(spaces, writer).await?;
         match spent {
