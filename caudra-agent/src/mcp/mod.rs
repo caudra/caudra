@@ -49,7 +49,7 @@ use std::time::Duration;
 use crate::tools::{ToolContext, ToolFilter};
 use crate::{AgentError, McpPromptRef, Message};
 use arc_swap::{ArcSwap, Guard};
-use caudra_config::limits::{LimitPart, MCP_TOOL_PREFIX};
+use caudra_config::limits::{LimitPart, MCP_TOOL_PREFIX, Refusal as SpaceRefusal};
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{
     AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
@@ -541,14 +541,16 @@ impl McpManagerInner {
     }
 }
 
+/// Whether the limits of `space` allow `server`, paused or not.
+fn check_server(space: &SpaceContext, server: &str) -> Result<(), SpaceRefusal> {
+    let view = space.current()?;
+    Ok(view.limits().check(LimitPart::McpServer, server)?)
+}
+
 /// Why `space` keeps `server` from starting, if it does.
 fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
-    let allowed = space
-        .current()
-        .and_then(|space| Ok(space.limits().check(LimitPart::McpServer, server)?));
-    allowed
-        .err()
-        .map(|refusal| space.refuse(refusal).to_string())
+    let refused = check_server(space, server).err()?;
+    Some(refused.to_string())
 }
 
 #[derive(Default)]
@@ -3764,7 +3766,7 @@ mod tests {
             blocked_server(&space, RELOAD_SERVER),
             Some(Refusal::Gone.to_string())
         );
-        assert!(space.refusal_in(&Refusal::Gone.to_string()).is_some());
+        assert!(space.refusal_in(&Refusal::Gone.to_string()).is_none());
     }
 
     #[test]

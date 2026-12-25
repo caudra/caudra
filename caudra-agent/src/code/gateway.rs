@@ -706,12 +706,14 @@ impl Gateway {
                 output,
                 mut interactions,
                 error,
+                from_server,
                 hosted,
             } = ending;
             call.status = status;
             call.failure = failure;
             call.refusal = error
                 .as_deref()
+                .filter(|_| !from_server)
                 .and_then(|error| self.0.ctx.space.refusal_in(error))
                 .map(Box::new);
             call.error = error;
@@ -1371,9 +1373,13 @@ impl Gateway {
 
     /// Hands on why `call` got no plan. A module that found the call refused by the session's
     /// space leaves a row, where the user can lift that; the model reads only what the call throws.
+    /// A server that is unavailable may say why in its own words, which name no refusal.
     fn unplanned(&self, doc: &ModuleDoc, call: &ScriptCall, error: ScriptError) -> ScriptError {
         let ctx = &self.0.ctx;
-        if !ctx.call_allowance.is_spent() && ctx.space.refusal_in(&error.message).is_some() {
+        if error.code != Some(ErrorCode::Unavailable)
+            && !ctx.call_allowance.is_spent()
+            && ctx.space.refusal_in(&error.message).is_some()
+        {
             let index = self.begin(unplanned_row(doc, call));
             self.settle(
                 index,
@@ -1608,6 +1614,8 @@ struct Ending {
     output: Option<McpOutput>,
     interactions: Vec<McpInteraction>,
     error: Option<String>,
+    /// As [`CallFailure::from_server`].
+    from_server: bool,
     hosted: Option<Box<HostedResult>>,
 }
 
@@ -1619,6 +1627,7 @@ impl From<CallFailure> for Ending {
             output: failure.output.map(|output| *output),
             interactions: failure.interactions,
             error: Some(failure.error),
+            from_server: failure.from_server,
             hosted: None,
         }
     }
@@ -2051,6 +2060,7 @@ mod tests {
 
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
+    use caudra_config::limits::Refusal;
     use caudra_config::spaces::SpaceContext;
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig};
     use caudra_decision::{
@@ -2059,8 +2069,8 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
-    use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
+    use caudra_storage::spaces::limits::{ItemSet, Limits};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
@@ -2084,11 +2094,13 @@ mod tests {
     use crate::code::runner::{ReplState, ScriptRunner, install};
     use crate::code::types::TS_MEMBER_INDENT;
     use crate::decisions::Decisions;
+    use crate::hold::tests::{change, pause};
     use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
+    use crate::mcp::resources::ResourceLists;
     use crate::mcp::{
-        McpSession, STUB_AUTHORITY, recognised_stub_session, start_with_config,
-        stub_session_replying,
+        McpSession, STUB_AUTHORITY, recognised_stub_session, resource_stub_session,
+        start_with_config, stub_session, stub_session_replying,
     };
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
@@ -3194,7 +3206,6 @@ mod tests {
     }
 
     const LEVEL: &str = "scout";
-    const ACTOR: &str = "test";
 
     /// A context whose limits block the module call or server a guard knows as `guarded`.
     fn held_to(guarded: &str) -> SpaceContext {
@@ -3202,6 +3213,18 @@ mod tests {
         SpaceContext::detached()
             .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
             .unwrap()
+    }
+
+    /// General as a session enters it, and the state its limits are changed in.
+    fn general() -> (TempDir, StateDir, SpaceContext) {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        (dir, state, space)
+    }
+
+    fn all_but(item: &str) -> Option<ItemSet> {
+        Some(ItemSet::Except([item.to_owned()].into()))
     }
 
     fn plain_call(namespace: &str, name: &str) -> ScriptCall {
@@ -3215,14 +3238,22 @@ mod tests {
         }
     }
 
+    fn read_resource() -> ScriptCall {
+        ScriptCall {
+            args: vec![json!(NAMESPACE), json!(RESOURCE)],
+            ..plain_call(MCP_MODULE, READ_RESOURCE_HELPER)
+        }
+    }
+
     /// A gateway to one call of each kind: a server's tool, a call its module plans and one a
     /// registered tool answers.
     fn every_kind_of_call(space: SpaceContext) -> (TempDir, Gateway) {
         let (dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
         let mut ctx = hosted_ctx(&AgentMode::Build, ToolEffect::ReadOnly);
         ctx.permissions = permissions;
-        ctx.space = space;
         let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
+        let server = server.within(&space);
+        ctx.space = space;
         let host = ToolModule::host(&ctx);
         let gateway = Gateway::new(
             ctx,
@@ -3239,7 +3270,8 @@ mod tests {
     const PLANNED_CALL: &str = "ledger:append";
     const HOSTED_CALL: &str = "host:environment";
 
-    /// Limits know a module call by the name the plugins' guards do.
+    /// Limits know a module call by the name the plugins' guards do, and they reach a snippet that
+    /// is already running.
     #[test_case(NAMESPACE, LOOKUP, SERVER_CALL, SERVER_CALL ; "a_servers_tool")]
     #[test_case(NAMESPACE, LOOKUP, "mcp:stub", SERVER_CALL ; "a_whole_server")]
     #[test_case(FAKE_MODULE, FAKE_METHOD, PLANNED_CALL, PLANNED_CALL ; "a_planned_call")]
@@ -3252,8 +3284,11 @@ mod tests {
         blocked: &str,
         known_as: &str,
     ) {
-        let space = held_to(blocked);
+        let (_state_dir, state, space) = general();
         let (_dir, gateway) = every_kind_of_call(space.clone());
+        change(&state, GENERAL, |space| {
+            space.limits.tools = all_but(blocked)
+        });
         let error = smol::block_on(invoke(&gateway, plain_call(namespace, name))).unwrap_err();
         let refusal = space.check(LimitPart::Tool, known_as).unwrap_err();
         assert_eq!(error.kind, ScriptErrorKind::Permission, "{error:?}");
@@ -3267,49 +3302,74 @@ mod tests {
         assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
     }
 
-    /// A session shows no server its space blocks, unless the limits changed since. Only the module
-    /// can tell which server a call uses, so it refuses while it plans.
-    #[test_case(NAMESPACE, LOOKUP, &[], json!({}), r#"MCP server `stub` is not connected (failed: The task "scout" blocks the MCP server stub)"# ; "a_servers_tool")]
-    #[test_case(MCP_MODULE, READ_RESOURCE_HELPER, &[NAMESPACE, RESOURCE], json!({"server": NAMESPACE, "uri": RESOURCE}), r#"The task "scout" blocks the MCP server stub"# ; "a_servers_resource")]
-    fn a_call_refused_before_its_plan_keeps_its_refusal(
-        namespace: &str,
-        name: &str,
-        args: &[&str],
-        input: Value,
-        text: &str,
-    ) {
-        let limits = json!({"mcp_servers": {"except": [NAMESPACE]}});
-        let unlimited = SpaceContext::detached();
-        let space = unlimited
-            .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
-            .unwrap();
-        let config = json!({"mcp": {NAMESPACE: {"command": [LOOKUP]}}});
-        let server = start_with_config(serde_json::from_value(config).unwrap(), &space).unwrap();
-        let server = McpSession::new(server, &unlimited);
+    /// Only the module can tell which server a resource is read from, so it refuses while it plans.
+    #[test]
+    fn a_call_refused_before_its_plan_keeps_its_refusal() {
+        let (_dir, state, space) = general();
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.space = space.clone();
         let allowance = ctx.call_allowance.clone();
-        let gateway = Gateway::new(ctx, vec![Arc::new(McpModule::new(server))]);
-        let call = ScriptCall {
-            args: args.iter().map(|arg| json!(arg)).collect(),
-            ..plain_call(namespace, name)
-        };
+        let gateway = mcp_gateway(stub_session(&[]).within(&space), ctx);
+        change(&state, GENERAL, |space| {
+            space.limits.mcp_servers = all_but(NAMESPACE);
+        });
 
-        let error = smol::block_on(invoke(&gateway, call.clone())).unwrap_err();
+        let error = smol::block_on(invoke(&gateway, read_resource())).unwrap_err();
 
-        assert_eq!(error.message, text);
+        let refusal = space.check(LimitPart::McpServer, NAMESPACE).unwrap_err();
+        assert_eq!(error.message, refusal.to_string());
         let rows = gateway.finish();
         let [row] = rows.as_slice() else {
             panic!("one row: {rows:?}");
         };
-        let refusal = space.check(LimitPart::McpServer, NAMESPACE).unwrap_err();
         assert_eq!(row.refusal.as_deref(), Some(&refusal));
-        assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
-        assert_eq!(row.input, input);
+        assert_eq!(
+            row.called_as,
+            format!("{MCP_MODULE}{SEPARATOR}{READ_RESOURCE_HELPER}")
+        );
+        assert_eq!(row.input, json!({"server": NAMESPACE, "uri": RESOURCE}));
 
         allowance.spend();
-        smol::block_on(invoke(&gateway, call)).unwrap_err();
+        smol::block_on(invoke(&gateway, read_resource())).unwrap_err();
         assert!(gateway.finish().is_empty());
+    }
+
+    /// Why a server is not connected may be its own words, and a server the space kept from
+    /// starting still says so once the user has allowed it.
+    #[test]
+    fn a_server_that_is_not_connected_names_no_refusal() {
+        let (_dir, state, space) = general();
+        change(&state, GENERAL, |space| {
+            space.limits.mcp_servers = all_but(NAMESPACE);
+        });
+        let config = json!({"mcp": {NAMESPACE: {"command": [LOOKUP]}}});
+        let servers = start_with_config(serde_json::from_value(config).unwrap(), &space).unwrap();
+        let lifted = space.check(LimitPart::McpServer, NAMESPACE).unwrap_err();
+        change(&state, GENERAL, |space| space.limits = Limits::default());
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = space.clone();
+        let gateway = mcp_gateway(McpSession::new(servers, &space), ctx);
+
+        let error = smol::block_on(call_lookup(&gateway)).unwrap_err();
+
+        assert!(error.message.contains(&lifted.to_string()), "{error:?}");
+        assert!(gateway.finish().is_empty());
+    }
+
+    /// What a server answers is its own, even word for word what the space refused before.
+    #[test_case(stub_session_replying(&[(LOOKUP_TOOL, "")], Some(json!({"isError": true, "content": [{"type": "text", "text": Refusal::Gone.to_string()}]}))), plain_call(NAMESPACE, LOOKUP) ; "a_tool_that_reports_an_error")]
+    #[test_case(stub_session_replying(&[(LOOKUP_TOOL, "")], Some(json!(Refusal::Gone.to_string()))), plain_call(NAMESPACE, LOOKUP) ; "a_tool_that_answers_out_of_form")]
+    #[test_case(resource_stub_session(ResourceLists::default(), json!(Refusal::Gone.to_string())), read_resource() ; "a_resource_that_answers_out_of_form")]
+    fn a_server_that_quotes_a_refusal_names_none(server: McpSession, call: ScriptCall) {
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
+        let ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        let quoted = ctx.space.refuse(Refusal::Gone).to_string();
+        let gateway = mcp_gateway(server, ctx);
+
+        let error = smol::block_on(invoke(&gateway, call)).unwrap_err();
+
+        assert!(error.message.contains(&quoted), "{error:?}");
+        assert_eq!(gateway.finish()[0].refusal, None);
     }
 
     #[test_case(json!({}), Ok(()) ; "nobody_is_asked")]
@@ -3385,17 +3445,11 @@ mod tests {
     #[test_case(FAKE_MODULE, FAKE_METHOD ; "a_planned_call")]
     #[test_case(HOST_MODULE, ENVIRONMENT_METHOD ; "a_hosted_tool")]
     fn a_pause_stops_the_next_call_of_a_running_snippet(namespace: &str, name: &str) {
-        let dir = TempDir::new().unwrap();
-        let state = StateDir::from_path(dir.path().to_path_buf());
-        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let (_state_dir, state, space) = general();
         let (_dir, gateway) = every_kind_of_call(space.clone());
         smol::block_on(invoke(&gateway, plain_call(namespace, name))).unwrap();
 
-        SessionDatabase::open_state(&state)
-            .unwrap()
-            .spaces()
-            .update(GENERAL, None, ACTOR, |space| space.paused = true)
-            .unwrap();
+        pause(&state, GENERAL, true);
         let error = smol::block_on(invoke(&gateway, plain_call(namespace, name))).unwrap_err();
         assert_eq!(error.kind, ScriptErrorKind::Permission, "{error:?}");
         assert_eq!(
