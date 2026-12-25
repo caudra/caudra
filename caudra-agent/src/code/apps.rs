@@ -3123,7 +3123,7 @@ mod tests {
         use caudra_storage::secrets::save_remembered_secret;
         use caudra_storage::sessions::SessionDatabase;
         use caudra_storage::spaces::limits::{ItemSet, Limits};
-        use caudra_storage::spaces::{ALL_SPACES, NewSpace, scoped};
+        use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, scoped};
         use caudra_storage::tool_ledger::ToolOutcome;
         use flume::Receiver;
         use futures_lite::future;
@@ -3144,6 +3144,7 @@ mod tests {
         use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
         use crate::secrets::SecretVaults;
         use crate::spaces::activity::tests::offered;
+        use crate::spaces::tests::offered_block;
         use crate::tools::FILE_READ_TOOL_NAME;
         use crate::tools::test_support::stub_ctx_asking;
         use crate::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -3842,6 +3843,25 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 assert_eq!(refused.message, paused.to_string());
                 let rows = gateway.finish();
                 assert_eq!(rows[0].refusal.as_deref(), Some(&paused));
+            });
+        }
+
+        #[test]
+        fn a_prompt_names_what_a_limit_would_block() {
+            smol::block_on(async {
+                let mut fixture = Fixture::new(PermissionsConfig::default(), None);
+                fixture.enter(GENERAL);
+                fixture.publish_reader();
+                let call = async || {
+                    let call = format!("{READER}.{ISSUES}({{}})");
+                    let refused = fixture.attempt(fixture.module(), &call).await;
+                    refused.as_str().unwrap().to_owned()
+                };
+
+                let (state, events) = (fixture.state(), &fixture.events);
+                let offered = offered_block(&state, &fixture.permissions, events, call).await;
+
+                assert_eq!(offered, format!("{APPS_MODULE}:{READER}.{ISSUES}"));
             });
         }
 

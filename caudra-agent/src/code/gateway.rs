@@ -60,6 +60,7 @@ use crate::permissions::{
     PermissionExecutorKind, PermissionManager, PermissionSubject, guard_tool_call,
 };
 use crate::restart::RunDeadline;
+use crate::spaces::space_block;
 use crate::tools::native::batch::child_tool_use_id;
 use crate::tools::registry::PermissionIntent;
 use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect, ToolFailure};
@@ -1113,10 +1114,18 @@ impl Gateway {
         timeout: Option<Duration>,
         hosting: Hosting,
     ) -> Result<HostedAnswer, ScriptReply> {
-        let prompt = self.calls().get(index).map_or_else(String::new, |row| {
-            prompt_action(&row.called_as, &row.input, None)
-        });
-        let hosted = HostedCall::new(tool, prompt).in_run(self.0.hosted.clone());
+        let (prompt, guarded) = self
+            .calls()
+            .get(index)
+            .map(|row| {
+                let module = row.module.as_deref().unwrap_or_default();
+                let guarded = guard_name(module, &row.server, &row.tool);
+                (prompt_action(&row.called_as, &row.input, None), guarded)
+            })
+            .unwrap_or_default();
+        let hosted = HostedCall::new(tool, prompt)
+            .guarded_as(guarded)
+            .in_run(self.0.hosted.clone());
         let hosted = match hosting {
             Hosting::Call => hosted,
             Hosting::Outcome { .. } => hosted.covered(),
@@ -1992,6 +2001,7 @@ async fn authorize(
     if matches!(key, ToolKey::Native(_)) {
         intent = intent.with_action(prompt_action(name, input, context.as_deref()));
     }
+    intent.space_block = space_block(&ctx.space, &guarded);
     ctx.permissions
         .enforce_with_intent(
             &key,
@@ -2121,11 +2131,12 @@ mod tests {
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::session::persist::tool_calls;
     use crate::spaces::activity::tests::offered;
+    use crate::spaces::tests::offered_block;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::image_generate::ImageGenerate;
     use crate::tools::registry::{
-        ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
-        ToolInvocation, ToolRegistry,
+        BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
+        ToolError, ToolExecResult, ToolInvocation, ToolRegistry,
     };
     use crate::tools::test_support::{
         NamedMock, guarded_permissions, stub_ctx, stub_ctx_asking, stub_ctx_with,
@@ -3180,26 +3191,27 @@ mod tests {
                 },
                 permission: Permission::ask(
                     ToolKey::parse(&qualified).unwrap(),
-                    PermissionIntent::new(
-                        PermissionScopes::single(qualified),
-                        vec![PermissionResource {
-                            kind: PermissionResourceKind::Custom {
-                                name: FAKE_MODULE.to_owned(),
-                            },
-                            value: FAKE_MODULE.to_owned(),
-                            access: Some(PermissionResourceAccess::Write),
-                            protected: false,
-                            requires_prompt: false,
-                            attributes: BTreeMap::new(),
-                        }],
-                        PermissionRisk::Low,
-                    ),
+                    write_intent(PermissionScopes::single(qualified)),
                     None,
                 ),
                 read_only: false,
                 run,
             })))
         }
+    }
+
+    fn write_intent(scopes: PermissionScopes) -> PermissionIntent {
+        let ledger = PermissionResource {
+            kind: PermissionResourceKind::Custom {
+                name: FAKE_MODULE.to_owned(),
+            },
+            value: FAKE_MODULE.to_owned(),
+            access: Some(PermissionResourceAccess::Write),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::new(),
+        };
+        PermissionIntent::new(scopes, vec![ledger], PermissionRisk::Low)
     }
 
     /// A module's exempt calls stay local only under its own namespace, since a server's or an app's
@@ -3260,25 +3272,28 @@ mod tests {
         }
     }
 
-    /// A gateway to one call of each kind: a server's tool, a call its module plans and one a
-    /// registered tool answers.
     fn every_kind_of_call(space: SpaceContext) -> (TempDir, Gateway) {
         let (dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
         let mut ctx = hosted_ctx(&AgentMode::Build, ToolEffect::ReadOnly);
         ctx.permissions = permissions;
-        let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
-        let server = server.within(&space);
         ctx.space = space;
+        (dir, to_every_kind_of_call(ctx))
+    }
+
+    /// A gateway to one call of each kind: a server's tool, a call its module plans and one a
+    /// registered tool answers.
+    fn to_every_kind_of_call(ctx: ToolContext) -> Gateway {
+        let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
+        let server = server.within(&ctx.space);
         let host = ToolModule::host(&ctx);
-        let gateway = Gateway::new(
+        Gateway::new(
             ctx,
             vec![
                 Arc::new(McpModule::new(server)),
                 Arc::new(FakeModule::default()),
                 Arc::new(host),
             ],
-        );
-        (dir, gateway)
+        )
     }
 
     const SERVER_CALL: &str = "mcp:stub.lookup";
@@ -3315,6 +3330,37 @@ mod tests {
         assert_eq!(row.status, CodeCallStatus::Refused);
         assert_eq!(row.refusal.as_deref(), Some(&refusal));
         assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
+    }
+
+    #[test_case(NAMESPACE, LOOKUP, SERVER_CALL ; "a_servers_tool")]
+    #[test_case(FAKE_MODULE, FAKE_METHOD, PLANNED_CALL ; "a_planned_call")]
+    #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOSTED_CALL ; "a_hosted_tool")]
+    fn a_prompt_names_what_a_limit_would_block(namespace: &str, name: &str, known_as: &str) {
+        let (_state_dir, state, space) = general();
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
+        permissions.enter(&space);
+        let (event_tx, events) = flume::unbounded();
+        let mut ctx = hosted_ctx_with(
+            &AgentMode::Build,
+            ToolEffect::ReadOnly,
+            Some(&EventSender::new(event_tx, 0)),
+            FakeEnvironment {
+                asks: true,
+                ..FakeEnvironment::default()
+            },
+        );
+        ctx.permissions = Arc::clone(&permissions);
+        ctx.answers = Some(Arc::default());
+        ctx.space = space;
+        let gateway = to_every_kind_of_call(ctx);
+        let call = async || {
+            let reply = invoke(&gateway, plain_call(namespace, name)).await;
+            reply.unwrap_err().message
+        };
+
+        let offered = smol::block_on(offered_block(&state, &permissions, &events, call));
+
+        assert_eq!(offered, known_as);
     }
 
     /// Only the module can tell which server a resource is read from, so it refuses while it plans.
@@ -3888,10 +3934,12 @@ mod tests {
     const ENVIRONMENT_CALL: &str = "host.environment()";
 
     /// Stands in for the Workcell tool `host.environment()` runs.
-    #[derive(Default)]
+    #[derive(Clone, Copy, Default)]
     struct FakeEnvironment {
         /// Whether it answers only once its context is cancelled.
         awaits_cancel: bool,
+        /// Whether the user is asked before each call.
+        asks: bool,
     }
 
     impl Tool for FakeEnvironment {
@@ -3908,19 +3956,22 @@ mod tests {
         }
 
         fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(FakeEnvironmentCall {
-                awaits_cancel: self.awaits_cancel,
-            }))
+            Ok(Box::new(*self))
         }
     }
 
-    struct FakeEnvironmentCall {
-        awaits_cancel: bool,
-    }
-
-    impl ToolInvocation for FakeEnvironmentCall {
+    impl ToolInvocation for FakeEnvironment {
         fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(HOSTED_HEADER.to_owned()))
+        }
+
+        fn preflight<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
+            let scopes = PermissionScopes::force_prompt(HOSTED_HEADER.to_owned());
+            let intent = self.asks.then(|| write_intent(scopes));
+            Box::pin(future::ready(Ok(intent)))
         }
 
         fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -3992,6 +4043,7 @@ mod tests {
     fn a_hosted_call_past_its_timeout_keeps_its_card() {
         let tool = FakeEnvironment {
             awaits_cancel: true,
+            ..FakeEnvironment::default()
         };
         let ctx = hosted_ctx_with(&AgentMode::Build, ToolEffect::ReadOnly, None, tool);
         let (reply, calls) = call_environment_within(&ctx, Some(CALL_TIMEOUT));

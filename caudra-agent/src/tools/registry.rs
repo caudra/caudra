@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::mcp::kind::McpCallFacts;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionPreview,
-    PermissionResource, PermissionRisk, PermissionSubject,
+    PermissionResource, PermissionRisk, PermissionSubject, SpaceBlock,
 };
 use crate::template::Vars;
 use crate::types::Annotation;
@@ -543,6 +543,8 @@ pub struct PermissionIntent {
     /// Where the call runs when that is not this machine, a line the prompt shows under the action.
     pub place: Option<String>,
     pub preview: Option<PermissionPreview>,
+    /// `None` for a call that no limit applies to, and while spaces are not in use.
+    pub space_block: Option<SpaceBlock>,
 }
 
 impl PermissionIntent {
@@ -560,6 +562,7 @@ impl PermissionIntent {
             action: None,
             place: None,
             preview: None,
+            space_block: None,
         }
     }
 

@@ -38,6 +38,7 @@ use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
 use crate::memory::visibility::shared_rows;
+use crate::permissions::SpaceBlock;
 use crate::projects::operator::{SessionsByFolder, bring_along, by_folder, move_with, working_on};
 use crate::secrets::scope::{DroppedSecret, hand_over_remembered, stays_behind};
 
@@ -47,7 +48,9 @@ const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
 const CENTS: u64 = 100;
 const MICROS_PER_CENT: u64 = 10_000;
 const NO_CENTS: &str = ".00";
-const ALLOW_COMMAND: [&str; 3] = ["caudra", "space", "allow"];
+const SPACE_COMMAND: [&str; 2] = ["caudra", "space"];
+const ALLOW_ACTION: &str = "allow";
+const BLOCK_ACTION: &str = "block";
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
@@ -995,9 +998,7 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
 }
 
 /// The command that lifts what `refusal` names, `None` unless the limits of a
-/// space block it. A budget or a pause is not lifted by allowing an item, and
-/// control characters in one could run something else once pasted. The command
-/// names the space by its id, because another space may have the same name.
+/// space block it. A budget or a pause is not lifted by allowing an item.
 pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let (part, item, by) = match refusal {
         Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item.clone(), by),
@@ -1007,11 +1008,30 @@ pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let LevelOwner::Space { id, .. } = by else {
         return None;
     };
+    space_command(ALLOW_ACTION, *id, part, &item)
+}
+
+/// The command that blocks what a prompt offers to block.
+pub fn block_command(block: &SpaceBlock) -> Option<String> {
+    space_command(
+        BLOCK_ACTION,
+        block.space,
+        LimitPart::Tool.path(),
+        &block.tool,
+    )
+}
+
+/// The command that does `action` with `item` in the limits of `space`, whose
+/// id it uses, because another space may have the same name. `None` when
+/// control characters in `item` could run something else once pasted.
+fn space_command(action: &str, space: SpaceId, part: &str, item: &str) -> Option<String> {
     if item.contains(char::is_control) {
         return None;
     }
-    let space = id.to_string();
-    let command = ALLOW_COMMAND.into_iter().chain([&space, part, &item]);
+    let space = space.to_string();
+    let command = SPACE_COMMAND
+        .into_iter()
+        .chain([action, &space, part, item]);
     Some(shell_words::join(command))
 }
 

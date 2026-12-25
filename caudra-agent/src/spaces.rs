@@ -37,7 +37,7 @@ use crate::code::{MODULE_DOCS, pstack};
 use crate::learning::runner::BACKGROUND_TOOLS;
 use crate::mcp::SEPARATOR;
 use crate::mcp::config::{McpConfigSource, read_config};
-use crate::permissions::{PermissionPolicyError, check_new_folder};
+use crate::permissions::{PermissionPolicyError, SpaceBlock, check_new_folder};
 use crate::projects::{self, Folder, ProjectsError};
 use crate::tools::native::report_to_parent;
 
@@ -330,11 +330,27 @@ fn granted_tools(binding: &AppBinding) -> impl Iterator<Item = String> {
     tools.map(|tool| guard_name(MCP_MODULE, &binding.connection, tool))
 }
 
+fn limits_apply_to(tool: &str) -> bool {
+    !CARRIER_TOOLS.contains(&tool) && !NEVER_LIMITED.contains(&tool)
+}
+
+/// What a prompt offers to block in the space a session works in, for a call
+/// limits know as `tool`. There is nothing to offer while spaces are not in use.
+pub(crate) fn space_block(space: &SpaceContext, tool: &str) -> Option<SpaceBlock> {
+    let view = space.held();
+    let space = view.space();
+    (view.tree().is_used() && limits_apply_to(tool)).then(|| SpaceBlock {
+        space,
+        path: view.tree().path(space),
+        tool: tool.to_owned(),
+    })
+}
+
 /// The names limits know `tool` by, which the usage of a session filed under
 /// `source`. There is none for a tool that no limit applies to and for one that
 /// is gone.
 pub fn used_tool(tool: &str, source: &str, installed: &InstalledNames) -> Vec<String> {
-    if CARRIER_TOOLS.contains(&tool) || NEVER_LIMITED.contains(&tool) {
+    if !limits_apply_to(tool) {
         return Vec::new();
     }
     if let Some(module) = hosted_module(tool) {
@@ -453,22 +469,27 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use caudra_config::SkillPacks;
+    use caudra_config::limits::block;
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::spaces::{Access, NewSpace};
+    use flume::Receiver;
+    use futures_lite::future;
     use serde_json::{Value, from_value, json};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     use super::*;
-    use crate::StoredSession;
     use crate::agent::load_instruction_text;
     use crate::command::discover_commands;
+    use crate::hold::tests::change;
     use crate::mcp::config::load_config;
+    use crate::permissions::{PermissionAnswer, PermissionManager};
     use crate::tools::ToolRegistry;
     use crate::tools::native::skill::SKILLS_SUBDIR;
     use crate::tools::native::{self, skill};
     use crate::worktree::git::fixture::git;
+    use crate::{AgentEvent, Envelope, StoredSession};
 
     const ACTOR: &str = "test";
     pub(crate) const OUTER: &str = "Caudra";
@@ -581,6 +602,42 @@ pub(crate) mod tests {
         };
         let database = open(state).unwrap();
         database.spaces().create(space, ACTOR).unwrap().id
+    }
+
+    /// The tool that the prompt of `call` offers to block in General. There is
+    /// no offer while spaces are not in use, and once the tool is blocked, the
+    /// same call is refused. `call` answers the error of a call the user denied.
+    pub(crate) async fn offered_block(
+        state: &StateDir,
+        permissions: &PermissionManager,
+        events: &Receiver<Envelope>,
+        call: impl AsyncFn() -> String,
+    ) -> String {
+        let deny = async || {
+            loop {
+                let event = events.recv_async().await.unwrap().event;
+                if let AgentEvent::PermissionRequest(request) = event {
+                    assert!(permissions.answer(&request.id, PermissionAnswer::Deny));
+                    return request.presentation.space_block.clone();
+                }
+            }
+        };
+        assert_eq!(future::zip(call(), deny()).await.1, None);
+
+        change(state, GENERAL, |space| {
+            space.limits.skills = Some(ItemSet::Except([LIBRARY.to_owned()].into()));
+        });
+        let offer = future::zip(call(), deny()).await.1.unwrap();
+        assert_eq!((offer.space, offer.path.as_str()), (GENERAL, "General"));
+
+        change(state, GENERAL, |space| {
+            space.limits = block(&space.limits, LimitPart::Tool, &offer.tool).unwrap();
+        });
+        let space = SpaceContext::enter(state, None, GENERAL).unwrap();
+        let refusal = space.check(LimitPart::Tool, &offer.tool).unwrap_err();
+        let asked_again = async { deny().await.unwrap().tool };
+        assert_eq!(future::or(call(), asked_again).await, refusal.to_string());
+        offer.tool
     }
 
     impl Fixture {

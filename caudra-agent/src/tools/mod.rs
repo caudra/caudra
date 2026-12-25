@@ -62,6 +62,7 @@ use crate::permissions::{
 };
 use crate::secrets::SessionSecrets;
 use crate::secrets::scope::SpaceShellEnv;
+use crate::spaces::space_block;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
@@ -702,6 +703,20 @@ impl ToolContext {
                 ) && !roots.admits(Path::new(&resource.value))
             })
             .then_some(refusal)
+    }
+
+    /// `intent` as the prompt of a `tool` call shows it, a module call the way its snippet wrote
+    /// it.
+    pub(crate) fn in_prompt(&self, tool: &str, mut intent: PermissionIntent) -> PermissionIntent {
+        let mut guarded = tool;
+        if let Some(hosted) = &self.hosted {
+            intent.action = Some(hosted.called_as.clone());
+            if hosted.is_for(tool) {
+                guarded = hosted.guarded();
+            }
+        }
+        intent.space_block = space_block(&self.space, guarded);
+        intent
     }
 
     /// The `[agent.shell_env]` this agent's local shell commands receive.

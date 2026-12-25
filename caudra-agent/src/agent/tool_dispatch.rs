@@ -36,8 +36,8 @@ use crate::tools::json_repair::RepairError;
 use crate::tools::native::plan::{self, PlanAccess, PlanTarget};
 use crate::tools::native::{report_to_parent, task_control};
 use crate::tools::registry::{
-    PartialOutputFilter, PlanModeAccess, RegisteredTool, ToolInvocation, ToolRegistry,
-    TrustedToolSource,
+    PartialOutputFilter, PermissionIntent, PlanModeAccess, RegisteredTool, ToolInvocation,
+    ToolRegistry, TrustedToolSource,
 };
 use crate::tools::{
     CHILD_GATED_TOOL_NAMES, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry,
@@ -1184,7 +1184,7 @@ async fn run_inner(
 
         let enforced = enforce_permission(
             invocation.as_ref(),
-            prepared_intent.as_ref(),
+            prepared_intent,
             entry,
             name,
             input,
@@ -2116,7 +2116,7 @@ async fn run_local_tool(
 /// Returns an error if `name` contains dots (not a valid native tool name).
 async fn enforce_permission(
     inv: &dyn ToolInvocation,
-    prepared_intent: Option<&crate::tools::PermissionIntent>,
+    prepared_intent: Option<PermissionIntent>,
     entry: &RegisteredTool,
     name: &str,
     input: &Value,
@@ -2138,23 +2138,13 @@ async fn enforce_permission(
     let include_builtin_allows = source
         .as_ref()
         .is_some_and(TrustedToolSource::builtin_allows);
-    let computed_intent;
     let intent = match prepared_intent {
         Some(intent) => Some(intent),
-        None => {
-            computed_intent = inv.permission_intent(ctx).await;
-            computed_intent.as_ref()
-        }
+        None => inv.permission_intent(ctx).await,
     };
+    let intent = intent.map(|intent| ctx.in_prompt(name, intent));
+    let intent = intent.as_ref();
     let hosted_action = ctx.hosted.as_ref().map(|hosted| hosted.called_as.clone());
-    let hosted_intent;
-    let intent = match (intent, &hosted_action) {
-        (Some(intent), Some(action)) => {
-            hosted_intent = intent.clone().with_action(action.clone());
-            Some(&hosted_intent)
-        }
-        (intent, _) => intent,
-    };
     // The read that ends a durable wait was let through with its start, so it
     // asks nothing, though the rules that deny it still do.
     let covered_read = entry.effect_for(inv) == ToolEffect::ReadOnly
@@ -2700,6 +2690,7 @@ pub(crate) mod tests {
     };
     use crate::session::persist::tool_calls;
     use crate::shell_eta::MIN_TRAINING_RUNS;
+    use crate::spaces::tests::offered_block;
     use crate::tools::native;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::peers::{COMMISSION_NAME, CommissionTool};
@@ -7836,6 +7827,47 @@ pub(crate) mod tests {
             },
             by: LevelOwner::Task(SCOUT.to_owned()),
         }
+    }
+
+    #[test]
+    fn a_prompt_names_what_a_limit_would_block() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().join("state"));
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let permissions = vouching_permissions(dir.path(), Vouch::None, Vec::new());
+        permissions.enter(&space);
+        let (event_tx, events) = flume::unbounded();
+        let mut ctx = stub_ctx_asking(
+            &AgentMode::Build,
+            Arc::clone(&permissions),
+            &EventSender::new(event_tx, 0),
+        );
+        ctx.space = space;
+        let command = Asking {
+            tool: SHELL_TOOL,
+            kind: PermissionResourceKind::Command,
+            resource: PUSH,
+        };
+        ctx.registry
+            .register(Arc::new(command), trusted_native_source())
+            .unwrap();
+        let push = async || {
+            let done = run(
+                &ctx.registry,
+                None,
+                "asked".into(),
+                SHELL_TOOL,
+                &json!({}),
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+            done.output.as_text()
+        };
+
+        let offered = smol::block_on(offered_block(&state, &permissions, &events, push));
+
+        assert_eq!(offered, SHELL_TOOL);
     }
 
     /// Each text is what the model read before a refusal came with it.

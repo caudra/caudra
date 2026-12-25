@@ -492,6 +492,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
 
+    use caudra_agent::permissions::SpaceBlock;
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::limits::Refusal;
     use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent};
@@ -620,6 +621,13 @@ mod tests {
         let mut out = Vec::new();
         perform(state, &config, action, json, &mut out)?;
         Ok(String::from_utf8(out)?)
+    }
+
+    /// Runs `command`, which starts with `caudra space`, as a shell reads it.
+    fn pasted(state: &StateDir, command: &str) {
+        let words = shell_words::split(command).unwrap();
+        let args: Vec<_> = words[2..].iter().map(String::as_str).collect();
+        ran(state, &args).unwrap();
     }
 
     fn shown_json(state: &StateDir, space: &str) -> Value {
@@ -856,11 +864,33 @@ mod tests {
                 .update(id, None, ACTOR, |space| space.limits = limits)
                 .unwrap();
             let command = owner::allow_command(&refusal(part).unwrap()).unwrap();
-            let words = shell_words::split(&command).unwrap();
-            let args: Vec<_> = words[2..].iter().map(String::as_str).collect();
-            ran(&state, &args).unwrap();
+            pasted(&state, &command);
             assert_eq!(refusal(part), None, "{command}");
         }
+    }
+
+    #[test_case("file_read" ; "of_caudra")]
+    #[test_case("mcp:my server.list issues" ; "of_a_server_with_blanks")]
+    fn the_command_after_no_blocks_the_tool(tool: &str) {
+        let (_directory, state) = nested();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let space = spaces.tree().unwrap().at(INNER_PATH).unwrap();
+        let allows = || {
+            let view = SpaceView::of(space, Arc::new(spaces.tree().unwrap())).unwrap();
+            view.limits().allows(LimitPart::Tool, tool)
+        };
+        assert!(allows());
+
+        let offered = SpaceBlock {
+            space,
+            path: INNER_PATH.to_owned(),
+            tool: tool.to_owned(),
+        };
+        let command = owner::block_command(&offered).unwrap();
+        pasted(&state, &command);
+
+        assert!(!allows(), "{command}");
     }
 
     #[test]
