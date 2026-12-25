@@ -882,7 +882,7 @@ fn settled_space(
             ) if caller.is_some() => bail!(OWN_SPACE),
             Err(EnterError::Unconfirmed(guess)) => {
                 let Some(belongs) = ask(&guess)? else {
-                    return Err(EnterError::Unconfirmed(guess).into());
+                    bail!(guess.commands());
                 };
                 projects::answer(storage, cwd, guess.project, belongs)?;
             }
@@ -2462,6 +2462,7 @@ mod tests {
     const PROJECT: &str = "website";
     const ASKED_AN_AGENT: &str = "an agent was asked where the folder belongs";
     const ASKED_AGAIN: &str = "the folder was asked about a second time";
+    const UNBIND: &str = "caudra project unbind";
     const PATTERN_TEST_SOURCE: &str = "history-test";
     const PATTERN_TEST_ANALYSIS: &str = "test-analysis/v1";
     const PATTERN_TEST_COMMAND: &str = "fixture-command";
@@ -3136,7 +3137,8 @@ mod tests {
     fn a_guessed_project_is_asked_about_once(belongs: bool) {
         let spaces = Divided::new(DecidedBy::Auto);
         let expected = if belongs { spaces.other } else { GENERAL };
-        assert!(spaces.started(|_| Ok(None)).is_err());
+        let unanswered = spaces.started(|_| Ok(None)).unwrap_err();
+        assert!(unanswered.to_string().contains(UNBIND), "{unanswered}");
 
         let first = spaces.started(|_| Ok(Some(belongs))).unwrap();
         let second = spaces.started(|_| panic!("{ASKED_AGAIN}")).unwrap();

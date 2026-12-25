@@ -79,8 +79,8 @@ pub enum EnterError {
         asked: String,
     },
     #[error(
-        "this folder looks like the project {:?} in {:?}; start a session with `--space {:?}` to work there, or run `caudra project unbind` if it is another project",
-        .0.name, .0.home, .0.home
+        "this folder looks like the project {:?} in {:?}; start a new session there, and Caudra asks whether it is",
+        .0.name, .0.home
     )]
     Unconfirmed(Box<Guess>),
 }
@@ -98,6 +98,16 @@ pub struct Guess {
     pub space: SpaceId,
     /// The path of that space.
     pub home: String,
+}
+
+impl Guess {
+    /// What a session that cannot start says where nobody can be asked.
+    pub fn commands(&self) -> String {
+        let Self { name, home, .. } = self;
+        format!(
+            "this folder looks like the project {name:?} in {home:?}; start a session with `--space {home:?}` to work there, or run `caudra project unbind` if it is another project"
+        )
+    }
 }
 
 impl From<SessionError> for EnterError {
