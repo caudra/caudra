@@ -2299,7 +2299,7 @@ fn space_id(row: &Row<'_>, index: usize) -> Result<SpaceId, SessionError> {
     parse_space(&row.get::<_, String>(index)?)
 }
 
-fn parse_space(text: &str) -> Result<SpaceId, SessionError> {
+pub(crate) fn parse_space(text: &str) -> Result<SpaceId, SessionError> {
     text.parse().map_err(|error| corrupt(ID_FIELD, error))
 }
 

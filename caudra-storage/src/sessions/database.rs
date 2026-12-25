@@ -2284,6 +2284,18 @@ const LISTING_FINGERPRINT_QUERY: &str = "SELECT id, title, cwd, model, pin_order
      FROM sessions ORDER BY updated_at DESC, id DESC";
 const LOCAL_SESSION_LOCATIONS_QUERY: &str = "SELECT id, title, cwd, updated_at, write_version FROM sessions \
      WHERE ?1 IS NULL OR cwd = ?1 ORDER BY updated_at DESC, id DESC";
+/// Looks the space up once the page is cut: `sessions_listing` does not hold it,
+/// so the inner query would read every session's row for it.
+const LOCAL_SESSION_PAGE_QUERY: &str = "SELECT page.*, \
+     (SELECT space_id FROM sessions WHERE id = page.id) FROM \
+     (SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
+      WHERE (?1 IS NULL OR cwd = ?1) \
+      AND (archived_at IS NOT NULL) = ?2 \
+      AND (?4 IS NULL OR (pin_order IS NULL) > (?3 IS NULL) \
+       OR ((pin_order IS NULL) = (?3 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?3, 0) \
+        OR (coalesce(pin_order, 0) = coalesce(?3, 0) \
+         AND (updated_at < ?4 OR (updated_at = ?4 AND id < ?5)))))) \
+      ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?6) AS page";
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
 /// and what each user turn spent and how long it took, keyed by the id of
@@ -5677,16 +5689,7 @@ impl SessionDatabase {
         let after_updated = after
             .map(|key| to_i64(key.updated_at, "sessions.updated_at"))
             .transpose()?;
-        let mut statement = self.connection.prepare(
-            "SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
-             WHERE (?1 IS NULL OR cwd = ?1) \
-             AND (archived_at IS NOT NULL) = ?2 \
-             AND (?4 IS NULL OR (pin_order IS NULL) > (?3 IS NULL) \
-              OR ((pin_order IS NULL) = (?3 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?3, 0) \
-               OR (coalesce(pin_order, 0) = coalesce(?3, 0) \
-                AND (updated_at < ?4 OR (updated_at = ?4 AND id < ?5)))))) \
-             ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?6",
-        )?;
+        let mut statement = self.connection.prepare(LOCAL_SESSION_PAGE_QUERY)?;
         let mut rows = statement.query(params![
             cwd,
             archived,
@@ -5697,9 +5700,8 @@ impl SessionDatabase {
         ])?;
         let mut listings = Vec::new();
         while let Some(row) = rows.next()? {
-            let id = id_from_row(row, 0)?;
             listings.push(SessionListing {
-                id,
+                id: id_from_row(row, 0)?,
                 title: row.get(1)?,
                 cwd: row.get(2)?,
                 model: row.get(3)?,
@@ -5711,7 +5713,10 @@ impl SessionDatabase {
                         .map(|at| from_i64(at, "sessions.archived_at"))
                         .transpose()?,
                 },
-                space: session_space(&self.connection, id)?,
+                space: row
+                    .get::<_, Option<String>>(7)?
+                    .map(|space| spaces::parse_space(&space))
+                    .transpose()?,
             });
         }
         Ok(listings)
@@ -20583,6 +20588,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     #[test_case(LISTING_FINGERPRINT_QUERY ; "fingerprint")]
     #[test_case(LOCAL_SESSION_LOCATIONS_QUERY ; "locations")]
+    #[test_case(LOCAL_SESSION_PAGE_QUERY ; "page")]
     fn a_session_listing_reads_only_the_listing_index(query: &str) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
