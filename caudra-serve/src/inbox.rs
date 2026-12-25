@@ -295,7 +295,8 @@ impl SpentBudgets {
         }
     }
 
-    fn spaces(&self) -> Result<&SpaceContext, Refusal> {
+    /// The spaces, from General.
+    pub(crate) fn spaces(&self) -> Result<&SpaceContext, Refusal> {
         if let Some(spaces) = self.spaces.get() {
             return Ok(spaces);
         }

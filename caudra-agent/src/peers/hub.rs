@@ -1153,19 +1153,15 @@ impl<S: MailStore> MailRouter<S> {
     /// and drains nothing; resuming answers the drain of every agent with
     /// mail waiting.
     pub fn set_paused(&self, paused: bool) -> Result<Option<MailTask>, String> {
-        let pins = {
+        {
             let mut state = lock(&self.0.state);
             state.store.set_paused(paused)?;
             state.paused = paused;
-            if paused {
-                return Ok(None);
-            }
-            let pins = state.store.waiting()?;
-            pins.into_iter()
-                .filter(|pin| state.draining.insert(pin.agent))
-                .collect()
-        };
-        Ok(self.drains(pins))
+        }
+        if paused {
+            return Ok(None);
+        }
+        self.offer_waiting()
     }
 
     pub fn hub(&self) -> &SenderNode {
@@ -3327,6 +3323,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
@@ -3378,6 +3375,7 @@ mod tests {
         RECIPIENT_RATE_LIMITED, Stage, WakeAdmission, usd_micros,
     };
     use crate::StoredSession;
+    use crate::hold::tests::Hold;
     #[cfg(unix)]
     use crate::peers::RequestIdentity;
     use crate::peers::commission::{
@@ -7080,6 +7078,9 @@ mod tests {
     }
 
     const DAILY_USD: f64 = 1.0;
+    const MODEL: &str = "anthropic/claude-opus-4-8";
+    const GENERAL_PAUSED: &str = "The space \"General\" is paused";
+    const GENERAL_SPENT: &str = "The space \"General\" has spent its budget";
     const HISTORY_PAGE: usize = 8;
     const ONE_RECORD: &str = "a retried publication must leave one record and one queued mail";
     const ATTESTED_ORIGIN: &str = "the hub must record the machine it attested the sender on";
@@ -7114,6 +7115,11 @@ mod tests {
     /// Installs a wake host that records each wake and waits for a release
     /// before it answers, and the hub's budgets.
     fn install_budgets(hub: &Hub) -> (flume::Receiver<AgentId>, flume::Sender<()>) {
+        install(hub, Budgets::default())
+    }
+
+    /// [`install_budgets`] with `budgets` as the hub's.
+    fn install(hub: &Hub, budgets: Budgets) -> (flume::Receiver<AgentId>, flume::Sender<()>) {
         let (entered, entered_rx) = flume::unbounded();
         let (release, release_rx) = flume::unbounded();
         hub.router.set_wake_host(
@@ -7121,7 +7127,7 @@ mod tests {
                 entered,
                 release: release_rx,
             }),
-            Some(Arc::new(Budgets::default())),
+            Some(Arc::new(budgets)),
         );
         (entered_rx, release)
     }
@@ -7239,6 +7245,65 @@ mod tests {
         release.send(()).unwrap();
         assert!(smol::block_on(hub.router.0.request_wake(&pin)));
         assert_eq!(entered.try_recv(), Ok(agent));
+    }
+
+    /// The budgets of a hub whose spaces are stored in `state`.
+    fn in_spaces(state: &StateDir) -> Budgets {
+        Budgets::new(SpaceContext::enter(state, None, GENERAL).unwrap())
+    }
+
+    #[test_case(Hold::Pause, GENERAL_PAUSED; "paused")]
+    #[test_case(Hold::SpentBudget, GENERAL_SPENT; "spent")]
+    fn a_held_home_space_holds_the_wake_with_its_reason(hold: Hold, reason: &str) {
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_owned());
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let agent = budgeted(&hub, holder.route.session, None, 1, 1);
+        (lock(&hub.router.0.state).store.revisions)
+            .get_mut(&agent)
+            .unwrap()
+            .definition
+            .model = Some(MODEL.into());
+        drop(holder);
+        queue_for_alias(&hub);
+        hold.begin(&state, GENERAL);
+        let (entered, release) = install(&hub, in_spaces(&state));
+        let pin = pin(&hub);
+
+        assert!(!smol::block_on(hub.router.0.request_wake(&pin)));
+        let rows = lock(&hub.router.0.state).store.queued(&agent).unwrap();
+        let problem = rows[0].problem.as_deref().unwrap();
+        assert!(problem.starts_with(reason), "{problem}");
+        assert!(entered.is_empty());
+
+        hold.end(&state, GENERAL);
+        release.send(()).unwrap();
+        assert!(smol::block_on(hub.router.0.request_wake(&pin)));
+        assert_eq!(entered.try_recv(), Ok(agent));
+    }
+
+    #[test]
+    fn mail_for_an_open_conversation_waits_until_its_space_resumes() {
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_owned());
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let agent = persistent(&hub, holder.route.session);
+        holder.receive(MailFrame::roster(vec![PeerInfo {
+            agent: Some(agent),
+            ..peer(&holder.route, Some(ALIAS))
+        }]));
+        install(&hub, in_spaces(&state));
+        Hold::Pause.begin(&state, GENERAL);
+        let sent = queue_for_alias(&hub);
+        assert!(holder.frames.is_empty());
+
+        Hold::Pause.end(&state, GENERAL);
+        run(hub.router.offer_waiting().unwrap());
+
+        let (_, received, _) = holder.durable_delivery();
+        assert_eq!(received.message_id, sent.message_id);
     }
 
     /// Publishes `delivery` on `TOPIC` from `node` and answers the hub's receipt.

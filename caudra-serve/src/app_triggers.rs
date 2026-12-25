@@ -9,7 +9,8 @@
 //! approved, recording what fell due again between handlers. A deny or an ask of the user's global
 //! permission rules refuses the handler, since no one is there to answer, and the ledger says
 //! which rule. While the space of an app is paused, its occurrences settle as skipped. A pass also
-//! tells the inbox when the budgets that are spent changed. One app or
+//! tells the inbox when the budgets that are spent changed, and offers the mail queued for agents
+//! again once a space changed or a UTC day began. One app or
 //! trigger that fails is logged and the others go on. Stopping the server
 //! cancels the run in progress; an occurrence it leased and never started is leased again by the
 //! next server.
@@ -76,6 +77,7 @@ use caudra_config::load_global_permissions;
 use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::apps::AppBinding;
+use caudra_storage::chains::day_of;
 use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -770,6 +772,8 @@ pub(crate) struct Triggers {
     routes: Mutex<HashMap<String, RouteWindow>>,
     /// What apps depended on at the last pass, which held-back occurrences wait to move.
     stamp: Mutex<Option<DependencyStamp>>,
+    /// The revision of the spaces and the UTC day that queued mail was last offered at.
+    offered: Mutex<Option<(u64, u64)>>,
     /// How many passes ended, which a test waits on for a run to settle.
     #[cfg(test)]
     passes: watch::Sender<u64>,
@@ -793,6 +797,7 @@ impl Triggers {
             deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
             routes: Mutex::default(),
             stamp: Mutex::default(),
+            offered: Mutex::default(),
             #[cfg(test)]
             passes: watch::Sender::new(0),
         }
@@ -888,10 +893,13 @@ impl Triggers {
             tracing::warn!(%error, "could not prune the apps' settled occurrences");
         }
         self.release_on_change(&apps, clock());
-        if let Some(mail) = &self.mail
-            && let Err(error) = mail.budgets.tell()
-        {
-            tracing::warn!(%error, "could not read the spent budgets for the inbox");
+        if let Some(mail) = &self.mail {
+            if let Err(error) = mail.budgets.tell() {
+                tracing::warn!(%error, "could not read the spent budgets for the inbox");
+            }
+            if let Err(error) = self.offer_on_change(mail, now_ms) {
+                tracing::warn!(%error, "could not offer the mail agents wait for again");
+            }
         }
         let dependencies = Dependencies::read(&self.state_dir);
         let claim = match apps.claim(&self.holder, clock(), &policy, CLAIM_BATCH) {
@@ -986,6 +994,23 @@ impl Triggers {
                 tracing::warn!(%error, "could not release the apps' occurrences that wait on a dependency");
             }
         }
+    }
+
+    /// Offers the mail queued for agents again at the first pass, and once the spaces or the UTC
+    /// day moved, since the pause or the budget that held it may be over.
+    fn offer_on_change(&self, mail: &MailIngress, now_ms: u64) -> Result<(), String> {
+        let spaces = (mail.budgets.spaces())
+            .and_then(SpaceContext::current)
+            .map_err(|error| error.to_string())?;
+        let now = Some((spaces.tree().revision(), day_of(now_ms)));
+        let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
+        if *offered != now {
+            if let Some(drains) = mail.router.offer_waiting()? {
+                self.commissioner.runtime.spawn(drains);
+            }
+            *offered = now;
+        }
+        Ok(())
     }
 
     /// Records the schedules due at `now_ms`, logging each app or trigger that could not be.

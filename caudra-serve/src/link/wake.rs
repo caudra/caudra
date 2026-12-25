@@ -74,12 +74,19 @@ impl LinkHub {
         let Some(router) = self.mail_router() else {
             return;
         };
+        let spaces = match self.budgets.spaces() {
+            Ok(spaces) => spaces.clone(),
+            Err(error) => {
+                tracing::error!(%error, "the spaces did not open, so mail wakes no agent");
+                return;
+            }
+        };
         let waker = AgentWaker {
             links: Arc::downgrade(self),
             own,
             runtime,
         };
-        router.set_wake_host(Arc::new(waker), Some(Arc::new(Budgets::default())));
+        router.set_wake_host(Arc::new(waker), Some(Arc::new(Budgets::new(spaces))));
     }
 
     /// The node that opens an agent pinned to `node` in `cwd`, `new` when

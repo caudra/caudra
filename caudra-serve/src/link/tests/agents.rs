@@ -21,7 +21,8 @@ use caudra_agent::peers::{
 };
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_storage::StateDir;
-use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
+use caudra_storage::agents::{AgentDefinition, AgentRegistry, Lifecycle, WakeLimits};
+use caudra_storage::chains::DAY_MS;
 use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef, SpaceId};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
@@ -130,6 +131,7 @@ const OTHER_SPACE: &str = "Client";
 const SPACE_PLACEHOLDER: &str = "{space}";
 const DOLLAR: f64 = 1.0;
 const DOLLAR_SPENT: &str = "The space \"Release\" has spent its budget of $1 a day";
+const SPACE_PAUSED: &str = "The space \"Release\" is paused";
 const TESTER: &str = "tester";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
@@ -931,6 +933,66 @@ fn a_spent_budget_moves_the_inbox_version() {
     let told = after_a_pass();
     assert!(told > before, "{told}");
     assert_eq!(after_a_pass(), told);
+}
+
+/// Pauses the space of `agent`, or lets it run again.
+fn pause_home(rig: &Rig, agent: &AgentId, paused: bool) {
+    let registry = AgentRegistry::open(&rig.hub.state_dir).unwrap();
+    let space = registry.home(agent).unwrap();
+    (registry.spaces())
+        .update(space, None, TESTER, |space| space.paused = paused)
+        .unwrap();
+}
+
+/// A hub that holds mail for the agent it answers, whose space is paused.
+fn holding_for_a_paused_space() -> (Rig, AgentId) {
+    let rig = routing_mail(None);
+    let (agent, shared) = shared_agent(&rig);
+    pause_home(&rig, &agent, true);
+    mail(&Machine::linked(&rig), &shared);
+    noted(&rig, &agent, SPACE_PAUSED);
+    (rig, agent)
+}
+
+#[test]
+fn a_pass_offers_held_mail_again_after_a_resume() {
+    let (rig, agent) = holding_for_a_paused_space();
+    pass(&rig, now_ms());
+
+    pause_home(&rig, &agent, false);
+    pass(&rig, now_ms());
+
+    noted(&rig, &agent, NO_AGENT_HOST);
+}
+
+/// The agent's own pause, lifted without telling the hub, stands for a budget
+/// that starts over.
+#[test]
+fn a_pass_offers_held_mail_again_on_a_new_utc_day() {
+    let rig = routing_mail(None);
+    let (agent, shared) = shared_agent(&rig);
+    let set = |lifecycle| {
+        let mut registry = AgentRegistry::open(&rig.hub.state_dir).unwrap();
+        registry.set_lifecycle(&agent, lifecycle, now_ms()).unwrap();
+    };
+    set(Lifecycle::Paused);
+    mail(&Machine::linked(&rig), &shared);
+    pass(&rig, now_ms());
+    set(Lifecycle::Active);
+
+    pass(&rig, now_ms() + DAY_MS);
+
+    noted(&rig, &agent, NO_AGENT_HOST);
+}
+
+#[test]
+fn a_restarted_hub_offers_held_mail_again() {
+    let (rig, agent) = holding_for_a_paused_space();
+    pause_home(&rig, &agent, false);
+
+    let rig = Rig::around(rig.hub.restart_with_access(messaging(None)));
+
+    noted(&rig, &agent, NO_AGENT_HOST);
 }
 
 /// Queues work on the hub's history for a group of `space` that a member
