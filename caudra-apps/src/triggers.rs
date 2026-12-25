@@ -197,8 +197,8 @@ pub enum Received {
     /// The trigger started its most runs in the window, counting the occurrences waiting to run;
     /// nothing was recorded, so the sender may deliver again later.
     Limited,
-    /// The trigger is paused: recorded as skipped under this occurrence key, so nothing runs it,
-    /// now or when the trigger resumes.
+    /// The trigger or its app is paused: recorded as skipped under this occurrence key, so
+    /// nothing runs it, now or when that resumes.
     Paused(String),
 }
 
@@ -509,8 +509,9 @@ impl Apps {
 
     /// Verifies a delivery to the webhook trigger `trigger` of the app `name` with the secret
     /// the trigger names, which `host` resolves, the way the trigger's scheme signs, and records
-    /// it to run. A delivery signed before is a duplicate, whatever the budget. A delivery to no
-    /// hook is checked against a stand-in key, so it takes as long as one to a hook. Blocks.
+    /// it to run, or as skipped while `paused` says why nothing of the app runs or the trigger
+    /// itself is paused. A delivery signed before is a duplicate, whatever the budget. A delivery
+    /// to no hook is checked against a stand-in key, so it takes as long as one to a hook. Blocks.
     pub fn receive_webhook(
         &self,
         name: &str,
@@ -518,6 +519,7 @@ impl Apps {
         delivery: &Delivery<'_>,
         policy: &TriggerPolicy,
         host: &dyn AppHost,
+        paused: Option<&str>,
     ) -> Result<Received, Unreceived> {
         let unknown = |refusal| {
             webhook::check_miss(delivery);
@@ -553,7 +555,7 @@ impl Apps {
                     scheduled_for: delivery.received_at,
                     status: OccurrenceStatus::Pending,
                     event: Some(&event),
-                    detail: None,
+                    detail: paused,
                 },
                 &policy.budget(delivery.received_at),
                 PAUSED,

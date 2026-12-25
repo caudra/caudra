@@ -176,7 +176,7 @@ pub fn home_host(
 }
 
 /// What an app is told of a call that the limits it runs under refuse.
-fn refused(refusal: Refusal) -> HostFailure {
+pub fn refused(refusal: Refusal) -> HostFailure {
     HostFailure::new(FailureKind::Refused, refusal.to_string())
 }
 
