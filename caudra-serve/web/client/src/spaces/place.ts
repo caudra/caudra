@@ -1,10 +1,10 @@
-import { nodeOf } from "@/lib/node"
-import { groupProject, placeLabel } from "@/projects/api"
+import { nodeOf, type NodeId } from "@/lib/node"
+import { checkoutAt, groupProject, placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import type { Candidate } from "@/sessions/send-to"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { divided } from "@/spaces/model"
-import { sessionSpace } from "@/spaces/scope"
+import { askedSpace, sessionSpace } from "@/spaces/scope"
 import { PICKED_SPACE, placeInSpace, spaceBefore, spaceLabel } from "@/spaces/text"
 import { machineLabel, projectNode, projectsOf, type AppState } from "@/store"
 
@@ -21,6 +21,12 @@ export interface PlaceInSpace {
 export function pickedHome(state: AppState): SpaceId {
   const { group } = state
   return (group && groupProject(group, projectsOf(state, nodeOf(group)) ?? [])?.spaces?.[0]) ?? GENERAL
+}
+
+/** The space a new chat in `cwd` on `node` opens in, as far as the page knows: the one it asks for, else the home of the
+ * project there. */
+export function openingSpace(state: AppState, node: NodeId, cwd: string): SpaceId | undefined {
+  return askedSpace(state, node, cwd) ?? checkoutAt(cwd, projectsOf(state, node) ?? [])?.project.spaces?.[0]
 }
 
 /** Where `session` works, in a list that leaves the space `unnamed` out. */

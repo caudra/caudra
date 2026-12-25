@@ -6,17 +6,18 @@ import { createRoot, type Root } from "react-dom/client"
 import type { ChatPlacement } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import type { Project, ProjectSession } from "@/projects/api"
+import { PLACE_SEPARATOR, type Project, type ProjectSession } from "@/projects/api"
 import type { SessionMatch } from "@/sessions/api"
-import { GROUP_LABELS, SEARCH_SESSIONS, SEARCHING, type Build } from "@/sessions/send-to"
+import { GROUP_LABELS, NEW_SESSION, SEARCH_SESSIONS, SEARCHING, type Build } from "@/sessions/send-to"
 import type { LinkedNode } from "@/nodes/api"
 import { nodeIdSchema } from "@/lib/node"
 import { sourceKey, type Source } from "@/sessions/source"
+import { CANARY, CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { appRouter } from "#web/router"
 import { toastsFromNow } from "#web/test/toasts"
 import { SEARCH_DELAY_MS } from "@/sessions/use-candidates"
-import { ADD_TO_SESSION, CHOOSE_SESSION, NEW_SESSION_PROJECT, SendToSession } from "./send-to-session"
+import { ADD_TO_SESSION, CHOOSE_PROJECT, CHOOSE_SESSION, NEW_SESSION_PROJECT, SendToSession } from "./send-to-session"
 import { addedText, OPEN_CHAT, useSendTo, type SendToOptions } from "./use-send-to"
 
 declare global {
@@ -94,6 +95,8 @@ async function mount(source: Source, build: Build, setup: Partial<AppState> = {}
 
 const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent === name || node.getAttribute("aria-label") === name)!
 const search = () => document.querySelector<HTMLInputElement>(`input[aria-label="${SEARCH_SESSIONS}"]`)!
+const starter = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent?.startsWith(NEW_SESSION))!
+const projectChoice = () => document.querySelector<HTMLSelectElement>(`select[aria-label="${NEW_SESSION_PROJECT}"]`)!
 const rows = () => [...document.querySelectorAll<HTMLElement>('[role="option"][data-session-id]')].map((row) => row.dataset.sessionId)
 const groupLabels = () => [...document.querySelectorAll('[role="listbox"] [role="group"]')].map((group) => document.getElementById(group.getAttribute("aria-labelledby")!)!.textContent)
 
@@ -195,21 +198,64 @@ test("typing filters the sessions and adds what the server finds, older and arch
   expect(document.querySelector('[role="status"]')).toBeNull()
 })
 
+const projectNames = () => [...projectChoice().options].map(({ textContent }) => textContent)
+
+async function chooseProject(name: string) {
+  const project = projectChoice()
+  await act(async () => {
+    project.value = [...project.options].find(({ textContent }) => textContent === name)!.value
+    project.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+}
+
 test("Ctrl+Enter starts a session in the project picked for a source with none, the last one used first", async () => {
   const { store, newSession } = await mount(APP_SOURCE, () => ({ context: RUN_LOG }), { lastProject: { node: SELF_NODE, root: SECOND_ROOT } })
   await openPicker()
-  const project = document.querySelector<HTMLSelectElement>(`select[aria-label="${NEW_SESSION_PROJECT}"]`)!
-  expect(project.selectedOptions[0]?.textContent).toBe(SECOND.name)
+  expect(projectChoice().selectedOptions[0]?.textContent).toBe(SECOND.name)
 
-  await act(async () => {
-    project.value = project.options[0]!.value
-    project.dispatchEvent(new Event("change", { bubbles: true }))
-  })
+  await chooseProject(APP.name)
   await press("Enter", { ctrlKey: true })
 
   expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, "tab"]])
   expect(store.getState().drafts[STARTED]?.attachments.map((attachment) => attachment.name)).toEqual([RUN_LOG.label])
   expect(store.getState().lastProject).toEqual({ node: SELF_NODE, root: ROOT })
+})
+
+const IN_SPACES = { spaces: TEST_SPACES, projectTree: [{ ...APP, spaces: [CLIENT] }, { ...SECOND, spaces: [RELEASE] }], lastProject: { node: SELF_NODE, root: SECOND_ROOT } }
+
+test("a new session starts in a project of the picked space, and its button names the space it opens in", async () => {
+  const { newSession } = await mount(APP_SOURCE, () => ({ context: RUN_LOG }), { ...IN_SPACES, space: CLIENT })
+  await openPicker()
+
+  expect([starter().textContent, projectChoice().selectedOptions[0]?.textContent]).toEqual([`${NEW_SESSION} in Client`, APP.name])
+  await chooseProject(SECOND.name)
+  expect(starter().textContent).toBe(`${NEW_SESSION} in Release`)
+  await act(async () => starter().click())
+  expect(newSession.mock.calls).toEqual([[SECOND_ROOT, undefined, SELF_NODE, "tab"]])
+})
+
+test("in a picked space without a project a new session waits until one is chosen", async () => {
+  await mount(APP_SOURCE, () => ({ context: RUN_LOG }), { ...IN_SPACES, space: CANARY })
+  await openPicker()
+
+  expect([starter().disabled, projectNames(), projectChoice().selectedIndex]).toEqual([true, [CHOOSE_PROJECT, APP.name, SECOND.name], 0])
+  await chooseProject(APP.name)
+  expect([starter().disabled, projectNames()]).toEqual([false, [APP.name, SECOND.name]])
+})
+
+test("without a project there is none to choose for a new session", async () => {
+  await mount(APP_SOURCE, () => ({ context: RUN_LOG }), { projectTree: [] })
+  await openPicker()
+
+  expect([starter().disabled, projectNames()]).toEqual([true, []])
+})
+
+test("a source with a project cuts the space of its new session apart from the project", async () => {
+  await mount(FILE, fileBuild, IN_SPACES)
+  await openPicker()
+
+  expect(starter().textContent).toBe(`${NEW_SESSION} in Client${PLACE_SEPARATOR}${APP.name}`)
+  expect([...starter().querySelectorAll(".truncate")].map(({ textContent }) => textContent)).toEqual([`${NEW_SESSION} in Client`, APP.name])
 })
 
 const LAB = nodeIdSchema.parse("node_38phrs88j1p40fz73ewyzqpehv")
