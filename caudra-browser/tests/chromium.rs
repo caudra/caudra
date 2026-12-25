@@ -284,8 +284,13 @@ try { const request = new XMLHttpRequest(); request.open('GET', 'data:text/plain
 if (blocked && origin === 'null') document.body.style.background = '#0f0';
 fetch('data:text/plain,x').then(() => { document.body.style.background = '#f00'; });
 </script>"#;
+/// Green where the page cannot open a WebRTC connection.
+const CALLING_PAGE: &str = r#"<!doctype html><style>body { margin: 0; background: #f00 }</style><body><script>
+try { new RTCPeerConnection(); } catch { document.body.style.background = '#0f0'; }
+</script>"#;
 const BLOCKED: &str = "blocked";
 const BLOCKED_COLOUR: [u8; 3] = [0, 255, 0];
+const CONNECTED_COLOUR: [u8; 3] = [255, 0, 0];
 const LIGHT_COLOUR: [u8; 3] = [0, 0, 255];
 const DARK_COLOUR: [u8; 3] = [255, 255, 0];
 const RENDER_ESCAPED: &str = "the render reached the network or ran outside an opaque origin";
@@ -4907,6 +4912,21 @@ async fn a_render_lacks_only_what_the_agents_policy_blocks() {
 
     assert!(allowed.connections() > 0);
     assert_eq!(blocked.connections(), 0);
+}
+
+#[test_case(false, CONNECTED_COLOUR ; "without_a_policy")]
+#[test_case(true, BLOCKED_COLOUR ; "under_the_agents_policy")]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_render_without_a_policy_opens_webrtc(held: bool, colour: [u8; 3]) {
+    let Some(lab) = lab() else { return };
+    if held {
+        lab.block(PIXEL_PATH);
+    }
+    let frame = Frame::new(None, None, false, Theme::Light).unwrap();
+
+    let image = render(&lab, CALLING_PAGE, frame, false).await;
+
+    assert_eq!(centre(&image), colour);
 }
 
 /// The engine of the lab site's own filter list, downloaded as a profile's would be.
