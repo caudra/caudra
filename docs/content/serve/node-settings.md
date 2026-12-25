@@ -184,7 +184,7 @@ Sign-in works as on a [headless machine](/docs/mcp/#headless-machines). Open the
 | `Lent by the hub` | Read-only [borrowed entries](/docs/secrets/#secrets-from-the-hub) with label, kind, and status. `Active` reaches commands. `Overridden` means the node's own value wins. `Unavailable` means the link is down. `Refused` includes the reason. |
 | `From the lending list` | Replaces `Lent by the hub` on the server. For each [variable name](/docs/serve/hub/#hub-env-and-secrets), choose the entry for server shell commands or `None`, as in `Manage nodes…` under `This hub`. |
 | `Variables` | `[agent.shell_env]` entries under `set`. `Add variable`, `Edit`, and `Delete` change them. References appear as `{env:}` or `{file:}`. Literal values stay masked until `Reveal`. |
-| `Secrets` | Remembered and per-session secrets by name, scope, and time left. Each offers `Replace`, `Renew 24 h`, `Move to all sessions`, and `Delete` as applicable. `Add secret` saves one for all sessions. |
+| `Secrets` | Remembered and per-session secrets by name, scope, and time left. Each offers `Replace`, `Renew 24 h`, `Move to all sessions`, and `Delete` as applicable. `Add secret` saves one for all sessions. If you use [spaces](/docs/secrets/#secrets-and-spaces), `Move to all sessions` covers the sessions in the space of that session, and `Add secret` those in `General`. |
 | `Forwarded from this machine` | `pass` patterns and node environment variables by name, each with a switch to forward it. |
 
 The node returns only literal `set` values on request and audits each reveal by name. Writes require the read's `ETag` in `If-Match`.
