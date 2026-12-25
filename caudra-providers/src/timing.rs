@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use caudra_config::providers::{ProvidersConfig, base_url_env_var};
+use caudra_config::spaces::SpaceContext;
 use flume::Sender;
 use futures_lite::future;
 use serde_json::Value;
@@ -502,9 +503,10 @@ impl Provider for Timed {
     fn failover<'a>(
         &'a self,
         error: &'a AgentError,
+        space: Option<&'a SpaceContext>,
         cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Failover> {
-        self.inner.failover(error, cache_key)
+        self.inner.failover(error, space, cache_key)
     }
 
     fn refused_provider_account(
@@ -529,7 +531,6 @@ impl Provider for Timed {
 
 #[cfg(test)]
 mod tests {
-    use caudra_config::spaces::SpaceContext;
     use flume::Receiver;
     use test_case::test_case;
 

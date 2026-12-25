@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::Provider;
 use caudra_providers::provider_accounts::{Failover, Reroute};
 use caudra_providers::retry::{Budget, MAX_RETRIES, RetryDecision, RetryState};
@@ -828,10 +829,11 @@ enum Recovery {
 async fn fail_over(
     provider: &dyn Provider,
     error: &AgentError,
+    space: Option<&SpaceContext>,
     cache_key: Option<&CacheKey>,
     event_tx: Option<&EventSender>,
 ) -> Recovery {
-    match provider.failover(error, cache_key).await {
+    match provider.failover(error, space, cache_key).await {
         Failover::Switched => Recovery::Switched,
         Failover::Reroute(reroute) => Recovery::Rerouted(reroute),
         Failover::Stay { exhausted } => {
@@ -1256,7 +1258,8 @@ async fn stream_with_retry_inner(
             }
             Err(e) => {
                 emit_api_error(model, &e, retry.state.attempts() + 1, started.elapsed());
-                let switched = match fail_over(provider, &e, cache_key, event_tx).await {
+                let space = opts.space.as_ref();
+                let switched = match fail_over(provider, &e, space, cache_key, event_tx).await {
                     Recovery::Rerouted(reroute) => {
                         if let Some(runs) = speculative {
                             runs.abandon_unfinished();

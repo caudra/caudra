@@ -249,10 +249,11 @@ impl Harness {
     }
 
     fn failover(&self, key: &str, error: &AgentError) -> Failover {
-        smol::block_on(
-            self.router
-                .failover(error, Some(&CacheKey::task(None, key))),
-        )
+        smol::block_on(self.router.failover(
+            error,
+            self.opts.space.as_ref(),
+            Some(&CacheKey::task(None, key)),
+        ))
     }
 
     fn refused(&self, key: &str) -> Option<RefusedProviderAccount> {
@@ -411,6 +412,17 @@ fn rate_limits_switch_only_when_the_wait_is_long(wait: Duration, expected: Failo
         (failover, harness.last_served()),
         (expected, next.to_owned())
     );
+}
+
+#[test]
+fn a_refusal_without_a_conversation_blames_an_account_the_space_allows() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.block(PRIMARY);
+    let error = refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT));
+    let space = harness.opts.space.as_ref();
+    smol::block_on(harness.router.failover(&error, space, None));
+    let blamed = |name| harness.state.health.get(name).blocked_until.is_some();
+    assert_eq!((blamed(PRIMARY), blamed(SECONDARY)), (false, true));
 }
 
 #[test_case(ProviderAccountSelection::Auto, None ; "auto_without_retry_after")]
@@ -737,6 +749,21 @@ fn a_pinned_provider_is_never_left() {
     home.send(SESSION).unwrap();
 
     assert_eq!(home.served(), vec![PRIMARY, PRIMARY]);
+}
+
+#[test]
+fn a_provider_whose_only_subscription_is_blocked_is_not_left_for_another() {
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
+    let mut home = Harness::on(HOME_SLUG, &[PRIMARY], ProviderAccountSelection::Auto).across(
+        HOME_MODEL,
+        &[HOME_MODEL, AWAY_MODEL],
+        &[&away],
+    );
+    home.block(PRIMARY);
+
+    let error = home.send(SESSION).unwrap_err().to_string();
+
+    assert!(error.contains(BLOCKING_TASK), "{error}");
 }
 
 #[test]

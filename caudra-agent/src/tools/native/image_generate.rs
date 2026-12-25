@@ -24,7 +24,7 @@ use caudra_providers::images::{
     ImageUsage, generate, image_cost, image_entry, image_pricing, resolve_backend, select,
 };
 use caudra_providers::spending::{self, Charge};
-use caudra_providers::{Billing, ImageMediaType, ImageSource, TokenUsage};
+use caudra_providers::{AgentError, Billing, ImageMediaType, ImageSource, TokenUsage};
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::media::MediaStore;
@@ -300,14 +300,21 @@ impl ImageGenerateCall {
         let configured = ctx.config.images.model.clone();
         let space = ctx.space.clone();
         let (spec, endpoint) = smol::unblock(move || {
-            let dir = StateDir::resolve().map_err(|error| error.to_string())?;
-            let selection = select(&dir, configured.as_ref(), &ProvidersConfig::load())
-                .map_err(|error| error.to_string())?;
-            let endpoint = resolve_backend(&dir, &selection.backend, space.shown().limits())
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>((selection.spec, endpoint))
+            let dir = StateDir::resolve().map_err(|error| AgentError::Config {
+                message: error.to_string(),
+            })?;
+            let view = space.current()?;
+            let limits = view.limits();
+            let providers = ProvidersConfig::load();
+            let selection = select(&dir, configured.as_ref(), &providers, limits)?;
+            let endpoint = resolve_backend(&dir, &selection.backend, limits)?;
+            Ok::<_, AgentError>((selection.spec, endpoint))
         })
-        .await?;
+        .await
+        .map_err(|error| match error {
+            AgentError::Refused(refusal) => ToolError::from(*refusal),
+            error => ToolError::from(error.to_string()),
+        })?;
         let entry = image_entry(&spec.backend, &[&spec.model]);
         if let Some(entry) = &entry {
             check_request(

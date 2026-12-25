@@ -16,6 +16,7 @@ use caudra_config::api_key::{ApiKeyError, ApiKeySetting};
 use caudra_config::providers::{
     ProvidersConfig, builtin_provider, custom_api_key_env, global_providers_path,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::{UNGROUPED, endpoint_label};
 use caudra_storage::thinking::{self, StoredThinking};
@@ -643,12 +644,14 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Called with a failed request's error before the agent waits to retry
-    /// it. A provider with several provider accounts may move the conversation `key`
-    /// names to another one, so the retry should go out at once.
+    /// Called with the error of a request made in `space`, before the agent
+    /// waits to retry it. A provider with several provider accounts may move the
+    /// conversation `cache_key` names to another one, so the retry should go out
+    /// at once.
     fn failover<'a>(
         &'a self,
         _error: &'a AgentError,
+        _space: Option<&'a SpaceContext>,
         _cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Failover> {
         Box::pin(async { Failover::STAY })

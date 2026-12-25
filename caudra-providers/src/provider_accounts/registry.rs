@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use caudra_config::api_key::{ApiKeySetting, env_key};
-use caudra_config::limits::{Blocked, EffectiveLimits, LimitPart};
+use caudra_config::limits::{Blocked, EffectiveLimits, LimitPart, Refusal};
 use caudra_config::providers::{
     ProviderAccountDef, ProviderDef, ProvidersConfig, QuotaWindowName, SwitchStrategy,
     SwitchingDef, global_providers_path,
@@ -1487,7 +1487,7 @@ pub fn invalidate(provider: Option<&str>) {
 pub(crate) fn check_account(
     limits: &EffectiveLimits,
     provider: &str,
-    name: &ProviderAccountName,
+    name: impl fmt::Display,
 ) -> Result<(), Blocked> {
     limits.check(LimitPart::ProviderAccount, &format!("{provider}:{name}"))
 }
@@ -1523,19 +1523,16 @@ fn provider_account_where(
     })
 }
 
-/// Why no account of `provider` signs a request held to `limits`: they block
-/// one, or else `missing`.
+/// Why no account signs a request held to `limits`: they block `unlimited`,
+/// which would without them, or else `missing`.
 pub(crate) fn no_account(
-    provider: &str,
     limits: &EffectiveLimits,
+    unlimited: Option<ResolvedProviderAccount>,
     missing: AgentError,
 ) -> AgentError {
-    slug_state(provider)
-        .ok()
-        .and_then(|state| blocked_account(&state.snapshot(), provider, limits))
-        .map_or(missing, |blocked| AgentError::Config {
-            message: blocked.to_string(),
-        })
+    unlimited
+        .and_then(|account| check_account(limits, &account.id.provider, &account.id.name).err())
+        .map_or(missing, |blocked| Refusal::from(blocked).into())
 }
 
 /// The refusal of the first account of `snapshot` that `limits` block.

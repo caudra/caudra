@@ -40,7 +40,7 @@ use crate::types::{
     CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport, RequestOptions,
     StreamResponse,
 };
-use caudra_config::limits::EffectiveLimits;
+use caudra_config::limits::{EffectiveLimits, Refusal as SpaceRefusal};
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::provider_accounts::ProviderAccountSelection;
 
@@ -79,7 +79,6 @@ struct LineageState {
     pending: Option<(String, SwitchReason)>,
     /// Where the conversation may go once this provider runs out.
     cross: Option<Arc<CrossRoute>>,
-    space: Option<SpaceContext>,
     /// The provider account was renamed since the last request, which reports it.
     followed: bool,
 }
@@ -202,7 +201,7 @@ impl RoutedProvider {
         };
         let snapshot = router.state.snapshot();
         let provider_account = router
-            .preferred(&snapshot, "")
+            .preferred(&snapshot, "", None)
             .map(|routed| routed.provider_account)
             .or_else(|_| {
                 snapshot
@@ -333,20 +332,25 @@ impl RoutedProvider {
     }
 
     /// The provider account a request with no lineage goes to.
-    fn preferred(&self, snapshot: &PoolSnapshot, model_id: &str) -> Result<Routed, AgentError> {
+    fn preferred(
+        &self,
+        snapshot: &PoolSnapshot,
+        model_id: &str,
+        limits: Option<&EffectiveLimits>,
+    ) -> Result<Routed, AgentError> {
         let decision = self.decide(
             snapshot,
             model_id,
-            None,
+            limits,
             Lineage::New { parent: None },
             self.state.now_ms(),
         );
-        self.resolve(snapshot, decision, model_id, None)
+        self.resolve(snapshot, decision, model_id, limits)
     }
 
     fn preferred_instance(&self, model_id: &str) -> Result<Arc<dyn Provider>, AgentError> {
         let snapshot = self.state.snapshot();
-        let routed = self.preferred(&snapshot, model_id)?;
+        let routed = self.preferred(&snapshot, model_id, None)?;
         self.state
             .instance(&routed.provider_account, self.timeouts, &self.model_data)
     }
@@ -663,9 +667,7 @@ fn no_route_error(
     if reason == NoProviderAccountReason::NothingUsable
         && let Some(blocked) = limits.and_then(|limits| blocked_account(snapshot, slug, limits))
     {
-        return AgentError::Config {
-            message: blocked.to_string(),
-        };
+        return SpaceRefusal::from(blocked).into();
     }
     let pinned = match &snapshot.selection {
         ProviderAccountSelection::Pinned(name) => name.to_string(),
@@ -861,7 +863,6 @@ impl Provider for RoutedProvider {
                         prompt_tokens: standing.prompt_tokens(),
                         pending: None,
                         cross: opts.cross.clone(),
-                        space: opts.space.clone(),
                         followed: false,
                     },
                 );
@@ -957,7 +958,7 @@ impl Provider for RoutedProvider {
                     .cloned()
             }) {
             Some(provider_account) => provider_account,
-            None => self.preferred(&snapshot, &model.id)?.provider_account,
+            None => self.preferred(&snapshot, &model.id, None)?.provider_account,
         };
         self.state
             .instance(&provider_account, self.timeouts, &self.model_data)?
@@ -1007,7 +1008,7 @@ impl Provider for RoutedProvider {
         Box::pin(async move {
             let snapshot = self.state.snapshot();
             let preferred = self
-                .preferred(&snapshot, "")
+                .preferred(&snapshot, "", None)
                 .ok()
                 .map(|routed| routed.index);
             let mut order: Vec<usize> = preferred.into_iter().collect();
@@ -1060,7 +1061,7 @@ impl Provider for RoutedProvider {
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
             let snapshot = self.state.snapshot();
-            let routed = self.preferred(&snapshot, "")?;
+            let routed = self.preferred(&snapshot, "", None)?;
             let name = routed.provider_account.id.name.to_string();
             let usage = self
                 .state
@@ -1137,10 +1138,13 @@ impl Provider for RoutedProvider {
     fn failover<'a>(
         &'a self,
         error: &'a AgentError,
+        space: Option<&'a SpaceContext>,
         cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Failover> {
         Box::pin(async move {
             let key = cache_key.map(CacheKey::as_str);
+            let view = space.map(SpaceContext::held);
+            let limits = view.as_deref().map(SpaceView::limits);
             let snapshot = self.state.snapshot();
             let lineage = key.and_then(|key| {
                 self.state
@@ -1154,18 +1158,16 @@ impl Provider for RoutedProvider {
                             lineage.provider_account.clone(),
                             lineage.model.clone(),
                             lineage.cross.clone(),
-                            lineage.space.as_ref().map(SpaceContext::held),
                             lineage.prompt_tokens,
                         )
                     })
             });
-            let (current_name, model_id, cross, view, prompt_tokens) = match lineage {
+            let (current_name, model_id, cross, prompt_tokens) = match lineage {
                 Some(found) => found,
-                None => match self.preferred(&snapshot, "") {
+                None => match self.preferred(&snapshot, "", limits) {
                     Ok(routed) => (
                         routed.provider_account.id.name.to_string(),
                         String::new(),
-                        None,
                         None,
                         0,
                     ),
@@ -1176,7 +1178,6 @@ impl Provider for RoutedProvider {
                 return Failover::STAY;
             };
             let now_ms = self.state.now_ms();
-            let limits = view.as_deref().map(SpaceView::limits);
             let pinned = self.state.pinned(&snapshot, limits).is_some();
             let Some(refusal) = self.classify(error, &snapshot, current, &model_id, now_ms) else {
                 return Failover::STAY;
@@ -1314,7 +1315,7 @@ impl Provider for RoutedProvider {
 
     fn adjust_model(&self, model: &mut Model) {
         let snapshot = self.state.snapshot();
-        let Ok(routed) = self.preferred(&snapshot, &model.id) else {
+        let Ok(routed) = self.preferred(&snapshot, &model.id, None) else {
             return;
         };
         if let Ok(instance) =

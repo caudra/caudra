@@ -69,7 +69,7 @@ pub(super) fn subscription_auth(
         message: NOT_AUTHENTICATED.into(),
     };
     let provider_account = oauth_provider_account(PROVIDER, Some(limits))
-        .ok_or_else(|| no_account(PROVIDER, limits, missing()))?;
+        .ok_or_else(|| no_account(limits, oauth_provider_account(PROVIDER, None), missing()))?;
     let name = provider_account.id.name.to_string();
     let tokens = ProviderAccountStore::for_provider_account(&provider_account)?
         .ok_or_else(missing)?
