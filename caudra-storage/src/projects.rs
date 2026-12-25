@@ -34,6 +34,7 @@ use crate::{StateClass, StateDir, StorageError, atomic_write, sync_parent_dir};
 pub(crate) const GIT_MARKER: &str = ".git";
 pub const PROJECTS_DIR: &str = "projects";
 const GRAPHS_DIR: &str = "graphs";
+const HIDDEN_PREFIX: char = '.';
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -164,6 +165,33 @@ pub fn project_graphs_dir(state_dir: &StateDir, cwd: &Path) -> Result<PathBuf, S
     state_dir
         .for_class(StateClass::Persistent)
         .ensure_subdir(project_subdir(cwd).join(GRAPHS_DIR))
+}
+
+/// Whether notes or private graphs are kept for `cwd`'s project. Its plans do
+/// not count.
+pub fn keeps_documents(state_dir: &StateDir, cwd: &Path) -> bool {
+    let project = state_dir.persistent_path().join(project_subdir(cwd));
+    [MEMORIES_DIR, GRAPHS_DIR]
+        .iter()
+        .any(|kind| holds_files(&project.join(kind)))
+}
+
+/// Whether a file that is not hidden is somewhere in `directory`.
+fn holds_files(directory: &Path) -> bool {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(HIDDEN_PREFIX)
+        })
+        .any(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => holds_files(&entry.path()),
+            _ => true,
+        })
 }
 
 /// This machine's path-keyed id for `cwd`'s checkout, which names its state
@@ -532,6 +560,23 @@ mod tests {
         assert_eq!(plan.parent(), Some(plans.as_path()));
         assert_eq!(memories.parent(), plans.parent());
         assert!(memories.starts_with(&persistent));
+    }
+
+    #[test_case("memories/nested/note.md" => true; "a_note")]
+    #[test_case("graphs/plan.cgraph" => true; "a_private_graph")]
+    #[test_case("plans/quiet-river.md" => false; "a_plan")]
+    #[test_case("memories/.hidden" => false; "a_hidden_file")]
+    #[test_case("memories/nested/" => false; "an_empty_directory")]
+    fn notes_and_graphs_are_kept_for_a_project(entry: &str) -> bool {
+        let (_temp, base) = canonical_tempdir();
+        let state_dir = StateDir::from_path(base.join("state"));
+        let entry = own_state(&state_dir, &base).join(entry);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        match entry.to_string_lossy().ends_with('/') {
+            true => fs::create_dir_all(&entry).unwrap(),
+            false => fs::write(&entry, NEW_CONTENT).unwrap(),
+        }
+        keeps_documents(&state_dir, &base)
     }
 
     #[test]

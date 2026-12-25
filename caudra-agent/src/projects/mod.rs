@@ -406,8 +406,10 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    use caudra_storage::board::NewCard;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::ProjectRecord;
+    use caudra_storage::projects::project_document_dirs;
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
     use caudra_storage::spaces::{GENERAL, ItemKind};
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -416,6 +418,7 @@ mod tests {
 
     use super::*;
     use crate::StoredSession;
+    use crate::code::board::repository_key;
     use crate::spaces::tests::space;
 
     const ACTOR: &str = "test";
@@ -434,6 +437,7 @@ mod tests {
     const SOURCE: &str = "src";
     const SOURCE_SUBPATH: &str = "src/";
     const NAME: &str = "repo";
+    const NOTE: &str = "note.md";
     const START: u64 = 1_000_000;
     const SAME_PROJECT: &str = "both checkouts must bind to one project";
     const ONE_PROJECT: &str = "concurrent first lookups must create exactly one project";
@@ -534,6 +538,11 @@ mod tests {
         fn space_of(&self, session: SessionId) -> Option<SpaceId> {
             let database = open(&self.state).unwrap();
             database.spaces().session_space(session).unwrap()
+        }
+
+        fn home_of(&self, project: ProjectId) -> SpaceId {
+            let database = open(&self.state).unwrap();
+            database.project_registry().home(project).unwrap()
         }
 
         fn projects(&self) -> Vec<ProjectRecord> {
@@ -812,9 +821,73 @@ mod tests {
         let later = resolver.project_for(&root, GENERAL).unwrap();
 
         assert_eq!(later, made);
-        let tree = open(&fixture.state).unwrap().spaces().tree().unwrap();
-        let project = made.project.to_string();
-        assert_eq!(tree.home(ItemKind::Project, &project), space);
+        assert_eq!(fixture.home_of(made.project), space);
+    }
+
+    fn keep_a_note(fixture: &Fixture, folder: &Path) {
+        let [_, notes] = project_document_dirs(&fixture.state, folder);
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(NOTE), NOTE).unwrap();
+    }
+
+    fn keep_a_card(fixture: &Fixture, folder: &Path) {
+        let card = NewCard {
+            title: NAME.to_owned(),
+            ..NewCard::default()
+        };
+        let board = repository_key(folder).unwrap();
+        open(&fixture.state)
+            .unwrap()
+            .create_card(&board, card)
+            .unwrap();
+    }
+
+    #[test_case(keep_a_note, false ; "notes_and_no_match")]
+    #[test_case(keep_a_note, true ; "notes_and_a_marker_nobody_knows")]
+    #[test_case(keep_a_card, false ; "cards_and_no_match")]
+    #[test_case(keep_a_card, true ; "cards_and_a_marker_nobody_knows")]
+    fn a_project_made_for_a_folder_with_something_kept_belongs_to_general(
+        keep: fn(&Fixture, &Path),
+        marked: bool,
+    ) {
+        let fixture = Fixture::new();
+        keep(&fixture, &fixture.folder(FIRST));
+        let root = fixture.repository(FIRST);
+        if marked {
+            write_marker(&root, ProjectId::generate(), false).unwrap();
+        }
+        let space = space(&fixture.state, NAME);
+
+        let made = shared(&fixture.state).project_for(&root, space).unwrap();
+
+        assert_eq!(fixture.home_of(made.project), GENERAL);
+    }
+
+    #[test_case(false ; "matched_by_its_remote")]
+    #[test_case(true ; "named_by_a_marker")]
+    fn a_project_of_another_space_is_only_suggested_where_something_is_kept(marked: bool) {
+        let fixture = Fixture::new();
+        let first = fixture.repository(FIRST);
+        let space = space(&fixture.state, NAME);
+        let resolver = shared(&fixture.state);
+        let theirs = resolver.project_for(&first, space).unwrap().project;
+        let second = fixture.folder(SECOND);
+        match marked {
+            true => write_marker(&second, theirs, false).unwrap(),
+            false => drop(fixture.clone_of(&first, SECOND)),
+        }
+        keep_a_card(&fixture, &second);
+
+        let found = resolver.project_for(&second, space);
+
+        let decision = fixture.binding(&second).decision;
+        assert_eq!(found, None);
+        assert_eq!(
+            (decision.state, decision.candidates),
+            (BindingState::Suggested, vec![theirs])
+        );
+        bind(&fixture.state, &second, theirs, DecidedBy::Operator).unwrap();
+        assert!(resolver.project_for(&second, space).unwrap().confirmed);
     }
 
     #[test_case(true, BindingState::Bound ; "auto_bind_binds")]
