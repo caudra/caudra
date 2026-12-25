@@ -271,7 +271,7 @@ class TranscriptTest {
         fun offered(refusal: JSONObject?, provenance: JSONObject? = null): SpaceBlock? {
             val plain = JSONObject().put("text", "The space \"General\" blocks the tool shell").putOpt("lua_provenance", provenance)
             transcript.apply(result(JSONObject().put("Plain", if (refusal == null) plain else plain.put("state", JSONObject().put("refusal", refusal)))))
-            return call().refusal
+            return call().refusals.singleOrNull()
         }
         val forms = JSONArray(File(spaceFixtures, "refusals.json").readText()).let { rows -> List(rows.length()) { rows.getJSONObject(it) } }
         val (blocked, others) = forms.partition { it.getString("refusal") == "blocked" }
@@ -297,10 +297,10 @@ class TranscriptTest {
 
         offered(shell)
         transcript.apply(JSONObject("""{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"failed"}"""))
-        assertEquals("shell", call().refusal?.item)
+        assertEquals("shell", call().refusals.single().item)
         assertTrue(call().opensByDefault())
         transcript.apply(JSONObject("""{"sessionUpdate":"tool_call","toolCallId":"c","status":"in_progress","_meta":{"caudra":{"outcome":null}}}"""))
-        assertNull(call().refusal)
+        assertTrue(call().refusals.isEmpty())
     }
 
     @Test fun snapshotsReportChangesAndTitles() {

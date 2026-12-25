@@ -78,7 +78,7 @@ internal fun ToolBody?.hasArtifact(): Boolean = when (this) {
 
 internal fun NestedCall.inlinePreview(): Boolean = (index == 0 || body !is ToolBody.Media) && body.hasArtifact()
 
-internal fun ToolCall.opensByDefault(): Boolean = tool == "plan" || body.hasArtifact() || refusal != null
+internal fun ToolCall.opensByDefault(): Boolean = tool == "plan" || body.hasArtifact() || refusals.isNotEmpty()
 
 internal fun ToolBody?.problem(): String? = when (this) {
     is ToolBody.Shell -> when {

@@ -235,8 +235,13 @@ private fun fallback(value: Any?): ToolBody? = when (value) {
 }
 
 /** What a space blocked, which Caudra puts beside the text of an output. A Lua tool writes that place itself, so its output is not asked. */
-internal fun outputRefusal(output: JSONObject?): SpaceBlock? =
+private fun outputRefusal(output: JSONObject?): SpaceBlock? =
     spaceBlock(output?.optJSONObject("Plain")?.takeIf { it.isNull("lua_provenance") }?.optJSONObject("state")?.optJSONObject("refusal"))
+
+/** Everything spaces blocked in a call, each thing once. A deferred output lists it, also for the calls inside it. */
+internal fun outputRefusals(output: JSONObject): List<SpaceBlock> =
+    if (output.opt("deferred") == true) output.firstObjects("refusals").mapNotNull { spaceBlock(it.optJSONObject("refusal")) }.distinct()
+    else listOfNotNull(outputRefusal(output))
 
 internal fun previewBody(preview: JSONObject): ToolBody? {
     if (preview.has("deferred")) return null

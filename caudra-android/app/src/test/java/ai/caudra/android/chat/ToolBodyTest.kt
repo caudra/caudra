@@ -36,6 +36,8 @@ class ToolBodyTest {
 
     private fun body(json: String) = toolBody(JSONObject(json))
 
+    private fun output(name: String) = JSONObject(File("../../caudra-serve/web/src/chat/fixtures/structured/$name.json").readText()).getJSONObject("output")
+
     @Test fun storedImagesOpenEvenWhenTheToolNormallyCollapses() {
         val hash = "a3".repeat(32)
         val output = JSONObject("""{"Image":{"text":"chart.png\n1100 × 580","source":{"type":"media","media_type":"image/png","sha256":"$hash","bytes":9328}}}""")
@@ -88,8 +90,19 @@ class ToolBodyTest {
         assertNull((body(output.replace("base64", "url")) as ToolBody.Media).image)
     }
 
+    @Test fun aDeferredOutputOffersWhatWasBlockedInItOnce() {
+        val by = """"by":{"space":{"id":"spc_1","name":"Release"}}"""
+        val deferred = output("deferred-refused")
+        val listed = deferred.getJSONArray("refusals")
+            .put(JSONObject("""{"path":[3],"refusal":{"refusal":"later",$by}}"""))
+            .put(JSONObject("""{"path":[],"refusal":{"refusal":"blocked","part":"tool","item":"batch",$by}}"""))
+        transcript.apply(update("completed", JSONObject().put("output", deferred)))
+        assertEquals(5, listed.length())
+        assertEquals(listOf("shell", "sheet:set", "batch"), call().refusals.map { it.item })
+        assertTrue(call().opensByDefault())
+    }
+
     @Test fun aNestedCallKeepsItsRefusal() {
-        fun output(name: String) = JSONObject(File("../../caudra-serve/web/src/chat/fixtures/structured/$name.json").readText()).getJSONObject("output")
         val entry = JSONObject().put("tool", "shell").put("status", "Error").put("output", output("refused"))
         val batch = JSONObject().put("Batch", JSONObject().put("entries", JSONArray().put(entry)))
         val batched = (toolBody(batch) as ToolBody.Calls).calls.single()

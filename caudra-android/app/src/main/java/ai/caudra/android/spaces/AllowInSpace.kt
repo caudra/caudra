@@ -39,12 +39,14 @@ private const val CHECKING = "Checking what this changes…"
 /** Asks whether a space may allow what it blocks. */
 internal val LocalAllowInSpace = compositionLocalOf<(Space, SpaceBlock) -> Unit> { { _, _ -> } }
 
-/** The button of a card about something a space blocked, as long as the open hub has that space. */
+/** The button of a card about something a space blocked, as long as the open hub has that space.
+ * `named` puts that thing on it, for a card that does not say what it was. */
 @Composable
-internal fun AllowInSpace(block: SpaceBlock) {
+internal fun AllowInSpace(block: SpaceBlock, named: Boolean = false) {
     val space = LocalSpaces.current?.get(block.space) ?: return
     val ask = LocalAllowInSpace.current
-    DisableSelection { OutlinedButton({ ask(space, block) }) { Text("Allow in ${space.name}") } }
+    val item = if (named) "${oneLine(block.item)} " else ""
+    DisableSelection { OutlinedButton({ ask(space, block) }) { Text("Allow ${item}in ${space.name}") } }
 }
 
 /** What allowing `block` means, with the other entries that go for it. */

@@ -254,7 +254,7 @@ internal fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSe
                 call.output != null && call.narrativeOutput() -> Prose(remember(call.output) { proseOf(jsonOrProse(call.output)) })
                 call.output != null -> SelectionContainer { TextLines(remember(call.output) { clipOf(call.output) }, mono = true) }
             }
-            call.refusal?.let { AllowInSpace(it) }
+            call.refusals.forEach { AllowInSpace(it, named = call.deferred != null) }
         }
     }
 }
