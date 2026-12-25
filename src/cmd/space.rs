@@ -8,21 +8,24 @@ use std::path::Path;
 use caudra_agent::memory::visibility::shared_rows;
 use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::projects::{self, operator};
+use caudra_agent::secrets::scope::{move_all_remembered, move_remembered};
 use caudra_agent::spaces::unknown_tools;
+use caudra_config::global_config_path;
 use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
 use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::Collection;
+use caudra_storage::secrets::is_remembered_secret;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
     ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Space, SpaceItem,
-    SpaceSpend, SpaceTree, Spaces,
+    SpaceSpend, SpaceTree, Spaces, scoped,
 };
 use color_eyre::Result;
-use color_eyre::eyre::{Context, OptionExt, ensure};
+use color_eyre::eyre::{Context, OptionExt, Report, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -32,6 +35,7 @@ use crate::cli::{OrNone, SpaceAction, SpaceEdit, SpaceItemArgs};
 
 const ACTOR: &str = "cli";
 const DATA_DIR: &str = "resolve data directory";
+const NO_GLOBAL_CONFIG: &str = "no global config directory";
 const ONLY_YOU: &str = "agents cannot change spaces; run this in your own terminal";
 const GONE: &str = "this space no longer exists";
 const STDIN: &str = "-";
@@ -66,7 +70,8 @@ pub(super) fn run(action: Option<SpaceAction>, json: bool) -> Result<()> {
         ONLY_YOU
     );
     let state = StateDir::resolve().context(DATA_DIR)?;
-    perform(&state, action, json, &mut io::stdout().lock())
+    let config = global_config_path().ok_or_eyre(NO_GLOBAL_CONFIG)?;
+    perform(&state, &config, action, json, &mut io::stdout().lock())
 }
 
 fn reads(action: &SpaceAction) -> bool {
@@ -79,7 +84,13 @@ fn reads(action: &SpaceAction) -> bool {
     )
 }
 
-fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Write) -> Result<()> {
+fn perform(
+    state: &StateDir,
+    config: &Path,
+    action: SpaceAction,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
     let database = SessionDatabase::open_state(state)?;
     let spaces = database.spaces();
     let tree = spaces.tree()?;
@@ -148,8 +159,11 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
             if item.kind == ItemKind::Project {
                 let project = projects::lookup(state, &item.item)?.id;
                 operator::move_to_space(state, project, space, ACTOR)?;
+            } else if item.kind == ItemKind::Secret {
+                move_remembered(state, config, &item_id(state, &database, &item)?, space)?;
             } else {
-                spaces.set_home(item.kind, &item_id(state, &item)?, space, ACTOR)?;
+                let item_id = item_id(state, &database, &item)?;
+                spaces.set_home(item.kind, &item_id, space, ACTOR)?;
             }
             space
         }
@@ -166,7 +180,7 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
             } else {
                 Access::Use
             };
-            let item_id = item_id(state, &item)?;
+            let item_id = item_id(state, &database, &item)?;
             spaces.share(item.kind, &item_id, space, (!stop).then_some(access), ACTOR)?;
             space
         }
@@ -182,7 +196,17 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
             if !confirm(yes, &question)? {
                 return Ok(());
             }
-            spaces.delete(space, into, ACTOR)?;
+            let dropped = spaces.atomically(|spaces| {
+                spaces.delete(space, into, ACTOR)?;
+                Ok::<_, Report>(move_all_remembered(state, config, space, into)?)
+            })?;
+            for name in dropped {
+                eprintln!(
+                    "warning: {} already has its own {name}, so the one of {} was deleted",
+                    tree.path(into),
+                    tree.path(space)
+                );
+            }
             into
         }
     };
@@ -190,7 +214,7 @@ fn perform(state: &StateDir, action: SpaceAction, json: bool, out: &mut impl Wri
 }
 
 /// What the tree calls the thing `named`.
-fn item_id(state: &StateDir, named: &SpaceItemArgs) -> Result<String> {
+fn item_id(state: &StateDir, database: &SessionDatabase, named: &SpaceItemArgs) -> Result<String> {
     Ok(match named.kind {
         ItemKind::Project => projects::lookup(state, &named.item)?.id.to_string(),
         ItemKind::Memory => {
@@ -201,6 +225,27 @@ fn item_id(state: &StateDir, named: &SpaceItemArgs) -> Result<String> {
                 "there is no memory collection {collection}"
             );
             collection.to_string()
+        }
+        ItemKind::App => {
+            ensure!(
+                database.app_installation(&named.item)?.is_some(),
+                "there is no app {}",
+                named.item
+            );
+            named.item.clone()
+        }
+        ItemKind::Secret => {
+            let (space, name) = match named.item.rsplit_once(PATH_SEPARATOR) {
+                Some((space, name)) => (database.spaces().tree()?.find(space)?, name),
+                None => (GENERAL, named.item.as_str()),
+            };
+            let key = scoped(space, name);
+            ensure!(
+                is_remembered_secret(state, &key),
+                "there is no saved secret {}",
+                named.item
+            );
+            key
         }
         _ => named.item.clone(),
     })
@@ -450,6 +495,8 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::config_file::CONFIG_FILE;
+    use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
     use clap::Parser;
     use color_eyre::eyre::bail;
     use tempfile::{TempDir, tempdir};
@@ -462,10 +509,15 @@ mod tests {
     const INNER: &str = "Release";
     const APP: &str = "builds";
     const COLLECTION: &str = "default";
-    const NO_COLLECTION: &str = "beacons";
+    const SECRET: &str = "GH_TOKEN";
+    const VALUE: &str = "secret-canary-4711";
+    const OTHER_VALUE: &str = "secret-canary-0815";
+    const UNKNOWN: &str = "beacons";
+    const GENERAL_NAME: &str = "General";
     const LIMITS: &str = "effort = \"high\"\n[tools]\nexcept = [\"shell\"]\n";
 
-    /// The space `Caudra` with two limits and `Release` inside it with one.
+    /// The space `Caudra` with two limits and `Release` inside it with one,
+    /// next to General, which has an app and a saved secret.
     fn nested() -> (TempDir, StateDir) {
         let directory = tempdir().unwrap();
         let state = StateDir::from_path(directory.path().join("state"));
@@ -480,7 +532,20 @@ mod tests {
         .unwrap();
         let inner = ["new", INNER, "--in", OUTER, "--mode", "ask"];
         ran(&state, &inner).unwrap();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database.install_app(APP).unwrap();
+        save_remembered_secret(&state, SECRET, VALUE).unwrap();
         (directory, state)
+    }
+
+    /// The value of `SECRET` that `space` remembers.
+    fn remembered(state: &StateDir, space: &str) -> Option<String> {
+        load_remembered_secret(state, &key(state, space)).unwrap()
+    }
+
+    fn key(state: &StateDir, space: &str) -> String {
+        let tree = SessionDatabase::open_state(state).unwrap().spaces().tree();
+        scoped(tree.unwrap().find(space).unwrap(), SECRET)
     }
 
     /// What `caudra space` with `args` prints.
@@ -489,8 +554,10 @@ mod tests {
         let Some(Command::Space { json, action }) = cli.command else {
             bail!("another command")
         };
+        let config = state.path().with_file_name(CONFIG_FILE);
+        let action = action.unwrap_or(SpaceAction::List);
         let mut out = Vec::new();
-        perform(state, action.unwrap_or(SpaceAction::List), json, &mut out)?;
+        perform(state, &config, action, json, &mut out)?;
         Ok(String::from_utf8(out)?)
     }
 
@@ -529,6 +596,7 @@ mod tests {
     #[test_case(&["move", "app", APP, INNER], "app builds (home)\n" ; "move_an_item")]
     #[test_case(&["share", "app", APP, INNER], "app builds (use)\n" ; "share")]
     #[test_case(&["share", "app", APP, INNER, "--read"], "app builds (read)\n" ; "share_to_read")]
+    #[test_case(&["share", "secret", SECRET, INNER], "secret GH_TOKEN (use)\n" ; "share_a_secret")]
     #[test_case(&["move", "memory", COLLECTION, INNER], "memory default (home)\n" ; "move_a_collection")]
     #[test_case(&["share", "memory", COLLECTION, INNER], "memory default (read)\n" ; "share_a_collection")]
     #[test_case(&["share", "memory", COLLECTION, INNER, "--use"], "memory default (use)\n" ; "share_a_collection_to_change")]
@@ -540,14 +608,34 @@ mod tests {
         assert!(after.contains(expected), "{after}");
     }
 
-    #[test_case("move" ; "moved")]
-    #[test_case("share" ; "shared")]
-    fn an_unknown_collection_is_not(action: &str) {
+    #[test_case("move", "memory", UNKNOWN ; "moved_collection")]
+    #[test_case("share", "memory", UNKNOWN ; "shared_collection")]
+    #[test_case("move", "app", UNKNOWN ; "moved_app")]
+    #[test_case("share", "app", UNKNOWN ; "shared_app")]
+    #[test_case("move", "secret", UNKNOWN ; "moved_secret")]
+    #[test_case("share", "secret", "Caudra/GH_TOKEN" ; "shared_secret_of_another_space")]
+    fn an_unknown_item_is_refused(action: &str, kind: &str, item: &str) {
         let (_directory, state) = nested();
         let before = ran(&state, &["show", INNER]).unwrap();
-        let refused = ran(&state, &[action, "memory", NO_COLLECTION, INNER]).unwrap_err();
-        assert!(refused.to_string().contains(NO_COLLECTION), "{refused}");
+        let refused = ran(&state, &[action, kind, item, INNER]).unwrap_err();
+        assert!(refused.to_string().contains(item), "{refused}");
         assert_eq!(ran(&state, &["show", INNER]).unwrap(), before);
+    }
+
+    #[test]
+    fn a_secret_moves_between_spaces_by_its_path() {
+        let (_directory, state) = nested();
+        ran(&state, &["move", "secret", SECRET, INNER]).unwrap();
+        assert_eq!(remembered(&state, GENERAL_NAME), None);
+        assert_eq!(remembered(&state, INNER).as_deref(), Some(VALUE));
+
+        ran(
+            &state,
+            &["move", "secret", "Caudra/Release/GH_TOKEN", GENERAL_NAME],
+        )
+        .unwrap();
+        assert_eq!(remembered(&state, INNER), None);
+        assert_eq!(remembered(&state, GENERAL_NAME).as_deref(), Some(VALUE));
     }
 
     #[test]
@@ -559,6 +647,20 @@ mod tests {
         assert!(ran(&state, &["show", INNER]).is_err());
         let history = ran(&state, &["history"]).unwrap();
         assert!(history.lines().next().unwrap().ends_with("Release deleted"));
+    }
+
+    #[test_case(None, VALUE ; "to_a_space_without_that_name")]
+    #[test_case(Some(OTHER_VALUE), OTHER_VALUE ; "to_a_space_with_its_own_value")]
+    fn a_deleted_space_leaves_its_secrets_to_another(own: Option<&str>, expected: &str) {
+        let (_directory, state) = nested();
+        ran(&state, &["move", "secret", SECRET, INNER]).unwrap();
+        if let Some(own) = own {
+            save_remembered_secret(&state, &key(&state, OUTER), own).unwrap();
+        }
+        let deleted = key(&state, INNER);
+        ran(&state, &["delete", INNER, "--into", OUTER, "--yes"]).unwrap();
+        assert_eq!(remembered(&state, OUTER).as_deref(), Some(expected));
+        assert_eq!(load_remembered_secret(&state, &deleted).unwrap(), None);
     }
 
     #[test]
