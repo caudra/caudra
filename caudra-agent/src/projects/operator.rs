@@ -16,7 +16,7 @@ use caudra_storage::project_registry::{
     ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::{SessionDatabase, SessionError};
-use caudra_storage::spaces::ItemKind;
+use caudra_storage::spaces::{Access, HUB_ACTOR, HubTree, ItemKind};
 
 use super::matching::evidence;
 use super::sync::merge_candidates;
@@ -161,54 +161,93 @@ pub fn move_to_space(
     space: SpaceId,
     actor: &str,
 ) -> Result<usize, ProjectsError> {
-    let database = open(state)?;
-    let registry = database.project_registry();
-    let project = existing(&registry, project)?.id;
-    let folders: Vec<Binding> = registry
-        .bindings()?
-        .into_iter()
-        .filter(|folder| folder.decision.project == Some(project))
-        .collect();
-    let sessions = sessions_in(&database, &folders)?;
-    registry.atomically(|registry| {
-        for folder in &folders {
-            if folder.decision.state == BindingState::Bound {
-                let confirmed = bound(project, DecidedBy::Operator);
-                registry.set_state(&folder.local_id, &confirmed, now_millis())?;
-            }
-        }
-        let spaces = database.spaces();
-        spaces
-            .set_home(ItemKind::Project, &project.to_string(), space, actor)
-            .and_then(|()| spaces.move_sessions(&sessions, space, actor))
-            .map_err(|error| ProjectRegistryError::from(error).into())
-    })
+    move_in(&open(state)?, project, space, actor)
 }
 
-/// The sessions that worked in one of `folders`, or in a worktree of one.
-fn sessions_in(
+/// [`move_to_space`] in a database that is open already.
+pub fn move_in(
     database: &SessionDatabase,
-    folders: &[Binding],
-) -> Result<Vec<SessionId>, SessionError> {
-    let folders: BTreeSet<&str> = folders
-        .iter()
-        .map(|folder| folder.local_id.as_str())
-        .collect();
+    project: ProjectId,
+    space: SpaceId,
+    actor: &str,
+) -> Result<usize, ProjectsError> {
+    let project = existing(&database.project_registry(), project)?.id;
+    let sessions = sessions_by_folder(database)?;
+    let moved = database.spaces().atomically(|spaces| {
+        spaces.set_home(ItemKind::Project, &project.to_string(), space, actor)?;
+        bring_along(database, &sessions, project, space, actor)
+    })?;
+    Ok(moved)
+}
+
+/// Puts the tree that `hub` sent in place of this machine's own. A project
+/// that changes its space takes its sessions along, as in [`move_to_space`].
+/// Blocks on storage and on git.
+pub fn install_tree(state: &StateDir, hub: &str, sent: &HubTree) -> Result<(), ProjectsError> {
+    let database = open(state)?;
+    let spaces = database.spaces();
+    let own = spaces.tree().map_err(ProjectRegistryError::from)?;
+    let moves = sent.tree.items().any(|held| {
+        held.kind == ItemKind::Project
+            && held.access == Access::Home
+            && own.home(held.kind, &held.item) != held.space
+    });
+    let sessions = if moves {
+        sessions_by_folder(&database)?
+    } else {
+        HashMap::new()
+    };
+    spaces.atomically(|spaces| {
+        for (project, space) in spaces.install(hub, sent)? {
+            bring_along(&database, &sessions, project, space, HUB_ACTOR)?;
+        }
+        Ok::<_, ProjectRegistryError>(())
+    })?;
+    Ok(())
+}
+
+/// Moves what worked on `project` here to its new `space`, `sessions` being
+/// those of every folder.
+fn bring_along(
+    database: &SessionDatabase,
+    sessions: &HashMap<String, Vec<SessionId>>,
+    project: ProjectId,
+    space: SpaceId,
+    actor: &str,
+) -> Result<usize, ProjectRegistryError> {
+    let registry = database.project_registry();
+    let mut along = Vec::new();
+    for folder in registry.bindings()? {
+        if folder.decision.project != Some(project) {
+            continue;
+        }
+        if folder.decision.state == BindingState::Bound {
+            let confirmed = bound(project, DecidedBy::Operator);
+            registry.set_state(&folder.local_id, &confirmed, now_millis())?;
+        }
+        along.extend(sessions.get(&folder.local_id).into_iter().flatten());
+    }
+    Ok(database.spaces().move_sessions(&along, space, actor)?)
+}
+
+/// The sessions of this machine under the local id of the folder each one
+/// worked in, which for a worktree is that of its repository.
+fn sessions_by_folder(
+    database: &SessionDatabase,
+) -> Result<HashMap<String, Vec<SessionId>>, SessionError> {
     let places = database.recorded_places()?;
-    let mut inside = HashMap::<String, bool>::new();
-    let mut sessions = Vec::new();
+    let mut folders = HashMap::<String, String>::new();
+    let mut sessions = HashMap::<String, Vec<SessionId>>::new();
     for session in database.local_session_locations()? {
-        let belongs = *inside.entry(session.cwd).or_insert_with_key(|cwd| {
+        let folder = folders.entry(session.cwd).or_insert_with_key(|cwd| {
             let folder = Path::new(cwd);
             let folder = match places.get(cwd) {
                 Some(place) if !folder.is_dir() => Path::new(&place.project),
                 _ => folder,
             };
-            folders.contains(binding_location(folder).0.as_str())
+            binding_location(folder).0
         });
-        if belongs {
-            sessions.push(session.id);
-        }
+        sessions.entry(folder.clone()).or_default().push(session.id);
     }
     Ok(sessions)
 }

@@ -402,6 +402,8 @@ mod tests {
     use crate::StoredSession;
 
     const ACTOR: &str = "test";
+    const HUB: &str = "node_hub";
+    const MACHINE: &str = "node_machine";
     const MODEL: &str = "test/model";
     const REMOTE_URL: &str = "https://github.com/owner/repo.git";
     const STATE: &str = "state";
@@ -560,6 +562,16 @@ mod tests {
         assert!(choices.iter().all(|id| error.contains(&id.to_string())));
     }
 
+    fn space_in(database: &SessionDatabase) -> SpaceId {
+        let space = NewSpace {
+            name: NAME.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        database.spaces().create(space, ACTOR).unwrap().id
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .args(["-c", "user.name=test", "-c", "user.email=test@example.test"])
@@ -650,14 +662,8 @@ mod tests {
         let staying = fixture.session_in(&plain);
         git(&main, &["worktree", "remove", removed.to_str().unwrap()]);
 
-        let space = NewSpace {
-            name: NAME.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = open(&fixture.state).unwrap();
-        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let space = space_in(&database);
         let moved = operator::move_to_space(&fixture.state, found.project, space, ACTOR).unwrap();
 
         assert_eq!(moved, moving.len());
@@ -669,6 +675,31 @@ mod tests {
             tree.home(ItemKind::Project, &found.project.to_string()),
             space
         );
+    }
+
+    #[test]
+    fn a_hub_moves_a_project_with_its_sessions_only_once() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.worktree_of(&main, WORKTREE);
+        let resolver = shared(&fixture.state);
+        let project = resolver.project_for(&main).unwrap().project;
+        let moving = [&main, &worktree].map(|cwd| fixture.session_in(cwd));
+        let hub = open(&StateDir::from_path(fixture.base.join(HUB))).unwrap();
+        hub.project_registry().take(&fixture.projects()[0]).unwrap();
+        let space = space_in(&hub);
+        hub.spaces()
+            .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
+            .unwrap();
+        let tree = hub.spaces().tree_for(MACHINE).unwrap();
+
+        operator::install_tree(&fixture.state, HUB, &tree).unwrap();
+        assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 2]);
+        assert!(resolver.project_for(&main).unwrap().confirmed);
+
+        let later = fixture.session_in(&main);
+        operator::install_tree(&fixture.state, HUB, &tree).unwrap();
+        assert_eq!(fixture.space_of(later), Some(GENERAL));
     }
 
     #[test_case("", "" ; "root")]
