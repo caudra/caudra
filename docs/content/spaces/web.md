@@ -3,7 +3,7 @@ title: "The Spaces page"
 description: "Create spaces, change their limits and contents, and undo changes in the web UI."
 ---
 
-The Spaces page at `/hub/spaces` in the [web UI](/docs/serve/web-ui/) shows every [space](/docs/spaces/), what its agents may use, and what they have spent. Everything you change there you can also change with [`caudra space`](/docs/cli/spaces/).
+The Spaces page at `/hub/spaces` in the [web UI](/docs/serve/web-ui/) shows every [space](/docs/spaces/), what its agents may use, and what they have spent. Everything you change there you can also change with [`caudra space`](/docs/cli/spaces/). [Spaces in the web UI](/docs/spaces/#in-the-web-ui) describes how the sidebar and the chats show spaces.
 
 The spaces are on the left and the details of the selected one are on the right. A phone shows one of the two at a time. The address keeps the space, the tab and the open dialog, so Back, a reload and a link find them again.
 

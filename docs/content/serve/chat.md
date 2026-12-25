@@ -9,7 +9,7 @@ description: "Start sessions, follow a conversation, and read tool output in the
 2. Check the mode, model, and folder around the prompt. To work on a separate Git branch, turn on `New worktree`.
 3. Choose `Start and send` to send the prompt or `Start session` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
 
-Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last.
+Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last. While a [space](/docs/spaces/#in-the-web-ui) is picked in the sidebar, it offers the checkout you used last in that space, or lets you choose a folder.
 
 | To | Do this |
 |---|---|
@@ -68,7 +68,7 @@ Each session row in the sidebar shows up to three lines.
 | Line | Shows |
 |---|---|
 | First | The status icon and the title. At its end, a session in `Needs you` names its [status](/docs/serve/events/#session-status), and a session that is not working shows how long ago it changed |
-| Second | The project and branch, unless you picked that project or worktree. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
+| Second | The project and branch, unless you picked that project or worktree. Before them, the name of the [space](/docs/spaces/) if it is not `General`. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
 | Third | For a session that works or waits for you and has a plan, one dot per step around the current step, as many as the sidebar's width holds, and how many steps are done, such as `3/7` |
 
 The plan dots use these marks:
@@ -112,15 +112,16 @@ Select `All projects` or the current name beside `Graph` in the sidebar. Pick a 
 |---|---|
 | A worktree | Sessions in it and its subdirectories, including sessions opened through a symlink |
 | A project | Every session in it, in each of its worktrees too |
+| A [space](/docs/spaces/#in-the-web-ui), once you have a second one | Every session in it and in the spaces inside it |
 | `All projects` | Every session |
 
-- Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project or worktree is gone, the list goes back to `All projects`.
-- Each row keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one.
+- Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project, worktree or space is gone, the list goes back to `All projects`.
+- Each row keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one. A space shows the tabs of `All projects`.
 - Picking the row that is already picked changes nothing and keeps the open chat. `Overview` shows the row's [Home](/docs/serve/web-ui/#home).
 - Every session keeps running, and the browser's Back button returns to the session you left.
 - The [event stream](/docs/serve/events/) keeps the list and the projects current. The list loads again when the page opens a session it does not hold.
 
-The sidebar search stays within the selected project. Each match shows the passage that matched, with the searched words marked. While the server is still indexing messages, the search says so and asks again until indexing finishes.
+The sidebar search stays within the selected project or space. Each match shows the passage that matched, with the searched words marked. While the server is still indexing messages, the search says so and asks again until indexing finishes.
 
 ### Browser tab title
 
@@ -173,6 +174,7 @@ Tool calls show as cards with structured results, live shell output, annotations
 - Consecutive routine calls fold into work summaries, with failures marked.
 - Consecutive notices about the environment, mode, or memory fold into a count. Select the count to see the titles, then a title to read its details. Errors and notices that need action stay visible.
 - Click anywhere on a card's or a summary's line to open or fold it.
+- When a [space](/docs/spaces/) blocks a call, a card below it names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
 - File changes show the same diffs as the [workbench](/docs/serve/files/), with a `Split` toggle. Read and search cards link to the file and line, which open in a center tab.
 
 Cards fold by these rules:

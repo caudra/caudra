@@ -20,7 +20,7 @@ flowchart TD
 - The baseline holds for every space, `General` included.
 - A change applies at once. A turn that is already running follows it from its next tool call and its next model request.
 
-Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). When a message says that a space blocks something, [`caudra space allow`](/docs/cli/spaces/#allow-what-a-space-blocks) lifts that limit.
+Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). When a chat says that a space blocks something, you can [allow it from there](#allow-something-from-a-chat).
 
 An agent that runs `caudra space` in its shell is refused. Once you have a second space, `caudra acp`, `browser`, `computer`, `decisions`, `memory`, `permissions`, `project`, `serve sessions`, `skills` and `storage` are refused there too, because they reach what every space has.
 
@@ -176,3 +176,18 @@ Agents are told the name of their space and its limits at the start of a session
 | `The space "Release" is paused` | Resume the space. |
 | `The space "Release" does not allow every repository, and this call does not say which one it uses` | Name a repository in the request, or lift the limit. |
 | `The baseline of all spaces blocks ...` | Change the baseline. It applies to every space. |
+
+## Allow something from a chat
+
+When a space blocks a call or a message, the chat shows how to lift that limit:
+
+| Where | What to do |
+| --- | --- |
+| Web UI | Select `Allow in Release` on the card `Blocked by Release`. |
+| Android app | Tap `Allow in Release` on the card of the call. |
+| Terminal | Copy the [`caudra space allow`](/docs/cli/spaces/#allow-what-a-space-blocks) command below the refused call, and run it in a terminal outside Caudra. |
+
+- The limit changes for every session in that space and in the spaces inside it. The web UI and the app show you what changes before they save it.
+- Caudra does not repeat the call. Ask the agent to try again. If the space refused your own message, send it again.
+- `Open Release` replaces the button when no single name can be allowed, such as for a spent budget or a request that names no repository.
+- A limit of one persistent agent has no button. [Change its definition](#limit-one-persistent-agent) instead.
