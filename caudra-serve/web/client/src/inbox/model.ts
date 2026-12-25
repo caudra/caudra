@@ -33,6 +33,7 @@ export const WORK_REVIEWED: Record<WorkAction, string> = {
   retry: "Retried. A member of the group takes it next.",
   cancel: "Cancelled.",
 }
+export const RAISE_BUDGET = "Raise the budget"
 /** The answer that lets the work wait, by the period of the budget. */
 export const PUT_OFF: Record<Period, string> = { day: "Continue tomorrow", week: "Continue next week", month: "Continue next month" }
 export const BUDGET_PUT_OFF = "The work waits until the budget starts over."

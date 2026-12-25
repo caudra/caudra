@@ -7,6 +7,7 @@ import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list
 import { Notice } from "#web/components/surfaces/notice"
 import { PanelHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
+import { useShell } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Sheet, SheetBody, SheetContent } from "#web/components/ui/sheet"
@@ -16,7 +17,8 @@ import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionState, type CommissionView, type Decision, type HeldReview, type InboxItem, type InboxSummary, type ItemKind, type PausedWork, type SpentBudget, type WorkAction } from "@/inbox/api"
-import { awaitsApproval, BUDGET_PUT_OFF, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, isActionKind, itemKey, latestNote, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, NO_PAUSED_WORK, PUT_OFF, WORK_REVIEWED, parties, recipient, SECTIONS, sections, senderKind, senderName, STATE_LABELS, summaryCount, threadContext, watchable, why } from "@/inbox/model"
+import { awaitsApproval, BUDGET_PUT_OFF, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, isActionKind, itemKey, latestNote, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, NO_PAUSED_WORK, PUT_OFF, RAISE_BUDGET, WORK_REVIEWED, parties, recipient, SECTIONS, sections, senderKind, senderName, STATE_LABELS, summaryCount, threadContext, watchable, why } from "@/inbox/model"
+import type { SpaceId } from "@/spaces/api"
 import { failureText, useApp } from "@/store"
 import { blockedSessions } from "@/store/inbox"
 import { CommissionGuide } from "#web/watch/commission-guide"
@@ -65,7 +67,7 @@ function Dot() {
   return <span aria-hidden>·</span>
 }
 
-/** The one thing a card asks of you, under what it says. */
+/** What a card asks of you, under what it says. */
 function PrimaryAction({ testId, ...props }: { testId: string } & Omit<ComponentProps<typeof Button>, "size" | "className">) {
   return <Button size="sm" className="mt-2 self-start pointer-coarse:min-h-11" data-testid={testId} {...props} />
 }
@@ -287,6 +289,11 @@ function CommissionCard({ commission, now, busy, onReview, onCancel, onDismiss }
   )
 }
 
+function RaiseBudget({ space }: { space: SpaceId }) {
+  const { openBudget } = useShell()
+  return <PrimaryAction onClick={() => openBudget(space)} testId="raise-budget">{RAISE_BUDGET}</PrimaryAction>
+}
+
 type ItemActions = { busy: boolean; onReview: (item: InboxItem) => void; onWork: (work: PausedWork, action: WorkAction) => void; onPutOff: (budget: SpentBudget) => void }
 
 function ItemCard({ item, now, busy, onReview, onWork, onPutOff }: { item: InboxItem; now: number } & ItemActions) {
@@ -337,9 +344,12 @@ function ItemCard({ item, now, busy, onReview, onWork, onPutOff }: { item: Inbox
         </PrimaryAction>
       )}
       {budget && (
-        <PrimaryAction variant="outline" disabled={busy} onClick={() => onPutOff(budget)} testId="put-off-budget">
-          {PUT_OFF[budget.per]}
-        </PrimaryAction>
+        <div className="flex flex-wrap gap-x-2">
+          <RaiseBudget space={budget.space} />
+          <PrimaryAction variant="outline" disabled={busy} onClick={() => onPutOff(budget)} testId="put-off-budget">
+            {PUT_OFF[budget.per]}
+          </PrimaryAction>
+        </div>
       )}
     </ListCard>
   )

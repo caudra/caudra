@@ -52,6 +52,7 @@ import { AttentionProvider } from "#web/attention/provider"
 import { OverviewSheet } from "#web/attention/overview"
 import { InboxPanel } from "#web/inbox/inbox-panel"
 import { MESSAGING_PATH } from "#web/messaging/search"
+import { SPACES_PAGE } from "#web/spaces/search"
 import { WatchSheet } from "#web/watch/watch-sheet"
 import { useLeaveFleet, usePanel } from "#web/router"
 import { SELF_NODE } from "@/lib/node"
@@ -272,6 +273,10 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openMessaging: (view) => {
         setSheet(null)
         void router.navigate({ to: MESSAGING_PATH, search: { view } })
+      },
+      openBudget: (space) => {
+        setSheet(null)
+        void router.navigate({ to: SPACES_PAGE, search: { space, edit: "budget" } })
       },
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),

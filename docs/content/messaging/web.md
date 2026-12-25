@@ -114,7 +114,7 @@ Each entry shows recipient, age, sender, and reason. Labels after the sender ide
 | Section | What to check or do |
 | --- | --- |
 | `Waiting for you` | A persistent agent needs a permission decision, answer, or sign-in. |
-| `Spent budgets` | A [budget](/docs/spaces/limits/#set-a-budget) is spent. Raise the budget for good, or select `Continue tomorrow`, `Continue next week`, or `Continue next month` to let the work wait until the budget starts over. |
+| `Spent budgets` | A [budget](/docs/spaces/limits/#set-a-budget) is spent. Select `Raise the budget` to change it for good, or `Continue tomorrow`, `Continue next week`, or `Continue next month` to let the work wait until the budget starts over. |
 | `Commissions to approve` | Select `Review` on `Needs approval` to read the full request, requester, assignee, and due date. Choose `Approve` or `Reject…`. The requester sees the required rejection reason. |
 | `Failed commissions` | Read the reason for failure or an assignee's decline. Select `Dismiss` under `⋯` to remove it. Requests you rejected stay out of this list. |
 | `Paused group work` | Check the group, publisher, message opening, and pause reason. `Retry` restores all attempts. `Cancel` under `⋯` gives up on the item, as in [group commands](/docs/messaging/topics/#join-and-manage-groups). Filter with `Paused`. |

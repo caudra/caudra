@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, mock, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -24,8 +24,9 @@ import {
   type InboxSummary,
   type Unlisted,
 } from "@/inbox/api"
+import { ShellContext, type Shell } from "#web/components/shell"
 import { ALL_REVIEWS, InboxList, NEEDS_APPROVAL, QUEUE_EMPTY } from "#web/inbox/inbox-panel"
-import { BUDGET_PUT_OFF, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_UNAVAILABLE, NO_PAUSED_WORK, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
+import { BUDGET_PUT_OFF, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_UNAVAILABLE, NO_PAUSED_WORK, RAISE_BUDGET, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
 import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
@@ -133,6 +134,9 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
+const openBudget = mock()
+const SHELL = { openBudget } as Partial<Shell> as Shell
+
 type Asked = { method: string; path: string; body?: unknown }
 
 /** A hub whose inbox answers `pages` by cursor, that records each request.
@@ -175,7 +179,7 @@ function mount(store: AppStore, element: ReactNode) {
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<StoreContext.Provider value={store}>{element}</StoreContext.Provider>))
+  act(() => root.render(<StoreContext.Provider value={store}><ShellContext.Provider value={SHELL}>{element}</ShellContext.Provider></StoreContext.Provider>))
 }
 
 async function click(element: Element | null | undefined) {
@@ -550,6 +554,17 @@ test.each([
   expect(hub.asked).toContainEqual({ method: "POST", path: budgetPath(SPENT.budget!.space) })
   expect(document.querySelector(`${ITEM}[data-kind="budget"]`)).toBeNull()
   expect(byTestId("commission-said")?.textContent).toBe(BUDGET_PUT_OFF)
+})
+
+test("a spent budget can be raised in the editor of its space", async () => {
+  const store = hubStore(fakeHub({ [INBOX_PATH]: page([SPENT]) }).fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  expect(byTestId("raise-budget")?.textContent).toBe(RAISE_BUDGET)
+
+  await click(byTestId("raise-budget"))
+
+  expect(openBudget).toHaveBeenCalledWith(SPENT.budget!.space)
 })
 
 test("an answer about a space that was deleted meanwhile says so", async () => {

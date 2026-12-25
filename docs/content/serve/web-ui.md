@@ -40,6 +40,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 | `This browser` | `Notifications` and `Preferences` |
 | `Workspace` | `Messaging`, `Apps`, and `Computers` |
 
+- A spent [budget](/docs/spaces/limits/#set-a-budget) also waits in the inbox. Raise the budget for good, or let the work wait until the budget starts over.
 - The search field in `Manage` matches page names and other words for them, so `machines` finds `Nodes`.
 - While the server is unreachable, `Manage` and the `Workspace` items are greyed out. `Preferences` still opens.
 
