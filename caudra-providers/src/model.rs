@@ -8,9 +8,9 @@ use std::borrow::Cow;
 use std::ops::{AddAssign, Range};
 use std::sync::Arc;
 
-use caudra_config::ModelPolicy;
 pub use caudra_config::providers::ModelPurpose;
 use caudra_config::providers::{ModelFields, ProvidersConfig, UnknownPurpose};
+use caudra_config::{ModelPolicy, ModelRefusal};
 use caudra_models::Api;
 use caudra_storage::sessions::{StoredTokenUsage, cache_hit_rate};
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
@@ -87,8 +87,8 @@ pub enum ModelError {
     NeedsNewerCaudra { model: String, reason: &'static str },
     #[error(transparent)]
     InvalidPurpose(#[from] UnknownPurpose),
-    #[error("model '{0}' is not allowed by provider model policy")]
-    NotAllowed(String),
+    #[error(transparent)]
+    NotAllowed(#[from] ModelRefusal),
     #[error("model purpose {0} is bound in a cycle")]
     PurposeCycle(ModelPurpose),
 }
@@ -1094,9 +1094,7 @@ impl Model {
     }
 
     pub fn from_spec_with_policy(spec: &str, policy: &ModelPolicy) -> Result<Self, ModelError> {
-        if !policy.allows(spec) {
-            return Err(ModelError::NotAllowed(spec.to_string()));
-        }
+        policy.check(spec)?;
         Self::from_spec(spec)
     }
 
@@ -1662,7 +1660,10 @@ mod tests {
 
         let error = Model::from_spec_with_policy(spec, &policy).unwrap_err();
 
-        assert!(matches!(error, ModelError::NotAllowed(disallowed) if disallowed == spec));
+        assert!(matches!(
+            error,
+            ModelError::NotAllowed(ModelRefusal::Settings(disallowed)) if disallowed == spec
+        ));
     }
 
     #[test]

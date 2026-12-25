@@ -6,7 +6,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_providers::Model;
 use caudra_providers::provider::BoxFuture;
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{SessionRef, SpaceId};
 use caudra_storage::sessions::{PermissionMode, StoredMode};
 
 use crate::asks::ClientProfile;
@@ -24,10 +24,11 @@ use crate::session::SessionState;
 use crate::tabs::TabChannel;
 
 /// A validated request to open a native session. The front end opens a tab running `session`
-/// on `model`, and applies the permission cap before running it.
+/// in `space` on `model`, and applies the permission cap before running it.
 pub struct NewSession {
     pub session: SessionRef,
     pub request: NewSessionRequest,
+    pub space: SpaceId,
     pub model: Model,
     /// The mode the client asked for; `None` leaves the front end's default.
     pub mode: Option<StoredMode>,
@@ -177,6 +178,7 @@ pub(crate) async fn admit_new(
     Ok(NewSession {
         session,
         request,
+        space: space.held().space(),
         model,
         mode,
         max_permission_mode: ctx

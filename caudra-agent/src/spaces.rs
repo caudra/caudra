@@ -2,18 +2,27 @@
 //! stored under. A new one works where the user asked for, else in the space
 //! its folder's project belongs to, else in General.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use caudra_config::limits::Refusal;
+use caudra_config::limits::{
+    CARRIER_TOOLS, EffectiveLimits, Level, LevelOwner, LimitPart, MCP_TOOL_PREFIX, Refusal,
+};
 use caudra_config::spaces::SpaceContext;
+use caudra_config::{CODE_HOSTED_TOOLS, ToolKey, all_builtin_tool_names, is_builtin_tool};
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::project_identity::{ProjectId, ProjectMatch};
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::limits::{ItemSet, Limits};
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError, SpaceTree};
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 
+use crate::code::gateway::GUARD_NAME_SEPARATOR;
+use crate::code::names::APPS_MODULE;
+use crate::code::{MODULE_DOCS, pstack};
 use crate::projects;
 
 /// Why a session cannot start in the space it was to work in.
@@ -135,6 +144,52 @@ fn space_for(
     }
 }
 
+/// Every tool that comes with Caudra, as limits name it: one an agent calls
+/// itself by its name, a call of a `code` module as `<module>:<call>`.
+pub fn tool_names() -> impl Iterator<Item = String> {
+    let own = all_builtin_tool_names()
+        .into_iter()
+        .filter(|name| !CODE_HOSTED_TOOLS.contains(name) && !CARRIER_TOOLS.contains(name))
+        .map(str::to_owned);
+    let modules = MODULE_DOCS.iter().copied().chain([&pstack::DOC]);
+    let calls = modules.flat_map(|module| {
+        module
+            .member_names()
+            .map(|call| format!("{}{GUARD_NAME_SEPARATOR}{call}", module.namespace))
+    });
+    own.chain(calls)
+}
+
+/// The tools `limits` name that do not come with Caudra, most likely misspelled.
+/// It is no error, because a plugin may add one. The tools of MCP servers and
+/// apps are not judged.
+pub fn unknown_tools(limits: &Limits) -> BTreeSet<&str> {
+    let named = limits.tools.iter().flat_map(ItemSet::items);
+    let unmatched = named.map(String::as_str).filter(|name| !names_a_tool(name));
+    let blocked = limits.blocked.iter().map(|call| call.tool.as_str());
+    let unasked = blocked.filter(
+        |tool| matches!(ToolKey::parse(tool), Ok(ToolKey::Native(name)) if !is_builtin_tool(&name)),
+    );
+    unmatched.chain(unasked).collect()
+}
+
+fn names_a_tool(name: &str) -> bool {
+    let of_an_app = name
+        .strip_prefix(APPS_MODULE)
+        .is_some_and(|rest| rest.starts_with(GUARD_NAME_SEPARATOR));
+    if CARRIER_TOOLS.contains(&name) || name.starts_with(MCP_TOOL_PREFIX) || of_an_app {
+        return true;
+    }
+    let only = Limits {
+        tools: Some(ItemSet::Only([name.to_owned()].into())),
+        ..Limits::default()
+    };
+    Level::new(LevelOwner::Task(String::new()), only).is_ok_and(|level| {
+        let limits = EffectiveLimits::new(vec![Arc::new(level)]);
+        tool_names().any(|tool| limits.allows(LimitPart::Tool, &tool))
+    })
+}
+
 fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
     SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
 }
@@ -155,8 +210,8 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
-    use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{Access, NewSpace};
+    use serde_json::{Value, from_value, json};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -318,6 +373,17 @@ pub(crate) mod tests {
     fn no_session_starts_where_no_work_happens(asked: SpaceId) {
         let fixture = Fixture::new(DecidedBy::Operator);
         assert!(fixture.enter(Some(asked)).is_err());
+    }
+
+    #[test_case(json!({"tools": {"only": ["shell", "file_*", "computer", "history:search", "code"]}}), &[]; "tools_modules_calls_and_patterns")]
+    #[test_case(json!({"tools": {"except": ["mcp:github", "apps:builds"]}}), &[]; "what_only_this_machine_has")]
+    #[test_case(json!({"tools": {"except": ["shell", "bash"]}}), &["bash"]; "a_wrong_name")]
+    #[test_case(json!({"tools": {"except": ["send_message"]}}), &["send_message"]; "the_tool_behind_a_module")]
+    #[test_case(json!({"blocked": [{"tool": "bash", "scope": "git push *"}, {"tool": "github.*", "scope": "*"}, {"tool": "send_message", "scope": "*"}]}), &["bash"]; "a_blocked_call_of_no_tool")]
+    fn limits_that_name_no_tool_are_found(limits: Value, unknown: &[&str]) {
+        let limits: Limits = from_value(limits).unwrap();
+        let found: Vec<&str> = unknown_tools(&limits).into_iter().collect();
+        assert_eq!(found, unknown);
     }
 
     #[test]

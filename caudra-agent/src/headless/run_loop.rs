@@ -4892,6 +4892,7 @@ mod tests {
                 mode: None,
                 profile: None,
                 model: Default::default(),
+                limits: None,
                 output_schema: None,
             },
             false,

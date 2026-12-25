@@ -2173,6 +2173,7 @@ impl<'h> Agent<'h> {
         let mcp = self.catalog_mcp();
         StandingState {
             environment: self.environment.as_deref(),
+            space: &self.space.shown(),
             instructions: self.instructions.as_deref(),
             memory: self.memory.as_deref(),
             configuration: self.configuration.as_deref(),

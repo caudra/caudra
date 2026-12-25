@@ -31,6 +31,7 @@ use caudra_storage::{
     decision_log::DecisionEffect,
     id::SessionId,
     sessions::{RuntimeRetry, SessionDatabase},
+    spaces::limits::Limits,
     thinking::StoredThinking,
     tool_outputs::ToolOutputStore,
 };
@@ -1161,6 +1162,8 @@ pub struct TaskOptions {
     pub profile: Option<String>,
     pub mode: Option<SubagentTaskMode>,
     pub model: TaskModel,
+    /// What this task is held to beyond the limits its caller works under.
+    pub limits: Option<Limits>,
     /// The prompt the task will be sent, read only by subagent routing, which
     /// sees a redacted excerpt of it.
     pub routing_prompt: Option<String>,
@@ -1202,6 +1205,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         mode: opts.mode,
         model: chosen_model,
         thinking: opts.model.thinking,
+        limits: opts.limits,
     };
     let (task_id, history_lease) = match opts.task_id {
         TaskIdentity::Continue(_) => {
@@ -1245,6 +1249,13 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
     if spec.mode == SubagentTaskMode::Build && !matches!(ctx.mode, AgentMode::Build) {
         return Err(BUILD_FROM_READ_ONLY.into());
     }
+    let held = spec
+        .limits
+        .clone()
+        .map(|limits| ctx.held_to(&opts.name, limits))
+        .transpose()
+        .map_err(|refusal| refusal.to_string())?;
+    let ctx = held.as_ref().unwrap_or(ctx);
 
     ctx.space
         .check(LimitPart::Profile, &spec.profile_name)
@@ -2837,6 +2848,7 @@ mod tests {
             profile: Some(crate::prompt::profile::BUILTIN_PROFILE_NAME.into()),
             mode,
             model: Default::default(),
+            limits: None,
             routing_prompt: None,
             local_definitions: Vec::new(),
             local_tools: LocalTools::default(),
@@ -2975,6 +2987,49 @@ mod tests {
         });
     }
 
+    #[test_case(false; "started")]
+    #[test_case(true; "continued")]
+    fn a_task_is_held_to_the_limits_it_was_given(continued: bool) {
+        smol::block_on(async {
+            let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            ctx.registry
+                .register_audited(
+                    Arc::new(NamedMock::new(HOSTED_TOOL, ToolAudience::all())),
+                    NamedMock::source(),
+                    ToolEffect::ReadOnly,
+                )
+                .unwrap();
+            let limits = json!({
+                "tools": {"except": [HOSTED_TOOL]},
+                "models": {"chat": {"except": [PLAN_MODEL_SPEC]}},
+            });
+            let mut options = task_options(None);
+            options.limits = Some(serde_json::from_value(limits).unwrap());
+            let mut child = open_task(&ctx, options).await.unwrap();
+            if continued {
+                child.close();
+                let mut options = task_options(None);
+                options.task_id = TaskIdentity::Continue(COLLIDING_SUBAGENT_ID.into());
+                child = open_task(&ctx, options).await.unwrap();
+            }
+
+            let params = &child.params;
+            assert!(!params.tool_filter.matches(HOSTED_TOOL));
+            assert!(!params.model_policy.allows(PLAN_MODEL_SPEC));
+            let refusal = params.space.check(LimitPart::Tool, HOSTED_TOOL);
+            assert!(refusal.is_err());
+            assert_eq!(
+                params.permissions.check_space(LimitPart::Tool, HOSTED_TOOL),
+                refusal
+            );
+            assert!(ctx.model_policy.allows(PLAN_MODEL_SPEC));
+            ctx.permissions
+                .check_space(LimitPart::Tool, HOSTED_TOOL)
+                .unwrap();
+            child.close();
+        });
+    }
+
     const UNREAD_PROMPT: &str = "what the session stored and left unread";
 
     #[test_case(false; "task")]
@@ -3077,6 +3132,7 @@ mod tests {
                     profile: Some(crate::prompt::profile::BUILTIN_PROFILE_NAME.into()),
                     mode: Some(mode),
                     model: Default::default(),
+                    limits: None,
                     routing_prompt: None,
                     local_definitions: Vec::new(),
                     local_tools: LocalTools::default(),
@@ -3498,6 +3554,7 @@ mod tests {
                     profile: Some(crate::prompt::profile::BUILTIN_PROFILE_NAME.into()),
                     mode: Some(SubagentTaskMode::Plan),
                     model: Default::default(),
+                    limits: None,
                     routing_prompt: None,
                     local_definitions: Vec::new(),
                     local_tools: LocalTools::default(),

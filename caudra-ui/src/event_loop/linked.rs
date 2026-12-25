@@ -12,7 +12,7 @@ use flume::{Receiver, Sender, TryRecvError};
 use futures_lite::future::Boxed;
 
 use super::host_lua::AdoptedFork;
-use super::{EventLoop, OpenThen, SessionRuntime, SpawnCtx, install_fork_draft};
+use super::{EventLoop, OpenThen, SessionRuntime, SpawnCtx, enter_space, install_fork_draft};
 use crate::SessionTab;
 use crate::agent::ModelSlot;
 use crate::components::link_modal::{LINK_UNAVAILABLE, LinkStatus, PRIVATE_TAB};
@@ -597,20 +597,24 @@ impl SpawnCtx {
             .canonicalize()
             .map_err(|error| NewSessionError::Failed(error.to_string()))?;
         let spec = new.model.spec();
+        let mut session = StoredSession::new(&spec, &cwd.to_string_lossy());
+        session.id = new.session.id();
+        session.set_space(Some(new.space));
+        let space = enter_space(&self.storage, &mut session).map_err(NewSessionError::Failed)?;
         let default = self.model_slot.load_full();
         let model = if spec == default.model.spec() {
             default
         } else {
-            let (model, provider) = self.resolve_model(&spec).map_err(NewSessionError::Failed)?;
+            let (model, provider) = self
+                .resolve_model(&spec, &self.model_policy.within(&space))
+                .map_err(NewSessionError::Failed)?;
             Arc::new(ModelSlot {
                 model,
                 provider,
                 home: None,
             })
         };
-        let mut session = StoredSession::new(&spec, &cwd.to_string_lossy());
-        session.id = new.session.id();
-        session.meta.permission_mode = Some(new.permission_mode(self.permissions.mode()));
+        session.meta.permission_mode = Some(new.permission_mode(self.starting_mode(&space)));
         session.meta.mode = new.mode;
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| NewSessionError::Failed(error.to_string()))?;
@@ -644,8 +648,11 @@ pub(super) mod tests {
     use caudra_providers::{Message, Model};
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::sessions::{
-        PermissionMode, SessionLease, StoredMode, hold_lease_catalog, private_sessions,
+        PermissionMode, SessionDatabase, SessionLease, StoredMode, hold_lease_catalog,
+        private_sessions,
     };
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use flume::Sender;
     use futures_lite::future;
     use serde_json::json;
@@ -682,6 +689,8 @@ pub(super) mod tests {
     const ANSWERED_BEFORE_SERVED: &str = "the fork answered before its tab opened";
     const OPEN_REFUSED: &str = "the host refused to open the fork";
     const REMOTE_NODE: &str = "another-node";
+    const OTHER_SPACE: &str = "Client";
+    const ACTOR: &str = "test";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
         new_session_in(
@@ -695,6 +704,7 @@ pub(super) mod tests {
         NewSession {
             session: SessionRef::generate(),
             request: serde_json::from_value(json!({"cwd": cwd, "mcpServers": []})).unwrap(),
+            space: GENERAL,
             model,
             mode: None,
             max_permission_mode: Some(cap),
@@ -1071,6 +1081,37 @@ pub(super) mod tests {
             child.handles.cancel();
             opened
         }))
+    }
+
+    /// The folder of the session belongs to General, so only the admission knows the other space.
+    #[test]
+    fn a_hub_new_session_works_in_the_space_it_was_admitted_to() {
+        let (parent, ctx) = idle_runtime_with_context();
+        let other = NewSpace {
+            name: OTHER_SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let space = SessionDatabase::open_state(&ctx.storage)
+            .unwrap()
+            .spaces()
+            .create(other, ACTOR)
+            .unwrap()
+            .id;
+
+        let tab = ctx
+            .spawn_linked_new(NewSession {
+                space,
+                ..new_session(&ctx, PermissionMode::Ask)
+            })
+            .unwrap();
+
+        assert_eq!(tab.app.state.session.space(), Some(space));
+        assert_eq!(tab.mcp.space.held().space(), space);
+        for runtime in [parent, tab] {
+            runtime.handles.cancel();
+        }
     }
 
     #[test]

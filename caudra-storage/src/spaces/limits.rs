@@ -153,6 +153,9 @@ pub struct Budget {
     pub per: BudgetPeriod,
 }
 
+/// [`Limits::validate`] refuses an amount that is not a number.
+impl Eq for Budget {}
+
 impl Budget {
     /// The dollar amount in millionths.
     pub fn micros(&self) -> Option<u64> {
@@ -179,7 +182,7 @@ impl fmt::Display for Budget {
 /// One level's limits. A missing part adds nothing to what the levels above
 /// already say. Unknown parts fail to parse, so a build that cannot enforce a
 /// limit never drops it silently.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]

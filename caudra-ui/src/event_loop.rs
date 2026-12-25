@@ -135,7 +135,7 @@ use caudra_lua::{
 };
 use caudra_providers::Timeouts;
 use caudra_providers::manifest::ManifestRegistry;
-use caudra_providers::provider::{Provider, from_model, unconfigured};
+use caudra_providers::provider::{Provider, available_default, from_model, unconfigured};
 use caudra_providers::provider_accounts::hub::follow_hub_providers;
 use caudra_providers::provider_accounts::login_flow::{self, Subscription};
 use caudra_providers::provider_accounts::{Reroute, save_login};
@@ -149,8 +149,8 @@ use caudra_storage::id::{IdParseError, SessionId};
 use caudra_storage::provider_accounts::ProviderAccountName;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
-    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation,
-    SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
+    PermissionMode, SessionArrangement, SessionDatabase, SessionError, SessionLease,
+    SessionLocation, SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
 use caudra_storage::spaces::GENERAL;
 use caudra_storage::state::WorkspaceTabs;
@@ -238,7 +238,6 @@ const RELOCATION_STORAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITER_STILL_SHARED: &str = "storage writer still has active owners";
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const DELETE_BUSY_ERR: &str = "wait for the session to become idle before deleting it";
-const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
 const INVALID_MODEL_ERR: &str = "Invalid model";
 const PROVIDER_INIT_ERR: &str = "Failed to create provider";
 const NOT_LIVE_ERR: &str = "session not live";
@@ -1544,14 +1543,35 @@ impl SpawnCtx {
         }
     }
 
-    fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
-        if !self.model_policy.allows(spec) {
-            return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
-        }
+    /// Checked as a pick is made, so a model that cannot run is refused here
+    /// rather than once a conversation is already moving to it.
+    fn resolve_model(
+        &self,
+        spec: &str,
+        policy: &ModelPolicy,
+    ) -> Result<(Model, Arc<dyn Provider>), String> {
+        policy.check(spec).map_err(|refusal| refusal.to_string())?;
         let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
         let provider = from_model(&mut model, self.timeouts)
             .map_err(|e| format!("{PROVIDER_INIT_ERR}: {e}"))?;
         Ok((model, Arc::from(provider)))
+    }
+
+    /// `default`, unless `policy` forbids it and allows another model that a
+    /// provider account serves.
+    fn starting_model(&self, default: Arc<ModelSlot>, policy: &ModelPolicy) -> Arc<ModelSlot> {
+        if policy.allows(&default.model.spec()) {
+            return default;
+        }
+        available_default(policy)
+            .and_then(|allowed| self.resolve_model(&allowed.spec(), policy).ok())
+            .map_or(default, |(model, provider)| {
+                Arc::new(ModelSlot {
+                    model,
+                    provider,
+                    home: None,
+                })
+            })
     }
 
     /// A new session where `current` works and in its space, reserved for a
@@ -1637,13 +1657,24 @@ impl SpawnCtx {
     /// The process's permissions forked for `session`, with the project and
     /// its permissions file taken from the directory the session works in.
     /// A file that fails to load denies every tool call there until it loads.
-    fn session_permissions(&self, session: &AppSession) -> PermissionManager {
+    fn session_permissions(&self, session: &AppSession, space: &SpaceContext) -> PermissionManager {
         let permissions = self.permissions.fork_session(session.id);
+        permissions.set_seed_mode(self.starting_mode(space));
         let Some(root) = self.foreign_root(session) else {
             return permissions;
         };
         permissions.set_project_with_config(root, self.permissions_in(root));
         permissions
+    }
+
+    /// The mode a session of `space` starts in unless it has one of its own:
+    /// the one this process was started with, else the space's, else the
+    /// configured one.
+    fn starting_mode(&self, space: &SpaceContext) -> PermissionMode {
+        self.permissions
+            .persisted_mode()
+            .or_else(|| space.default_mode())
+            .unwrap_or_else(|| self.permissions.mode())
     }
 
     /// The permissions file in `root`, every tool call there denied while it
@@ -1859,6 +1890,7 @@ impl SpawnCtx {
         let session_id = session.id;
         let mut session = prepare_session_for_runtime(session, self.allow_workspace_recovery)?;
         let space = enter_space(&self.storage, &mut session)?;
+        let model_policy = Arc::new(self.model_policy.within(&space));
         let changes = SessionChanges::attach(&mut session, &self.change_stores, &self.snapshots);
         let change_recorder =
             RecorderSlot::new(ArcSwapOption::from(changes.recorder.clone().map(Arc::new)));
@@ -1871,7 +1903,7 @@ impl SpawnCtx {
         let (system_prompt_profile_name, system_prompt_profile) =
             self.resolve_prompt_profile(&session, space.shown().limits())?;
         progress.phase(LoadPhase::Permissions);
-        let permissions = Arc::new(self.session_permissions(&session));
+        let permissions = Arc::new(self.session_permissions(&session, &space));
         // Publishing writes the session out so a conversation grant has a row
         // to be fenced against, or leaves that to the runtime that writes it.
         // A session holding nothing has nothing to keep, so it earns its row at
@@ -1890,7 +1922,7 @@ impl SpawnCtx {
         permissions.set_session_mode(session.meta.permission_mode.clone());
         let permissions_ms = lap();
         let mcp = self.mcp_for(Path::new(&session.cwd), &space);
-        let model_slot = Arc::new(ArcSwap::new(model));
+        let model_slot = Arc::new(ArcSwap::new(self.starting_model(model, &model_policy)));
         let commands = if self.no_commands {
             Arc::from([])
         } else if let Some(root) = self.foreign_root(&session) {
@@ -1922,7 +1954,7 @@ impl SpawnCtx {
             permissions,
             commands,
             self.lua_event_handle.clone(),
-            Arc::clone(&self.model_policy),
+            model_policy,
             Arc::clone(&self.prompt_profiles),
             self.config.features,
         );
@@ -4154,7 +4186,7 @@ impl<'t> EventLoop<'t> {
             let autopilot = app.state.autopilot.clone();
             let decisions = app.permissions.decisions();
             let chat_model = Arc::new(app.state.model.clone());
-            let policy = Arc::clone(&self.ctx.model_policy);
+            let policy = Arc::clone(&app.model_policy);
             let caveat_tx = self.caveat_tx.clone();
             smol::spawn(async move {
                 let mut events = Vec::new();
@@ -4298,8 +4330,8 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
-        let mode = handoff.permission_mode(self.ctx.permissions.mode());
-        tab.session.meta.permission_mode = Some(mode);
+        let starting = self.ctx.starting_mode(&self.sessions[index].mcp.space);
+        tab.session.meta.permission_mode = Some(handoff.permission_mode(starting));
         let HostPlanHandoff {
             input,
             plan:
@@ -5647,12 +5679,15 @@ impl<'t> EventLoop<'t> {
                     Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
             }
-            Action::SwitchTaskModel { task_id, spec } => match self.resolve_model(&spec) {
-                Ok((model, provider)) => self.sessions[idx]
-                    .app
-                    .switch_task(&task_id, SettingsChange::model(provider, model)),
-                Err(error) => self.sessions[idx].app.flash(error),
-            },
+            Action::SwitchTaskModel { task_id, spec } => {
+                let app = &mut self.sessions[idx].app;
+                match self.ctx.resolve_model(&spec, &app.model_policy) {
+                    Ok((model, provider)) => {
+                        app.switch_task(&task_id, SettingsChange::model(provider, model));
+                    }
+                    Err(error) => app.flash(error),
+                }
+            }
             Action::AdoptLiveSwitch(spec) => self.adopt_live_switch(idx, &spec),
             Action::CompleteProviderSetup(spec) => {
                 match self.sessions[idx].change_model_with(
@@ -5979,12 +6014,6 @@ impl<'t> EventLoop<'t> {
             .store(self.sessions[idx].handles.model_slot.load_full());
     }
 
-    /// Checked as a pick is made, so a model that cannot run is refused here
-    /// rather than once a conversation is already moving to it.
-    fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
-        self.ctx.resolve_model(spec)
-    }
-
     /// The main run took a pick mid-run, so automatic continuations start
     /// from the model it moved to rather than the one it started on.
     fn adopt_live_switch(&mut self, idx: usize, spec: &str) {
@@ -6080,7 +6109,8 @@ impl<'t> EventLoop<'t> {
             .home
             .clone()
             .unwrap_or_else(|| current.model.clone());
-        let resolved = Model::from_spec_with_policy(&reroute.to, &self.ctx.model_policy)
+        let policy = &self.sessions[idx].app.model_policy;
+        let resolved = Model::from_spec_with_policy(&reroute.to, policy)
             .map_err(|error| error.to_string())
             .and_then(|mut model| {
                 from_model(&mut model, self.ctx.timeouts)
@@ -6474,6 +6504,8 @@ mod tests {
 
     use caudra_storage::id::{ControllerId, MessageId};
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
+    use caudra_storage::spaces::Space;
+    use caudra_storage::spaces::limits::ItemSet;
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
@@ -6486,7 +6518,11 @@ mod tests {
     use test_case::test_case;
 
     pub(super) const NO_BACKGROUND: &str = "the tab runs no background tasks";
+    const ACTOR: &str = "test";
     const MADE_UP_KEY: &str = "made-up-key";
+    pub(super) const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+    const SPACE_MODEL_TEST: &str =
+        "event_loop::tests::a_new_tab_starts_on_a_model_its_space_allows";
     const ONE_PASSED: &str = "test result: ok. 1 passed";
     pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
     const MISSING_PLAN_PROFILE: &str = "missing-plan-handoff-profile";
@@ -7964,6 +8000,56 @@ mod tests {
         for runtime in [process_tab, other_tab] {
             runtime.handles.cancel();
         }
+    }
+
+    #[test_case(None, None, PermissionMode::Ask; "the_configured_one")]
+    #[test_case(Some(PermissionMode::Yolo), None, PermissionMode::Yolo; "the_one_of_its_space")]
+    #[test_case(Some(PermissionMode::Yolo), Some(PermissionMode::Auto), PermissionMode::Auto; "the_one_this_process_started_with")]
+    fn a_new_tab_starts_in_the_mode(
+        of_the_space: Option<PermissionMode>,
+        of_the_process: Option<PermissionMode>,
+        expected: PermissionMode,
+    ) {
+        let (runtime, _ctx) = idle_runtime_configured(|ctx| {
+            ctx.permissions.set_session_mode(of_the_process);
+            change_general(&ctx.storage, |general| general.default_mode = of_the_space);
+        });
+        assert_eq!(runtime.app.permissions.mode(), expected);
+        assert_eq!(runtime.app.permissions.persisted_mode(), None);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_new_tab_starts_on_a_model_its_space_allows() {
+        if !holds_a_key(ANTHROPIC_KEY_ENV, SPACE_MODEL_TEST) {
+            return;
+        }
+        let blocked = test_model().spec();
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
+            change_general(&ctx.storage, |general| {
+                general.limits.models.chat = Some(ItemSet::Except([blocked.clone()].into()));
+            });
+        });
+        let opened = runtime.app.state.model.spec();
+        assert_ne!(opened, blocked);
+        assert_eq!(runtime.handles.model_slot.load().model.spec(), opened);
+        assert_eq!(ctx.model_slot.load().model.spec(), blocked);
+
+        let refusal = runtime.app.model_policy.check(&blocked).unwrap_err();
+        assert_eq!(
+            runtime.change_model_with(&blocked, App::select_model, &ctx),
+            Err(refusal.to_string())
+        );
+        assert_eq!(runtime.app.state.model.spec(), opened);
+        runtime.handles.cancel();
+    }
+
+    fn change_general(storage: &StateDir, change: impl FnOnce(&mut Space)) {
+        SessionDatabase::open_state(storage)
+            .unwrap()
+            .spaces()
+            .update(GENERAL, None, ACTOR, change)
+            .unwrap();
     }
 
     #[test_case(0, &[0, 2] ; "from_a_tab_in_the_process_root")]

@@ -31,7 +31,7 @@ use crate::config_file::SOURCE_CODE_WHY;
 use crate::config_version::ConfigVersion;
 use crate::images::ImagesConfig;
 use crate::interpolation::Lookup;
-use crate::limits::{LimitPart, ModelUse};
+use crate::limits::{Blocked, LimitPart, ModelUse};
 use crate::migration::{ConfigFormat, MigrationError, Step, Upgrade};
 use crate::shell_env::{ShellEnvConfig, ShellEnvError, ShellEnvFileConfig};
 use crate::spaces::SpaceContext;
@@ -3946,6 +3946,15 @@ impl ProviderConfig {
     }
 }
 
+/// Why a session may not use a model.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ModelRefusal {
+    #[error("the `allowed_models` and `excluded_models` settings leave out the model {0}")]
+    Settings(String),
+    #[error(transparent)]
+    Space(#[from] Blocked),
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelPolicy {
     allowed: GlobSet,
@@ -4012,12 +4021,18 @@ impl ModelPolicy {
     }
 
     pub fn allows(&self, spec: &str) -> bool {
-        (!self.has_allowed_models || self.allowed.is_match(spec))
-            && !self.excluded.is_match(spec)
-            && self
-                .space
-                .as_ref()
-                .is_none_or(|space| space.held().limits().allows(CHAT_MODEL, spec))
+        self.check(spec).is_ok()
+    }
+
+    pub fn check(&self, spec: &str) -> Result<(), ModelRefusal> {
+        let listed = !self.has_allowed_models || self.allowed.is_match(spec);
+        if !listed || self.excluded.is_match(spec) {
+            return Err(ModelRefusal::Settings(spec.to_owned()));
+        }
+        match &self.space {
+            Some(space) => Ok(space.held().limits().check(CHAT_MODEL, spec)?),
+            None => Ok(()),
+        }
     }
 }
 

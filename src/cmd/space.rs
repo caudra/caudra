@@ -8,6 +8,7 @@ use std::path::Path;
 use caudra_agent::memory::visibility::shared_rows;
 use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::projects::{self, operator};
+use caudra_agent::spaces::unknown_tools;
 use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
@@ -210,8 +211,20 @@ fn limits_of(edit: &SpaceEdit) -> Result<Option<Limits>> {
         return Ok(None);
     };
     let limits = toml::from_str(&read_text(file)?)?;
-    Level::check(&limits)?;
+    check(&limits)?;
     Ok(Some(limits))
+}
+
+/// Refuses limits no agent could be held to, and warns about tools that do not
+/// exist.
+fn check(limits: &Limits) -> Result<()> {
+    Level::check(limits)?;
+    for tool in unknown_tools(limits) {
+        eprintln!(
+            "warning: Caudra has no tool named {tool:?}; naming it does nothing unless a plugin adds it"
+        );
+    }
+    Ok(())
 }
 
 fn read_text(file: &Path) -> Result<String> {
@@ -410,7 +423,7 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
     entries.sort_by_key(|entry| entry.path.matches(PATH_SEPARATOR).count());
     spaces.atomically(|spaces| {
         for SpaceEntry { path, mode, limits } in entries {
-            Level::check(&limits).with_context(|| path.clone())?;
+            check(&limits).with_context(|| path.clone())?;
             let tree = spaces.tree()?;
             if let Some(id) = tree.at(&path) {
                 spaces.update(id, None, ACTOR, |space| {

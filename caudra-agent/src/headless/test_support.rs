@@ -818,6 +818,7 @@ pub(super) async fn admit_background_child(
                 mode: None,
                 profile: None,
                 model: Default::default(),
+                limits: None,
                 output_schema: None,
                 call_id: id.into(),
             },

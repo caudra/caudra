@@ -14,7 +14,6 @@ use crate::AgentMode;
 use crate::agent::SettingsChange;
 use crate::tools::native::plan::PlanTarget;
 
-pub const MODEL_NOT_ALLOWED: &str = "Model is not allowed by policy";
 pub const INVALID_MODEL: &str = "Invalid model";
 pub const THINKING_UNSUPPORTED: &str = "Thinking requires a model that supports it";
 pub const FAST_UNSUPPORTED: &str = "Fast mode needs a model that sells a fast tier (API only)";
@@ -33,9 +32,9 @@ impl ModelChoice {
     }
 
     pub fn resolve(&self, spec: &str) -> Result<Model, String> {
-        if !self.policy.allows(spec) {
-            return Err(format!("{MODEL_NOT_ALLOWED}: {spec}"));
-        }
+        self.policy
+            .check(spec)
+            .map_err(|refusal| refusal.to_string())?;
         Model::from_spec(spec).map_err(|error| format!("{INVALID_MODEL}: {error}"))
     }
 
@@ -152,6 +151,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
+    use caudra_config::ModelRefusal;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -208,7 +208,7 @@ mod tests {
 
         let error = choice.resolve(DISALLOWED).unwrap_err();
 
-        assert!(error.starts_with(MODEL_NOT_ALLOWED), "{error}");
+        assert_eq!(error, ModelRefusal::Settings(DISALLOWED.into()).to_string());
     }
 
     #[test]

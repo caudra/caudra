@@ -1024,6 +1024,12 @@ impl McpSession {
         }
     }
 
+    /// This session for an agent held to `space`.
+    pub fn within(mut self, space: &SpaceContext) -> Self {
+        self.space = space.clone();
+        self
+    }
+
     pub fn with_elicitors(mut self, elicitors: Option<Arc<dyn ElicitorFactory>>) -> Self {
         self.elicitors = elicitors;
         self

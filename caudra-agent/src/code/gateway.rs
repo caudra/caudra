@@ -85,7 +85,7 @@ const NOT_ON_TYPE: &str = "' does not exist on type '";
 /// What the checker says of a value put into an empty array literal, which it types `never[]`.
 const NEVER_TYPE: &str = "type 'never";
 pub(crate) const EMPTY_ARRAY_HINT: &str = "An empty array `[]` without a type is `never[]`, so nothing fits into it. Declare its type, as in `const ids: string[] = []`, or with a type a module declares, as in `const ops: graph.PatchOp[] = []`.";
-const GUARD_NAME_SEPARATOR: &str = ":";
+pub(crate) const GUARD_NAME_SEPARATOR: &str = ":";
 const NO_MCP: &str = "mcp is unavailable: no MCP server is enabled; add one in mcp.toml";
 const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
 const HELP_TOPIC: &str = "topic";

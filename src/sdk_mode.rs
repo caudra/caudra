@@ -1568,6 +1568,7 @@ pub fn run(params: SdkParams) -> Result<()> {
     let storage = StateDir::resolve().context("resolve state dir")?;
     let space = SpaceContext::enter(&storage, Some(session_id.id()), space)?;
     let model_policy = Arc::new(model_policy.within(&space));
+    let seed_permission_mode = space.default_mode().or(seed_permission_mode);
     let session_permission_mode =
         startup_permission_mode(&cli, requested_permission_mode, session_permission_mode);
     let requested_permission_mode =

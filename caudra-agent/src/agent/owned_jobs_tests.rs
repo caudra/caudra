@@ -30,7 +30,7 @@ mod owned_jobs_tests {
     };
     use crate::agent::subagent::TaskIdentity;
     use crate::agent::task_runner::{
-        ModelResolver, SubagentTaskRunner, TaskRequest, TaskRunner, TaskHostContext, run_task,
+        ModelResolver, SubagentTaskRunner, TaskHostContext, TaskRequest, TaskRunner, run_task,
     };
     use crate::background::{BackgroundTasks, JobScope};
     use crate::cancel::CancelMap;
@@ -161,6 +161,7 @@ mod owned_jobs_tests {
                 mode: None,
                 profile: None,
                 model: Default::default(),
+                limits: None,
                 output_schema: None,
                 call_id: OWNER.into(),
             };

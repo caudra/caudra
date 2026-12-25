@@ -723,7 +723,7 @@ impl SessionRuntime {
                 let change = (|| {
                     let route = model
                         .map(|spec| {
-                            ctx.resolve_model(&spec)
+                            ctx.resolve_model(&spec, &self.app.model_policy)
                                 .map(|(model, provider)| (provider, model))
                         })
                         .transpose()?;
@@ -871,7 +871,7 @@ impl SessionRuntime {
         select: fn(&mut App, &Model),
         ctx: &SpawnCtx,
     ) -> Result<(), String> {
-        let (new_model, provider) = ctx.resolve_model(spec)?;
+        let (new_model, provider) = ctx.resolve_model(spec, &self.app.model_policy)?;
         let replaced = self.handles.model_slot.load().model.spec();
         let app = &mut self.app;
         let thinking = app.state.thinking.clone();
@@ -1388,7 +1388,7 @@ impl SessionRuntime {
 
     fn loaded_model(&self, loaded: &LoadedSession, ctx: &SpawnCtx) -> Option<Arc<ModelSlot>> {
         if loaded.model_spec != self.handles.model_slot.load().model.spec()
-            && ctx.model_policy.allows(&loaded.model_spec)
+            && self.app.model_policy.allows(&loaded.model_spec)
             && let Ok(mut model) = Model::from_spec(&loaded.model_spec)
             && let Ok(provider) = from_model(&mut model, ctx.timeouts)
         {
@@ -1793,7 +1793,7 @@ mod tests {
         SubagentInfo, steering_queue,
     };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-    use caudra_config::{ModelPolicy, PermissionsConfig};
+    use caudra_config::{ModelPolicy, ModelRefusal, PermissionsConfig};
     use caudra_hooks::request::{HookRequest, SessionSignal};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
@@ -1852,9 +1852,9 @@ mod tests {
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        drive_while, holds_a_key, idle_runtime_configured, idle_runtime_tripwired,
-        idle_runtime_with_context, quiet_event_loop, stored_runtime_prepared, tripwire_writer,
-        undrawn_terminal,
+        ANTHROPIC_KEY_ENV, drive_while, holds_a_key, idle_runtime_configured,
+        idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
+        stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, Landing, PendingRelocation,
@@ -1984,7 +1984,6 @@ mod tests {
     const MODEL_CONTROL_CHILD: &str = "CAUDRA_TEST_UNFOCUSED_MODEL_CONTROL";
     const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
     const LOCAL_MODEL_HOST: &str = "http://127.0.0.1:1";
-    const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
     const PICK_TEST: &str = "event_loop::control::tests::a_pick_never_waits_on_the_state_database";
     const REOPEN_TEST: &str =
         "event_loop::control::tests::a_runtime_tab_reopens_on_a_pick_no_run_took";
@@ -2288,8 +2287,9 @@ mod tests {
 
     #[test]
     fn model_control_refusal_leaves_selection_and_shared_slot_unchanged() {
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
-        ctx.model_policy = Arc::new(ModelPolicy::new(&[], &[CONTROLLED_MODEL.into()]).unwrap());
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.model_policy =
+            Arc::new(ModelPolicy::new(&[], &[CONTROLLED_MODEL.into()]).unwrap());
         let before = runtime.app.model_state();
         let slot = ctx.model_slot.load_full();
         let error = runtime
@@ -2304,10 +2304,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             error,
-            ControlError::Failed(reason) if reason == format!(
-                "{}: {CONTROLLED_MODEL}",
-                crate::event_loop::MODEL_POLICY_ERR
-            )
+            ControlError::Failed(reason)
+                if reason == ModelRefusal::Settings(CONTROLLED_MODEL.into()).to_string()
         ));
         assert_eq!(runtime.app.model_state(), before);
         assert!(Arc::ptr_eq(&ctx.model_slot.load_full(), &slot));

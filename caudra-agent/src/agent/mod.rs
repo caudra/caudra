@@ -22,6 +22,7 @@ pub(crate) mod relative_paths;
 pub mod requirements;
 mod run;
 pub mod side_model;
+mod space_notice;
 pub mod speculative;
 pub(crate) mod steering;
 mod streaming;
