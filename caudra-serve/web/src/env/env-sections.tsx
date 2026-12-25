@@ -96,10 +96,10 @@ export function Section({ title, detail, actions, testId, children }: { title: s
   )
 }
 
-export function Field({ id, label, hint, problem, children }: { id: string; label: string; hint?: string; problem: string | null; children: ReactNode }) {
+export function Field({ id, label, hideLabel = false, hint, problem, children }: { id: string; label: string; hideLabel?: boolean; hint?: string; problem: string | null; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-1 text-sm">
-      <label htmlFor={id} className="font-medium">{label}</label>
+      <label htmlFor={id} className={hideLabel ? "sr-only" : "font-medium"}>{label}</label>
       {children}
       {(problem ?? hint) && <span id={`${id}-hint`} className={problem === null ? "text-xs text-muted-foreground" : "text-xs text-destructive"}>{problem ?? hint}</span>}
     </div>

@@ -119,6 +119,8 @@ const TITLE_FIELD: &str = "title";
 const PROMPT_FIELD: &str = "prompt";
 const INVENTORY_TITLE: &str = "Fix the flaky test";
 const INVENTORY_PROMPT: &str = "why does the test fail";
+const SPACE_FIELD: &str = "space";
+const SPACE: &str = "spc_01jcq8z5mne0ct6rtbk6xwqz3v";
 const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
 const LEASED_PROVIDER: &str = "anthropic";
@@ -1405,6 +1407,7 @@ fn inventory_session(title: &str, prompt: Option<&str>) -> InventorySession {
         },
         private: false,
         epoch: Counter(1),
+        space: None,
     }
 }
 
@@ -1445,6 +1448,63 @@ fn an_inventory_keeps_a_prompt_out_of_the_title(title: &str, prompt: Option<&str
             prompt: None,
             ..session
         })
+    );
+}
+
+#[test_case(None ; "in_general_or_from_an_older_node")]
+#[test_case(Some(None) ; "undecided")]
+#[test_case(Some(Some(SPACE)) ; "in_a_space")]
+fn an_inventory_reads_back_with_the_space_of_a_session(space: Option<Option<&str>>) {
+    let message = inventory_of(InventorySession {
+        space: space.map(|space| space.map(str::to_owned)),
+        ..inventory_session(INVENTORY_TITLE, None)
+    });
+
+    let encoded = message.encode().unwrap();
+
+    let wire: Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(
+        wire["sessions"][0].get(SPACE_FIELD).cloned(),
+        space.map(Value::from)
+    );
+    assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+/// What a hub that predates spaces reads a session of an inventory as.
+#[derive(Debug, PartialEq, Deserialize)]
+struct OlderInventorySession {
+    session: String,
+    title: String,
+    prompt: Option<String>,
+    project: String,
+    holder: Holder,
+    private: bool,
+    epoch: Counter,
+}
+
+#[test_case(None ; "undecided")]
+#[test_case(Some(SPACE) ; "in_a_space")]
+fn an_older_hub_reads_a_session_in_a_space_as_one_without(space: Option<&str>) {
+    let told = InventorySession {
+        space: Some(space.map(str::to_owned)),
+        ..inventory_session(INVENTORY_TITLE, Some(INVENTORY_PROMPT))
+    };
+    let wire = serde_json::to_value(&told).unwrap();
+    assert!(wire.get(SPACE_FIELD).is_some());
+
+    let read: OlderInventorySession = serde_json::from_value(wire).unwrap();
+
+    assert_eq!(
+        read,
+        OlderInventorySession {
+            session: told.session,
+            title: told.title,
+            prompt: told.prompt,
+            project: told.project,
+            holder: told.holder,
+            private: told.private,
+            epoch: told.epoch,
+        }
     );
 }
 

@@ -1007,6 +1007,7 @@ headers = { authorization = "Bearer {env:OTEL_TOKEN}" }
 
 - Global `caudra.toml`, `permissions.toml`, `mcp.toml`, and `providers.toml` accept references. A string can contain one or more references. Keys, numbers, and booleans stay literal.
 - Caudra checks the process environment, then the global `.env`. Project `.env` values never apply.
+- A project `.env` cannot set a variable that says where Caudra keeps its files, such as `HOME`, `XDG_STATE_HOME`, `TMPDIR`, or `CAUDRA_NAMESPACE`.
 - Caudra rejects references in project `.caudra/` files. Otherwise a repository could send secrets to a public HTTPS MCP server that connects without review.
 - PowerShell's `${env:NAME}` stays literal in commands and permission patterns. Saves through `/mcp` or `caudra auth login` preserve references.
 

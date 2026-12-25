@@ -454,7 +454,7 @@ mod tests {
     use std::time::Duration;
 
     use caudra_storage::StateDir;
-    use caudra_storage::id::{AgentId, SessionId};
+    use caudra_storage::id::{AgentId, SessionId, SpaceId};
     use caudra_storage::mail_journal::DIGEST_BYTES;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
@@ -500,7 +500,11 @@ mod tests {
             &self.node
         }
 
-        fn directory(&self) -> MailFuture<'_, Result<Directory, String>> {
+        fn directory(
+            &self,
+            _session: SessionId,
+            _space: SpaceId,
+        ) -> MailFuture<'_, Result<Directory, String>> {
             Box::pin(async { Ok(Directory::default()) })
         }
 
@@ -523,6 +527,7 @@ mod tests {
             &self,
             _session: SessionId,
             _handle: String,
+            _space: SpaceId,
         ) -> MailFuture<'_, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }

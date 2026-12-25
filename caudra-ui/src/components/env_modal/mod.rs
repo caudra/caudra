@@ -15,6 +15,7 @@ use caudra_agent::secrets::{SecretError, SecretListing, SecretScope, SecretValue
 use caudra_config::interpolation::holds_reference;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit, ShellEnvError};
 use caudra_grab::grab_scope;
+use caudra_storage::id::SpaceId;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -57,7 +58,7 @@ const REVEAL_KEY: char = ascii_key(REVEAL_LABEL);
 const FILTER_KEY: char = ascii_key(FILTER_LABEL);
 const CONFIRM_KEY: char = ascii_key(CONFIRM_LABEL);
 const SECRET_KEY: char = ascii_key(SECRET_LABEL);
-const MOVE_KEY: char = ascii_key(MOVE_LABEL);
+pub(crate) const MOVE_KEY: char = ascii_key(MOVE_LABEL);
 const RENEW_KEY: char = ascii_key(RENEW_LABEL);
 const COMMAND_KEYS: &[char] = &[
     TOGGLE_KEY,
@@ -603,6 +604,11 @@ impl EnvModal {
         EnvAction::Consumed
     }
 
+    /// The space whose secrets are listed.
+    pub(crate) fn listed_space(&self) -> Option<SpaceId> {
+        self.local.as_ref().map(|local| local.space)
+    }
+
     fn set_value(&self, name: &str) -> Option<&str> {
         self.local
             .as_ref()?
@@ -1013,6 +1019,7 @@ mod tests {
     use caudra_agent::lent_env::{LentEntry, LentKind, LentRow, LentStatus, OwnSource};
     use caudra_config::EnvSource;
     use caudra_config::interpolation::FILE_OPEN;
+    use caudra_storage::spaces::GENERAL;
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1069,6 +1076,7 @@ mod tests {
     ) -> Box<LocalEnvironment> {
         Box::new(LocalEnvironment {
             file: GlobalShellEnvFile::load(path).unwrap(),
+            space: GENERAL,
             variables: variables
                 .iter()
                 .map(|(name, value, source)| {

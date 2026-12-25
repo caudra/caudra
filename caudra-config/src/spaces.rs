@@ -4,7 +4,7 @@
 //! the tree once a revision passed, so a tightened limit, a withdrawn share or
 //! a pause reaches work that is already running.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::iter;
 use std::path::PathBuf;
@@ -19,10 +19,13 @@ use caudra_storage::chains::day_of;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, ItemSet, Limits, date_of};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree, Spaces};
 use caudra_storage::{StateClass, StateDir};
 
 use crate::limits::{EffectiveLimits, Level, LevelOwner, LimitPart, ModelUse, Refusal};
+
+/// How many refusals a context remembers.
+const MOST_REFUSALS: usize = 32;
 
 static TREES: LazyLock<Mutex<HashMap<PathBuf, Weak<LiveTree>>>> = LazyLock::new(Mutex::default);
 
@@ -33,6 +36,31 @@ pub enum Price {
     Free,
     Known,
     Unknown,
+}
+
+/// A budget that is used up until its next period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentBudget {
+    pub space: SpaceId,
+    pub name: String,
+    pub budget: Budget,
+    pub spent: SpaceSpend,
+    /// The UTC date the next period starts on.
+    pub next: Date,
+}
+
+impl SpentBudget {
+    /// What a request that costs money is refused with meanwhile.
+    pub fn refusal(&self) -> Refusal {
+        Refusal::Spent {
+            by: LevelOwner::Space {
+                id: self.space,
+                name: self.name.clone(),
+            },
+            budget: self.budget.clone(),
+            next: self.next,
+        }
+    }
 }
 
 /// The tree, and the space a session is stored under.
@@ -99,13 +127,6 @@ impl LiveTree {
         *self.tree.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&tree);
         Ok(Some((tree, stored)))
     }
-
-    fn spent(&self, spaces: &BTreeSet<SpaceId>, from_day: u64) -> Result<SpaceSpend, Refusal> {
-        held(&self.database)
-            .spaces()
-            .spend(spaces, from_day)
-            .map_err(Refusal::unreadable)
-    }
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -122,6 +143,11 @@ pub struct SpaceView {
 }
 
 impl SpaceView {
+    /// What `tree` lets every agent of `space` do.
+    pub fn of(space: SpaceId, tree: Arc<SpaceTree>) -> Result<Self, Refusal> {
+        Self::new(space, tree, &[], &[])
+    }
+
     /// What holds in `space`, with the spaces the items in `through` belong to
     /// and with the agent's `own` levels.
     fn new(
@@ -187,6 +213,28 @@ impl SpaceView {
             None => Ok(()),
         }
     }
+
+    /// Refuses `model`, which costs `price`, once a budget of the space or of
+    /// one above it is spent.
+    pub fn check_budgets(
+        &self,
+        spaces: &Spaces<'_>,
+        model: &str,
+        price: Price,
+    ) -> Result<(), Refusal> {
+        let today = day_of(now_millis());
+        for (owner, budget) in self.limits.budgets() {
+            if let LevelOwner::Space { id, .. } = owner {
+                let period = budget.per.around(today);
+                let spent = spaces
+                    .spend(&self.tree.within(*id), period.start)
+                    .map_err(Refusal::unreadable)?;
+                let next = date_of(period.end);
+                check_budget(owner, budget, spent, model, price, next)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Limits given to one agent alone, with what it and its children spent
@@ -241,6 +289,8 @@ pub struct SpaceContext {
     through: Vec<(ItemKind, String)>,
     own: Vec<OwnLevel>,
     view: Arc<RwLock<Arc<SpaceView>>>,
+    /// The newest first, shared with every context made from this one.
+    refusals: Arc<Mutex<VecDeque<Refusal>>>,
 }
 
 impl fmt::Debug for SpaceContext {
@@ -273,7 +323,7 @@ impl SpaceContext {
     ) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
         let (tree, stored) = live.read(session, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(stored.unwrap_or(space), tree, &[], &[])?;
+        let view = SpaceView::of(stored.unwrap_or(space), tree)?;
         Ok(Self::holding(Some(live), session, view))
     }
 
@@ -322,7 +372,7 @@ impl SpaceContext {
     pub fn enter_home(state: &StateDir, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
         let (tree, _) = live.read(None, None)?.ok_or(Refusal::Gone)?;
-        let view = SpaceView::new(tree.home(kind, item), tree, &[], &[])?;
+        let view = SpaceView::of(tree.home(kind, item), tree)?;
         Ok(Self::holding(Some(live), None, view))
     }
 
@@ -345,6 +395,7 @@ impl SpaceContext {
             through: Vec::new(),
             own: Vec::new(),
             view: Arc::new(RwLock::new(Arc::new(view))),
+            refusals: Arc::default(),
         }
     }
 
@@ -374,7 +425,10 @@ impl SpaceContext {
         let mut through = self.through.clone();
         through.push((kind, item.to_owned()));
         let context = self.under(through, self.own.clone())?;
-        context.held().check_running()?;
+        context
+            .held()
+            .check_running()
+            .map_err(|refusal| self.refuse(refusal))?;
         Ok(context)
     }
 
@@ -385,6 +439,7 @@ impl SpaceContext {
         Ok(Self {
             through,
             own,
+            refusals: Arc::clone(&self.refusals),
             ..Self::holding(self.live.clone(), self.session, view)
         })
     }
@@ -438,24 +493,54 @@ impl SpaceContext {
         view.tree.get(view.space)?.default_mode.clone()
     }
 
+    /// Notes `refusal`, so [`Self::refusal_in`] finds it. The checks below note
+    /// their own; whoever refuses by the limits of a view notes it here.
+    pub fn refuse(&self, refusal: Refusal) -> Refusal {
+        let mut refusals = held(&self.refusals);
+        refusals.retain(|known| *known != refusal);
+        refusals.push_front(refusal.clone());
+        refusals.truncate(MOST_REFUSALS);
+        refusal
+    }
+
+    /// The noted refusal `text` quotes. One sentence may be the start of
+    /// another, so the longest wins, and among equals the newest.
+    pub fn refusal_in(&self, text: &str) -> Option<Refusal> {
+        held(&self.refusals)
+            .iter()
+            .rev()
+            .map(|refusal| (refusal, refusal.to_string()))
+            .filter(|(_, sentence)| text.contains(sentence))
+            .max_by_key(|(_, sentence)| sentence.len())
+            .map(|(refusal, _)| refusal.clone())
+    }
+
     /// Refuses while the space, or one above it, is paused.
     pub fn check_running(&self) -> Result<(), Refusal> {
-        self.current()?.check_running()
+        self.running().map(drop)
+    }
+
+    fn running(&self) -> Result<Arc<SpaceView>, Refusal> {
+        self.current()
+            .and_then(|view| view.check_running().map(|()| view))
+            .map_err(|refusal| self.refuse(refusal))
     }
 
     /// Whether the agent may use `item` now: its space runs, and every level
     /// allows the item.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
-        let view = self.current()?;
-        view.check_running()?;
-        Ok(view.limits.check(part, item)?)
+        self.running()?
+            .limits
+            .check(part, item)
+            .map_err(|blocked| self.refuse(blocked.into()))
     }
 
     /// Whether the agent may reach the website of `url` now.
     pub fn check_url(&self, url: &Url) -> Result<(), Refusal> {
-        let view = self.current()?;
-        view.check_running()?;
-        Ok(view.limits.check_url(url)?)
+        self.running()?
+            .limits
+            .check_url(url)
+            .map_err(|blocked| self.refuse(blocked.into()))
     }
 
     /// Whether the agent may send `model` a request now, as a model of `kind`
@@ -463,6 +548,16 @@ impl SpaceContext {
     /// no budget is spent. Several requests may pass at once and overshoot a
     /// budget together.
     pub fn check_request(
+        &self,
+        kind: ModelUse,
+        model: &str,
+        price: Price,
+    ) -> Result<Arc<SpaceView>, Refusal> {
+        self.may_send(kind, model, price)
+            .map_err(|refusal| self.refuse(refusal))
+    }
+
+    fn may_send(
         &self,
         kind: ModelUse,
         model: &str,
@@ -480,18 +575,42 @@ impl SpaceContext {
                 check_budget(own.level.owner(), budget, spent, model, price, next)?;
             }
         }
-        let Some(live) = &self.live else {
-            return Ok(view);
-        };
-        for (owner, budget) in view.limits.budgets() {
-            if let LevelOwner::Space { id, .. } = owner {
-                let period = budget.per.around(today);
-                let spent = live.spent(&view.tree.within(*id), period.start)?;
-                let next = date_of(period.end);
-                check_budget(owner, budget, spent, model, price, next)?;
-            }
+        if let Some(live) = &self.live {
+            view.check_budgets(&held(&live.database).spaces(), model, price)?;
         }
         Ok(view)
+    }
+
+    /// The budgets of the whole tree that are spent now, whichever space this
+    /// context is in. Only spaces with a budget are summed.
+    pub fn spent_budgets(&self) -> Result<Vec<SpentBudget>, Refusal> {
+        let view = self.current()?;
+        let Some(live) = &self.live else {
+            return Ok(Vec::new());
+        };
+        let today = day_of(now_millis());
+        let database = held(&live.database);
+        let spaces = database.spaces();
+        let mut spent_budgets = Vec::new();
+        for space in view.tree.spaces() {
+            let Some(budget) = &space.limits.budget else {
+                continue;
+            };
+            let period = budget.per.around(today);
+            let spent = spaces
+                .spend(&view.tree.within(space.id), period.start)
+                .map_err(Refusal::unreadable)?;
+            if is_spent(budget, spent, Price::Known) {
+                spent_budgets.push(SpentBudget {
+                    space: space.id,
+                    name: space.name.clone(),
+                    budget: budget.clone(),
+                    spent,
+                    next: date_of(period.end),
+                });
+            }
+        }
+        Ok(spent_budgets)
     }
 
     /// Charges what a request spent to the space and to every agent on the
@@ -529,17 +648,13 @@ fn check_budget(
     price: Price,
     next: Date,
 ) -> Result<(), Refusal> {
-    let dollars_spent = match (budget.micros(), price) {
-        (None, _) | (_, Price::Free) => false,
-        (Some(_), Price::Unknown) => {
-            return Err(Refusal::Unpriced {
-                by: by.clone(),
-                model: model.to_owned(),
-            });
-        }
-        (Some(most), Price::Known) => spent.micros >= most,
-    };
-    if dollars_spent || budget.tokens.is_some_and(|most| spent.tokens >= most) {
+    if price == Price::Unknown && budget.usd.is_some() {
+        return Err(Refusal::Unpriced {
+            by: by.clone(),
+            model: model.to_owned(),
+        });
+    }
+    if is_spent(budget, spent, price) {
         return Err(Refusal::Spent {
             by: by.clone(),
             budget: budget.clone(),
@@ -549,10 +664,18 @@ fn check_budget(
     Ok(())
 }
 
+/// Whether `spent` leaves nothing of `budget` for a request that costs `price`.
+fn is_spent(budget: &Budget, spent: SpaceSpend, price: Price) -> bool {
+    let reached = |spent, most: Option<u64>| most.is_some_and(|most| spent >= most);
+    (price != Price::Free && reached(spent.micros, budget.micros()))
+        || reached(spent.tokens, budget.tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use caudra_storage::id::MessageId;
     use caudra_storage::sessions::{Session, TitleSource};
+    use caudra_storage::spaces::limits::BudgetPeriod;
     use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -567,6 +690,7 @@ mod tests {
     const NO_SHELL: &str = r#"{"tools":{"except":["shell"]}}"#;
     const ONE_DOLLAR: &str = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
     const TEN_TOKENS: &str = r#"{"budget":{"tokens":10,"per":"day"}}"#;
+    const TEN_TOKENS_A_MONTH: &str = r#"{"budget":{"tokens":10,"per":"month"}}"#;
     const HALF_DOLLAR: SpaceSpend = SpaceSpend {
         micros: 500_000,
         tokens: 10,
@@ -807,6 +931,75 @@ mod tests {
     }
 
     #[test]
+    fn every_check_notes_what_it_refuses() {
+        let (_directory, state) = state();
+        let (home, caller, session) = lent_app(&state);
+        let app = session.through(ItemKind::App, APP).unwrap();
+        edit(&state, home, |space| space.paused = true);
+        edit(&state, caller, |space| {
+            space.limits = limits(
+                r#"{"tools":{"except":["shell"]},"websites":{"except":["example.com"]},"models":{"chat":{"except":["lab/*"]}}}"#,
+            );
+        });
+        let website = Url::parse("https://example.com/").unwrap();
+        let checks: [&dyn Fn() -> Result<(), Refusal>; 5] = [
+            &|| app.check_running(),
+            &|| session.through(ItemKind::App, APP).map(drop),
+            &|| session.check(LimitPart::Tool, SHELL),
+            &|| session.check_url(&website),
+            &|| ask(&session, Price::Known),
+        ];
+        for check in checks {
+            let refusal = check().unwrap_err();
+            assert_eq!(held(&session.refusals).pop_front(), Some(refusal));
+        }
+        assert!(held(&session.refusals).is_empty());
+    }
+
+    #[test]
+    fn a_context_finds_the_refusal_a_text_is_about() {
+        let (_directory, state) = state();
+        let outer = create(&state, "Release", ALL_SPACES);
+        let inner = create(&state, "Release", outer);
+        edit(&state, outer, |space| {
+            space.limits = limits(r#"{"tools":{"only":["read"]}}"#);
+        });
+        let session = SpaceContext::enter(&state, None, inner).unwrap();
+        let child = session
+            .with_limits("scout", limits(r#"{"skills":{"except":["deploy"]}}"#))
+            .unwrap();
+        let refused = |context: &SpaceContext, part, item| context.check(part, item).unwrap_err();
+        let refusals = [
+            refused(&session, LimitPart::Tool, "browser:open"),
+            refused(&session, LimitPart::Tool, "browser"),
+            refused(&child, LimitPart::Skill, "deploy"),
+        ];
+        for refusal in &refusals {
+            let text = format!("Error: {refusal}\nNothing ran.");
+            for context in [&session, &child, &session.without_session()] {
+                assert_eq!(context.refusal_in(&text).as_ref(), Some(refusal));
+            }
+        }
+        assert_eq!(session.refusal_in("Error: no such file"), None);
+
+        let by_outer = refused(&session, LimitPart::Tool, SHELL);
+        edit(&state, outer, |space| space.limits = Limits::default());
+        edit(&state, inner, |space| space.limits = limits(NO_SHELL));
+        let by_inner = refused(&session, LimitPart::Tool, SHELL);
+        let sentence = by_inner.to_string();
+        assert_eq!(by_outer.to_string(), sentence);
+        assert_eq!(session.refusal_in(&sentence), Some(by_inner));
+
+        for number in 1..MOST_REFUSALS {
+            session.refuse(Refusal::unreadable(number));
+            session.refuse(Refusal::unreadable(number));
+        }
+        assert!(session.refusal_in(&sentence).is_some());
+        session.refuse(Refusal::unreadable(MOST_REFUSALS));
+        assert_eq!(session.refusal_in(&sentence), None);
+    }
+
+    #[test]
     fn pausing_a_space_pauses_everything_inside_it() {
         let (_directory, state) = state();
         let outer = create(&state, "Caudra", ALL_SPACES);
@@ -858,6 +1051,55 @@ mod tests {
     }
 
     #[test]
+    fn every_spent_budget_is_listed_with_its_period() {
+        let (_directory, state) = state();
+        let outer = create(&state, "Caudra", ALL_SPACES);
+        let inner = create(&state, "Release", outer);
+        let beside = create(&state, "Client", ALL_SPACES);
+        for (space, budget) in [
+            (ALL_SPACES, TEN_TOKENS_A_MONTH),
+            (outer, ONE_DOLLAR),
+            (beside, TEN_TOKENS),
+        ] {
+            edit(&state, space, |space| space.limits = limits(budget));
+        }
+        let inside = SpaceContext::enter(&state, None, inner).unwrap();
+        let elsewhere = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let next = |per: BudgetPeriod| date_of(per.around(day_of(now_millis())).end);
+        let listed = || {
+            let spent = elsewhere.spent_budgets().unwrap();
+            spent
+                .iter()
+                .map(|found| (found.space, found.spent, found.next))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(), []);
+
+        inside.charge(HALF_DOLLAR).unwrap();
+        assert_eq!(
+            listed(),
+            [(ALL_SPACES, HALF_DOLLAR, next(BudgetPeriod::Month))]
+        );
+        assert_eq!(
+            ask(&inside, Price::Known),
+            Err(elsewhere.spent_budgets().unwrap()[0].refusal())
+        );
+
+        inside.charge(HALF_DOLLAR).unwrap();
+        let both = SpaceSpend {
+            micros: 2 * HALF_DOLLAR.micros,
+            tokens: 2 * HALF_DOLLAR.tokens,
+        };
+        assert_eq!(
+            listed(),
+            [
+                (ALL_SPACES, both, next(BudgetPeriod::Month)),
+                (outer, both, next(BudgetPeriod::Day)),
+            ]
+        );
+    }
+
+    #[test]
     fn a_blocked_model_is_refused_by_name() {
         let (_directory, state) = state();
         let space = create(&state, "Caudra", ALL_SPACES);
@@ -885,6 +1127,9 @@ mod tests {
         assert!(within.is_restrictive());
         assert!(within.allows("lab/small"));
         assert!(!within.allows("other/small") && !within.allows(MODEL));
+        assert!(held(&session.refusals).is_empty());
+        let refused = within.check("other/small").unwrap_err().to_string();
+        assert!(session.refusal_in(&refused).is_some());
     }
 
     #[test]

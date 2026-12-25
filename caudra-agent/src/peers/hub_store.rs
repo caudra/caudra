@@ -8,6 +8,7 @@ use caudra_storage::chains::{Chain, Chains, Charge, LinkRecipient, MailLink, Spe
 use caudra_storage::id::{MailTokenId, SessionId};
 use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
 use caudra_storage::mail_ingress::IngressTokens;
+use caudra_storage::spaces::Spaces;
 use caudra_storage::{StateDir, id::AgentId, mail};
 
 use super::hub::{AgentPin, MailCounts, MailStore, NewMail, QueuedMail, Subscriber};
@@ -56,6 +57,9 @@ impl SqliteMailStore {
 }
 
 impl MailStore for SqliteMailStore {
+    fn spaces(&self) -> Option<Spaces<'_>> {
+        Some(self.agents.spaces())
+    }
     fn inbox_changed(&self) {
         self.tell();
     }
@@ -133,6 +137,12 @@ impl MailStore for SqliteMailStore {
     fn hold(&mut self, agent: &AgentId, session: SessionId) -> Result<(), String> {
         self.queue
             .hold(agent, session)
+            .map_err(|error| error.to_string())
+    }
+
+    fn held_by(&mut self, session: SessionId) -> Result<Vec<AgentPin>, String> {
+        self.queue
+            .held_by(session)
             .map_err(|error| error.to_string())
     }
 

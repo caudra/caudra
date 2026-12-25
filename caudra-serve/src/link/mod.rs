@@ -89,9 +89,9 @@ use caudra_link::control::FIREWALL_FEATURE;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
     HubEndpoint, HubProvider, HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE,
-    LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
-    PROJECTS_FEATURE, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
-    StatusActivity, StatusShell, StatusSubagent, origin_renames,
+    LeaseOutcome, LeaseResource, MAIL_ACTOR_FEATURE, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
+    MEMORY_FEATURE, Message, PROJECTS_FEATURE, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
+    QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent, origin_renames,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
@@ -106,7 +106,7 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::hub_managed::hub_managed_dir;
-use caudra_storage::id::{NodeId, SessionId};
+use caudra_storage::id::{NodeId, SessionId, SpaceId};
 use caudra_storage::provider_accounts::ProviderAccountName;
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
@@ -462,6 +462,9 @@ struct Announced {
     saved: bool,
     /// The holder's tenure of it, which a Move names.
     epoch: Counter,
+    /// The space the node told it works in, `Some(None)` while nobody decided
+    /// it and for one this build cannot read.
+    space: Option<Option<SpaceId>>,
 }
 
 /// A node with the processes it has linked, newest last, and the sessions
@@ -1524,6 +1527,7 @@ impl LinkHub {
                 node.sessions.iter().map(|(&session, announced)| {
                     let status = SessionStatus {
                         saved: announced.saved,
+                        space: announced.space,
                         ..SessionStatus::held(
                             session,
                             HeldBy {
@@ -2062,6 +2066,9 @@ impl LinkHub {
                     offline: false,
                     saved,
                     epoch: announced.epoch,
+                    space: announced
+                        .space
+                        .map(|space| space.and_then(|space| space.parse().ok())),
                 },
             );
         }
@@ -2432,6 +2439,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             PROJECTS_FEATURE.to_owned(),
             #[cfg(caudra_computers)]
             FIREWALL_FEATURE.to_owned(),
+            MAIL_ACTOR_FEATURE.to_owned(),
             ChannelKind::ComputerRevocations.as_str().to_owned(),
             #[cfg(caudra_computers)]
             ChannelKind::ComputerTunnel.as_str().to_owned(),

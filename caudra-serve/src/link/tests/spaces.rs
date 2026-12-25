@@ -1,5 +1,6 @@
 //! What becomes of the spaces a hub gave a machine once that hub no longer
-//! manages it.
+//! manages it, and what the machine tells its hub of the spaces of its
+//! sessions.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -8,18 +9,25 @@ use caudra_link::Management;
 use caudra_storage::StateDir;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::id::SpaceId;
-use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::sessions::{Session, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, SpaceError, SpaceTree};
+use serde_json::Value;
 
 use super::hub_provider_accounts::{manage, managed, tell_management};
-use super::{Linked, Rig, TestNode, eventually, now_ms};
+use super::{
+    CWD, Linked, MODEL, NEVER_FETCHED, Probe, Rig, SAVED_FIELD, Showing, StatusStream,
+    StoredMessage, TestNode, eventually, now_ms,
+};
 use crate::link::dial::LinkStore;
 use crate::manage::library::mirror::MirrorLock;
+use crate::projects::PROJECTS_PATH;
 
 const ACTOR: &str = "test";
 const NAME: &str = "Caudra";
 const EFFORT: &str = "low";
+const SESSION_FIELD: &str = "session";
+const SPACE_FIELD: &str = "space";
 const NEVER_RELEASED: &str = "the machine never ended what its former hub decided";
 
 fn database(state: &Path) -> SessionDatabase {
@@ -43,18 +51,22 @@ fn install(rig: &Rig, node: &TestNode) -> Result<(), SpaceError> {
     Ok(())
 }
 
-/// A machine with the spaces of the hub that manages it: General, which has
-/// limits, and another one.
-fn with_spaces() -> (Linked, SpaceId) {
-    let linked = managed(TestNode::local(Arc::default()).with_store());
-    let hub = database(linked.rig.hub.state_dir.persistent_path());
+fn space(database: &SessionDatabase) -> SpaceId {
     let space = NewSpace {
         name: NAME.into(),
         parent: ALL_SPACES,
         limits: Limits::default(),
         default_mode: None,
     };
-    let space = hub.spaces().create(space, ACTOR).unwrap().id;
+    database.spaces().create(space, ACTOR).unwrap().id
+}
+
+/// A machine with the spaces of the hub that manages it: General, which has
+/// limits, and another one.
+fn with_spaces() -> (Linked, SpaceId) {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let hub = database(linked.rig.hub.state_dir.persistent_path());
+    let space = space(&hub);
     hub.spaces()
         .update(GENERAL, None, ACTOR, |general| {
             general.limits.effort = Some(EFFORT.into());
@@ -125,4 +137,50 @@ fn the_same_hub_takes_over_again_and_another_is_refused() {
     until_released(node);
     assert!(matches!(install(&other, node), Err(SpaceError::OwnSpaces)));
     assert!(tree(node).get(space).unwrap().paused);
+}
+
+#[test]
+fn a_moved_session_is_told_again() {
+    let showing = Arc::new(Showing::default());
+    let linked = managed(TestNode::showing(Arc::clone(&showing) as _).with_store());
+    let space = space(&database(linked.rig.hub.state_dir.persistent_path()));
+    install(&linked.rig, &linked.node).unwrap();
+    let mut session = Session::<StoredMessage, Value, Value>::new(MODEL, CWD);
+    session.set_space(Some(GENERAL));
+    let mut node = database(linked.node.root());
+    node.save(&session, None).unwrap();
+    showing.add(session.id);
+    let mut stream = StatusStream::open(&linked.rig);
+    let mut told = |field: &str| {
+        stream.until(&linked.rig, |_, status| {
+            status[SESSION_FIELD] == session.id.to_string() && status.get(field).is_some()
+        })
+    };
+    let in_general = told(SAVED_FIELD);
+
+    node.spaces()
+        .move_sessions(&[session.id], space, ACTOR)
+        .unwrap();
+    let moved = told(SPACE_FIELD);
+
+    assert_eq!(in_general.get(SPACE_FIELD), None);
+    assert_eq!(moved[SPACE_FIELD], space.to_string());
+}
+
+#[test]
+fn a_machines_lists_are_fetched_again_as_its_spaces_change() {
+    let probe = Arc::new(Probe::default());
+    let node = TestNode::probing(Arc::clone(&probe));
+    let database = database(node.root());
+    let _linked = Linked::start_with(node);
+    let fetched = |times| {
+        eventually(NEVER_FETCHED, || probe.asked(PROJECTS_PATH) >= times);
+        assert_eq!(probe.asked(PROJECTS_PATH), times);
+    };
+    fetched(1);
+
+    let space = space(&database);
+    fetched(2);
+    database.spaces().delete(space, GENERAL, ACTOR).unwrap();
+    fetched(3);
 }

@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::env;
+use std::fs;
 #[cfg(unix)]
-use std::fs::{self, Permissions};
+use std::fs::Permissions;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(unix)]
@@ -66,6 +67,8 @@ pub(crate) const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
 /// What a test in its own config prints once it ran to its end.
 pub(crate) const OWN_CONFIG_DONE: &str = "ran to its end with a config of its own";
 const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+/// Set to `1`, rewrites the web client's fixtures instead of checking them.
+const BLESS: &str = "CAUDRA_SERVE_BLESS";
 
 /// Long enough for any request a test makes, so a server that never answers
 /// fails the test instead of hanging it.
@@ -145,6 +148,25 @@ pub(crate) fn own_acp_path() -> String {
 /// `path` among the services of the server's own node.
 pub(crate) fn self_path(path: &str) -> String {
     format!("{SELF_PREFIX}{path}")
+}
+
+/// Checks `value` against the web client's fixture `name` in `directory`, so
+/// its parsers read what the API answers.
+pub(crate) fn web_fixture(directory: &str, name: &str, value: &Value) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(directory)
+        .join(format!("{name}.json"));
+    let expected = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+    if env::var(BLESS).as_deref() == Ok("1") {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &expected).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        expected,
+        "{} differs; {BLESS}=1 rewrites it",
+        path.display()
+    );
 }
 
 pub(crate) struct Reply {
@@ -372,6 +394,10 @@ impl TestServer {
 
     /// A server whose sessions go to a volatile root, as `--ephemeral` makes.
     pub(crate) fn start_ephemeral() -> Self {
+        Self::start_ephemeral_with_access(Access::default())
+    }
+
+    pub(crate) fn start_ephemeral_with_access(access: Access) -> Self {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let state_dir = StateDir::split(root.join(VOLATILE_ROOT), root);
@@ -381,7 +407,7 @@ impl TestServer {
             state_dir,
             SERVE_LIMITS,
             SOCKET_LIMITS,
-            Access::default(),
+            access,
             echo(),
             projects_of,
             no_status(),

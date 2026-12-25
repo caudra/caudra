@@ -1,4 +1,5 @@
 use std::mem;
+use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use caudra_integrations::Hub;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
 use caudra_storage::id::{Node as NodeKind, canonical_id};
+use caudra_storage::spaces::is_divided;
 use http::header::InvalidHeaderValue;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
@@ -27,7 +29,7 @@ use hyper::ext::Protocol;
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::time;
+use tokio::{task, time};
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{Action, Requester, Resource, Target, authorize};
@@ -83,6 +85,7 @@ use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
 use crate::restart::{self, RESTART_PATH, Restarts};
 use crate::route::Route;
+use crate::spaces;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
 use crate::workbench::page::PAGE_SEGMENT;
@@ -293,6 +296,8 @@ pub(crate) struct AppState {
     pub triggers: Arc<Triggers>,
     /// Where the sessions a command-line caller proves it acts for keep their leases.
     pub state_dir: StateDir,
+    /// The global `caudra.toml`, `None` when this machine has no place for one.
+    pub config_path: Option<PathBuf>,
 }
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
@@ -300,6 +305,17 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
         .route_layer(middleware::from_fn(require_cli));
+    let messaging = Router::new()
+        .merge(mail_tokens::routes())
+        .merge(mail_stream::owner_routes())
+        .merge(agents::routes())
+        .merge(crate::messaging::routes())
+        .merge(inbox::routes())
+        .merge(commissions::routes())
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_mail_owner,
+        ));
     let api = Router::new()
         .route(INFO_PATH, get(info))
         .route(crate::setup::PATH, get(crate::setup::read))
@@ -324,12 +340,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(remote_media::ticket_routes())
         .merge(link::routes())
         .merge(connect::routes())
-        .merge(mail_tokens::routes())
-        .merge(mail_stream::owner_routes())
-        .merge(agents::routes())
-        .merge(crate::messaging::routes())
-        .merge(inbox::routes())
-        .merge(commissions::routes())
+        .merge(messaging)
         .merge(push::routes())
         .merge(device_sessions::routes())
         .merge(notification_policy::routes())
@@ -340,6 +351,11 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(command_line);
     #[cfg(caudra_computers)]
     let api = api.merge(transfers::routes(&state));
+    let api = if cfg!(debug_assertions) {
+        api.merge(spaces::routes())
+    } else {
+        api
+    };
     let api = api.route_layer(middleware::from_fn_with_state(
         Arc::clone(&state),
         require_credential,
@@ -510,6 +526,23 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
             (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
         }
     }
+}
+
+/// Refuses a session once this machine has a space besides General, because
+/// these routes show every space.
+async fn require_mail_owner(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if auth::caller(&state, &request).session.is_some() {
+        let state_dir = state.state_dir.clone();
+        let divided = task::spawn_blocking(move || is_divided(&state_dir)).await;
+        if !matches!(divided, Ok(Ok(false))) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    next.run(request).await
 }
 
 /// The process of its node `uri` selects, if it selects one.

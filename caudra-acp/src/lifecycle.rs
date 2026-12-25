@@ -32,8 +32,8 @@ use caudra_agent::session_fork::{
 use caudra_agent::tools::LocalTools;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{History, StoredSession, open_stored_session, spaces};
+use caudra_config::ModelPolicy;
 use caudra_config::spaces::SpaceContext;
-use caudra_config::{ModelPolicy, ResumeInterrupted};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
@@ -59,8 +59,8 @@ use crate::compose::Composing;
 use crate::dispatch::ext_response;
 use crate::errors::{
     SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, control_error,
-    internal, invalid_params, json_str, request_cancelled, still_replaying, still_stopping,
-    unknown_session,
+    internal, invalid_params, json_str, not_entered, request_cancelled, still_replaying,
+    still_stopping, unknown_session,
 };
 use crate::fork::WriteFork;
 use crate::mcp_servers::{preflight_mcp, start_mcp};
@@ -106,7 +106,8 @@ pub(crate) const META_MODEL: &str = "model";
 /// The directory a loaded session works in, under `_meta.caudra`.
 pub(crate) const META_CWD: &str = "cwd";
 pub(crate) const MODEL_NOT_A_SPEC: &str = "_meta.caudra.model must be a model spec string";
-/// `_meta.caudra.space` on a `session/new`: the id of the space it works in.
+/// `_meta.caudra.space`: the id of the space a `session/new` works in, a `session/list` asks
+/// for, or a listed session works in.
 pub(crate) const META_SPACE: &str = "space";
 pub(crate) const SPACE_NOT_AN_ID: &str = "_meta.caudra.space must be the id of a space";
 /// `_meta.caudra.mode` on a `session/new`: the mode it opens in.
@@ -1000,9 +1001,11 @@ impl Starter<'_> {
             Box::pin(self.reopen(session, restoring, cwd, Vec::new())).await?
         } else {
             let mut request = NewSessionRequest::new(cwd);
-            request.meta = model.map(|model| {
-                Meta::from_iter([(META_NAMESPACE.to_owned(), json!({ META_MODEL: model }))])
-            });
+            let mut meta = json!({ META_SPACE: open.space });
+            if let Some(model) = model {
+                meta[META_MODEL] = json!(model);
+            }
+            request.meta = Some(Meta::from_iter([(META_NAMESPACE.to_owned(), meta)]));
             self.new_session(session, request, profile).await?
         };
         started.response = ext_response(&open.opened(session, resumed))?;
@@ -1020,7 +1023,10 @@ impl Starter<'_> {
         reached(ctx, session, StartStep::Opening);
         let meta = request.meta.as_ref();
         let asked = requested_space(meta)?;
-        let space = entered(&ctx.storage, session.id(), asked, &request.cwd)?;
+        let mut space = entered(&ctx.storage, session.id(), asked, &request.cwd)?;
+        if let Some(agent) = &ctx.agent {
+            space = agent.limited(&space)?;
+        }
         let policy = ctx.params.model_policy.within(&space);
         let model = requested_model(&policy, &ctx.default_model, meta)?;
         let mode = match requested_mode(request.meta.as_ref())? {
@@ -1158,7 +1164,13 @@ impl Starter<'_> {
             other => other,
         };
         let held = handed.as_ref().and_then(HandedSession::space);
-        let space = reentered(&ctx.storage, session.id(), held, &cwd)?;
+        let space = match &ctx.agent {
+            Some(agent) => {
+                let space = entered(&ctx.storage, session.id(), Some(agent.space), &cwd)?;
+                agent.limited(&space)?
+            }
+            None => reentered(&ctx.storage, session.id(), held, &cwd)?,
+        };
         let policy = ctx.params.model_policy.within(&space);
         let model = stored_model(&policy, &restored.model, &ctx.default_model);
         require_credentials(ctx, &model).await?;
@@ -1345,15 +1357,12 @@ impl Starter<'_> {
             transcript,
         } = restore;
         // What a resume leaves for the next client stays open for that client to resume.
-        if matches!(
+        runtime.config.leaves_interrupted = matches!(
             restoring,
             Restoring::Resume {
                 leaves_notice: true
             }
-        ) && runtime.config.resume_interrupted == ResumeInterrupted::Auto
-        {
-            runtime.config.resume_interrupted = ResumeInterrupted::Ask;
-        }
+        );
         let mut tab_plan = None;
         let attached = matches!(restoring, Restoring::Attach(_));
         let mut span = None;
@@ -1887,7 +1896,7 @@ pub(crate) fn entered(
     asked: Option<SpaceId>,
     cwd: &Path,
 ) -> Result<SpaceContext, AcpError> {
-    spaces::enter(storage, Some(session), asked, cwd).map_err(|error| invalid_params(&error))
+    spaces::enter(storage, Some(session), asked, cwd).map_err(|error| not_entered(&error))
 }
 
 /// [`spaces::reenter`] for a request.
@@ -1897,10 +1906,10 @@ fn reentered(
     held: Option<SpaceId>,
     cwd: &Path,
 ) -> Result<SpaceContext, AcpError> {
-    spaces::reenter(storage, session, held, cwd).map_err(|error| invalid_params(&error))
+    spaces::reenter(storage, session, held, cwd).map_err(|error| not_entered(&error))
 }
 
-/// `_meta.caudra.space` on a `session/new`, the space its client chose, if it chose one.
+/// `_meta.caudra.space` on a request, the space its client chose, if it chose one.
 pub(crate) fn requested_space(meta: Option<&Meta>) -> Result<Option<SpaceId>, AcpError> {
     caudra_meta(meta, META_SPACE)
         .map(|requested| {

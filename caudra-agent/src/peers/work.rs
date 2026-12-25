@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use caudra_providers::{Message, PeerAssignment};
+use caudra_storage::id::SpaceId;
 use caudra_storage::messages::{WorkGroup, WorkItem, WorkOutcome, WorkState};
+use caudra_storage::spaces::GENERAL;
 use event_listener::{Event, EventListener};
 use serde::{Deserialize, Serialize};
 use smol::Timer;
@@ -629,6 +631,7 @@ impl PeerSession {
             }
         }
         let checked = self.ledger().work(WorkOp::Check {
+            space: None,
             groups: vec![name.clone()],
         });
         picked(checked.await, |answer| {
@@ -1169,7 +1172,12 @@ impl PeerHost {
     /// Fails unless every group in `groups` exists, so a session never waits
     /// on a group nobody created.
     pub async fn check_groups(&self, groups: &[String]) -> Result<(), String> {
+        self.check_groups_in(groups, GENERAL).await
+    }
+
+    pub async fn check_groups_in(&self, groups: &[String], space: SpaceId) -> Result<(), String> {
         let checked = self.0.ledger()?.work(WorkOp::Check {
+            space: (space != GENERAL).then_some(space),
             groups: groups.to_vec(),
         });
         picked(checked.await, |answer| {

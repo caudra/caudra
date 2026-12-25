@@ -17,6 +17,7 @@ use tokio::task;
 
 use super::ledger::Stamp;
 use super::triggers::{Alert, Payload};
+use crate::inbox::Aliases;
 use crate::link::LinkHub;
 
 /// How long the inbox may keep changing before its push goes, so a burst of
@@ -249,14 +250,13 @@ pub(super) async fn waiting(links: &LinkHub, state_dir: &StateDir) -> Option<Vec
             .inspect_err(|error| tracing::debug!(%error, "could not count held mail for a push"))
             .ok()?;
         let registry = AgentRegistry::open(&state_dir)
-            .inspect_err(|error| tracing::debug!(%error, "could not read aliases for a push"))
+            .inspect_err(|error| tracing::debug!(%error, "could not read agents for a push"))
+            .ok()?;
+        let mut aliases = Aliases::new(&registry)
+            .inspect_err(|error| tracing::debug!(%error, "could not read spaces for a push"))
             .ok()?;
         Some(reviews((held, held_total), commissions, paused, |agent| {
-            registry
-                .alias_of(&agent)
-                .ok()
-                .flatten()
-                .map(|binding| binding.alias)
+            aliases.of(agent).ok().flatten()
         }))
     });
     read.await.ok().flatten()

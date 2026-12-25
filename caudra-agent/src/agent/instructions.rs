@@ -53,6 +53,8 @@ impl LoadedInstructions {
 pub struct Instructions {
     pub text: String,
     pub loaded: LoadedInstructions,
+    /// Whether the text keeps what Caudra learned about the user.
+    pub learned: bool,
 }
 
 pub fn is_instruction_file(name: &str) -> bool {
@@ -119,6 +121,12 @@ impl InstructionBaseline {
 
     pub fn loaded(&self) -> &LoadedInstructions {
         &self.instructions.loaded
+    }
+
+    /// Whether the system prompt quotes what Caudra learned about the user
+    /// while `current` leaves it out, so a diff against it would quote it too.
+    pub fn unlearns(&self, current: &Instructions) -> bool {
+        self.instructions.learned && !current.learned
     }
 
     /// `epoch` is the history epoch, which changes only when the conversation
@@ -320,7 +328,10 @@ pub fn load_instructions(cwd: &str, learned: bool) -> Instructions {
 }
 
 fn load_instructions_in(cwd: &str, xdg_config: Option<&Path>, learned: bool) -> Instructions {
-    let mut instr = Instructions::default();
+    let mut instr = Instructions {
+        learned,
+        ..Instructions::default()
+    };
     instr.text = render(local_instruction_files(
         cwd,
         xdg_config,

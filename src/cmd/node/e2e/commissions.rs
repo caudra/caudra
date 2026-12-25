@@ -722,6 +722,7 @@ fn until_linked(hub: &Hub, label: &str, linked: bool) -> String {
 /// Creates the persistent agent `alias` on `node`, working in `cwd`.
 fn create_agent(hub: &Hub, alias: &str, node: &str, cwd: String) {
     let request = CreateAgent {
+        space: None,
         alias: Some(alias.to_owned()),
         node: Some(node.to_owned()),
         definition: AgentDefinition {
@@ -737,6 +738,7 @@ fn create_agent(hub: &Hub, alias: &str, node: &str, cwd: String) {
                 per_hour: PER_HOUR,
             },
             budget: None,
+            limits: Default::default(),
             subscriptions: Default::default(),
         },
     };

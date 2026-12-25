@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::MailTokenId;
+use crate::id::{MailTokenId, SpaceId};
 use crate::messages::requests::{self, Attempt, RequestError, RequestKey, RequestNamespace};
 use crate::messages::{Reserved, process_run};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
@@ -109,6 +109,8 @@ impl ScopeKind {
 /// What a token may reach: `@alias` names and topic patterns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenScopes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -606,6 +608,7 @@ mod tests {
                     signed: false,
                     label: LABEL.into(),
                     scopes: TokenScopes {
+                        space: None,
                         aliases: vec![ALIAS.into()],
                         topics: vec![TOPIC.into()],
                         kind: ScopeKind::Send,
@@ -665,6 +668,7 @@ mod tests {
     fn a_subscribe_token_cannot_send(kind: ScopeKind, expected: Reservation) {
         let (_temp, state, mut tokens, id) = fixture(limits());
         let scopes = TokenScopes {
+            space: None,
             aliases: vec![ALIAS.into()],
             topics: vec![TOPIC.into()],
             kind,

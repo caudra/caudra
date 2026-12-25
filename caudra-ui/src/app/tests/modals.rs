@@ -1,6 +1,11 @@
 use super::*;
 use crate::components::link_modal::PHONE_LOADING;
+use caudra_agent::secrets::scope::save_remembered;
 use caudra_config::decisions::DecisionFeatures;
+use caudra_storage::id::SpaceId;
+use caudra_storage::secrets::load_remembered_secret;
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, scoped};
 use test_case::test_case;
 
 const PEER_TOPICS_COMMAND: &str = "/topics subscribe ci.*";
@@ -2463,13 +2468,121 @@ fn secrets_command_replaces_a_secret_in_the_sessions_vault(scope: SecretScope, r
     app.finish_env_work();
 
     let injected: Vec<_> = vault
-        .overlay()
+        .overlay(GENERAL)
         .into_iter()
         .map(|(name, value)| (name, value.into_string().unwrap()))
         .collect();
     assert_eq!(injected, [(NAME.to_owned(), NEW.to_owned())]);
     assert_eq!(app.take_settings_stale(), reread);
     assert!(!rendered(&mut app).contains(NEW), "{SHOWN}");
+}
+
+/// The app of a session stored in General, beside a second space.
+struct SecondSpace {
+    _temp: TempDir,
+    _writer: Arc<SessionWriter>,
+    storage: StateDir,
+    space: SpaceId,
+    app: App,
+}
+
+impl SecondSpace {
+    const CONFIG_FILE: &str = "caudra.toml";
+    const NAME: &str = "CLOUDFLARE_API_TOKEN";
+    const ACTOR: &str = "test";
+
+    fn new() -> Self {
+        let (temp, storage, writer, mut app) = tempdir_app();
+        app.shell_env.config_path = Some(temp.path().join(Self::CONFIG_FILE));
+        app.state.session_mut().set_space(Some(GENERAL));
+        app.state.session_mut().save(&storage).unwrap();
+        let client = NewSpace {
+            name: "Client".to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = SessionDatabase::open_state(&storage).unwrap();
+        let space = database.spaces().create(client, Self::ACTOR).unwrap().id;
+        Self {
+            _temp: temp,
+            _writer: writer,
+            storage,
+            space,
+            app,
+        }
+    }
+
+    fn move_session(&self) {
+        let database = SessionDatabase::open_state(&self.storage).unwrap();
+        let session = [self.app.state.session.id];
+        let moved = database
+            .spaces()
+            .move_sessions(&session, self.space, Self::ACTOR);
+        assert_eq!(moved.unwrap(), 1);
+    }
+
+    fn open_secrets(&mut self) {
+        self.app.execute_command(cmd("/secrets"), 0);
+        self.app.finish_env_work();
+    }
+
+    /// Moves the selected secret between the session and all sessions.
+    fn move_secret(&mut self) {
+        self.app.update(Msg::Key(key(KeyCode::Char(ENV_MOVE_KEY))));
+        self.app.finish_env_work();
+    }
+
+    /// What General and the second space remember.
+    fn remembered(&self) -> [Option<String>; 2] {
+        [GENERAL, self.space]
+            .map(|space| load_remembered_secret(&self.storage, &scoped(space, Self::NAME)).unwrap())
+    }
+}
+
+/// A session moved to another space while its tab is open remembers secrets there from then on.
+#[test]
+fn secrets_command_remembers_in_the_space_the_session_moved_to() {
+    const VALUE: &str = "secret-canary-4711";
+    let mut fixture = SecondSpace::new();
+    fixture.move_session();
+    let vault = SecretVaults::for_session(&fixture.storage, fixture.app.state.session.id);
+    vault
+        .set(SecondSpace::NAME, SecretValue::new(VALUE.into()))
+        .unwrap();
+
+    fixture.open_secrets();
+    fixture.move_secret();
+
+    assert_eq!(fixture.remembered(), [None, Some(VALUE.to_owned())]);
+}
+
+#[test]
+fn a_list_of_the_space_the_session_left_changes_no_secret() {
+    const VALUES: [&str; 2] = ["secret-canary-4711", "secret-canary-0815"];
+    let mut fixture = SecondSpace::new();
+    let config = fixture.app.shell_env.config_path.clone().unwrap();
+    for (space, value) in [GENERAL, fixture.space].into_iter().zip(VALUES) {
+        let key = scoped(space, SecondSpace::NAME);
+        let value = SecretValue::new(value.into());
+        save_remembered(
+            &fixture.storage,
+            &config,
+            &key,
+            &value,
+            ForeignEntry::Refuse,
+        )
+        .unwrap();
+    }
+
+    fixture.open_secrets();
+    fixture.move_session();
+    fixture.move_secret();
+
+    let kept = VALUES.map(|value| Some(value.to_owned()));
+    assert_eq!(fixture.remembered(), kept);
+    fixture.move_secret();
+    assert_eq!(fixture.remembered(), [kept[0].clone(), None]);
 }
 
 #[test_case(false, false; "same_path_new_revision_rejects_ready_reply")]

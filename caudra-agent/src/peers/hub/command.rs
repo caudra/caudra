@@ -8,23 +8,30 @@ use std::sync::Arc;
 use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
-use caudra_storage::id::{AgentId, MailTokenId, PeerName, SessionId, canonical_slug};
+use caudra_storage::id::{AgentId, MailTokenId, PeerName, SessionId, SpaceId, canonical_slug};
 use caudra_storage::messages::{
-    HistoryChannel, MessageLog, MessageLogError, MessageRecipient, WorkItem,
+    HistoryChannel, MessageAudience, MessageLog, MessageLogError, MessageRecipient, StoredMessage,
+    WorkFilter, WorkGroup, WorkItem,
 };
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::{
+    GENERAL, PATH_SEPARATOR, SpaceError, SpaceTree, scoped, split_scoped,
+};
 
+use super::super::commission::agent_address;
 use super::super::history::{HistoryWriter, MessageHistory};
-use super::super::mail::{Answered, CommandAnswer, LogChannel, LogEntry, MailCommand, SenderNode};
+use super::super::mail::{
+    Answered, CommandAnswer, LogChannel, LogEntry, MailActor, MailCommand, SenderNode,
+};
 use super::super::script::{check_label, parse_label, script_session};
 use super::super::topics::pattern_matches;
 use super::super::{
-    Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route, Sender, WireMode,
-    check_text, handle_address, lock, message_name, parse_handle_address, token, wall_ms,
+    AGENT_SEPARATOR, Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route,
+    Sender, WireMode, check_text, handle_address, lock, message_name, parse_handle, token, wall_ms,
 };
 use super::ledger::{Destination, Publisher};
 use super::requests::{self, Admitted, KeyedRequest, Plan, Settled};
-use super::{MailRouter, MailStore, RouterState, root};
+use super::{MailRouter, MailStore, QueueRefusal, RouterState, root};
 
 pub const NO_HUB_HISTORY: &str =
     "This hub keeps no message history, so it takes no mail from outside a session";
@@ -32,6 +39,9 @@ pub const NOT_BOUND_HOLDER: &str = "the session the app was bound to no longer h
 pub const SAVED_NAME_TAKEN: &str =
     "Another session now holds the messaging name this session saved:";
 pub const SESSION_UNREACHABLE: &str = "No live session has this id and it saved no messaging name, so nothing can receive the message";
+/// Why an agent's session gets no answer to a command that reads or changes
+/// what other spaces have.
+pub const OWNER_ONLY: &str = "Run this command in your own terminal, outside a session.";
 /// The most messages or work items one command answers with.
 pub const MAX_COMMAND_ROWS: usize = 500;
 
@@ -73,6 +83,7 @@ impl HubHistory {
 /// Who sent a message from outside every session, as the hub attests it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalSender {
+    pub viewer: Option<SpaceId>,
     /// The name it sends under, such as `caudra message --from`.
     pub label: String,
     /// The ingress token it posted with.
@@ -98,6 +109,58 @@ enum Bound<'a> {
     /// Only this session: live under the name, else from the queue of the
     /// name it held last.
     Saved(SessionId),
+}
+
+/// Whom a sender outside every session writes to.
+struct Named {
+    /// The name, after its space when the hub's owner gave one.
+    written: String,
+    handle: String,
+    agent: Option<AgentId>,
+}
+
+impl Named {
+    /// Reads `name` or `name#agt_id`, and after `Space/` only from the
+    /// hub's `owner`.
+    fn parse(address: &str, owner: bool) -> Result<Self, String> {
+        let name = address.strip_prefix(HANDLE_PREFIX).unwrap_or(address);
+        let (space, name) = name
+            .rsplit_once(PATH_SEPARATOR)
+            .filter(|_| owner)
+            .map_or((None, name), |(space, name)| (Some(space), name));
+        let (name, agent) = match name.split_once(AGENT_SEPARATOR) {
+            Some((name, id)) => (
+                name,
+                Some(id.parse::<AgentId>().map_err(|error| error.to_string())?),
+            ),
+            None => (name, None),
+        };
+        let handle = parse_handle(name)?;
+        Ok(Self {
+            written: space.map_or_else(
+                || handle.clone(),
+                |space| format!("{space}{PATH_SEPARATOR}{handle}"),
+            ),
+            handle,
+            agent,
+        })
+    }
+
+    fn address(&self, name: &str) -> String {
+        match &self.agent {
+            Some(agent) => agent_address(name, agent),
+            None => handle_address(name),
+        }
+    }
+}
+
+/// Where a message from outside every session goes, and how the history and
+/// the receipt name its recipient.
+struct Placed {
+    route: String,
+    destination: Destination,
+    recipient: MessageRecipient,
+    node: Option<String>,
 }
 
 impl<S: MailStore> MailRouter<S> {
@@ -128,30 +191,23 @@ impl<S: MailStore> MailRouter<S> {
         key: Option<String>,
     ) -> Result<Answered<PublishReceipt>, String> {
         let history = self.history()?;
-        let (bare, agent) = match alias.split_once('#') {
-            Some((alias, agent)) => (
-                alias,
-                Some(
-                    agent
-                        .parse::<AgentId>()
-                        .map_err(|error| error.to_string())?,
-                ),
-            ),
-            None => (alias, None),
-        };
-        let handle = parse_handle_address(bare)?;
-        let target = match agent {
-            Some(agent) => format!("{}#{agent}", handle_address(&handle)),
-            None => handle_address(&handle),
-        };
-        check_text(text)?;
-        let delivery = external_delivery(sender, PeerAudience::Direct, text)?;
         let router = &self.0;
+        let owner = sender.viewer.is_none();
+        let named = Named::parse(alias, owner)?;
+        check_text(text)?;
+        let mut delivery = external_delivery(sender, PeerAudience::Direct, text)?;
+        let answer = |mut receipt: PublishReceipt, destinations: &[Destination]| {
+            if owner {
+                let tree = lock(&router.state).tree().unwrap_or_default();
+                show_recipients(&tree, &mut receipt, destinations);
+            }
+            untargeted(receipt)
+        };
         let now = (router.options.clock)();
         let request = key
             .map(|key| {
                 let principal = sender.key_principal(&delivery.sender.name);
-                KeyedRequest::new(principal, key, &target, &delivery)
+                KeyedRequest::new(principal, key, &named.address(&named.written), &delivery)
             })
             .transpose()
             .map_err(|refusal| refusal.reason().to_owned())?;
@@ -166,58 +222,34 @@ impl<S: MailStore> MailRouter<S> {
                 .map_err(|error| format!("{NOT_RECORDED}: {error}"))?
                 .map_err(|refusal| refusal.reason().to_owned())?;
             if let Admitted::Earlier(earlier) = admitted {
-                let earlier = self.resend(request, *earlier).await;
+                let earlier = self.resend(request, *earlier, sender.viewer).await;
                 return Ok(Answered {
-                    answer: untargeted(earlier.publish_receipt()),
+                    answer: answer(earlier.publish_receipt(), &earlier.plan.destinations),
                     replay: Some(earlier.sender_route()),
                 });
             }
         }
         self.refresh_detached();
-        let (holder, frozen, node) = {
-            let mut state = lock(&router.state);
-            let holder = state.alias_holder(&handle);
-            let node = match (bound, &holder) {
-                (Bound::Live(_) | Bound::Saved(_), Some(peer)) => {
-                    state.recipient_node(&peer.target)
+        let placed = lock(&router.state).place_external(&mut delivery, &named, bound);
+        let Placed {
+            route,
+            destination,
+            recipient,
+            node,
+        } = match placed {
+            Ok(placed) => placed,
+            Err(refusal) => {
+                if let Some(request) = request {
+                    history
+                        .history
+                        .report(move |log| requests::abandon(log, &request));
                 }
-                _ => state.recipient_node(&target),
-            };
-            (holder, state.qualified(&target), node)
-        };
-        let route = match (bound, &holder) {
-            (Bound::Any, _) | (Bound::Saved(_), None) => target.clone(),
-            (Bound::Live(bound), Some(peer)) if peer.session_id.to_string() == bound => {
-                peer.target.clone()
+                return Err(refusal.publish_refusal().reason);
             }
-            (Bound::Saved(session), Some(peer)) if peer.session_id == session => {
-                peer.target.clone()
-            }
-            (Bound::Saved(_), Some(_)) => {
-                return Err(format!("{SAVED_NAME_TAKEN} {}", handle_address(&handle)));
-            }
-            _ => return Err(format!("{NOT_BOUND_HOLDER} {}", handle_address(&handle))),
         };
         let saved = match bound {
             Bound::Saved(session) => Some(session),
             Bound::Any | Bound::Live(_) => None,
-        };
-        let destination = Destination {
-            target: target.clone(),
-            session: holder.as_ref().map_or_else(
-                || handle_address(&handle),
-                |peer| peer.session_id.to_string(),
-            ),
-            title: holder
-                .as_ref()
-                .map_or_else(|| handle_address(&handle), |peer| peer.name.clone()),
-            handle: Some(handle.clone()),
-            node: None,
-        };
-        let recipient = MessageRecipient {
-            session: destination.session.clone(),
-            name: holder.as_ref().map(|peer| peer.name.clone()),
-            handle: Some(handle),
         };
         let stamp = root(&delivery);
         let entry = delivery.history_entry(now);
@@ -227,10 +259,7 @@ impl<S: MailStore> MailRouter<S> {
                     issued_ms: now,
                     stamp: stamp.clone(),
                     delivery: delivery.clone(),
-                    destinations: vec![Destination {
-                        target: frozen,
-                        ..destination.clone()
-                    }],
+                    destinations: vec![destination.clone()],
                     skipped: 0,
                     author: None,
                 };
@@ -287,13 +316,14 @@ impl<S: MailStore> MailRouter<S> {
                 .history
                 .report(move |log| requests::settle(log, &request, settled));
         }
-        Ok(Answered::fresh(untargeted(PublishReceipt {
+        let receipt = PublishReceipt {
             message_id,
             audience: PeerAudience::Direct,
             recipients: vec![destination.receipt(sent.status, sent.reason)],
             skipped: 0,
             queued: Vec::new(),
-        })))
+        };
+        Ok(Answered::fresh(answer(receipt, &[destination])))
     }
 
     /// Publishes `text` from `sender` on `topic` to every listed session and
@@ -344,7 +374,43 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     async fn run(&self, node: SenderNode, command: MailCommand) -> Result<CommandAnswer, String> {
+        self.refresh_detached();
+        let (tree, viewer, command) = {
+            let mut state = lock(&self.0.state);
+            let tree = state.tree()?;
+            let (viewer, command) = match command {
+                MailCommand::As {
+                    actor: MailActor::Owner,
+                    request,
+                } => (None, *request),
+                MailCommand::As {
+                    actor: MailActor::Session { session, space },
+                    request,
+                } => {
+                    let space = state
+                        .assigned(&tree, session, space)?
+                        .ok_or(SESSION_UNREACHABLE)?;
+                    (Some(space), *request)
+                }
+                command => (Some(GENERAL), command),
+            };
+            (tree, viewer, command)
+        };
+        if viewer.is_some()
+            && tree.is_divided()
+            && !matches!(
+                command,
+                MailCommand::Send { .. }
+                    | MailCommand::SendToSession { .. }
+                    | MailCommand::Publish { .. }
+                    | MailCommand::Broadcast { .. }
+                    | MailCommand::Status
+            )
+        {
+            return Err(OWNER_ONLY.into());
+        }
         let script = |label: String, quiet: bool| ExternalSender {
+            viewer,
             label,
             token: None,
             node: node.clone(),
@@ -352,8 +418,13 @@ impl<S: MailStore> MailRouter<S> {
             app: false,
             quiet,
         };
+        let group = |mut group: WorkGroup| {
+            group.name = tree.name(&group.name);
+            CommandAnswer::Group { group }
+        };
         let now = (self.0.options.clock)();
         Ok(match command {
+            MailCommand::As { .. } => return Err(SESSION_UNREACHABLE.into()),
             MailCommand::Send {
                 from,
                 to,
@@ -372,32 +443,18 @@ impl<S: MailStore> MailRouter<S> {
                 key,
                 quiet,
             } => {
-                let live = lock(&self.0.state).session_handle(session);
-                let sent = match (live, saved_name) {
-                    (Some(handle), _) => {
-                        let bound = session.to_string();
-                        self.admit_external(
-                            &script(from, quiet),
-                            &handle_address(&handle),
-                            Some(&bound),
-                            &text,
-                            key,
-                        )
-                        .await?
-                    }
-                    (None, Some(name)) => {
-                        self.admit_bound(
-                            &script(from, quiet),
-                            &name,
-                            Bound::Saved(session),
-                            &text,
-                            key,
-                        )
-                        .await?
-                    }
-                    (None, None) => return Err(SESSION_UNREACHABLE.into()),
+                let (target, live) =
+                    lock(&self.0.state).session_target(session, viewer, saved_name.as_deref())?;
+                let id = session.to_string();
+                let bound = if live {
+                    Bound::Live(&id)
+                } else {
+                    Bound::Saved(session)
                 };
-                receipt(sent)
+                receipt(
+                    self.admit_bound(&script(from, quiet), &target, bound, &text, key)
+                        .await?,
+                )
             }
             MailCommand::Publish {
                 from,
@@ -418,64 +475,93 @@ impl<S: MailStore> MailRouter<S> {
                 self.fan_out_external(&script(from, quiet), PeerAudience::Broadcast, &text, key)
                     .await?,
             ),
-            MailCommand::Log { channel, limit } => CommandAnswer::Log {
-                entries: self.query(move |log| read_log(log, channel, limit)).await?,
-            },
-            MailCommand::Groups => CommandAnswer::Groups {
-                groups: self.query(|log| log.groups()).await?,
-            },
-            MailCommand::Group { name } => CommandAnswer::Group {
-                group: self.query(move |log| log.group(&name)).await?,
-            },
+            MailCommand::Log { channel, limit } => {
+                let channel = keyed(&tree, channel).map_err(|error| error.to_string())?;
+                let tree = Arc::clone(&tree);
+                CommandAnswer::Log {
+                    entries: self
+                        .query(move |log| read_log(log, &tree, channel, limit))
+                        .await?,
+                }
+            }
+            MailCommand::Groups => {
+                let mut groups = self.query(|log| log.groups()).await?;
+                for group in &mut groups {
+                    group.name = tree.name(&group.name);
+                }
+                CommandAnswer::Groups { groups }
+            }
+            MailCommand::Group { name } => group(
+                self.on_group(&tree, &name, |log, key| log.group(key))
+                    .await?,
+            ),
             MailCommand::CreateGroup {
                 name,
                 patterns,
                 policy,
-            } => CommandAnswer::Group {
-                group: self
-                    .query(move |log| log.create_group(&name, &patterns, &policy, now))
-                    .await?,
-            },
-            MailCommand::ChangeGroup { name, change } => CommandAnswer::Group {
-                group: self
-                    .query(move |log| log.change_group(&name, &change, now))
-                    .await?,
-            },
+            } => group(
+                self.on_group(&tree, &name, move |log, key| {
+                    log.create_group(key, &patterns, &policy, now)
+                })
+                .await?,
+            ),
+            MailCommand::ChangeGroup { name, change } => group(
+                self.on_group(&tree, &name, move |log, key| {
+                    log.change_group(key, &change, now)
+                })
+                .await?,
+            ),
             MailCommand::DeleteGroup { name } => {
-                self.query(move |log| log.delete_group(&name)).await?;
+                self.on_group(&tree, &name, |log, key| log.delete_group(key))
+                    .await?;
                 CommandAnswer::Deleted
             }
             MailCommand::Work {
                 filter,
                 before,
                 limit,
-            } => CommandAnswer::Work {
-                items: self
-                    .query(move |log| {
-                        if let Some(group) = &filter.group {
-                            log.group(group)?;
-                        }
-                        let before = before
-                            .map(|name| log.work_item(&name).map(|item| item.id))
-                            .transpose()?;
-                        log.work(&filter, before, rows(limit))
-                    })
-                    .await?,
-            },
-            MailCommand::WorkDetail { work } => CommandAnswer::WorkDetail {
-                detail: self.query(move |log| log.work_detail(&work)).await?,
-            },
+            } => {
+                let list = move |log: &mut MessageLog, filter: &WorkFilter| {
+                    let before = before
+                        .map(|name| log.work_item(&name).map(|item| item.id))
+                        .transpose()?;
+                    log.work(filter, before, rows(limit))
+                };
+                let mut items = match filter.group.clone() {
+                    Some(group) => {
+                        self.on_group(&tree, &group, move |log, key| {
+                            log.group(key)?;
+                            let group = Some(key.to_owned());
+                            list(log, &WorkFilter { group, ..filter })
+                        })
+                        .await?
+                    }
+                    None => self.query(move |log| list(log, &filter)).await?,
+                };
+                for item in &mut items {
+                    show_item(&tree, item);
+                }
+                CommandAnswer::Work { items }
+            }
+            MailCommand::WorkDetail { work } => {
+                let mut detail = self.query(move |log| log.work_detail(&work)).await?;
+                show_item(&tree, &mut detail.item);
+                CommandAnswer::WorkDetail { detail }
+            }
             MailCommand::RetryWork { work } => {
-                self.managed(move |log| log.retry_work(&work, now)).await?
+                self.managed(&tree, move |log| log.retry_work(&work, now))
+                    .await?
             }
             MailCommand::HoldWork { work } => {
-                self.managed(move |log| log.hold_work(&work, now)).await?
+                self.managed(&tree, move |log| log.hold_work(&work, now))
+                    .await?
             }
             MailCommand::CancelWork { work } => {
-                self.managed(move |log| log.cancel_work(&work, now)).await?
+                self.managed(&tree, move |log| log.cancel_work(&work, now))
+                    .await?
             }
             MailCommand::Status => CommandAnswer::Status {
-                status: Box::new(self.status(Some(&node.id))),
+                status: Box::new(self.status_in(Some(&node.id), viewer)),
             },
         })
     }
@@ -483,11 +569,30 @@ impl<S: MailStore> MailRouter<S> {
     /// Runs a person's change of one work item, which the inbox may list.
     async fn managed(
         &self,
+        tree: &SpaceTree,
         job: impl FnOnce(&mut MessageLog) -> Result<WorkItem, MessageLogError> + Send + 'static,
     ) -> Result<CommandAnswer, String> {
-        let item = self.query(job).await?;
+        let mut item = self.query(job).await?;
+        show_item(tree, &mut item);
         self.0.inbox_changed();
         Ok(CommandAnswer::WorkItem { item })
+    }
+
+    /// Runs `job` on the key of the consumer group a person calls `name`,
+    /// as they call one of another space `Space/name`.
+    async fn on_group<T: Send + 'static>(
+        &self,
+        tree: &SpaceTree,
+        name: &str,
+        job: impl FnOnce(&mut MessageLog, &str) -> Result<T, MessageLogError> + Send + 'static,
+    ) -> Result<T, String> {
+        let key = tree.key(name).map_err(|error| error.to_string())?;
+        self.query({
+            let key = key.clone();
+            move |log| job(log, &key)
+        })
+        .await
+        .map_err(|error| error.replace(&key, name))
     }
 
     pub(super) fn history(&self) -> Result<&HubHistory, String> {
@@ -518,19 +623,129 @@ impl<S: MailStore> RouterState<S> {
             .get(&owner.endpoint)?
             .roster
             .iter()
-            .find(|peer| self.owns(owner.endpoint, peer))
-            .filter(|peer| peer.session_id == owner.session)
+            .find(|peer| {
+                peer.session_id == owner.session && peer.alias_key().as_deref() == Some(alias)
+            })
             .cloned()
     }
 
-    /// The name a live copy of `session` holds, if one holds a name.
-    fn session_handle(&self, session: SessionId) -> Option<String> {
-        self.owners
+    /// Where `delivery` goes to reach `named` under `bound`. The hub's owner
+    /// sends from the space of whoever they name. A name the sender may not
+    /// reach is placed as one nobody holds.
+    fn place_external(
+        &mut self,
+        delivery: &mut Delivery,
+        named: &Named,
+        bound: Bound<'_>,
+    ) -> Result<Placed, QueueRefusal> {
+        let viewer = match delivery.sender.viewer {
+            Some(space) => space,
+            None => self.owner_space(named)?,
+        };
+        delivery.sender.viewer = Some(viewer);
+        let handle = handle_address(&named.handle);
+        let target = named.address(&named.handle);
+        let key = self
+            .alias_for(Some(viewer), &named.handle, named.agent)
+            .map_err(QueueRefusal::Store)?;
+        let home = split_scoped(&key).0;
+        let own = home == viewer;
+        let reached = own || self.authorize(&target, delivery).is_ok();
+        let holder = self.alias_holder(&key).filter(|_| reached);
+        let route = match (bound, &holder) {
+            (Bound::Any, _) | (Bound::Saved(_), None) => target.clone(),
+            (Bound::Live(bound), Some(peer)) if peer.session_id.to_string() == bound => {
+                peer.target.clone()
+            }
+            (Bound::Saved(session), Some(peer)) if peer.session_id == session => {
+                peer.target.clone()
+            }
+            (Bound::Saved(_), Some(_)) => {
+                return Err(QueueRefusal::Refused(format!(
+                    "{SAVED_NAME_TAKEN} {handle}"
+                )));
+            }
+            _ => {
+                return Err(QueueRefusal::Refused(format!(
+                    "{NOT_BOUND_HOLDER} {handle}"
+                )));
+            }
+        };
+        let node = reached
+            .then(|| self.recipient_node(&route, Some(viewer)))
+            .flatten();
+        let space = if reached { home } else { viewer };
+        let recipient = MessageRecipient {
+            session: holder
+                .as_ref()
+                .map_or_else(|| handle.clone(), |peer| peer.session_id.to_string()),
+            name: holder.as_ref().map(|peer| peer.name.clone()),
+            handle: Some(named.handle.clone()),
+            space: Some(space),
+        };
+        let destination = Destination {
+            target: self.qualified(&target, Some(viewer)),
+            session: recipient.session.clone(),
+            title: holder.filter(|_| own).map_or(handle, |peer| peer.name),
+            handle: recipient.handle.clone(),
+            node: None,
+            space: (space != GENERAL).then_some(space),
+        };
+        Ok(Placed {
+            route,
+            destination,
+            recipient,
+            node,
+        })
+    }
+
+    /// The space of whom the hub's owner means by `named`.
+    fn owner_space(&mut self, named: &Named) -> Result<SpaceId, QueueRefusal> {
+        let key = if named.agent.is_none()
+            && let Some(spaces) = self.store.spaces()
+        {
+            spaces.owner_alias(&named.written, false)?
+        } else {
+            self.alias_for(None, &named.handle, named.agent)
+                .map_err(QueueRefusal::Store)?
+        };
+        Ok(split_scoped(&key).0)
+    }
+
+    fn session_target(
+        &mut self,
+        session: SessionId,
+        viewer: Option<SpaceId>,
+        saved: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        let live = self
+            .owners
             .iter()
             .filter(|(_, owner)| owner.session == session)
             .map(|(alias, _)| alias)
             .find(|alias| self.alias_holder(alias).is_some())
-            .cloned()
+            .cloned();
+        let (space, name) = match &live {
+            Some(alias) => split_scoped(alias),
+            None => (
+                self.space_of(session, viewer.unwrap_or(GENERAL))
+                    .ok_or(SESSION_UNREACHABLE)?,
+                saved.ok_or(SESSION_UNREACHABLE)?,
+            ),
+        };
+        if viewer.is_some_and(|viewer| viewer != space) {
+            return Err(SESSION_UNREACHABLE.into());
+        }
+        let target = if viewer.is_none() && self.tree()?.is_divided() {
+            let pin = self
+                .store
+                .pin(&scoped(space, name))?
+                .ok_or(SESSION_UNREACHABLE)?;
+            Destination::durable_target(name, pin.agent)
+        } else {
+            handle_address(name)
+        };
+        Ok((target, live.is_some()))
     }
 }
 
@@ -538,31 +753,60 @@ pub(super) fn rows(limit: u32) -> usize {
     (limit as usize).min(MAX_COMMAND_ROWS)
 }
 
+/// `channel` with the key the history keeps for what a person named.
+fn keyed(tree: &SpaceTree, channel: LogChannel) -> Result<LogChannel, SpaceError> {
+    Ok(match channel {
+        LogChannel::Topics { pattern } => LogChannel::Topics {
+            pattern: tree.key(&pattern)?,
+        },
+        LogChannel::With { handle } => {
+            let key = tree.key(handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle))?;
+            let (space, name) = split_scoped(&key);
+            LogChannel::With {
+                handle: scoped(space, &canonical_slug::<PeerName>(name)),
+            }
+        }
+        channel => channel,
+    })
+}
+
+/// The newest messages on `channel`, each with its deliveries, every name of
+/// another space than General after its space. A pattern or a name without a
+/// space selects from all of them.
 fn read_log(
     log: &mut MessageLog,
+    tree: &SpaceTree,
     channel: LogChannel,
     limit: u32,
 ) -> Result<Vec<LogEntry>, MessageLogError> {
     let channel = match channel {
         LogChannel::All => HistoryChannel::All,
         LogChannel::Broadcast => HistoryChannel::Broadcast,
-        LogChannel::Topics { pattern } => HistoryChannel::Topics(
-            log.directory()?
-                .into_iter()
-                .map(|summary| summary.topic)
-                .filter(|topic| pattern_matches(&pattern, topic))
-                .collect(),
-        ),
-        LogChannel::With { handle } => HistoryChannel::Named(canonical_slug::<PeerName>(
-            handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle),
-        )),
+        LogChannel::Topics { pattern } => {
+            let (space, pattern) = split_scoped(&pattern);
+            HistoryChannel::Topics(
+                log.directory()?
+                    .into_iter()
+                    .map(|summary| summary.topic)
+                    .filter(|topic| {
+                        let (home, name) = split_scoped(topic);
+                        (space == GENERAL || space == home) && pattern_matches(pattern, name)
+                    })
+                    .collect(),
+            )
+        }
+        LogChannel::With { handle } => HistoryChannel::Named(handle),
     };
     let messages = log.history(&channel, None, rows(limit))?;
     let seqs: Vec<i64> = messages.iter().map(|message| message.seq).collect();
     let mut deliveries = log.deliveries(&seqs)?;
+    for delivery in &mut deliveries {
+        show_handle(tree, delivery.space, &mut delivery.recipient_handle);
+    }
     Ok(messages
         .into_iter()
-        .map(|message| {
+        .map(|mut message| {
+            show_message(tree, &mut message);
             let (own, rest) = deliveries
                 .drain(..)
                 .partition(|delivery| delivery.seq == message.seq);
@@ -573,6 +817,37 @@ fn read_log(
             }
         })
         .collect())
+}
+
+pub(super) fn show_item(tree: &SpaceTree, item: &mut WorkItem) {
+    item.group = tree.name(&item.group);
+    show_message(tree, &mut item.message);
+}
+
+fn show_message(tree: &SpaceTree, stored: &mut StoredMessage) {
+    let message = &mut stored.message;
+    if let MessageAudience::Topic(topic) = &mut message.audience {
+        *topic = tree.name(topic);
+    }
+    show_handle(tree, message.sender.space, &mut message.sender.handle);
+}
+
+/// Writes the space each recipient of `receipt` is in before its messaging
+/// name, for the hub's owner.
+pub(super) fn show_recipients(
+    tree: &SpaceTree,
+    receipt: &mut PublishReceipt,
+    destinations: &[Destination],
+) {
+    for (recipient, destination) in receipt.recipients.iter_mut().zip(destinations) {
+        show_handle(tree, destination.space, &mut recipient.handle);
+    }
+}
+
+fn show_handle(tree: &SpaceTree, space: Option<SpaceId>, handle: &mut Option<String>) {
+    if let (Some(space), Some(handle)) = (space, handle) {
+        *handle = tree.name(&scoped(space, handle));
+    }
 }
 
 fn receipt(answered: Answered<PublishReceipt>) -> CommandAnswer {
@@ -609,7 +884,10 @@ fn external_delivery(
         sender: Sender {
             route: Route {
                 host: token()?,
-                session: script_session(&label),
+                session: match sender.viewer {
+                    Some(space) if space != GENERAL => script_session(&format!("{space}/{label}")),
+                    _ => script_session(&label),
+                },
                 generation: token()?,
             },
             name: label,
@@ -621,6 +899,7 @@ fn external_delivery(
             hook: None,
             node: Some(sender.node.clone()),
             ingress_token: sender.token.map(|token| token.to_string()),
+            viewer: sender.viewer,
             external_hold: sender.hold,
         },
         text: text.to_owned(),

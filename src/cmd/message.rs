@@ -9,7 +9,9 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use caudra_agent::decisions::resolve_active_decisions;
-use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailCommand};
+use caudra_agent::origin_capture::SESSION_VARIABLE;
+use caudra_agent::peers::hub::OWNER_ONLY;
+use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailActor, MailCommand};
 use caudra_agent::peers::setup::{Screening, SetupFacts, SetupLine, check, passed};
 use caudra_agent::peers::{
     MAX_BODY_BYTES, PublishReceipt, RecipientReceipt, handle_address, literal,
@@ -20,11 +22,13 @@ use caudra_lua::PluginHost;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
 use caudra_serve::{hub_reach, mail_command, pause_mail, services_in_force};
 use caudra_storage::StateDir;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, MessageRef, MessageSender, StoredMessage,
     WorkAttempt, WorkCounts, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner, WorkState,
 };
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{GENERAL, SpaceError, SpaceTree, is_divided};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, bail, eyre};
 use jiff::Timestamp;
@@ -74,6 +78,33 @@ const RESULT_LABEL: &str = "result";
 const ATTEMPT_LABEL: &str = "attempt";
 const RETRY_REPEATS: &str = "warning: earlier attempts may already have had effects; the next member repeats the work from the start";
 
+/// Refuses a command that shows every space in the shell of a session, once
+/// the machine of `state` has a space besides General.
+pub(super) fn require_owner(state: &StateDir) -> Result<()> {
+    if env::var_os(SESSION_VARIABLE).is_some() && is_divided(state)? {
+        bail!(OWNER_ONLY);
+    }
+    Ok(())
+}
+
+/// Who runs this command: the session whose shell started it, else the owner.
+fn calling_actor(state: &StateDir) -> Result<MailActor> {
+    let Some(session) = env::var_os(SESSION_VARIABLE) else {
+        return Ok(MailActor::Owner);
+    };
+    let session = session.to_str().and_then(|id| id.parse().ok());
+    session_actor(state, session.ok_or_else(|| eyre!(UNKNOWN_SESSION))?)
+}
+
+fn session_actor(state: &StateDir, session: SessionId) -> Result<MailActor> {
+    let space = match SessionDatabase::open_with_spaces(state)? {
+        Some(database) => database.spaces().settled_space(session)?,
+        None => Some(GENERAL),
+    };
+    let space = space.ok_or_else(|| eyre!(UNKNOWN_SESSION))?;
+    Ok(MailActor::Session { session, space })
+}
+
 pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
     if cli.ephemeral {
         bail!(LOCAL_ONLY);
@@ -81,24 +112,34 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
     let cwd = env::current_dir().context("read the working directory")?;
     let config = load_config(&PluginHost::disabled(), cli, &cwd)?;
     let state = StateDir::resolve().context("resolve data directory")?;
+    if !matches!(
+        action,
+        MessageAction::Send { .. }
+            | MessageAction::Publish { .. }
+            | MessageAction::Broadcast { .. }
+    ) {
+        require_owner(&state)?;
+    }
+    let actor = calling_actor(&state)?;
     if let MessageAction::Check = action {
-        let facts = setup_facts(&state, &config)?;
+        let facts = setup_facts(&state, &config, actor)?;
         return write_check(&check(&facts), &mut io::stdout().lock());
     }
     on_machine(
         &state,
         &config.link,
+        actor,
         action,
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
     )
 }
 
-/// What the setup check reads of this machine: its link, the hub that holds
-/// its mail, and the decision engine its sessions screen with. Messaging
-/// works wherever the state directory resolves, which `state` shows it did;
-/// only the server knows whether its push sender started.
-fn setup_facts(state: &StateDir, config: &Config) -> Result<SetupFacts> {
+/// What the setup check of `actor` reads of this machine: its link, the hub
+/// that holds its mail, and the decision engine its sessions screen with.
+/// Messaging works wherever the state directory resolves, which `state` shows
+/// it did; only the server knows whether its push sender started.
+fn setup_facts(state: &StateDir, config: &Config, actor: MailActor) -> Result<SetupFacts> {
     let decisions = resolve_active_decisions(&config.decisions, state, ProvidersConfig::load)
         .context("resolve the active decision endpoint")?;
     Ok(SetupFacts {
@@ -106,7 +147,7 @@ fn setup_facts(state: &StateDir, config: &Config) -> Result<SetupFacts> {
         mail_service: services_in_force(state.persistent_path())
             .ok()
             .map(|services| services.contains(&LinkService::Mail)),
-        hub: hub_reach(state, &config.link),
+        hub: hub_reach(state, &config.link, actor),
         screening: Some(Screening {
             engine: decisions.endpoint.map(|endpoint| endpoint.name),
             mode: decisions.features.content_screening,
@@ -127,12 +168,13 @@ fn write_check(lines: &[SetupLine], out: &mut impl Write) -> Result<ExitCode> {
     })
 }
 
-/// Runs `action` for the machine whose state is `state`: its ingress tokens
-/// on the hub its own server runs, and every other command on the hub that
-/// `link` chooses to hold its mail.
+/// Runs `action` of `actor` for the machine whose state is `state`: its
+/// ingress tokens on the hub its own server runs, and every other command on
+/// the hub that `link` chooses to hold its mail.
 pub(in crate::cmd) fn on_machine(
     state: &StateDir,
     link: &LinkConfig,
+    actor: MailActor,
     action: MessageAction,
     out: &mut impl Write,
     warnings: &mut impl Write,
@@ -157,9 +199,7 @@ pub(in crate::cmd) fn on_machine(
         MessageAction::Send {
             to_session: Some(session),
             ..
-        } => match SessionDatabase::open_read_only(state)
-            .and_then(|database| database.saved_messaging_name(*session))
-        {
+        } => match saved_name(state, &actor, *session) {
             Ok(name) => name,
             Err(error) => {
                 writeln!(warnings, "{SAVED_NAME_UNREAD}: {error}")?;
@@ -168,8 +208,34 @@ pub(in crate::cmd) fn on_machine(
         },
         _ => None,
     };
-    let mut hub = |command| mail_command(state, link, command).map_err(Report::new);
+    let mut hub = |command| {
+        mail_command(
+            state,
+            link,
+            MailCommand::As {
+                actor: actor.clone(),
+                request: Box::new(command),
+            },
+        )
+        .map_err(Report::new)
+    };
     execute(&mut hub, action, saved_name, out, warnings)
+}
+
+/// The messaging name `session` saved, which a session of another space does
+/// not learn.
+fn saved_name(
+    state: &StateDir,
+    actor: &MailActor,
+    session: SessionId,
+) -> Result<Option<String>, SpaceError> {
+    let database = SessionDatabase::open_read_only(state)?;
+    if let MailActor::Session { space, .. } = actor
+        && database.spaces().settled_space(session)?.as_ref() != Some(space)
+    {
+        return Ok(None);
+    }
+    Ok(database.saved_messaging_name(session)?)
 }
 
 /// Runs `action` with the hub `ask` answers for, printing on `out` and
@@ -1022,6 +1088,18 @@ fn render_attempt(attempt: &WorkAttempt) -> String {
     text
 }
 
+/// The spaces that name what `homes` hold, read only when one of them is not
+/// General.
+pub(super) fn naming_spaces(
+    state: &StateDir,
+    homes: impl IntoIterator<Item = SpaceId>,
+) -> Result<SpaceTree> {
+    if homes.into_iter().all(|home| home == GENERAL) {
+        return Ok(SpaceTree::default());
+    }
+    Ok(SessionDatabase::open_state(state)?.spaces().tree()?)
+}
+
 pub(in crate::cmd) fn local_time(ms: u64) -> String {
     i64::try_from(ms)
         .ok()
@@ -1048,7 +1126,7 @@ mod tests {
     use caudra_agent::peers::hub::{
         HubHistory, MailRouter, MemoryMailStore, REQUEST_CONFLICT, RouterOptions,
     };
-    use caudra_agent::peers::mail::{CommandAnswer, MailCommand, SenderNode};
+    use caudra_agent::peers::mail::{CommandAnswer, MailActor, MailCommand, SenderNode};
     use caudra_agent::peers::setup::{HubReach, Level, SetupFacts, check};
     use caudra_agent::peers::{
         MAX_BODY_BYTES, NO_HUB, PublishReceipt, RecipientReceipt, history_retention,
@@ -1063,6 +1141,9 @@ mod tests {
         MessageSender, MessageThread, NewMessage, QueuedWork, StoredMessage, WorkFence,
         WorkOutcome, WorkRefusal, WorkState, Worker,
     };
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use clap::Parser;
     use color_eyre::Result;
     use serde_json::{Value, json};
@@ -1074,8 +1155,8 @@ mod tests {
     use super::{
         ATTEMPT_LABEL, DELETED_GROUP, INDENT, LogEntry, NO_GROUPS, NO_WORK, NO_WORK_YET, NOT_UTF8,
         PATTERN_SEPARATOR, PAUSED, PAUSED_GROUP, QUEUED_WORK, REASON_LABEL, RESUMED_GROUP,
-        RETRY_REPEATS, SEPARATOR, SKIPPED, TEXT_TOO_LONG, execute, read_text, render_entry,
-        render_receipt, succeeded, write_check,
+        RETRY_REPEATS, SEPARATOR, SKIPPED, TEXT_TOO_LONG, UNKNOWN_SESSION, execute, read_text,
+        render_entry, render_receipt, session_actor, succeeded, write_check,
     };
     use crate::cli::{Cli, Command};
 
@@ -1116,6 +1197,7 @@ mod tests {
     const HUB_NODE: &str = "hub";
     const RETRY_KEY: &str = "build-1042";
     const OTHER_TEXT: &str = "Nightly build 1043 failed";
+    const SPACE: &str = "Release";
     /// Keeps the fixed message times above within the hub's history.
     const KEPT_DAYS: u64 = 36_500;
     #[cfg(unix)]
@@ -1289,6 +1371,7 @@ mod tests {
                     token: None,
                     node_label: None,
                     hold: false,
+                    space: None,
                 },
                 text: text.into(),
                 reply_to: None,
@@ -1308,6 +1391,7 @@ mod tests {
             status: HELD.into(),
             reason: Some(REASON.into()),
             updated_ms: SENT_MS,
+            space: None,
         }
     }
 
@@ -1822,8 +1906,15 @@ mod tests {
             panic!("{NOT_A_MESSAGE_COMMAND}");
         };
 
-        let refused =
-            on_machine(&state, &link, action, &mut Vec::new(), &mut Vec::new()).unwrap_err();
+        let refused = on_machine(
+            &state,
+            &link,
+            MailActor::Owner,
+            action,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
 
         assert_eq!(refused.to_string(), NO_HUB);
     }
@@ -1837,7 +1928,7 @@ mod tests {
         let facts = SetupFacts {
             messaging: true,
             mail_service: Some(true),
-            hub: hub_reach(&state, &LinkConfig::default()),
+            hub: hub_reach(&state, &LinkConfig::default(), MailActor::Owner),
             screening: None,
             push: None,
         };
@@ -1943,5 +2034,31 @@ mod tests {
         let conflict = keyed(OTHER_TEXT).unwrap_err();
 
         assert_eq!(conflict.to_string(), REQUEST_CONFLICT);
+    }
+
+    #[test]
+    fn a_session_without_a_row_sends_from_general_until_there_is_another_space() {
+        let root = tempdir().unwrap();
+        let state = StateDir::from_path(root.path().to_path_buf());
+        let session = SessionId::generate();
+        let mut senders = vec![session_actor(&state, session).unwrap()];
+        let database = SessionDatabase::open_state(&state).unwrap();
+        senders.push(session_actor(&state, session).unwrap());
+        let space = NewSpace {
+            name: SPACE.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        database.spaces().create(space, LABEL).unwrap();
+
+        let refused = session_actor(&state, session).unwrap_err();
+
+        let general = MailActor::Session {
+            session,
+            space: GENERAL,
+        };
+        assert_eq!(senders, [general.clone(), general]);
+        assert_eq!(refused.to_string(), UNKNOWN_SESSION);
     }
 }

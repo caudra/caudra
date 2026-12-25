@@ -9,9 +9,13 @@ use caudra_serve::mail_tokens::{
 };
 use caudra_serve::{change_mail_token, create_mail_token, mail_tokens, revoke_mail_token};
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, SpaceError, SpaceTree};
 use color_eyre::Result;
+use color_eyre::eyre::ensure;
 
-use super::{PATTERN_SEPARATOR, SEPARATOR, local_time};
+use super::{PATTERN_SEPARATOR, SEPARATOR, local_time, naming_spaces};
 use crate::cli::{TokenAction, TokenId, TokenLimitArgs, TokenScopeArgs};
 
 const NO_TOKENS: &str = "No ingress tokens";
@@ -20,6 +24,7 @@ const REVOKED_TOKEN: &str = "Revoked ingress token";
 const SECRET_LABEL: &str = "secret";
 const SIGNING_KEY_LABEL: &str = "signing key";
 pub(in crate::cmd) const SHOWN_ONCE: &str = "warning: this is the only time the token's secret and any signing key are shown; store them now";
+const IN_SPACE: &str = "in";
 const SENDS_TO: &str = "to";
 const PUBLISHES_TO: &str = "topics";
 const NO_SCOPES: &str = "no scopes";
@@ -40,24 +45,28 @@ pub(super) fn run(
             if tokens.is_empty() && !json {
                 writeln!(out, "{NO_TOKENS}")?;
             }
-            tokens
-                .iter()
-                .try_for_each(|token| write_token(out, token, json))
+            write_tokens(state, &tokens, json, out)
         }
         TokenAction::Create {
             label,
+            space,
             scopes,
             limits,
             signed,
             subscribe,
             json,
         } => {
-            let created =
-                create_mail_token(state, &creation(label, scopes, limits, signed, subscribe))?;
+            let mut request = creation(label, scopes, limits, signed, subscribe);
+            let mut spaces = SpaceTree::default();
+            if let Some(space) = space {
+                spaces = SessionDatabase::open_state(state)?.spaces().tree()?;
+                request.scopes.space = token_space(&spaces, &space)?;
+            }
+            let created = create_mail_token(state, &request)?;
             if json {
                 writeln!(out, "{}", serde_json::to_string(&created)?)?;
             } else {
-                write!(out, "{}", render_created(&created))?;
+                write!(out, "{}", render_created(&created, &spaces))?;
             }
             Ok(writeln!(warnings, "{SHOWN_ONCE}")?)
         }
@@ -78,13 +87,22 @@ pub(super) fn run(
                 daily_bytes: limits.daily_bytes,
                 daily_usd: limits.daily_usd,
             };
-            write_token(out, &change_mail_token(state, &token.id, &change)?, json)
+            let changed = change_mail_token(state, &token.id, &change)?;
+            write_tokens(state, &[changed], json, out)
         }
         TokenAction::Revoke(TokenId { id }) => {
             revoke_mail_token(state, &id)?;
             Ok(writeln!(out, "{REVOKED_TOKEN} {id}")?)
         }
     }
+}
+
+/// The space `selector` names, as a token's scopes hold it: `None` for
+/// General.
+fn token_space(spaces: &SpaceTree, selector: &str) -> Result<Option<SpaceId>> {
+    let space = spaces.find(selector)?;
+    ensure!(space != ALL_SPACES, SpaceError::Baseline);
+    Ok(Some(space).filter(|space| *space != GENERAL))
 }
 
 fn token_scopes(scopes: TokenScopeArgs) -> TokenScopes {
@@ -125,19 +143,30 @@ fn creation(
     }
 }
 
-fn write_token(out: &mut impl Write, token: &TokenView, json: bool) -> Result<()> {
+fn write_tokens(
+    state: &StateDir,
+    tokens: &[TokenView],
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
     if json {
-        writeln!(out, "{}", serde_json::to_string(token)?)?;
-    } else {
-        writeln!(out, "{}", render_token(token))?;
+        for token in tokens {
+            writeln!(out, "{}", serde_json::to_string(token)?)?;
+        }
+        return Ok(());
+    }
+    let homes = tokens.iter().filter_map(|token| token.scopes.space);
+    let spaces = naming_spaces(state, homes)?;
+    for token in tokens {
+        writeln!(out, "{}", render_token(token, &spaces))?;
     }
     Ok(())
 }
 
-fn render_created(created: &CreatedToken) -> String {
+fn render_created(created: &CreatedToken, spaces: &SpaceTree) -> String {
     let mut text = format!(
         "{CREATED_TOKEN} {}\n{SECRET_LABEL}: {}\n",
-        render_token(&created.token),
+        render_token(&created.token, spaces),
         created.secret.expose()
     );
     if let Some(key) = &created.signing_key {
@@ -146,13 +175,16 @@ fn render_created(created: &CreatedToken) -> String {
     text
 }
 
-fn render_token(token: &TokenView) -> String {
+fn render_token(token: &TokenView, spaces: &SpaceTree) -> String {
     let mut parts = vec![
         token.id.to_string(),
         literal(&token.label, false),
         token.policy.to_string(),
     ];
     let scopes = &token.scopes;
+    if let Some(space) = scopes.space.filter(|space| *space != GENERAL) {
+        parts.push(format!("{IN_SPACE} {}", spaces.path(space)));
+    }
     if !scopes.aliases.is_empty() {
         let aliases: Vec<String> = scopes
             .aliases

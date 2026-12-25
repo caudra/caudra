@@ -13,7 +13,8 @@ use caudra_storage::StateDir;
 use caudra_storage::agents::{
     AgentDefinition, AgentError, AgentRegistry, ConversationBinding, Lifecycle, Revision,
 };
-use caudra_storage::id::{AgentId, SessionId};
+use caudra_storage::id::{AgentId, SessionId, SpaceId};
+use caudra_storage::spaces::{GENERAL, split_scoped};
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -59,6 +60,7 @@ pub(crate) struct AgentWaker {
 
 /// What the registry says a wake opens, once it rechecked the request.
 struct Wake {
+    space: SpaceId,
     node: String,
     definition: AgentDefinition,
     alias: Option<String>,
@@ -205,7 +207,7 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
         let store = links.store.clone();
         let current = wake.conversation.clone();
         let bound = registry(move || bind(&store, &agent, current.as_ref())).await?;
-        let request = json!({
+        let mut request = json!({
             "agentId": agent.to_string(),
             "conversationId": bound.session.to_string(),
             "generation": bound.generation,
@@ -219,6 +221,12 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
                 "permissionCeiling": wake.definition.permission_ceiling,
             },
         });
+        if wake.space != GENERAL {
+            request["space"] = json!(wake.space);
+        }
+        if !wake.definition.limits.is_empty() {
+            request["revision"]["limits"] = json!(wake.definition.limits);
+        }
         open(host.as_ref(), asked.controller, request).await
     };
     match woken.await {
@@ -275,8 +283,15 @@ fn recheck(
     let alias = registry
         .alias_of(agent)
         .map_err(unavailable)?
-        .map(|binding| binding.alias);
+        .map(|binding| split_scoped(&binding.alias).1.to_owned());
+    let space = registry.home(agent).map_err(unavailable)?;
+    if space != GENERAL && found.node != found.origin_hub {
+        return Err(refused(
+            "This machine cannot open an agent outside General.",
+        ));
+    }
     Ok(Wake {
+        space,
         node: found.node,
         definition: current.definition,
         alias,
@@ -367,10 +382,14 @@ async fn call(
         if frame.get("method").is_some() || frame["id"] != id {
             continue;
         }
-        return match frame["error"]["message"].as_str() {
-            Some(message) => Err(refused(format!("{HOST_REFUSED}: {message}"))),
-            None => Ok(()),
+        let error = &frame["error"];
+        let Some(message) = error["message"].as_str() else {
+            return Ok(());
         };
+        return Err(refused(match error["data"].as_str() {
+            Some(why) => format!("{HOST_REFUSED}: {message}: {why}"),
+            None => format!("{HOST_REFUSED}: {message}"),
+        }));
     }
 }
 
@@ -405,9 +424,36 @@ fn unavailable(error: AgentError) -> WakeRequest {
 
 #[cfg(test)]
 mod tests {
+    use futures_lite::future::block_on;
+    use futures_lite::io::{AsyncWriteExt, BufReader};
+    use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{MAX_CONTROLLER_BYTES, controller};
+    use super::{
+        AGENT_OPEN, HOST_REFUSED, MAX_CONTROLLER_BYTES, OPEN_ID, PIPE_CAPACITY, call, controller,
+        refused,
+    };
+
+    const INVALID: &str = "Invalid params";
+    const NO_MODEL: &str = "The space allows no model";
+
+    #[test_case(Value::Null, INVALID; "alone")]
+    #[test_case(json!({"model": null}), INVALID; "beside_an_object")]
+    #[test_case(json!(NO_MODEL), &format!("{INVALID}: {NO_MODEL}"); "with_its_reason")]
+    fn a_refused_wake_says_what_the_host_answered(data: Value, said: &str) {
+        let (_requests, mut to_host) = piper::pipe(PIPE_CAPACITY);
+        let (from_host, mut host) = piper::pipe(PIPE_CAPACITY);
+        let error = json!({"message": INVALID, "data": data});
+        let answer = format!("{}\n", json!({"id": OPEN_ID, "error": error}));
+
+        let answered = block_on(async {
+            host.write_all(answer.as_bytes()).await.unwrap();
+            let mut from_host = BufReader::new(from_host);
+            call(&mut to_host, &mut from_host, OPEN_ID, AGENT_OPEN, json!({})).await
+        });
+
+        assert_eq!(answered, Err(refused(format!("{HOST_REFUSED}: {said}"))));
+    }
 
     #[test_case("deployer", "mail:deployer"; "short_route")]
     #[test_case(&"é".repeat(200), &format!("mail:{}", "é".repeat(125)); "cut_on_a_char_boundary")]

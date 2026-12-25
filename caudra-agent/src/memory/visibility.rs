@@ -451,7 +451,7 @@ mod tests {
                 owner,
             )
             .unwrap();
-        rows.retire(&row.scope, row.revision).unwrap();
+        rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
         fs::create_dir_all(state.persistent_path().join(collection.subdir())).unwrap();
 
         let seen_from = |space| {

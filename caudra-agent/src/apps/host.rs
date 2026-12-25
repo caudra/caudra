@@ -98,7 +98,7 @@ impl AgentAppHost {
     fn lookup(&self, name: &str) -> Option<String> {
         let session = self.secrets.session.as_ref().and_then(|secrets| {
             secrets
-                .overlay()
+                .overlay(self.secrets.shell_env.space)
                 .into_iter()
                 .find(|(variable, _)| variable == name)
                 .and_then(|(_, value)| value.into_string().ok())
@@ -212,11 +212,16 @@ mod tests {
     use caudra_apps::host::MAX_HTTP_TIMEOUT;
     use caudra_integrations::api::ApiRequest;
     use caudra_integrations::transport::MAX_JSON_BYTES;
+    use caudra_storage::id::{SessionId, SpaceId};
+    use caudra_storage::secrets::save_remembered_secret;
+    use caudra_storage::spaces::GENERAL;
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::apps::{Connections, Sending};
+    use crate::secrets::SecretVaults;
 
     const NAME: &str = "CAUDRA_TEST_APP_HOST_TOKEN";
     const CONFIGURED: &str = "from-shell-env";
@@ -239,6 +244,26 @@ mod tests {
             host(&[(NAME, CONFIGURED)]).lookup(NAME).as_deref(),
             Some(CONFIGURED)
         );
+    }
+
+    #[test_case(GENERAL => true; "in_general")]
+    #[test_case(SpaceId::generate() => false; "elsewhere")]
+    fn what_the_session_remembered_in_general_reaches_its_apps(space: SpaceId) -> bool {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_path_buf());
+        let vault = SecretVaults::for_session(&state, SessionId::generate());
+        save_remembered_secret(&state, NAME, CONFIGURED).unwrap();
+        vault.note_remembered(NAME);
+        let secrets = SecretSources {
+            session: Some(vault),
+            shell_env: SpaceShellEnv {
+                space,
+                ..SpaceShellEnv::default()
+            },
+        };
+        let host = AgentAppHost::new(SpaceContext::detached(), secrets, None, CancelToken::none());
+
+        host.secret(NAME).is_ok()
     }
 
     #[test]

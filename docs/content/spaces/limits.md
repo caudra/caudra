@@ -20,11 +20,11 @@ flowchart TD
 - The baseline holds for every space, `General` included.
 - A change applies at once. A turn that is already running follows it from its next tool call and its next model request.
 
-Only you change limits. An agent that runs `caudra space set` in its shell is refused.
+Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). An agent that runs `caudra space set` in its shell is refused.
 
 ## Write limits in a file
 
-`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format.
+`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format. A file without any limits is refused. To remove all limits of a space, run `caudra space set <space> --limits none`.
 
 ```toml
 effort = "high"
@@ -139,10 +139,12 @@ caudra space set Release --budget 20/day
 caudra space set Release --budget "5000000 tokens/week"
 ```
 
+When a budget is spent, running replies finish and the next request is refused. The turn goes on by itself when the budget starts over, or as soon as you raise it. Until then goals, messages and results of background work start no turn. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) asks you once whether to raise the budget or to wait.
+
 - Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, decision models and images.
 - Dollars are list prices, also when a subscription covers the request.
 - An image whose provider names no tokens counts with an estimate from its size.
-- Caudra checks the budget before each request. Replies that are already running finish, so spending can pass the amount by what they cost.
+- Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
 - Under a budget in dollars, a model without a known price is refused. For a chat model on your own hardware, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/). A decision model on your own network counts as free without that.
 - A reply that was stopped counts with an estimate once the provider started to answer.
 

@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_io::Timer;
-use caudra_storage::id::{AgentId, CommissionId, Node, SessionId, deserialize_canonical};
+use caudra_storage::id::{AgentId, CommissionId, Node, SessionId, SpaceId, deserialize_canonical};
 use caudra_storage::mail_journal::EnvelopeDigest;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, StoredMessage, WorkDetail, WorkFilter, WorkGroup,
     WorkItem,
 };
+use caudra_storage::spaces::GENERAL;
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,8 @@ pub enum MailFrame {
     },
     /// The instance's messaging registrations, replacing the last roster.
     Roster {
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        spaces: HashMap<SessionId, SpaceId>,
         peers: Vec<PeerInfo>,
     },
     /// `handle` of `session` is pinned to an agent on the machine `holder`
@@ -103,6 +106,8 @@ pub enum MailFrame {
     },
     List {
         id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer: Option<(SessionId, SpaceId)>,
     },
     /// The live sessions, then the persistent agents no session holds now,
     /// whose mail the hub queues.
@@ -159,6 +164,8 @@ pub enum MailFrame {
     /// lists it.
     Claim {
         id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<SpaceId>,
         session: SessionId,
         handle: String,
     },
@@ -349,12 +356,23 @@ pub struct HubStatus {
     pub agents: Vec<RegisteredAgent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MailActor {
+    Owner,
+    Session { session: SessionId, space: SpaceId },
+}
+
 /// What a client outside every session asks the hub. The hub records and
 /// sends a message as the external sender `from` names, attesting the
 /// machine itself; the client supplies no provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MailCommand {
+    As {
+        actor: MailActor,
+        request: Box<MailCommand>,
+    },
     /// Sends `text` to the session holding the messaging name `to`. A
     /// retry `key` the same script used before answers the first receipt.
     Send {
@@ -626,7 +644,11 @@ pub trait MailLink: Send + Sync {
     /// This instance's machine, as the hub welcomed it.
     fn node(&self) -> &SenderNode;
     /// The hub's directory of messaging sessions and sleeping agents.
-    fn directory(&self) -> MailFuture<'_, Result<Directory, String>>;
+    fn directory(
+        &self,
+        session: SessionId,
+        space: SpaceId,
+    ) -> MailFuture<'_, Result<Directory, String>>;
     /// Sends `delivery` to `target`, an `@alias` or a route, under the retry
     /// `key` when one is given, and returns the hub's receipt.
     fn send(
@@ -638,7 +660,12 @@ pub trait MailLink: Send + Sync {
     /// Replaces this instance's roster at the hub.
     fn roster(&self, peers: Vec<PeerInfo>) -> MailFuture<'_, ()>;
     /// Asks the hub to grant `handle` to `session` alone, answering why not.
-    fn claim(&self, session: SessionId, handle: String) -> MailFuture<'_, Result<(), String>>;
+    fn claim(
+        &self,
+        session: SessionId,
+        handle: String,
+        space: SpaceId,
+    ) -> MailFuture<'_, Result<(), String>>;
     /// Call after the session save commits. Retain the token and retry until
     /// this returns `Ok`, including after reconnecting to the hub.
     fn settle(
@@ -715,6 +742,16 @@ pub trait MailLink: Send + Sync {
 pub type LedgerFuture<T> = MailFuture<'static, Result<T, LedgerFailure>>;
 
 impl MailFrame {
+    pub(super) fn roster(peers: Vec<PeerInfo>) -> Self {
+        Self::Roster {
+            spaces: peers
+                .iter()
+                .filter_map(|peer| Some((peer.session_id, peer.space?)))
+                .collect(),
+            peers,
+        }
+    }
+
     /// The hello of a client outside every session, under a host token of
     /// its own that no route carries.
     pub fn client_hello() -> Result<Self, String> {
@@ -1207,12 +1244,19 @@ impl MailLink for MailClient {
         &self.node
     }
 
-    fn directory(&self) -> MailFuture<'_, Result<Directory, String>> {
+    fn directory(
+        &self,
+        session: SessionId,
+        space: SpaceId,
+    ) -> MailFuture<'_, Result<Directory, String>> {
         Box::pin(async move {
             let call = self.calls.open(|calls| &calls.lists);
             if self
                 .outbound
-                .send_async(MailFrame::List { id: call.id })
+                .send_async(MailFrame::List {
+                    id: call.id,
+                    viewer: (space != GENERAL).then_some((session, space)),
+                })
                 .await
                 .is_err()
             {
@@ -1268,15 +1312,21 @@ impl MailLink for MailClient {
 
     fn roster(&self, mut peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {
         Box::pin(async move {
-            fit_peers(&mut peers, |peers| MailFrame::Roster { peers });
-            let _ = self.outbound.send_async(MailFrame::Roster { peers }).await;
+            fit_peers(&mut peers, MailFrame::roster);
+            let _ = self.outbound.send_async(MailFrame::roster(peers)).await;
         })
     }
 
-    fn claim(&self, session: SessionId, handle: String) -> MailFuture<'_, Result<(), String>> {
+    fn claim(
+        &self,
+        session: SessionId,
+        handle: String,
+        space: SpaceId,
+    ) -> MailFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let call = self.calls.open(|calls| &calls.claims);
             let frame = MailFrame::Claim {
+                space: (space != GENERAL).then_some(space),
                 id: call.id,
                 session,
                 handle,
@@ -1512,6 +1562,7 @@ mod tests {
                 hook: None,
                 node: None,
                 ingress_token: None,
+                viewer: None,
                 external_hold: false,
             },
             text: TEXT.into(),
@@ -1689,7 +1740,7 @@ mod tests {
     #[test_case(MailFrame::Control { id: 13, route: HOST.into(), revision: REVISION.into(), op: ControlOp::Broadcasts { enabled: false } }; "control_broadcasts")]
     #[test_case(MailFrame::Controlled { id: 13, result: Ok(ControlApplied { revision: REVISION.into(), changed: true, saved: ControlSave::Failed, save_error: Some(TEXT.into()) }) }; "controlled")]
     #[test_case(MailFrame::Controlled { id: 13, result: Err(STALE_REVISION.into()) }; "controlled_refused")]
-    #[test_case(MailFrame::List { id: 3 }; "list")]
+    #[test_case(MailFrame::List { id: 3, viewer: None }; "list")]
     #[test_case(sent(None); "sent")]
     #[test_case(sent(Some(HOST)); "sent_replay")]
     #[test_case(MailFrame::Send { id: 8, target: HOST.into(), delivery: Box::new(chained()), key: Some(REQUEST_KEY.into()) }; "send_keyed")]
@@ -1776,7 +1827,11 @@ mod tests {
 
     #[test]
     fn a_frame_carries_its_version_and_type() {
-        let bytes = encode(&MailFrame::List { id: 3 }).unwrap();
+        let bytes = encode(&MailFrame::List {
+            id: 3,
+            viewer: None,
+        })
+        .unwrap();
         let body: Value = serde_json::from_slice(&bytes[4..]).unwrap();
         assert_eq!(
             body,

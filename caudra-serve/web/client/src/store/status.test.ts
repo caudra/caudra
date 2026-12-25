@@ -486,6 +486,17 @@ test("a node that hands the hub management is listed as managed without listing 
   expect(listings()).toBe(0)
 })
 
+test("a node tells how far it follows the spaces", async () => {
+  const blocked = "Update Caudra on build box to open sessions there."
+  const { tell, listed } = await presenceStore([{ ...LINKED, spaces: { confirmed: null, blocked } }])
+  expect(listed()?.spaces?.blocked).toBe(blocked)
+
+  tell({ node: NODE, online: true, revoked: false, instances: [], spaces: { confirmed: SHARED_REVISION, blocked: null } })
+  await until(() => listed()?.spaces?.blocked === null)
+
+  expect(listed()?.spaces?.confirmed).toBe(SHARED_REVISION)
+})
+
 test("a node that tried to link speaking another wire version reaches the page as a version mismatch until it links", async () => {
   const { tell, reach } = await presenceStore([LINKED])
 

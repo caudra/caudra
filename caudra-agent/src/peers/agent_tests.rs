@@ -118,6 +118,7 @@ impl Receiver {
                 hook: None,
                 node: None,
                 ingress_token: None,
+                viewer: None,
                 external_hold: false,
             },
             cause: None,

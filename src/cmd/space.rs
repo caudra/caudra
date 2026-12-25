@@ -1,35 +1,29 @@
 //! `caudra space`: the tree of spaces from the command line.
 
 use std::env;
-use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use caudra_agent::memory::visibility::shared_rows;
 use caudra_agent::origin_capture::SESSION_VARIABLE;
-use caudra_agent::projects::{self, operator};
-use caudra_agent::secrets::scope::{move_all_remembered, move_remembered};
-use caudra_agent::spaces::unknown_tools;
+use caudra_agent::projects;
+use caudra_agent::secrets::scope::move_remembered;
+use caudra_agent::spaces::owner::{self, Edit, SpaceChange};
 use caudra_config::global_config_path;
-use caudra_config::limits::Level;
 use caudra_storage::StateDir;
-use caudra_storage::auth::now_millis;
-use caudra_storage::chains::day_of;
 use caudra_storage::computers::ComputerStore;
-use caudra_storage::id::{ComputerId, SpaceId};
-use caudra_storage::memory_collections::Collection;
-use caudra_storage::secrets::is_remembered_secret;
+use caudra_storage::id::{AgentId, ComputerId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
-    ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Space, SpaceItem,
-    SpaceSpend, SpaceTree, Spaces, scoped,
+    ALL_SPACES, Access, ItemKind, NewSpace, PATH_SEPARATOR, Space, SpaceItem, SpaceSpend,
+    SpaceTree, Spaces, scoped,
 };
 use color_eyre::Result;
-use color_eyre::eyre::{Context, OptionExt, Report, ensure, eyre};
+use color_eyre::eyre::{Context, OptionExt, ensure, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::limits;
 use super::message::local_time;
 use super::mobile::confirm;
 use crate::cli::{OrNone, SpaceAction, SpaceEdit, SpaceItemArgs};
@@ -39,7 +33,6 @@ const DATA_DIR: &str = "resolve data directory";
 const NO_GLOBAL_CONFIG: &str = "no global config directory";
 const ONLY_YOU: &str = "agents cannot change spaces; run this in your own terminal";
 const GONE: &str = "this space no longer exists";
-const STDIN: &str = "-";
 const INDENT: &str = "  ";
 const HISTORY_LIMIT: usize = 50;
 const FILE_VERSION: u32 = 1;
@@ -95,37 +88,49 @@ fn perform(
     let database = SessionDatabase::open_state(state)?;
     let spaces = database.spaces();
     let tree = spaces.tree()?;
-    let set_paused = |space: &str, paused| {
-        let space = tree.find(space)?;
-        spaces.update(space, None, ACTOR, |space| space.paused = paused)
+    let make = |edit| -> Result<Option<SpaceId>> {
+        let written = owner::edit(state, config, tree.revision(), edit, ACTOR, true)?;
+        for warning in written.warnings {
+            eprintln!("warning: {warning}");
+        }
+        Ok(written.space)
     };
-    let changed = match action {
+    let set_paused = |space: &str, paused| {
+        let change = SpaceChange {
+            paused: Some(paused),
+            ..SpaceChange::default()
+        };
+        let space = tree.find(space)?;
+        make(Edit::Change { space, change })
+    };
+    let shown = match action {
         SpaceAction::List => return list(&tree, json, out),
         SpaceAction::History { space } => {
             let space = space.map(|space| tree.find(&space)).transpose()?;
-            return history(&spaces, &tree, space, json, out);
+            return history(state, &spaces, space, json, out);
         }
         SpaceAction::Export => return Ok(out.write_all(exported(&tree)?.as_bytes())?),
         SpaceAction::Import { file } => {
-            import(&spaces, &read_text(&file)?)?;
+            import(&spaces, &limits::read_text(&file)?)?;
             return list(&spaces.tree()?, json, out);
         }
-        SpaceAction::Show { space } => tree.find(&space)?,
+        SpaceAction::Show { space } => Some(tree.find(&space)?),
         SpaceAction::New { name, parent, edit } => {
             let parent = parent.map_or(Ok(ALL_SPACES), |parent| tree.find(&parent))?;
-            let mut limits = limits_of(&edit)?.unwrap_or_default();
+            let mut limits = read_limits(&edit)?.unwrap_or_default();
             if let Some(OrNone(budget)) = edit.budget {
                 limits.budget = budget;
             }
-            let new = NewSpace {
+            make(Edit::Create {
                 name,
                 parent,
                 limits,
                 default_mode: edit
                     .mode
                     .map_or(Some(PermissionMode::Yolo), |OrNone(mode)| mode),
-            };
-            spaces.create(new, ACTOR)?.id
+                projects: Vec::new(),
+                preferences: false,
+            })?
         }
         SpaceAction::Set {
             space,
@@ -135,38 +140,42 @@ fn perform(
         } => {
             let space = tree.find(&space)?;
             let parent = parent.map(|parent| tree.find(&parent)).transpose()?;
-            let limits = limits_of(&edit)?;
-            let changed = spaces.update(space, None, ACTOR, |space| {
-                if let Some(name) = name {
-                    space.name = name;
-                }
-                if parent.is_some() {
-                    space.parent = parent;
-                }
-                if let Some(limits) = limits {
-                    space.limits = limits;
-                }
-                if let Some(OrNone(budget)) = edit.budget {
-                    space.limits.budget = budget;
-                }
-                if let Some(OrNone(mode)) = edit.mode {
-                    space.default_mode = mode;
-                }
-            })?;
-            changed.id
+            let mut limits = read_limits(&edit)?;
+            if let Some(OrNone(budget)) = edit.budget {
+                let held = &tree.get(space).ok_or_eyre(GONE)?.limits;
+                limits.get_or_insert_with(|| held.clone()).budget = budget;
+            }
+            let change = SpaceChange {
+                name,
+                parent,
+                limits,
+                default_mode: edit.mode.map(|OrNone(mode)| mode),
+                paused: None,
+            };
+            make(Edit::Change { space, change })?
         }
         SpaceAction::Move { item, space } => {
             let space = tree.find(&space)?;
-            if item.kind == ItemKind::Project {
-                let project = projects::lookup(state, &item.item)?.id;
-                operator::move_to_space(state, project, space, ACTOR)?;
-            } else if item.kind == ItemKind::Secret {
-                move_remembered(state, config, &item_id(state, &database, &item)?, space)?;
-            } else {
-                let item_id = item_id(state, &database, &item)?;
-                spaces.set_home(item.kind, &item_id, space, ACTOR)?;
+            let key = item_key(state, &tree, &item)?;
+            match item.kind {
+                ItemKind::Secret => move_remembered(state, config, &key, space)?,
+                ItemKind::Topic => spaces.move_named(item.kind, &key, space, ACTOR)?,
+                kind => {
+                    make(Edit::Hold {
+                        space,
+                        items: vec![(kind, key)],
+                        access: Some(Access::Home),
+                    })?;
+                }
             }
-            space
+            if item.kind == ItemKind::App {
+                eprintln!(
+                    "note: triggers and webhooks of {} now run in {} and use the secrets saved there",
+                    item.item,
+                    tree.path(space)
+                );
+            }
+            Some(space)
         }
         SpaceAction::Share {
             item,
@@ -181,12 +190,15 @@ fn perform(
             } else {
                 Access::Use
             };
-            let item_id = item_id(state, &database, &item)?;
-            spaces.share(item.kind, &item_id, space, (!stop).then_some(access), ACTOR)?;
-            space
+            let key = item_key(state, &tree, &item)?;
+            make(Edit::Hold {
+                space,
+                items: vec![(item.kind, key)],
+                access: (!stop).then_some(access),
+            })?
         }
-        SpaceAction::Pause { space } => set_paused(&space, true)?.id,
-        SpaceAction::Resume { space } => set_paused(&space, false)?.id,
+        SpaceAction::Pause { space } => set_paused(&space, true)?,
+        SpaceAction::Resume { space } => set_paused(&space, false)?,
         SpaceAction::Delete { space, into, yes } => {
             let (space, into) = (tree.find(&space)?, tree.find(&into)?);
             let question = format!(
@@ -197,57 +209,19 @@ fn perform(
             if !confirm(yes, &question)? {
                 return Ok(());
             }
-            let dropped = spaces.atomically(|spaces| {
-                spaces.delete(space, into, ACTOR)?;
-                Ok::<_, Report>(move_all_remembered(state, config, space, into)?)
-            })?;
-            for name in dropped {
-                eprintln!(
-                    "warning: {} already has its own {name}, so the one of {} was deleted",
-                    tree.path(into),
-                    tree.path(space)
-                );
-            }
-            into
+            make(Edit::Delete { space, into })?;
+            Some(into)
         }
     };
-    show(&spaces, changed, json, out)
+    show(&spaces, shown.ok_or_eyre(GONE)?, json, out)
 }
 
-/// What the tree calls the thing `named`.
-fn item_id(state: &StateDir, database: &SessionDatabase, named: &SpaceItemArgs) -> Result<String> {
+/// What the tree calls the thing `named`. A topic or a secret goes by its name
+/// in General or by `SPACE/NAME`.
+fn item_key(state: &StateDir, tree: &SpaceTree, named: &SpaceItemArgs) -> Result<String> {
     Ok(match named.kind {
         ItemKind::Project => projects::lookup(state, &named.item)?.id.to_string(),
-        ItemKind::Memory => {
-            let collection = Collection::new(&named.item)?;
-            let (known, _) = shared_rows(state)?;
-            ensure!(
-                known.iter().any(|row| row.scope == collection.scope()),
-                "there is no memory collection {collection}"
-            );
-            collection.to_string()
-        }
-        ItemKind::App => {
-            ensure!(
-                database.app_installation(&named.item)?.is_some(),
-                "there is no app {}",
-                named.item
-            );
-            named.item.clone()
-        }
-        ItemKind::Secret => {
-            let (space, name) = match named.item.rsplit_once(PATH_SEPARATOR) {
-                Some((space, name)) => (database.spaces().tree()?.find(space)?, name),
-                None => (GENERAL, named.item.as_str()),
-            };
-            let key = scoped(space, name);
-            ensure!(
-                is_remembered_secret(state, &key),
-                "there is no saved secret {}",
-                named.item
-            );
-            key
-        }
+        ItemKind::Agent => named.item.parse::<AgentId>()?.to_string(),
         ItemKind::Computer => match named.item.parse::<ComputerId>() {
             Ok(computer) => computer.to_string(),
             Err(_) => ComputerStore::open(state)?
@@ -256,45 +230,23 @@ fn item_id(state: &StateDir, database: &SessionDatabase, named: &SpaceItemArgs) 
                 .id
                 .to_string(),
         },
-        ItemKind::BrowserProfile => {
-            let profiles = database.browser_profiles()?;
-            ensure!(
-                profiles.iter().any(|profile| profile.name == named.item),
-                "there is no browser profile {}",
-                named.item
-            );
-            named.item.clone()
-        }
-        ItemKind::Agent | ItemKind::Topic => named.item.clone(),
+        ItemKind::Topic | ItemKind::Secret => match named.item.rsplit_once(PATH_SEPARATOR) {
+            Some((space, name)) => scoped(tree.find(space)?, name),
+            None => named.item.clone(),
+        },
+        _ => named.item.clone(),
     })
 }
 
-fn limits_of(edit: &SpaceEdit) -> Result<Option<Limits>> {
-    let Some(file) = &edit.limits else {
+/// The limits in the file that `edit` names, which only [`owner::edit`] checks.
+fn read_limits(edit: &SpaceEdit) -> Result<Option<Limits>> {
+    let Some(OrNone(file)) = &edit.limits else {
         return Ok(None);
     };
-    let limits = toml::from_str(&read_text(file)?)?;
-    check(&limits)?;
-    Ok(Some(limits))
-}
-
-/// Refuses limits no agent could be held to, and warns about tools that do not
-/// exist.
-fn check(limits: &Limits) -> Result<()> {
-    Level::check(limits)?;
-    for tool in unknown_tools(limits) {
-        eprintln!(
-            "warning: Caudra has no tool named {tool:?}; naming it does nothing unless a plugin adds it"
-        );
-    }
-    Ok(())
-}
-
-fn read_text(file: &Path) -> Result<String> {
-    if file == Path::new(STDIN) {
-        return Ok(io::read_to_string(io::stdin())?);
-    }
-    fs::read_to_string(file).with_context(|| format!("read {}", file.display()))
+    Ok(Some(match file {
+        Some(file) => limits::parse(&limits::read_text(file)?)?,
+        None => Limits::default(),
+    }))
 }
 
 fn print_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
@@ -323,14 +275,12 @@ fn list(tree: &SpaceTree, json: bool, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// What `space` and the ones inside it spent in the period its own budget
-/// covers now.
+/// What a `space` with a budget spent in the current period of it.
 fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: &Space) -> Result<Option<SpaceSpend>> {
-    let Some(budget) = &space.limits.budget else {
+    if space.limits.budget.is_none() {
         return Ok(None);
-    };
-    let period = budget.per.around(day_of(now_millis()));
-    Ok(Some(spaces.spend(&tree.within(space.id), period.start)?))
+    }
+    Ok(Some(owner::spent(spaces, tree, space.id)?.amount))
 }
 
 fn show(spaces: &Spaces<'_>, id: SpaceId, json: bool, out: &mut impl Write) -> Result<()> {
@@ -381,82 +331,22 @@ fn show(spaces: &Spaces<'_>, id: SpaceId, json: bool, out: &mut impl Write) -> R
 }
 
 fn history(
+    state: &StateDir,
     spaces: &Spaces<'_>,
-    tree: &SpaceTree,
     space: Option<SpaceId>,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
-    let changes = spaces.history(space, HISTORY_LIMIT)?;
     if json {
-        return print_json(out, &changes);
+        return print_json(out, &spaces.history(space, None, HISTORY_LIMIT)?);
     }
-    for change in changes {
-        writeln!(
-            out,
-            "{}  {}  {}  {}",
-            change.revision,
-            local_time(change.at_ms),
-            change.actor,
-            described(&change.change, tree)
-        )?;
+    for change in owner::history(state, space, None)?.changes {
+        let (number, time) = (change.change, local_time(change.at_ms));
+        for line in change.lines {
+            writeln!(out, "{number}  {time}  {}  {line}", change.actor)?;
+        }
     }
     Ok(())
-}
-
-fn described(change: &Change, tree: &SpaceTree) -> String {
-    match change {
-        Change::Space {
-            before: Some(before),
-            after: Some(after),
-            ..
-        } => {
-            let changes = [
-                (before.name != after.name).then(|| format!("renamed to {}", after.name)),
-                (before.parent != after.parent).then(|| {
-                    let parent = after.parent.unwrap_or(ALL_SPACES);
-                    format!("moved into {}", tree.path(parent))
-                }),
-                (before.default_mode != after.default_mode).then(|| "mode changed".to_owned()),
-                (before.limits != after.limits).then(|| "limits changed".to_owned()),
-                (before.paused != after.paused).then(|| {
-                    let now = if after.paused { "paused" } else { "resumed" };
-                    now.to_owned()
-                }),
-            ];
-            let changes: Vec<String> = changes.into_iter().flatten().collect();
-            format!("{} {}", before.name, changes.join(", "))
-        }
-        Change::Space {
-            before: Some(before),
-            after: None,
-            ..
-        } => format!("{} deleted", before.name),
-        Change::Space { after, .. } => {
-            let name = after.as_ref().map_or("", |space| space.name.as_str());
-            format!("{name} created")
-        }
-        Change::Item {
-            kind, item, after, ..
-        } => {
-            let (home, shares): (Vec<&SpaceItem>, Vec<&SpaceItem>) =
-                after.iter().partition(|held| held.access == Access::Home);
-            let home = home.first().map_or(GENERAL, |held| held.space);
-            let mut described = format!("{kind} {item} belongs to {}", tree.path(home));
-            for share in shares {
-                let with = tree.path(share.space);
-                described.push_str(&format!(", shared with {with} ({})", share.access));
-            }
-            described
-        }
-        Change::Sessions { sessions, after } => {
-            format!("{} sessions moved to {}", sessions.len(), tree.path(*after))
-        }
-        Change::Hub { hub, managing } => {
-            let manages = if *managing { "now" } else { "no longer" };
-            format!("the hub {hub} {manages} manages this machine")
-        }
-    }
 }
 
 #[expect(
@@ -492,7 +382,7 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
     entries.sort_by_key(|entry| entry.path.matches(PATH_SEPARATOR).count());
     spaces.atomically(|spaces| {
         for SpaceEntry { path, mode, limits } in entries {
-            check(&limits).with_context(|| path.clone())?;
+            limits::check(&limits).with_context(|| path.clone())?;
             let tree = spaces.tree()?;
             if let Some(id) = tree.at(&path) {
                 spaces.update(id, None, ACTOR, |space| {
@@ -519,9 +409,12 @@ fn import(spaces: &Spaces<'_>, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_storage::computers::ComputerRecord;
     use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
+    use caudra_storage::spaces::GENERAL;
     use clap::Parser;
     use color_eyre::eyre::bail;
     use tempfile::{TempDir, tempdir};
@@ -637,6 +530,22 @@ mod tests {
         let cleared = ran(&state, &cleared).unwrap();
         assert!(cleared.ends_with("tools: all except shell\neffort: at most high\n"));
         assert!(!cleared.contains("mode"));
+    }
+
+    #[test]
+    fn a_space_loses_its_limits_to_none_but_not_to_an_empty_file() {
+        let (directory, state) = nested();
+        let empty = directory.path().join("empty.toml");
+        fs::write(&empty, "").unwrap();
+        let before = ran(&state, &["show", OUTER]).unwrap();
+
+        let refused = ran(&state, &["set", OUTER, "--limits", empty.to_str().unwrap()]);
+        let kept = ran(&state, &["show", OUTER]).unwrap();
+        let cleared = ran(&state, &["set", OUTER, "--limits", "none"]).unwrap();
+
+        assert_eq!(refused.unwrap_err().to_string(), limits::NO_LIMITS);
+        assert_eq!(kept, before);
+        assert!(cleared.ends_with(")\nmode: yolo\n"), "{cleared}");
     }
 
     #[test_case(&["pause", INNER], "paused\n" ; "pause")]

@@ -192,8 +192,8 @@ macro_rules! hooks_downgrade {
 #[cfg(test)]
 macro_rules! spaces_downgrade {
     () => {
-        "ALTER TABLE messages DROP COLUMN space_id; \
-         DROP INDEX sessions_by_space; ALTER TABLE sessions DROP COLUMN space_id; \
+        "ALTER TABLE agent_revisions DROP COLUMN limits; ALTER TABLE deliveries DROP COLUMN space_id; \
+         ALTER TABLE messages DROP COLUMN space_id; DROP INDEX sessions_by_space; ALTER TABLE sessions DROP COLUMN space_id; \
          DROP TABLE session_uses; DROP TABLE space_spend; DROP TABLE space_revisions; \
          DROP TABLE space_items; DROP TABLE spaces;\n"
     };
@@ -893,7 +893,7 @@ use super::{
     SESSION_VERSION, Session, SessionArrangement, SessionError, SessionListing, SessionLocation,
     SessionMeta, SessionRelocation, SessionRelocationResult, SessionRows, SessionSummary,
     StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
-    StoredToolUsage, next_epoch,
+    StoredToolUsage, UsedBySession, next_epoch,
 };
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
@@ -995,6 +995,7 @@ const BOOT_PURPOSE_VERSION: i64 = 95;
 const COMPUTER_NODES_VERSION: i64 = 96;
 const NODE_RESTART_VERSION: i64 = 97;
 const COMPUTER_HISTORY_VERSION: i64 = 98;
+const SPACES_VERSION: i64 = 99;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -3522,6 +3523,15 @@ impl SessionDatabase {
         }))
     }
 
+    /// [`Self::open_existing_state`], and `None` while a Caudra that knows no
+    /// spaces still uses the database.
+    pub fn open_with_spaces(state_dir: &StateDir) -> Result<Option<Self>, SessionError> {
+        match Self::open_existing_state(state_dir) {
+            Err(SessionError::MigrationBlocked { found, .. }) if found < SPACES_VERSION => Ok(None),
+            opened => opened,
+        }
+    }
+
     pub fn open_runtime(
         state_dir: &StateDir,
         retry: &RuntimeRetry<'_>,
@@ -5687,8 +5697,9 @@ impl SessionDatabase {
         ])?;
         let mut listings = Vec::new();
         while let Some(row) = rows.next()? {
+            let id = id_from_row(row, 0)?;
             listings.push(SessionListing {
-                id: id_from_row(row, 0)?,
+                id,
                 title: row.get(1)?,
                 cwd: row.get(2)?,
                 model: row.get(3)?,
@@ -5700,6 +5711,7 @@ impl SessionDatabase {
                         .map(|at| from_i64(at, "sessions.archived_at"))
                         .transpose()?,
                 },
+                space: session_space(&self.connection, id)?,
             });
         }
         Ok(listings)
@@ -5976,6 +5988,36 @@ impl SessionDatabase {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// The `provider/model` that session `id` sends its requests to. `None`
+    /// for no session.
+    pub fn session_model(&self, id: SessionId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT model FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// What session `id` used, as its usage files it.
+    pub fn used_by_session(&self, id: SessionId) -> Result<UsedBySession, SessionError> {
+        let mut tools = self.connection.prepare_cached(
+            "SELECT tool, source FROM session_tool_usage WHERE session_id = ?1 AND outcome = ?2",
+        )?;
+        let answered = params![id.as_bytes().as_slice(), ToolOutcome::Ok.storage_name()];
+        let tools = tools.query_map(answered, |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut models = self
+            .connection
+            .prepare_cached("SELECT model FROM model_usage WHERE session_id = ?1")?;
+        let models = models.query_map([id.as_bytes().as_slice()], |row| row.get(0))?;
+        Ok(UsedBySession {
+            tools: tools.collect::<Result<_, _>>()?,
+            models: models.collect::<Result<_, _>>()?,
+        })
     }
 
     /// The messaging name a session saved: the one its user chose, else the one its title gave
@@ -22332,6 +22374,23 @@ CREATE TABLE subagents (
 
     const BLOCKED_NAMES_SESSIONS: &str =
         "a blocked migration must name the open sessions holding it up";
+
+    #[test]
+    fn a_database_an_older_caudra_still_uses_has_no_spaces() {
+        let (_temp, state) = state_dir();
+        let older = SessionDatabase::open_state(&state).unwrap().connection;
+        older.execute_batch(spaces_downgrade!()).unwrap();
+        older
+            .pragma_update(None, "user_version", COMPUTER_HISTORY_VERSION)
+            .unwrap();
+        drop(older);
+        let lease = SessionLease::acquire(&state, SessionId::generate()).unwrap();
+
+        assert!(SessionDatabase::open_with_spaces(&state).unwrap().is_none());
+
+        drop(lease);
+        assert!(SessionDatabase::open_with_spaces(&state).unwrap().is_some());
+    }
 
     #[test]
     fn a_blocked_migration_names_the_open_sessions_by_id_and_title() {

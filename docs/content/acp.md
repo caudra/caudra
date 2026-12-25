@@ -272,6 +272,28 @@ When a provider rejects a sign-in mid-turn and Caudra knows the account, `data` 
 | `hubProviderAccount` | The hub's own name for an account it lends. Absent for any other account. |
 | `renewable` | `true` for a subscription. Sign in to it again on this machine, or on the hub that lends it. `false` for a key. |
 
+When the [limits of a space](/docs/spaces/limits/) stop a turn, `data` of the `-32603` error adds these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `"limitRefused"` |
+| `refusal` | What was refused and by whom, such as `{"refusal": "blocked", "part": {"model": "chat"}, "item": "openai/gpt-5.6-sol", "by": {"space": {"id": "spc_...", "name": "Release"}}}` |
+
+`refusal.refusal` names the cause and decides which other fields there are:
+
+| `refusal.refusal` | Cause | Other fields |
+| --- | --- | --- |
+| `blocked` | The limits do not allow `item`. | `part`, `item`, `by` |
+| `blocked_call` | The call matches an entry of `blocked`. | `call` with `tool` and `scope`, `by` |
+| `unnamed` | The limits name some items of `part`, and the call does not say which one it uses. | `part`, `by` |
+| `paused` | The space is paused. | `by` |
+| `spent` | The budget is spent. | `budget`, `next` with the UTC date on which it starts over, `by` |
+| `unpriced` | The budget is in dollars, and Caudra knows no price for the model. | `model`, `by` |
+| `gone` | The space no longer exists. | None |
+| `unreadable` | Caudra could not read the spaces. | `error` |
+
+`by` is `{"space": {id, name}}`, `{"task": name}` for the limits of one subagent, or `{"agent": name}` for those of a persistent agent.
+
 Caudra skips non-JSON stdin lines and lines over 64 MiB. Oversized requests get `invalid_request` if `id` appears within the first 64 KiB.
 
 ## Embedding Caudra in a desktop client

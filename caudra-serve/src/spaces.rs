@@ -1,0 +1,1223 @@
+//! The spaces of this machine and their limits, for the signed-in browsers and
+//! phones of its owner. The secret of the command line opens none of this, the
+//! reads included, because an agent's shell may hold it.
+//!
+//! - `GET /api/spaces` lists the spaces, `GET /api/spaces/items` everything a
+//!   space can hold, `GET /api/spaces/choices` what limits can name, and `GET
+//!   /api/spaces/history?space=&before=` a page of what changed.
+//! - `POST /api/spaces`, `PATCH` and `DELETE /api/spaces/{id}`, `PUT
+//!   /api/spaces/{id}/items`, `POST /api/spaces/{id}/allow` and `POST
+//!   /api/spaces/history/{change}/undo` make one [`Edit`] each. They name the
+//!   revision they were made from in `If-Match`, and with `?preview=true` they
+//!   only say what they would do.
+//!
+//! A refusal is `{"error", "kind", "field"}`, the field only where a control
+//! holds the refused value.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{FromRequestParts, Path as RoutePath, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post, put};
+use axum::{Extension, Json, Router};
+use caudra_agent::mcp::config::{McpConfigSource, RawTransport, read_config};
+use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange, Written, sentence};
+use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
+use caudra_agent::tools::SHELL_TOOL_NAME;
+use caudra_config::limits::{Allowance, LimitPart};
+use caudra_config::mcp::MCP_FILE;
+use caudra_config::spaces::SpaceView;
+use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
+use caudra_storage::project_identity::ProjectId;
+use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::limits::{BlockedCall, BudgetPeriod, ItemSet, Limits};
+use caudra_storage::spaces::{Access, ItemKind, SpaceError};
+use caudra_storage::thinking::EFFORT_LEVELS;
+use http::StatusCode;
+use http::request::Parts;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::task;
+
+use crate::auth::Principal;
+use crate::devices::{DeviceId, off_workers};
+use crate::lifetime::Lifetime;
+#[cfg(caudra_computers)]
+use crate::link::Selection;
+use crate::manage::settings::NO_CONFIG_DIRECTORY;
+use crate::memory_admin::{INVALID_BODY_KIND, INVALID_KIND};
+#[cfg(caudra_computers)]
+use crate::node::{NodeLookup, SELF_NODE};
+use crate::precondition::{STALE_KIND, if_match_counter, with_etag};
+use crate::routes::AppState;
+
+pub(crate) const SPACES_PATH: &str = "/api/spaces";
+pub(crate) const ITEMS_PATH: &str = "/api/spaces/items";
+pub(crate) const HISTORY_PATH: &str = "/api/spaces/history";
+pub(crate) const CHOICES_PATH: &str = "/api/spaces/choices";
+pub(crate) const UNDO_PATH: &str = "/api/spaces/history/{change}/undo";
+pub(crate) const SPACE_PATH: &str = "/api/spaces/{id}";
+pub(crate) const SPACE_ITEMS_PATH: &str = "/api/spaces/{id}/items";
+pub(crate) const ALLOW_PATH: &str = "/api/spaces/{id}/allow";
+
+const DEVICES_ONLY: &str = "Only you can change spaces, from a signed-in browser or phone, or with `caudra space` in your own terminal.";
+const REVISION_REQUIRED: &str = "Send the revision you read the spaces at in If-Match.";
+const DEVICES_ONLY_KIND: &str = "devices_only";
+const UNKNOWN_SPACE_KIND: &str = "unknown_space";
+const FIXED_KIND: &str = "fixed";
+const NAME_CLASH_KIND: &str = "name_clash";
+const UNDO_REFUSED_KIND: &str = "undo_refused";
+const MANAGED_KIND: &str = "managed";
+const UNREADABLE_KIND: &str = "unreadable";
+
+const NAME_FIELD: &str = "name";
+const PARENT_FIELD: &str = "parent";
+const PROJECTS_FIELD: &str = "projects";
+const INTO_FIELD: &str = "into";
+const ITEMS_FIELD: &str = "items";
+
+/// Starts the name of a device in the history.
+const DEVICE_ACTOR: &str = "web:";
+/// Stands between a module and its call in the name of a tool.
+const CALL_SEPARATOR: char = ':';
+
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(SPACES_PATH, get(spaces).post(create))
+        .route(ITEMS_PATH, get(items))
+        .route(HISTORY_PATH, get(history))
+        .route(CHOICES_PATH, get(choices))
+        .route(UNDO_PATH, post(undo))
+        .route(SPACE_PATH, patch(change).delete(remove))
+        .route(SPACE_ITEMS_PATH, put(hold))
+        .route(ALLOW_PATH, post(allow))
+}
+
+type Answer = Result<Response, Refusal>;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Refusal {
+    #[serde(skip)]
+    status: StatusCode,
+    error: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, kind: &'static str, error: &impl Display) -> Self {
+        Self {
+            status,
+            error: sentence(error),
+            kind,
+            field: None,
+        }
+    }
+
+    fn unreadable(error: impl Display) -> Self {
+        tracing::error!(%error, "could not read or change the spaces");
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, UNREADABLE_KIND, &error)
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.status, Json(self)).into_response()
+    }
+}
+
+impl From<QueryRejection> for Refusal {
+    fn from(rejection: QueryRejection) -> Self {
+        let error = rejection.body_text();
+        Self::new(StatusCode::BAD_REQUEST, INVALID_BODY_KIND, &error)
+    }
+}
+
+impl From<serde_json::Error> for Refusal {
+    fn from(error: serde_json::Error) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, INVALID_BODY_KIND, &error)
+    }
+}
+
+/// The signed-in device that sent a request.
+pub(crate) struct Owner(pub(crate) DeviceId);
+
+impl<S: Sync> FromRequestParts<S> for Owner {
+    type Rejection = Refusal;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refusal> {
+        match parts.extensions.get::<Principal>() {
+            Some(Principal::Device(device)) => Ok(Self(device.clone())),
+            _ => Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                DEVICES_ONLY_KIND,
+                &DEVICES_ONLY,
+            )),
+        }
+    }
+}
+
+/// A change that its owner sends from the tree at the revision `expected`.
+struct Write {
+    state: Arc<AppState>,
+    device: DeviceId,
+    lifetime: Lifetime,
+    expected: u64,
+}
+
+impl FromRequestParts<Arc<AppState>> for Write {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Response> {
+        let Owner(device) = Owner::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let expected = if_match_counter(&parts.headers)
+            .map_err(|unmet| unmet.refusal(REVISION_REQUIRED, &sentence(&OwnerError::Stale)))?;
+        let Extension(lifetime) = Extension::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self {
+            state: Arc::clone(state),
+            device,
+            lifetime,
+            expected,
+        })
+    }
+}
+
+/// What a write did, or would do.
+#[derive(Serialize)]
+struct Changed {
+    #[serde(flatten)]
+    written: Written,
+    /// The linked machines that open no more sessions once spaces are in use,
+    /// each as `{"node", "blocked"}`, in a preview while they are not. Empty as
+    /// long as the server keeps no record of what a machine makes of the tree.
+    machines: Vec<Value>,
+}
+
+impl Write {
+    /// Makes `edit`, or answers what it would do. A client that leaves
+    /// meanwhile keeps no saved change from waking the work that waits for it.
+    async fn make(self, edit: Edit, preview: bool) -> Answer {
+        let Self {
+            state,
+            device,
+            lifetime,
+            expected,
+        } = self;
+        let fields = Fields::of(&edit);
+        let creates = matches!(edit, Edit::Create { .. });
+        let made = off_workers(&lifetime, move || {
+            let Some(config) = &state.config_path else {
+                return Err(Refusal::unreadable(NO_CONFIG_DIRECTORY));
+            };
+            let device = state.auth.attribution(&Principal::Device(device));
+            let actor = format!("{DEVICE_ACTOR}{device}");
+            let written = owner::edit(&state.state_dir, config, expected, edit, &actor, !preview)
+                .map_err(|error| fields.refusal(&error))?;
+            if written.change.is_some() {
+                state.triggers.wake();
+            }
+            Ok(written)
+        });
+        let written = made.await.map_err(Refusal::unreadable)??;
+        let status = if creates && !preview {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        let revision = written.revision.to_string();
+        let changed = Changed {
+            written,
+            machines: Vec::new(),
+        };
+        Ok(with_etag(&revision, (status, Json(changed))))
+    }
+}
+
+/// What the request of an edit calls the values that can be refused.
+struct Fields {
+    /// The space in its path.
+    space: Option<SpaceId>,
+    name: &'static str,
+    /// The other space it names.
+    other: &'static str,
+    items: &'static str,
+}
+
+impl Fields {
+    fn of(edit: &Edit) -> Self {
+        let (space, name, other, items) = match edit {
+            Edit::Create { .. } => (None, NAME_FIELD, PARENT_FIELD, PROJECTS_FIELD),
+            Edit::Undo { .. } => (None, NAME_FIELD, PARENT_FIELD, ITEMS_FIELD),
+            Edit::Change { space, .. } | Edit::Allow { space, .. } => {
+                (Some(space), NAME_FIELD, PARENT_FIELD, ITEMS_FIELD)
+            }
+            // The spaces inside a deleted one move to its heir, where their
+            // names may be taken.
+            Edit::Delete { space, .. } => (Some(space), INTO_FIELD, INTO_FIELD, INTO_FIELD),
+            Edit::Hold { space, .. } => (Some(space), ITEMS_FIELD, ITEMS_FIELD, ITEMS_FIELD),
+        };
+        Self {
+            space: space.copied(),
+            name,
+            other,
+            items,
+        }
+    }
+
+    fn refusal(&self, error: &OwnerError) -> Refusal {
+        let invalid = |field: &str| Refusal {
+            field: Some(field.to_owned()),
+            ..Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND, error)
+        };
+        let conflict = |kind| Refusal::new(StatusCode::CONFLICT, kind, error);
+        let space_error = match error {
+            OwnerError::Stale => {
+                return Refusal::new(StatusCode::PRECONDITION_FAILED, STALE_KIND, error);
+            }
+            OwnerError::Limits(refused) => return invalid(&refused.field()),
+            OwnerError::Unknown { .. } => return invalid(self.items),
+            OwnerError::Unreadable(_) => return Refusal::unreadable(error),
+            OwnerError::Space(refused) => refused,
+        };
+        match space_error {
+            SpaceError::NotFound(space) if self.space == Some(*space) => {
+                Refusal::new(StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND, error)
+            }
+            SpaceError::NotFound(_)
+            | SpaceError::Cycle
+            | SpaceError::TooDeep
+            | SpaceError::Baseline => invalid(self.other),
+            SpaceError::Name | SpaceError::NameTaken(_) => invalid(self.name),
+            SpaceError::Named(_) | SpaceError::Bound | SpaceError::NoAgent | SpaceError::Topic => {
+                invalid(self.items)
+            }
+            SpaceError::Fixed(_) => conflict(FIXED_KIND),
+            SpaceError::AliasConflict { .. } | SpaceError::Taken(_) => conflict(NAME_CLASH_KIND),
+            SpaceError::Changed | SpaceError::NoUndo | SpaceError::Limits(_) => {
+                conflict(UNDO_REFUSED_KIND)
+            }
+            SpaceError::Managed => conflict(MANAGED_KIND),
+            _ => Refusal::unreadable(error),
+        }
+    }
+}
+
+/// Runs `read` off the runtime's workers.
+async fn blocking<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, OwnerError> + Send + 'static,
+) -> Result<T, Refusal> {
+    let read = task::spawn_blocking(read).await;
+    read.map_err(Refusal::unreadable)?
+        .map_err(Refusal::unreadable)
+}
+
+#[derive(Serialize)]
+struct SpacesView {
+    revision: u64,
+    used: bool,
+    managed_by: Option<String>,
+    spaces: Vec<SpaceRow>,
+}
+
+#[derive(Serialize)]
+struct SpaceRow {
+    id: SpaceId,
+    parent: Option<SpaceId>,
+    name: String,
+    path: String,
+    depth: usize,
+    limits: Limits,
+    default_mode: Option<PermissionMode>,
+    paused: bool,
+    /// Whether its limits and those of the spaces around it allow commands on
+    /// this machine.
+    shell: bool,
+    spent: SpentView,
+}
+
+#[derive(Serialize)]
+struct SpentView {
+    usd: f64,
+    tokens: u64,
+    per: BudgetPeriod,
+}
+
+async fn spaces(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
+    let view = blocking(move || view(&state.state_dir)).await?;
+    Ok(with_etag(&view.revision.to_string(), Json(view)))
+}
+
+fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
+    let database = open(state)?;
+    let spaces = database.spaces();
+    let tree = Arc::new(spaces.tree()?);
+    let mut rows = Vec::new();
+    for (depth, space) in tree.outline() {
+        let view = SpaceView::of(space.id, Arc::clone(&tree));
+        let spent = owner::spent(&spaces, &tree, space.id)?;
+        rows.push(SpaceRow {
+            id: space.id,
+            parent: space.parent,
+            name: space.name.clone(),
+            path: tree.path(space.id),
+            depth,
+            limits: space.limits.clone(),
+            default_mode: space.default_mode.clone(),
+            paused: space.paused,
+            shell: view.is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
+            spent: SpentView {
+                usd: spent.amount.usd(),
+                tokens: spent.amount.tokens,
+                per: spent.per,
+            },
+        });
+    }
+    Ok(SpacesView {
+        revision: tree.revision(),
+        used: tree.is_used(),
+        managed_by: spaces.managed_by()?,
+        spaces: rows,
+    })
+}
+
+#[derive(Serialize)]
+struct ItemsView {
+    revision: u64,
+    items: Vec<owner::Item>,
+}
+
+async fn items(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
+    let view = blocking(move || {
+        Ok(ItemsView {
+            // Read first, so that an item that moves meanwhile makes the next
+            // write from here stale.
+            revision: open(&state.state_dir)?.spaces().revision()?,
+            items: owner::items(&state.state_dir)?,
+        })
+    });
+    let view = view.await?;
+    Ok(with_etag(&view.revision.to_string(), Json(view)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    space: Option<SpaceId>,
+    before: Option<u64>,
+}
+
+async fn history(
+    State(state): State<Arc<AppState>>,
+    _: Owner,
+    asked: Result<Query<Page>, QueryRejection>,
+) -> Answer {
+    let Query(Page { space, before }) = asked?;
+    let history = blocking(move || owner::history(&state.state_dir, space, before)).await?;
+    Ok(Json(history).into_response())
+}
+
+#[derive(Serialize)]
+struct Choices {
+    tools: Vec<ToolGroup>,
+    efforts: [&'static str; EFFORT_LEVELS.len()],
+    /// The limits that leave commands to computers, `None` where this machine
+    /// runs none.
+    computers_only: Option<Limits>,
+}
+
+#[derive(Serialize)]
+struct ToolGroup {
+    group: String,
+    names: BTreeSet<String>,
+}
+
+async fn choices(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
+    let computers = runs_computers(&state).await;
+    let choices = blocking(move || {
+        Ok(Choices {
+            tools: tool_groups(),
+            efforts: EFFORT_LEVELS,
+            computers_only: computers.then(|| computers_only(state.config_path.as_deref())),
+        })
+    });
+    Ok(Json(choices.await?).into_response())
+}
+
+/// The tools that limits can name. The calls of a module follow its own name,
+/// which stands for all of them, and the other tools are the group without a
+/// name.
+fn tool_groups() -> Vec<ToolGroup> {
+    let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for tool in tool_names() {
+        let module = tool.split_once(CALL_SEPARATOR);
+        let module = module.map(|(module, _)| module.to_owned());
+        let names = groups
+            .entry(module.clone().unwrap_or_default())
+            .or_default();
+        names.extend(module);
+        names.insert(tool);
+    }
+    groups
+        .into_iter()
+        .map(|(group, names)| ToolGroup { group, names })
+        .collect()
+}
+
+/// Limits under which commands run only in computers. They allow the MCP
+/// servers of the machine by name, so that one which is added later and starts
+/// a process here stays blocked.
+fn computers_only(config: Option<&Path>) -> Limits {
+    let servers = config.and_then(|config| {
+        let file = config.with_file_name(MCP_FILE);
+        read_config(&file, McpConfigSource::Global).ok().flatten()
+    });
+    let remote = servers
+        .into_iter()
+        .flat_map(|servers| servers.mcp)
+        .filter(|(_, server)| server.enabled && matches!(server.transport, RawTransport::Http(_)))
+        .map(|(name, _)| name);
+    Limits {
+        tools: Some(ItemSet::Except(
+            COMPUTERS_ONLY_BLOCKS.map(str::to_owned).into(),
+        )),
+        mcp_servers: Some(ItemSet::Only(remote.collect())),
+        ..Limits::default()
+    }
+}
+
+#[cfg(caudra_computers)]
+async fn runs_computers(state: &AppState) -> bool {
+    let own = state.nodes.lookup(SELF_NODE, &Selection::default()).await;
+    let NodeLookup::Found(node, _) = own else {
+        return false;
+    };
+    match node.computers() {
+        Some(computers) => matches!(computers.with_templates().await, Ok(Some(_))),
+        None => false,
+    }
+}
+
+#[cfg(not(caudra_computers))]
+async fn runs_computers(_: &AppState) -> bool {
+    false
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asked {
+    #[serde(default)]
+    preview: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSpace {
+    name: String,
+    parent: SpaceId,
+    #[serde(default)]
+    projects: Vec<ProjectId>,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default = "without_asking")]
+    default_mode: Option<PermissionMode>,
+    #[serde(default)]
+    preferences: bool,
+}
+
+/// The mode of a new space, whose limits already say what its agents may do.
+const fn without_asking() -> Option<PermissionMode> {
+    Some(PermissionMode::Yolo)
+}
+
+async fn create(write: Write, asked: Result<Query<Asked>, QueryRejection>, body: Bytes) -> Answer {
+    let Query(Asked { preview }) = asked?;
+    let new: NewSpace = serde_json::from_slice(&body)?;
+    let edit = Edit::Create {
+        name: new.name,
+        parent: new.parent,
+        limits: new.limits,
+        default_mode: new.default_mode,
+        projects: new.projects,
+        preferences: new.preferences,
+    };
+    write.make(edit, preview).await
+}
+
+/// The space that a path names.
+fn named(id: String) -> Result<SpaceId, Refusal> {
+    id.parse().map_err(|_| {
+        let unknown = SpaceError::Unknown(id);
+        Refusal::new(StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND, &unknown)
+    })
+}
+
+async fn change(
+    write: Write,
+    asked: Result<Query<Asked>, QueryRejection>,
+    RoutePath(id): RoutePath<String>,
+    body: Bytes,
+) -> Answer {
+    let Query(Asked { preview }) = asked?;
+    let space = named(id)?;
+    let change: SpaceChange = serde_json::from_slice(&body)?;
+    write.make(Edit::Change { space, change }, preview).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Removal {
+    into: SpaceId,
+    #[serde(default)]
+    preview: bool,
+}
+
+async fn remove(
+    write: Write,
+    asked: Result<Query<Removal>, QueryRejection>,
+    RoutePath(id): RoutePath<String>,
+) -> Answer {
+    let Query(Removal { into, preview }) = asked?;
+    let space = named(id)?;
+    write.make(Edit::Delete { space, into }, preview).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Holding {
+    items: Vec<HeldItem>,
+    /// `null` takes the items away from the space, so leaving it out is an
+    /// error.
+    #[serde(deserialize_with = "Option::deserialize")]
+    access: Option<Access>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeldItem {
+    kind: ItemKind,
+    item: String,
+}
+
+async fn hold(
+    write: Write,
+    asked: Result<Query<Asked>, QueryRejection>,
+    RoutePath(id): RoutePath<String>,
+    body: Bytes,
+) -> Answer {
+    let Query(Asked { preview }) = asked?;
+    let space = named(id)?;
+    let Holding { items, access } = serde_json::from_slice(&body)?;
+    let edit = Edit::Hold {
+        space,
+        items: items
+            .into_iter()
+            .map(|held| (held.kind, held.item))
+            .collect(),
+        access,
+    };
+    write.make(edit, preview).await
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Allowed {
+    Item { part: LimitPart, item: String },
+    Call { call: BlockedCall },
+}
+
+async fn allow(
+    write: Write,
+    asked: Result<Query<Asked>, QueryRejection>,
+    RoutePath(id): RoutePath<String>,
+    body: Bytes,
+) -> Answer {
+    let Query(Asked { preview }) = asked?;
+    let space = named(id)?;
+    let what = match serde_json::from_slice::<Allowed>(&body)? {
+        Allowed::Item { part, item } => Allowance::Item { part, item },
+        Allowed::Call { call } => Allowance::Call(call),
+    };
+    write.make(Edit::Allow { space, what }, preview).await
+}
+
+async fn undo(
+    write: Write,
+    asked: Result<Query<Asked>, QueryRejection>,
+    RoutePath(change): RoutePath<String>,
+) -> Answer {
+    let Query(Asked { preview }) = asked?;
+    let change = change.parse().map_err(|_| {
+        let error = SpaceError::NoUndo;
+        Refusal::new(StatusCode::CONFLICT, UNDO_REFUSED_KIND, &error)
+    })?;
+    write.make(Edit::Undo { change }, preview).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use caudra_config::config_file::CONFIG_FILE;
+    use caudra_storage::project_registry::{
+        Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
+    };
+    use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, SpaceSpend};
+    use caudra_storage::tool_ledger::ToolOutcome;
+    use http::Method;
+    use http::header::{ETAG, IF_MATCH};
+    use serde_json::json;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::Access as ServerAccess;
+    use crate::precondition::REVISION_REQUIRED_KIND;
+    use crate::sessions::tests::Message;
+    use crate::test_server::{Reply, TestServer, web_fixture};
+
+    const OUTER: &str = "Caudra";
+    const INNER: &str = "Release";
+    const OTHER: &str = "Client";
+    const APP: &str = "builds";
+    const OTHER_APP: &str = "beacons";
+    const GONE: &str = "spc_01k8zpx2scfn79y451pb1x9sfp";
+    const STALE: &str = "This space changed. Review it again before saving.";
+    const OLD_TAG: &str = "\"1\"";
+    const REMOTE_SERVER: &str = "docs";
+    /// One server that starts here, and two that are reached over HTTP, of
+    /// which one is off.
+    const MCP_SERVERS: &str = r#"
+        [mcp.files]
+        command = ["files-server"]
+        [mcp.docs]
+        url = "https://docs.example.com/mcp"
+        [mcp.old]
+        enabled = false
+        url = "https://old.example.com/mcp"
+    "#;
+
+    /// Where the web client's tests read these answers.
+    const WEB_FIXTURES: &str = "web/client/src/spaces/fixtures";
+    const PROJECT: &str = "caudra";
+    const FOLDER: &str = "/work/caudra";
+    const TITLE: &str = "Fix the build";
+    const MODEL: &str = "openai/gpt-5";
+    const NATIVE: &str = "native:workcell";
+    const FIXTURE_TIME: u64 = 1_793_000_000_000;
+    /// The tools of the fixture, which stays the same when another one comes.
+    const FIXTURE_TOOLS: [&str; 3] = ["shell", "browser", "browser:open"];
+
+    /// A change to send: its method, its path and its body, `null` for none.
+    type Sent = (Method, String, Value);
+
+    fn create(space: Value) -> Sent {
+        (Method::POST, SPACES_PATH.to_owned(), space)
+    }
+
+    fn at(path: &str, space: impl Display) -> String {
+        path.replace("{id}", &space.to_string())
+    }
+
+    fn change(space: impl Display, change: Value) -> Sent {
+        (Method::PATCH, at(SPACE_PATH, space), change)
+    }
+
+    fn remove(space: SpaceId, into: SpaceId) -> Sent {
+        let path = format!("{}?into={into}", at(SPACE_PATH, space));
+        (Method::DELETE, path, Value::Null)
+    }
+
+    fn hold(space: SpaceId, apps: &[&str], access: &str) -> Sent {
+        let held = |app| json!({"kind": ItemKind::App, "item": app});
+        let items: Vec<Value> = apps.iter().map(held).collect();
+        let body = json!({"items": items, "access": access});
+        (Method::PUT, at(SPACE_ITEMS_PATH, space), body)
+    }
+
+    fn allow(space: SpaceId, what: Value) -> Sent {
+        (Method::POST, at(ALLOW_PATH, space), what)
+    }
+
+    fn undo(change: &str) -> Sent {
+        let path = UNDO_PATH.replace("{change}", change);
+        (Method::POST, path, Value::Null)
+    }
+
+    fn preview((method, path, body): &Sent) -> Sent {
+        let joined = if path.contains('?') { '&' } else { '?' };
+        let path = format!("{path}{joined}preview=true");
+        (method.clone(), path, body.clone())
+    }
+
+    fn body(reply: &Reply) -> Value {
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    /// A signed-in browser of the owner, on a server that has a configuration
+    /// of its own and runs no scheduler, so that what woke it stays to be seen.
+    struct Browser {
+        server: TestServer,
+        token: String,
+        config: TempDir,
+    }
+
+    impl Browser {
+        fn open() -> Self {
+            let config = TempDir::new().unwrap();
+            let server = TestServer::start_with_access(ServerAccess {
+                idle: true,
+                config_path: Some(config.path().join(CONFIG_FILE)),
+                ..ServerAccess::default()
+            });
+            let token = server.device_token();
+            Self {
+                server,
+                token,
+                config,
+            }
+        }
+
+        fn database(&self) -> SessionDatabase {
+            open(&self.server.state_dir).unwrap()
+        }
+
+        fn read(&self, path: &str) -> Value {
+            let reply = self.send(&(Method::GET, path.to_owned(), Value::Null), None);
+            assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+            body(&reply)
+        }
+
+        /// The spaces, what they hold and what changed about them.
+        fn everything(&self) -> [Value; 3] {
+            [SPACES_PATH, ITEMS_PATH, HISTORY_PATH].map(|path| self.read(path))
+        }
+
+        fn row(&self, space: SpaceId) -> Value {
+            let view = self.read(SPACES_PATH);
+            let mut rows = view["spaces"].as_array().unwrap().iter();
+            rows.find(|row| row["id"] == json!(space)).unwrap().clone()
+        }
+
+        fn send(&self, (method, path, body): &Sent, tag: Option<&str>) -> Reply {
+            self.server.send(method.clone(), path, |mut request| {
+                request = request.bearer_auth(&self.token);
+                if let Some(tag) = tag {
+                    request = request.header(IF_MATCH, tag);
+                }
+                match body {
+                    Value::Null => request,
+                    body => request.json(body),
+                }
+            })
+        }
+
+        /// Sends `sent` as made from the tree as it is now.
+        fn send_now(&self, sent: &Sent) -> Reply {
+            let revision = &self.read(SPACES_PATH)["revision"];
+            self.send(sent, Some(&format!("\"{revision}\"")))
+        }
+
+        /// What `sent` did, which carries the tag for the next change.
+        fn done(&self, sent: &Sent) -> Value {
+            let reply = self.send_now(sent);
+            assert!(reply.status.is_success(), "{sent:?}: {}", reply.body);
+            let done = body(&reply);
+            let tag = format!("\"{}\"", done["revision"]);
+            assert_eq!(reply.headers[ETAG], tag, "{sent:?}");
+            done
+        }
+
+        /// Creates `space` and answers its id.
+        fn created(&self, space: Value) -> SpaceId {
+            let created = self.done(&create(space));
+            SpaceId::deserialize(&created["space"]).unwrap()
+        }
+
+        fn space(&self, name: &str, parent: SpaceId) -> SpaceId {
+            self.created(json!({"name": name, "parent": parent}))
+        }
+
+        /// One write for every route that takes one, each of which would change
+        /// something.
+        fn every_write(&self) -> [Sent; 6] {
+            let space = self.space(OUTER, ALL_SPACES);
+            self.database().install_app(APP).unwrap();
+            let limits = json!({"limits": {"tools": {"except": [SHELL_TOOL_NAME]}}});
+            let limited = self.done(&change(space, limits));
+            [
+                create(json!({"name": INNER, "parent": space})),
+                change(space, json!({"paused": true})),
+                remove(space, GENERAL),
+                hold(space, &[APP], "home"),
+                allow(space, json!({"part": "tool", "item": SHELL_TOOL_NAME})),
+                undo(&limited["change"].to_string()),
+            ]
+        }
+    }
+
+    #[test]
+    fn only_a_device_reaches_spaces() {
+        let mut browser = Browser::open();
+        let reads = [SPACES_PATH, ITEMS_PATH, HISTORY_PATH, CHOICES_PATH];
+        for path in reads {
+            browser.read(path);
+        }
+        let writes = browser.every_write();
+        let reads = reads.map(|path| (Method::GET, path.to_owned(), Value::Null));
+
+        browser.token = browser.server.server.secret().expose().to_owned();
+        for sent in reads.into_iter().chain(writes) {
+            let reply = browser.send(&sent, Some(OLD_TAG));
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{sent:?}");
+            let expected = json!({"error": DEVICES_ONLY, "kind": DEVICES_ONLY_KIND});
+            assert_eq!(body(&reply), expected, "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn every_write_needs_the_current_revision() {
+        let browser = Browser::open();
+        let writes = browser.every_write();
+        let before = browser.everything();
+        let missing = json!({"error": REVISION_REQUIRED, "kind": REVISION_REQUIRED_KIND});
+        let stale = json!({"error": STALE, "kind": STALE_KIND});
+        for sent in writes.iter().flat_map(|sent| [preview(sent), sent.clone()]) {
+            for (tag, status, expected) in [
+                (None, StatusCode::PRECONDITION_REQUIRED, &missing),
+                (Some(OLD_TAG), StatusCode::PRECONDITION_FAILED, &stale),
+                (Some("*"), StatusCode::PRECONDITION_FAILED, &stale),
+            ] {
+                let reply = browser.send(&sent, tag);
+                assert_eq!(reply.status, status, "{tag:?} {sent:?}");
+                assert_eq!(body(&reply), *expected, "{tag:?} {sent:?}");
+            }
+        }
+        assert_eq!(browser.everything(), before);
+    }
+
+    #[test]
+    fn a_preview_leaves_the_tree_alone() {
+        let browser = Browser::open();
+        let writes = browser.every_write();
+        let before = browser.everything();
+        for sent in &writes {
+            let previewed = browser.done(&preview(sent));
+            assert_eq!(previewed["revision"], before[0]["revision"], "{sent:?}");
+            assert_eq!(previewed["change"], Value::Null, "{sent:?}");
+            assert_eq!(browser.everything(), before, "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_change_wakes_waiting_work() {
+        let browser = Browser::open();
+        let sent = create(json!({"name": OUTER, "parent": ALL_SPACES}));
+        let triggers = browser.server.server.triggers();
+        assert_eq!(browser.send_now(&preview(&sent)).status, StatusCode::OK);
+        assert!(!triggers.was_woken());
+        assert_eq!(browser.send_now(&sent).status, StatusCode::CREATED);
+        assert!(triggers.was_woken());
+    }
+
+    #[test]
+    fn a_refused_value_names_its_field() {
+        let browser = Browser::open();
+        let space = browser.space(OUTER, ALL_SPACES);
+        let inner = browser.space(INNER, space);
+        let limited = |limits: Value| change(space, json!({ "limits": limits }));
+        let project =
+            json!({"name": OTHER, "parent": ALL_SPACES, "projects": [ProjectId::generate()]});
+        for (sent, field) in [
+            (create(json!({"name": "", "parent": ALL_SPACES})), "name"),
+            (create(json!({"name": OUTER, "parent": ALL_SPACES})), "name"),
+            (create(json!({"name": OTHER, "parent": GONE})), "parent"),
+            (create(project), "projects"),
+            (change(space, json!({"parent": inner})), "parent"),
+            (limited(json!({"effort": "loud"})), "limits.effort"),
+            (limited(json!({"budget": {"per": "day"}})), "limits.budget"),
+            (limited(json!({"skills": {"only": ["["]}})), "limits.skills"),
+            (
+                limited(json!({"models": {"chat": {"only": ["["]}}})),
+                "limits.models.chat",
+            ),
+            (
+                limited(json!({"blocked": [{"tool": "", "scope": "*"}]})),
+                "limits.blocked",
+            ),
+            (remove(space, inner), "into"),
+            (hold(space, &[APP], "home"), "items"),
+        ] {
+            let reply = browser.send_now(&sent);
+            assert_eq!(
+                reply.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{sent:?}: {}",
+                reply.body
+            );
+            let refused = body(&reply);
+            let named = (&refused["kind"], &refused["field"]);
+            assert_eq!(named, (&json!(INVALID_KIND), &json!(field)), "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_met_says_why() {
+        let browser = Browser::open();
+        let space = browser.space(OUTER, ALL_SPACES);
+        let pause = json!({"paused": true});
+        let without_heir = (Method::DELETE, at(SPACE_PATH, space), Value::Null);
+        for (sent, status, kind) in [
+            (
+                change(GONE, pause.clone()),
+                StatusCode::NOT_FOUND,
+                UNKNOWN_SPACE_KIND,
+            ),
+            (
+                change(OUTER, pause.clone()),
+                StatusCode::NOT_FOUND,
+                UNKNOWN_SPACE_KIND,
+            ),
+            (
+                change(space, json!({"pause": true})),
+                StatusCode::BAD_REQUEST,
+                INVALID_BODY_KIND,
+            ),
+            (without_heir, StatusCode::BAD_REQUEST, INVALID_BODY_KIND),
+            (
+                change(GENERAL, json!({"name": OTHER})),
+                StatusCode::CONFLICT,
+                FIXED_KIND,
+            ),
+            (undo("99"), StatusCode::CONFLICT, UNDO_REFUSED_KIND),
+            (undo("first"), StatusCode::CONFLICT, UNDO_REFUSED_KIND),
+        ] {
+            let reply = browser.send_now(&sent);
+            let refused = body(&reply);
+            assert_eq!(
+                (reply.status, &refused["kind"]),
+                (status, &json!(kind)),
+                "{sent:?}"
+            );
+            assert_eq!(refused.get("field"), None, "{sent:?}");
+        }
+    }
+
+    #[test_case(SpaceError::Managed, MANAGED_KIND; "a_managed_machine")]
+    #[test_case(SpaceError::Taken(APP.to_owned()), NAME_CLASH_KIND; "a_name_that_is_taken")]
+    #[test_case(SpaceError::Changed, UNDO_REFUSED_KIND; "a_change_that_changed_again")]
+    fn a_conflict_names_its_kind(error: SpaceError, kind: &str) {
+        let refused = Fields::of(&Edit::Undo { change: 1 }).refusal(&error.into());
+        assert_eq!((refused.status, refused.kind), (StatusCode::CONFLICT, kind));
+    }
+
+    #[test]
+    fn sharing_with_nobody_needs_a_null() {
+        let sent = |body: &str| serde_json::from_str::<Holding>(body).is_ok();
+        assert!(sent(r#"{"items": [], "access": null}"#));
+        assert!(!sent(r#"{"items": []}"#));
+    }
+
+    #[test_case(json!({}), Some(PermissionMode::Yolo); "without_a_mode")]
+    #[test_case(json!({"default_mode": "ask"}), Some(PermissionMode::Ask); "with_a_mode")]
+    #[test_case(json!({"default_mode": null}), None; "with_the_mode_of_the_machine")]
+    fn a_new_space_asks_only_when_told_to(sent: Value, mode: Option<PermissionMode>) {
+        let mut space = json!({"name": OUTER, "parent": ALL_SPACES});
+        space
+            .as_object_mut()
+            .unwrap()
+            .extend(sent.as_object().unwrap().clone());
+        let new: NewSpace = serde_json::from_value(space).unwrap();
+        assert_eq!(new.default_mode, mode);
+    }
+
+    #[test]
+    fn several_items_move_in_one_change() {
+        let browser = Browser::open();
+        let space = browser.space(OUTER, ALL_SPACES);
+        for app in [APP, OTHER_APP] {
+            browser.database().install_app(app).unwrap();
+        }
+        let homes = || {
+            let view = browser.read(ITEMS_PATH);
+            let mut items = view["items"].as_array().unwrap().clone();
+            items.retain(|item| item["kind"] == json!(ItemKind::App));
+            items
+                .iter()
+                .map(|app| app["home"].clone())
+                .collect::<Vec<_>>()
+        };
+
+        let moved = browser.done(&hold(space, &[APP, OTHER_APP], "home"));
+        assert_eq!(homes(), [json!(space), json!(space)]);
+        let newest = &browser.read(HISTORY_PATH)["changes"][0];
+        assert_eq!(newest["change"], moved["change"]);
+        assert_eq!(newest["lines"].as_array().unwrap().len(), 2);
+
+        browser.done(&undo(&moved["change"].to_string()));
+        assert_eq!(homes(), [json!(GENERAL), json!(GENERAL)]);
+    }
+
+    #[test]
+    fn spending_counts_inner_spaces() {
+        let browser = Browser::open();
+        let space = browser.space(OUTER, ALL_SPACES);
+        let inner = browser.space(INNER, space);
+        let budget = json!({"limits": {"budget": {"usd": 50.0, "per": "day"}}});
+        browser.done(&change(space, budget));
+        let database = browser.database();
+        for (space, usd) in [(space, 1.5), (inner, 0.25)] {
+            let spend = SpaceSpend::new(usd, 100);
+            database.spaces().charge(space, spend).unwrap();
+        }
+
+        let spent = |space| browser.row(space)["spent"].clone();
+        assert_eq!(
+            spent(space),
+            json!({"usd": 1.75, "tokens": 200, "per": "day"})
+        );
+        assert_eq!(
+            spent(inner),
+            json!({"usd": 0.25, "tokens": 100, "per": "month"})
+        );
+        assert_eq!(
+            spent(GENERAL),
+            json!({"usd": 0.0, "tokens": 0, "per": "month"})
+        );
+    }
+
+    #[test]
+    fn computers_only_keeps_local_servers_blocked() {
+        let browser = Browser::open();
+        fs::write(browser.config.path().join(MCP_FILE), MCP_SERVERS).unwrap();
+        let limits = json!({
+            "tools": {"except": COMPUTERS_ONLY_BLOCKS},
+            "mcp_servers": {"only": [REMOTE_SERVER]},
+        });
+        let offered = if cfg!(caudra_computers) {
+            &limits
+        } else {
+            &Value::Null
+        };
+        assert_eq!(browser.read(CHOICES_PATH)["computers_only"], *offered);
+
+        let space = browser.space(OUTER, ALL_SPACES);
+        assert_eq!(browser.row(space)["shell"], true);
+        let limited = browser.done(&change(space, json!({ "limits": limits })));
+        assert_eq!(limited["warnings"], json!([]));
+        assert_eq!(browser.row(space)["shell"], false);
+    }
+
+    #[test]
+    fn the_calls_of_a_module_follow_its_name() {
+        let groups = tool_groups();
+        let named = |group: &str| groups.iter().find(|named| named.group == group).unwrap();
+        assert!(named("").names.contains(SHELL_TOOL_NAME));
+        let browser: Vec<&str> = named("browser").names.iter().map(String::as_str).collect();
+        assert_eq!(browser[0], "browser");
+        assert!(browser[1..].iter().all(|call| call.starts_with("browser:")));
+    }
+
+    #[test]
+    fn the_web_client_reads_these_answers() {
+        let browser = Browser::open();
+        let database = browser.database();
+        let registry = database.project_registry();
+        let project = registry
+            .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        let folder = Binding {
+            local_id: PROJECT.to_owned(),
+            decision: Decision {
+                state: BindingState::Bound,
+                project: Some(project),
+                decided_by: Some(DecidedBy::Operator),
+                candidates: Vec::new(),
+            },
+            fingerprint: String::new(),
+            root: FOLDER.to_owned(),
+            fingerprinted_ms: 0,
+            bound_ms: None,
+            last_seen_ms: 0,
+        };
+        registry.upsert_binding(&folder).unwrap();
+        database.install_app(APP).unwrap();
+
+        let limits =
+            json!({"tools": {"except": ["browser"]}, "budget": {"usd": 50.0, "per": "day"}});
+        let outer = browser.created(json!({
+            "name": OUTER, "parent": ALL_SPACES, "projects": [project], "limits": limits, "preferences": true,
+        }));
+        let inner = browser.space(INNER, outer);
+        browser.done(&change(
+            inner,
+            json!({"paused": true, "default_mode": null}),
+        ));
+        browser.done(&hold(inner, &[APP], "use"));
+        let spend = SpaceSpend::new(1.5, 2000);
+        database.spaces().charge(inner, spend).unwrap();
+        let mut session = Session::<Message, Value, Value>::new(MODEL, FOLDER);
+        session.set_space(Some(outer));
+        session.set_title(TITLE.to_owned());
+        session.add_tool_usage(SHELL_TOOL_NAME, NATIVE, ToolOutcome::Ok, 1, 1);
+        browser.database().save(&session, None).unwrap();
+        let _open = SessionLease::acquire(&browser.server.state_dir, session.id).unwrap();
+
+        let written = browser.done(&allow(
+            outer,
+            json!({"part": "tool", "item": "browser:open"}),
+        ));
+        let blocks = json!({"limits": {"tools": {"except": [SHELL_TOOL_NAME, "bash"]}}});
+        let previewed = browser.done(&preview(&change(outer, blocks)));
+        let refused = change(outer, json!({"limits": {"effort": "loud"}}));
+        let refused = body(&browser.send_now(&refused));
+        let mut history = browser.read(HISTORY_PATH);
+        for change in history["changes"].as_array_mut().unwrap() {
+            change["at_ms"] = json!(FIXTURE_TIME);
+        }
+        let mut choices = browser.read(CHOICES_PATH);
+        choices["computers_only"] = json!(computers_only(None));
+        let groups = choices["tools"].as_array_mut().unwrap();
+        for group in groups.iter_mut() {
+            let known = |name: &Value| FIXTURE_TOOLS.iter().any(|tool| name == tool);
+            group["names"].as_array_mut().unwrap().retain(known);
+        }
+        groups.retain(|group| group["names"] != json!([]));
+
+        let ids = [
+            (outer.to_string(), "spc_01kd0000000000000000000001"),
+            (inner.to_string(), "spc_01kd0000000000000000000002"),
+            (project.to_string(), "prj_01kd0000000000000000000003"),
+            (session.id.to_string(), "ses_01kd0000000000000000000004"),
+        ];
+        for (name, answer) in [
+            ("spaces", browser.read(SPACES_PATH)),
+            ("items", browser.read(ITEMS_PATH)),
+            ("history", history),
+            ("choices", choices),
+            ("written", written),
+            ("preview", previewed),
+            ("refused", refused),
+        ] {
+            let text = ids.iter().fold(answer.to_string(), |text, (id, fixed)| {
+                text.replace(id, fixed)
+            });
+            web_fixture(WEB_FIXTURES, name, &serde_json::from_str(&text).unwrap());
+        }
+    }
+}

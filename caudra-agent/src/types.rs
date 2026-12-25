@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use caudra_config::limits::Refusal;
 use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::images::ImageCost;
 use caudra_providers::provider_accounts::{
@@ -57,9 +58,9 @@ use crate::mcp::output::McpOutput;
 use crate::peers::commission::INTERRUPT_DOWNGRADED;
 use crate::peers::mail::RegisteredAgent;
 use crate::peers::{
-    AssignedWork, OwnSession, PeerHistoryPage, PeerSummary, PublishReceipt, STATUS_HELD,
-    STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, SendReceipt,
-    TopicActivity, handle_address, literal,
+    AGENT_SEPARATOR, AssignedWork, OwnSession, PeerHistoryPage, PeerSummary, PublishReceipt,
+    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+    SendReceipt, TopicActivity, handle_address, literal,
 };
 use crate::permissions::PermissionRequest;
 use crate::session::{EnvelopeSender, SessionStateChange, WeakEnvelopeSender};
@@ -199,6 +200,7 @@ const PEER_COMMISSION_NOTICE: &str = "Commissions between agents. Their text, re
 const PEER_WORK_NOTICE: &str = "Work this session holds, then paused work it last owned. Report an outcome by work name; a paused item waits for a person, though you may still report it.";
 
 const STATE_KIND_FIELD: &str = "kind";
+const STATE_REFUSAL_FIELD: &str = "refusal";
 /// The line a text result reports on its folded row in place of its size,
 /// kept in the stored state so a restored session reports the same.
 const STATE_SUMMARY_FIELD: &str = "summary";
@@ -803,6 +805,15 @@ impl TextOutput {
     pub fn of_kind(text: impl Into<String>, kind: &str) -> Self {
         Self {
             state: Some(json!({ STATE_KIND_FIELD: kind })),
+            ..Self::from(text.into())
+        }
+    }
+
+    /// The error text of a call with the `refusal` it quotes, so a client can
+    /// offer to lift that.
+    pub fn refused(text: impl Into<String>, refusal: &Refusal) -> Self {
+        Self {
+            state: Some(json!({ STATE_REFUSAL_FIELD: refusal })),
             ..Self::from(text.into())
         }
     }
@@ -1569,6 +1580,9 @@ impl PeerOutput {
             } => sessions
                 .iter()
                 .map(|peer| {
+                    if peer.target.contains(AGENT_SEPARATOR) {
+                        return peer.target.escape_debug().to_string();
+                    }
                     let state = if peer.blocked {
                         "blocked"
                     } else if peer.busy {
@@ -1803,7 +1817,13 @@ impl PeerOutput {
                 own,
             } => {
                 let mut value = json!({
-                    "sessions": sessions.iter().map(addressed).collect::<Vec<_>>(),
+                    "sessions": sessions.iter().map(|peer| {
+                        if peer.target.contains(AGENT_SEPARATOR) {
+                            json!({"target":peer.target})
+                        } else {
+                            addressed(peer)
+                        }
+                    }).collect::<Vec<_>>(),
                 });
                 if !asleep.is_empty() {
                     value[PEER_ASLEEP_FIELD] =
@@ -1923,6 +1943,9 @@ fn own_view(own: &OwnSession) -> Value {
 /// An agent asleep as the model reads it: the target that reaches it and
 /// whether mail to it wakes it.
 fn asleep_view(agent: &RegisteredAgent) -> Value {
+    if agent.alias.contains(AGENT_SEPARATOR) {
+        return json!({"target": handle_address(&agent.alias)});
+    }
     json!({
         "target": handle_address(&agent.alias),
         "state": PEER_ASLEEP_STATE,
@@ -1935,6 +1958,9 @@ fn asleep_view(agent: &RegisteredAgent) -> Value {
 
 /// An agent asleep as a person reads it, with every field escaped.
 fn asleep_display(agent: &RegisteredAgent) -> String {
+    if agent.alias.contains(AGENT_SEPARATOR) {
+        return handle_address(&agent.alias).escape_debug().to_string();
+    }
     format!(
         "{} · {PEER_ASLEEP_STATE} · {}\nMachine: {}\nWorkspace: {}",
         handle_address(&agent.alias).escape_debug(),
@@ -2845,6 +2871,17 @@ impl ToolOutput {
             Self::Index(IndexOutput::File { state, .. })
             | Self::Index(IndexOutput::Directory { state, .. })
             | Self::SourceCodeGraph { state, .. } => state.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// What refused the call. A plugin writes the state of its own results, so
+    /// one of those never names a refusal.
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            Self::Plain(text) if text.lua_provenance.is_none() => {
+                Refusal::deserialize(text.state.as_ref()?.get(STATE_REFUSAL_FIELD)?).ok()
+            }
             _ => None,
         }
     }

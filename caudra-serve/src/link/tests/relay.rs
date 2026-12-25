@@ -255,6 +255,7 @@ impl Process {
             },
             private: false,
             epoch: Counter(1),
+            space: None,
         };
         self.link
             .control()

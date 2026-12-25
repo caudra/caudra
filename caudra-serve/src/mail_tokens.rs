@@ -15,6 +15,8 @@ use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{IngressToken, NewIngressToken, SecretHash, TokenLimits};
 pub use caudra_storage::mail_ingress::{ScopeKind, TokenPolicy, TokenScopes};
 use caudra_storage::private_file::FileRevision;
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::ALL_SPACES;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -234,6 +236,25 @@ async fn create(
 ) -> Result<impl IntoResponse, MailError> {
     let mail = service(&state)?;
     let request = request.validated()?;
+    if let Some(space) = request.scopes.space {
+        let state = mail.state.clone();
+        let known = tokio::task::spawn_blocking(move || {
+            let database = SessionDatabase::open_state(&state).map_err(MailError::internal)?;
+            Ok::<_, MailError>(
+                database
+                    .spaces()
+                    .tree()
+                    .map_err(MailError::internal)?
+                    .get(space)
+                    .is_some(),
+            )
+        })
+        .await
+        .map_err(MailError::internal)??;
+        if space == ALL_SPACES || !known {
+            return Err(MailError::bad(INVALID_TOKEN));
+        }
+    }
     // Finish provisioning even when the caller disconnects after its token was stored.
     let created = tokio::spawn(async move { mail.create_token(request).await })
         .await
@@ -295,9 +316,12 @@ async fn change(
     {
         return Err(MailError::bad(INVALID_TOKEN));
     }
+    let space = old.scopes.space;
+    let mut scopes = change.scopes.unwrap_or(old.scopes);
+    scopes.space = space;
     let request = CreateToken {
         label: change.label.unwrap_or(old.label),
-        scopes: change.scopes.unwrap_or(old.scopes),
+        scopes,
         policy: change.policy.unwrap_or(old.policy),
         signed: old.signed,
         rate_per_minute: change.rate_per_minute.unwrap_or(old.limits.rate_per_minute),

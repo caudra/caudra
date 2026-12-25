@@ -43,8 +43,10 @@ pub use requests::{
 };
 
 use crate::StateDir;
+use crate::id::{IdParseError, SpaceId};
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError, to_i64};
+use crate::spaces::{GENERAL, split_scoped};
 use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -71,16 +73,17 @@ const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.to
     thread_root.sender_route, thread_root.message_id, m.parent_seq, \
     thread_parent.sender_route, thread_parent.message_id, \
     CASE WHEN m.kind = 'topic' AND m.root_seq IS NULL \
-        THEN (SELECT COUNT(*) FROM messages t WHERE t.root_seq = m.seq) ELSE 0 END";
+        THEN (SELECT COUNT(*) FROM messages t WHERE t.root_seq = m.seq) ELSE 0 END, \
+    m.space_id";
 /// The root and parent of a reply that [`MESSAGE_COLUMNS`] name.
 const THREAD_JOINS: &str = "LEFT JOIN messages thread_root \
     ON thread_root.seq = m.root_seq \
     LEFT JOIN messages thread_parent ON thread_parent.seq = m.parent_seq";
 /// How many columns [`MESSAGE_COLUMNS`] names.
-const MESSAGE_COLUMN_COUNT: usize = 27;
-/// Every column of `deliveries`, in the order [`delivery_record`] reads them.
-const DELIVERY_COLUMNS: &str =
-    "seq, recipient_session, recipient_name, recipient_handle, status, reason, updated_ms";
+const MESSAGE_COLUMN_COUNT: usize = 28;
+/// The columns of `deliveries` in the order [`delivery_record`] reads them.
+const DELIVERY_COLUMNS: &str = "seq, recipient_session, recipient_name, recipient_handle, status, \
+    reason, updated_ms, space_id";
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
 /// may match more topics than SQLite allows parameters. A topic page lists
 /// thread roots only.
@@ -94,8 +97,10 @@ const DIRECT_FILTER: &str = "m.kind = 'direct' AND EXISTS (
     SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND (
         (m.sender_session = ?3 AND d.recipient_session = ?4)
         OR (m.sender_session = ?4 AND d.recipient_session = ?3)))";
-const NAMED_FILTER: &str = "m.kind = 'direct' AND (m.sender_handle = ?3 OR EXISTS (
-    SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3))";
+const NAMED_FILTER: &str = "m.kind = 'direct' AND (
+    (m.sender_handle = ?3 AND (?4 IS NULL OR m.space_id = ?4))
+    OR EXISTS (SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3
+        AND (?4 IS NULL OR d.space_id = ?4)))";
 const ALL_FILTER: &str = "1";
 /// Schema 58: the provenance the hub attests on a recorded message, kept so
 /// a message read back from history still carries it.
@@ -270,6 +275,10 @@ pub struct MessageSender {
     /// `accept`, as its ingress token asks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
+    /// The space the message was sent from, `None` for General. Only the hub
+    /// knows it.
+    #[serde(skip)]
+    pub space: Option<SpaceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +335,8 @@ pub struct MessageRecipient {
     pub session: String,
     pub name: Option<String>,
     pub handle: Option<String>,
+    /// The space the message reached it in, `None` for General.
+    pub space: Option<SpaceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,13 +360,14 @@ pub enum HistoryChannel {
     /// Messages on any of these exact topics.
     Topics(Vec<String>),
     Broadcast,
+    BroadcastIn(SpaceId),
     /// Direct messages between `session` and `peer`, in either direction.
     Direct {
         session: String,
         peer: String,
     },
     /// Direct messages to or from whichever session held this messaging
-    /// name at the time.
+    /// name at the time, in any space unless its key names one.
     Named(String),
     /// The root with this sequence number and its replies.
     Thread(i64),
@@ -395,6 +407,10 @@ pub struct DeliveryRecord {
     pub status: String,
     pub reason: Option<String>,
     pub updated_ms: u64,
+    /// The space the message reached the recipient in, `None` for General.
+    /// Only the hub knows it.
+    #[serde(skip)]
+    pub space: Option<SpaceId>,
 }
 
 /// Changes whenever the history does, whichever connection wrote.
@@ -531,6 +547,7 @@ impl MessageLog {
         }
         let (seq, inserted, skipped) = insert_message(&transaction, message, principal, skipped)?;
         let topic = message.audience.topic();
+        let space = message.sender.space.unwrap_or(GENERAL);
         if inserted {
             if let Some(thread) = &message.thread {
                 check_thread(&transaction, thread, topic)?;
@@ -541,6 +558,8 @@ impl MessageLog {
                 return Err(MessageLogError::TopicConflict);
             }
             insert_deliveries(&transaction, seq, recipients, created)?;
+        } else if !same_channel(&transaction, seq, &message.audience, space)? {
+            return Err(MessageLogError::TopicConflict);
         } else if expected_groups.is_none()
             && !transaction.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages m JOIN message_topics t ON t.name = m.topic
@@ -612,6 +631,26 @@ impl MessageLog {
         }))
     }
 
+    /// The message `sender_route` sent as `message_id`, once recorded.
+    pub fn message(
+        &self,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<StoredMessage>, MessageLogError> {
+        Ok(self
+            .database
+            .connection()
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages m {THREAD_JOINS}
+                     WHERE m.sender_route = ?1 AND m.message_id = ?2"
+                ),
+                [sender_route, message_id],
+                stored_message,
+            )
+            .optional()?)
+    }
+
     /// The sequence number of the message `sender_route` sent as
     /// `message_id`, once recorded.
     pub fn recorded(
@@ -628,6 +667,15 @@ impl MessageLog {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    pub fn same_channel(
+        &self,
+        seq: i64,
+        audience: &MessageAudience,
+        space: SpaceId,
+    ) -> Result<bool, MessageLogError> {
+        same_channel(self.database.connection(), seq, audience, space)
     }
 
     /// How many matching recipients the fan-out of the message at `seq`
@@ -695,8 +743,8 @@ impl MessageLog {
         )
     }
 
-    /// Catch-up may create a new delivery. Never infer the node of an
-    /// existing delivery from the machine that reports its status today.
+    /// Catch-up may create a new delivery. Never infer the node or the space
+    /// of an existing delivery from what reports its status today.
     #[allow(clippy::too_many_arguments)]
     pub fn transition_on_node(
         &self,
@@ -710,8 +758,8 @@ impl MessageLog {
     ) -> Result<(), MessageLogError> {
         self.database.connection().execute(
             "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
-                status, reason, updated_ms, recipient_node)
-             SELECT seq, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM messages
+                status, reason, updated_ms, recipient_node, space_id)
+             SELECT seq, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 FROM messages
              WHERE sender_route = ?1 AND message_id = ?2
              ON CONFLICT (seq, recipient_session) DO UPDATE SET
                  recipient_name = COALESCE(excluded.recipient_name, recipient_name),
@@ -728,7 +776,8 @@ impl MessageLog {
                 status,
                 reason,
                 sql_ms(now_ms)?,
-                node
+                node,
+                space_column(recipient.space),
             ],
         )?;
         Ok(())
@@ -818,11 +867,22 @@ impl MessageLog {
                 vec![Value::Text(json_list(topics, "topics")?)],
             ),
             HistoryChannel::Broadcast => (BROADCAST_FILTER, Vec::new()),
+            HistoryChannel::BroadcastIn(space) => (
+                "m.kind = 'broadcast' AND coalesce(m.space_id, ?3) = ?4",
+                vec![
+                    Value::Text(GENERAL.to_string()),
+                    Value::Text(space.to_string()),
+                ],
+            ),
             HistoryChannel::Direct { session, peer } => (
                 DIRECT_FILTER,
                 vec![Value::Text(session.clone()), Value::Text(peer.clone())],
             ),
-            HistoryChannel::Named(handle) => (NAMED_FILTER, vec![Value::Text(handle.clone())]),
+            HistoryChannel::Named(name) => {
+                let (space, handle) = split_scoped(name);
+                let space = (space != GENERAL).then(|| space.to_string());
+                (NAMED_FILTER, vec![handle.to_owned().into(), space.into()])
+            }
             HistoryChannel::Thread(root) => (THREAD_FILTER, vec![Value::Integer(*root)]),
             HistoryChannel::All => (ALL_FILTER, Vec::new()),
         };
@@ -839,6 +899,16 @@ impl MessageLog {
     /// Every stored topic, the broadcasts, and `session`'s direct
     /// conversations, most recently active first.
     pub fn channels(&self, session: &str) -> Result<Vec<ChannelSummary>, MessageLogError> {
+        self.channels_in(session, None)
+    }
+
+    /// [`Self::channels`] with only the broadcasts sent in `viewer`, and no
+    /// name of a party in another space.
+    pub fn channels_in(
+        &self,
+        session: &str,
+        viewer: Option<SpaceId>,
+    ) -> Result<Vec<ChannelSummary>, MessageLogError> {
         let mut channels: Vec<ChannelSummary> = self
             .directory()?
             .into_iter()
@@ -852,8 +922,8 @@ impl MessageLog {
             })
             .collect();
         channels.extend(self.database.connection().query_row(
-            "SELECT COUNT(*), MAX(seq), MAX(created_ms) FROM messages WHERE kind = 'broadcast'",
-            [],
+            "SELECT COUNT(*), MAX(seq), MAX(created_ms) FROM messages WHERE kind = 'broadcast' AND (?1 IS NULL OR coalesce(space_id, ?2) = ?1)",
+            params![viewer.map(|id| id.to_string()), GENERAL.to_string()],
             |row| {
                 let Some(last_seq) = row.get(1)? else {
                     return Ok(None);
@@ -868,17 +938,22 @@ impl MessageLog {
                 }))
             },
         )?);
-        channels.extend(self.conversations(session)?);
+        channels.extend(self.conversations(session, viewer)?);
         channels.sort_by_key(|channel| Reverse(channel.last_seq));
         Ok(channels)
     }
 
-    fn conversations(&self, session: &str) -> Result<Vec<ChannelSummary>, MessageLogError> {
+    fn conversations(
+        &self,
+        session: &str,
+        viewer: Option<SpaceId>,
+    ) -> Result<Vec<ChannelSummary>, MessageLogError> {
         let mut statement = self.database.connection().prepare(
             "SELECT CASE WHEN m.sender_session = ?1 THEN d.recipient_session
                          ELSE m.sender_session END,
                     m.sender_session = ?1, m.seq, m.created_ms, m.sender_name,
-                    m.sender_handle, d.recipient_name, d.recipient_handle
+                    m.sender_handle, d.recipient_name, d.recipient_handle,
+                    CASE WHEN m.sender_session = ?1 THEN d.space_id ELSE m.space_id END
              FROM messages m JOIN deliveries d ON d.seq = m.seq
              WHERE m.kind = 'direct' AND (m.sender_session = ?1 OR d.recipient_session = ?1)
              ORDER BY m.seq DESC",
@@ -888,7 +963,10 @@ impl MessageLog {
         let mut positions: HashMap<String, usize> = HashMap::new();
         while let Some(row) = rows.next()? {
             let peer: String = row.get(0)?;
-            let (name, handle) = if row.get(1)? {
+            let space = space_from(row, 8)?.unwrap_or(GENERAL);
+            let (name, handle) = if viewer.is_some_and(|viewer| viewer != space) {
+                (None, None)
+            } else if row.get(1)? {
                 (row.get(6)?, row.get(7)?)
             } else {
                 (Some(row.get(4)?), row.get(5)?)
@@ -976,6 +1054,26 @@ impl MessageLog {
     }
 }
 
+fn same_channel(
+    connection: &Connection,
+    seq: i64,
+    audience: &MessageAudience,
+    space: SpaceId,
+) -> Result<bool, MessageLogError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE seq = ?1 AND kind = ?2 AND topic IS ?3
+            AND (kind != 'broadcast' OR coalesce(space_id, ?4) = ?5))",
+        params![
+            seq,
+            audience.kind(),
+            audience.topic(),
+            GENERAL.to_string(),
+            space.to_string()
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 /// Records `message` from `principal` unless its sender recorded it before,
 /// answering its sequence number, whether this call inserted it, and the
 /// skipped count its first recording kept.
@@ -1009,9 +1107,10 @@ fn insert_message(
         "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
             sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
             text, reply_to, created_ms, sender_automation, sender_node, sender_token,
-            sender_node_label, sender_hold, root_seq, parent_seq, skipped, sender_principal)
+            sender_node_label, sender_hold, root_seq, parent_seq, skipped, sender_principal,
+            space_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23)",
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             sender.route,
             message.message_id,
@@ -1036,6 +1135,7 @@ fn insert_message(
             message.thread.as_ref().map(|thread| thread.parent.seq),
             to_i64(skipped, SKIPPED_FIELD)?,
             principal,
+            space_column(sender.space),
         ],
     )?;
     Ok((connection.last_insert_rowid(), true, skipped))
@@ -1093,8 +1193,8 @@ fn insert_deliveries<'a>(
     for (recipient, node) in recipients {
         connection.execute(
             "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
-                status, updated_ms, recipient_node)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                status, updated_ms, recipient_node, space_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (seq, recipient_session) DO NOTHING",
             params![
                 seq,
@@ -1103,7 +1203,8 @@ fn insert_deliveries<'a>(
                 recipient.handle,
                 PENDING,
                 created,
-                node
+                node,
+                space_column(recipient.space),
             ],
         )?;
     }
@@ -1119,6 +1220,7 @@ fn delivery_record(row: &Row<'_>) -> rusqlite::Result<DeliveryRecord> {
         status: row.get(4)?,
         reason: row.get(5)?,
         updated_ms: row_u64(row, 6)?,
+        space: space_from(row, 7)?,
     })
 }
 
@@ -1215,6 +1317,7 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
                 token: row.get(17)?,
                 node_label: row.get(18)?,
                 hold: row.get(19)?,
+                space: space_from(row, 27)?,
             },
             text: row.get(12)?,
             reply_to: row.get(13)?,
@@ -1223,6 +1326,23 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
         },
         replies: row_u64(row, 26)?,
     })
+}
+
+/// A space as a column keeps it, where no value means General.
+fn space_column(space: Option<SpaceId>) -> Option<String> {
+    space
+        .filter(|space| *space != GENERAL)
+        .map(|space| space.to_string())
+}
+
+fn space_from(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<SpaceId>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|space| {
+            space.parse().map_err(|error: IdParseError| {
+                rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+            })
+        })
+        .transpose()
 }
 
 fn row_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
@@ -1249,8 +1369,11 @@ mod tests {
         Retention, TopicSummary,
     };
     use crate::StateDir;
+    use crate::id::SpaceId;
     use crate::mail_events::MailEvents;
     use crate::sessions::{SESSIONS_DB_FILE, SessionError};
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
     use rusqlite::{Connection, params};
     use serde_json::{Value, json};
     #[cfg(unix)]
@@ -1295,6 +1418,9 @@ mod tests {
     const MANY_TOPICS: usize = 40_000;
     const GROUP: &str = "ci-workers";
     const DESCRIPTION: &str = "Release checks";
+    const PRIVATE: SpaceId = SpaceId::from_bytes([7; 16]);
+    const PRIVATE_NAME: &str = "Private";
+    const ACTOR: &str = "user";
 
     fn retention() -> Retention {
         Retention {
@@ -1328,6 +1454,7 @@ mod tests {
                 token: None,
                 node_label: None,
                 hold: false,
+                space: None,
             },
             text: TEXT.into(),
             reply_to: None,
@@ -1347,6 +1474,7 @@ mod tests {
                 session: to.into(),
                 name: None,
                 handle: None,
+                space: None,
             }],
         )
         .unwrap()
@@ -1357,6 +1485,7 @@ mod tests {
             session: RECIPIENT.into(),
             name: None,
             handle: None,
+            space: None,
         }
     }
 
@@ -1428,6 +1557,26 @@ mod tests {
         log.record(&sent, &[]).unwrap();
         let history = log.history(&HistoryChannel::All, None, LIMIT).unwrap();
         assert_eq!(history[0].message, sent);
+    }
+
+    #[test_case(MessageAudience::Direct; "a_direct_message")]
+    #[test_case(MessageAudience::Topic(TOPIC.into()); "a_topic_message")]
+    #[test_case(MessageAudience::Broadcast; "a_broadcast")]
+    fn history_keeps_the_spaces_a_message_was_sent_from_and_reached(audience: MessageAudience) {
+        let (_root, _state, mut log) = fixture();
+        let mut sent = message("sent", audience, ROUTE, SESSION);
+        sent.sender.space = Some(PRIVATE);
+        let reached = MessageRecipient {
+            space: Some(PRIVATE),
+            ..recipient()
+        };
+        let seq = log.record(&sent, &[reached]).unwrap();
+        log.transition(ROUTE, "sent", &recipient(), DELIVERED, None, NOW_MS)
+            .unwrap();
+
+        let kept = log.history(&HistoryChannel::All, None, LIMIT).unwrap();
+        assert_eq!(kept[0].message, sent);
+        assert_eq!(log.deliveries(&[seq]).unwrap()[0].space, Some(PRIVATE));
     }
 
     #[test]
@@ -1538,6 +1687,25 @@ mod tests {
         let long = "a".repeat(MAX_TOPIC_DESCRIPTION_BYTES + 1);
         assert!(matches!(
             log.save_topic(TOPIC, &long, false, 1, NOW_MS),
+            Err(MessageLogError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_topic_of_another_space_is_described_archived_and_restored() {
+        let (_root, _state, mut log) = fixture();
+        let topic = scoped(PRIVATE, TOPIC);
+        for (revision, archived) in [(0, true), (1, false)] {
+            let saved = log
+                .save_topic(&topic, DESCRIPTION, archived, revision, NOW_MS)
+                .unwrap();
+            assert_eq!(
+                (saved.name.as_str(), saved.archived),
+                (topic.as_str(), archived)
+            );
+        }
+        assert!(matches!(
+            log.save_topic(&scoped(PRIVATE, "ci.*"), "", false, 0, NOW_MS),
             Err(MessageLogError::Invalid(_))
         ));
     }
@@ -1796,6 +1964,7 @@ mod tests {
             session: OTHER_SESSION.into(),
             name: Some(RECIPIENT_NAME.into()),
             handle: None,
+            space: None,
         };
         assert_eq!(log.record(&changed, &[recipient(), other]).unwrap(), seq);
         let history = log
@@ -1830,6 +1999,7 @@ mod tests {
             session: RECIPIENT.into(),
             name: Some(RECIPIENT_NAME.into()),
             handle: None,
+            space: None,
         };
         let receipt = |log: &MessageLog| {
             log.record_receipt(ROUTE, "a", RECIPIENT, QUEUED, None, NOW_MS)
@@ -2055,6 +2225,7 @@ mod tests {
                 session: RECIPIENT.into(),
                 name: Some(RENAMED.into()),
                 handle: Some(RENAMED_HANDLE.into()),
+                space: None,
             },
             DELIVERED,
             None,
@@ -2064,6 +2235,34 @@ mod tests {
         let reported = conversation(&log);
         assert_eq!(reported.name.as_deref(), Some(RENAMED));
         assert_eq!(reported.handle.as_deref(), Some(RENAMED_HANDLE));
+    }
+
+    #[test_case(true; "that_wrote")]
+    #[test_case(false; "that_was_written_to")]
+    fn a_conversation_names_no_party_of_another_space(received: bool) {
+        let (_root, _state, mut log) = fixture();
+        let (from, to) = if received {
+            (RECIPIENT, SESSION)
+        } else {
+            (SESSION, RECIPIENT)
+        };
+        let mut sent = message("sent", MessageAudience::Direct, ROUTE, from);
+        sent.sender.space = received.then_some(PRIVATE);
+        let reached = MessageRecipient {
+            session: to.into(),
+            name: Some(RENAMED.into()),
+            handle: Some(RENAMED_HANDLE.into()),
+            space: (!received).then_some(PRIVATE),
+        };
+        log.record(&sent, &[reached]).unwrap();
+        for (viewer, named) in [(None, true), (Some(PRIVATE), true), (Some(GENERAL), false)] {
+            let conversation = log.channels_in(SESSION, viewer).unwrap().remove(0);
+            assert_eq!(
+                (conversation.name.is_some(), conversation.handle.is_some()),
+                (named, named),
+                "{viewer:?}"
+            );
+        }
     }
 
     #[test]
@@ -2124,6 +2323,31 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_its_space_finds_only_the_messages_of_that_space() {
+        let (_root, _state, mut log) = fixture();
+        let space = SpaceId::generate();
+        let to = |space| MessageRecipient {
+            handle: Some(RECIPIENT_NAME.into()),
+            space,
+            ..recipient()
+        };
+        for (id, space) in [("general", None), ("private", Some(space))] {
+            log.record(
+                &message(id, MessageAudience::Direct, ROUTE, SESSION),
+                &[to(space)],
+            )
+            .unwrap();
+        }
+        for (name, expected) in [
+            (scoped(space, RECIPIENT_NAME), &["private"][..]),
+            (RECIPIENT_NAME.into(), &["private", "general"]),
+        ] {
+            let channel = HistoryChannel::Named(name);
+            assert_eq!(ids(&log.history(&channel, None, LIMIT).unwrap()), expected);
+        }
+    }
+
+    #[test]
     fn direct_history_reads_one_conversation_in_both_directions() {
         let (_root, _state, mut log) = fixture();
         record_direct(&mut log, "sent", SESSION, RECIPIENT);
@@ -2151,6 +2375,7 @@ mod tests {
             session: session.into(),
             name: None,
             handle: None,
+            space: None,
         });
         let mut record = |id| {
             log.record(&message(id, topic(TOPIC), ROUTE, SESSION), &recipients)
@@ -2438,6 +2663,48 @@ mod tests {
             threads,
             [Value::Null, json!({"root": named, "parent": named})]
         );
+    }
+
+    #[test]
+    fn a_topic_event_names_only_a_sender_of_the_readers_space() {
+        let (_root, state, mut log) = fixture();
+        let events = MailEvents::open(&state).unwrap();
+        let named = |space| {
+            let (_, shown) = events.after_in(space, 0, LIMIT).unwrap();
+            let bodies = shown.iter().map(|logged| {
+                assert_eq!(logged.event.topic.as_deref(), Some(TOPIC));
+                serde_json::from_str::<Value>(&logged.event.body).unwrap()
+            });
+            bodies
+                .map(|body| body.get("sender").is_some())
+                .collect::<Vec<_>>()
+        };
+        log.record(&message("general", topic(TOPIC), ROUTE, SESSION), &[])
+            .unwrap();
+        log.record(&message("lost", topic(TOPIC), OTHER_ROUTE, SESSION), &[])
+            .unwrap();
+        log.database
+            .connection()
+            .execute("DELETE FROM messages WHERE message_id = 'lost'", [])
+            .unwrap();
+        assert_eq!(named(GENERAL), [true, true]);
+
+        let spaces = log.database.spaces();
+        let private = NewSpace {
+            name: PRIVATE_NAME.into(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let private = spaces.create(private, ACTOR).unwrap().id;
+        spaces
+            .share(ItemKind::Topic, TOPIC, private, Some(Access::Use), ACTOR)
+            .unwrap();
+        let mut sent = message("private", topic(TOPIC), ROUTE, SESSION);
+        sent.sender.space = Some(private);
+        log.record(&sent, &[]).unwrap();
+        assert_eq!(named(GENERAL), [true, false, false]);
+        assert_eq!(named(private), [false, false, true]);
     }
 
     #[test]

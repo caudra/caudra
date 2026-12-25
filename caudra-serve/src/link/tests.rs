@@ -2567,6 +2567,7 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         offline: false,
         saved: false,
         epoch: ANNOUNCED_TENURE,
+        space: None,
     };
     hub.linked().insert(
         node.to_owned(),

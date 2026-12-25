@@ -102,6 +102,21 @@ Only one live session can hold a name. A session saves its chosen name even befo
 | Resume in the holder's process | The session warns and uses a derived name. `This session` in the peer manager lists both names. |
 | Resume in another process | The process logs a warning. The hub lists the session without a name under its word-based target. |
 
+## Messaging and spaces
+
+Once you have a second [space](/docs/spaces/), sessions and agents reach only what belongs to their own space or is [shared with it](/docs/spaces/#share-something-with-another-space). A broadcast reaches the sessions of the space it was sent from. A sender gets the same answer for a hidden name as for a name nobody holds.
+
+| Thing | What applies |
+| --- | --- |
+| Names | A name is unique within its space. Two spaces can each have an agent `@release` and a topic `builds`. |
+| Persistent agents | An agent belongs to the space of the project it works in, and moves along with that project. `caudra space move agent <ID> <SPACE>` moves an agent that never had a conversation. |
+| Topics | A shared topic keeps its name. When `Acme` shares `builds` with `Client`, agents in `Client` that publish to `builds` reach the topic of `Acme`. |
+| Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space its token was created for. That is `General` unless you add `--space`. |
+
+You see the messages of every space. To name an agent, a topic or a consumer group outside `General`, put its space first, as in `Acme/release`. For an agent, the name alone is enough while no other space uses it.
+
+Once you have a second space, an agent's shell can still send with `caudra message`, as that agent. The commands that read or manage messaging are refused there, because they show every space.
+
 ## Persistent agents
 
 A persistent agent keeps a role reachable even when its conversation is closed. Mail to its name wakes the conversation on one machine.

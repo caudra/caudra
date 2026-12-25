@@ -15,6 +15,7 @@ import {
   RENEW_EVENT,
   SESSIONS_EVENT,
   SNAPSHOT_EVENT,
+  SPACES_EVENT,
   STATUS_EVENT,
   StreamRefused,
   TERMINALS_EVENT,
@@ -143,6 +144,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     /** The devices clock last told, so an open Devices panel lists again only
      * when a browser signed in or out. */
     let devicesClock: number | null = null
+    /** The revision of the spaces last told on this stream and the ones it renewed into. */
+    let spacesRevision: number | null = null
     /** The versions and builds the user was told of, once each for the page's life. */
     const announced = new Set<string>()
     /** The sessions that stopped working less than {@link WORKING_GRACE_MS}
@@ -257,6 +260,10 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         get().hearApps(event.apps)
       } else if (event.kind === INBOX_EVENT) {
         get().hearInbox(event.version)
+      } else if (event.kind === SPACES_EVENT) {
+        if (spacesRevision === event.revision) return
+        spacesRevision = event.revision
+        get().hearSpaces()
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }
@@ -306,6 +313,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         return
       }
       clocks.clear()
+      spacesRevision = null
       get().forgetComputerClocks()
       set({ statusLive: false })
       if (error !== null) {
@@ -352,6 +360,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         dropHolds()
         retryMs = STATUS_RETRY_FIRST_MS
         clocks.clear()
+        spacesRevision = null
         get().forgetComputerClocks()
         set({ statusLive: false })
       },

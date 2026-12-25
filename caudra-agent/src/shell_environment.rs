@@ -25,8 +25,9 @@ use crate::tools::ToolContext;
 /// read of the hub's layer and the session's secrets, so a change between starting the command
 /// and reading its output never leaves a value it received unhidden.
 pub struct LocalShell {
-    /// The layers in the order they apply, so a later one wins: the terminal host's pane names,
-    /// what the hub lends, `pass`, `set` with the hub's own choices, then the session's secrets.
+    /// The layers in the order they apply, so a later one wins: the temp directory of the space,
+    /// the terminal host's pane names, what the hub lends, `pass`, `set` with the hub's own
+    /// choices, then the session's secrets.
     pub overlay: Vec<(String, OsString)>,
     /// Hides the session's secrets, the remembered ones, and every secret the hub lends or
     /// chooses, each as `${NAME}`.
@@ -36,13 +37,14 @@ pub struct LocalShell {
 impl LocalShell {
     /// What a local command of `ctx`'s agent receives.
     pub fn capture(ctx: &ToolContext) -> Self {
-        let space = ctx.space.shown().space();
-        let hub = HubLayer::for_space(space);
-        Self::of(&ctx.shell_env(), ctx.secrets.as_ref(), &hub).within(space)
+        let env = ctx.shell_env();
+        Self::of(&env, ctx.secrets.as_ref(), &HubLayer::for_space(env.space))
     }
 
     fn of(env: &SpaceShellEnv, secrets: Option<&SessionSecrets>, hub: &HubLayer) -> Self {
-        let session = secrets.map(SessionSecrets::overlay).unwrap_or_default();
+        let session = secrets
+            .map(|secrets| secrets.overlay(env.space))
+            .unwrap_or_default();
         let mut redactor = secrets
             .map(|secrets| secrets.redactor(env))
             .unwrap_or_default();
@@ -50,9 +52,11 @@ impl LocalShell {
             redactor.hide_variable(name, &value.to_string_lossy());
         }
         hub.hide(&mut redactor);
-        let overlay = PANE_ENVIRONMENT
+        let panes = PANE_ENVIRONMENT
             .iter()
-            .filter_map(|&name| std::env::var_os(name).map(|value| (name.to_owned(), value)))
+            .filter_map(|&name| std::env::var_os(name).map(|value| (name.to_owned(), value)));
+        let overlay = temp_dir(env.space)
+            .chain(panes)
             .chain(hub.lent_overlay())
             .chain(forwarded_variables(&env.config))
             .chain(hub.set_overlay(&env.config.set))
@@ -61,20 +65,18 @@ impl LocalShell {
         Self { overlay, redactor }
     }
 
-    /// This environment for a command of `space`. General keeps the temp directory of the process,
-    /// and one the user chose always wins.
-    fn within(mut self, space: SpaceId) -> Self {
-        if let Some(dir) = scratch::local_dir(space).filter(|_| space != GENERAL) {
-            let names = scratch::TEMP_DIR_VARS.map(|name| (name.to_owned(), dir.clone().into()));
-            self.overlay.splice(..0, names);
-        }
-        self
-    }
-
     /// The whole environment, for a command started with a cleared environment.
     pub fn command_environment(&self) -> Vec<(String, OsString)> {
         command_environment(&self.overlay, |name| std::env::var_os(name))
     }
+}
+
+/// The temp directory of the commands of `space`, which General's take from the process. It comes
+/// first, so one the user chose wins.
+fn temp_dir(space: SpaceId) -> impl Iterator<Item = (String, OsString)> {
+    let dir = scratch::local_dir(space).filter(|_| space != GENERAL);
+    dir.into_iter()
+        .flat_map(|dir| scratch::TEMP_DIR_VARS.map(|name| (name.to_owned(), dir.clone().into())))
 }
 
 /// The whole environment of a local command nothing limits, for one started with a cleared
@@ -209,7 +211,14 @@ mod tests {
 
         /// What a command receives under the fixture's name, the last value winning.
         fn received(&self) -> Option<String> {
-            let shell_env = SpaceShellEnv::of(&self.config, &SpaceContext::detached());
+            self.received_in(GENERAL)
+        }
+
+        fn received_in(&self, space: SpaceId) -> Option<String> {
+            let shell_env = SpaceShellEnv {
+                space,
+                ..SpaceShellEnv::of(&self.config, &SpaceContext::detached())
+            };
             LocalShell::of(&shell_env, Some(&self.secrets), &self.hub)
                 .command_environment()
                 .into_iter()
@@ -268,6 +277,15 @@ mod tests {
         assert_eq!(fixture.received().as_deref(), Some(expected));
     }
 
+    /// A session that moved to another space leaves what it remembered in General there.
+    #[test]
+    fn what_general_remembers_reaches_no_command_elsewhere() {
+        let fixture = Fixture::new("CAUDRA_TEST_ELSEWHERE").with(Layer::JustRemembered);
+
+        assert_eq!(fixture.received().as_deref(), Some(REMEMBERED));
+        assert_eq!(fixture.received_in(SpaceId::generate()), None);
+    }
+
     #[test_case(true, false; "of_its_own")]
     #[test_case(true, true; "the_user_chose")]
     #[test_case(false, false; "of_the_process")]
@@ -278,7 +296,10 @@ mod tests {
         } else {
             GENERAL
         };
-        let mut shell_env = SpaceShellEnv::default();
+        let mut shell_env = SpaceShellEnv {
+            space,
+            ..SpaceShellEnv::default()
+        };
         if configured {
             shell_env
                 .config
@@ -286,9 +307,8 @@ mod tests {
                 .insert(temp_dir.to_owned(), CONFIGURED.to_owned());
         }
 
-        let environment = LocalShell::of(&shell_env, None, &HubLayer::default())
-            .within(space)
-            .command_environment();
+        let environment =
+            LocalShell::of(&shell_env, None, &HubLayer::default()).command_environment();
 
         let received = environment
             .into_iter()

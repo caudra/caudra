@@ -683,6 +683,7 @@ mod tests {
             })
             .unwrap();
         let listed = PeerInfo {
+            space: None,
             target: route.target(),
             session_id: route.session,
             name: REMOTE_NODE.into(),
@@ -700,6 +701,7 @@ mod tests {
         };
         connection
             .receive(MailFrame::Roster {
+                spaces: Default::default(),
                 peers: vec![listed],
             })
             .unwrap();

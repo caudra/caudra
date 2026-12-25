@@ -27,6 +27,8 @@ caudra space move project acme-api Acme
 caudra space new Release --in Acme --limits release.toml
 ```
 
+In the web UI, use `New space` on the [Spaces page](/docs/spaces/web/#create-a-space-on-the-page).
+
 A new space starts in YOLO and has no limits of its own. `--mode ask` or `--mode auto` picks another [permission mode](#permission-mode-of-a-space). `caudra space show Acme` lists what holds in a space and from which level it comes.
 
 ## What belongs to a space
@@ -38,7 +40,7 @@ Everything in this table has one home space. Without a choice of yours, that is 
 | [Projects](/docs/projects/) | Their sessions, [boards](/docs/board/), notes and browser profile come along when you move a project. |
 | [Memory collections](/docs/memory/global/#collections-and-spaces) | A collection shown everywhere is shown in every project of its space. |
 | [Computers](/docs/computers/) | An agent that creates a computer creates it in its own space. |
-| [Agents](/docs/messaging/) and their topics | Two spaces can each have an agent or a topic called `builds`. |
+| [Agents](/docs/messaging/#messaging-and-spaces) and their topics | Two spaces can each have an agent or a topic called `builds`. |
 | [Apps](/docs/apps/) | An app runs under the limits of its own space and of the agent that calls it. The space of the caller pays. |
 | [Saved secrets](/docs/secrets/) | A secret belongs to the space it was saved in. |
 
@@ -118,13 +120,15 @@ A session takes the mode when it starts or is opened again. An inner space does 
 
 ## Pause a space
 
-`caudra space pause Acme` stops the running turns and background work of a space and of every space inside it, and `caudra space resume Acme` lets them work again. A message you send to a paused session is refused with the name of the paused space.
+Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves. A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
+
+`caudra space pause Acme` pauses a space and every space inside it, and `caudra space resume Acme` lets them work again.
 
 ## Move or delete a space
 
 - `caudra space set Release --in Website` moves a space into another one, and `--name` renames it.
 - `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included.
-- `caudra space history` lists who changed what and when.
+- `caudra space history` lists who changed what and when. The [Spaces page](/docs/spaces/web/#see-who-changed-a-space) can also undo a change.
 
 `General` and the baseline of all spaces cannot be moved, renamed or deleted.
 

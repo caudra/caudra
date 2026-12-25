@@ -1270,7 +1270,9 @@ impl Decisions {
             let (spec, price) = (service.spec(&model), service.price(&model));
             let view = space.check_request(ModelUse::Decision, &spec, price)?;
             match &service.0.credential.account {
-                Some(account) => Ok(account.check(view.limits())?),
+                Some(account) => account
+                    .check(view.limits())
+                    .map_err(|blocked| space.refuse(blocked.into())),
                 None => Ok(()),
             }
         })
@@ -3752,10 +3754,11 @@ mod tests {
             .with_limits(ENDPOINT_NAME, serde_json::from_value(limits).unwrap())
             .unwrap();
         let answer = smol::block_on(ask_advice(&service.in_space(&space)));
-        assert!(
-            matches!(&answer, Some(Err(DecisionError::Blocked(reason))) if reason.ends_with(SIGNED_BY)),
-            "{answer:?}"
-        );
+        let Some(Err(DecisionError::Blocked(reason))) = answer else {
+            panic!("a blocked account: {answer:?}");
+        };
+        assert!(reason.ends_with(SIGNED_BY), "{reason}");
+        assert!(space.refusal_in(&reason).is_some());
         assert!(requests.lock().unwrap().is_empty());
     }
 

@@ -22,6 +22,10 @@ use super::matching::evidence;
 use super::sync::merge_candidates;
 use super::{ProjectsError, binding_location, bound, open, project_kind, refused, sweep_registry};
 
+/// Sessions under the space of each and the local id of the folder it worked
+/// in, which for a worktree is that of its repository.
+pub(crate) type SessionsByFolder = HashMap<(String, SpaceId), Vec<SessionId>>;
+
 pub struct ProjectOverview {
     pub record: ProjectRecord,
     /// The ids merged into it.
@@ -172,15 +176,26 @@ pub fn move_in(
     space: SpaceId,
     actor: &str,
 ) -> Result<usize, ProjectsError> {
-    let project = existing(&database.project_registry(), project)?.id;
     let sessions = sessions_by_folder(database)?;
-    let moved = database.spaces().atomically(|spaces| {
+    Ok(move_with(database, &sessions, project, space, actor)?)
+}
+
+/// [`move_to_space`] for a caller that asked git for the `sessions` of every
+/// folder before its own transaction.
+pub(crate) fn move_with(
+    database: &SessionDatabase,
+    sessions: &SessionsByFolder,
+    project: ProjectId,
+    space: SpaceId,
+    actor: &str,
+) -> Result<usize, ProjectRegistryError> {
+    let project = existing(&database.project_registry(), project)?.id;
+    database.spaces().atomically(|spaces| {
         let item = project.to_string();
         let former = spaces.tree()?.home(ItemKind::Project, &item);
         spaces.set_home(ItemKind::Project, &item, space, actor)?;
-        bring_along(database, &sessions, project, former, space, actor)
-    })?;
-    Ok(moved)
+        bring_along(database, sessions, project, former, space, actor)
+    })
 }
 
 /// Puts the tree that `hub` sent in place of this machine's own. A project
@@ -212,9 +227,9 @@ pub fn install_tree(state: &StateDir, hub: &str, sent: &HubTree) -> Result<(), P
 
 /// Moves what worked on `project` in its `former` space to its new `space`,
 /// `sessions` being those of every folder.
-fn bring_along(
+pub(crate) fn bring_along(
     database: &SessionDatabase,
-    sessions: &HashMap<(String, SpaceId), Vec<SessionId>>,
+    sessions: &SessionsByFolder,
     project: ProjectId,
     former: SpaceId,
     space: SpaceId,
@@ -240,15 +255,41 @@ fn bring_along(
     Ok(database.spaces().move_sessions(&along, space, actor)?)
 }
 
-/// The sessions of this machine under the space of each and the local id of the
-/// folder it worked in, which for a worktree is that of its repository.
+/// Those of `sessions` that work in a folder of `project`, in whichever space.
+pub(crate) fn working_on(
+    database: &SessionDatabase,
+    sessions: &SessionsByFolder,
+    project: ProjectId,
+) -> Result<Vec<SessionId>, ProjectRegistryError> {
+    let mut folders = database.project_registry().bindings()?;
+    folders.retain(|folder| folder.decision.project == Some(project));
+    Ok(sessions
+        .iter()
+        .filter(|((worked_in, _), _)| folders.iter().any(|folder| folder.local_id == *worked_in))
+        .flat_map(|(_, sessions)| sessions)
+        .copied()
+        .collect())
+}
+
 fn sessions_by_folder(
     database: &SessionDatabase,
-) -> Result<HashMap<(String, SpaceId), Vec<SessionId>>, ProjectRegistryError> {
+) -> Result<SessionsByFolder, ProjectRegistryError> {
+    by_folder(database, |_| true)
+}
+
+/// The sessions of this machine that are `wanted`. Blocks on storage and on
+/// git.
+pub(crate) fn by_folder(
+    database: &SessionDatabase,
+    wanted: impl Fn(SessionId) -> bool,
+) -> Result<SessionsByFolder, ProjectRegistryError> {
     let places = database.recorded_places()?;
     let mut folders = HashMap::<String, String>::new();
-    let mut sessions = HashMap::<(String, SpaceId), Vec<SessionId>>::new();
+    let mut sessions = SessionsByFolder::new();
     for session in database.local_session_locations()? {
+        if !wanted(session.id) {
+            continue;
+        }
         let Some(space) = database.spaces().session_space(session.id)? else {
             continue;
         };

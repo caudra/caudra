@@ -84,7 +84,8 @@ use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::restart::{
-    HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState, Resumer,
+    HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState, RestoredInterruption,
+    Resumer,
 };
 use crate::secrets::SecretVaults;
 use crate::session::anchor::{AnchorError, HistoryAnchor};
@@ -2099,7 +2100,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 SessionChanges::open(&mut store.session, &params.change_stores, &params.snapshots)
                     .recorder;
             let peer_session = peer_host.as_ref().and_then(|host| {
-                match host.register_with_controls(
+                match host.register_in(
                     PeerDescriptor {
                         session_id,
                         name: peer_name(&store.session.title),
@@ -2112,6 +2113,9 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     },
                     &params.config.messaging,
                     None,
+                    None,
+                    None,
+                    params.space.clone(),
                 ) {
                     Ok(session) => {
                         if let Err(error) = session.claim_handle() {
@@ -4402,6 +4406,7 @@ fn start_interrupted(
         nudge: Message::synthetic(nudge),
         starts: (restarter.is_some() && working) || handed,
         resume: resuming && working,
+        limited: false,
     });
     (held, InterruptedNotice::new(interruption, resuming))
 }
@@ -4416,8 +4421,23 @@ fn resume_choice(
         config.resume_interrupted,
         config.resume_max_age_hours,
         now_epoch(),
-        wakes_suppressed,
+        wakes_suppressed || config.leaves_interrupted,
     )
+}
+
+/// Drops the turn the session would take up again by itself, for a person who stopped the
+/// session or moved its conversation on. A later opening does not take it up either.
+async fn drop_held_turn(held: &RestoredInterruption, store: &Mutex<Option<SessionStore>>) {
+    if !held.resume_owed() {
+        return;
+    }
+    held.hold(None);
+    if let Some(store) = &mut *store.lock().await {
+        store.session.meta.open_run = None;
+        if let Err(error) = store.record_kept().await {
+            warn!(%error, "a dropped turn is still stored as open");
+        }
+    }
 }
 
 /// `mode`, unless a control has set the session's mode since.
@@ -7506,8 +7526,12 @@ mod tests {
             resume_interrupted: ResumeInterrupted::Auto,
             ..AgentConfig::default()
         };
-        let owed = [false, true].map(|handed| {
-            let (held, _) = start_interrupted(&interruption, &config, None, false, handed);
+        let left = AgentConfig {
+            leaves_interrupted: true,
+            ..config.clone()
+        };
+        let owed = [(false, &config), (true, &config), (true, &left)].map(|(handed, config)| {
+            let (held, _) = start_interrupted(&interruption, config, None, false, handed);
             let restored = RestoredInterruption::default();
             restored.hold(held);
             let owed = restored.resume_owed();
@@ -7516,7 +7540,11 @@ mod tests {
 
         assert_eq!(
             owed,
-            [(false, Some(false)), (true, Some(false))],
+            [
+                (false, Some(false)),
+                (true, Some(false)),
+                (false, Some(false))
+            ],
             "{WAKES_ONLY_HANDED}"
         );
     }

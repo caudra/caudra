@@ -19,17 +19,17 @@ use axum::{Extension, Json, Router};
 use caudra_agent::env_report::{EnvReport, Forwarding, HostVariable, forwarding, host_environment};
 use caudra_agent::secrets::scope::{
     ForeignEntry, delete_remembered_against, remember_against, remembered_names,
-    save_remembered_against,
+    save_remembered_against, space_of,
 };
 use caudra_agent::secrets::{SecretError, SecretValue, SecretVaults};
-use caudra_agent::spaces::of_session;
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::secrets::list_session_secrets;
-use caudra_storage::spaces::{GENERAL, scoped};
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{SpaceError, scoped};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -109,6 +109,9 @@ const EXPIRED: &str = "This secret expired, so it needs a new value";
 const EXPIRED_KIND: &str = "expired";
 const FOREIGN_ENTRY: &str = "[agent.shell_env] already sets this name. Send \"replace\": true to replace that entry with the secret";
 const FOREIGN_ENTRY_KIND: &str = "foreign_entry";
+const UNDECIDED: &str =
+    "The first message decides which space this session works in. Send one, then move the secret";
+const UNDECIDED_KIND: &str = "undecided_space";
 const NOT_MOVABLE: &str = "Only a session's secret moves to every session";
 const NOT_MOVABLE_KIND: &str = "not_movable";
 const NEVER_EXPIRES: &str = "A remembered secret never expires, so it needs no renewal";
@@ -304,11 +307,13 @@ fn secret_refusal(error: SecretError) -> Response {
         SecretError::NotFound(_) => (StatusCode::NOT_FOUND, UNKNOWN_SECRET, UNKNOWN_SECRET_KIND),
         SecretError::Expired(_) => (StatusCode::CONFLICT, EXPIRED, EXPIRED_KIND),
         SecretError::ForeignEntry(_) => (StatusCode::CONFLICT, FOREIGN_ENTRY, FOREIGN_ENTRY_KIND),
+        SecretError::Undecided => (StatusCode::CONFLICT, UNDECIDED, UNDECIDED_KIND),
         SecretError::Config(error) => return Refusal::from(error).into_response(),
         error @ (SecretError::Taken(_)
         | SecretError::UnreferenceablePath(_)
         | SecretError::Storage(_)
-        | SecretError::Space(_)) => {
+        | SecretError::Space(_)
+        | SecretError::Refused(_)) => {
             tracing::error!(%error, "a secret for the hub was not saved");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -776,7 +781,12 @@ async fn move_secret(
         &name,
         true,
         move |file, state_dir| {
-            let space = of_session(state_dir, session, None)?.unwrap_or(GENERAL);
+            // An ephemeral server stores its sessions apart from the spaces.
+            let held = SessionDatabase::open_state(state_dir)
+                .map_err(SpaceError::from)?
+                .spaces()
+                .session_space(session)?;
+            let space = space_of(state_dir, session, held)?;
             let secrets = SecretVaults::for_session(state_dir, session);
             remember_against(&secrets, file, &scoped(space, &moving), foreign(replace))
         },
@@ -817,11 +827,13 @@ mod tests {
     use std::env;
     use std::fs;
 
-    use caudra_agent::StoredSession;
     use caudra_agent::secrets::scope::{remembered_reference, save_remembered};
+    use caudra_agent::{StoredSession, spaces};
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::id::SpaceId;
     use caudra_storage::secrets::{is_remembered_secret, remembered_path};
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::{Value, json};
@@ -838,6 +850,8 @@ mod tests {
 
     const MODULE: &str = "manage::env::tests::";
     const MODEL: &str = "test/model";
+    const SPACE: &str = "Client";
+    const ACTOR: &str = "test";
     const LITERAL_NAME: &str = "AWS_PROFILE";
     const LITERAL: &str = "literal-canary-6b1e";
     const REFERENCE_NAME: &str = "DOCKER_HOST";
@@ -887,10 +901,15 @@ mod tests {
         }
 
         fn with(contents: &str) -> Self {
+            Self::on(TestServer::start_with_access, contents)
+        }
+
+        /// A node with the config `contents`, on the server `start` makes.
+        fn on(start: impl FnOnce(Access) -> TestServer, contents: &str) -> Self {
             let directory = TempDir::new().unwrap();
             let path = directory.path().join(CONFIG_FILE);
             fs::write(&path, format!("version = {CONFIG_VERSION}\n{contents}")).unwrap();
-            let server = TestServer::start_with_access(Access {
+            let server = start(Access {
                 config_path: Some(path.clone()),
                 ..Access::default()
             });
@@ -921,6 +940,26 @@ mod tests {
             let session = SessionId::generate();
             self.hold(session);
             session
+        }
+
+        /// A session stored in `space`, holding the secret `SESSION_NAME`.
+        fn session_in(&self, space: SpaceId) -> SessionId {
+            let mut session = StoredSession::new(MODEL, env!("CARGO_MANIFEST_DIR"));
+            session.set_space(Some(space));
+            session.save(self.state()).unwrap();
+            self.hold(session.id);
+            session.id
+        }
+
+        fn second_space(&self) -> SpaceId {
+            let space = NewSpace {
+                name: SPACE.to_owned(),
+                parent: ALL_SPACES,
+                limits: Limits::default(),
+                default_mode: None,
+            };
+            let database = spaces::open(self.state()).unwrap();
+            database.spaces().create(space, ACTOR).unwrap().id
         }
 
         /// Gives `session` the secret `SESSION_NAME`.
@@ -1376,7 +1415,7 @@ mod tests {
         assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
         assert!(node.session_expiry(session).unwrap() > expiry);
         let vault = SecretVaults::for_session(node.state(), session);
-        let injected = vault.overlay();
+        let injected = vault.overlay(GENERAL);
         assert_eq!(injected[0].1, REPLACED);
         let deleted = node.send(
             Method::DELETE,
@@ -1415,17 +1454,43 @@ mod tests {
     fn a_session_outside_general_moves_its_secret_to_its_own_space() {
         let node = Node::serving();
         let space = SpaceId::generate();
-        let mut session = StoredSession::new(MODEL, env!("CARGO_MANIFEST_DIR"));
-        session.set_space(Some(space));
-        session.save(node.state()).unwrap();
-        node.hold(session.id);
+        let session = node.session_in(space);
 
-        let moved = node.remember(session.id);
+        let moved = node.remember(session);
 
         assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
         assert!(!node.set().contains_key(SESSION_NAME));
         let key = scoped(space, SESSION_NAME);
         assert!(is_remembered_secret(node.state(), &key));
+    }
+
+    /// An ephemeral server stores its sessions apart from the spaces.
+    #[test]
+    fn an_ephemeral_server_knows_the_spaces_and_its_own_sessions() {
+        let node = Node::on(TestServer::start_ephemeral_with_access, "");
+        let space = node.second_space();
+
+        let moved = node.remember(node.session_in(space));
+        let refused = node.remember(node.session());
+
+        assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+        let key = scoped(space, SESSION_NAME);
+        assert!(is_remembered_secret(node.state(), &key));
+        assert_eq!(kind(&refused), UNDECIDED_KIND);
+    }
+
+    #[test]
+    fn a_session_without_a_space_keeps_its_secret_once_there_are_two() {
+        let node = Node::serving();
+        node.second_space();
+        let session = node.session();
+
+        let refused = node.remember(session);
+
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(kind(&refused), UNDECIDED_KIND);
+        assert!(node.session_expiry(session).is_some());
+        assert!(!node.set().contains_key(SESSION_NAME));
     }
 
     #[test_case(MOVE_PATH, NOT_MOVABLE_KIND ; "move")]
