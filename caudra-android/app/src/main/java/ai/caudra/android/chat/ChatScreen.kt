@@ -140,9 +140,9 @@ private const val PLACEHOLDER = "Message Caudra"
 private const val WELCOME_TITLE = "Start a new session"
 private const val WELCOME_BODY = "Choose where the agent works, then send your first message."
 private const val LOADING_PLACES = "Finding projects…"
-private const val NO_INCOGNITO = "Couldn’t open incognito here. This is a regular session."
-private const val INCOGNITO_OFFLINE = "This is a regular session. Reconnect, then tap Incognito."
-private const val INCOGNITO_PROJECT = "This is a regular session. Choose a project, then tap Incognito."
+private const val NO_INCOGNITO = "Couldn’t open incognito. Try again, or tap New session to choose another project."
+private const val INCOGNITO_OFFLINE = "Couldn’t open incognito. Check your connection, then try again."
+private const val INCOGNITO_PROJECT = "Couldn’t open incognito. Tap New session, choose a project, then tap Incognito."
 private const val WORKING_KEY = "working"
 private const val REPLY_PREVIEW_CHARS = 280
 private val replySpaces = Regex("\\s+")
@@ -270,23 +270,25 @@ internal fun ChatScreen(
     BackHandler(enabled = !reviewing, onBack = back)
     val privateTarget = state.place?.takeIf { startPrivate != null && state.sessionId == null && state.fresh == null && state.phase == Phase.Ready }
     var supported by remember(privateTarget?.key) { mutableStateOf<PrivateAccess?>(null) }
+    fun leave(reason: String) {
+        Toast.makeText(application, reason, Toast.LENGTH_LONG).show()
+        onBack()
+    }
     LaunchedEffect(privateTarget?.key) {
         if (privateTarget == null) return@LaunchedEffect
         val access = privateAccess(client, server, privateTarget)
         supported = access
         if (begin != Begin.Incognito) return@LaunchedEffect
+        if (access == null) return@LaunchedEffect leave(NO_INCOGNITO)
         begun()
-        if (access == null) controller.warn(NO_INCOGNITO)
-        else startPrivate?.invoke(PrivateStart(privateTarget, access, controller.models))
+        startPrivate?.invoke(PrivateStart(privateTarget, access, controller.models))
     }
     if (begin == Begin.Incognito) {
         LaunchedEffect(state.phase, state.place) {
             when {
-                state.phase is Phase.Offline -> controller.warn(INCOGNITO_OFFLINE)
-                state.phase == Phase.Ready && state.place == null -> controller.warn(INCOGNITO_PROJECT)
-                else -> return@LaunchedEffect
+                state.phase is Phase.Offline -> leave(INCOGNITO_OFFLINE)
+                state.phase == Phase.Ready && state.place == null -> leave(INCOGNITO_PROJECT)
             }
-            begun()
         }
         OpeningIncognito()
         return

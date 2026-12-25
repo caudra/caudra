@@ -147,7 +147,7 @@ With notifications on, a turn you start on the phone gets a progress card that u
 - To follow another session, press and hold its row or tap the bell in the chat. If the session is idle, the next turn must start within two minutes. You can follow up to eight sessions per hub.
 - On Android 16 and later, up to three sessions each have a Live Update with a progress bar, at the top of the notification shade. Sessions that wait for you get these places first.
 - Android groups the other sessions in one notification. Expand it to see each session. A session moves up when a Live Update ends or when it needs you.
-- Tap a card to open its chat. Tap `Unpin` or swipe a card away to stop following that session. Swiping the group away stops following every session in it.
+- Tap a card to open its chat. Tap `Unpin` to stop following that session. On Android 14 and later, you can also swipe a card away, or swipe the group away to stop following every session in it.
 
 When Live Updates are unavailable, the group holds every session. Open `Settings` > `Chat` > `Live progress` for these controls:
 
