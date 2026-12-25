@@ -1607,6 +1607,19 @@ impl Sender {
         self.external && self.route.host == OWNER_HOST
     }
 
+    /// Leaves of a sender in another space only the `name` its reader's space
+    /// knows it by, if any.
+    fn redact(&mut self, name: Option<String>) {
+        self.name = name.unwrap_or_default();
+        self.canonical_cwd = None;
+        self.hook = None;
+        // A node must still be present for the receiver to recognize hub-attested mail.
+        if let Some(node) = &mut self.node {
+            node.id.clear();
+            node.label.clear();
+        }
+    }
+
     fn redacted(&self) -> bool {
         self.node.as_ref().is_some_and(|node| node.id.is_empty())
     }
@@ -1630,13 +1643,10 @@ impl Sender {
             external: self.external,
             hook: self.hook.clone(),
             node: self.node.as_ref().map(|node| node.id.clone()),
-            token: self
-                .ingress_token
-                .as_ref()
-                .filter(|_| !self.redacted())
-                .cloned(),
+            token: self.ingress_token.clone(),
             node_label: self.node.as_ref().map(|node| node.label.clone()),
             hold: self.external_hold,
+            space: self.viewer,
         }
     }
 
@@ -1657,7 +1667,7 @@ impl Sender {
                 id,
             }),
             ingress_token: sender.token.clone(),
-            viewer: None,
+            viewer: Some(sender.space.unwrap_or(GENERAL)),
             external_hold: sender.hold,
         })
     }
@@ -2401,10 +2411,23 @@ impl PeerHost {
     /// A build-mode session in `cwd` the hub granted `handle`.
     #[cfg(all(test, unix))]
     pub(crate) async fn named(&self, cwd: &Path, handle: &str) -> PeerSession {
+        self.named_in(cwd, handle, SpaceContext::detached()).await
+    }
+
+    /// [`Self::named`] in `space`.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn named_in(
+        &self,
+        cwd: &Path,
+        handle: &str,
+        space: SpaceContext,
+    ) -> PeerSession {
         let session_id = SessionId::generate();
-        self.reserve_handle(session_id, handle).await.unwrap();
+        self.reserve_in(session_id, handle, space.held().space())
+            .await
+            .unwrap();
         let session = self
-            .register_with_controls(
+            .register_in(
                 PeerDescriptor {
                     session_id,
                     name: handle.into(),
@@ -2420,6 +2443,9 @@ impl PeerHost {
                     handle: Some(handle.into()),
                     ..StoredPeerControls::default()
                 }),
+                None,
+                None,
+                space,
             )
             .unwrap();
         session.claim_handle().unwrap();
@@ -5782,14 +5808,19 @@ impl HostInner {
 
     /// Where this host's mail goes: the hub of this machine's own server
     /// when the hub names the machine it welcomed this host on, else a
-    /// paired hub.
+    /// paired hub. From General it asks as a hub that knows no spaces reads
+    /// it.
     async fn hub_reach(&self, session: SessionId, space: SpaceId) -> HubReach {
         let Some((link, _)) = self.mail() else {
             return HubReach::Missing;
         };
-        let status = MailCommand::As {
-            actor: MailActor::Session { session, space },
-            request: Box::new(MailCommand::Status),
+        let status = if space == GENERAL {
+            MailCommand::Status
+        } else {
+            MailCommand::As {
+                actor: MailActor::Session { session, space },
+                request: Box::new(MailCommand::Status),
+            }
         };
         match link.command(status).await {
             CommandAnswer::Status { status } if status.hub.id == link.node().id => {
@@ -11308,7 +11339,8 @@ mod tests {
         assert!(minted_message_name(&sent[0].message_id));
     }
 
-    /// A hub that answers every command with `answer`.
+    /// A hub that knows no spaces and answers every command it reads with
+    /// `answer`.
     struct StatusHub {
         node: SenderNode,
         answer: CommandAnswer,
@@ -11351,8 +11383,11 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn command(&self, _command: MailCommand) -> MailFuture<'_, CommandAnswer> {
-            let answer = self.answer.clone();
+        fn command(&self, command: MailCommand) -> MailFuture<'_, CommandAnswer> {
+            let answer = match command {
+                MailCommand::As { .. } => CommandAnswer::refused(CLOSED),
+                _ => self.answer.clone(),
+            };
             Box::pin(async move { answer })
         }
     }

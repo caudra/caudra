@@ -39,7 +39,8 @@ Each stream starts with server information and a snapshot of all open sessions.
 | After the snapshot | `nodes` | [Node details](#node-events) for every node that changed since server startup. Omitted if none changed. |
 | After the snapshot | [Node lists](#node-lists) | Current lists for the server and linked nodes |
 | After the lists | `devices` | A clock such as `{"clock": 4}`. Later events advance it on browser sign-in, sign-out, expiry, or mobile push registration or removal. An open [Devices](/docs/serve/sign-in/#devices) list refreshes on each change. |
-| Last | `inbox` | The [inbox](/docs/messaging/web/#the-inbox) version, such as `{"version": 2}`, sent only when the server routes mail. Later events advance it when the inbox may have changed, and the page reads what it shows of the inbox again. |
+| After the devices | `inbox` | The [inbox](/docs/messaging/web/#the-inbox) version, such as `{"version": 2}`, sent only when the server routes mail. Later events advance it when the inbox may have changed, and the page reads what it shows of the inbox again. |
+| Last | `spaces` | The revision of the [spaces](/docs/spaces/), such as `{"revision": 12}`, sent only once you use spaces. Later events advance it when a space, its limits or what it holds changes, and the page reads the spaces again. |
 
 ## Node events
 
@@ -60,7 +61,7 @@ After `snapshot` and on each change, list events identify the server as `"self"`
 
 | Event | Example | When it changes |
 | --- | --- | --- |
-| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. |
+| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you use [spaces](/docs/spaces/), `spaces` on a project lists the IDs of its own space and of those it is shared with. |
 | `terminals` | `{"node": "self", "terminals": […]}` | Terminal starts, exits, or closes. Matches `GET /api/n/self/terminals`. |
 | `sessions` | `{"node": "self", "clock": 3}` | Creation, rename, pin, archive, deletion, or save ahead of another session. Opening, closing, changing holders, or going private also advances the clock. The page then lists the sessions again. |
 | `board` | `{"node": "self", "repository": "…", "clock": 7}` | The repository's [board](/docs/board/) changes. |
@@ -117,6 +118,7 @@ After `snapshot`, each changed session gets a `status` event such as `{"session"
 | `holder` | `"terminal"` for a TUI, `"server"` otherwise, or `null` when closed everywhere. `"stopping": true` marks a server-closed session still stopping. |
 | `held_by` | For a [linked process](/docs/serve/nodes/), `{"node": "…", "instance": "…", "kind": "tui", "pid": …, "tenure": …}`. `kind` is `"tui"`, `"headless"`, or `"server"`. `tenure` increases on takeover by another process behind the same instance, such as another TUI of a `caudra node`. |
 | `"offline": true` | The process disconnected. Sessions stay listed because they can still run there. |
+| `space` | ID of the session's [space](/docs/spaces/). Absent for `General`, and `null` if no space is decided yet. |
 | `subagents` | Each has `{"id": "…", "name": "…", "started_at_ms": …}` plus `"background"` when the holder reports whether it runs in the background. |
 | `shells` | Running command count including background commands. Omitted when unreported, for example by an older process. |
 | `running_shells` | Newest 8 running commands, oldest first. Omitted when none listed. Each has `{"call_id": "…", "started_at_ms": …}` for the starting tool call and Unix time in milliseconds. Unknown time is `0` or absent. `"subagent"` identifies a subagent call and `"task"` a background task. |

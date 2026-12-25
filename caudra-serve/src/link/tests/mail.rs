@@ -14,20 +14,22 @@ use caudra_agent::peers::hub::{
     CONTROL_NOT_GRANTED, MailStore, NewMail, QUEUED_AT_HUB, STALE_REVISION, SqliteMailStore,
 };
 use caudra_agent::peers::mail::{
-    CommandAnswer, LogChannel, MailCommand, MailFrame, read_frame, write_frame,
+    CommandAnswer, LogChannel, MailActor, MailCommand, MailFrame, read_frame, write_frame,
 };
 use caudra_agent::peers::{
     NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, RequestIdentity, STATUS_QUEUED,
     handle_address,
 };
 use caudra_config::{InboundPolicy, LinkConfig, LinkService, MessagingConfig};
-use caudra_link::control::Policy;
+use caudra_link::control::{Counter, MAIL_ACTOR_FEATURE, Policy, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{
-    AddressKind, Channel, ChannelKind, CloseCode, HubAddress, HubTrust, LinkError, OpenHeader,
+    AddressKind, Channel, ChannelKind, CloseCode, HubAddress, HubTrust, Link, LinkError,
+    LinkOptions, OpenHeader,
 };
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
+use caudra_storage::spaces::GENERAL;
 use futures_lite::AsyncWriteExt;
 use futures_lite::future::block_on;
 use http::{Method, StatusCode};
@@ -37,16 +39,18 @@ use test_case::test_case;
 use tokio::time;
 
 use super::headless::{parts, state_dir};
-use super::relay::{Process, ended, refusal};
+use super::relay::{Paired, Process, ended, refusal};
 use super::{
-    HUB_LABEL, LABEL_FIELD, Rig, SCOPES_FIELD, WAIT, WEBSOCKET_SCHEME, eventually, link_hub,
+    FIRST_EPOCH, HUB_LABEL, LABEL_FIELD, Rig, SCOPES_FIELD, WAIT, WEBSOCKET_SCHEME, eventually,
+    link_hub,
 };
 use crate::access::Scope;
 use crate::link::api::node_path;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::mail::MAX_MAIL_CHANNELS_PER_LINK;
-use crate::link::{LINK_PATH, LinkHub, mail_command};
+use crate::link::mail_client::{HUB_BEFORE_SPACES, command_over, mail_only_options};
+use crate::link::{LINK_PATH, LinkHub, hello as link_hello, mail_command};
 use crate::test_server::{TestServer, private_dir};
 use crate::{Access, Messaging};
 
@@ -66,6 +70,7 @@ const NEVER_PINNED: &str = "the hub never pinned the recipient's alias";
 const NEVER_DELIVERED: &str = "the hub never delivered the queued mail";
 const NEVER_QUEUED: &str = "the recipient queued no message to claim";
 const NEVER_FREED: &str = "a closed mail channel never left its slot to the next";
+const NEVER_READ: &str = "the hub read no command";
 const COMMAND_ID: u64 = 1;
 /// Longer than the five minutes a sender may retry a message.
 const QUEUED_FOR: Duration = Duration::from_secs(10 * 60);
@@ -296,7 +301,7 @@ async fn a_frame_that_breaks_the_protocol_closes_the_mail_channel() {
 /// A machine paired with a hub, whose node links there with messaging of
 /// its own.
 pub(super) struct Machine {
-    id: String,
+    pub(super) id: String,
     host: PeerHost,
     linked: Option<LinkedProcess>,
     auto_local: bool,
@@ -689,6 +694,87 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
         .map(|entry| entry.message.message.text.as_str())
         .collect();
     assert_eq!(texts, [TEXT]);
+}
+
+/// The command a hub reads once a mail client sent it `command`, or why the
+/// client sent none. The hub is of a build before spaces unless `offers`.
+async fn read_by_hub(offers: bool, command: MailCommand) -> Result<MailCommand, String> {
+    let (hub, _hub_state) = mail_hub(false);
+    let paired = Paired::with(&hub).await;
+    let mut greeting = link_hello(
+        paired.hub_session.local_identity(),
+        random_id().unwrap(),
+        ProcessKind::Server,
+    );
+    if !offers {
+        greeting.features.remove(MAIL_ACTOR_FEATURE);
+    }
+    let options = LinkOptions {
+        addresses: Vec::new(),
+        hello: greeting,
+        link_epoch: Counter(FIRST_EPOCH),
+        authorize: Arc::new(|_| Ok(())),
+    };
+    let (link, driver) = Link::start(paired.hub_session, options).unwrap();
+    tokio::spawn(driver);
+    let reading = tokio::spawn(async move {
+        let (_, responder) = link.accept().await.ok()?;
+        let mut channel = responder.accept().await.unwrap();
+        read_frame(&mut channel).await.unwrap();
+        let welcome = MailFrame::Welcome {
+            node: HUB_LABEL.to_owned(),
+            label: HUB_LABEL.to_owned(),
+            control: false,
+        };
+        write_frame(&mut channel, &welcome).await.unwrap();
+        let Some(MailFrame::Command { id, command }) = read_frame(&mut channel).await.unwrap()
+        else {
+            return None;
+        };
+        let answer = Box::new(CommandAnswer::Deleted);
+        write_frame(&mut channel, &MailFrame::Answer { id, answer })
+            .await
+            .unwrap();
+        Some(*command)
+    });
+    let store = LinkStore::open(paired.state.path()).unwrap();
+    let options = mail_only_options(&store, random_id().unwrap(), FIRST_EPOCH);
+
+    command_over(paired.node_session, options, HUB_LABEL.to_owned(), command)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(reading.await.unwrap().expect(NEVER_READ))
+}
+
+fn session_in(space: SpaceId) -> MailActor {
+    MailActor::Session {
+        session: SessionId::generate(),
+        space,
+    }
+}
+
+#[test_case(MailActor::Owner; "the_owner")]
+#[test_case(session_in(GENERAL); "a_session_in_general")]
+#[test_case(session_in(SpaceId::generate()); "a_session_of_another_space")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_hub_reads_whose_command_it_runs_unless_it_is_too_old_to(actor: MailActor) {
+    let elsewhere = matches!(actor, MailActor::Session { space, .. } if space != GENERAL);
+    let bare = log_of(TOPIC);
+    let command = MailCommand::As {
+        actor,
+        request: Box::new(bare.clone()),
+    };
+
+    let read = read_by_hub(true, command.clone()).await;
+    let read_before_spaces = read_by_hub(false, command.clone()).await;
+
+    assert_eq!(read, Ok(command));
+    let expected = if elsewhere {
+        Err(HUB_BEFORE_SPACES.to_owned())
+    } else {
+        Ok(bare)
+    };
+    assert_eq!(read_before_spaces, expected);
 }
 
 #[test]

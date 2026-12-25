@@ -636,6 +636,8 @@ mod commission_tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use caudra_config::MessagingConfig;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::messages::{CommissionState, MAX_GUIDANCE_BYTES, ReportKind};
     use serde_json::{Value, json};
@@ -648,7 +650,10 @@ mod commission_tests {
         MESSAGE_TOO_LARGE, NEXT_FIELD, TaskControl, carries_peer_text,
     };
     use crate::background::BackgroundTasks;
+    use crate::peers::hub::{HubHistory, MailRouter, RouterOptions, SqliteMailStore, attach_local};
+    use crate::peers::mail::SenderNode;
     use crate::peers::{PeerHost, PeerSession};
+    use crate::spaces::tests::space;
     use crate::tools::native::peers::{CommissionTool, READ_ONLY_COMMISSION, UNAVAILABLE};
     use crate::tools::registry::{PermissionIntent, Tool, ToolExecResult, ToolFailure};
     use crate::tools::schema::ToolInputErrorKind;
@@ -661,6 +666,8 @@ mod commission_tests {
     const REQUESTER: &str = "peer_planner";
     const ASSIGNEE: &str = "peer_builder";
     const ASSIGNEE_TARGET: &str = "@peer_builder";
+    const OUTSIDER: &str = "peer_outsider";
+    const HUB: &str = "hub";
     const TEXT: &str = "Fix the flaky linker step";
     const NOTE: &str = "Half the linker flags are checked.";
     const GUIDANCE: &str = "Also cover the error path.";
@@ -801,27 +808,42 @@ mod commission_tests {
     #[test]
     fn task_control_hides_foreign_commissions() {
         smol::block_on(async {
-            let fixture = Fixture::new(true).await;
+            let fixture = Fixture::new(false).await;
+            let cwd = fixture.directory.path();
+            let state = PeerHost::test_state(cwd);
+            let hub = MailRouter::with_history(
+                SqliteMailStore::open(&state).unwrap(),
+                SenderNode {
+                    id: HUB.into(),
+                    label: HUB.into(),
+                },
+                RouterOptions::default(),
+                HubHistory::open(&state, &MessagingConfig::default()).unwrap(),
+            );
+            attach_local(&hub, &fixture.host).unwrap();
             let id = fixture.request(KEYS[0]).await;
-            let outsider = fixture
-                .host
-                .named(fixture.directory.path(), "peer_outsider")
-                .await;
-            let ctx = fixture.ctx_of(&outsider, &AgentMode::Build);
-            for mut input in [
-                json!({"action":"status"}),
-                json!({"action":"cancel"}),
-                json!({"action":"guide", "message": GUIDANCE}),
-            ] {
-                input["task_id"] = json!(COMMISSION_ID);
-                let absent = control(&ctx, input.clone()).await;
-                input["task_id"] = json!(id);
-                let hidden = control(&ctx, input).await;
-                assert_eq!(hidden.failure, absent.failure);
-                assert_eq!(
-                    hidden.output.unwrap_err(),
-                    absent.output.unwrap_err().replace(COMMISSION_ID, &id)
-                );
+            let other = SpaceContext::enter(&state, None, space(&state, HUB)).unwrap();
+            let outsiders = [
+                fixture.host.named(cwd, OUTSIDER).await,
+                fixture.host.named_in(cwd, ASSIGNEE, other).await,
+            ];
+            for outsider in &outsiders {
+                let ctx = fixture.ctx_of(outsider, &AgentMode::Build);
+                for mut input in [
+                    json!({"action":"status"}),
+                    json!({"action":"cancel"}),
+                    json!({"action":"guide", "message": GUIDANCE}),
+                ] {
+                    input["task_id"] = json!(COMMISSION_ID);
+                    let absent = control(&ctx, input.clone()).await;
+                    input["task_id"] = json!(id);
+                    let hidden = control(&ctx, input).await;
+                    assert_eq!(hidden.failure, absent.failure);
+                    assert_eq!(
+                        hidden.output.unwrap_err(),
+                        absent.output.unwrap_err().replace(COMMISSION_ID, &id)
+                    );
+                }
             }
             assert_eq!(
                 fixture

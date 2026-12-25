@@ -179,6 +179,8 @@ pub struct Blocked {
 pub enum Refusal {
     #[error(transparent)]
     Blocked(#[from] Blocked),
+    #[error("{by} blocks {call}")]
+    BlockedCall { call: BlockedCall, by: LevelOwner },
     #[error("{by} does not allow every {}, and this call does not say which one it uses", .part.noun())]
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
@@ -467,7 +469,7 @@ impl EffectiveLimits {
     }
 
     /// Whether every level allows `item`, which a level may also know as
-    /// `alias`. A refusal names `item`.
+    /// `alias`. A refusal names `item`, unless the level blocks it as `alias`.
     pub fn check_either(
         &self,
         part: LimitPart,
@@ -477,11 +479,14 @@ impl EffectiveLimits {
         let refuses = |level: &&Arc<Level>| !level.allows(part, item, alias);
         match self.levels.iter().find(refuses) {
             None => Ok(()),
-            Some(level) => Err(Blocked {
-                part,
-                item: item.to_owned(),
-                by: level.owner.clone(),
-            }),
+            Some(level) => {
+                let alias = alias.filter(|_| level.allows(part, item, None));
+                Err(Blocked {
+                    part,
+                    item: alias.unwrap_or(item).to_owned(),
+                    by: level.owner.clone(),
+                })
+            }
         }
     }
 
@@ -736,6 +741,20 @@ mod tests {
                 Some("anthropic:work-hub"),
             )
             .unwrap();
+    }
+
+    #[test_case("work", "work"; "its_first_name")]
+    #[test_case("work-hub", "work-hub"; "its_other_name")]
+    #[test_case("*", "work"; "both")]
+    fn a_refusal_names_what_allow_can_take_back(blocked: &str, named: &str) {
+        let part = LimitPart::ProviderAccount;
+        let limits = json!({"provider_accounts": {"except": [blocked]}});
+        let refused = chain(&limits.to_string(), "{}").check_either(part, "work", Some("work-hub"));
+        let item = refused.unwrap_err().item;
+        assert_eq!(item, named);
+        let what = Allowance::Item { part, item };
+        let (limits, _) = allow(&from_value(limits).unwrap(), &what).unwrap();
+        assert!(limits.is_empty());
     }
 
     #[test]

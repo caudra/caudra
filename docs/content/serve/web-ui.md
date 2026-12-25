@@ -232,6 +232,7 @@ Each page has its own address, so Back, a reload, and a link reopen it:
 | `/nodes/<id>/mcp` | One machine's [MCP servers](/docs/serve/node-settings/#node-mcp-servers), and on a paired node, the servers its managing hub lends it |
 | `/nodes/<id>/env` | One machine's [variables and secrets](/docs/serve/node-settings/#node-env-and-secrets), and on a paired node, the entries its managing hub lends it |
 | `/nodes/<id>/memory` | One machine's [memory collections](/docs/memory/global/#the-memory-page) and notes |
+| `/hub/spaces` | The [Spaces page](/docs/spaces/web/): every space, its limits, what it holds, and what it has spent |
 | `/hub/providers` | The accounts the server keeps and [lends](/docs/serve/hub/#hub-provider-accounts) to nodes, `Sign in`, and its custom providers |
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](/docs/serve/hub/#hub-mcp-servers), and the nodes each one is assigned to |
 | `/hub/env` | The server's own variables and secrets, and the [entries it lends](/docs/serve/hub/#hub-env-and-secrets) to nodes |

@@ -90,9 +90,13 @@ pub enum EnterError {
 #[derive(Debug)]
 pub struct Guess {
     pub folder: PathBuf,
+    /// What this machine binds the folder under.
+    pub local_id: String,
     pub project: ProjectId,
     pub name: String,
-    /// The path of the space the project belongs to.
+    /// The space the project belongs to.
+    pub space: SpaceId,
+    /// The path of that space.
     pub home: String,
 }
 
@@ -239,8 +243,10 @@ fn space_among(
         },
         _ => EnterError::Unconfirmed(Box::new(Guess {
             folder: folder.tree.clone(),
+            local_id: folder.local_id.clone(),
             project: *nearest,
             name: project_name(database, *nearest)?,
+            space: home(nearest),
             home: tree.path(home(nearest)),
         })),
     })

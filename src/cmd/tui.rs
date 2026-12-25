@@ -840,9 +840,7 @@ fn asked_space(
     let Some(caller) = caller else {
         return Ok(named.map(|space| tree.find(space)).transpose()?);
     };
-    let home = spaces
-        .session_space(caller)?
-        .or((!tree.is_divided()).then_some(GENERAL));
+    let home = spaces.settled_space(caller)?;
     let asked = named.map_or(home, |space| tree.find(space).ok());
     ensure!(home.is_some() && asked == home, OWN_SPACE);
     Ok(home)
@@ -3281,8 +3279,10 @@ mod tests {
     fn only_yes_or_no_settles_a_folder(typed: &str, answer: Option<bool>, questions: usize) {
         let guess = Guess {
             folder: TEST_CWD.into(),
+            local_id: String::new(),
             project: ProjectId::generate(),
             name: PROJECT.to_owned(),
+            space: SpaceId::generate(),
             home: OTHER_SPACE.to_owned(),
         };
         let mut shown = Vec::new();

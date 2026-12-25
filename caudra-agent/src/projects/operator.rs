@@ -262,15 +262,28 @@ pub(crate) fn bring_along(
             registry.set_state(&folder.local_id, &confirmed, now_millis())?;
         }
     }
-    let folders = BoundFolders::read(&registry)?;
-    let along: Vec<_> = sessions
+    let along = working_on(database, sessions, project, Some(former))?;
+    Ok(database.spaces().move_sessions(&along, space, actor)?)
+}
+
+/// Those of `sessions` whose folder belongs to `project`, in `space` where one
+/// is given.
+pub(crate) fn working_on(
+    database: &SessionDatabase,
+    sessions: &SessionsByFolder,
+    project: ProjectId,
+    space: Option<SpaceId>,
+) -> Result<Vec<SessionId>, ProjectRegistryError> {
+    let folders = BoundFolders::read(&database.project_registry())?;
+    Ok(sessions
         .iter()
         .filter(|((local_id, place, held_by), _)| {
-            *held_by == former && folders.keeper(local_id, Some(place)) == Some(project)
+            space.is_none_or(|space| space == *held_by)
+                && folders.keeper(local_id, Some(place)) == Some(project)
         })
-        .flat_map(|(_, sessions)| sessions.iter().copied())
-        .collect();
-    Ok(database.spaces().move_sessions(&along, space, actor)?)
+        .flat_map(|(_, sessions)| sessions)
+        .copied()
+        .collect())
 }
 
 fn sessions_by_folder(

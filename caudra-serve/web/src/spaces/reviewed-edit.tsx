@@ -160,7 +160,8 @@ interface ReviewedDialogProps {
   quiet?: string
   /** The fields of the edit whose controls show their own problem. */
   fields?: string[]
-  /** Whether a phone shows it at full height, so it stays still while its content grows and shrinks. */
+  /** For an editor with much in it. A phone shows it at full height, so it stays still while its content grows and
+   * shrinks. The editor gives way to the review until three rows of it are left, then the review does. */
   fill?: boolean
   close: () => void
   testId: string
@@ -179,8 +180,8 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
           {detail !== undefined && <DialogDescription>{detail}</DialogDescription>}
         </DialogHeader>
         <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); void review.save() }}>
-          {children && <DialogBody className="flex flex-col gap-4">{children}</DialogBody>}
-          <div className="-mt-4 flex max-h-[40dvh] shrink-0 flex-col overflow-y-auto *:not-empty:mt-4">
+          {children && <DialogBody className={cn("flex flex-col gap-4 *:shrink-0", fill && "min-h-33 shrink-999")}>{children}</DialogBody>}
+          <div className="-mt-4 flex max-h-[40dvh] min-h-0 flex-col overflow-y-auto *:not-empty:mt-4">
             {review.changed && <Notice tone="warning" role="alert" data-testid="space-changed">{SPACE_CHANGED}</Notice>}
             {failure !== null && !fields.includes(failure.field ?? "") && (
               <Notice

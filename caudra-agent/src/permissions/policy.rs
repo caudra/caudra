@@ -1453,7 +1453,7 @@ impl PermissionManager {
         let Some(space) = self.space() else {
             return Ok(());
         };
-        let refused = |refusal: Refusal| PermissionPolicyError(refusal.to_string());
+        let refused = |refusal: Refusal| PermissionPolicyError(space.refuse(refusal).to_string());
         let view = space.current().map_err(refused)?;
         let websites = request
             .resources
@@ -1473,7 +1473,10 @@ impl PermissionManager {
                 || configured_file_denial(denial, &files, &project)?
                     .is_some_and(|denial| permission_rule_intersects_request(&denial, &files))
             {
-                return Err(PermissionPolicyError(format!("{owner} blocks {call}")));
+                return Err(refused(Refusal::BlockedCall {
+                    call: call.clone(),
+                    by: owner.clone(),
+                }));
             }
         }
         Ok(())

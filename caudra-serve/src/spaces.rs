@@ -307,7 +307,9 @@ impl Fields {
             }
             SpaceError::Fixed(_) => conflict(FIXED_KIND),
             SpaceError::AliasConflict { .. } | SpaceError::Taken(_) => conflict(NAME_CLASH_KIND),
-            SpaceError::Changed | SpaceError::NoUndo => conflict(UNDO_REFUSED_KIND),
+            SpaceError::Changed | SpaceError::NoUndo | SpaceError::Limits(_) => {
+                conflict(UNDO_REFUSED_KIND)
+            }
             SpaceError::Managed => conflict(MANAGED_KIND),
             _ => Refusal::unreadable(error),
         }

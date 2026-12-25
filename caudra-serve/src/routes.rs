@@ -15,6 +15,7 @@ use caudra_integrations::Hub;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
 use caudra_storage::id::{Node as NodeKind, canonical_id};
+use caudra_storage::spaces::is_divided;
 use http::header::InvalidHeaderValue;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
@@ -28,7 +29,7 @@ use hyper::ext::Protocol;
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::time;
+use tokio::{task, time};
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{Action, Requester, Resource, Target, authorize};
@@ -527,13 +528,19 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
     }
 }
 
+/// Refuses a session once this machine has a space besides General, because
+/// these routes show every space.
 async fn require_mail_owner(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
     if auth::caller(&state, &request).session.is_some() {
-        return StatusCode::FORBIDDEN.into_response();
+        let state_dir = state.state_dir.clone();
+        let divided = task::spawn_blocking(move || is_divided(&state_dir)).await;
+        if !matches!(divided, Ok(Ok(false))) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     next.run(request).await
 }

@@ -15,22 +15,25 @@ use std::time::Instant;
 use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::pstack;
 use caudra_agent::memory::store::collection_dir;
+use caudra_agent::origin_capture::SESSION_VARIABLE;
+use caudra_agent::peers::hub::OWNER_ONLY;
 use caudra_agent::projects::MARKER_PATH;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent, WakeLimits};
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope};
-use caudra_storage::id::AgentId;
+use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::secrets::save_remembered_secret;
 use caudra_storage::spaces;
 use serde_json::{Deserializer, Value, json};
+use test_case::test_case;
 
-use super::WAIT;
 use super::space_hub::{
     GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step, run,
 };
+use super::{Home, WAIT};
 
 /// The spaces around the owner. An agent in General may still open every project's folder.
 const NEIGHBORS: [&str; 3] = [OUTER, INNER, SIBLING];
@@ -95,7 +98,7 @@ const RESULT: &str = "Result:";
 enum Reach {
     /// Nothing a space holds, for this reason.
     Nothing(&'static str),
-    /// Only what its own space holds, as this test in `caudra-agent` shows.
+    /// Only what its own space holds, as this test shows.
     Covered(&'static str),
     /// Not kept to one space yet.
     Open(&'static str),
@@ -881,6 +884,28 @@ impl Hub {
     }
 }
 
+/// The Rust sources of this crate and of those beside it.
+fn sources() -> String {
+    let mut sources = String::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut folders: Vec<PathBuf> = fs::read_dir(root)
+        .expect("the workspace")
+        .map(|member| member.expect("a member").path().join("src"))
+        .chain(["src", "tests"].map(|own| root.join(own)))
+        .collect();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten() {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                sources += &fs::read_to_string(path).expect("a source");
+            }
+        }
+    }
+    sources
+}
+
 #[test]
 fn every_tool_and_every_module_call_says_what_it_reaches() {
     let modules = MODULE_DOCS.iter().copied().chain([&pstack::DOC]);
@@ -898,14 +923,48 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
         .flatten()
         .flat_map(|(calls, _)| calls.iter().map(ToString::to_string))
         .collect();
+    let sources = sources();
     for (reach, names) in REACHES {
         let (Nothing(listed) | Covered(listed) | Open(listed)) = reach;
+        if let Covered(test) = reach {
+            let (_, name) = test.rsplit_once("::").expect("a test in a module");
+            let exists = sources.contains(&format!("fn {name}("));
+            assert!(exists, "{test} does not exist");
+        }
         for name in *names {
             let new = told.insert((*name).to_owned());
             assert!(new, "{name} is listed twice, the second time as {listed}");
         }
     }
     assert_eq!(told, exist);
+}
+
+/// Whether `command` in the shell of a session tells its agent to leave it to the owner.
+fn refused_in_a_session(home: &Home, command: &[&str]) -> bool {
+    let mut command = home.caudra(command);
+    let session = SessionId::generate().to_string();
+    let output = command.env(SESSION_VARIABLE, session).output();
+    String::from_utf8_lossy(&output.expect("caudra runs").stderr).contains(OWNER_ONLY)
+}
+
+#[test_case(&["message", "log"]; "message_log")]
+#[test_case(&["message", "check"]; "message_check")]
+#[test_case(&["agents", "list"]; "agents_list")]
+#[test_case(&["commissions", "list"]; "commissions_list")]
+fn a_session_manages_messages_only_while_general_is_the_only_space(command: &[&str]) {
+    let home = Home::new();
+
+    let alone = refused_in_a_session(&home, command);
+    run(&mut home.caudra(&["space", "new", OWNER]));
+
+    assert_eq!((alone, refused_in_a_session(&home, command)), (false, true));
+}
+
+#[test_case(&["agents", "create", "--cwd", "/", "--limits", "limits.toml"]; "create")]
+#[test_case(&["agents", "edit", "deployer", "--limits", "limits.toml"]; "edit")]
+#[test_case(&["agents", "edit", "deployer", "--no-limits"]; "edit_to_none")]
+fn a_session_never_sets_the_limits_of_an_agent(command: &[&str]) {
+    assert!(refused_in_a_session(&Home::new(), command));
 }
 
 #[test]

@@ -101,7 +101,7 @@ pub fn held_back(space: &SpaceContext, model: &Model) -> Option<Refusal> {
 
 /// Whether anyone knows what `model` costs. Only one that runs on the user's
 /// own hardware, or that a provider lists or the user declares as free, is.
-pub(crate) fn price(model: &Model) -> Price {
+pub fn price(model: &Model) -> Price {
     if model.billed_cost(&TokenUsage::default(), false).is_some() {
         return Price::Known;
     }
@@ -132,7 +132,7 @@ fn spend(model: &Model, usage: &TokenUsage, fast: bool) -> SpaceSpend {
 
 /// A request a space let out, until it is charged.
 pub(crate) struct Bill<'a> {
-    space: SpaceContext,
+    pub(crate) space: SpaceContext,
     model: &'a Model,
     fast: bool,
     messages: &'a [Message],
@@ -242,6 +242,7 @@ impl CacheWarm for ChargedWarm {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart};
     use caudra_storage::StateDir;
     use caudra_storage::chains::day_of;
     use caudra_storage::sessions::SessionDatabase;
@@ -277,6 +278,8 @@ mod tests {
         Uses(TokenUsage),
         /// Begins to answer and hangs.
         Hangs,
+        /// Finds its only account blocked.
+        Refuses,
     }
 
     struct Fake {
@@ -306,6 +309,7 @@ mod tests {
                         event_tx.send(ProviderEvent::ResponseHead)?;
                         future::pending().await
                     }
+                    Reply::Refuses => Err(blocked_account().into()),
                 }
             })
         }
@@ -380,6 +384,14 @@ mod tests {
         }
     }
 
+    fn blocked_account() -> Refusal {
+        Refusal::Blocked(Blocked {
+            part: LimitPart::ProviderAccount,
+            item: "anthropic:work".into(),
+            by: LevelOwner::Task("scout".into()),
+        })
+    }
+
     fn prompt_estimate() -> u64 {
         (PROMPT.len() + Value::Null.to_string().len()) as u64 / BYTES_PER_TOKEN
     }
@@ -409,6 +421,18 @@ mod tests {
             Err(AgentError::Refused(refusal)) if matches!(*refusal, Refusal::Spent { .. })
         ));
         assert_eq!(fixture.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_space_finds_the_blocked_account_a_provider_answered_with() {
+        let fixture = Fixture::new("{}", Reply::Refuses);
+        let opts = fixture.opts();
+        let space = opts.space.clone().unwrap();
+        let refused = smol::block_on(fixture.send(opts)).unwrap_err();
+        assert_eq!(
+            space.refusal_in(&refused.user_message()),
+            Some(blocked_account())
+        );
     }
 
     #[test]

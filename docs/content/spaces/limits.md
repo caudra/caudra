@@ -20,11 +20,11 @@ flowchart TD
 - The baseline holds for every space, `General` included.
 - A change applies at once. A turn that is already running follows it from its next tool call and its next model request.
 
-Only you change limits. An agent that runs `caudra space set` in its shell is refused.
+Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). An agent that runs `caudra space set` in its shell is refused.
 
 ## Write limits in a file
 
-`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format.
+`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format. A file without any limits is refused. To remove all limits of a space, run `caudra space set <space> --limits none`.
 
 ```toml
 effort = "high"

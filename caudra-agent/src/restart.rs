@@ -974,21 +974,24 @@ pub fn job_line(job: &InterruptedJob, resumed: bool) -> String {
 }
 
 /// The limit that ended a turn the session takes up again by itself, unless a person stopped it.
+/// `model_held` says whether the space holds back the model of the turn. A budget that lets it run
+/// refused another one, such as the one for compaction, and would refuse it again at once.
 pub(crate) fn held_end(
     result: &Result<DoneReason, AgentError>,
     resume_interrupted: ResumeInterrupted,
     cancelled: bool,
+    model_held: impl FnOnce() -> bool,
 ) -> Option<&Refusal> {
-    match result {
-        Err(AgentError::Refused(refusal))
-            if refusal.is_temporary()
-                && resume_interrupted == ResumeInterrupted::Auto
-                && !cancelled =>
-        {
-            Some(refusal)
-        }
-        _ => None,
-    }
+    let Err(AgentError::Refused(refusal)) = result else {
+        return None;
+    };
+    let goes_on = resume_interrupted == ResumeInterrupted::Auto
+        && !cancelled
+        && match **refusal {
+            Refusal::Paused { .. } => true,
+            _ => refusal.is_temporary() && model_held(),
+        };
+    goes_on.then_some(refusal)
 }
 
 /// What resumes the turn `refusal` ended.
@@ -1413,16 +1416,21 @@ mod tests {
         assert_eq!(nudge.lines().nth(2), Some(LIMIT_LINE));
     }
 
-    #[test_case(paused(), ResumeInterrupted::Auto, false => true; "a_pause")]
-    #[test_case(paused(), ResumeInterrupted::Auto, true => false; "a_pause_beside_a_persons_stop")]
-    #[test_case(paused(), ResumeInterrupted::Ask, false => false; "a_pause_under_ask")]
-    #[test_case(Refusal::Gone, ResumeInterrupted::Auto, false => false; "a_lasting_limit")]
+    #[test_case(paused(), ResumeInterrupted::Auto, false, true => true; "a_pause")]
+    #[test_case(paused(), ResumeInterrupted::Auto, false, false => true; "a_pause_that_is_over")]
+    #[test_case(paused(), ResumeInterrupted::Auto, true, true => false; "a_pause_beside_a_persons_stop")]
+    #[test_case(paused(), ResumeInterrupted::Ask, false, true => false; "a_pause_under_ask")]
+    #[test_case(spent(), ResumeInterrupted::Auto, false, true => true; "a_spent_budget")]
+    #[test_case(spent(), ResumeInterrupted::Auto, false, false => false; "a_budget_another_model_spent")]
+    #[test_case(Refusal::Gone, ResumeInterrupted::Auto, false, true => false; "a_lasting_limit")]
     fn only_a_passing_limit_holds_a_turn(
         refusal: Refusal,
         resume_interrupted: ResumeInterrupted,
         cancelled: bool,
+        model_held: bool,
     ) -> bool {
-        held_end(&Err(refusal.into()), resume_interrupted, cancelled).is_some()
+        let ended = Err(refusal.into());
+        held_end(&ended, resume_interrupted, cancelled, || model_held).is_some()
     }
 
     #[test_case("<system-reminder>\n# Background work\n</system-reminder>"; "another_reminder")]

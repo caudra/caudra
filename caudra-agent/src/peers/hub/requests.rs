@@ -13,6 +13,7 @@ use caudra_storage::messages::{
     RequestNamespace, Reserved, SCRIPT_PRINCIPAL, STALE_ATTEMPT_MS, check_request_key,
 };
 pub use caudra_storage::messages::{INVALID_REQUEST_KEY, MAX_REQUEST_KEY_BYTES};
+use caudra_storage::spaces::GENERAL;
 use serde::{Deserialize, Serialize};
 
 use super::super::{
@@ -473,8 +474,8 @@ impl ExternalSender {
                     self.node.id
                 );
                 match self.viewer {
-                    Some(space) => format!("{space}/{script}"),
-                    None => script,
+                    Some(space) if space != GENERAL => format!("{space}/{script}"),
+                    _ => script,
                 }
             }
         }

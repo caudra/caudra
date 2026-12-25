@@ -4,7 +4,7 @@
 //! consumer group patterns with the same grammar sessions subscribe with.
 
 pub const MAX_PATTERNS: usize = 16;
-const MAX_TOPIC_BYTES: usize = 128;
+pub(crate) const MAX_TOPIC_BYTES: usize = 128;
 const MAX_SEGMENTS: usize = 8;
 const SEPARATOR: char = '.';
 const ANY_SEGMENT: &str = "*";

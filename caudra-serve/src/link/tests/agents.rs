@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::{slice, thread};
 
 use caudra_agent::AgentMode;
 use caudra_agent::native::WirePeerDecision;
@@ -21,12 +21,16 @@ use caudra_agent::peers::{
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
-use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef};
+use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef, SpaceId};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
     MessageSender, NewMessage, WorkState, Worker,
 };
-use caudra_storage::sessions::{OpenSession, PermissionMode};
+use caudra_storage::sessions::{OpenSession, PermissionMode, SessionDatabase};
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{
+    ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, scoped,
+};
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -45,7 +49,8 @@ use super::{
 use crate::access::{Refusal, Scope};
 use crate::agents::{
     AGENT_PATH, AGENTS_PATH, ALIAS_RETIRED, AgentView, CreateAgent, EditAgent,
-    MESSAGING_STATUS_PATH, RECLAIM_MISMATCH, REVISION_CONFLICT, ReclaimAlias,
+    MESSAGING_STATUS_PATH, PAUSE_PATH, RECLAIM_MISMATCH, RESUME_PATH, REVISION_CONFLICT,
+    ReclaimAlias, SPACE_REFUSED,
 };
 use crate::commissions::{
     APPROVE_PATH, COMMISSION_NOT_FOUND, COMMISSION_PATH, COMMISSIONS_PATH, CommissionList,
@@ -59,7 +64,7 @@ use crate::inbox::{
     WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
 use crate::link::routing::CONTROL_PAUSED;
-use crate::link::wake::{NODE_REVOKED, NODE_STOPPED};
+use crate::link::wake::{NO_AGENT_HOST, NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
 use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
@@ -67,6 +72,7 @@ use crate::mail_tokens::{
 };
 use crate::node_instance::NodeClaim;
 use crate::test_server::{Reply, TestServer, private_dir};
+use crate::workbench::page::encoded;
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
 };
@@ -118,6 +124,9 @@ const NEVER_LISTED_WORK: &str = "the inbox never listed the paused work";
 const NEVER_LISTED_APPROVAL: &str = "the inbox never listed the blocked conversation";
 const NO_LOCATOR: &str = "a claimed commission must show where it runs";
 const TOKEN_KEY: &str = "\"token\"";
+const SPACE: &str = "Release";
+const OTHER_SPACE: &str = "Client";
+const TESTER: &str = "tester";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -364,8 +373,18 @@ fn create(
     node: Option<String>,
     definition: AgentDefinition,
 ) -> AgentView {
+    create_in(rig, None, alias, node, definition)
+}
+
+fn create_in(
+    rig: &Rig,
+    space: Option<SpaceId>,
+    alias: Option<&str>,
+    node: Option<String>,
+    definition: AgentDefinition,
+) -> AgentView {
     let request = CreateAgent {
-        space: None,
+        space,
         alias: alias.map(str::to_owned),
         node,
         definition,
@@ -377,6 +396,45 @@ fn create(
     );
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     serde_json::from_str(&reply.body).unwrap()
+}
+
+/// A space of the hub besides General.
+fn new_space(rig: &Rig, name: &str) -> SpaceId {
+    let space = NewSpace {
+        name: name.to_owned(),
+        parent: ALL_SPACES,
+        limits: Limits::default(),
+        default_mode: None,
+    };
+    let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
+    database.spaces().create(space, TESTER).unwrap().id
+}
+
+/// An agent of the space `SPACE` that sessions in General may write to, with
+/// the name they reach it by. The host of its node, the hub's own, opens none.
+fn shared_agent(rig: &Rig) -> (AgentId, String) {
+    let space = new_space(rig, SPACE);
+    let definition = definition(rig.hub.state_dir.persistent_path());
+    let agent = create_in(rig, Some(space), Some(ALIAS), None, definition)
+        .agent
+        .id;
+    let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
+    let access = Some(ItemAccess::Use);
+    (database.spaces())
+        .share(
+            SpaceItem::Agent,
+            &agent.to_string(),
+            GENERAL,
+            access,
+            TESTER,
+        )
+        .unwrap();
+    (agent, format!("{ALIAS}#{agent}"))
+}
+
+/// `name` in the space `space` as the owner writes it.
+fn named(space: &str, name: &str) -> String {
+    format!("{space}/{name}")
 }
 
 /// Sends `TEXT` to `alias` from a session on another linked machine.
@@ -762,14 +820,15 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     assert_eq!(inbox_summary(&rig), totals(0, 0, 0, 0));
 }
 
-/// Queues work on the hub's history that a member claimed and screening
-/// paused, as a node's member reports it.
-fn paused_work(rig: &Rig, count: usize) {
+/// Queues work on the hub's history for a group of `space` that a member
+/// claimed and screening paused, as a node's member reports it.
+fn paused_work(rig: &Rig, space: SpaceId, count: usize) {
+    let group = scoped(space, WORK_GROUP);
     let now = u64::try_from(Timestamp::now().as_millisecond()).unwrap();
     let retention = history_retention(&MessagingConfig::default());
     let mut log = MessageLog::open(&rig.hub.state_dir, &retention, now).unwrap();
     log.create_group(
-        WORK_GROUP,
+        &group,
         &[WORK_TOPIC.to_owned()],
         &GroupPolicy::default(),
         now,
@@ -784,7 +843,7 @@ fn paused_work(rig: &Rig, count: usize) {
     for index in 0..count {
         let message = NewMessage {
             message_id: format!("{WORK_PUBLISHER}-{index}"),
-            audience: MessageAudience::Topic(WORK_TOPIC.to_owned()),
+            audience: MessageAudience::Topic(scoped(space, WORK_TOPIC)),
             sender: MessageSender {
                 route: WORK_PUBLISHER.to_owned(),
                 session: WORK_PUBLISHER.to_owned(),
@@ -799,6 +858,7 @@ fn paused_work(rig: &Rig, count: usize) {
                 token: None,
                 node_label: None,
                 hold: false,
+                space: None,
             },
             text: TEXT.to_owned(),
             reply_to: None,
@@ -807,7 +867,7 @@ fn paused_work(rig: &Rig, count: usize) {
         };
         log.record_publication(&message, &[], usize::MAX).unwrap();
         let claimed = log
-            .claim_work(&worker, &[WORK_GROUP.to_owned()], now, |_| true)
+            .claim_work(&worker, slice::from_ref(&group), now, |_| true)
             .unwrap()
             .unwrap();
         log.pause_work(
@@ -825,7 +885,7 @@ fn paused_work(rig: &Rig, count: usize) {
 fn the_inbox_summary_counts_paused_work_beyond_the_list_cap_without_previews() {
     let rig = routing_mail(None);
     let count = MAX_PAUSED_WORK + 1;
-    paused_work(&rig, count);
+    paused_work(&rig, GENERAL, count);
     assert_eq!(listed_inbox(&rig).more.work_review, 1);
     assert_eq!(inbox_summary(&rig), totals(0, 0, 0, count));
 }
@@ -855,7 +915,7 @@ fn the_inbox_lists_paused_group_work_its_owner_retries_or_cancels(
     let rig = routing_mail(None);
     let mut versions = StatusStream::open(&rig);
     let opened = inbox_version(&mut versions, &rig, 0);
-    paused_work(&rig, 1);
+    paused_work(&rig, GENERAL, 1);
     let mut item = None;
     eventually(NEVER_LISTED_WORK, || {
         item = paused_item(&rig);
@@ -894,6 +954,35 @@ fn the_inbox_lists_paused_group_work_its_owner_retries_or_cancels(
     inbox_version(&mut versions, &rig, opened + 1);
     assert_eq!(paused_item(&rig), None);
     assert_eq!(inbox_summary(&rig), totals(0, 0, 0, 0));
+}
+
+#[test]
+fn the_inbox_names_an_agent_with_its_space_and_who_wrote_to_it_from_another() {
+    let rig = routing_mail(None);
+    let (agent, shared) = shared_agent(&rig);
+    let sender = Machine::linked(&rig);
+
+    mail(&sender, &shared);
+    noted(&rig, &agent, NO_AGENT_HOST);
+
+    let problem = listed_inbox(&rig).items.pop().unwrap();
+    let from = problem.sender.unwrap();
+    assert_eq!(problem.alias, Some(named(SPACE, ALIAS)));
+    assert_eq!(
+        from.sender_machine.map(|machine| machine.id),
+        Some(sender.id.clone())
+    );
+    assert!(!from.sender_name.is_empty());
+}
+
+#[test]
+fn paused_work_of_a_group_outside_general_names_its_space() {
+    let rig = routing_mail(None);
+    paused_work(&rig, new_space(&rig, SPACE), 1);
+
+    let work = paused_item(&rig).unwrap().work.unwrap();
+
+    assert_eq!(work.group, named(SPACE, WORK_GROUP));
 }
 
 #[test]
@@ -1042,6 +1131,65 @@ fn a_restarted_node_process_wakes_the_same_conversation_without_a_duplicate() {
         [&opens[0]["generation"], &opens[1]["generation"]],
         [&json!(1), &json!(2)]
     );
+}
+
+#[test]
+fn resuming_an_agent_outside_general_wakes_it_for_the_mail_of_its_pause() {
+    let rig = routing_mail(None);
+    let (agent, shared) = shared_agent(&rig);
+    let change = |path| {
+        let name = encoded(&named(SPACE, ALIAS));
+        let changed = rig.send(Method::POST, &at(path, &name), None);
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    };
+    change(PAUSE_PATH);
+    let sender = Machine::linked(&rig);
+    mail(&sender, &shared);
+
+    change(RESUME_PATH);
+
+    noted(&rig, &agent, NO_AGENT_HOST);
+}
+
+#[test]
+fn an_agent_is_named_with_its_space_or_by_an_alias_no_other_space_has() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let new = |space| {
+        create_in(
+            &rig,
+            space,
+            Some(ALIAS),
+            Some(machine.id.clone()),
+            machine.definition(),
+        )
+    };
+    let show = |name: &str| rig.send(Method::GET, &at(AGENT_PATH, &encoded(name)), None);
+    let shown = |name: &str| -> AgentView { serde_json::from_str(&show(name).body).unwrap() };
+    let space = new_space(&rig, SPACE);
+    let agent = new(Some(space));
+
+    assert_eq!(agent.space, space);
+    assert_eq!(shown(ALIAS), agent);
+
+    let other = new(Some(new_space(&rig, OTHER_SPACE)));
+    let ambiguous = show(ALIAS);
+    let general = new(None);
+
+    assert_eq!(
+        ambiguous.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        ambiguous.body
+    );
+    assert_eq!(reason(&ambiguous), SPACE_REFUSED);
+    for space in [SPACE, OTHER_SPACE] {
+        let name = named(space, ALIAS);
+        assert!(ambiguous.body.contains(&name), "{}", ambiguous.body);
+    }
+    assert_eq!(shown(ALIAS), general);
+    assert_eq!(shown(&named(SPACE, ALIAS)), agent);
+    assert_eq!(shown(&named(OTHER_SPACE, ALIAS)), other);
 }
 
 #[test]
@@ -1304,6 +1452,23 @@ fn an_approved_commission_wakes_its_assignee_which_claims_it_and_leaves_the_inbo
             .collect::<Vec<_>>(),
         [id]
     );
+}
+
+#[test]
+fn a_commission_names_a_party_outside_general_with_its_space() {
+    let commissioning = Commissioning::new();
+    let assignee = commissioning.request().commission.assignee;
+    let space = new_space(&commissioning.rig, SPACE);
+    SessionDatabase::open_state(&commissioning.rig.hub.state_dir)
+        .unwrap()
+        .spaces()
+        .move_agent(assignee, space, TESTER)
+        .unwrap();
+
+    let waiting = commissioning.awaiting().unwrap();
+
+    assert_eq!(waiting.assignee_alias, Some(named(SPACE, ALIAS)));
+    assert_eq!(waiting.requester_alias.as_deref(), Some(REQUESTER_ALIAS));
 }
 
 #[test]

@@ -25,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_agent::projects::binding_location;
 use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
 use caudra_agent::worktree::{
     self, Backend, Changes, Created, FreshWorktree, NewWorktree, Removal, RemoveRequest,
@@ -37,10 +38,12 @@ use caudra_files::scm::ops;
 use caudra_files::scm::remote::NamedWebRemote;
 use caudra_files::scm::repo::Repo;
 use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
-use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::origin_spool::OriginSpool;
 use caudra_storage::paths::home;
+use caudra_storage::project_registry::{BindingState, ProjectRegistryError};
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionLease, SessionLocation};
+use caudra_storage::spaces::ItemKind;
 use caudra_storage::state::{SCOPE_GLOBAL, StateKey, StateStore};
 use caudra_storage::worktree_origins::WorktreeOrigin as StoredWorktreeOrigin;
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
@@ -620,6 +623,10 @@ pub(crate) struct Project {
     pub worktrees: Option<Vec<Worktree>>,
     /// The sessions in none of its checkouts.
     pub sessions: Vec<ProjectSession>,
+    /// The space it belongs to, then those it is shared with. Empty while
+    /// there is only General, and where its folder is bound to no project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SpaceId>,
     #[serde(skip)]
     repository: Option<RepositoryKey>,
 }
@@ -1722,10 +1729,14 @@ impl Projects {
         }
         self.watch_checkouts(found.values().filter_map(|found| found.repository.as_ref()));
         let origins = self.worktree_origins(&found, &visible);
+        let mut spaces = self.project_spaces(found.keys());
         let mut hosts = CodeHosts::after(mem::take(&mut *self.code_hosts()));
         let listed: Vec<Project> = found
             .into_iter()
-            .map(|(root, found)| project(root, found, &mut hosts, &origins))
+            .map(|(root, found)| Project {
+                spaces: spaces.remove(&root).unwrap_or_default(),
+                ..project(root, found, &mut hosts, &origins)
+            })
             .collect();
         *self.code_hosts() = hosts.read;
         Ok(match &self.roots {
@@ -1766,6 +1777,22 @@ impl Projects {
             tracing::warn!(%error, "could not read which sessions added worktrees");
             HashMap::new()
         })
+    }
+
+    /// The spaces of each project at `roots`, none while there is only
+    /// General. A failed read only costs the spaces.
+    fn project_spaces<'a>(
+        &self,
+        roots: impl Iterator<Item = &'a PathBuf>,
+    ) -> HashMap<PathBuf, Vec<SpaceId>> {
+        let storage = self.storage.for_class(StateClass::Persistent);
+        self.read(&storage, |database| Ok(spaces_at(database, roots)))
+            .map_err(ProjectRegistryError::from)
+            .flatten()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read which spaces the projects are in");
+                HashMap::new()
+            })
     }
 
     /// Watches where git records the checkouts of `repositories`, and only
@@ -3075,6 +3102,41 @@ fn locate(path: &Path) -> Option<(PathBuf, Option<RepositoryKey>)> {
     }
 }
 
+/// The spaces of the project each of `roots` is bound to, its home first. It
+/// decides nothing about a folder that is bound to none.
+fn spaces_at<'a>(
+    database: &SessionDatabase,
+    roots: impl Iterator<Item = &'a PathBuf>,
+) -> Result<HashMap<PathBuf, Vec<SpaceId>>, ProjectRegistryError> {
+    let spaces = database.spaces();
+    if !spaces.tree()?.is_divided() {
+        return Ok(HashMap::new());
+    }
+    let registry = database.project_registry();
+    let mut bound = Vec::new();
+    for root in roots {
+        let project = registry
+            .binding(&binding_location(root).0)?
+            .map(|binding| binding.decision)
+            .filter(|decision| matches!(decision.state, BindingState::Bound | BindingState::Stale))
+            .and_then(|decision| decision.project);
+        if let Some(project) = project {
+            bound.push((root.clone(), registry.canonical(project)?.to_string()));
+        }
+    }
+    // Read last: an older tree puts a project created since in General.
+    let tree = spaces.tree()?;
+    Ok(bound
+        .into_iter()
+        .map(|(root, item)| {
+            let home = tree.home(ItemKind::Project, &item);
+            let shares = tree.shares(ItemKind::Project, &item);
+            let shared = shares.map(|(space, _)| space);
+            (root, [home].into_iter().chain(shared).collect())
+        })
+        .collect())
+}
+
 fn project(
     root: PathBuf,
     found: Found,
@@ -3102,6 +3164,7 @@ fn project(
         root,
         worktrees,
         sessions,
+        spaces: Vec::new(),
         repository: found.repository,
     }
 }
@@ -3392,6 +3455,7 @@ fn lossy<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     #[cfg(unix)]
     use std::ffi::CString;
     use std::fs;
@@ -3419,18 +3483,23 @@ mod tests {
 
     #[cfg(unix)]
     use axum::response::IntoResponse;
+    use caudra_agent::projects::bind;
     use caudra_agent::worktree::git::recording::Recording;
     use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
     use caudra_config::LinkService;
     use caudra_files::fs::watch::Reach;
     use caudra_files::scm::ops::INVALID_URL;
-    use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::id::{SessionId, SessionRef, SpaceId};
     use caudra_storage::origin_spool::{OriginSpool, SpoolEvent};
+    use caudra_storage::project_identity::ProjectId;
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{
         OpenSession, PermissionMode, Session, SessionDatabase, SessionError, SessionLease,
         TitleSource,
     };
+    use caudra_storage::spaces::limits::Limits as SpaceLimits;
+    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
     use caudra_storage::worktrees;
     use caudra_storage::{StateDir, now_epoch};
     #[cfg(unix)]
@@ -3578,6 +3647,10 @@ mod tests {
     const UNICODE_BRANCH: &str = "feature/ünï-項目";
     const NOT_GIT: &str = "notes";
     const HOME_IN_NOT_GIT: &str = "notes/home";
+    const SPACE: &str = "Caudra";
+    const OTHER_SPACE: &str = "Client";
+    const SPACES_ACTOR: &str = "test";
+    const EFFORT: &str = "low";
     const RELATIVE: &str = "some/where";
     const FOREIGN: &str = "/elsewhere";
     const BROWSED: &str = "browsed";
@@ -5663,6 +5736,83 @@ mod tests {
         assert!(main.join(TRACKED).is_file());
         fixture.projects.add(&main).unwrap();
         assert_eq!(fixture.only_project().root, main);
+    }
+
+    /// A listed folder and the project it is bound to.
+    fn bound_folder(fixture: &Fixture) -> (PathBuf, ProjectId) {
+        let root = fixture.path(NOT_GIT);
+        fs::create_dir(&root).unwrap();
+        fixture.projects.add(&root).unwrap();
+        let state = fixture.saved_state();
+        let project = SessionDatabase::open_state(&state)
+            .unwrap()
+            .project_registry()
+            .create(NOT_GIT, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        bind(&state, &root, project, DecidedBy::Operator).unwrap();
+        (root, project)
+    }
+
+    #[test_case(Fixture::new ; "a_lasting_server")]
+    #[test_case(Fixture::ephemeral ; "an_ephemeral_server")]
+    fn projects_name_their_spaces_only_when_there_are_two(fixture: fn() -> Fixture) {
+        let fixture = fixture();
+        let (bound, project) = bound_folder(&fixture);
+        let unbound = fixture.repository(MAIN);
+        fixture.projects.add(&unbound).unwrap();
+        let database = SessionDatabase::open_state(&fixture.saved_state()).unwrap();
+        let (spaces, item) = (database.spaces(), project.to_string());
+        let named = |of_bound: &[SpaceId]| {
+            let listed: HashMap<_, _> = (fixture.projects.list().unwrap().into_iter())
+                .map(|project| (project.root, project.spaces))
+                .collect();
+            assert_eq!(listed[&bound], of_bound);
+            assert!(listed[&unbound].is_empty());
+        };
+
+        spaces
+            .update(GENERAL, None, SPACES_ACTOR, |general| {
+                general.limits.effort = Some(EFFORT.into());
+            })
+            .unwrap();
+        named(&[]);
+        let [other, home] = [OTHER_SPACE, SPACE].map(|name| {
+            let space = NewSpace {
+                name: name.into(),
+                parent: ALL_SPACES,
+                limits: SpaceLimits::default(),
+                default_mode: None,
+            };
+            spaces.create(space, SPACES_ACTOR).unwrap().id
+        });
+        named(&[GENERAL]);
+        spaces
+            .set_home(ItemKind::Project, &item, home, SPACES_ACTOR)
+            .unwrap();
+        let access = Some(Access::Use);
+        spaces
+            .share(ItemKind::Project, &item, other, access, SPACES_ACTOR)
+            .unwrap();
+        named(&[home, other]);
+    }
+
+    /// Someone who never used spaces reads a project byte for byte as it was
+    /// before there were any.
+    #[test]
+    fn a_project_is_listed_as_before_while_nobody_uses_spaces() {
+        let fixture = Fixture::new();
+        let (root, _) = bound_folder(&fixture);
+
+        let listed = serde_json::to_string(&fixture.projects.listing().unwrap()).unwrap();
+
+        let (id, root) = (path_id(&root), json!(root));
+        assert_eq!(
+            listed,
+            format!(
+                r#"[{{"id":"{id}","root":{root},"name":"notes","worktrees":null,"sessions":[]}}]"#
+            )
+        );
     }
 
     #[test_case(None, true ; "a_repository")]

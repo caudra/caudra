@@ -43,7 +43,7 @@ pub(crate) fn local_shell_environment(
 pub(crate) fn forwarded_summary(ctx: &ToolContext) -> String {
     let env = ctx.shell_env();
     let secrets = ctx.secrets.as_ref();
-    let hub = HubLayer::for_space(ctx.space.shown().space());
+    let hub = HubLayer::for_space(env.space);
     summary(&env.config, secrets, &hub, lent_rows(&env, secrets, &hub))
 }
 

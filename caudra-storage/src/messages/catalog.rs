@@ -1,6 +1,7 @@
 //! Managed topic settings outlive all messages and subscriptions.
 
 use super::{MessageLog, MessageLogError, row_u64, sql_ms};
+use crate::spaces::split_scoped;
 use crate::topics::parse_topic;
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -83,7 +84,7 @@ impl MessageLog {
         revision: u64,
         now_ms: u64,
     ) -> Result<TopicEntry, MessageLogError> {
-        parse_topic(name).map_err(|_| MessageLogError::Invalid("topic"))?;
+        parse_topic(split_scoped(name).1).map_err(|_| MessageLogError::Invalid("topic"))?;
         if description.len() > MAX_TOPIC_DESCRIPTION_BYTES || description.contains('\0') {
             return Err(MessageLogError::Invalid("description"));
         }

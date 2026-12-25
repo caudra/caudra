@@ -27,6 +27,8 @@ caudra space move project acme-api Acme
 caudra space new Release --in Acme --limits release.toml
 ```
 
+In the web UI, use `New space` on the [Spaces page](/docs/spaces/web/#create-a-space-on-the-page).
+
 A new space starts in YOLO and has no limits of its own. `--mode ask` or `--mode auto` picks another [permission mode](#permission-mode-of-a-space). `caudra space show Acme` lists what holds in a space and from which level it comes.
 
 ## What belongs to a space
@@ -126,7 +128,7 @@ Pausing a space stops its running turns, subagents and background commands withi
 
 - `caudra space set Release --in Website` moves a space into another one, and `--name` renames it.
 - `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included.
-- `caudra space history` lists who changed what and when.
+- `caudra space history` lists who changed what and when. The [Spaces page](/docs/spaces/web/#see-who-changed-a-space) can also undo a change.
 
 `General` and the baseline of all spaces cannot be moved, renamed or deleted.
 

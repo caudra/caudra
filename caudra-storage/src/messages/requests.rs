@@ -611,6 +611,7 @@ mod tests {
                 token: None,
                 node_label: None,
                 hold: false,
+                space: None,
             },
             text: TEXT.into(),
             reply_to: None,

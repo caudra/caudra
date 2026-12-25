@@ -48,6 +48,15 @@ impl SpaceConnections {
         connection: &Available,
         operation: &Operation,
     ) -> Result<Arc<SpaceView>, Refusal> {
+        self.allowed(connection, operation)
+            .map_err(|refusal| self.space.refuse(refusal))
+    }
+
+    fn allowed(
+        &self,
+        connection: &Available,
+        operation: &Operation,
+    ) -> Result<Arc<SpaceView>, Refusal> {
         let view = self.space.current()?;
         view.check_running()?;
         let limits = view.limits();
@@ -115,7 +124,8 @@ impl Connections for SpaceConnections {
         if let Ok(ConnectionReply::Data(data)) = &mut answer.reply
             && let Err(blocked) = withhold(view.limits(), data)
         {
-            answer.reply = Err(HostFailure::new(FailureKind::Refused, blocked.to_string()));
+            let refusal = self.space.refuse(blocked.into());
+            answer.reply = Err(HostFailure::new(FailureKind::Refused, refusal.to_string()));
         }
         answer
     }
@@ -290,5 +300,6 @@ mod tests {
             refused.contains("blocks the repository SECRET"),
             "{refused}"
         );
+        assert!(connections.space.refusal_in(&refused).is_some());
     }
 }

@@ -1,0 +1,119 @@
+import { afterEach, expect, test } from "bun:test"
+
+import { choose, click, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
+import { SPACES_PATH } from "@/spaces/api"
+import {
+  affectedText,
+  DELETE,
+  DELETE_DETAIL,
+  deletedSpace,
+  MOVE_SPACE,
+  movedSpace,
+  PAUSE_DETAIL,
+  pausedByText,
+  pausedSpace,
+  RENAME,
+  renamedSpace,
+  resumedSpace,
+  resumeNamed,
+} from "@/spaces/text"
+import { CANARY, CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, withSpace, written } from "@/test/spaces"
+
+const UNPROCESSABLE = 422
+const NAME_TAKEN = "Caudra already holds a space named Canary."
+const BUILD = { session: "s1", name: "Fix the build", space: RELEASE, stops: true, loses: [] }
+
+afterEach(unmount)
+
+const pick = (action: string) => pickFromMenu(testId("space-more"), action)
+
+test("a pause says who stops before it is saved, and resuming asks nothing", async () => {
+  const said = toastsSaid()
+  const hub = spacesHub({ write: () => written({ affected: [BUILD] }) })
+  await openSpaces(hub, { space: RELEASE })
+  await click(testId("space-pause-start"))
+  await pause()
+  expect(testId("space-pause")?.textContent).toContain(PAUSE_DETAIL)
+  expect(testId("space-review-affected")?.textContent).toBe(affectedText(BUILD, "Caudra/Release"))
+
+  hub.write = saves(RELEASE)
+  hub.view = withSpace(TEST_SPACES, RELEASE, { paused: true })
+  await click(saveButton())
+  expect(hub.sent.at(-1)).toEqual({ method: "PATCH", path: `${SPACES_PATH}/${RELEASE}`, revision: '"12"', preview: false, body: { paused: true } })
+  expect([shows("space-pause"), shows("space-pause-start")]).toEqual([false, false])
+  expect(said()).toEqual([[pausedSpace("Release"), true]])
+
+  await click(testId("space-resume"))
+  expect(hub.sent.at(-1)).toEqual({ method: "PATCH", path: `${SPACES_PATH}/${RELEASE}`, revision: '"13"', preview: false, body: { paused: false } })
+  expect(said()).toEqual([[resumedSpace("Release"), true]])
+})
+
+test("a space inside a paused one names it, and its button resumes that one", async () => {
+  const hub = spacesHub({ view: withSpace(TEST_SPACES, CAUDRA, { paused: true }) })
+  await openSpaces(hub, { space: CANARY })
+  expect(testId("space-paused", testId("space-details")!)?.textContent).toBe(pausedByText("Caudra"))
+  expect(testId("space-resume")?.textContent).toBe(resumeNamed("Caudra"))
+  await click(testId("space-resume"))
+  expect(hub.sent.map(({ path, body }) => [path, body])).toEqual([[`${SPACES_PATH}/${CAUDRA}`, { paused: false }]])
+})
+
+test("only another name is previewed, and one that is taken is told at its field", async () => {
+  const said = toastsSaid()
+  const hub = spacesHub()
+  await openSpaces(hub, { space: RELEASE })
+  await pick(RENAME)
+  await type(testId("space-name"), "Release ")
+  await pause()
+  expect([hub.sent.length, saveButton().disabled]).toEqual([0, true])
+
+  hub.write = () => refused(UNPROCESSABLE, { error: NAME_TAKEN, kind: "invalid", field: "name" })
+  await type(testId("space-name"), "Canary")
+  await pause()
+  expect(document.getElementById(testId("space-name")!.getAttribute("aria-describedby")!)?.textContent).toBe(NAME_TAKEN)
+  expect(shows("space-edit-failed")).toBe(false)
+
+  hub.write = saves(RELEASE)
+  await type(testId("space-name"), " Nightly ")
+  await pause()
+  await click(saveButton())
+  expect(hub.sent.at(-1)).toMatchObject({ preview: false, body: { name: "Nightly" } })
+  expect(said()).toEqual([[renamedSpace("Release", "Nightly"), true]])
+})
+
+test("a space moves neither into itself nor to where it is", async () => {
+  const said = toastsSaid()
+  const hub = spacesHub({ write: saves(RELEASE) })
+  await openSpaces(hub, { space: RELEASE })
+  await pick(MOVE_SPACE)
+  expect(await offeredBy(testId("space-move-into"))).toEqual(["All spaces", "General", "Client"])
+  await choose(testId("space-move-into"), "Client")
+  await pause()
+  await click(saveButton())
+  expect(hub.sent.at(-1)).toMatchObject({ method: "PATCH", path: `${SPACES_PATH}/${RELEASE}`, preview: false, body: { parent: CLIENT } })
+  expect(said()).toEqual([[movedSpace("Release", "Client"), true]])
+})
+
+test.each([
+  [RELEASE, "Caudra", ["General", "Caudra", "Client"]],
+  [CLIENT, "General", ["General", "Caudra", "Caudra/Release", "Caudra/Release/Canary"]],
+])("deleting %s proposes %s for everything in it, out of %j", async (space, into, heirs) => {
+  await openSpaces(spacesHub(), { space })
+  await pick(DELETE)
+  expect(testId("space-delete-into")?.textContent).toBe(into)
+  expect(await offeredBy(testId("space-delete-into"))).toEqual(heirs)
+})
+
+test("a deleted space says first that nothing brings it back, and the page shows where everything went", async () => {
+  const said = toastsSaid()
+  const hub = spacesHub({ write: saves(RELEASE) })
+  const { router } = await openSpaces(hub, { space: RELEASE, tab: "activity" })
+  await pick(DELETE)
+  expect(testId("space-delete")?.textContent).toContain(DELETE_DETAIL)
+  await choose(testId("space-delete-into"), "Client")
+  await pause()
+  hub.view = { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) }
+  await click(saveButton())
+  expect(hub.sent.at(-1)).toEqual({ method: "DELETE", path: `${SPACES_PATH}/${RELEASE}?into=${CLIENT}`, revision: '"12"', preview: false, body: undefined })
+  expect([router.state.location.search, shows("space-delete")]).toEqual([{ space: CLIENT, tab: "activity" }, false])
+  expect(said()).toEqual([[deletedSpace("Release"), false]])
+})

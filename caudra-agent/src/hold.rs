@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use caudra_config::limits::Refusal;
 use caudra_config::spaces::SpaceContext;
+use caudra_providers::AgentError;
 use futures_lite::future;
 use smol::Timer;
 
@@ -52,6 +53,21 @@ pub(crate) async fn until_paused<T>(
     }
 }
 
+/// What work that `pause` may have cut short came to. A person who `stopped` it meanwhile has the
+/// last word.
+pub(crate) fn settled<T>(
+    result: Result<T, AgentError>,
+    pause: Option<Refusal>,
+    stopped: bool,
+) -> Result<T, AgentError> {
+    match pause {
+        Some(refusal) if !stopped && matches!(result, Err(AgentError::Cancelled)) => {
+            Err(refusal.into())
+        }
+        _ => result,
+    }
+}
+
 /// Waits as long as `held` says that a space holds back what no person asked for.
 pub(crate) async fn opened(held: impl Fn() -> bool) {
     while held() {
@@ -61,11 +77,13 @@ pub(crate) async fn opened(held: impl Fn() -> bool) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use caudra_config::limits::LevelOwner;
     use caudra_storage::StateDir;
     use caudra_storage::id::SpaceId;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::{Space, SpaceSpend};
-    use serde_json::{from_value, json};
+    use serde_json::{Value, from_value, json};
+    use test_case::test_case;
 
     use super::*;
     use crate::cancel::CancelToken;
@@ -73,6 +91,8 @@ pub(crate) mod tests {
     const ACTOR: &str = "test";
     const SPENT: u64 = 10;
     const RAISED: u64 = 1_000;
+    const DOLLAR_MICROS: u64 = 1_000_000;
+    const PAUSED: &str = "The task \"scout\" is paused";
 
     pub(crate) fn change(state: &StateDir, space: SpaceId, edit: impl FnOnce(&mut Space)) {
         let database = SessionDatabase::open_state(state).unwrap();
@@ -84,12 +104,31 @@ pub(crate) mod tests {
         change(state, space, |space| space.paused = paused);
     }
 
-    /// Gives `space` a budget of `tokens` a month.
-    fn budget(state: &StateDir, space: SpaceId, tokens: u64) {
-        let limits = json!({"budget": {"tokens": tokens, "per": "month"}});
+    fn limit(state: &StateDir, space: SpaceId, limits: Value) {
         change(state, space, |space| {
             space.limits = from_value(limits).unwrap();
         });
+    }
+
+    /// Gives `space` a budget of `tokens` a month.
+    fn budget(state: &StateDir, space: SpaceId, tokens: u64) {
+        let limits = json!({"budget": {"tokens": tokens, "per": "month"}});
+        limit(state, space, limits);
+    }
+
+    fn spend(state: &StateDir, space: SpaceId, spent: SpaceSpend) {
+        let context = SpaceContext::enter(state, None, space).unwrap();
+        context.charge(spent).unwrap();
+    }
+
+    /// Gives `space` a budget in dollars that is spent, which a free model still passes.
+    pub(crate) fn spend_dollars(state: &StateDir, space: SpaceId) {
+        limit(state, space, json!({"budget": {"usd": 1, "per": "month"}}));
+        let spent = SpaceSpend {
+            micros: DOLLAR_MICROS,
+            tokens: 0,
+        };
+        spend(state, space, spent);
     }
 
     /// What holds a space back.
@@ -109,8 +148,7 @@ pub(crate) mod tests {
                         micros: 0,
                         tokens: SPENT,
                     };
-                    let context = SpaceContext::enter(state, None, space).unwrap();
-                    context.charge(spent).unwrap();
+                    spend(state, space, spent);
                 }
             }
         }
@@ -122,6 +160,20 @@ pub(crate) mod tests {
                 Self::SpentBudget => budget(state, space, RAISED),
             }
         }
+    }
+
+    #[test_case(Err(AgentError::Cancelled), true, false => Err(PAUSED.into()); "cut_short")]
+    #[test_case(Err(AgentError::Cancelled), true, true => Err(AgentError::Cancelled.to_string()); "stopped_by_a_person_too")]
+    #[test_case(Err(AgentError::Cancelled), false, false => Err(AgentError::Cancelled.to_string()); "not_paused")]
+    #[test_case(Ok(()), true, false => Ok(()); "done_as_the_pause_came")]
+    fn a_pause_accounts_for_what_it_cut_short(
+        result: Result<(), AgentError>,
+        paused: bool,
+        stopped: bool,
+    ) -> Result<(), String> {
+        let by = LevelOwner::Task("scout".into());
+        let pause = paused.then_some(Refusal::Paused { by });
+        settled(result, pause, stopped).map_err(|error| error.to_string())
     }
 
     /// What the work handed its token to may outlive it.
