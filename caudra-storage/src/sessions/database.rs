@@ -995,6 +995,7 @@ const BOOT_PURPOSE_VERSION: i64 = 95;
 const COMPUTER_NODES_VERSION: i64 = 96;
 const NODE_RESTART_VERSION: i64 = 97;
 const COMPUTER_HISTORY_VERSION: i64 = 98;
+const SPACES_VERSION: i64 = 99;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -3520,6 +3521,15 @@ impl SessionDatabase {
             change_stores: registered_change_stores(),
             _migration_lock: migration_lock,
         }))
+    }
+
+    /// [`Self::open_existing_state`], and `None` while a Caudra that knows no
+    /// spaces still uses the database.
+    pub fn open_with_spaces(state_dir: &StateDir) -> Result<Option<Self>, SessionError> {
+        match Self::open_existing_state(state_dir) {
+            Err(SessionError::MigrationBlocked { found, .. }) if found < SPACES_VERSION => Ok(None),
+            opened => opened,
+        }
     }
 
     pub fn open_runtime(
@@ -22332,6 +22342,23 @@ CREATE TABLE subagents (
 
     const BLOCKED_NAMES_SESSIONS: &str =
         "a blocked migration must name the open sessions holding it up";
+
+    #[test]
+    fn a_database_an_older_caudra_still_uses_has_no_spaces() {
+        let (_temp, state) = state_dir();
+        let older = SessionDatabase::open_state(&state).unwrap().connection;
+        older.execute_batch(spaces_downgrade!()).unwrap();
+        older
+            .pragma_update(None, "user_version", COMPUTER_HISTORY_VERSION)
+            .unwrap();
+        drop(older);
+        let lease = SessionLease::acquire(&state, SessionId::generate()).unwrap();
+
+        assert!(SessionDatabase::open_with_spaces(&state).unwrap().is_none());
+
+        drop(lease);
+        assert!(SessionDatabase::open_with_spaces(&state).unwrap().is_some());
+    }
 
     #[test]
     fn a_blocked_migration_names_the_open_sessions_by_id_and_title() {

@@ -23,8 +23,10 @@ use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail::{InboxCursor, InboxEntry, InboxKind, InboxQuery, MailQueue};
 use caudra_storage::messages::{
-    ListedCommission, MAX_COMMISSION_PAGE, MessageSender, WorkItem, WorkState,
+    ListedCommission, MAX_COMMISSION_PAGE, MessageLog, MessageSender, NewMessage, WorkItem,
+    WorkState,
 };
+use caudra_storage::spaces::SpaceTree;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use http::StatusCode;
 use serde::{Deserialize, Serialize, Serializer};
@@ -323,7 +325,7 @@ fn listed(
     (paused, paused_total): Capped<WorkItem>,
 ) -> Result<InboxList, MailError> {
     let registry = AgentRegistry::open(&mail.state).map_err(MailError::internal)?;
-    let mut aliases = Aliases::new(&registry);
+    let mut aliases = Aliases::new(&registry).map_err(MailError::internal)?;
     let mut items = if approvals {
         waiting(&registry, links, |agent, created_ms, approval| {
             Ok(InboxItem {
@@ -372,8 +374,7 @@ fn listed(
         let page = mail.router.inbox(&query).map_err(MailError::internal)?;
         next = page.next.map(|cursor| cursor.0);
         for entry in page.entries {
-            let item = mailed(entry, &mail.node.id, &mut aliases).map_err(MailError::internal)?;
-            items.push(item);
+            items.push(mailed(entry, mail, &mut aliases)?);
         }
     }
     Ok(InboxList {
@@ -408,25 +409,30 @@ fn commission_item(kind: ItemKind, commission: CommissionView) -> InboxItem {
     }
 }
 
-/// The live alias of each agent, read once per list.
+/// The live alias of each agent as its owner writes it, read once per list.
 pub(crate) struct Aliases<'a> {
     registry: &'a AgentRegistry,
+    tree: SpaceTree,
     known: HashMap<AgentId, Option<String>>,
 }
 
 impl<'a> Aliases<'a> {
-    pub(crate) fn new(registry: &'a AgentRegistry) -> Self {
-        Self {
+    pub(crate) fn new(registry: &'a AgentRegistry) -> Result<Self, AgentError> {
+        Ok(Self {
             registry,
+            tree: registry.spaces().tree()?,
             known: HashMap::new(),
-        }
+        })
     }
 
     pub(crate) fn of(&mut self, agent: AgentId) -> Result<Option<String>, AgentError> {
         if let Some(alias) = self.known.get(&agent) {
             return Ok(alias.clone());
         }
-        let alias = self.registry.alias_of(&agent)?.map(|binding| binding.alias);
+        let alias = self
+            .registry
+            .alias_of(&agent)?
+            .map(|binding| self.tree.name(&binding.alias));
         self.known.insert(agent, alias.clone());
         Ok(alias)
     }
@@ -466,13 +472,36 @@ fn previewed(mut sender: QueuedSummary, hub: &str) -> QueuedSummary {
     sender
 }
 
-/// `entry` as the list shows it.
-fn mailed(entry: InboxEntry, hub: &str, aliases: &mut Aliases) -> Result<InboxItem, AgentError> {
-    let sender = QueuedSummary::of(&entry.delivery).map(|sender| previewed(sender, hub));
+/// `entry` as the list shows it. The copy queued for an agent does not name a
+/// sender of another space, so the owner reads that one from the history.
+fn mailed(
+    entry: InboxEntry,
+    mail: &MailIngress,
+    aliases: &mut Aliases,
+) -> Result<InboxItem, MailError> {
+    let hub = &mail.node.id;
+    let mut sender = QueuedSummary::of(&entry.delivery).map(|sender| previewed(sender, hub));
+    if let Some(queued) = &mut sender
+        && let Some(machine) = &queued.sender_machine
+        && machine.id.is_empty()
+    {
+        let message = MessageLog::open_existing(&mail.state)
+            .and_then(|history| history.message(&entry.sender_route, &entry.message_id))
+            .map_err(MailError::internal)?;
+        match message {
+            Some(message) => {
+                *queued = QueuedSummary {
+                    thread_topic: queued.thread_topic.take(),
+                    ..recorded(message.message, hub)
+                }
+            }
+            None => queued.sender_machine = None,
+        }
+    }
     Ok(InboxItem {
         kind: entry.kind.into(),
         row: Some(entry.id),
-        alias: aliases.of(entry.agent)?,
+        alias: aliases.of(entry.agent).map_err(MailError::internal)?,
         agent: Some(entry.agent),
         sender,
         reason: entry.reason,
@@ -488,9 +517,8 @@ fn mailed(entry: InboxEntry, hub: &str, aliases: &mut Aliases) -> Result<InboxIt
     })
 }
 
-/// The paused work `item` as the list shows it, with who published it.
-fn paused_item(item: WorkItem, hub: &str) -> InboxItem {
-    let message = item.message.message;
+/// Who sent `message` and the start of its text, as the list shows them.
+fn recorded(message: NewMessage, hub: &str) -> QueuedSummary {
     let MessageSender {
         name,
         handle,
@@ -512,12 +540,17 @@ fn paused_item(item: WorkItem, hub: &str) -> InboxItem {
         text: message.text,
         thread_topic: None,
     };
+    previewed(sender, hub)
+}
+
+/// The paused work `item` as the list shows it, with who published it.
+fn paused_item(item: WorkItem, hub: &str) -> InboxItem {
     InboxItem {
         kind: ItemKind::WorkReview,
         row: None,
         agent: None,
         alias: None,
-        sender: Some(previewed(sender, hub)),
+        sender: Some(recorded(item.message.message, hub)),
         reason: item.reason,
         created_ms: item.created_ms,
         expires_ms: None,

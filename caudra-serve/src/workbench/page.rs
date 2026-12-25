@@ -243,7 +243,7 @@ fn servable(resolved: &str) -> bool {
     visible(resolved) && content_type(resolved).is_some()
 }
 
-fn encoded(path: &str) -> String {
+pub(crate) fn encoded(path: &str) -> String {
     let mut result = String::with_capacity(path.len());
     for b in path.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {

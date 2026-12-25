@@ -631,6 +631,26 @@ impl MessageLog {
         }))
     }
 
+    /// The message `sender_route` sent as `message_id`, once recorded.
+    pub fn message(
+        &self,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<StoredMessage>, MessageLogError> {
+        Ok(self
+            .database
+            .connection()
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages m {THREAD_JOINS}
+                     WHERE m.sender_route = ?1 AND m.message_id = ?2"
+                ),
+                [sender_route, message_id],
+                stored_message,
+            )
+            .optional()?)
+    }
+
     /// The sequence number of the message `sender_route` sent as
     /// `message_id`, once recorded.
     pub fn recorded(

@@ -118,7 +118,7 @@ fn setup_facts(state: &StateDir, config: &Config) -> Result<SetupFacts> {
         mail_service: services_in_force(state.persistent_path())
             .ok()
             .map(|services| services.contains(&LinkService::Mail)),
-        hub: hub_reach(state, &config.link),
+        hub: hub_reach(state, &config.link, MailActor::Owner),
         screening: Some(Screening {
             engine: decisions.endpoint.map(|endpoint| endpoint.name),
             mode: decisions.features.content_screening,
@@ -1098,7 +1098,7 @@ mod tests {
     use caudra_agent::peers::hub::{
         HubHistory, MailRouter, MemoryMailStore, REQUEST_CONFLICT, RouterOptions,
     };
-    use caudra_agent::peers::mail::{CommandAnswer, MailCommand, SenderNode};
+    use caudra_agent::peers::mail::{CommandAnswer, MailActor, MailCommand, SenderNode};
     use caudra_agent::peers::setup::{HubReach, Level, SetupFacts, check};
     use caudra_agent::peers::{
         MAX_BODY_BYTES, NO_HUB, PublishReceipt, RecipientReceipt, history_retention,
@@ -1889,7 +1889,7 @@ mod tests {
         let facts = SetupFacts {
             messaging: true,
             mail_service: Some(true),
-            hub: hub_reach(&state, &LinkConfig::default()),
+            hub: hub_reach(&state, &LinkConfig::default(), MailActor::Owner),
             screening: None,
             push: None,
         };

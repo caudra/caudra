@@ -91,7 +91,7 @@ use caudra_link::control::{
     HubEndpoint, HubProvider, HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE,
     LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
     PROJECTS_FEATURE, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
-    StatusActivity, StatusShell, StatusSubagent, origin_renames,
+    SPACES_FEATURE, StatusActivity, StatusShell, StatusSubagent, origin_renames,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
@@ -2432,6 +2432,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             PROJECTS_FEATURE.to_owned(),
             #[cfg(caudra_computers)]
             FIREWALL_FEATURE.to_owned(),
+            SPACES_FEATURE.to_owned(),
             ChannelKind::ComputerRevocations.as_str().to_owned(),
             #[cfg(caudra_computers)]
             ChannelKind::ComputerTunnel.as_str().to_owned(),

@@ -16,7 +16,6 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::StorageError;
 use crate::agents::AGENT_LIMITS_FIELD;
 use crate::auth::now_millis;
 use crate::chains::day_of;
@@ -26,6 +25,7 @@ use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
 use crate::topics::{MAX_TOPIC_BYTES, parse_topic};
+use crate::{StateDir, StorageError};
 use limits::{Limits, LimitsError, MICROS_PER_USD};
 
 /// The baseline above every space. No work happens in it, and nothing lives
@@ -710,6 +710,14 @@ pub struct Spaces<'a> {
     connection: &'a Connection,
 }
 
+/// Whether the machine of `state_dir` has a space besides General.
+pub fn is_divided(state_dir: &StateDir) -> Result<bool, SpaceError> {
+    match SessionDatabase::open_with_spaces(state_dir)? {
+        Some(database) => Ok(database.spaces().tree()?.is_divided()),
+        None => Ok(false),
+    }
+}
+
 impl SessionDatabase {
     pub fn spaces(&self) -> Spaces<'_> {
         Spaces {
@@ -1065,6 +1073,15 @@ impl Spaces<'_> {
     /// session was never saved.
     pub fn session_space(&self, session: SessionId) -> Result<Option<SpaceId>, SpaceError> {
         Ok(session_space(self.connection, session)?)
+    }
+
+    /// [`Self::session_space`], where an undecided or unsaved session is in
+    /// General while there is no other space.
+    pub fn settled_space(&self, session: SessionId) -> Result<Option<SpaceId>, SpaceError> {
+        Ok(match self.session_space(session)? {
+            None if !self.tree()?.is_divided() => Some(GENERAL),
+            space => space,
+        })
     }
 
     /// Only a session the hub does not store may supply its own space.
@@ -1990,7 +2007,6 @@ mod tests {
 
     use super::limits::ItemSet;
     use super::*;
-    use crate::StateDir;
     use crate::mail_ingress::{
         IngressTokens, NewIngressToken, SecretHash, TokenLimits, TokenPolicy, TokenScopes,
     };
@@ -2108,6 +2124,27 @@ mod tests {
         assert_eq!(chain, [ALL_SPACES, GENERAL]);
         assert!(!tree.is_used());
         assert_eq!(tree.home(ItemKind::Computer, COMPUTER), GENERAL);
+    }
+
+    #[test]
+    fn a_session_without_a_row_is_in_general_until_there_is_another_space() {
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        assert!(!is_divided(&state).unwrap());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let settled = || {
+            database
+                .spaces()
+                .settled_space(SessionId::generate())
+                .unwrap()
+        };
+        assert!(!is_divided(&state).unwrap());
+        assert_eq!(settled(), Some(GENERAL));
+
+        space(&database, NAME, GENERAL);
+
+        assert!(is_divided(&state).unwrap());
+        assert_eq!(settled(), None);
     }
 
     #[test]
