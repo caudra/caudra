@@ -1590,13 +1590,14 @@ mod tests {
     use caudra_storage::StateClass;
     use caudra_storage::apps::Principal as RunPrincipal;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
-    use caudra_storage::sessions::{OpenSession, Session, SessionLease};
+    use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE, Session, SessionLease};
     use caudra_storage::spaces::limits::Limits as SpaceLimits;
     use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, THIS_NODE};
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
     use caudra_terminal_host::status::BlockKind;
     use http::Method;
     use reqwest::Response as Reply;
+    use rusqlite::Connection;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1696,6 +1697,8 @@ mod tests {
     const SPACE: &str = "Caudra";
     const OTHER_SPACE: &str = "Client";
     const SPACES_ACTOR: &str = "test";
+    const HIDE_SPACES_OF_SESSIONS: &str =
+        "ALTER TABLE sessions RENAME COLUMN space_id TO hidden_space_id";
     const MANAGING_HUB: &str = "hub-1";
     /// Where the web client's tests read what a stream tells of spaces, and
     /// the ids its other fixtures name them by.
@@ -2206,7 +2209,7 @@ mod tests {
             .delete(deleted, heir, SPACES_ACTOR)
             .unwrap();
         let seen = Seen {
-            spaces: Arc::new(database.spaces().tree_for(THIS_NODE).unwrap()),
+            spaces: SessionsClock::default().spaces(&state_dir),
             ..Seen::default()
         };
         let told = |space| {
@@ -2223,6 +2226,32 @@ mod tests {
         assert_eq!(told(Some(Some(SpaceId::generate()))), Some(None));
         assert_eq!(told(Some(None)), Some(None));
         assert_eq!(told(None), None);
+    }
+
+    #[test]
+    fn a_session_stays_in_its_space_while_the_store_cannot_be_read() {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        let mut database = SessionDatabase::open_state(&state_dir).unwrap();
+        let space = space(&database, SPACE);
+        let [known, opened_since] = [(); 2].map(|()| SessionId::generate());
+        for id in [known, opened_since] {
+            save_in(&mut database, id, Some(space));
+        }
+        let mut clock = SessionsClock::default();
+        clock.spaces_of(&state_dir, [known].into_iter());
+
+        Connection::open(state_dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute_batch(HIDE_SPACES_OF_SESSIONS)
+            .unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                clock.spaces_of(&state_dir, [known, opened_since].into_iter()),
+                HashMap::from([(known, Some(space)), (opened_since, None)])
+            );
+        }
     }
 
     /// Someone who never used spaces reads a status byte for byte as it was

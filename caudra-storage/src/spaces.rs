@@ -825,6 +825,15 @@ impl Spaces<'_> {
         Ok(tree(&transaction)?)
     }
 
+    /// The tree with what became of each deleted space. Unlike
+    /// [`Self::tree_for`], it has no rows for what belongs to General.
+    pub fn tree_and_gone(&self) -> Result<HubTree, SpaceError> {
+        let transaction = Scope::open(self.connection, TransactionBehavior::Deferred)?;
+        let tree = tree(&transaction)?;
+        let gone = gone(&transaction, &tree)?;
+        Ok(HubTree { tree, gone })
+    }
+
     /// The alias an owner means by `name`: that of the space it names, else
     /// General's, else that of the only space with an agent of this name.
     /// With `persistent`, the names of plain sessions do not count.
@@ -1418,7 +1427,7 @@ impl Spaces<'_> {
     /// longer shared arrives too.
     pub fn tree_for(&self, node: &str) -> Result<HubTree, SpaceError> {
         let connection = Scope::open(self.connection, TransactionBehavior::Deferred)?;
-        let mut tree = tree(&connection)?;
+        let HubTree { mut tree, gone } = self.tree_and_gone()?;
         let mut statement = connection.prepare_cached(SELECT_NAMED)?;
         let mut named = statement.query(params![node])?;
         let mut items = BTreeMap::new();
@@ -1430,7 +1439,6 @@ impl Spaces<'_> {
             items.insert((kind, item), holders);
         }
         tree.items = items;
-        let gone = gone(&connection, &tree)?;
         Ok(HubTree { tree, gone })
     }
 
