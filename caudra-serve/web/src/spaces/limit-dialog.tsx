@@ -78,7 +78,7 @@ function BlockedEditor({ part, value = [], onChange, problem }: EditorProps<"blo
   const [added, setAdded] = useState(false)
   const tools = [...new Set([SHELL, ...rows.map(({ tool }) => tool), ...namesOf(choices)])]
   const change = (next: BlockedCall[]) => {
-    const written = next.filter(({ scope }) => scope.trim() !== "")
+    const written = next.map(({ tool, scope }) => ({ tool, scope: scope.trim() })).filter(({ scope }) => scope !== "")
     setRows(next)
     onChange(written.length > 0 ? written : undefined)
   }
@@ -169,10 +169,8 @@ export function LimitDialog({ view, space, part, close }: { view: SpacesView; sp
   const unchanged = draft === null || JSON.stringify(draft) === JSON.stringify(own)
   const review = useReviewedEdit(
     unchanged ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, draft) } },
-    ({ change }) => {
-      said(limitsSaved(space.name), change)
-      close()
-    },
+    ({ change }) => said(limitsSaved(space.name), change),
+    close,
     own,
   )
   const field = `limits.${part}`

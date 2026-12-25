@@ -9,13 +9,14 @@ const LOCALE = "en"
 const CENTS = new Intl.NumberFormat(LOCALE, { style: "currency", currency: "USD" })
 const DOLLARS = new Intl.NumberFormat(LOCALE, { style: "currency", currency: "USD", maximumFractionDigits: 0 })
 const COUNT = new Intl.NumberFormat(LOCALE)
-/** A longer list names one less than this and counts the rest. */
+/** A longer list names one less than this and counts the rest, unless it is asked for more. */
 const MOST_NAMES = 3
 
 export const CANCEL = "Cancel"
 export const SAVE = "Save"
 export const TRY_AGAIN = "Try again"
 export const SPACE_CHANGED = "This space changed. Review it again before saving."
+export const SPACE_GONE = "This space no longer exists."
 export const WHO_THIS_AFFECTS = "Who this affects"
 export const NOTHING_USED = "No open session has used anything this blocks."
 export const HOLDS_FOR_OPEN = "This also holds for the sessions that are open now."
@@ -46,7 +47,8 @@ export const pauseTitle = (space: string) => `Pause ${space}?`
 export const pausedSpace = (space: string) => `Paused ${space}.`
 export const pausedByText = (space: string) => `Paused by ${space}`
 export const resumeNamed = (space: string) => `${RESUME} ${space}`
-export const resumedSpace = (space: string) => `Resumed ${space}.`
+/** `around` is a paused space around `space`, which holds it still. */
+export const resumedSpace = (space: string, around?: string) => `Resumed ${space}.${around === undefined ? "" : ` It stays paused while ${around} is.`}`
 export const SHOW_SESSIONS = "Show the sessions on Home"
 export const runningText = (count: number) => `${count} running`
 export const waitingText = (count: number) => `${count} waiting`
@@ -74,6 +76,7 @@ export const READING_LIST = "Reading the list…"
 export const LIST_FAILED = "The list could not be loaded."
 export const TYPE_INSTEAD = "You can type names."
 export const addName = (name: string) => `Add ${name}`
+export const notAdded = (name: string) => `"${name}" is not added yet.`
 
 export const TOOL = "Tool"
 export const PATTERN = "Pattern"
@@ -101,6 +104,7 @@ export const THEIR_SESSIONS_COME = "Their sessions, boards and notes come along.
 export const COMPUTERS_ONLY = "Commands only in computers"
 export const COMPUTERS_ONLY_DETAIL =
   "Blocks the shell, the file tools and local MCP servers on this machine. Agents can still run commands in computers and make documents here."
+export const COMPUTERS_ONLY_FAILED = `"${COMPUTERS_ONLY}" could not be loaded.`
 export const PREFERENCES = "Include your general preferences"
 export const PREFERENCES_DETAIL = "Agents here can read the notes in your default memory. They cannot change them."
 export const STARTS_IN_YOLO = "New sessions here start in YOLO. You can change this in the limits."
@@ -137,6 +141,7 @@ export const SHARED_HERE = "Shared with this space"
 export const belongsTo = (space: string) => `Belongs to ${space}`
 export const sharedWith = (spaces: string[]) => `Shared with ${listText(spaces)}`
 export const HOLDS_NOTHING = "This space holds nothing yet."
+export const COMPUTERS_AWAY = "The computers in this space are listed here once their machine is connected."
 export const READING_CONTENTS = "Reading the contents…"
 export const CONTENTS_FAILED = "The contents could not be loaded."
 export const ADD = "Add"
@@ -153,6 +158,7 @@ export const SHARE = "Share"
 export const SHARE_ITEM = "Share with another space…"
 export const ACCESS = "Access"
 export const ACCESS_NAMES: Record<Access, string> = { use: "Can use", read: "Read only" }
+export const notReadOnly = (kind: ItemKind) => `${KIND_NAMES[kind]} cannot be shared read only.`
 export const SHARES_BROWSER = "Sharing a project also shares its browser, with everything you are signed in to there."
 export const shareItemTitle = (item: string) => `${SHARE} ${item} with`
 export const sharedItems = (items: string[], space: string) => `Shared ${listText(items)} with ${space}.`
@@ -164,6 +170,7 @@ export const CHANGES = "Changes"
 export const NO_CHANGES = "Nothing was changed here yet."
 export const READING_CHANGES = "Reading the changes…"
 export const CHANGES_FAILED = "The changes could not be loaded."
+export const CHANGE_FAILED = "This change could not be loaded."
 export const SHOW_OLDER = "Show older"
 export const UNDO = "Undo"
 export const UNDO_CHANGE = "Undo this change?"
@@ -206,9 +213,9 @@ export const changePart = (part: Part) => `${CHANGE} ${partTitle(part)}`
 /** What stands under a limit whose change takes nothing from an open session. */
 export const quietText = (part: Part) => (RECORDED_PARTS.has(part) ? NOTHING_USED : HOLDS_FOR_OPEN)
 
-/** `names` as "a, b and c", or as "a, b and 9 more" when there are many. */
-export function listText(names: string[]): string {
-  const words = names.length > MOST_NAMES ? [...names.slice(0, MOST_NAMES - 1), `${names.length - MOST_NAMES + 1} more`] : names
+/** `names` as "a, b and c", or as "a, b and 9 more" when there are more than `most`. */
+export function listText(names: string[], most = MOST_NAMES): string {
+  const words = names.length > most ? [...names.slice(0, most - 1), `${names.length - most + 1} more`] : names
   return words.length < 2 ? words.join() : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`
 }
 
@@ -220,20 +227,20 @@ function budgetText({ usd, tokens, per }: Budget): string {
   return `${amounts.filter(Boolean).join(" or ")} a ${per}`
 }
 
-function setText(set: ItemSet): string {
-  if ("only" in set) return set.only.length === 0 ? "Nothing" : `Only ${listText(set.only)}`
-  return set.except.length === 0 ? "Everything" : `All except ${listText(set.except)}`
+function setText(set: ItemSet, most?: number): string {
+  if ("only" in set) return set.only.length === 0 ? "Nothing" : `Only ${listText(set.only, most)}`
+  return set.except.length === 0 ? "Everything" : `All except ${listText(set.except, most)}`
 }
 
-/** What one part of the limits says, in words. */
-export function partWords(value: PartValues[Part]): string {
+/** What one part of the limits says, in words. It names at most `most` entries. */
+export function partWords(value: PartValues[Part], most?: number): string {
   if (typeof value === "string") return value
-  if (Array.isArray(value)) return listText(value.map(({ tool, scope }) => `${tool} ${scope}`))
-  return "per" in value ? budgetText(value) : setText(value)
+  if (Array.isArray(value)) return listText(value.map(({ tool, scope }) => `${tool} ${scope}`), most)
+  return "per" in value ? budgetText(value) : setText(value, most)
 }
 
 /** What a space around another sets for a part of the limits: "Caudra: All except shell". */
-export const setBy = ({ name }: SpaceView, value: PartValues[Part]) => `${name}: ${partWords(value)}`
+export const setBy = ({ name }: SpaceView, value: PartValues[Part], most?: number) => `${name}: ${partWords(value, most)}`
 
 /** `title` as it stands inside a sentence. "MCP servers" stays as it is. */
 const inSentence = (title: string) => title.replace(/^[A-Z](?=[a-z])/, (letter) => letter.toLowerCase())

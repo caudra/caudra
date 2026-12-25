@@ -1,4 +1,4 @@
-import { useId, useState, type KeyboardEvent } from "react"
+import { useEffect, useId, useState, type KeyboardEvent } from "react"
 import { cn } from "cn"
 import { PlusIcon } from "lucide-react"
 
@@ -18,6 +18,7 @@ import {
   ALL_EXCEPT_THESE_DETAIL,
   FILTER_OR_TYPE,
   LIST_FAILED,
+  notAdded,
   ONLY_THESE,
   ONLY_THESE_DETAIL,
   READING_LIST,
@@ -56,9 +57,10 @@ function Names({ names, chosen, toggle }: { names: string[]; chosen: string[]; t
  */
 export function SetEditor({ label, value, onChange, groups, unset, spelling, problem }: {
   label: string
-  /** Undefined for a space that sets nothing itself. */
+  /** What the editor starts from, undefined for a space that sets nothing itself. */
   value: ItemSet | undefined
-  onChange: (value: ItemSet | undefined) => void
+  /** Takes null while the field holds a name that is neither listed nor added, so no save drops it. */
+  onChange: (value: ItemSet | undefined | null) => void
   groups: Choices
   /** What setting nothing means here. */
   unset: { label: string; detail?: string }
@@ -67,10 +69,10 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
 }) {
   const id = useId()
   const focusChosen = useAutoFocus<HTMLInputElement>(undefined, true)
+  const [form, setForm] = useState<Form>(value === undefined ? "unset" : "only" in value ? "only" : "except")
   const [names, setNames] = useState(() => (value ? namesIn(value) : []))
   const [typed, setTyped] = useState(names)
   const [filter, setFilter] = useState("")
-  const form: Form = value === undefined ? "unset" : "only" in value ? "only" : "except"
   const listed = Array.isArray(groups) ? groups : []
   const choices = new Set(listed.flatMap((group) => group.names))
   const sought = filter.trim()
@@ -78,17 +80,16 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
     .map(({ group, names }) => ({ group, names: names.filter((name) => name.toLowerCase().includes(sought.toLowerCase())) }))
     .filter((list) => list.names.length > 0)
   const addable = sought !== "" && !choices.has(sought) && !typed.includes(sought)
+  const waiting = form !== "unset" && sought !== "" && lists.length === 0
   const forms = {
     unset,
     only: { label: ONLY_THESE, detail: ONLY_THESE_DETAIL },
     except: { label: ALL_EXCEPT_THESE, detail: ALL_EXCEPT_THESE_DETAIL },
   }
 
-  const toggle = (name: string) => {
-    const next = names.includes(name) ? names.filter((known) => known !== name) : [...names, name].sort()
-    setNames(next)
-    onChange(setOf(form, next))
-  }
+  useEffect(() => { onChange(waiting ? null : setOf(form, names)) }, [form, names, waiting])
+
+  const toggle = (name: string) => setNames(names.includes(name) ? names.filter((known) => known !== name) : [...names, name].sort())
   const add = () => {
     if (sought === "") return
     if (addable) setTyped([sought, ...typed])
@@ -112,7 +113,7 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
               type="radio"
               name={id}
               checked={form === known}
-              onChange={() => onChange(setOf(known, names))}
+              onChange={() => setForm(known)}
               aria-describedby={forms[known].detail && `${id}-${known}`}
               className="mt-0.5 size-4 shrink-0 accent-primary"
               data-testid={`set-form-${known}`}
@@ -144,10 +145,13 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
               />
             </Field>
             {addable && (
-              <Button type="button" variant="outline" size="sm" className="h-auto min-h-7 max-w-full self-start whitespace-normal pointer-coarse:min-h-11" onClick={add} data-testid="set-add">
-                <PlusIcon aria-hidden />
-                <span className="min-w-0 break-all">{addName(sought)}</span>
-              </Button>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <Button type="button" variant="outline" size="sm" className="h-auto min-h-7 max-w-full whitespace-normal pointer-coarse:min-h-11" onClick={add} data-testid="set-add">
+                  <PlusIcon aria-hidden />
+                  <span className="min-w-0 break-all">{addName(sought)}</span>
+                </Button>
+                {waiting && <p className="text-xs wrap-anywhere text-muted-foreground" data-testid="set-waiting">{notAdded(sought)}</p>}
+              </div>
             )}
           </Sticky>
           {groups === "reading" && <p role="status" className="text-xs text-muted-foreground">{READING_LIST}</p>}

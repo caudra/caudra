@@ -58,11 +58,11 @@ test("people choose between spaces once there is one besides General", () => {
   expect(divided({ ...TEST_SPACES, spaces: TEST_SPACES.spaces.slice(0, 2) })).toBe(false)
 })
 
-test("a pause holds the spaces in it, and a space that is paused itself is named first", () => {
+test("a pause holds the spaces in it, and the innermost of several is named", () => {
   const paused = withSpace(TEST_SPACES, CAUDRA, { paused: true })
-  expect(pausedBy(paused, CANARY)?.id).toBe(CAUDRA)
-  expect(pausedBy(withSpace(paused, CANARY, { paused: true }), CANARY)?.id).toBe(CANARY)
-  expect(pausedBy(paused, CLIENT)).toBeNull()
+  const holders = (view: SpacesView) => [CAUDRA, RELEASE, CANARY, CLIENT].map((id) => pausedBy(view, id)?.name)
+  expect(holders(paused)).toEqual(["Caudra", "Caudra", "Caudra", undefined])
+  expect(holders(withSpace(paused, RELEASE, { paused: true }))).toEqual(["Caudra", "Release", "Release", undefined])
 })
 
 test.each<[Mode | null, string[], Mode | null]>([
@@ -225,6 +225,7 @@ test.each([
   [{ spent: { usd: 4.6, tokens: 0, per: "day" }, limits: { budget: { usd: 50, per: "day" } } }, "$4.60 of $50 today", 0.092],
   [{ spent: { usd: 9, tokens: 1_830_000, per: "week" }, limits: { budget: { tokens: 5_000_000, per: "week" } } }, "1,830,000 of 5,000,000 tokens this week", 0.366],
   [{ spent: { usd: 1, tokens: 90, per: "month" }, limits: { budget: { usd: 10, tokens: 100, per: "month" } } }, "$1.00 of $10, 90 of 100 tokens this month", 0.9],
+  [{ spent: { usd: 0, tokens: 0, per: "day" }, limits: { budget: { usd: 0, tokens: 100, per: "day" } } }, "$0.00 of $0, 0 of 100 tokens today", 1],
   [{ spent: { usd: 3.1, tokens: 12, per: "month" }, limits: {} }, "$3.10 this month", null],
 ] as const)("spending of %j reads %p", (space, words, share) => {
   const view = testSpace(CLIENT, "Client", space)

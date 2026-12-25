@@ -7,22 +7,25 @@ import { periodSchema, type Budget, type Period } from "@/spaces/refusal"
 import { countText, IN_DOLLARS, IN_TOKENS, NO_BUDGET_HERE, NOT_DOLLARS, NOT_TOKENS, PER, PERIOD_NAMES } from "@/spaces/text"
 
 const TARGET = "pointer-coarse:min-h-11"
+/** Dollars with their cents. Neither 1.000 nor 1,000 is taken, as each is one to some people and a thousand to others. */
+const DOLLARS = /^(?:\d+\.?\d{0,2}|\.\d{1,2})$/
+const TOKENS = /^\d+(?:[,\s]+\d+)*$/
 const DIGIT_SEPARATORS = /[,\s]/g
 const DEFAULT_PERIOD: Period = "month"
 
-/** The amount `text` writes, undefined for an empty field and null for one that holds no amount of zero or more. */
-function amountIn(text: string, whole: boolean): number | undefined | null {
+/** The amount `text` writes in `form`, undefined for an empty field and null for one that holds anything else. */
+function amountIn(text: string, form: RegExp): number | undefined | null {
   const written = text.trim()
   if (written === "") return undefined
-  const amount = Number(whole ? written.replace(DIGIT_SEPARATORS, "") : written)
-  return amount >= 0 && (whole ? Number.isSafeInteger(amount) : Number.isFinite(amount)) ? amount : null
+  const amount = form.test(written) ? Number(written.replace(DIGIT_SEPARATORS, "")) : NaN
+  return amount <= Number.MAX_SAFE_INTEGER ? amount : null
 }
 
 /** A budget in dollars, in tokens or in both. `onChange` gets undefined for none and null while a field holds no number. */
 export function BudgetFields({ value, onChange, problem }: { value: Budget | undefined; onChange: (value: Budget | undefined | null) => void; problem: string | null }) {
   const id = useId()
   const [draft, setDraft] = useState({ usd: String(value?.usd ?? ""), tokens: value?.tokens === undefined ? "" : countText(value.tokens), per: value?.per ?? DEFAULT_PERIOD })
-  const read = ({ usd, tokens }: typeof draft) => ({ usd: amountIn(usd, false), tokens: amountIn(tokens, true) })
+  const read = ({ usd, tokens }: typeof draft) => ({ usd: amountIn(usd, DOLLARS), tokens: amountIn(tokens, TOKENS) })
   const change = (next: Partial<typeof draft>) => {
     const edited = { ...draft, ...next }
     const { usd, tokens } = read(edited)

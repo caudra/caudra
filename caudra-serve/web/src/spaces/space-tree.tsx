@@ -35,7 +35,8 @@ export function CountPills({ counts: { running, waiting } }: { counts: SpaceCoun
   )
 }
 
-export const PausedPill = ({ label = PAUSED }: { label?: string }) => <StatusPill size="sm" icon={PauseIcon} label={label} className="border-border" data-testid="space-paused" />
+/** Says that a space is paused, over several lines when the name of the space that pauses it is long. */
+export const PausedPill = ({ label = PAUSED }: { label?: string }) => <StatusPill size="sm" icon={PauseIcon} label={label} className="h-auto shrink border-border whitespace-normal wrap-anywhere [&>svg]:shrink-0" data-testid="space-paused" />
 
 /** How much of its budget a space spent, as a thin bar. The words beside it say the same. */
 function SpentBar({ share }: { share: number }) {
@@ -90,7 +91,7 @@ function Branch({ parent, ...tree }: TreeProps & { parent: SpaceView | null }) {
   if (spaces.length === 0) return null
   return (
     <ul
-      className={cn("relative flex flex-col", parent === null ? "rounded-xl border p-1" : "before:pointer-events-none before:absolute before:inset-y-0.5 before:start-(--line) before:border-l before:border-border")}
+      className={cn("relative flex flex-col", parent === null ? "p-1" : "before:pointer-events-none before:absolute before:inset-y-0.5 before:start-(--line) before:border-l before:border-border")}
       style={parent === null ? undefined : { "--line": `${EDGE + parent.depth * INDENT + LINE}rem` } as CSSProperties}
     >
       {spaces.map((space) => (

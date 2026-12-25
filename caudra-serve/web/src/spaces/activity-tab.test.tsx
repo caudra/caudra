@@ -1,13 +1,12 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { buttonNamed, click, openSpaces, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, flush, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { ALL_SPACES, SPACE_HISTORY_PATH, type SpaceChange } from "@/spaces/api"
-import { andMore, CHANGES_FAILED, TRY_AGAIN, UNDID } from "@/spaces/text"
+import { andMore, CHANGE_FAILED, CHANGES_FAILED, TRY_AGAIN, UNDID } from "@/spaces/text"
 import { refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
-const SERVER_ERROR = 500
 const MINUTE_MS = 60_000
 const CHANGED_AGAIN = "Caudra/Release changed again after that, so this can no longer be undone."
 const OF_RELEASE = `${SPACE_HISTORY_PATH}?space=${RELEASE}`
@@ -41,6 +40,17 @@ test("an undo that the server refuses says why and cannot be saved", async () =>
   expect(saveButton().disabled).toBe(true)
 })
 
+test("a change that does not load cannot be undone unseen", async () => {
+  const hub = spacesHub({ history: { changes: [entry(9)], more: false }, down: [SPACE_HISTORY_PATH] })
+  await openSpaces(hub, { undo: 9 })
+  await pause()
+  expect([testId("space-undo-failed")?.textContent, hub.sent.length, saveButton().disabled]).toEqual([CHANGE_FAILED, 0, true])
+  hub.down = []
+  await click(buttonNamed(TRY_AGAIN))
+  await pause()
+  expect([testId("space-undo-lines")?.textContent, saveButton().disabled]).toEqual(["change 9", false])
+})
+
 test("older changes follow the ones shown, and stay when a new one comes", async () => {
   const hub = spacesHub({ history: { changes: [entry(9), entry(8)], more: true } })
   const { store } = await openSpaces(hub, { space: RELEASE, tab: "activity" })
@@ -50,17 +60,27 @@ test("older changes follow the ones shown, and stay when a new one comes", async
   expect([shown(), shows("space-changes-older")]).toEqual([[9, 8, 7, 6], false])
 
   hub.history = { changes: [entry(SAVED_CHANGE), entry(9)], more: true }
-  hub.view = withSpace(TEST_SPACES, RELEASE, { paused: true })
-  await act(async () => store.getState().refreshSpaces())
-  await pause()
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { paused: true }))
   expect(lastRead(hub)).toBe(OF_RELEASE)
   expect([shown(), shows("space-changes-older")]).toEqual([[SAVED_CHANGE, 9, 8, 7, 6], false])
 
   hub.history = { changes: [entry(99), entry(98)], more: true }
-  hub.view = withSpace(hub.view, RELEASE, { paused: false })
-  await act(async () => store.getState().refreshSpaces())
-  await pause()
+  await changeElsewhere(hub, store, withSpace(hub.view, RELEASE, { paused: false }))
   expect(shown()).toEqual([99, 98])
+})
+
+test("older changes that arrive once the list began anew are left out", async () => {
+  const older = Promise.withResolvers<Response>()
+  const hub = spacesHub({ history: { changes: [entry(9), entry(8)], more: true } })
+  const { fetch } = hub
+  hub.fetch = (path, init) => (path.endsWith("before=8") ? older.promise : fetch(path, init))
+  const { store } = await openSpaces(hub, { space: RELEASE, tab: "activity" })
+  await click(testId("space-changes-older"))
+  hub.history = { changes: [entry(99), entry(98)], more: true }
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { paused: true }))
+  await act(async () => older.resolve(Response.json({ changes: [entry(7)], more: false })))
+  await flush()
+  expect([shown(), shows("space-changes-older")]).toEqual([[99, 98], true])
 })
 
 test("All spaces shows the changes of every space, and a long one in part", async () => {
@@ -79,14 +99,19 @@ test("a change made since the page last read the time was made now", async () =>
 })
 
 test("changes that do not load say so and are read again when asked", async () => {
-  const hub = spacesHub()
-  const { fetch } = hub
-  let down = true
-  hub.fetch = (path, init) => (down && path.startsWith(SPACE_HISTORY_PATH) ? Promise.resolve(new Response("down", { status: SERVER_ERROR })) : fetch(path, init))
+  const hub = spacesHub({ history: { changes: [entry(9)], more: false }, down: [SPACE_HISTORY_PATH] })
   await openSpaces(hub, { space: RELEASE, tab: "activity" })
   expect(testId("space-changes-failed")?.textContent).toBe(CHANGES_FAILED)
-  down = false
-  hub.history = { changes: [entry(9)], more: false }
+  hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect([shows("space-changes-failed"), shown()]).toEqual([false, [9]])
+})
+
+test.each(["space-changes-older", "space-tab-activity"])("the focus stays at %s, or goes to the tab when that is gone", async (focused) => {
+  const hub = spacesHub({ history: { changes: [entry(9)], more: true } })
+  await openSpaces(hub, { space: RELEASE, tab: "activity" })
+  hub.history = { changes: [entry(8)], more: false }
+  for (const id of ["space-changes-older", focused]) act(() => testId(id)!.focus())
+  await click(testId("space-changes-older"))
+  expect([shows("space-changes-older"), document.activeElement === (testId(focused) ?? openTab())]).toEqual([false, true])
 })

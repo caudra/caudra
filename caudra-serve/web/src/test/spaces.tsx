@@ -11,7 +11,8 @@ import { SPACES_PAGE, type SpacesSearch } from "#web/spaces/search"
 import { SpacesPage } from "#web/spaces/spaces-page"
 import { toastsFromNow } from "#web/test/toasts"
 import type { LinkedNode } from "@/nodes/api"
-import { createAppStore, StoreContext } from "@/store"
+import type { SpacesView } from "@/spaces/api"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { TEST_PAGE } from "@/test/page"
 import type { SpacesHub } from "@/test/spaces"
 
@@ -26,10 +27,18 @@ export const testId = (id: string, within: ParentNode = document) => within.quer
 export const shows = (id: string, within?: ParentNode) => testId(id, within) !== null
 export const testIds = (id: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)]
 export const saveButton = () => testId("space-edit-save") as HTMLButtonElement
+export const openTab = () => document.querySelector<HTMLElement>('[role="tabpanel"][data-state="active"]')
 export const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name) ?? null
 
 export async function flush() {
   for (let turn = 0; turn < TURNS; turn++) await act(async () => undefined)
+}
+
+/** Lets the spaces of `hub` become `view` elsewhere, and the page read them. */
+export async function changeElsewhere(hub: SpacesHub, store: AppStore, view: SpacesView) {
+  hub.view = view
+  await act(async () => store.getState().refreshSpaces())
+  await flush()
 }
 
 /** Lets the pause after the last change of a draft run out, so its preview is asked for and answered. */
