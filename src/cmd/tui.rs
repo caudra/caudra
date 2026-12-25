@@ -960,11 +960,17 @@ fn enter_space(
     Ok(space)
 }
 
-/// Has `--continue` name the session it resumes, which works in the space it is
-/// stored under.
-fn continue_latest(cli: &mut Cli, cwd: &Path, storage: &StateDir) -> Result<()> {
+/// Has `--continue` name the session it resumes, the newest one stored under
+/// `space`, or under any space without one.
+fn continue_latest(
+    cli: &mut Cli,
+    cwd: &Path,
+    space: Option<SpaceId>,
+    storage: &StateDir,
+) -> Result<()> {
     if cli.continue_session && cli.session.is_none() {
-        let latest = SessionDatabase::open_state(storage)?.latest_id(&cwd.to_string_lossy())?;
+        let latest =
+            SessionDatabase::open_state(storage)?.latest_id(&cwd.to_string_lossy(), space)?;
         cli.session = latest.map(|session| session.to_string());
     }
     Ok(())
@@ -975,6 +981,7 @@ fn resolve_session(
     session_id: Option<&str>,
     model: &str,
     cwd: &str,
+    space: Option<SpaceId>,
     storage: &StateDir,
 ) -> Result<SessionTab> {
     if let Some(raw) = session_id {
@@ -993,13 +1000,9 @@ fn resolve_session(
         });
     }
     if continue_session {
-        if let Some(summary) = SessionDatabase::open_state(storage)?
-            .list(cwd)?
-            .into_iter()
-            .next()
-        {
-            let lease = Arc::new(SessionLease::acquire(storage, summary.id)?);
-            let (session, cursor) = setup::load_session_with_cursor(summary.id, storage)?;
+        if let Some(id) = SessionDatabase::open_state(storage)?.latest_id(cwd, space)? {
+            let lease = Arc::new(SessionLease::acquire(storage, id)?);
+            let (session, cursor) = setup::load_session_with_cursor(id, storage)?;
             setup::report_session_start(caudra_otel::emit::START_CONTINUE, Some(session.id));
             return Ok(SessionTab {
                 session,
@@ -1503,6 +1506,7 @@ fn resolve_sessions(
     session_id: Option<&str>,
     model: &str,
     cwd: &Path,
+    space: Option<SpaceId>,
     storage: &StateDir,
 ) -> Result<ResolvedSessions> {
     let cwd_str = cwd.to_string_lossy();
@@ -1527,7 +1531,7 @@ fn resolve_sessions(
                 ),
             }
         }
-        let tab = resolve_session(true, None, model, &cwd_str, storage)?;
+        let tab = resolve_session(true, None, model, &cwd_str, space, storage)?;
         return Ok(ResolvedSessions {
             tabs: vec![tab],
             focused: 0,
@@ -1536,7 +1540,7 @@ fn resolve_sessions(
     }
     Ok(ResolvedSessions {
         tabs: vec![resolve_session(
-            false, session_id, model, &cwd_str, storage,
+            false, session_id, model, &cwd_str, space, storage,
         )?],
         focused: 0,
         warnings: Vec::new(),
@@ -1671,8 +1675,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
 
     let configured_mode = super::permission_mode_seed(&stack.config);
 
+    let asked = asked_space(cli.space.as_deref(), calling_session(), &storage)?;
     if cli.is_sdk_mode() {
-        continue_latest(&mut cli, &cwd, &storage)?;
+        continue_latest(&mut cli, &cwd, asked, &storage)?;
         let resumed = cli.session.as_deref().and_then(|id| id.parse().ok());
         let space = enter_space(&cli, &mut stack, &storage, resumed, &cwd)?;
         let fast = stack.config.always_fast && stack.model.supports_fast();
@@ -1771,6 +1776,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         cli.session.as_deref(),
         &stack.model.spec(),
         &cwd,
+        asked,
         &storage,
     )?;
     let resolve_sessions_ms = lap();
@@ -3128,6 +3134,24 @@ mod tests {
         assert_eq!(opened.held().limits().max_effort(), Some(EFFORT));
     }
 
+    #[test_case(|_| None, true; "in_any_space")]
+    #[test_case(|spaces| Some(spaces.outer), false; "in_the_space_asked_for")]
+    fn continue_resumes_the_newest_session(asked: fn(&Divided) -> Option<SpaceId>, newest: bool) {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let [ours, theirs] = [(spaces.outer, 1), (spaces.other, 2)]
+            .map(|(space, at)| spaces.save_session(space, at));
+        let (folder, storage) = (&spaces.folder, &spaces.storage);
+        let expected = if newest { theirs } else { ours };
+        let mut cli = Cli::parse_from(["caudra", "--continue"]);
+
+        continue_latest(&mut cli, folder, asked(&spaces), storage).unwrap();
+        let resolved =
+            resolve_sessions(true, None, TEST_MODEL, folder, asked(&spaces), storage).unwrap();
+
+        assert_eq!(cli.session, Some(expected.to_string()));
+        assert_eq!(resolved.tabs[0].session.id, expected);
+    }
+
     #[test_case("\nmaybe\ny\n", Some(true), 3; "only_a_word_that_answers_counts")]
     #[test_case("NO\n", Some(false), 1; "no")]
     #[test_case("", None, 1; "the_input_ends")]
@@ -3161,7 +3185,7 @@ mod tests {
         session.save(&storage).unwrap();
         let mut cli = Cli::parse_from(["caudra"].iter().chain(flags));
 
-        continue_latest(&mut cli, Path::new(TEST_CWD), &storage).unwrap();
+        continue_latest(&mut cli, Path::new(TEST_CWD), None, &storage).unwrap();
 
         assert_eq!(cli.session, resumed(session.id));
     }
@@ -3440,7 +3464,8 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.to_string(), INJECTED_CONFIG_FAILURE);
         drop(resolved);
-        let restored = resolve_sessions(true, None, TEST_MODEL, &destination, &storage).unwrap();
+        let restored =
+            resolve_sessions(true, None, TEST_MODEL, &destination, None, &storage).unwrap();
         assert_eq!(
             restored
                 .tabs
@@ -3984,6 +4009,7 @@ mod tests {
             Some(&id.to_string()),
             "test/model",
             "/project",
+            None,
             &storage,
         )
         .unwrap();
@@ -3993,6 +4019,7 @@ mod tests {
             Some(&id.to_string()),
             "test/model",
             "/project",
+            None,
             &storage,
         )
         .err()
@@ -4006,6 +4033,7 @@ mod tests {
                 Some(&id.to_string()),
                 "test/model",
                 "/project",
+                None,
                 &storage,
             )
             .is_ok()
@@ -4018,12 +4046,26 @@ mod tests {
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let mut session = AppSession::new(TEST_MODEL, "/project");
         session.save(&storage).unwrap();
-        let first =
-            resolve_sessions(true, None, TEST_MODEL, Path::new("/project"), &storage).unwrap();
+        let first = resolve_sessions(
+            true,
+            None,
+            TEST_MODEL,
+            Path::new("/project"),
+            None,
+            &storage,
+        )
+        .unwrap();
 
-        let error = resolve_sessions(true, None, TEST_MODEL, Path::new("/project"), &storage)
-            .err()
-            .unwrap();
+        let error = resolve_sessions(
+            true,
+            None,
+            TEST_MODEL,
+            Path::new("/project"),
+            None,
+            &storage,
+        )
+        .err()
+        .unwrap();
 
         assert!(error.to_string().contains("already open"), "{error}");
         drop(first);
@@ -4051,7 +4093,8 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_sessions(true, None, TEST_MODEL, &workspace, &storage).unwrap();
+        let resolved =
+            resolve_sessions(true, None, TEST_MODEL, &workspace, None, &storage).unwrap();
 
         assert_eq!(
             resolved
@@ -4149,6 +4192,7 @@ mod tests {
             resumed.session.as_deref(),
             TEST_MODEL,
             &workspace,
+            None,
             &storage,
         )
         .unwrap();
@@ -4185,7 +4229,8 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_sessions(true, None, TEST_MODEL, &workspace, &storage).unwrap();
+        let resolved =
+            resolve_sessions(true, None, TEST_MODEL, &workspace, None, &storage).unwrap();
 
         assert_eq!(resolved.tabs.len(), 1);
         assert_eq!(resolved.tabs[0].session.id, newest);
