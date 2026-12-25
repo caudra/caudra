@@ -1145,6 +1145,9 @@ fn resuming_an_agent_outside_general_wakes_it_for_the_mail_of_its_pause() {
     change(PAUSE_PATH);
     let sender = Machine::linked(&rig);
     mail(&sender, &shared);
+    let mut store = SqliteMailStore::open(&rig.hub.state_dir).unwrap();
+    let waiting = store.queued(&agent).unwrap().into_iter();
+    assert_eq!(waiting.map(|row| row.problem).collect::<Vec<_>>(), [None]);
 
     change(RESUME_PATH);
 
