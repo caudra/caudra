@@ -26,7 +26,8 @@ pub use commissions::{
     MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_PRUNED_KEYS, MAX_REASON_BYTES, MAX_REPORT_BYTES,
     MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_RESULT_BYTES, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE,
     NewCommission, NewGuidance, NewReport, NoteKind, Placement, REPORTS_EXHAUSTED,
-    REPORTS_TOO_FAST, Replay, ReportKind, Requested, request_digest,
+    REPORTS_TOO_FAST, REQUEST_EXPIRED, REQUEST_UNDELIVERED, Replay, ReportKind, Requested,
+    request_digest,
 };
 pub use groups::{
     Assignment, DEFAULT_CONCURRENCY, DEFAULT_MAX_ATTEMPTS, GroupChange, GroupPolicy, LEASE_MS,

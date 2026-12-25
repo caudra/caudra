@@ -167,6 +167,8 @@ Only the server or `caudra node` on the pinned machine can open the conversation
 - The agent is paused or disabled.
 - The [space](/docs/spaces/) of the agent is paused or has spent its budget. The mail goes out once the space can work again.
 
+Mail that waits for 7 days [expires](#retention-and-backups), whatever holds it. If the agent should still get it, send it again.
+
 ### Chains and budgets
 
 A message from you, a script, or a webhook starts a chain of agent turns. Each message an agent sends while handling the chain adds one hop. The hub refuses a message more than 8 hops from its chain's start, so two agents cannot pass work back and forth without end. A persistent agent's `max_hops` sets its own limit.

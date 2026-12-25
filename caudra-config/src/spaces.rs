@@ -42,6 +42,7 @@ pub enum Price {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpentBudget {
     pub space: SpaceId,
+    /// Its whole path, as a space inside another may have the same name.
     pub name: String,
     pub budget: Budget,
     pub spent: SpaceSpend,
@@ -633,8 +634,8 @@ impl SpaceContext {
         Ok(view)
     }
 
-    /// The budgets of the whole tree that are spent now, whichever space this
-    /// context is in. Only spaces with a budget are summed.
+    /// The budgets of the whole tree that spending used up, whichever space
+    /// this context is in. Only spaces with a budget are summed.
     pub fn spent_budgets(&self) -> Result<Vec<SpentBudget>, Refusal> {
         let view = self.current()?;
         let Some(live) = &self.live else {
@@ -653,10 +654,10 @@ impl SpaceContext {
             let spent = spaces
                 .spend(&view.tree.within(space.id), period)
                 .map_err(Refusal::unreadable)?;
-            if is_spent(budget, spent, Price::Known) {
+            if is_used_up(budget, spent) {
                 spent_budgets.push(SpentBudget {
                     space: space.id,
-                    name: space.name.clone(),
+                    name: view.tree.path(space.id),
                     budget: budget.clone(),
                     spent,
                     next,
@@ -724,6 +725,13 @@ fn is_spent(budget: &Budget, spent: SpaceSpend, price: Price) -> bool {
         || reached(spent.tokens, budget.tokens)
 }
 
+/// Whether spending used up `budget`. One of 0 allows no spending, so nothing
+/// uses it up.
+fn is_used_up(budget: &Budget, spent: SpaceSpend) -> bool {
+    let used_up = |spent, most: Option<u64>| most.is_some_and(|most| most > 0 && spent >= most);
+    used_up(spent.micros, budget.micros()) || used_up(spent.tokens, budget.tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use caudra_storage::id::{AgentId, MessageId};
@@ -745,6 +753,8 @@ mod tests {
     const ONE_DOLLAR: &str = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
     const TEN_TOKENS: &str = r#"{"budget":{"tokens":10,"per":"day"}}"#;
     const TEN_TOKENS_A_MONTH: &str = r#"{"budget":{"tokens":10,"per":"month"}}"#;
+    const NO_DOLLARS: &str = r#"{"budget":{"usd":0.0,"per":"day"}}"#;
+    const NO_TOKENS: &str = r#"{"budget":{"tokens":0,"per":"day"}}"#;
     const HALF_DOLLAR: SpaceSpend = SpaceSpend {
         micros: 500_000,
         tokens: 10,
@@ -1213,6 +1223,36 @@ mod tests {
                 (outer, both, next(BudgetPeriod::Day)),
             ]
         );
+    }
+
+    #[test]
+    fn a_spent_budget_names_its_space_by_the_whole_path() {
+        let (_directory, state) = state();
+        let outer = create(&state, "Caudra", ALL_SPACES);
+        let inner = create(&state, "Release", outer);
+        edit(&state, inner, |space| space.limits = limits(ONE_DOLLAR));
+        let inside = SpaceContext::enter(&state, None, inner).unwrap();
+        for _ in 0..2 {
+            inside.charge(HALF_DOLLAR).unwrap();
+        }
+
+        assert_eq!(inside.spent_budgets().unwrap()[0].name, "Caudra/Release");
+    }
+
+    #[test_case(NO_DOLLARS; "dollars")]
+    #[test_case(NO_TOKENS; "tokens")]
+    fn a_budget_of_0_holds_every_request_and_is_never_used_up(budget: &str) {
+        let (_directory, state) = state();
+        let space = create(&state, "Caudra", ALL_SPACES);
+        edit(&state, space, |space| space.limits = limits(budget));
+        let inside = SpaceContext::enter(&state, None, space).unwrap();
+        inside.charge(HALF_DOLLAR).unwrap();
+
+        assert!(matches!(
+            ask(&inside, Price::Known),
+            Err(Refusal::Spent { .. })
+        ));
+        assert_eq!(inside.spent_budgets(), Ok(Vec::new()));
     }
 
     #[test]

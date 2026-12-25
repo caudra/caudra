@@ -1214,10 +1214,11 @@ impl SessionDatabase {
     }
 
     /// Records a webhook delivery to run unless its trigger has an occurrence with the same key,
-    /// which makes it a duplicate whatever the budget, the trigger is paused, which records it
-    /// as skipped for `paused_detail` while the occurrences skipped in the budget's window leave
-    /// room, or the trigger's runs started in the budget's window and its occurrences still
-    /// waiting fill the budget. One transaction.
+    /// which makes it a duplicate whatever the budget, it is paused, which records it as skipped
+    /// while the occurrences skipped in the budget's window leave room, or the trigger's runs
+    /// started in the budget's window and its occurrences still waiting fill the budget. It is
+    /// paused for the `detail` it comes with, or for `paused_detail` while its trigger is. One
+    /// transaction.
     pub fn admit_app_delivery(
         &self,
         occurrence: NewOccurrence<'_>,
@@ -1235,7 +1236,8 @@ impl SessionDatabase {
         if exists {
             return Ok(Admission::Duplicate);
         }
-        if paused(&transaction, occurrence.installation, occurrence.trigger)? {
+        let trigger_paused = paused(&transaction, occurrence.installation, occurrence.trigger)?;
+        if let Some(reason) = (occurrence.detail).or(trigger_paused.then_some(paused_detail)) {
             let skipped = in_window(
                 &transaction,
                 COUNT_SKIPPED,
@@ -1249,7 +1251,7 @@ impl SessionDatabase {
             let skipped = NewOccurrence {
                 status: OccurrenceStatus::Skipped,
                 event: None,
-                detail: Some(paused_detail),
+                detail: Some(reason),
                 ..occurrence
             };
             record_occurrence(&transaction, &skipped, now)?;
@@ -2228,6 +2230,7 @@ mod tests {
         "a commission's end must run under the trigger that commissioned it, outside its schedule";
     const REPORTED_ONCE: &str = "a commission's end must be reported once";
     const PAUSED_DETAIL: &str = "the trigger was paused";
+    const APP_PAUSED_DETAIL: &str = "nothing of the app runs";
     const PAUSE_SKIPS: &str = "an occurrence of a paused trigger must settle as skipped, saying so";
     const PAUSE_SETTLES: &str =
         "a pause must settle what waits to run and record nothing new, so a resume runs none of it";
@@ -3509,21 +3512,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deliveries_to_a_paused_trigger_stop_recording_past_the_budget() {
-        let (_temp, database, app) = installed();
+    /// Offers a delivery that comes with the reason `app_paused`, or whose trigger is paused
+    /// without one.
+    fn admit_paused(
+        database: &SessionDatabase,
+        app: AppId,
+        key: &str,
+        app_paused: Option<&str>,
+    ) -> Admission {
+        if app_paused.is_none() {
+            database
+                .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+                .unwrap();
+        }
+        let delivery = NewOccurrence {
+            detail: app_paused,
+            ..delivery(app, key)
+        };
         database
-            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
-            .unwrap();
+            .admit_app_delivery(delivery, &budget(AT, 1), PAUSED_DETAIL)
+            .unwrap()
+    }
 
-        let admitted: Vec<Admission> = [OCCURRENCE_KEY, OTHER_OCCURRENCE_KEY]
-            .into_iter()
-            .map(|key| {
-                database
-                    .admit_app_delivery(delivery(app, key), &budget(AT, 1), PAUSED_DETAIL)
-                    .unwrap()
-            })
-            .collect();
+    #[test_case(None; "of_its_trigger")]
+    #[test_case(Some(APP_PAUSED_DETAIL); "of_its_app")]
+    fn deliveries_during_a_pause_stop_recording_past_the_budget(app_paused: Option<&str>) {
+        let (_temp, database, app) = installed();
+
+        let admitted = [OCCURRENCE_KEY, OTHER_OCCURRENCE_KEY]
+            .map(|key| admit_paused(&database, app, key, app_paused));
 
         assert_eq!(
             admitted,
@@ -3540,25 +3557,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_delivery_to_a_paused_trigger_is_recorded_as_skipped_once() {
+    #[test_case(None, PAUSED_DETAIL; "of_its_trigger")]
+    #[test_case(Some(APP_PAUSED_DETAIL), APP_PAUSED_DETAIL; "of_its_app")]
+    fn a_delivery_during_a_pause_is_recorded_as_skipped_once(
+        app_paused: Option<&str>,
+        reason: &str,
+    ) {
         let (_temp, database, app) = installed();
-        database
-            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
-            .unwrap();
 
-        let first = database
-            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1), PAUSED_DETAIL)
-            .unwrap();
-        let replay = database
-            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1), PAUSED_DETAIL)
-            .unwrap();
+        let first = admit_paused(&database, app, OCCURRENCE_KEY, app_paused);
+        let replay = admit_paused(&database, app, OCCURRENCE_KEY, app_paused);
 
         assert_eq!((first, replay), (Admission::Paused, Admission::Duplicate));
         let record = record_of(&database, app, OCCURRENCE_KEY);
         assert_eq!(
             (record.status, record.detail.as_deref()),
-            (OccurrenceStatus::Skipped, Some(PAUSED_DETAIL)),
+            (OccurrenceStatus::Skipped, Some(reason)),
             "{PAUSE_SKIPS}"
         );
         assert!(claim(&database, HOLDER, AT).is_empty(), "{PAUSE_SKIPS}");

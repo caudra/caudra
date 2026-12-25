@@ -17,8 +17,12 @@ const SEND_PATH = "/mail/send"
 const TEXT = "Deploy 2210 is ready for review"
 const OK = 200
 const CREATED = 201
-const NOTHING_LEFT = "0/day"
+const DAY_MS = 86_400_000
+const DOLLAR_MICROS = 1_000_000
+const BUDGET = "1/day"
 const RAISED_USD = "20"
+/** Bun, which runs this file only when Playwright's runner is Bun itself. */
+const BUN = process.versions.bun === undefined ? "bun" : process.execPath
 
 /** `body` sent to `path` as the browser signed in on `page`, answering the status and reply. */
 async function api(page: Page, path: string, body: unknown): Promise<{ status: number; reply: Record<string, unknown> }> {
@@ -44,6 +48,20 @@ async function openInbox(page: Page) {
   const sheet = page.getByRole("dialog", { name: "Inbox", exact: true })
   await expect(sheet).toBeVisible()
   return sheet
+}
+
+/** Charges a dollar to `space` today, as a reply in it would, through `bun:sqlite` on the server's `caudra.db`. */
+async function chargeDollar(stateHome: string, space: string) {
+  const script = `
+    import { Database } from "bun:sqlite"
+    const [root, ...params] = JSON.parse(process.argv.at(-1))
+    const file = [...new Bun.Glob("**/caudra.db").scanSync({ cwd: root, absolute: true })][0]
+    const db = new Database(file, { readwrite: true, create: false })
+    db.exec("PRAGMA busy_timeout = 5000")
+    db.prepare("INSERT INTO space_spend (space, node, day, micros, tokens) SELECT id, '', ?, ?, 0 FROM spaces WHERE name = ?").run(...params)
+    db.close()
+  `
+  await exec(BUN, ["--eval", script, JSON.stringify([stateHome, Math.floor(Date.now() / DAY_MS), DOLLAR_MICROS, space])])
 }
 
 test("the Inbox lists a webhook message held for a persistent agent, approving it hands it over, and its Commissions filter reads the hub's commissions", async ({ page }, info) => {
@@ -112,11 +130,12 @@ test("the Inbox lists a webhook message held for a persistent agent, approving i
 
 test("a spent budget is raised from the Inbox in the editor of its space, and no longer waits there", async ({ page }, info) => {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const space = `Release ${info.project.name}`
-  await exec(runtime.binary, ["space", "new", space, "--budget", NOTHING_LEFT], { env: runtime.env, cwd: runtime.project })
+  const [outer, space] = [`Caudra ${info.project.name}`, `Release ${info.project.name}`]
+  for (const args of [[outer], [space, "--in", outer, "--budget", BUDGET]]) await exec(runtime.binary, ["space", "new", ...args], { env: runtime.env, cwd: runtime.project })
+  await chargeDollar(runtime.env.XDG_STATE_HOME, space)
   await signIn(page, runtime)
   const sheet = await openInbox(page)
-  const spent = sheet.getByTestId("inbox-item").filter({ hasText: space })
+  const spent = sheet.getByTestId("inbox-item").filter({ hasText: `${outer}/${space}` })
   await expect(spent).toHaveAttribute("data-kind", "budget")
 
   await spent.getByTestId("raise-budget").click()

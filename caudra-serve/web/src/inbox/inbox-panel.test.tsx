@@ -540,19 +540,26 @@ test.each([
   const spent: InboxItem = { ...SPENT, budget: { ...SPENT.budget!, per } }
   const pages: Record<string, InboxPage> = { [INBOX_PATH]: page([spent, HELD]) }
   const hub = fakeHub(pages)
-  const store = hubStore(hub.fetch)
+  const putOff = { method: "POST", path: budgetPath(SPENT.budget!.space) }
+  const store = hubStore(async (path, init) => {
+    const answer = await hub.fetch(path, init)
+    if (path === putOff.path) pages[INBOX_PATH] = page([HELD])
+    return answer
+  })
+  const cards = () => document.querySelectorAll(`${ITEM}[data-kind="budget"]`)
   mount(store, <InboxList />)
   await act(() => store.getState().refreshInbox())
-  const card = document.querySelector(`${ITEM}[data-kind="budget"]`)!
+  await act(() => store.getState().refreshInbox())
+  expect(cards().length).toBe(1)
+  const card = cards()[0]!
   expect(card.querySelector('[data-testid="inbox-recipient"]')?.textContent).toBe("Acme")
   expect(card.querySelector('[data-testid="inbox-reason"]')?.textContent).toBe(SPENT.reason!)
   expect(byTestId("put-off-budget")?.textContent).toBe(button)
-  pages[INBOX_PATH] = page([HELD])
 
   await click(byTestId("put-off-budget"))
 
-  expect(hub.asked).toContainEqual({ method: "POST", path: budgetPath(SPENT.budget!.space) })
-  expect(document.querySelector(`${ITEM}[data-kind="budget"]`)).toBeNull()
+  expect(hub.asked).toContainEqual(putOff)
+  expect(cards().length).toBe(0)
   expect(byTestId("commission-said")?.textContent).toBe(BUDGET_PUT_OFF)
 })
 

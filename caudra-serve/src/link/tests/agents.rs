@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fs, slice, thread};
 
 use caudra_agent::AgentMode;
+use caudra_agent::apps::{release, shared};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::commission::GuidanceFrom;
-use caudra_agent::peers::hub::{MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview};
+use caudra_agent::peers::hub::{
+    LIMITS_UNREAD, MAIL_RETENTION, MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview,
+};
 use caudra_agent::peers::setup::{HubReach, SetupReport};
 use caudra_agent::peers::{
     HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
@@ -32,10 +35,12 @@ use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef, SpaceId};
 use caudra_storage::mail_journal::{MailJournal, WokenAgent};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
-    MessageSender, NewMessage, WorkState, Worker,
+    MessageSender, NewMessage, REQUEST_EXPIRED, WorkState, Worker,
 };
 use caudra_storage::project_registry::DecidedBy;
-use caudra_storage::sessions::{OpenSession, PermissionMode, Session, SessionDatabase};
+use caudra_storage::sessions::{
+    OpenSession, PermissionMode, SESSIONS_DB_FILE, Session, SessionDatabase,
+};
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
     ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, SpaceSpend, scoped,
@@ -45,6 +50,7 @@ use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::{test_case, test_matrix};
@@ -147,7 +153,12 @@ const SPACE_PLACEHOLDER: &str = "{space}";
 const DOLLAR: f64 = 1.0;
 const DOLLAR_SPENT: &str = "The space \"Release\" has spent its budget of $1 a day";
 const SPACE_PAUSED: &str = "The space \"Release\" is paused";
+const GENERAL_PAUSED: &str = "The space \"General\" is paused";
+const NEVER_FAILED: &str = "the commission never failed though its request is lost";
 const TESTER: &str = "tester";
+const APPS_DIR: &str = "apps";
+const REVISIONS_TABLE: &str = "space_revisions";
+const HIDDEN_TABLE: &str = "hidden_space_revisions";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -817,13 +828,21 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
 }
 
 /// The wake that found the node stopped backs off longer than [`super::WAIT`],
-/// so only the node's link offering the mail again wakes the agent in time.
+/// so only the node's link offering the mail again wakes the agent in time. It
+/// started nothing, so the agent still has the one wake an hour it may take.
 #[test]
 fn mail_queued_while_its_agents_node_was_stopped_wakes_the_agent_once_the_node_links() {
     let rig = routing_mail(None);
     let machine = AgentMachine::paired(&rig);
     let host = AgentHost::new(machine.peers.clone());
-    let agent = machine.agent(&rig, Some(ALIAS));
+    let definition = AgentDefinition {
+        wake: WakeLimits {
+            max_concurrent: NonZeroU32::MIN,
+            per_hour: NonZeroU32::MIN,
+        },
+        ..machine.definition()
+    };
+    let agent = create(&rig, Some(ALIAS), Some(machine.id.clone()), definition);
     let sender = Machine::linked(&rig);
     mail(&sender, ALIAS);
     noted(&rig, &agent.agent.id, NODE_STOPPED);
@@ -1102,18 +1121,20 @@ fn a_raised_budget_leaves_the_inbox() {
     assert_eq!(listed_budgets(&rig), []);
 }
 
+/// Lets the work of `space` wait until its budget starts over.
+fn later(rig: &Rig, space: SpaceId) -> Reply {
+    let path = PUT_OFF_PATH.replace(SPACE_PLACEHOLDER, &space.to_string());
+    rig.send(Method::POST, &path, None)
+}
+
 #[test]
 fn a_budget_put_off_leaves_the_inbox() {
     let rig = routing_mail(None);
     let space = spent_space(&rig);
-    let later = |space: SpaceId| {
-        let path = PUT_OFF_PATH.replace(SPACE_PLACEHOLDER, &space.to_string());
-        rig.send(Method::POST, &path, None)
-    };
 
-    let unknown = later(SpaceId::generate());
+    let unknown = later(&rig, SpaceId::generate());
     let before = listed_budgets(&rig).len();
-    let known = later(space);
+    let known = later(&rig, space);
 
     assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
     assert_eq!(reason(&unknown), ITEM_NOT_FOUND);
@@ -1122,15 +1143,45 @@ fn a_budget_put_off_leaves_the_inbox() {
     assert_eq!(listed_budgets(&rig), []);
 }
 
+/// The server's own secret opens the API to agents with a shell, which are no
+/// owner.
+#[test]
+fn only_a_device_puts_a_budget_off() {
+    let mut rig = routing_mail(None);
+    let space = spent_space(&rig);
+    rig.token = rig.hub.server.secret().expose().to_owned();
+
+    let refused = later(&rig, space);
+
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(listed_budgets(&rig).len(), 1);
+}
+
 /// One pass of the hub's app triggers at `now`.
 fn pass(rig: &Rig, now: u64) {
     let triggers = rig.hub.server.triggers();
     triggers.pass(now, &CancelToken::none());
 }
 
-#[test]
-fn a_spent_budget_moves_the_inbox_version() {
+/// Puts a file where `rig`'s hub stores its apps, so that the store no longer
+/// opens.
+fn break_apps(rig: &Rig) {
+    let state = &rig.hub.state_dir;
+    drop(shared(state).unwrap());
+    let apps = state.persistent_path().join(APPS_DIR);
+    fs::remove_dir_all(&apps).unwrap();
+    fs::write(&apps, []).unwrap();
+    release(state);
+    assert!(shared(state).is_err());
+}
+
+#[test_case(false; "beside_the_apps")]
+#[test_case(true; "while_the_apps_do_not_open")]
+fn a_spent_budget_moves_the_inbox_version(broken: bool) {
     let rig = routing_mail(None);
+    if broken {
+        break_apps(&rig);
+    }
     let versions = rig.hub.server.links().unwrap().inbox_changes();
     let after_a_pass = || {
         pass(&rig, now_ms());
@@ -1164,15 +1215,61 @@ fn holding_for_a_paused_space() -> (Rig, AgentId) {
     (rig, agent)
 }
 
-#[test]
-fn a_pass_offers_held_mail_again_after_a_resume() {
+#[test_case(false; "beside_the_apps")]
+#[test_case(true; "while_the_apps_do_not_open")]
+fn a_pass_offers_held_mail_again_after_a_resume(broken: bool) {
     let (rig, agent) = holding_for_a_paused_space();
+    if broken {
+        break_apps(&rig);
+    }
     pass(&rig, now_ms());
 
     pause_home(&rig, &agent, false);
     pass(&rig, now_ms());
 
     noted(&rig, &agent, NO_AGENT_HOST);
+}
+
+/// Keeps the spaces in `state` from being read, or lets them be read again at
+/// the revision they had.
+fn hide_spaces(state: &StateDir, hidden: bool) {
+    let (from, to) = if hidden {
+        (REVISIONS_TABLE, HIDDEN_TABLE)
+    } else {
+        (HIDDEN_TABLE, REVISIONS_TABLE)
+    };
+    let database = Connection::open(state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
+    let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+    database.execute(&rename, []).unwrap();
+}
+
+#[test]
+fn a_pass_offers_mail_again_that_a_read_error_held() {
+    let (rig, agent) = holding_for_a_paused_space();
+    pass(&rig, now_ms());
+    hide_spaces(&rig.hub.state_dir, true);
+    let router = rig.hub.server.links().unwrap().mail_router().unwrap();
+    block_on(router.offer_waiting().unwrap().unwrap());
+    noted(&rig, &agent, LIMITS_UNREAD);
+
+    hide_spaces(&rig.hub.state_dir, false);
+    pass(&rig, now_ms());
+
+    noted(&rig, &agent, SPACE_PAUSED);
+}
+
+#[test]
+fn a_hub_that_started_without_its_spaces_still_holds_mail_for_a_paused_one() {
+    let rig = routing_mail(None);
+    let (agent, shared) = shared_agent(&rig);
+    pause_home(&rig, &agent, true);
+    hide_spaces(&rig.hub.state_dir, true);
+    let rig = Rig::around(rig.hub.restart_with_access(messaging(None)));
+    hide_spaces(&rig.hub.state_dir, false);
+
+    mail(&Machine::linked(&rig), &shared);
+
+    noted(&rig, &agent, SPACE_PAUSED);
 }
 
 /// The agent's own pause, lifted without telling the hub, stands for a budget
@@ -1840,6 +1937,36 @@ fn an_approved_commission_wakes_its_assignee_which_claims_it_and_leaves_the_inbo
             .collect::<Vec<_>>(),
         [id]
     );
+}
+
+#[test]
+fn a_commission_whose_request_expires_in_a_paused_space_fails_and_mails_its_requester() {
+    let commissioning = Commissioning::new();
+    let commission = commissioning.request().commission;
+    pause_home(&commissioning.rig, &commission.assignee, true);
+    let approved = commissioning.decide(APPROVE_PATH, commission.id, commission.revision, None);
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    noted(&commissioning.rig, &commission.assignee, GENERAL_PAUSED);
+    let hub = &commissioning.rig.hub;
+    let router = hub.server.links().unwrap().mail_router().unwrap();
+
+    router.sweep(now_ms() + MAIL_RETENTION.as_millis() as u64);
+
+    let mut failed = None;
+    eventually(NEVER_FAILED, || {
+        failed = commissioning.failed();
+        failed.is_some()
+    });
+    let failed = failed.unwrap().commission.unwrap().commission;
+    assert_eq!(
+        (failed.id, failed.reason),
+        (
+            commission.id,
+            Some(format!("{REQUEST_EXPIRED}: {GENERAL_PAUSED}"))
+        )
+    );
+    eventually(NEVER_CLAIMED, || commissioning.requester.has_pending());
+    assert!(commissioning.host.opens().is_empty());
 }
 
 #[test]

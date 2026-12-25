@@ -73,7 +73,7 @@ Schedules pause while `caudra serve` is stopped. By default, the latest missed o
 Each app trigger starts at most 60 runs per rolling hour by default. Change `trigger_runs_per_hour` under `[apps]` to adjust the limit.
 
 - Caudra records further occurrences of a schedule as `limited` and does not run them.
-- For [webhooks](#webhook-responses), waiting deliveries also reserve slots. A paused trigger counts skipped deliveries separately against the same hourly limit.
+- For [webhooks](#webhook-responses), waiting deliveries also reserve slots. Deliveries skipped during a pause count separately against the same hourly limit.
 
 ### Interrupted runs
 
@@ -137,7 +137,7 @@ The webhook endpoint returns `202 Accepted` with an `occurrence` key for every r
 | --- | --- |
 | `202 Accepted` with `{"occurrence": "<key>"}` | Caudra accepted a new delivery for processing. |
 | `202 Accepted` with `"duplicate": true` | Caudra already recorded the delivery and does not run it again, even at the hourly limit. With `github`, byte-identical bodies count as one delivery. |
-| `202 Accepted` with `"paused": true` | The trigger is [paused](/docs/apps/page/#pause-triggers). Caudra skips the delivery. |
+| `202 Accepted` with `"paused": true` | The [trigger](/docs/apps/page/#pause-triggers) or the app's [space](/docs/spaces/#pause-a-space) is paused. Caudra skips the delivery. |
 | `413 Payload Too Large` | The body is over 256 KiB. |
 | `429 Too Many Requests` with `Retry-After: 60` | The trigger reached its [hourly limit](#runs-per-hour), even while paused, or this webhook exceeded 120 deliveries in a minute. Caudra records nothing. Retry later. |
 | `503 Service Unavailable` with `Retry-After: 60` | The server is already checking 8 deliveries. |
