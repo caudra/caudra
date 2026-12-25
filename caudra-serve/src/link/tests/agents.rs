@@ -766,6 +766,22 @@ impl AgentFolder {
     }
 }
 
+#[test_case(Path::to_owned, true ; "in_the_folder")]
+#[test_case(|folder| folder.join(APPS_DIR), true ; "below_the_folder")]
+#[test_case(|folder| folder.parent().unwrap().to_owned(), false ; "elsewhere")]
+fn a_new_agent_on_a_linked_machine_works_in_the_space_of_its_folder(
+    cwd: fn(&Path) -> PathBuf,
+    follows: bool,
+) {
+    let folder = AgentFolder::synced();
+    let space = folder.moved();
+
+    let Linked { rig, id, .. } = &folder.linked;
+    let agent = create(rig, None, Some(id.clone()), definition(&cwd(&folder.cwd)));
+
+    assert_eq!(agent.space, if follows { space } else { GENERAL });
+}
+
 /// The hub gave it a conversation before it asked the machine.
 #[test]
 fn an_agent_that_its_machine_refused_moves_to_the_space_of_its_folder() {
