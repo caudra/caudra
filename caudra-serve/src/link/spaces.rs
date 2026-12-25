@@ -4,6 +4,7 @@
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use caudra_agent::projects::sync::{SpacesReport, TreeRefusal, tell_changed};
 use caudra_config::spaces::SpaceContext;
@@ -14,10 +15,13 @@ use caudra_storage::spaces::GENERAL;
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::time;
+use tokio::time::{self, MissedTickBehavior};
 
 use super::linked::POLICY_WAIT;
 use super::{LinkHub, Linked, NodeKind, blocking};
+
+/// How often the hub looks for spaces that another process changed.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The spaces of this hub, as far as its machines follow them.
 pub(crate) struct HubSpaces {
@@ -208,6 +212,44 @@ impl LinkHub {
             confirmed: machine.spaces.confirmed,
             blocked: online.then(|| state.blocked(&machine.label)).flatten(),
         })
+    }
+
+    /// Tells the linked machines of spaces that another process changed, and
+    /// offers them the mail that waited for the spaces once none are in use,
+    /// until the hub stops.
+    pub(crate) async fn watch_spaces(self: Arc<Self>) {
+        let mut used = self.spaces.used.subscribe();
+        let mut looks = time::interval(LOOK_INTERVAL);
+        looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                _ = looks.tick() => {
+                    if self.shares_spaces() && !self.linked_machines().is_empty() {
+                        let spaces = Arc::clone(&self.spaces);
+                        let _ = blocking(move || spaces.look()).await;
+                    }
+                }
+                Ok(()) = used.changed() => {
+                    if !*used.borrow_and_update() {
+                        for id in self.linked_machines() {
+                            self.offer_waiting_mail(&id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The machines besides this one that have a process linked.
+    fn linked_machines(&self) -> Vec<String> {
+        self.linked()
+            .iter()
+            .filter(|(_, machine)| {
+                machine.kind == NodeKind::Remote && !machine.instances.is_empty()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Notes what machine `id` says became of the hub's spaces there, and

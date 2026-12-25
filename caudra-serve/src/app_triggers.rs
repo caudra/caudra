@@ -85,7 +85,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{AcpInput, AcpOutput, SOCKET_LIMITS};
 use crate::events::StatusFeed;
-use crate::link::HubSpaces;
 use crate::mail_ingress::MailIngress;
 use crate::push::{AppNotice, AppNotices, NoticeTitle, NoticesBusy};
 use crate::routes::AppState;
@@ -758,9 +757,6 @@ pub(crate) struct Triggers {
     mail: Option<Arc<MailIngress>>,
     /// None when the server pushes nothing.
     notices: Option<AppNotices>,
-    /// The spaces the linked machines follow, `None` when the server links
-    /// none.
-    spaces: Option<Arc<HubSpaces>>,
     holder: String,
     /// When this server started, unix milliseconds: a schedule missed before it was missed
     /// while no server ran.
@@ -781,14 +777,12 @@ impl Triggers {
         commissioner: Commissioner,
         mail: Option<Arc<MailIngress>>,
         notices: Option<AppNotices>,
-        spaces: Option<Arc<HubSpaces>>,
     ) -> Self {
         Self {
             state_dir,
             commissioner,
             mail,
             notices,
-            spaces,
             holder: format!("{HOLDER_PREFIX}{}", process::id()),
             started_at: now_ms(),
             woken: Notify::new(),
@@ -871,12 +865,8 @@ impl Triggers {
     }
 
     /// Records what fell due at `now_ms` and runs a batch of what waits, recording what fell due
-    /// again after each handler, on a clock that moves on from `now_ms`. First it has the linked
-    /// machines told of spaces that another process changed. Blocks.
+    /// again after each handler, on a clock that moves on from `now_ms`. Blocks.
     pub(crate) fn pass(&self, now_ms: u64, cancel: &CancelToken) -> Pass {
-        if let Some(spaces) = &self.spaces {
-            spaces.look();
-        }
         let apps = match shared(&self.state_dir) {
             Ok(apps) => apps,
             Err(error) => {
@@ -1206,7 +1196,6 @@ mod tests {
     use caudra_agent::engine::run_in_process;
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
     use caudra_agent::projects;
-    use caudra_agent::projects::sync::changed;
     use caudra_apps::bindings::{Holder, mcp_binding, session_binding};
     use caudra_apps::meta::McpRole;
     use caudra_apps::sessions::framed_prompt;
@@ -1232,7 +1221,6 @@ mod tests {
     use caudra_terminal_host::status::PaneState;
     use futures_lite::future;
     use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
-    use futures_util::FutureExt;
     use http::header::RETRY_AFTER;
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
@@ -1250,7 +1238,6 @@ mod tests {
         now_ms,
     };
     use crate::events::{Activity, StatusFeed};
-    use crate::link::HubSpaces;
     use crate::push::{AppNotice, AppNotices, NoticeTitle};
     use crate::test_server::{
         OWN_CONFIG_DONE, OWN_CONFIG_ENV, TestServer, in_own_config, private_dir,
@@ -2101,7 +2088,6 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             ),
             None,
             None,
-            None,
         );
 
         let pass = triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
@@ -2162,7 +2148,6 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             ),
             None,
             None,
-            None,
         );
 
         triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
@@ -2208,7 +2193,6 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             ),
             None,
             pushes.then_some(notices),
-            None,
         );
 
         triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
@@ -2249,7 +2233,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
                 ..Script::default()
             },
         );
-        let triggers = Triggers::new(state_dir, fake.commissioner, None, None, None);
+        let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
         let (stop, cancel) = CancelToken::new();
         let (passed, passing) = mpsc::channel();
 
@@ -2300,7 +2284,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
         fake.apps.publish(&bundle(&source), None, &[]).unwrap();
         let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
-        let triggers = Triggers::new(state_dir, fake.commissioner, None, None, None);
+        let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
         let at = mid_hour();
 
         triggers.pass(at, &CancelToken::none());
@@ -2333,7 +2317,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             .commissioned(FINISHER, HOURLY, &fake.session.to_string())
             .unwrap();
         let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
-        let triggers = Triggers::new(state_dir, fake.commissioner, None, None, None);
+        let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
 
         triggers.abandon_commissions();
         let logs = finished_logs(&triggers, &apps, mid_hour());
@@ -2347,9 +2331,8 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 
     fn triggers_without_apps(runtime: &Runtime) -> (TempDir, Triggers) {
         let state = TempDir::new().unwrap();
-        let state_dir = StateDir::from_path(state.path().to_path_buf());
         let triggers = Triggers::new(
-            state_dir.clone(),
+            StateDir::from_path(state.path().to_path_buf()),
             Commissioner::new(
                 |_, _, _| false,
                 runtime.handle().clone(),
@@ -2357,36 +2340,8 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             ),
             None,
             None,
-            Some(Arc::new(HubSpaces::new(state_dir))),
         );
         (state, triggers)
-    }
-
-    #[test]
-    fn a_pass_has_machines_told_of_spaces_another_process_changed() {
-        let runtime = Runtime::new().unwrap();
-        let (state, triggers) = triggers_without_apps(&runtime);
-        let pass = || triggers.pass(now_ms(), &CancelToken::none());
-        pass();
-        let mut told = changed();
-        pass();
-        assert!((&mut told).now_or_never().is_none());
-
-        let company = NewSpace {
-            name: HOME.into(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        SessionDatabase::open_state(&StateDir::from_path(state.path().to_path_buf()))
-            .unwrap()
-            .spaces()
-            .create(company, ACTOR)
-            .unwrap();
-
-        pass();
-
-        assert!(told.now_or_never().is_some());
     }
 
     fn signed_headers() -> Vec<(String, String)> {

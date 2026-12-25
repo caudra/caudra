@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
+use caudra_agent::memory::sync as memory_sync;
 use caudra_agent::peers::hub::WakeRequest;
 use caudra_agent::projects::sync::{
     NodeProjects, PROJECTS_SYNC_VERSION, ProjectsFrame, SpacesReport, TreeRefusal, read_frame,
@@ -432,13 +433,12 @@ fn a_peer_without_the_feature_gets_no_new_frame(
     assert_eq!(tree(&node).get(second).is_some(), machine_hears);
 }
 
+/// Another process writes the change, so nothing tells the hub of it.
 #[test]
 fn a_change_on_the_hub_applies_on_the_machine() {
     let linked = managed_saying(knows_spaces, knows_spaces);
-    let spaces = linked.rig.hub.server.links().unwrap().spaces();
     let hub = hub_database(&linked.rig);
     let space = space(&hub, NAME, ALL_SPACES, Limits::default());
-    spaces.look();
     eventually(NEVER_APPLIED, || tree(&linked.node).get(space).is_some());
 
     hub.spaces()
@@ -446,11 +446,26 @@ fn a_change_on_the_hub_applies_on_the_machine() {
             space.limits.effort = Some(EFFORT.into());
         })
         .unwrap();
-    spaces.look();
     eventually(NEVER_APPLIED, || {
         let tree = tree(&linked.node);
         tree.get(space).unwrap().limits.effort.as_deref() == Some(EFFORT)
     });
+}
+
+#[test]
+fn applied_spaces_wake_the_collections_that_came_before_them() {
+    let linked = managed_saying(knows_spaces, knows_spaces);
+    let woken = memory_sync::changed();
+
+    space(
+        &hub_database(&linked.rig),
+        NAME,
+        ALL_SPACES,
+        Limits::default(),
+    );
+
+    let woken = async { time::timeout(WAIT, woken).await.is_ok() };
+    assert!(linked.rig.hub.block_on(woken), "{NEVER_APPLIED}");
 }
 
 #[test]
