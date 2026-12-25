@@ -247,7 +247,7 @@ fn refresh(
 }
 
 /// The project `binding` holds the folder to, if it is bound.
-fn current_match(
+pub(super) fn current_match(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
     binding: Option<Binding>,

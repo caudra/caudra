@@ -44,7 +44,7 @@ pub use manage::{
 pub use marker::{MARKER_PATH, write_marker};
 
 use matching::evidence;
-use resolve::Resolver;
+use resolve::{Resolver, current_match};
 
 const SUBPATH_SEPARATOR: &str = "/";
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -191,6 +191,36 @@ fn bind_with_marker(
             write_marker(&folder.tree, project, force)?;
         }
         Ok(folder.matched(project, Some(by)))
+    })
+}
+
+/// Stores whether `cwd`'s folder `belongs` to `project`, as the user answered
+/// when asked about a match Caudra made by itself. `false`, and nothing
+/// changes, when that match no longer stands.
+pub fn answer(
+    state: &StateDir,
+    cwd: &Path,
+    project: ProjectId,
+    belongs: bool,
+) -> Result<bool, ProjectsError> {
+    let database = open(state)?;
+    let folder = Folder::of(cwd);
+    let fingerprint = fingerprint(&folder.tree);
+    let now = now_millis();
+    database.project_registry().atomically(|registry| {
+        let matched = current_match(registry, &folder, registry.binding(&folder.local_id)?)?;
+        if !matched.is_some_and(|matched| matched.project == project && !matched.confirmed) {
+            return Ok(false);
+        }
+        let decision = match belongs {
+            true => {
+                registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+                bound(project, DecidedBy::Operator)
+            }
+            false => refused(),
+        };
+        settle(registry, &folder, decision, &fingerprint, now)?;
+        Ok(true)
     })
 }
 
@@ -610,6 +640,45 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    fn rebind(fixture: &Fixture, folder: &Path) {
+        let other = fixture.create_project();
+        bind(&fixture.state, folder, other, DecidedBy::Auto).unwrap();
+    }
+
+    fn confirm(fixture: &Fixture, folder: &Path) {
+        let project = fixture.binding(folder).decision.project.unwrap();
+        bind(&fixture.state, folder, project, DecidedBy::Operator).unwrap();
+    }
+
+    fn refuse(fixture: &Fixture, folder: &Path) {
+        unbind(&fixture.state, folder).unwrap();
+    }
+
+    #[test_case(|_, _| (), true ; "that_still_stands")]
+    #[test_case(rebind, false ; "replaced_by_another")]
+    #[test_case(confirm, false ; "the_user_confirmed")]
+    #[test_case(refuse, false ; "the_user_refused")]
+    fn an_answer_settles_only_the_match_it_is_about(meanwhile: fn(&Fixture, &Path), stands: bool) {
+        for belongs in [true, false] {
+            let fixture = Fixture::new();
+            let folder = fixture.folder(FIRST);
+            let project = fixture.create_project();
+            bind(&fixture.state, &folder, project, DecidedBy::Auto).unwrap();
+            meanwhile(&fixture, &folder);
+            let before = fixture.binding(&folder).decision;
+
+            let settled = answer(&fixture.state, &folder, project, belongs).unwrap();
+
+            let expected = match (stands, belongs) {
+                (true, true) => bound(project, DecidedBy::Operator),
+                (true, false) => refused(),
+                (false, _) => before,
+            };
+            assert_eq!(settled, stands);
+            assert_eq!(fixture.binding(&folder).decision, expected);
+        }
     }
 
     #[test_case(true, true ; "auto_bind_binds")]

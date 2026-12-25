@@ -41,7 +41,6 @@ use caudra_providers::model::Model;
 use caudra_serve::MailLink;
 use caudra_storage::history_search::HistoryScope;
 use caudra_storage::id::{SessionId, SpaceId};
-use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, SessionOpenRetry,
@@ -866,34 +865,41 @@ pub(super) fn working_space(
 
 /// [`working_space`], where `ask` settles whether a folder belongs to the
 /// project Caudra matched it with. Without an answer the session does not start.
+/// An answer that comes after the folder was settled elsewhere changes nothing,
+/// and the folder is looked at again.
 fn settled_space(
     named: Option<&str>,
     caller: Option<SessionId>,
     storage: &StateDir,
     session: Option<SessionId>,
     cwd: &Path,
-    ask: impl FnOnce(&Guess) -> io::Result<Option<bool>>,
+    mut ask: impl FnMut(&Guess) -> io::Result<Option<bool>>,
 ) -> Result<SpaceContext> {
     let asked = asked_space(named, caller, storage)?;
-    let enter = || spaces::enter(storage, session, asked, cwd);
-    match enter() {
-        Err(
-            EnterError::Elsewhere { .. }
-            | EnterError::NotShared { .. }
-            | EnterError::Unconfirmed(_),
-        ) if caller.is_some() => bail!(OWN_SPACE),
-        Err(EnterError::Unconfirmed(guess)) => {
-            match ask(&guess)? {
-                Some(true) => {
-                    projects::bind(storage, cwd, guess.project, DecidedBy::Operator)?;
-                }
-                Some(false) => projects::unbind(storage, cwd)?,
-                None => return Err(EnterError::Unconfirmed(guess).into()),
+    loop {
+        match spaces::enter(storage, session, asked, cwd) {
+            Err(
+                EnterError::Elsewhere { .. }
+                | EnterError::NotShared { .. }
+                | EnterError::Unconfirmed(_),
+            ) if caller.is_some() => bail!(OWN_SPACE),
+            Err(EnterError::Unconfirmed(guess)) => {
+                let Some(belongs) = ask(&guess)? else {
+                    return Err(EnterError::Unconfirmed(guess).into());
+                };
+                projects::answer(storage, cwd, guess.project, belongs)?;
             }
-            Ok(enter()?)
+            entered => return Ok(entered?),
         }
-        entered => Ok(entered?),
     }
+}
+
+/// Asks the user at the terminal, if there is one, for [`settled_space`].
+fn ask_at_terminal(guess: &Guess) -> io::Result<Option<bool>> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Ok(None);
+    }
+    belongs(guess, &mut io::stdin().lock(), &mut io::stderr())
 }
 
 /// Asks whether a folder belongs to the project of `guess`, until the answer is
@@ -1792,12 +1798,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         &storage,
         Some(session.id),
         Path::new(&session.cwd),
-        |guess| {
-            if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-                return Ok(None);
-            }
-            belongs(guess, &mut io::stdin().lock(), &mut io::stderr())
-        },
+        ask_at_terminal,
     )?;
     session.set_space(Some(space.held().space()));
     let mut warnings = resolved.warnings;
@@ -2361,7 +2362,7 @@ mod tests {
         SlotCombinations,
     };
     use caudra_storage::project_identity::ProjectId;
-    use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
@@ -2980,27 +2981,34 @@ mod tests {
                 };
                 database.spaces().create(space, TEST_MODEL).unwrap().id
             });
-            let project = database
-                .project_registry()
-                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
-                .unwrap()
-                .id;
-            projects::bind(&storage, &folder, project, decided_by).unwrap();
-            database
-                .spaces()
-                .set_home(ItemKind::Project, &project.to_string(), other, TEST_MODEL)
-                .unwrap();
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             session.set_space(Some(outer));
             session.save(&storage).unwrap();
-            Self {
+            let divided = Self {
                 _temp: temp,
                 storage,
                 folder,
                 outer,
                 other,
                 caller: session.id,
-            }
+            };
+            divided.bind_to_project_of(other, decided_by);
+            divided
+        }
+
+        /// Binds the folder to a new project that belongs to `space`.
+        fn bind_to_project_of(&self, space: SpaceId, decided_by: DecidedBy) {
+            let database = SessionDatabase::open_state(&self.storage).unwrap();
+            let project = database
+                .project_registry()
+                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+                .unwrap()
+                .id;
+            database
+                .spaces()
+                .set_home(ItemKind::Project, &project.to_string(), space, TEST_MODEL)
+                .unwrap();
+            projects::bind(&self.storage, &self.folder, project, decided_by).unwrap();
         }
 
         /// Saves a session of `space` in the folder, as of `saved_at`.
@@ -3014,7 +3022,7 @@ mod tests {
         }
 
         /// The space a session the user starts in the folder works in.
-        fn started(&self, ask: impl FnOnce(&Guess) -> io::Result<Option<bool>>) -> Result<SpaceId> {
+        fn started(&self, ask: impl FnMut(&Guess) -> io::Result<Option<bool>>) -> Result<SpaceId> {
             settled_space(None, None, &self.storage, None, &self.folder, ask)
                 .map(|space| space.held().space())
         }
@@ -3062,6 +3070,29 @@ mod tests {
         let second = spaces.started(|_| panic!("{ASKED_AGAIN}")).unwrap();
 
         assert_eq!([first, second], [expected; 2]);
+    }
+
+    #[test_case(DecidedBy::Operator, true, 1; "a_yes_once_the_user_settled_it")]
+    #[test_case(DecidedBy::Operator, false, 1; "a_no_once_the_user_settled_it")]
+    #[test_case(DecidedBy::Auto, true, 2; "a_yes_once_another_project_matched")]
+    fn an_answer_that_comes_too_late_changes_nothing(
+        decided_by: DecidedBy,
+        belongs: bool,
+        questions: usize,
+    ) {
+        let spaces = Divided::new(DecidedBy::Auto);
+        let mut asked = 0;
+
+        let started = spaces.started(|_| {
+            asked += 1;
+            if asked == 1 {
+                spaces.bind_to_project_of(spaces.outer, decided_by);
+            }
+            Ok(Some(belongs))
+        });
+
+        assert_eq!(started.unwrap(), spaces.outer);
+        assert_eq!(asked, questions);
     }
 
     #[test]
