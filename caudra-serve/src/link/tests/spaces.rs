@@ -22,7 +22,7 @@ use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Management, OpenHeader};
 use caudra_storage::StateDir;
 use caudra_storage::hub_managed::hub_managed_dir;
-use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
 use caudra_storage::secrets::{list_remembered_secrets, save_remembered_secret};
@@ -51,13 +51,14 @@ use crate::acp_socket::SOCKET_LIMITS;
 use crate::events::PROJECTS_EVENT;
 use crate::incognito::INCOGNITO_TICKET_PATH;
 use crate::link::dial::LinkStore;
-use crate::link::linked::NODE_REFUSED;
+use crate::link::linked::{ID_PARAMETER, NODE_REFUSED};
 use crate::link::mail::mail_only_policy;
 use crate::link::projects::keep_projects;
 use crate::link::{LinkHub, Selection, SpacesView};
 use crate::manage::library::mirror::MirrorLock;
 use crate::node::{AcpClient, Node, NodeLookup};
 use crate::projects::PROJECTS_PATH;
+use crate::take_over::TAKE_OVER_PATH;
 use crate::test_server::private_dir;
 
 pub(super) const ACTOR: &str = "test";
@@ -566,6 +567,8 @@ enum Entrance {
     Incognito,
     /// A TUI on the hub's machine.
     Native,
+    /// A page that takes a session from a terminal there.
+    TakeOver,
 }
 
 /// What became of a session that was asked for.
@@ -704,12 +707,17 @@ impl Machine {
                 Ok(_) => Opened::There,
                 Err(error) => Opened::Ended(error.close_code()),
             },
+            Entrance::TakeOver => {
+                let session = SessionRef::from(self.session).to_string();
+                self.request(&TAKE_OVER_PATH.replace(ID_PARAMETER, &session))
+                    .await
+            }
         }
     }
 }
 
 #[test_matrix(
-    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native],
+    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native, Entrance::TakeOver],
     [TOO_OLD, NOT_MANAGED, OWN_SPACES, FAILED]
 )]
 #[tokio::test(flavor = "multi_thread")]
@@ -726,14 +734,14 @@ async fn a_machine_that_cannot_enforce_gets_no_session(entrance: Entrance, unfit
     assert_eq!(machine.listed().await, Some(blocked));
     let expected = match entrance {
         Entrance::Acp | Entrance::Native => Opened::Ended(CloseCode::PolicyDenied),
-        Entrance::Agent | Entrance::Incognito => Opened::Told(said),
+        Entrance::Agent | Entrance::Incognito | Entrance::TakeOver => Opened::Told(said),
     };
     assert_eq!(machine.ask(entrance).await, expected);
     assert!(machine.process.held_none());
 }
 
 #[test_matrix(
-    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native],
+    [Entrance::Acp, Entrance::Agent, Entrance::Incognito, Entrance::Native, Entrance::TakeOver],
     [TOO_OLD, NOT_MANAGED]
 )]
 #[tokio::test(flavor = "multi_thread")]
