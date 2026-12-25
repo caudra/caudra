@@ -183,10 +183,12 @@ export function usePreview(id: TabId): boolean {
   })
 }
 
-/** A new chat tab, offering where the focused chat works, or the picked project. */
+/** A new chat tab, offering where the focused chat works, or the picked project. In a picked space it names no place, as
+ * the focused chat may work in another one. */
 export function newChatTab(state: AppState): CenterTab {
   const cwd = newTerminalDirectory(state)
-  return { kind: "chat-new", nonce: randomId(), node: newTerminalNode(state), ...(cwd === null ? {} : { cwd }) }
+  const place = state.space === null && { node: newTerminalNode(state), ...(cwd !== null && { cwd }) }
+  return { kind: "chat-new", nonce: randomId(), ...place }
 }
 
 /** The palette's commands for chat tabs: Home, a new session in the active
