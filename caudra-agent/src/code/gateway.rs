@@ -2096,7 +2096,9 @@ mod tests {
     use crate::code::runner::{ReplState, ScriptRunner, install};
     use crate::code::types::TS_MEMBER_INDENT;
     use crate::decisions::Decisions;
+    use crate::history::HistoryStore;
     use crate::hold::tests::{change, pause};
+    use crate::learning::runner::BACKGROUND_TOOLS;
     use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
     use crate::mcp::resources::ResourceLists;
@@ -2111,19 +2113,26 @@ mod tests {
     };
     use std::borrow::Cow;
 
-    use crate::EventSender;
     use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
+    use crate::session::persist::tool_calls;
+    use crate::spaces::activity::tests::offered;
+    use crate::tools::native::batch::BatchTool;
     use crate::tools::native::image_generate::ImageGenerate;
     use crate::tools::registry::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
         ToolInvocation, ToolRegistry,
     };
     use crate::tools::test_support::{
-        guarded_permissions, stub_ctx, stub_ctx_asking, stub_ctx_with, stub_ctx_with_permissions,
+        NamedMock, guarded_permissions, stub_ctx, stub_ctx_asking, stub_ctx_with,
+        stub_ctx_with_permissions,
     };
-    use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolSource};
+    use crate::tools::{
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, DescriptionContext, FILE_WRITE_TOOL_NAME,
+        TODOWRITE_TOOL_NAME, ToolAudience, ToolSource, VIEW_IMAGE_TOOL_NAME,
+    };
     use crate::types::ToolOutput;
+    use crate::{EventSender, ToolDoneEvent};
 
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
@@ -3506,6 +3515,110 @@ mod tests {
             error.message,
             space.check_running().unwrap_err().to_string()
         );
+    }
+
+    const DIRECT_TOOL: &str = TODOWRITE_TOOL_NAME;
+    const BATCHED_TOOL: &str = VIEW_IMAGE_TOOL_NAME;
+    const UNUSED_TOOL: &str = FILE_WRITE_TOOL_NAME;
+
+    async fn call_directly(ctx: &ToolContext, tool: &str, input: Value) -> ToolDoneEvent {
+        let id = RUN_ID.to_owned();
+        tool_dispatch::run(&ctx.registry, None, id, tool, &input, ctx, Emit::Silent).await
+    }
+
+    /// Makes one call of every kind but an app's, and answers what a session files of each: the
+    /// tool, its source and how it went.
+    async fn call_one_of_each(
+        gateway: &Gateway,
+        state: &StateDir,
+    ) -> Vec<(String, String, LedgerOutcome)> {
+        let ctx = &gateway.0.ctx;
+        let batch = json!({"tool_calls": [{"tool": BATCHED_TOOL, "parameters": {}}]});
+        let mut filed = Vec::new();
+        for (tool, input) in [(DIRECT_TOOL, json!({})), (BATCH_TOOL_NAME, batch)] {
+            let done = call_directly(ctx, tool, input).await;
+            let calls = tool_calls(&done, RECORD_ROOT).into_iter();
+            filed.extend(calls.map(|call| (call.tool, call.source, call.outcome)));
+        }
+        let history = HistoryModule::new(Some(HistoryStore::new(state.clone())));
+        let read = json!({"contents": []});
+        let resources = resource_stub_session(ResourceLists::default(), read).within(&ctx.space);
+        let reading = Gateway::new(
+            ctx.clone(),
+            vec![Arc::new(history), Arc::new(McpModule::new(resources))],
+        );
+        let search = |module| ScriptCall {
+            args: vec![json!(LOOKUP)],
+            ..plain_call(module, SEARCH_HELPER)
+        };
+        for (gateway, call) in [
+            (gateway, search(MCP_MODULE)),
+            (gateway, plain_call(NAMESPACE, LOOKUP)),
+            (gateway, plain_call(HOST_MODULE, ENVIRONMENT_METHOD)),
+            (&reading, search(HISTORY_MODULE)),
+            (&reading, read_resource()),
+        ] {
+            invoke(gateway, call).await.unwrap();
+            filed.extend(gateway.finish().iter().map(|call| {
+                let (tool, source) = call.ledger_name();
+                (tool, source, call.ledger_outcome())
+            }));
+        }
+        filed
+    }
+
+    /// The limit offered for the tools of a space holds up neither the work it was made from nor
+    /// what learning reads with.
+    #[test]
+    fn an_offered_list_lets_the_same_calls_run_again() {
+        let (_state_dir, state, space) = general();
+        change(&state, GENERAL, |space| {
+            space.limits.mcp_servers = all_but(HOME_ASSISTANT);
+        });
+        let (_dir, gateway) = every_kind_of_call(space.clone());
+        let ctx = &gateway.0.ctx;
+        ctx.code
+            .mark_read([format!("{HISTORY_MODULE}{SEPARATOR}{SEARCH_HELPER}")]);
+        let batch: Arc<dyn Tool> = Arc::new(BatchTool);
+        let named = [DIRECT_TOOL, BATCHED_TOOL, UNUSED_TOOL]
+            .map(|name| Arc::new(NamedMock::new(name, ToolAudience::all())) as Arc<dyn Tool>);
+        for tool in named.into_iter().chain([batch]) {
+            ctx.registry.register(tool, NamedMock::source()).unwrap();
+        }
+        smol::block_on(async {
+            let filed = call_one_of_each(&gateway, &state).await;
+            let ran = filed
+                .iter()
+                .filter(|(.., outcome)| *outcome == LedgerOutcome::Ok);
+            assert_eq!(
+                ran.map(|(tool, ..)| tool.as_str()).collect::<Vec<_>>(),
+                [
+                    DIRECT_TOOL,
+                    BATCHED_TOOL,
+                    BATCH_TOOL_NAME,
+                    LOOKUP_TOOL,
+                    HOSTED_TOOL,
+                    "history.search",
+                    "stub.read_resource",
+                ]
+            );
+            let tools = offered(&state, GENERAL, |session| {
+                for (tool, source, outcome) in &filed {
+                    session.add_tool_usage(tool, source, *outcome, 1, 1);
+                }
+            });
+            change(&state, GENERAL, |space| {
+                space.limits.tools = Some(ItemSet::Only(tools));
+            });
+
+            assert_eq!(call_one_of_each(&gateway, &state).await, filed);
+            for tool in BACKGROUND_TOOLS {
+                space.check(LimitPart::Tool, tool).unwrap();
+            }
+            let refused = call_directly(ctx, UNUSED_TOOL, json!({})).await;
+            let refusal = space.check(LimitPart::Tool, UNUSED_TOOL).unwrap_err();
+            assert_eq!(refused.output.refusal(), Some(refusal));
+        });
     }
 
     /// Whatever module plans a call, the gateway holds it to the mode and the permission mode

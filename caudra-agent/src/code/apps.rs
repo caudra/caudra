@@ -3115,14 +3115,16 @@ mod tests {
         use caudra_apps::bindings::{Available, INTEGRATIONS_DOCS, mcp_binding};
         use caudra_apps::health::Health;
         use caudra_apps::{AppLimits, Bundle, ConnectionAnswer, ConnectionCall, ConnectionReply};
+        use caudra_config::limits::LimitPart;
         use caudra_config::{Effect, PermissionRule, PermissionsConfig};
         use caudra_integrations::cutoff::Cutoff;
         use caudra_storage::apps::SessionUse;
         use caudra_storage::id::SessionId;
         use caudra_storage::secrets::save_remembered_secret;
         use caudra_storage::sessions::SessionDatabase;
-        use caudra_storage::spaces::limits::Limits;
+        use caudra_storage::spaces::limits::{ItemSet, Limits};
         use caudra_storage::spaces::{ALL_SPACES, NewSpace, scoped};
+        use caudra_storage::tool_ledger::ToolOutcome;
         use flume::Receiver;
         use futures_lite::future;
         use serde_json::json;
@@ -3141,6 +3143,7 @@ mod tests {
         use crate::peers::NO_HUB;
         use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
         use crate::secrets::SecretVaults;
+        use crate::spaces::activity::tests::offered;
         use crate::tools::FILE_READ_TOOL_NAME;
         use crate::tools::test_support::stub_ctx_asking;
         use crate::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -3838,6 +3841,48 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 assert_eq!(refused.message, paused.to_string());
                 let rows = gateway.finish();
                 assert_eq!(rows[0].refusal.as_deref(), Some(&paused));
+            });
+        }
+
+        /// The gateway's test of this name covers every other kind of call.
+        #[test]
+        fn an_offered_list_lets_the_same_calls_run_again() {
+            smol::block_on(async {
+                let (mut fixture, [owner, _]) = Fixture::apart().await;
+                fixture.enter(owner);
+                let call_both_ways = || async {
+                    let gateway =
+                        Gateway::new(fixture.ctx.clone(), vec![Arc::new(fixture.module())]);
+                    let named = vec![json!(APP), json!(NOTES)];
+                    for call in [
+                        gateway.javascript_call(Some(APP), NOTES, vec![json!({})]),
+                        gateway.javascript_call(Some(APPS_MODULE), CALL, named),
+                    ] {
+                        gateway.call(call).reply().await.unwrap();
+                    }
+                    let rows = gateway.finish();
+                    rows.iter().map(CodeCall::ledger_name).collect::<Vec<_>>()
+                };
+                let filed = call_both_ways().await;
+                let tools = offered(&fixture.state(), owner, |session| {
+                    for (tool, source) in &filed {
+                        session.add_tool_usage(tool, source, ToolOutcome::Ok, 1, 1);
+                    }
+                });
+                fixture
+                    .database()
+                    .spaces()
+                    .update(owner, None, ACTOR, |space| {
+                        space.limits.tools = Some(ItemSet::Only(tools));
+                    })
+                    .unwrap();
+
+                assert_eq!(call_both_ways().await, filed);
+                let unused = format!("{APP}.{TOOL}({{ text: {NOTE:?} }})");
+                let refused = fixture.attempt(fixture.module(), &unused).await;
+                let unused = format!("{APPS_MODULE}:{APP}.{TOOL}");
+                let refusal = fixture.ctx.space.check(LimitPart::Tool, &unused);
+                assert_eq!(refused, json!(refusal.unwrap_err().to_string()));
             });
         }
 

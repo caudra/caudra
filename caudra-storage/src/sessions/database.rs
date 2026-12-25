@@ -10951,8 +10951,11 @@ fn query_tool_usage(
     Ok(values)
 }
 
-fn query_uses(connection: &Connection, id: SessionId) -> Result<BTreeSet<ItemUse>, SessionError> {
-    let mut statement = connection.prepare(
+pub(crate) fn query_uses(
+    connection: &Connection,
+    id: SessionId,
+) -> Result<BTreeSet<ItemUse>, SessionError> {
+    let mut statement = connection.prepare_cached(
         "SELECT kind, item, nullif(blocked_by, '') FROM session_uses WHERE session_id = ?1",
     )?;
     let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
