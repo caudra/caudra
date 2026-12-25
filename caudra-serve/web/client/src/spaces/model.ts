@@ -1,5 +1,6 @@
+import type { LinkedNode } from "@/nodes/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
-import { ALL_SPACES, GENERAL, type ItemSet, type Limits, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, MODES, type ItemSet, type Limits, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import type { BlockedCall, Budget } from "@/spaces/refusal"
 import type { AppState } from "@/store"
 
@@ -37,6 +38,9 @@ export function withPart<P extends Part>(limits: Limits, part: P, value: PartVal
   return isModelPart(part) ? { ...limits, models: { ...limits.models, [MODEL_PARTS[part]]: value } } : { ...limits, [part]: value }
 }
 
+/** The names in `set`, which it either allows alone or blocks. */
+export const namesIn = (set: ItemSet): string[] => ("only" in set ? set.only : set.except)
+
 export function spaceOf(view: SpacesView, id: SpaceId): SpaceView | undefined {
   return view.spaces.find((space) => space.id === id)
 }
@@ -73,6 +77,13 @@ export function inherited<P extends Part>(view: SpacesView, id: SpaceId, part: P
 export function pausedBy(view: SpacesView, id: SpaceId): SpaceView | null {
   const own = spaceOf(view, id)
   return own?.paused ? own : (ancestors(view, id).findLast((space) => space.paused) ?? null)
+}
+
+/** The mode that `machine` starts the sessions of `space` in at most, null when that is no lower than the space says. */
+export function modeCap({ default_mode }: SpaceView, machine: LinkedNode): Mode | null {
+  if (default_mode === null) return null
+  const below = MODES.slice(0, MODES.indexOf(default_mode))
+  return below.find((mode) => machine.instances.some(({ policy }) => policy.max_permission_mode === mode)) ?? null
 }
 
 /** How much of its budget `space` spent, from 0 to 1 and beyond, null without one. */

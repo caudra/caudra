@@ -14,6 +14,7 @@ import { currentSessionId } from "@/lib/typeid"
 import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
 import { validateUsageSearch } from "@/usage/query"
 import { isSignedIn } from "#web/lib/server-status"
+import { SPACES_PAGE, spacesSearch } from "#web/spaces/search"
 import { useApp, type AppStore, type SessionRoute, type TokenStorage } from "@/store"
 
 const HOME = "/"
@@ -70,6 +71,13 @@ const hubMemoryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/h
 const hubMemoryCollectionRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection", component: lazyRouteComponent(() => import("#web/memory/collection-page"), "HubCollectionPage") })
 const hubMemoryNoteRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection/notes/$name", component: lazyRouteComponent(() => import("#web/memory/note-page"), "HubNotePage") })
 const hubProjectsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/projects", component: lazyRouteComponent(() => import("#web/hub-projects/projects-page"), "HubProjectsPage") })
+const spacesRoute = createRoute({
+  getParentRoute: () => fleetRoute,
+  path: SPACES_PAGE,
+  validateSearch: spacesSearch,
+  staticData: { wide: true },
+  component: lazyRouteComponent(() => import("#web/spaces/spaces-page"), "SpacesPage"),
+})
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: lazyRouteComponent(hubPages, "DevicesPage") })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: lazyRouteComponent(hubPages, "IntegrationsPage") })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: lazyRouteComponent(hubPages, "ConnectPage") })
@@ -104,6 +112,7 @@ const routeTree = rootRoute.addChildren([
     hubMemoryCollectionRoute,
     hubMemoryNoteRoute,
     hubProjectsRoute,
+    spacesRoute,
     devicesRoute,
     integrationsRoute,
     connectRoute,

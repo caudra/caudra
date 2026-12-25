@@ -21,7 +21,9 @@ export const STALE = 412
 /** What a write answers when its space is gone. */
 export const GONE = 404
 
-const modeSchema = z.enum(["ask", "auto", "yolo"])
+/** The modes a session can start in, the one that asks most first. */
+export const MODES = ["ask", "auto", "yolo"] as const
+const modeSchema = z.enum(MODES)
 export type Mode = z.infer<typeof modeSchema>
 const itemKindSchema = z.enum(["project", "memory", "computer", "browser_profile", "agent", "topic", "app", "secret"])
 export type ItemKind = z.infer<typeof itemKindSchema>

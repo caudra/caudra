@@ -125,10 +125,10 @@ export function ReviewedChanges({ review: { written, busy }, quiet }: { review: 
   return (
     <div role="status" className={cn("flex flex-col gap-3 text-xs transition-opacity motion-reduce:transition-none", busy && "opacity-60")} data-testid="space-review">
       {told && (
-        <section aria-labelledby={id} className="flex flex-col gap-1">
+        <section aria-labelledby={id} className="flex flex-col gap-1.5">
           <h3 id={id} className="text-sm font-medium">{WHO_THIS_AFFECTS}</h3>
           {affected.length === 0 ? <p className="text-muted-foreground">{quiet}</p> : (
-            <ul className="flex flex-col gap-0.5" data-testid="space-review-affected">
+            <ul className="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border px-2.5 py-2" data-testid="space-review-affected">
               {affected.slice(0, MOST_AFFECTED).map((session) => (
                 <li key={session.session} className="wrap-anywhere">{affectedText(session, view === null ? undefined : spaceOf(view, session.space)?.path)}</li>
               ))}
@@ -160,25 +160,27 @@ interface ReviewedDialogProps {
   quiet?: string
   /** The fields of the edit whose controls show their own problem. */
   fields?: string[]
+  /** Whether a phone shows it at full height, so it stays still while its content grows and shrinks. */
+  fill?: boolean
   close: () => void
   testId: string
   children?: ReactNode
 }
 
 /** The one dialog every change of the spaces goes through: what to change, who that affects, and the button that saves. */
-export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, fields = [], close, testId, children }: ReviewedDialogProps) {
+export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, fields = [], fill = false, close, testId, children }: ReviewedDialogProps) {
   const returnFocus = useFocusReturn(true)
   const { failure } = review
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !review.saving) close() }}>
-      <DialogContent className="max-sm:h-[calc(100dvh-2rem)] sm:max-w-lg" onCloseAutoFocus={returnFocus} {...(detail === undefined && { "aria-describedby": undefined })} data-testid={testId}>
+      <DialogContent className={cn("sm:max-w-lg", fill && "max-sm:h-[calc(100dvh-2rem)]")} onCloseAutoFocus={returnFocus} {...(detail === undefined && { "aria-describedby": undefined })} data-testid={testId}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           {detail !== undefined && <DialogDescription>{detail}</DialogDescription>}
         </DialogHeader>
         <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); void review.save() }}>
-          <DialogBody className="flex flex-col gap-4">{children}</DialogBody>
-          <div className="flex max-h-2/5 shrink-0 flex-col gap-3 overflow-y-auto">
+          {children && <DialogBody className="flex flex-col gap-4">{children}</DialogBody>}
+          <div className="-mt-4 flex max-h-[40dvh] shrink-0 flex-col overflow-y-auto *:not-empty:mt-4">
             {review.changed && <Notice tone="warning" role="alert" data-testid="space-changed">{SPACE_CHANGED}</Notice>}
             {failure !== null && !fields.includes(failure.field ?? "") && (
               <Notice

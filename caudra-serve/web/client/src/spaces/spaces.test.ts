@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test"
 
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type SpaceEdit, type SpacesView } from "@/spaces/api"
-import { ancestors, countsBySpace, divided, inherited, PARTS, partOf, pausedBy, spentShare, startSpace, within, withPart } from "@/spaces/model"
-import { actorName, affectedText, HOLDS_FOR_OPEN, listText, NOTHING_USED, partWords, placeInSpace, quietText, spendText } from "@/spaces/text"
-import { createAppStore, WORKING_GRACE_MS, type StoreDeps, type TokenStorage } from "@/store"
+import type { LinkedNode } from "@/nodes/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Limits, type Mode, type SpaceEdit, type SpacesView } from "@/spaces/api"
+import { choicesFor } from "@/spaces/choices"
+import { ancestors, countsBySpace, divided, inherited, modeCap, PARTS, partOf, pausedBy, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { actorName, affectedText, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, spaceSummary, spendText } from "@/spaces/text"
+import { createAppStore, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
+import { testNodeId } from "@/test/ids"
 import { TEST_PAGE } from "@/test/page"
 import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
 
@@ -28,6 +31,15 @@ function storeOn(hub: Pick<SpacesHub, "fetch">, extra: Partial<StoreDeps> = {}) 
 
 const status = (session: string, state: SessionStatus["state"], space?: string | null): SessionStatus => ({
   session, state, subagents: [], more: 0, holder: "server", ...(space !== undefined && { space }),
+})
+
+/** A linked machine whose processes start sessions in `modes` at most. */
+const machine = (modes: string[], extra: Partial<LinkedNode> = {}): LinkedNode => ({
+  id: testNodeId("gpu"), label: "gpu", kind: "remote", online: true, sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null, ...extra,
+  instances: modes.map((mode, index) => ({
+    instance: `i-${index}`, process_kind: "server", pid: 1, app_version: "0.3.0", linked_at: 0,
+    policy: { revision: 1, paused: false, allow_new_sessions: true, max_permission_mode: mode, services: [], roots: [] },
+  })),
 })
 
 /** A stream of events whose text the test writes. */
@@ -61,6 +73,16 @@ test("a pause holds the spaces in it, and a space that is paused itself is named
   expect(pausedBy(paused, CANARY)?.id).toBe(CAUDRA)
   expect(pausedBy(withSpace(paused, CANARY, { paused: true }), CANARY)?.id).toBe(CANARY)
   expect(pausedBy(paused, CLIENT)).toBeNull()
+})
+
+test.each<[Mode | null, string[], Mode | null]>([
+  ["yolo", ["auto"], "auto"],
+  ["yolo", ["yolo", "ask"], "ask"],
+  ["auto", ["yolo"], null],
+  ["auto", ["auto"], null],
+  [null, ["ask"], null],
+])("sessions of a space that starts in %p on a machine that allows %j start in %p", (default_mode, modes, capped) => {
+  expect(modeCap(testSpace(CLIENT, "Client", { default_mode }), machine(modes))).toBe(capped)
 })
 
 test("a session counts in its space and every space around it, and nowhere while undecided", () => {
@@ -218,6 +240,52 @@ test.each([
   const view = testSpace(CLIENT, "Client", space)
   expect(spendText(view)).toBe(words)
   expect(spentShare(view)).toEqual(share)
+})
+
+test.each([
+  [["caudra", "website", "docs", "infra"], {}, "caudra, website and 2 more · starts in YOLO"],
+  [[], { default_mode: "auto", limits: { mcp_servers: { only: [] }, models: { chat: { only: [] } }, budget: { usd: 5, per: "day" } } }, "starts in Auto · limits MCP servers, chat models"],
+  [[], { default_mode: null }, ""],
+] as const)("a space with the projects %j and %j is summed up as %p", (projects, space, words) => {
+  expect(spaceSummary(testSpace(CLIENT, "Client", space as Partial<typeof TEST_SPACES.spaces[number]>), [...projects])).toBe(words)
+})
+
+test("a machine that does not follow the spaces says why, and one that has not heard of a pause that it still works", () => {
+  const paused = withSpace(TEST_SPACES, CAUDRA, { paused: true })
+  const notes = (extra: Partial<LinkedNode>, space = RELEASE) => machineNotes(paused, space, machine([], extra))
+  expect(notes({ spaces: { confirmed: null, blocked: "Update Caudra on gpu." } }, CLIENT)).toEqual(["Update Caudra on gpu."])
+  expect(notes({ spaces: { confirmed: 12, blocked: null } })).toEqual(["Caudra is pausing this space. gpu has not confirmed revision 13 yet."])
+  expect(notes({ online: false, spaces: { confirmed: 12, blocked: null } })).toEqual(["gpu is offline. It pauses this space when it connects."])
+  expect([notes({ spaces: { confirmed: 13, blocked: null } }), notes({ spaces: { confirmed: 12, blocked: null } }, CLIENT), notes({ spaces: null })]).toEqual([[], [], []])
+})
+
+test("each limit offers the names it is written with", async () => {
+  const model = (id: string, provider: string, providerName?: string) => ({ id, provider, providerName })
+  const endpoints = [{ name: "openai", model: "gpt-6-mini" }]
+  const github = { id: "c1", integration: "github", host: "github.com", account: { login: "octo" } }
+  const state = {
+    mcpClient: { read: async () => ({ servers: [{ name: "github" }], projects: [{ servers: [{ name: "github" }, { name: "linear" }] }] }) },
+    libraryClient: { read: async () => ({ skills: { own: [{ name: "mine" }], hub: [], builtin: ["emil"] }, profiles: { own: [], hub: [{ name: "review" }], builtin: [] } }) },
+    modelCatalog: { models: [model("openai/gpt-6", "openai", "OpenAI"), model("local/qwen", "local"), model("openai/gpt-6-mini", "openai", "OpenAI")] },
+    modelsClient: { read: async () => ({ decisions: { endpoints }, embeddings: { endpoints: [] } }) },
+    hubProviderAccountsClient: { fleet: async () => ({ provider_accounts: [{ provider: "anthropic", provider_name: "Anthropic", provider_account: "work" }] }) },
+    refreshIntegrations: async () => undefined,
+    integrations: {
+      integrations: [{ id: "github", capabilities: { repositories: true } }, { id: "jira", capabilities: { repositories: false } }],
+      connections: [github, { ...github, id: "c2", host: "ghe.example.com" }, { id: "c3", integration: "jira", host: "acme.atlassian.net", account: null }],
+    },
+    integrationsClient: { repositories: async (connection: string) => (connection === "c1" ? { items: [{ path: "caudra/caudra" }] } : Promise.reject(new Error("down"))) },
+  } as unknown as AppState
+  const choices = (part: Part) => choicesFor(part, () => state)
+  expect(await choices("mcp_servers")).toEqual([{ group: "", names: ["github", "linear"] }])
+  expect(await choices("skills")).toEqual([{ group: "", names: ["mine", "emil"] }])
+  expect(await choices("profiles")).toEqual([{ group: "", names: ["builtin", "review"] }])
+  expect(await choices("models.chat")).toEqual([{ group: "OpenAI", names: ["openai/gpt-6", "openai/gpt-6-mini"] }, { group: "local", names: ["local/qwen"] }])
+  expect(await choices("models.decisions")).toEqual([{ group: "", names: ["openai/gpt-6-mini"] }])
+  expect(await choices("provider_accounts")).toEqual([{ group: "Anthropic", names: ["anthropic:work"] }])
+  expect(await choices("connections")).toEqual([{ group: "", names: ["github:octo on github.com", "github:octo on ghe.example.com", "jira:acme.atlassian.net"] }])
+  expect(await choices("repositories")).toEqual([{ group: "octo on github.com", names: ["caudra/caudra"] }])
+  expect(await choices("websites")).toEqual([])
 })
 
 test.each([
