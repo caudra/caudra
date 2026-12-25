@@ -556,6 +556,7 @@ const RELAY: &str = "/relay.js";
 /// A service worker that sends each request of the pages it controls itself.
 const RELAY_BODY: &str = "addEventListener('activate', event => event.waitUntil(clients.claim())); addEventListener('fetch', event => event.respondWith(fetch(event.request)));";
 const CONTROLLED_BY_RELAY: &str = "navigator.serviceWorker.register('/relay.js').then(() => navigator.serviceWorker.controller || new Promise(taken => navigator.serviceWorker.oncontrollerchange = taken)).then(() => true)";
+const CTRL_CLICK_SECOND: &str = "{ const link = document.createElement('a'); link.href = '/second'; link.dispatchEvent(new MouseEvent('click', { ctrlKey: true })) }";
 const GO_BACK: &str = "setTimeout(() => history.back()), true";
 /// Opens the second page as a popup and says whether it loaded: a page that did not is of another
 /// origin, which its opener may not read.
@@ -5207,6 +5208,23 @@ async fn the_first_requests_of_a_popups_page_are_held_to_its_openers_policy(url:
 
     site.asked_for(ASKED, 1).await;
     assert!(site.heads_for(SECOND).is_empty());
+}
+
+/// Chromium loads a page without an opener whatever holds it. The popup opened after it asks last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_without_an_opener_asks_for_nothing_once_a_policy_holds_a_tab() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(LAB, html(LAB_PAGE)), (SECOND, html(SECOND_PAGE))]);
+    lab.block(SECOND);
+    let tab = open_url(&lab, format!("{}{LAB}", site.site)).await;
+
+    evaluate(&lab, &tab, CTRL_CLICK_SECOND).await;
+    evaluate(&lab, &tab, &format!("window.open('{ASKED}'), true")).await;
+
+    site.asked_for(ASKED, 1).await;
+    assert!(site.heads_for(SECOND).is_empty());
+    let browser = lab.supervisor.current().unwrap();
+    assert_eq!(browser.summaries(PROJECT).len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
