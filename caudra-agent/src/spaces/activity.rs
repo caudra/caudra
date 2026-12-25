@@ -214,7 +214,7 @@ fn offer(
     allowed.extend(apps.flat_map(|(_, tools)| tools.iter().map(String::as_str)));
     allowed.extend(tools.map(|tool| tool.item.as_str()));
     allowed.retain(|tool| view.limits().allows(LimitPart::Tool, tool));
-    Some(Offer {
+    (!allowed.is_empty()).then(|| Offer {
         tools: tool_entries(&allowed),
     })
 }
@@ -440,6 +440,7 @@ pub(crate) mod tests {
     #[test_case(GENERAL, |_, spaces| start_in(spaces, PermissionMode::Yolo); "by_a_space_that_starts_in_yolo")]
     #[test_case(GENERAL, |_, spaces| spaces.take_spend(MACHINE, &[DaySpend { space: GENERAL, day: 1, micros: 1, tokens: 1 }]); "while_a_linked_machine_works_there")]
     #[test_case(GENERAL, |_, spaces| spaces.install(HUB, &spaces.tree_for(HUB)?).map(drop); "on_a_managed_machine")]
+    #[test_case(GENERAL, |_, spaces| limit(spaces, ALL_SPACES, json!({"tools": {"only": []}})); "once_an_outer_space_blocks_every_tool")]
     fn an_offer_is_withheld(space: SpaceId, change: fn(&Fixture, &Spaces<'_>) -> Edited) {
         let fixture = Fixture::new(DecidedBy::Operator);
         let database = open(&fixture.state).unwrap();
