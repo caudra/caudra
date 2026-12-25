@@ -380,27 +380,6 @@ pub fn move_remembered(
     delete_remembered(state_dir, config, key)
 }
 
-/// Moves everything the space `from` remembers to `into` in the deletion of `from`, whose own
-/// transaction drops the shares. Returns the names `into` already has a value of its own for,
-/// whose other value is gone.
-pub fn move_all_remembered(
-    state_dir: &StateDir,
-    config: &Path,
-    from: SpaceId,
-    into: SpaceId,
-) -> Result<Vec<String>, SecretError> {
-    let mut dropped = Vec::new();
-    for name in list_remembered_secrets(state_dir, from)? {
-        match copy_remembered(state_dir, config, &scoped(from, &name), into) {
-            Ok(()) => {}
-            Err(SecretError::Taken(_) | SecretError::ForeignEntry(_)) => dropped.push(name),
-            Err(error) => return Err(error),
-        }
-    }
-    delete_space_secrets(state_dir, from)?;
-    Ok(dropped)
-}
-
 /// A secret of a deleted space that is gone, because the space that has its other things now had
 /// its own under that name.
 #[derive(Debug, PartialEq, Eq)]
