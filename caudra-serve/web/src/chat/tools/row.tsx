@@ -34,8 +34,11 @@ import type { ToolItem } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { documentMedia, mediaKey } from "@/media/model"
 import { MediaRow } from "#web/media/row"
+import { andMore } from "@/spaces/text"
 
 export const REVIEW_APPROVAL = "Review"
+/** A snippet can run into many limits. Its call shows this many cards for them, and counts the rest. */
+const MOST_REFUSALS = 3
 const RefusalCard = lazy(() => import("#web/spaces/refusal-card"))
 
 /** The frame a call of `tier` draws: a batch that went as asked is a line
@@ -146,7 +149,8 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
       </DelegatedCall>
       {refused.length > 0 && (
         <Suspense fallback={null}>
-          {refused.map(({ refusal, text }) => <RefusalCard key={JSON.stringify(refusal)} refusal={refusal} text={text} />)}
+          {refused.slice(0, MOST_REFUSALS).map(({ refusal, text }) => <RefusalCard key={JSON.stringify(refusal)} refusal={refusal} text={text} />)}
+          {refused.length > MOST_REFUSALS && <p className="px-2.5 text-xs text-muted-foreground" data-testid="refusals-more">{andMore(refused.length - MOST_REFUSALS)}</p>}
         </Suspense>
       )}
       {documentMedia(item.call.structured?.documents).map((document) => (

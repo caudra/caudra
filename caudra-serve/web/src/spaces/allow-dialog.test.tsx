@@ -12,7 +12,7 @@ afterEach(unmount)
 /** Asks on `hub` whether to allow `allowance` in Release, and keeps what each closing of the dialog brought. */
 async function ask(hub: SpacesHub, allowance: Allowance) {
   const closed: (Written | undefined)[] = []
-  const words = allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)
+  const words = allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)
   const { store } = await mount(hub, <AllowDialog edit={{ kind: "allow", id: RELEASE, allowance }} words={words} close={(saved) => void closed.push(saved)} />, { nodes: [testMachine([])] })
   return { store, closed }
 }

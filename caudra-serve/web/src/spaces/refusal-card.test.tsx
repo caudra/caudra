@@ -1,29 +1,33 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
-import { AllowRefusedHost } from "#web/App"
+import { AllowRefusedHost, App } from "#web/App"
 import { ChatPane } from "#web/chat/chat-pane"
+import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
+import { NoticeRow } from "#web/chat/timeline-row"
 import RefusalCard from "#web/spaces/refusal-card"
 import { SPACES_PAGE } from "#web/spaces/search"
 import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import type { DeferredOutput, ToolOutput } from "@/acp/structured"
+import { ERROR_HEADING, sectionsMarkdown, USER_HEADING } from "@/chat/copy-markdown"
 import { emptySession, reduce } from "@/chat/reducer"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
-import type { ChatEvent } from "@/chat/types"
+import type { ChatEvent, Decision } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { SPACES_PATH, type SpacesView } from "@/spaces/api"
-import type { SpaceRefusal } from "@/spaces/model"
-import type { Refusal } from "@/spaces/refusal"
-import { CANCEL, removesEntry } from "@/spaces/text"
+import { spaceOf, type SpaceRefusal } from "@/spaces/model"
+import type { LimitPart, Refusal } from "@/spaces/refusal"
+import { allowWords, andMore, CANCEL, removesEntry } from "@/spaces/text"
 import { CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const SESSION = "s1"
 const REASON = "The limits refused this."
 const BY = { space: { id: RELEASE, name: "Launch" } }
-const blocks = (item: string): SpaceRefusal => ({ refusal: "blocked", part: "tool", item, by: BY })
+const blocks = (item: string, part: LimitPart = "tool"): SpaceRefusal => ({ refusal: "blocked", part, item, by: BY })
 const SHELL = blocks("shell")
 const PUSH: SpaceRefusal = { refusal: "blocked_call", call: { tool: "shell", scope: "git push *" }, by: BY }
+const PAUSED: SpaceRefusal = { refusal: "paused", by: BY }
 const GPU = testMachine([], { spaces: { confirmed: 12, blocked: null } })
 
 afterEach(unmount)
@@ -67,24 +71,33 @@ const allow = async () => {
   await click(saveButton())
 }
 
-test.each<[SpaceRefusal, string, string | null]>([
-  [SHELL, "Allow in Release", null],
-  [PUSH, "Allow in Release", null],
-  [{ refusal: "unnamed", part: "repository", by: BY }, "Open Release", "&edit=repositories"],
-  [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: BY }, "Open Release", "&edit=budget"],
-  [{ refusal: "unpriced", model: "local/qwen", by: BY }, "Open Release", "&edit=budget"],
-  [{ refusal: "paused", by: BY }, "Open Release", ""],
-])("the card of a call says that the space refused %j, by the name that has now, and offers %p", async (refusal, action, search) => {
+test.each<[SpaceRefusal, string, string, string | null]>([
+  [SHELL, "shell", "Allow in Release", null],
+  [PUSH, "shell git push *", "Allow in Release", null],
+  [blocks("github", "connection"), "the connection github", "Allow in Release", null],
+  [{ refusal: "unnamed", part: "repository", by: BY }, REASON, "Open Release", "&edit=repositories"],
+  [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: BY }, REASON, "Open Release", "&edit=budget"],
+  [{ refusal: "unpriced", model: "local/qwen", by: BY }, REASON, "Open Release", "&edit=budget"],
+  [PAUSED, REASON, "Open Release", ""],
+])("the card of a call that a space refused with %j says %p, by the name the space has now, and offers %p", async (refusal, told, action, search) => {
   await chat(spacesHub(), [refusedCall(refusal)])
 
   const offered = testId("refusal-card")!.querySelector("button, a")!
-  expect([cards(), offered.textContent, offered.getAttribute("href")]).toEqual([[["Blocked by Release", REASON]], action, search === null ? null : `${SPACES_PAGE}?space=${RELEASE}${search}`])
+  expect([cards(), offered.textContent, offered.getAttribute("title"), offered.getAttribute("href")]).toEqual([[["Blocked by Release", told]], action, action, search === null ? null : `${SPACES_PAGE}?space=${RELEASE}${search}`])
+  expect(document.getElementById(offered.getAttribute("aria-describedby")!)?.textContent).toBe(`Blocked by Release${told}`)
   expect(testId("refusal-card")!.closest('[data-testid="tool-card"]') === null).toBe(true)
 })
 
-test("the button of the card tells two spaces of one name apart", async () => {
-  await chat(spacesHub({ view: TWO_RELEASES }), [refusedCall(SHELL)])
-  expect(testId("refusal-allow")?.textContent).toBe("Allow in Caudra/Release")
+test("the card and the toast tell two spaces of one name apart by their path", async () => {
+  const toasts = toastsSaid()
+  const hub = releaseHub()
+  hub.view = TWO_RELEASES
+  await chat(hub, [refusedCall(SHELL), refusedCall(PAUSED, "c2")])
+  expect([cards(), testId("refusal-allow")?.textContent, testId("refusal-open")?.textContent]).toEqual([
+    [["Blocked by Caudra/Release", "shell"], ["Blocked by Caudra/Release", REASON]], "Allow in Caudra/Release", "Open Caudra/Release",
+  ])
+  await allow()
+  expect([said(), toasts()]).toEqual([["Caudra/Release allows shell now."], [["Caudra/Release allows shell now.", true]]])
 })
 
 test.each<[Refusal]>([
@@ -102,19 +115,20 @@ test.each<[string, Partial<SpacesView>, LinkedNode | null]>([
   ["a machine with spaces of its own", {}, testMachine([], { spaces: { confirmed: null, blocked: "gpu has spaces of its own." } })],
   ["a machine that is offline", {}, { ...GPU, online: false }],
 ])("what %s blocked is told without a button", async (_, view, machine) => {
-  await chat(spacesHub({ view: { ...TEST_SPACES, ...view } }), [refusedCall(SHELL), refusedCall({ refusal: "paused", by: BY }, "c2")], machine)
-  expect([cards(), document.querySelectorAll('[data-testid="refusal-card"] :is(button, a)').length]).toEqual([[["Blocked by Launch", REASON], ["Blocked by Launch", REASON]], 0])
+  await chat(spacesHub({ view: { ...TEST_SPACES, ...view } }), [refusedCall(SHELL), refusedCall(PAUSED, "c2")], machine)
+  expect([cards(), document.querySelectorAll('[data-testid="refusal-card"] :is(button, a)').length]).toEqual([[["Blocked by Launch", "shell"], ["Blocked by Launch", REASON]], 0])
 })
 
 test("while a hub manages this machine, the limits can be opened and nothing can be allowed", async () => {
-  await chat(spacesHub({ view: { ...TEST_SPACES, managed_by: "Home hub" } }), [refusedCall(SHELL), refusedCall({ refusal: "paused", by: BY }, "c2")])
-  expect([cards(), testIds("refusal-allow").length, testIds("refusal-open").length]).toEqual([[["Blocked by Release", REASON], ["Blocked by Release", REASON]], 0, 1])
+  await chat(spacesHub({ view: { ...TEST_SPACES, managed_by: "Home hub" } }), [refusedCall(SHELL), refusedCall(PAUSED, "c2")])
+  expect([cards(), testIds("refusal-allow").length, testIds("refusal-open").length]).toEqual([[["Blocked by Release", "shell"], ["Blocked by Release", REASON]], 0, 1])
 })
 
 test.each<[string, ChatServices, boolean]>([
   ["a subagent of an open chat", { sessionId: `${SESSION}/scout`, rootSessionId: SESSION }, true],
   ["a question beside an open chat", { rootSessionId: SESSION, sideThread: true }, true],
   ["a session that this page only watches", { sessionId: "s2", childConversation: true }, false],
+  ["an incognito chat on a machine that is not linked", { node: GPU.id, sideThread: true }, false],
 ])("whether the card of %s has a button", async (_, services, offered) => {
   const { store } = await mount(spacesHub(), <ServicesContext value={services}><RefusalCard refusal={SHELL} text={REASON} /></ServicesContext>)
   await act(async () => store.setState({ sessions: { [SESSION]: emptySession(SESSION, "/proj") } }))
@@ -126,6 +140,12 @@ test("a snippet shows one card for each distinct refusal of its calls", async ()
   expect(testIds("refusal-allow")).toHaveLength(2)
 })
 
+test.each([[3, null], [20, andMore(17)]])("a snippet with %p distinct refusals shows the cards of the first three, and then %p", async (count, rest) => {
+  const refusals = Array.from({ length: count }, (_, index) => blocks(`browser:${index}`))
+  await chat(spacesHub(), [call("c1", "code", "completed", snippet(...refusals))])
+  expect([cards().map(([, told]) => told), testId("refusals-more")?.textContent ?? null]).toEqual([["browser:0", "browser:1", "browser:2"], rest])
+})
+
 test("a call whose output is not loaded names what was blocked", async () => {
   await chat(spacesHub(), [call("c1", "code", "completed", { deferred: true, bytes: 1, handle: "h", refusals: [{ path: [1], refusal: SHELL }, { path: [2, 0], refusal: PUSH }] })])
   expect(cards()).toEqual([["Blocked by Release", "shell"], ["Blocked by Release", "shell git push *"]])
@@ -133,7 +153,7 @@ test("a call whose output is not loaded names what was blocked", async () => {
 
 test("the card stays in sight when the work around its call folds", async () => {
   await chat(spacesHub(), [begun, call("c1", "file_read", "completed"), refusedCall(SHELL, "c2"), call("c3", "file_read", "completed"), ended])
-  expect([testId("work-group")?.dataset.open, cards()]).toEqual(["false", [["Blocked by Release", REASON]]])
+  expect([testId("work-group")?.dataset.open, cards()]).toEqual(["false", [["Blocked by Release", "shell"]]])
 })
 
 test.each<[string, LinkedNode | null]>([
@@ -153,7 +173,24 @@ test.each<[string, LinkedNode | null]>([
   expect(hub.sent).toEqual([{ ...request, preview: true }, { ...request, preview: false }])
   expect(toasts()).toEqual([["Release allows browser:open now.", true]])
   expect([said(), testIds("refusal-allow").length]).toEqual([["Release allows browser:open now.", "Release allows browser:open now."], 1])
-  expect([shows("space-allow"), document.activeElement === testId("refusal-card")]).toEqual([false, true])
+  const card = testId("refusal-card")!
+  // Happy DOM focuses any element, a browser only one with a tabindex.
+  expect([shows("space-allow"), document.activeElement === card, card.getAttribute("tabindex")]).toEqual([false, true, "-1"])
+})
+
+test("a no allows nothing, and the card goes on offering it", async () => {
+  await chat(releaseHub(), [refusedCall(SHELL)])
+  await click(testId("refusal-allow"))
+  await click(buttonNamed(CANCEL))
+  expect([shows("space-allow"), said(), shows("refusal-allow")]).toEqual([false, [], true])
+})
+
+test("the card warns until what it shows is allowed", async () => {
+  await chat(releaseHub(), [refusedCall(SHELL)])
+  const warns = () => testId("refusal-card")!.querySelector(".lucide-circle-alert") !== null
+  const before = warns()
+  await allow()
+  expect([before, warns()]).toEqual([true, false])
 })
 
 test("a turn that a space refused shows its reason once, and once that is allowed says to send the message again", async () => {
@@ -162,6 +199,23 @@ test("a turn that a space refused shows its reason once, and once that is allowe
   expect([cards(), shows("notice")]).toEqual([[["Blocked by Release", REASON]], false])
   await allow()
   expect(said()).toEqual(["Release allows shell now. Send your message again."])
+})
+
+test("the decisions about a turn that a space refused stand under its card", async () => {
+  const checked: Decision = { subject: "root", feature: "shell", label: "shell_effect", chip: "no matches", state: "quiet", details: [] }
+  await mount(spacesHub(), <NoticeRow item={{ type: "notice", key: "n1", text: REASON, ended: "error", limitRefused: SHELL, decisions: [checked] }} />)
+  expect([shows("refusal-card"), document.querySelectorAll(".decision-chips").length]).toEqual([true, 1])
+})
+
+test("a turn that a space refused is copied as an error, without what its card offers", async () => {
+  await chat(spacesHub(), refusedTurn(PAUSED))
+  const list = document.querySelector(`[${MESSAGE_LIST}]`)!
+  const everything = document.createRange()
+  everything.selectNodeContents(list)
+  expect(selectionMarkdown(everything, list)).toBe(sectionsMarkdown([
+    { heading: USER_HEADING, body: "Ship it" },
+    { heading: ERROR_HEADING, body: `Blocked by Release\n${REASON}`, fenced: true },
+  ]))
 })
 
 test("what the space allows already says so", async () => {
@@ -188,13 +242,26 @@ test.each(OUT_OF_REACH)("the question about a space that %s stays open and says 
   hub.write = write
   await changeElsewhere(hub, store, view)
   await pause()
-  expect([testId("space-edit-failed")?.textContent, saveButton().disabled, shows("refusal-allow")]).toEqual([why, true, false])
+  expect([testId("space-edit-failed")?.textContent, shows("space-changed"), saveButton().disabled, shows("refusal-allow")]).toEqual([why, false, true, false])
   await click(buttonNamed(CANCEL))
   await pause()
   expect([shows("space-allow"), document.activeElement === testId("refusal-card")]).toEqual([false, true])
 })
 
-test("the question stays open when the card leaves the page, and is gone after a no", async () => {
+test("the app asks what a card in a chat wants to allow, but not while the browser is signed out", async () => {
+  const { store } = await mount(spacesHub(), <App />)
+  const allowance = { part: "tool", item: "shell" } as const
+  act(() => store.getState().askToAllow({ kind: "allow", id: RELEASE, allowance }, allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)))
+  const shown = []
+  for (const connection of ["connecting", "signed-out", "connecting"] as const) {
+    await act(async () => store.setState({ connection }))
+    await flush()
+    shown.push(shows("space-allow"))
+  }
+  expect(shown).toEqual([true, false, true])
+})
+
+test("the question stays open when its card leaves the page, and the card says what was allowed once it is back", async () => {
   const toasts = toastsSaid()
   const hub = releaseHub()
   const { store } = await chat(hub, [refusedCall(SHELL)])

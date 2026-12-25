@@ -50,6 +50,9 @@ export const withSpace = (view: SpacesView, id: string, change: Partial<SpaceVie
   spaces: view.spaces.map((space) => (space.id === id ? { ...space, revision: view.revision + 1, ...change } : space)),
 })
 
+/** {@link TEST_SPACES} once Client is gone. */
+export const WITHOUT_CLIENT: SpacesView = { ...TEST_SPACES, revision: REVISION + 1, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== CLIENT) }
+
 /** An item that belongs to General and is shared with no space, but for `extra`. */
 export const testItem = (kind: ItemKind, item: string, name: string, extra: Partial<SpaceItem> = {}): SpaceItem => ({ kind, item, name, detail: "", home: GENERAL, shared: [], ...extra })
 
@@ -69,10 +72,12 @@ export const written = (extra: Partial<Written> = {}): Written => ({ revision: R
 export const saves = (space: string | null) => ({ preview }: SentEdit) => (preview ? written() : written({ revision: REVISION + 1, change: SAVED_CHANGE, space }))
 
 export const refused = (status: number, body: { error: string; kind: string; field?: string }) => Response.json(body, { status })
+/** The answer to an edit of `space` once it is gone. */
+export const unknownSpace = (space: string) => refused(NOT_FOUND, { error: `No space ${space}.`, kind: "unknown_space" })
 
 /** What takes Release out of the reach of the user: the spaces then, the answer to an edit of it, and what the page says. */
 export const OUT_OF_REACH: [string, SpacesView, () => Response, string][] = [
-  ["is deleted", { ...TEST_SPACES, revision: REVISION + 1, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) }, () => refused(NOT_FOUND, { error: `No space ${RELEASE}.`, kind: "unknown_space" }), SPACE_GONE],
+  ["is deleted", { ...TEST_SPACES, revision: REVISION + 1, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) }, () => unknownSpace(RELEASE), SPACE_GONE],
   ["comes under a hub", { ...TEST_SPACES, revision: REVISION + 1, managed_by: "Home hub" }, () => refused(CONFLICT, { error: CHANGE_ON_HUB, kind: "managed" }), CHANGE_ON_HUB],
 ]
 

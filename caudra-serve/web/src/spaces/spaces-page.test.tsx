@@ -35,7 +35,7 @@ import {
   UNDO_CHANGE,
   WHO_THIS_AFFECTS,
 } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, written } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, withSpace, written } from "@/test/spaces"
 
 const UNPROCESSABLE = 422
 const CONFLICT = 409
@@ -43,7 +43,6 @@ const EMPTY_NAME = "The limit tools holds an empty name."
 const NOT_NOW = "The spaces are being written by another process."
 const LIMITS_CHANGED = "Release limits changed"
 const UNUSED: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
-const WITHOUT_CLIENT: SpacesView = { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== CLIENT) }
 const TOOLS = [{ group: "", names: ["file_read", "shell"] }, { group: "browser", names: ["browser:save"] }]
 
 afterEach(unmount)
@@ -358,6 +357,16 @@ test("a space deleted elsewhere says so where its details were, which take the f
   await click(testId("spaces-back"))
   expect([router.state.location.search, shownSpace()]).toEqual([{}, ALL_SPACES])
   expect(document.activeElement === testId("space-tree")!.parentElement).toBe(true)
+})
+
+test("a dialog whose space is gone goes with it, and only the page says so", async () => {
+  const said = toastsSaid()
+  const hub = spacesHub({ write: () => unknownSpace(CLIENT) })
+  await openSpaces(hub, { space: CLIENT, edit: "skills" })
+  hub.view = WITHOUT_CLIENT
+  await click(form("only"))
+  await pause()
+  expect([testId("space-gone")?.textContent, shows("space-limit"), said()]).toEqual([SPACE_GONE, false, []])
 })
 
 test("a space the page has not read yet is shown once it is, and said to be gone only when it is not there then", async () => {

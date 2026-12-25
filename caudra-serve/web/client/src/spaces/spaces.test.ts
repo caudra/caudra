@@ -181,7 +181,12 @@ test.each<[Allowance, string]>([
 ])("allowing %j is asked about %p", (allowance, named) => {
   const item = "call" in allowance ? named : allowance.item
   const warning = named === "shell" ? SHELL_GETS_AROUND : undefined
-  expect(allowWords(spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning, saved: `Release allows ${named} now.` })
+  expect(allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning, saved: `Release allows ${named} now.` })
+})
+
+test("what a space allows is said of its path where another space has the same name", () => {
+  const words = allowWords(TWO_RELEASES, spaceOf(TWO_RELEASES, RELEASE)!, { part: "tool", item: "shell" })
+  expect(words).toMatchObject({ saved: "Caudra/Release allows shell now.", unchanged: "Caudra/Release allows this already." })
 })
 
 test("a part goes into the document and out of it without touching the others", () => {

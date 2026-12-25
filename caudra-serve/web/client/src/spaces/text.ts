@@ -268,7 +268,7 @@ function setText(set: ItemSet, most?: number): string {
 
 const callText = ({ tool, scope }: BlockedCall) => `${tool} ${scope}`
 /** One thing a space blocks, as its limits write it: "shell", or "shell git push *". */
-export const thingText = (thing: { item: string } | { call: BlockedCall }) => ("call" in thing ? callText(thing.call) : thing.item)
+const thingText = (thing: Allowance) => ("call" in thing ? callText(thing.call) : thing.item)
 
 /** What one part of the limits says, in words. It names at most `most` entries. */
 export function partWords(value: PartValues[Part], most?: number): string {
@@ -318,6 +318,9 @@ const NOUNS: Record<Extract<NamedPart, string>, string> = {
 /** What a thing of `part` is called, as in the sentence of its refusal. */
 const nounOf = (part: NamedPart) => (typeof part === "string" ? NOUNS[part] : "model")
 
+/** One thing a space blocks, as a sentence names it: "the connection github", but only "shell" for a tool. */
+export const namedThing = (thing: Allowance) => ("call" in thing || thing.part === "tool" ? thingText(thing) : `the ${nounOf(thing.part)} ${thing.item}`)
+
 /** What the dialog says that allows or blocks one thing in a space. */
 export interface ItemWords {
   /** The thing, as the limits write it. */
@@ -330,16 +333,17 @@ export interface ItemWords {
   unchanged: string
 }
 
-export function allowWords({ name, path }: SpaceView, allowance: Allowance): ItemWords {
+export function allowWords(view: SpacesView, { id, name, path }: SpaceView, allowance: Allowance): ItemWords {
   const item = thingText(allowance)
-  const named = "call" in allowance || allowance.part === "tool" ? item : `the ${nounOf(allowance.part)} ${item}`
+  const named = namedThing(allowance)
+  const label = spaceLabel(view, id) ?? name
   return {
     item,
     title: `${ALLOW} ${named} in ${path}?`,
     action: ALLOW,
     warning: "part" in allowance && allowance.part === "tool" && item === SHELL ? SHELL_GETS_AROUND : undefined,
-    saved: `${name} allows ${named} now.`,
-    unchanged: `${name} allows this already.`,
+    saved: `${label} allows ${named} now.`,
+    unchanged: `${label} allows this already.`,
   }
 }
 
