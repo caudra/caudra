@@ -972,6 +972,7 @@ pub fn history(
         spaces: database.spaces(),
         items: items(state)?,
     };
+    let managed = names.spaces.managed_by()?.is_some();
     let revisions = names.spaces.history(space, before, HISTORY_PAGE + 1)?;
     let mut changes: Vec<HistoryChange> = revisions
         .chunk_by(|revision, next| revision.batch == next.batch)
@@ -980,7 +981,7 @@ pub fn history(
             at_ms: rows[0].at_ms,
             actor: rows[0].actor.clone(),
             lines: names.lines(rows),
-            undo: can_undo(rows),
+            undo: can_undo(rows, managed),
         })
         .collect();
     let more = changes.len() > HISTORY_PAGE;
@@ -1344,9 +1345,8 @@ mod tests {
         assert_eq!(stored(&fixture.state), before);
     }
 
-    #[test]
-    fn a_managed_machine_refuses_every_edit() {
-        let hub = Fixture::new(DecidedBy::Operator);
+    /// A machine that `hub` manages, with changes of its own from before.
+    fn managed(hub: &Fixture) -> StateDir {
         let machine = StateDir::from_path(hub.state.path().with_file_name(MACHINE));
         let database = open(&machine).unwrap();
         for mode in [Some(PermissionMode::Ask), None] {
@@ -1359,6 +1359,13 @@ mod tests {
             .tree_for(MACHINE)
             .unwrap();
         database.spaces().install(HUB, &tree).unwrap();
+        machine
+    }
+
+    #[test]
+    fn a_managed_machine_refuses_every_edit() {
+        let hub = Fixture::new(DecidedBy::Operator);
+        let machine = managed(&hub);
         let before = stored(&machine);
 
         for edit in every_edit(&hub) {
@@ -1369,6 +1376,20 @@ mod tests {
             );
         }
         assert_eq!(stored(&machine), before);
+    }
+
+    #[test]
+    fn a_managed_machine_offers_to_undo_only_what_is_up_to_it() {
+        let hub = Fixture::new(DecidedBy::Operator);
+        let machine = managed(&hub);
+        open(&machine)
+            .unwrap()
+            .spaces()
+            .set_home(ItemKind::App, APP, hub.home, ACTOR)
+            .unwrap();
+        let changes = history(&machine, None, None).unwrap().changes;
+        let undo: Vec<_> = changes.iter().map(|change| change.undo).collect();
+        assert_eq!(undo, [true, false, false, false]);
     }
 
     #[test]

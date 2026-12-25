@@ -369,16 +369,20 @@ pub enum Change {
 }
 
 impl Change {
-    /// Whether [`Spaces::undo`] can put back what this changed.
-    fn can_undo(&self) -> bool {
+    /// Whether [`Spaces::undo`] can put back what this changed. On a `managed`
+    /// machine only the hub may change the spaces and what travels with them.
+    fn can_undo(&self, managed: bool) -> bool {
         match self {
-            Self::Space { before, after, .. } => before.is_some() && after.is_some(),
+            Self::Space { before, after, .. } => !managed && before.is_some() && after.is_some(),
             Self::Item {
                 kind,
                 before,
                 after,
                 ..
-            } => !kind.is_named_per_space() && !before.is_empty() && !after.is_empty(),
+            } => {
+                let own = !(managed && kind.travels());
+                own && !kind.is_named_per_space() && !before.is_empty() && !after.is_empty()
+            }
             Self::Sessions { before, .. } => before.is_some(),
             Self::AgentLimits { .. } | Self::Hub { .. } => false,
         }
@@ -397,9 +401,11 @@ pub struct Revision {
     pub change: Change,
 }
 
-/// Whether [`Spaces::undo`] can put back the edit that made `revisions`.
-pub fn can_undo(revisions: &[Revision]) -> bool {
-    !revisions.is_empty() && revisions.iter().all(|revision| revision.change.can_undo())
+/// Whether [`Spaces::undo`] can put back the edit that made `revisions`, on a
+/// machine that a hub manages when `managed` says so.
+pub fn can_undo(revisions: &[Revision], managed: bool) -> bool {
+    let mut changes = revisions.iter().map(|revision| &revision.change);
+    !revisions.is_empty() && changes.all(|change| change.can_undo(managed))
 }
 
 /// What a space spent, in millionths of a dollar at list price and in tokens.
@@ -1298,7 +1304,7 @@ impl Spaces<'_> {
         self.write(|connection| {
             let mut statement = connection.prepare_cached(SELECT_BATCH)?;
             let revisions = revisions_from(statement.query([batch_number(batch)])?)?;
-            if !can_undo(&revisions) {
+            if !can_undo(&revisions, false) {
                 return Err(SpaceError::NoUndo);
             }
             for revision in revisions {
@@ -3441,7 +3447,7 @@ mod tests {
         change(&database, id);
         let spaces = database.spaces();
         let changed = newest(&database, None);
-        assert!(!can_undo(&spaces.history(None, None, 1).unwrap()));
+        assert!(!can_undo(&spaces.history(None, None, 1).unwrap(), false));
         for number in [changed, changed + 1, u64::MAX] {
             assert!(matches!(
                 spaces.undo(number, &BTreeSet::new(), ACTOR),
