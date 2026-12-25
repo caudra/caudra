@@ -3,8 +3,9 @@
 //! reads included, because an agent's shell may hold it.
 //!
 //! - `GET /api/spaces` lists the spaces, `GET /api/spaces/items` everything a
-//!   space can hold, `GET /api/spaces/choices` what limits can name, and `GET
-//!   /api/spaces/history?space=&before=` a page of what changed.
+//!   space can hold, `GET /api/spaces/choices` what limits can name, `GET
+//!   /api/spaces/history?space=&before=` a page of what changed, and `GET
+//!   /api/spaces/{id}/activity` what sessions used and were refused.
 //! - `POST /api/spaces`, `PATCH` and `DELETE /api/spaces/{id}`, `PUT
 //!   /api/spaces/{id}/items`, `POST /api/spaces/{id}/allow` and `POST
 //!   /api/spaces/history/{change}/undo` make one [`Edit`] each. They name the
@@ -26,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use caudra_agent::mcp::config::{McpConfigSource, RawTransport, read_config};
+use caudra_agent::spaces::activity;
 use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange, Spent, Written, sentence};
 use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
 use caudra_agent::tools::SHELL_TOOL_NAME;
@@ -65,6 +67,7 @@ pub(crate) const UNDO_PATH: &str = "/api/spaces/history/{change}/undo";
 pub(crate) const SPACE_PATH: &str = "/api/spaces/{id}";
 pub(crate) const SPACE_ITEMS_PATH: &str = "/api/spaces/{id}/items";
 pub(crate) const ALLOW_PATH: &str = "/api/spaces/{id}/allow";
+pub(crate) const ACTIVITY_PATH: &str = "/api/spaces/{id}/activity";
 
 const DEVICES_ONLY: &str = "Only you can change spaces, from a signed-in browser or phone, or with `caudra space` in your own terminal.";
 const REVISION_REQUIRED: &str = "Send the revision you read the spaces at in If-Match.";
@@ -97,6 +100,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(SPACE_PATH, patch(change).delete(remove))
         .route(SPACE_ITEMS_PATH, put(hold))
         .route(ALLOW_PATH, post(allow))
+        .route(ACTIVITY_PATH, get(activity))
 }
 
 type Answer = Result<Response, Refusal>;
@@ -425,6 +429,31 @@ async fn history(
     Ok(Json(history).into_response())
 }
 
+/// What sessions did in a space. Linked machines keep to themselves what
+/// theirs did, so the answer only names the machines.
+async fn activity(
+    State(state): State<Arc<AppState>>,
+    _: Owner,
+    RoutePath(id): RoutePath<String>,
+) -> Answer {
+    let space = named(id)?;
+    let Some(config) = state.config_path.clone() else {
+        return Err(Refusal::unreadable(NO_CONFIG_DIRECTORY));
+    };
+    let mut linked = BTreeSet::new();
+    if let Ok(links) = state.nodes.links() {
+        let nodes = links.views().await.map_err(Refusal::unreadable)?;
+        let trusted = nodes.into_iter().filter(|node| node.revoked_at.is_none());
+        linked.extend(trusted.map(|node| node.id));
+    }
+    let read = move || activity::activity(&state.state_dir, &config, space, &linked);
+    let activity = blocking(read).await?.ok_or_else(|| {
+        let gone = SpaceError::NotFound(space);
+        Refusal::new(StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND, &gone)
+    })?;
+    Ok(Json(activity).into_response())
+}
+
 #[derive(Serialize)]
 struct Choices {
     tools: Vec<ToolGroup>,
@@ -664,16 +693,22 @@ async fn undo(
 
 #[cfg(test)]
 mod tests {
+    use std::array;
     use std::fs;
 
     use caudra_agent::projects::sync::changed;
     use caudra_config::config_file::CONFIG_FILE;
+    use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
-    use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, SpaceSpend};
+    use caudra_storage::sessions::{
+        ItemUse, RuntimeRetry, Session, SessionDatabase, SessionLease, StoredTokenUsage,
+    };
+    use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionState};
+    use caudra_storage::spaces::{ALL_SPACES, DaySpend, GENERAL, SpaceSpend};
     use caudra_storage::tool_ledger::ToolOutcome;
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use futures_util::FutureExt;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
@@ -683,9 +718,12 @@ mod tests {
 
     use super::*;
     use crate::Access as ServerAccess;
+    use crate::link::{
+        INVITATIONS_PATH, LinkStore, node_path, node_remove_path, own_node_id, pair_unless_paired,
+    };
     use crate::precondition::REVISION_REQUIRED_KIND;
     use crate::sessions::tests::Message;
-    use crate::test_server::{Reply, TestServer, web_fixture};
+    use crate::test_server::{Reply, TestServer, private_dir, web_fixture};
 
     const OUTER: &str = "Caudra";
     const INNER: &str = "Release";
@@ -715,12 +753,17 @@ mod tests {
     const TITLE: &str = "Fix the build";
     const MODEL: &str = "openai/gpt-5";
     const NATIVE: &str = "native:workcell";
+    const COMMAND: &str = "cargo build --release";
+    const MILLIS_PER_SECOND: u64 = 1_000;
     const FIXTURE_TIME: u64 = 1_793_000_000_000;
     /// The tools of the fixture, which stays the same when another one comes.
     const FIXTURE_TOOLS: [&str; 3] = ["shell", "browser", "browser:open"];
+    /// How many sessions with the same tools it takes for an offer.
+    const SESSIONS: usize = 6;
 
     /// A change to send: its method, its path and its body, `null` for none.
     type Sent = (Method, String, Value);
+    type StoredSession = Session<Message, Value, Value>;
 
     fn create(space: Value) -> Sent {
         (Method::POST, SPACES_PATH.to_owned(), space)
@@ -849,6 +892,30 @@ mod tests {
             self.created(json!({"name": name, "parent": parent}))
         }
 
+        /// Saves as many sessions of `space` as an offer takes. All of them
+        /// use the shell, and the first also does `work`.
+        fn work_in(
+            &self,
+            space: SpaceId,
+            work: impl FnOnce(&mut StoredSession),
+        ) -> [SessionId; SESSIONS] {
+            let mut database = self.database();
+            let mut work = Some(work);
+            array::from_fn(|index| {
+                let mut session = StoredSession::new(MODEL, FOLDER);
+                session.set_space(Some(space));
+                session.set_title(TITLE.to_owned());
+                session.add_tool_usage(SHELL_TOOL_NAME, NATIVE, ToolOutcome::Ok, 1, 1);
+                if let Some(work) = work.take() {
+                    work(&mut session);
+                }
+                session.created_at = FIXTURE_TIME / MILLIS_PER_SECOND + index as u64;
+                session.updated_at = session.created_at;
+                database.save(&session, None).unwrap();
+                session.id
+            })
+        }
+
         /// One write for every route that takes one, each of which would change
         /// something.
         fn every_write(&self) -> [Sent; 6] {
@@ -870,7 +937,14 @@ mod tests {
     #[test]
     fn only_a_device_reaches_spaces() {
         let mut browser = Browser::open();
-        let reads = [SPACES_PATH, ITEMS_PATH, HISTORY_PATH, CHOICES_PATH];
+        let activity = at(ACTIVITY_PATH, GENERAL);
+        let reads = [
+            SPACES_PATH,
+            ITEMS_PATH,
+            HISTORY_PATH,
+            CHOICES_PATH,
+            &activity,
+        ];
         for path in reads {
             browser.read(path);
         }
@@ -1100,6 +1174,49 @@ mod tests {
         );
     }
 
+    #[test_case(GONE; "a_deleted_one")]
+    #[test_case(OUTER; "a_name")]
+    fn activity_of_an_unknown_space_is_not_found(space: &str) {
+        let browser = Browser::open();
+        let sent = (Method::GET, at(ACTIVITY_PATH, space), Value::Null);
+        let reply = browser.send(&sent, None);
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(body(&reply)["kind"], UNKNOWN_SPACE_KIND);
+    }
+
+    /// What the machine spent in the space stays on record.
+    #[test_case(|node| (Method::POST, node_remove_path(node), Value::Null); "removed")]
+    #[test_case(|node| (Method::DELETE, node_path(node), Value::Null); "revoked")]
+    fn a_removed_machine_does_not_withhold_the_offer(unlink: fn(&str) -> Sent) {
+        let browser = Browser::open();
+        browser.space(OUTER, ALL_SPACES);
+        browser.work_in(GENERAL, |_| {});
+        let invite = (Method::POST, INVITATIONS_PATH.to_owned(), Value::Null);
+        let invitation = body(&browser.send(&invite, None));
+        let directory = private_dir();
+        let store = LinkStore::open(directory.path()).unwrap();
+        pair_unless_paired(&store, invitation["urls"][0].as_str().unwrap()).unwrap();
+        let machine = own_node_id(&StateDir::from_path(directory.path().to_owned())).unwrap();
+        let spent = DaySpend {
+            space: GENERAL,
+            day: 0,
+            micros: 1,
+            tokens: 1,
+        };
+        let database = browser.database();
+        database.spaces().take_spend(&machine, &[spent]).unwrap();
+        let withheld = || {
+            let activity = browser.read(&at(ACTIVITY_PATH, GENERAL));
+            (activity["nodes"].clone(), activity["offer"].is_null())
+        };
+        assert_eq!(withheld(), (json!([machine]), true));
+
+        let unlinked = browser.send(&unlink(&machine), None);
+
+        assert_eq!(unlinked.status, StatusCode::NO_CONTENT);
+        assert_eq!(withheld(), (json!([]), false));
+    }
+
     #[test]
     fn computers_only_keeps_local_servers_blocked() {
         let browser = Browser::open();
@@ -1178,6 +1295,43 @@ mod tests {
         browser.database().save(&session, None).unwrap();
         let _open = SessionLease::acquire(&browser.server.state_dir, session.id).unwrap();
 
+        let [first, .., last] = browser.work_in(inner, |session| {
+            for (part, item, blocked_by) in [
+                (LimitPart::Website, "docs.rs", None),
+                (LimitPart::Connection, "github:octo on github.com", None),
+                (LimitPart::ProviderAccount, "openai:work", None),
+                (LimitPart::Tool, "browser:open", Some(outer)),
+            ] {
+                session.add_use(ItemUse {
+                    kind: part.path().to_owned(),
+                    item: item.to_owned(),
+                    blocked_by,
+                });
+            }
+            for model in [
+                MODEL,
+                "decisions:openai/gpt-5-mini",
+                "embeddings:openai/text-embedding-3-small",
+                "images:openai/gpt-image-2",
+            ] {
+                let usage = StoredTokenUsage::default();
+                session.add_model_usage(model, LedgerPurpose::Chat, usage);
+            }
+        });
+        let ran = serde_json::from_value(json!({
+            "execution_id": "1", "call_id": "1", "owner": ShellExecutionOwner::default(),
+            "command": COMMAND, "workdir": FOLDER, "created_at_ms": FIXTURE_TIME,
+            "state": ShellExecutionState::Succeeded,
+        }));
+        let retry = RuntimeRetry::new(None, &|| false);
+        database
+            .save_shell_execution_runtime(last, &ran.unwrap(), None, &retry)
+            .unwrap();
+        let known = |name: &Value| FIXTURE_TOOLS.iter().any(|tool| name == tool);
+        let mut activity = browser.read(&at(ACTIVITY_PATH, inner));
+        let offered = activity["offer"]["tools"].as_array_mut().unwrap();
+        offered.retain(known);
+
         let written = browser.done(&allow(
             outer,
             json!({"part": "tool", "item": "browser:open"}),
@@ -1194,7 +1348,6 @@ mod tests {
         choices["computers_only"] = json!(computers_only(None));
         let groups = choices["tools"].as_array_mut().unwrap();
         for group in groups.iter_mut() {
-            let known = |name: &Value| FIXTURE_TOOLS.iter().any(|tool| name == tool);
             group["names"].as_array_mut().unwrap().retain(known);
         }
         groups.retain(|group| group["names"] != json!([]));
@@ -1204,12 +1357,14 @@ mod tests {
             (inner.to_string(), "spc_01kd0000000000000000000002"),
             (project.to_string(), "prj_01kd0000000000000000000003"),
             (session.id.to_string(), "ses_01kd0000000000000000000004"),
+            (first.to_string(), "ses_01kd0000000000000000000005"),
         ];
         for (name, answer) in [
             ("spaces", browser.read(SPACES_PATH)),
             ("items", browser.read(ITEMS_PATH)),
             ("history", history),
             ("choices", choices),
+            ("activity", activity),
             ("written", written),
             ("preview", previewed),
             ("refused", refused),

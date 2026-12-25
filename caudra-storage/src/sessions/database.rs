@@ -890,7 +890,7 @@ use super::change_stores::{ChangeStores, registered_change_stores, release_every
 use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
-    Deferred, ListingKey, Pin, ProjectUsageRelocation, ProjectedRows, RewriteStamps,
+    Deferred, ItemUse, ListingKey, Pin, ProjectUsageRelocation, ProjectedRows, RewriteStamps,
     SESSION_VERSION, Session, SessionArrangement, SessionError, SessionListing, SessionLocation,
     SessionMeta, SessionRelocation, SessionRelocationResult, SessionRows, SessionSummary,
     StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
@@ -909,7 +909,7 @@ use crate::mail_journal::{self, JournalEntry, JournalWrite};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
 use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
-use crate::spaces::{self, session_space};
+use crate::spaces::{self, item_use, session_space};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
@@ -7667,6 +7667,7 @@ where
     let usage_by_model = query_usage(connection, &MODEL_USAGE, id)?;
     let usage_by_purpose = query_usage(connection, &PURPOSE_USAGE, id)?;
     let tool_usage = query_tool_usage(connection, id)?;
+    let uses = query_uses(connection, id)?;
     let (turn_totals, subagent_turn_totals) = query_turn_totals(connection, id)?;
     let subagent_item_count = subagent_messages
         .values()
@@ -7735,6 +7736,7 @@ where
         usage_by_model,
         usage_by_purpose,
         tool_usage,
+        uses,
         meta,
         created_at: root.created_at,
         updated_at: root.updated_at,
@@ -8023,6 +8025,7 @@ fn auxiliary_digest<M, U, T>(session: &Session<M, U, T>) -> Option<RowDigest> {
         sorted(&session.usage_by_model),
         sorted(&session.usage_by_purpose),
         &session.tool_usage,
+        &session.uses,
     ))
     .ok()?;
     Some(Sha256::digest(encoded).into())
@@ -10453,6 +10456,22 @@ fn replace_auxiliary<M, U, T>(
             ],
         )?;
     }
+    transaction.execute(
+        "DELETE FROM session_uses WHERE session_id = ?1",
+        params![session.id.as_bytes().as_slice()],
+    )?;
+    for used in &session.uses {
+        transaction.execute(
+            "INSERT INTO session_uses (session_id, kind, item, blocked_by) \
+             VALUES (?1, ?2, ?3, coalesce(?4, ''))",
+            params![
+                session.id.as_bytes().as_slice(),
+                used.kind,
+                used.item,
+                used.blocked_by.map(|space| space.to_string()),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -10946,6 +10965,21 @@ fn query_tool_usage(
         });
     }
     Ok(values)
+}
+
+pub(crate) fn query_uses(
+    connection: &Connection,
+    id: SessionId,
+) -> Result<BTreeSet<ItemUse>, SessionError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT kind, item, nullif(blocked_by, '') FROM session_uses WHERE session_id = ?1",
+    )?;
+    let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
+    let mut uses = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        uses.insert(item_use(row, 0)?);
+    }
+    Ok(uses)
 }
 
 pub(crate) fn id_from_row<K: IdKind>(
@@ -14766,6 +14800,55 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(ok.latency.percentile(1.0), Some(P95_OF_30_MS));
     }
 
+    fn used_website(blocked_by: Option<SpaceId>) -> ItemUse {
+        ItemUse {
+            kind: "websites".into(),
+            item: "docs.rs".into(),
+            blocked_by,
+        }
+    }
+
+    #[test]
+    fn uses_survive_a_save_and_load() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let uses = BTreeSet::from([used_website(None), used_website(Some(spaces::GENERAL))]);
+        for used in &uses {
+            session.add_use(used.clone());
+        }
+        database.save(&session, None).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+        database.delete(session.id, None).unwrap();
+
+        assert_eq!(loaded.uses(), &uses);
+        let left: i64 = database
+            .connection
+            .query_row("SELECT count(*) FROM session_uses", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_new_use_alone_is_saved() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.add_use(used_website(None));
+        let cursor = database.save(&session, None).unwrap();
+        let saved = session.revision();
+
+        session.add_use(used_website(None));
+        assert_eq!(session.revision(), saved, "a repeated use needs no save");
+        session.add_use(used_website(Some(spaces::GENERAL)));
+        assert_ne!(session.revision(), saved, "a new use needs one");
+        database.save(&session, Some(&cursor)).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+        assert_eq!(loaded.uses(), session.uses());
+    }
+
     #[test]
     fn forgetting_a_session_keeps_the_project_tool_history() {
         let (_temp, state_dir) = state_dir();
@@ -17281,6 +17364,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     const ADD_SPACE_COLUMN: &str = "ALTER TABLE sessions ADD COLUMN space_id TEXT;";
     const DROP_SPACE_COLUMN: &str = "ALTER TABLE sessions DROP COLUMN space_id;";
+    const LEND_USES: &str = "CREATE TABLE session_uses (session_id, kind, item, blocked_by);";
+    const DROP_USES: &str = "DROP TABLE session_uses;";
 
     /// Runs `write`, which uses today's code, on a database from before spaces,
     /// lending it the column for the write only.
@@ -17322,7 +17407,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .execute_batch(projections::COLUMNS)
             .unwrap();
         database.connection.execute_batch(ADD_SPACE_COLUMN).unwrap();
+        database.connection.execute_batch(LEND_USES).unwrap();
         database.save(session, None).unwrap();
+        database.connection.execute_batch(DROP_USES).unwrap();
         database
             .connection
             .execute_batch(DROP_SPACE_COLUMN)

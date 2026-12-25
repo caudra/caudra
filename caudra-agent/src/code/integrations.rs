@@ -354,7 +354,10 @@ impl HostModule for IntegrationsModule {
             };
             connections.check(&connection, &checked.operation)?;
             Ok(Box::new(HostCallPlan {
-                row,
+                row: CodeCall {
+                    connection: Some(limit_name(&connection)),
+                    ..row
+                },
                 permission: permission(&connection, &checked),
                 read_only: checked.method.is_safe(),
                 run: Box::new(move |ctx| {
@@ -1101,6 +1104,26 @@ mod tests {
         });
         let rows = fixture.gateway.finish();
         assert_eq!(rows[0].refusal.as_deref(), Some(&refusal));
+    }
+
+    #[test_case(REQUEST, request("GET"), Some("github:alice on github.com") ; "one_it_goes_through")]
+    #[test_case(LIST, Vec::new(), None ; "none_it_only_lists")]
+    fn a_call_names_its_connection_as_the_limits_do(
+        method: &str,
+        args: Vec<Value>,
+        connection: Option<&str>,
+    ) {
+        let fixture = fixture(
+            AgentMode::Build,
+            PermissionMode::Yolo,
+            Vec::new(),
+            connections(),
+        );
+
+        fixture.invoke(method, args).unwrap();
+
+        let rows = fixture.gateway.finish();
+        assert_eq!(rows[0].connection.as_deref(), connection);
     }
 
     #[test]

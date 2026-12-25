@@ -27,7 +27,7 @@ pub const CARRIER_TOOLS: [&str; 3] = ["batch", "code", "tool_output"];
 
 /// What follows a tool's name in the names below it: `computer` is above
 /// `computer:exec`, and `mcp:github` above `mcp:github.list_issues`.
-const BELOW_A_TOOL: [&str; 2] = [":*", ".*"];
+const BELOW_A_TOOL: [char; 2] = [':', '.'];
 
 /// Starts the name of an MCP server's tool, `mcp:github.list_issues`.
 pub const MCP_TOOL_PREFIX: &str = "mcp:";
@@ -302,6 +302,20 @@ fn literal(part: LimitPart, item: &str) -> String {
     }
 }
 
+/// The fewest entries that name `tools`: one that is below another needs none
+/// of its own.
+pub fn tool_entries(tools: &BTreeSet<&str>) -> BTreeSet<String> {
+    let is_below = |tool: &str| {
+        let mut ends = tool.match_indices(BELOW_A_TOOL).map(|(end, _)| end);
+        ends.any(|end| tools.contains(&tool[..end]))
+    };
+    tools
+        .iter()
+        .filter(|tool| !is_below(tool))
+        .map(|tool| literal(LimitPart::Tool, tool))
+        .collect()
+}
+
 #[derive(Debug)]
 enum Matcher {
     /// Names or patterns of them. A tool's name also covers those below it.
@@ -332,7 +346,7 @@ impl Matcher {
             names.add(glob(item)?);
             if part == LimitPart::Tool {
                 for below in BELOW_A_TOOL {
-                    names.add(glob(&format!("{item}{below}"))?);
+                    names.add(glob(&format!("{item}{below}*"))?);
                 }
             }
         }
@@ -751,6 +765,38 @@ mod tests {
         if let Allowance::Item { part, item } = what {
             assert!(chain(&after.to_string(), "{}").allows(part, &item));
         }
+    }
+
+    #[test]
+    fn a_tool_below_another_needs_no_entry() {
+        let tools = [
+            "history",
+            "history:search",
+            "lab*",
+            "mcp:github",
+            "mcp:github.list_issues",
+            "mcp:jira.list_issues",
+            "shell",
+            "shellcheck",
+        ];
+        let entries = tool_entries(&tools.into());
+        assert_eq!(
+            entries.iter().collect::<Vec<_>>(),
+            [
+                "history",
+                "lab[*]",
+                "mcp:github",
+                "mcp:jira.list_issues",
+                "shell",
+                "shellcheck",
+            ]
+        );
+        let limits = chain(&json!({"tools": {"only": entries}}).to_string(), "{}");
+        assert!(
+            tools
+                .iter()
+                .all(|tool| limits.allows(LimitPart::Tool, tool))
+        );
     }
 
     #[test]

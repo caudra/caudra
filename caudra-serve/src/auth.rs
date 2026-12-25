@@ -1381,8 +1381,8 @@ pub(crate) mod tests {
     use crate::session_hosts::SESSION_HOSTS_PATH;
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
     use crate::spaces::{
-        ALLOW_PATH, CHOICES_PATH, HISTORY_PATH, ITEMS_PATH, SPACE_ITEMS_PATH, SPACE_PATH,
-        SPACES_PATH, UNDO_PATH,
+        ACTIVITY_PATH, ALLOW_PATH, CHOICES_PATH, HISTORY_PATH, ITEMS_PATH, SPACE_ITEMS_PATH,
+        SPACE_PATH, SPACES_PATH, UNDO_PATH,
     };
     use crate::take_over::TAKE_OVER_PATH;
     use crate::terminal::{
@@ -1434,7 +1434,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 94] = [
+    const HUB_ROUTES: [(Method, &str); 95] = [
         (Method::GET, ADDRESSES_PATH),
         (Method::POST, DIRECT_PUNCH_PATH),
         (Method::POST, DIRECT_GATHER_PATH),
@@ -1525,6 +1525,7 @@ pub(crate) mod tests {
         (Method::GET, ITEMS_PATH),
         (Method::PUT, SPACE_ITEMS_PATH),
         (Method::POST, ALLOW_PATH),
+        (Method::GET, ACTIVITY_PATH),
         (Method::GET, HISTORY_PATH),
         (Method::POST, UNDO_PATH),
         (Method::GET, CHOICES_PATH),

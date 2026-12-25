@@ -57,7 +57,7 @@ pub use crate::media::StoredImage;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_DECOMPRESSED_PAYLOAD_BYTES, MAX_SQLITE_VALUE_BYTES, ProviderKeys,
     WriteTiming, compress_payload, decompress_payload, deserialize_json, from_i64, from_i64_usize,
-    id_from_row, insert_usage, merge_tool_bucket, payload_decoder, to_i64,
+    id_from_row, insert_usage, merge_tool_bucket, payload_decoder, query_uses, to_i64,
 };
 #[cfg(test)]
 pub(crate) use database::{
@@ -317,6 +317,16 @@ pub struct StoredToolUsage {
     pub duration_ms: u64,
     pub tokens: u64,
     pub latency: Latency,
+}
+
+/// Something a limit can name that a session used, or was refused by the
+/// space `blocked_by`. `kind` is the part of the limits that names `item`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemUse {
+    pub kind: String,
+    pub item: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<SpaceId>,
 }
 
 impl StoredTokenUsage {
@@ -898,6 +908,8 @@ pub struct Session<M, U, T> {
     /// is rewritten whole on every save anyway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tool_usage: Vec<StoredToolUsage>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    uses: BTreeSet<ItemUse>,
     #[serde(flatten)]
     pub meta: SessionMeta,
     pub created_at: u64,
@@ -1047,6 +1059,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             usage_by_model: self.usage_by_model.clone(),
             usage_by_purpose: self.usage_by_purpose.clone(),
             tool_usage: self.tool_usage.clone(),
+            uses: self.uses.clone(),
             meta: self.meta.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1857,6 +1870,7 @@ where
             usage_by_model: HashMap::new(),
             usage_by_purpose: HashMap::new(),
             tool_usage: Vec::new(),
+            uses: BTreeSet::new(),
             meta: SessionMeta {
                 activity: Some(SessionActivity::new()),
                 ..SessionMeta::default()
@@ -2463,6 +2477,18 @@ where
             }),
         }
         self.touch();
+    }
+
+    pub fn uses(&self) -> &BTreeSet<ItemUse> {
+        &self.uses
+    }
+
+    /// A use the session has already is no change, so repeating one never
+    /// causes a save.
+    pub fn add_use(&mut self, used: ItemUse) {
+        if self.uses.insert(used) {
+            self.touch();
+        }
     }
 
     /// After `messages` is truncated (rewind), state keyed by tool_use_id can

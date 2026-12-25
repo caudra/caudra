@@ -3,70 +3,50 @@
     {
       "part": "tools",
       "item": "shell",
-      "sessions": 12,
+      "sessions": 6,
       "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
-        "at": 1793000000000
-      }
-    },
-    {
-      "part": "tools",
-      "item": "file_read",
-      "sessions": 9,
-      "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
-        "at": 1793000000000
-      }
-    },
-    {
-      "part": "websites",
-      "item": "docs.rs",
-      "sessions": 3,
-      "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     },
     {
       "part": "connections",
       "item": "github:octo on github.com",
-      "sessions": 2,
+      "sessions": 1,
       "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     },
     {
       "part": "models.chat",
       "item": "openai/gpt-5",
-      "sessions": 12,
+      "sessions": 1,
       "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     },
     {
       "part": "models.decisions",
       "item": "openai/gpt-5-mini",
-      "sessions": 2,
+      "sessions": 1,
       "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     },
     {
       "part": "models.embeddings",
       "item": "openai/text-embedding-3-small",
-      "sessions": 2,
+      "sessions": 1,
       "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     },
@@ -76,17 +56,27 @@
       "sessions": 1,
       "first": {
         "id": "ses_01kd0000000000000000000005",
-        "title": "",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     },
     {
       "part": "provider_accounts",
       "item": "openai:work",
-      "sessions": 12,
+      "sessions": 1,
       "first": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "websites",
+      "item": "docs.rs",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     }
@@ -99,56 +89,25 @@
         "item": "browser:open",
         "by": {
           "space": {
-            "id": "spc_01kd0000000000000000000002",
-            "name": "Release"
-          }
-        }
-      },
-      "text": "The space \"Release\" blocks the tool browser:open",
-      "session": {
-        "id": "ses_01kd0000000000000000000005",
-        "title": "",
-        "at": 1793000000000
-      }
-    },
-    {
-      "refusal": {
-        "refusal": "blocked_call",
-        "call": {
-          "tool": "shell",
-          "scope": "git push *"
-        },
-        "by": {
-          "space": {
             "id": "spc_01kd0000000000000000000001",
             "name": "Caudra"
           }
         }
       },
-      "text": "The space \"Caudra\" blocks shell git push *",
+      "text": "The space \"Caudra\" blocks the tool browser:open",
       "session": {
-        "id": "ses_01kd0000000000000000000004",
-        "title": "Fix the release build",
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
         "at": 1793000000000
       }
     }
   ],
   "commands": [
-    "cargo build --release",
-    "git status --short"
+    "cargo build --release"
   ],
-  "nodes": [
-    "node_38phrs88j1p40fz73ewyzqpehv"
-  ],
+  "nodes": [],
   "offer": {
     "tools": [
-      "apps:call",
-      "file_read",
-      "history",
-      "mcp:read_resource",
-      "mcp:resources",
-      "mcp:search",
-      "mcp:servers",
       "shell"
     ]
   }

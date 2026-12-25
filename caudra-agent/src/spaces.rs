@@ -2,6 +2,7 @@
 //! stored under. A new one works where the user asked for, else in the space
 //! its folder's project belongs to, else in General.
 
+pub mod activity;
 pub mod owner;
 
 use std::collections::BTreeSet;
@@ -29,9 +30,10 @@ use crate::agent::tool_dispatch::{SOURCE_LOCAL, SOURCE_NATIVE};
 use crate::code::gateway::{GUARD_NAME_SEPARATOR, member_call};
 use crate::code::hosted::hosted_module;
 use crate::code::module::ModuleDoc;
-use crate::code::names::APPS_MODULE;
+use crate::code::names::{APPS_MODULE, HISTORY_MODULE};
 use crate::code::output::CALL_SOURCE;
 use crate::code::{MODULE_DOCS, pstack};
+use crate::learning::runner::BACKGROUND_TOOLS;
 use crate::mcp::SEPARATOR;
 use crate::mcp::config::{McpConfigSource, read_config};
 use crate::permissions::{PermissionPolicyError, check_new_folder};
@@ -52,6 +54,15 @@ pub const COMPUTERS_ONLY_BLOCKS: [&str; 8] = [
 ];
 /// Tools that no limit applies to, besides [`CARRIER_TOOLS`].
 const NEVER_LIMITED: [&str; 2] = [STRUCTURED_OUTPUT_TOOL, report_to_parent::NAME];
+/// How agents find and reach the tools of servers and apps. The usage of a
+/// session names none of these calls.
+const ROWLESS_TOOLS: [&str; 5] = [
+    "apps:call",
+    "mcp:read_resource",
+    "mcp:resources",
+    "mcp:search",
+    "mcp:servers",
+];
 /// Where the usage of a session says a tool came from, before the name of its
 /// plugin or owner.
 const SOURCE_LUA: &str = "lua";
@@ -343,6 +354,16 @@ fn used_call(call: &str, installed: &InstalledNames) -> Vec<String> {
         return Vec::new();
     }
     vec![of_server]
+}
+
+/// What a session may need although its usage does not show it: the
+/// [`ROWLESS_TOOLS`], and what learning reads with.
+fn unrecorded_tools() -> impl Iterator<Item = &'static str> {
+    let learning = BACKGROUND_TOOLS.iter().copied();
+    ROWLESS_TOOLS
+        .into_iter()
+        .chain(learning.filter(|tool| !CARRIER_TOOLS.contains(tool)))
+        .chain([HISTORY_MODULE])
 }
 
 /// What to tell the user about each tool that `limits` name in vain. It is no
@@ -900,6 +921,16 @@ pub(crate) mod tests {
             mcp_servers: ["lab".to_owned()].into(),
         };
         assert_eq!(used_tool(tool, source, &installed), names);
+    }
+
+    #[test]
+    fn names_without_a_row_are_known_tools() {
+        let known: Vec<_> = tool_names().collect();
+        for name in unrecorded_tools() {
+            let call = format!("{name}{GUARD_NAME_SEPARATOR}");
+            let is_known = |tool: &String| tool == name || tool.starts_with(&call);
+            assert!(known.iter().any(is_known), "{name}");
+        }
     }
 
     #[test]

@@ -84,7 +84,7 @@ impl From<ProjectRegistryError> for OwnerError {
     }
 }
 
-fn unreadable(error: impl Display) -> OwnerError {
+pub(super) fn unreadable(error: impl Display) -> OwnerError {
     OwnerError::Unreadable(error.to_string())
 }
 
@@ -684,7 +684,7 @@ fn unknown(tree: &SpaceTree, kind: ItemKind, key: &str) -> OwnerError {
 }
 
 /// The kind and the name of the model whose spend a session files under `key`.
-fn model_of(key: &str) -> (ModelUse, &str) {
+pub(super) fn model_of(key: &str) -> (ModelUse, &str) {
     match UsageClass::of(key) {
         Some((UsageClass::Decisions, model)) => (ModelUse::Decision, model),
         Some((UsageClass::Embeddings, model)) => (ModelUse::Embedding, model),
@@ -1298,8 +1298,10 @@ mod tests {
         session.set_title(TITLE.to_owned());
         for (tool, source, outcome) in [
             ("shell", NATIVE, ToolOutcome::Ok),
+            ("image_generate", NATIVE, ToolOutcome::Ok),
             ("history.search", CALL_SOURCE, ToolOutcome::Ok),
             ("github.list_issues", CALL_SOURCE, ToolOutcome::Ok),
+            ("builds.status", CALL_SOURCE, ToolOutcome::Ok),
             ("file_write", NATIVE, ToolOutcome::Denied),
         ] {
             session.add_tool_usage(tool, source, outcome, 1, 1);
@@ -1630,6 +1632,8 @@ mod tests {
 
     #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["shell"]}}})), &["the tool shell"]; "a_tool")]
     #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["history"]}}})), &["the tool history:search"]; "a_module_call")]
+    #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["image"]}}})), &["the tool image"]; "a_hosted_call")]
+    #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["apps:builds.status"]}}})), &["the tool apps:builds.status"]; "an_app_tool")]
     #[test_case(|space| change(space, json!({"limits": {"mcp_servers": {"only": []}}})), &["the tool mcp:github.list_issues"]; "an_mcp_tool")]
     #[test_case(|space| change(space, json!({"limits": {"models": {"chat": {"only": []}}}})), &["the model openai/gpt-5.6-sol"]; "a_model")]
     #[test_case(|space| change(space, json!({"limits": {"models": {"images": {"only": []}}}})), &["the model openai/gpt-image-2"]; "an_image_model")]

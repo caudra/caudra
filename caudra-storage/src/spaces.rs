@@ -26,7 +26,10 @@ use crate::fault::{self, Fault};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
-use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
+use crate::sessions::{
+    ItemUse, PermissionMode, SessionDatabase, SessionError, UsedBySession, from_i64, id_from_row,
+    query_uses, to_i64,
+};
 use crate::topics::{MAX_TOPIC_BYTES, parse_topic};
 use crate::{StateDir, StorageError};
 use limits::{Limits, LimitsError, MICROS_PER_USD};
@@ -77,6 +80,8 @@ const LIMITS_ELSEWHERE: [(&str, &str, &str); 2] = [
 const MODE_FIELD: &str = "spaces.default_mode";
 const REVISION_FIELD: &str = "spaces.revision";
 const CREATED_FIELD: &str = "spaces.created_ms";
+const SESSION_CREATED_FIELD: &str = "sessions.created_at";
+const SESSION_UPDATED_FIELD: &str = "sessions.updated_at";
 const SESSION_LIMITS_FIELD: &str = "agent_sessions.limits";
 const ITEM_KIND_FIELD: &str = "space_items.kind";
 const ITEM_FIELD: &str = "space_items.item";
@@ -129,9 +134,8 @@ CREATE TABLE session_uses (
     session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     kind       TEXT NOT NULL,
     item       TEXT NOT NULL,
-    outcome    TEXT NOT NULL CHECK(outcome IN ('allowed', 'asked', 'blocked')),
-    count      INTEGER NOT NULL CHECK(count > 0),
-    PRIMARY KEY(session_id, kind, item, outcome)
+    blocked_by TEXT NOT NULL,
+    PRIMARY KEY(session_id, kind, item, blocked_by)
 ) STRICT, WITHOUT ROWID;
 INSERT INTO spaces (id, parent, name, created_ms) VALUES
     ('spc_00000000000000000000000001', NULL, 'All spaces', 0),
@@ -444,6 +448,27 @@ pub struct DaySpend {
     pub day: u64,
     pub micros: u64,
     pub tokens: u64,
+}
+
+/// A session of a space, with what it used and was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecordedSession {
+    pub id: SessionId,
+    pub title: String,
+    /// In seconds since the Unix epoch, as is `updated_at`.
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub used: UsedBySession,
+    pub uses: BTreeSet<ItemUse>,
+}
+
+/// The work in some spaces, as far as this machine knows of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SpaceRecords {
+    /// The oldest first.
+    pub sessions: Vec<RecordedSession>,
+    /// The other machines that said they spent something there.
+    pub nodes: BTreeSet<String>,
 }
 
 /// The whole tree as of one revision. The default is the one every machine
@@ -833,6 +858,38 @@ impl SessionDatabase {
         Spaces {
             connection: self.connection(),
         }
+    }
+
+    /// What the sessions of `spaces` did, and who else worked there.
+    pub fn space_records(&self, spaces: &BTreeSet<SpaceId>) -> Result<SpaceRecords, SpaceError> {
+        self.spaces().at_once(|Spaces { connection }| {
+            let spaces = encode(spaces)?;
+            let mut stored = connection.prepare_cached(
+                "SELECT id, title, created_at, updated_at FROM sessions
+                 WHERE space_id IN (SELECT value FROM json_each(?1)) ORDER BY created_at, id",
+            )?;
+            let mut rows = stored.query([&spaces])?;
+            let mut sessions = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id = id_from_row(row, 0)?;
+                sessions.push(RecordedSession {
+                    id,
+                    title: row.get(1)?,
+                    created_at: from_i64(row.get(2)?, SESSION_CREATED_FIELD)?,
+                    updated_at: from_i64(row.get(3)?, SESSION_UPDATED_FIELD)?,
+                    used: self.used_by_session(id)?,
+                    uses: query_uses(connection, id)?,
+                });
+            }
+            let nodes = connection
+                .prepare_cached(
+                    "SELECT DISTINCT node FROM space_spend
+                     WHERE space IN (SELECT value FROM json_each(?1)) AND node != ?2",
+                )?
+                .query_map([spaces.as_str(), THIS_NODE], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(SpaceRecords { sessions, nodes })
+        })
     }
 }
 
@@ -2364,6 +2421,19 @@ pub(crate) fn session_space(
     space.flatten().map(|space| parse_space(&space)).transpose()
 }
 
+/// Reads `kind`, `item` and `nullif(blocked_by, '')`, in columns that begin at
+/// `first`.
+pub(crate) fn item_use(row: &Row<'_>, first: usize) -> Result<ItemUse, SessionError> {
+    Ok(ItemUse {
+        kind: row.get(first)?,
+        item: row.get(first + 1)?,
+        blocked_by: row
+            .get::<_, Option<String>>(first + 2)?
+            .map(|space| parse_space(&space))
+            .transpose()?,
+    })
+}
+
 /// As [`Spaces::resolve`] answers it. General is never deleted, so it costs no
 /// read.
 pub(crate) fn resolve(
@@ -2543,6 +2613,7 @@ mod tests {
     };
     use crate::project_registry::{LOCAL_NODE, ProjectKind};
     use crate::sessions::Session;
+    use crate::tool_ledger::ToolOutcome;
 
     const ACTOR: &str = "test";
     const COMPUTER: &str = "pc_one";
@@ -3988,6 +4059,59 @@ mod tests {
             machine.spaces().spent_for(HUB, early[0].day + 2).unwrap(),
             []
         );
+    }
+
+    #[test]
+    fn records_hold_only_the_sessions_of_these_spaces() {
+        let (_directory, mut database) = database();
+        let [outer, beside] = ["Caudra", "Client"].map(|name| space(&database, name, ALL_SPACES));
+        let inner = space(&database, "Release", outer);
+        let website = ItemUse {
+            kind: "websites".to_owned(),
+            item: "docs.rs".to_owned(),
+            blocked_by: None,
+        };
+        let [_, second, first, _] = [None, Some(inner), Some(outer), Some(beside)].map(|space| {
+            let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
+            session.set_space(space);
+            session.set_title(NAME.to_owned());
+            session.add_tool_usage("shell", "native:workcell", ToolOutcome::Ok, 1, 1);
+            session.add_use(website.clone());
+            session.created_at = if space == Some(outer) { 1 } else { 2 };
+            session.updated_at = 3;
+            database.save(&session, None).unwrap();
+            session.id
+        });
+        let spaces = database.spaces();
+        spaces.charge(outer, spend(1)).unwrap();
+        for (peer, space) in [(MACHINE, inner), (OTHER_MACHINE, beside)] {
+            let day = DaySpend {
+                space,
+                day: 0,
+                micros: 1,
+                tokens: 1,
+            };
+            spaces.take_spend(peer, &[day]).unwrap();
+        }
+
+        let records = database.space_records(&[outer, inner].into()).unwrap();
+
+        let recorded = |(id, created_at)| RecordedSession {
+            id,
+            title: NAME.to_owned(),
+            created_at,
+            updated_at: 3,
+            used: UsedBySession {
+                tools: vec![("shell".to_owned(), "native:workcell".to_owned())],
+                models: Vec::new(),
+            },
+            uses: [website.clone()].into(),
+        };
+        let expected = SpaceRecords {
+            sessions: [(first, 1), (second, 2)].map(recorded).into(),
+            nodes: [MACHINE.to_owned()].into(),
+        };
+        assert_eq!(records, expected);
     }
 
     #[test]

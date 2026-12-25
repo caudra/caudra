@@ -205,6 +205,8 @@ wire_struct!(WireCodeCall from CodeCall {
     interactions: Vec<McpInteraction>,
     helper: Option<McpHelper>,
     hosted: Option<Box<WireHostedResult>>,
+    #[serde(skip)]
+    connection: Option<String>,
 });
 
 wire_struct!(WireCodeOutput from CodeOutput {
