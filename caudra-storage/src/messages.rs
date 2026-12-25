@@ -46,7 +46,7 @@ use crate::StateDir;
 use crate::id::{IdParseError, SpaceId};
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError, to_i64};
-use crate::spaces::GENERAL;
+use crate::spaces::{GENERAL, split_scoped};
 use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -97,8 +97,10 @@ const DIRECT_FILTER: &str = "m.kind = 'direct' AND EXISTS (
     SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND (
         (m.sender_session = ?3 AND d.recipient_session = ?4)
         OR (m.sender_session = ?4 AND d.recipient_session = ?3)))";
-const NAMED_FILTER: &str = "m.kind = 'direct' AND (m.sender_handle = ?3 OR EXISTS (
-    SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3))";
+const NAMED_FILTER: &str = "m.kind = 'direct' AND (
+    (m.sender_handle = ?3 AND (?4 IS NULL OR m.space_id = ?4))
+    OR EXISTS (SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3
+        AND (?4 IS NULL OR d.space_id = ?4)))";
 const ALL_FILTER: &str = "1";
 /// Schema 58: the provenance the hub attests on a recorded message, kept so
 /// a message read back from history still carries it.
@@ -365,7 +367,7 @@ pub enum HistoryChannel {
         peer: String,
     },
     /// Direct messages to or from whichever session held this messaging
-    /// name at the time.
+    /// name at the time, in any space unless its key names one.
     Named(String),
     /// The root with this sequence number and its replies.
     Thread(i64),
@@ -856,7 +858,11 @@ impl MessageLog {
                 DIRECT_FILTER,
                 vec![Value::Text(session.clone()), Value::Text(peer.clone())],
             ),
-            HistoryChannel::Named(handle) => (NAMED_FILTER, vec![Value::Text(handle.clone())]),
+            HistoryChannel::Named(name) => {
+                let (space, handle) = split_scoped(name);
+                let space = (space != GENERAL).then(|| space.to_string());
+                (NAMED_FILTER, vec![handle.to_owned().into(), space.into()])
+            }
             HistoryChannel::Thread(root) => (THREAD_FILTER, vec![Value::Integer(*root)]),
             HistoryChannel::All => (ALL_FILTER, Vec::new()),
         };
@@ -2294,6 +2300,31 @@ mod tests {
         log.record(&unnamed("to_name", MessageAudience::Direct), &[named])
             .unwrap();
         assert_eq!(ids(&log.history(&channel, None, LIMIT).unwrap()), expected);
+    }
+
+    #[test]
+    fn a_name_with_its_space_finds_only_the_messages_of_that_space() {
+        let (_root, _state, mut log) = fixture();
+        let space = SpaceId::generate();
+        let to = |space| MessageRecipient {
+            handle: Some(RECIPIENT_NAME.into()),
+            space,
+            ..recipient()
+        };
+        for (id, space) in [("general", None), ("private", Some(space))] {
+            log.record(
+                &message(id, MessageAudience::Direct, ROUTE, SESSION),
+                &[to(space)],
+            )
+            .unwrap();
+        }
+        for (name, expected) in [
+            (scoped(space, RECIPIENT_NAME), &["private"][..]),
+            (RECIPIENT_NAME.into(), &["private", "general"]),
+        ] {
+            let channel = HistoryChannel::Named(name);
+            assert_eq!(ids(&log.history(&channel, None, LIMIT).unwrap()), expected);
+        }
     }
 
     #[test]

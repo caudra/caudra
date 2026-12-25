@@ -1123,7 +1123,7 @@ mod tests {
         MAX_PERSISTENT_AGENTS, MAX_REVISIONS, NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
     };
     use crate::StateDir;
-    use crate::id::{AgentId, SessionId, SpaceId};
+    use crate::id::{AgentId, PeerName, SessionId, SpaceId, canonical_slug};
     use crate::sessions::Session;
     use crate::spaces::limits::{Budget, BudgetPeriod, Limits};
     use crate::spaces::{self, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
@@ -1375,6 +1375,62 @@ mod tests {
             [kept, moved].map(|id| machine.alias_of(&id).unwrap().unwrap().alias),
             [ALIAS.to_owned(), format!("{ALIAS}-2")]
         );
+    }
+
+    #[test]
+    fn an_owner_names_an_agent_in_full_or_by_a_name_only_one_space_has() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let [alias, other] = [ALIAS, OTHER_ALIAS].map(canonical_slug::<PeerName>);
+        let named = |registry: &AgentRegistry, name: &str, persistent| {
+            registry.spaces().owner_alias(name, persistent)
+        };
+        registry
+            .create_in(private, &new_agent(), Some(&alias), &definition(), NOW)
+            .unwrap();
+        let key = scoped(private, &alias);
+        let path = registry.spaces().tree().unwrap().path(private);
+        let in_full = format!("{path}/{ALIAS}");
+
+        assert_eq!(named(&registry, &in_full, true).unwrap(), key);
+        assert_eq!(named(&registry, ALIAS, true).unwrap(), key);
+        assert_eq!(named(&registry, OTHER_ALIAS, true).unwrap(), other);
+        assert!(matches!(
+            named(&registry, &format!("{OTHER_ALIAS}/{ALIAS}"), true),
+            Err(SpaceError::Unknown(_))
+        ));
+
+        let session = new_agent();
+        registry.register(&session).unwrap();
+        registry.bind_alias(&alias, &session.id, NOW).unwrap();
+        assert_eq!(named(&registry, ALIAS, true).unwrap(), key);
+        assert_eq!(named(&registry, ALIAS, false).unwrap(), alias);
+
+        registry.retire_alias(&alias, NOW).unwrap();
+        let elsewhere = registry
+            .spaces()
+            .create(
+                NewSpace {
+                    name: OTHER_ALIAS.into(),
+                    parent: GENERAL,
+                    limits: Default::default(),
+                    default_mode: None,
+                },
+                USER,
+            )
+            .unwrap()
+            .id;
+        registry
+            .create_in(elsewhere, &new_agent(), Some(&alias), &definition(), NOW)
+            .unwrap();
+        let Err(SpaceError::AmbiguousAlias { names, .. }) = named(&registry, ALIAS, true) else {
+            panic!("two spaces have an agent of this name");
+        };
+        for space in [private, elsewhere] {
+            let tree = registry.spaces().tree().unwrap();
+            assert!(names.contains(&tree.name(&scoped(space, &alias))));
+        }
+        assert_eq!(named(&registry, &in_full, true).unwrap(), key);
     }
 
     #[test]

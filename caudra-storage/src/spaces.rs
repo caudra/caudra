@@ -21,7 +21,7 @@ use crate::agents::AGENT_LIMITS_FIELD;
 use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{AgentId, MAX_PEER_NAME_BODY, SessionId, SpaceId};
+use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
@@ -195,6 +195,8 @@ pub enum SpaceError {
         first: String,
         second: String,
     },
+    #[error("Several agents are named @{alias}. Name one of them in full: {names}.")]
+    AmbiguousAlias { alias: String, names: String },
     #[error("The destination already has a name {0:?}.")]
     Taken(String),
     #[error("Move this agent's project to move its conversation with it.")]
@@ -536,6 +538,18 @@ impl SpaceTree {
         format!("{}{PATH_SEPARATOR}{name}", self.path(space))
     }
 
+    /// The key of a name written as [`SpaceTree::name`] shows it.
+    pub fn key(&self, name: &str) -> Result<String, SpaceError> {
+        let Some((space, name)) = name.rsplit_once(PATH_SEPARATOR) else {
+            return Ok(name.to_owned());
+        };
+        let space = self.find(space)?;
+        if space == ALL_SPACES {
+            return Err(SpaceError::Baseline);
+        }
+        Ok(scoped(space, name))
+    }
+
     /// The space at `path`, in any case.
     pub fn at(&self, path: &str) -> Option<SpaceId> {
         self.spaces()
@@ -713,6 +727,36 @@ impl Spaces<'_> {
     pub fn tree(&self) -> Result<SpaceTree, SpaceError> {
         let transaction = Scope::open(self.connection, TransactionBehavior::Deferred)?;
         Ok(tree(&transaction)?)
+    }
+
+    /// The alias an owner means by `name`: that of the space it names, else
+    /// General's, else that of the only space with an agent of this name.
+    /// With `persistent`, the names of plain sessions do not count.
+    pub fn owner_alias(&self, name: &str, persistent: bool) -> Result<String, SpaceError> {
+        let tree = self.tree()?;
+        if let Some((space, name)) = name.rsplit_once(PATH_SEPARATOR) {
+            return Ok(scoped(tree.find(space)?, &canonical_slug::<PeerName>(name)));
+        }
+        let alias = canonical_slug::<PeerName>(name);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT alias FROM agent_aliases JOIN agents USING(agent_id)
+             WHERE retired_ms IS NULL AND persistent >= ?2
+               AND substr(alias, instr(alias, '/') + 1) = ?1 ORDER BY alias",
+        )?;
+        let keys = statement
+            .query_map(params![alias, persistent], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        match keys.as_slice() {
+            [key] => Ok(key.clone()),
+            keys if keys.is_empty() || keys.contains(&alias) => Ok(alias),
+            keys => {
+                let names: Vec<String> = keys.iter().map(|key| tree.name(key)).collect();
+                Err(SpaceError::AmbiguousAlias {
+                    alias,
+                    names: names.join(AMONG_PATHS),
+                })
+            }
+        }
     }
 
     /// Runs `read` on the database as it stands now, whatever others write to

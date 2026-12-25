@@ -44,7 +44,10 @@ impl<S: MailStore> RouterState<S> {
             .into_iter()
             .filter_map(|mut peer| {
                 if peer.space() != viewer {
-                    let agent = peer.agent.filter(|agent| shared(*agent))?;
+                    let agent = self
+                        .spoken_for(&peer.target)
+                        .ok()?
+                        .filter(|agent| shared(*agent))?;
                     peer.handle = Some(format!("{}#{agent}", peer.handle?));
                     peer.name.clear();
                     peer.cwd.clear();
@@ -186,13 +189,15 @@ impl<S: MailStore> MailRouter<S> {
         let (registered, host, paused) = {
             let mut state = lock(&self.0.state);
             let mut registered = state.registered(node);
-            if let Some(space) = viewer {
-                registered.retain_mut(|entry| {
-                    let (home, alias) = split_scoped(&entry.agent.alias);
-                    entry.agent.alias = alias.into();
-                    home == space
-                });
-            }
+            let tree = state.tree().unwrap_or_default();
+            registered.retain_mut(|entry| {
+                let (home, alias) = split_scoped(&entry.agent.alias);
+                entry.agent.alias = match viewer {
+                    Some(_) => alias.to_owned(),
+                    None => tree.name(&entry.agent.alias),
+                };
+                viewer.is_none_or(|space| space == home)
+            });
             (registered, state.wakes.host().cloned(), state.paused)
         };
         HubStatus {

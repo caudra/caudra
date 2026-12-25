@@ -8,7 +8,7 @@ use caudra_providers::PeerAudience;
 use caudra_storage::id::AgentId;
 use caudra_storage::messages::{MessageLog, MessageLogError, OWNER_SESSION, check_request_key};
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::{GENERAL, split_scoped};
+use caudra_storage::spaces::{GENERAL, scoped, split_scoped};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +130,7 @@ impl<S: MailStore> RouterState<S> {
         target: &str,
         room: usize,
     ) -> Result<(Vec<Destination>, Vec<OwnerRecipient>, usize), String> {
+        let tree = self.tree()?;
         let (peers, subscribers) = self
             .reachable(None, GENERAL, audience_kind)
             .map_err(|error| error.reason)?;
@@ -188,7 +189,8 @@ impl<S: MailStore> RouterState<S> {
                     let subscriber = subscribers
                         .iter()
                         .find(|row| {
-                            Destination::durable_target(&row.alias, row.agent) == destination.target
+                            let alias = split_scoped(&row.alias).1;
+                            Destination::durable_target(alias, row.agent) == destination.target
                         })
                         .ok_or(UNKNOWN_RECIPIENT)?;
                     let agent = self
@@ -212,8 +214,9 @@ impl<S: MailStore> RouterState<S> {
                 })
                 .cloned()
                 .collect();
+            let space = destination.space.unwrap_or(GENERAL);
             recipients.push(OwnerRecipient {
-                name: destination.title.clone(),
+                name: tree.name(&scoped(space, &destination.title)),
                 node,
                 target,
                 patterns,
@@ -281,10 +284,15 @@ impl<S: MailStore> MailRouter<S> {
     pub async fn preview_owner(&self, post: &OwnerPost) -> Result<OwnerPreview, String> {
         let audience = post.audience()?;
         self.refresh_detached();
-        Ok(self
+        let mut preview = self
             .resolve_owner(post, &audience, (self.0.options.clock)())
             .await?
-            .preview)
+            .preview;
+        let tree = lock(&self.0.state).tree()?;
+        for group in &mut preview.groups {
+            *group = tree.name(group);
+        }
+        Ok(preview)
     }
 
     /// Once the ledger freezes the plan, finish settling it even if the
@@ -380,7 +388,13 @@ impl<S: MailStore> MailRouter<S> {
         let queued = ledger
             .history
             .query({
-                let entry = plan.delivery.history_entry(now);
+                let mut entry = plan.delivery.history_entry(now);
+                // The owner writes from the space they write to, whose agents
+                // then read whom the message is from.
+                entry.sender.space = match plan.delivery.audience.topic() {
+                    Some(key) => Some(split_scoped(key).0),
+                    None => plan.destinations.first().and_then(|first| first.space),
+                };
                 let run = Arc::clone(&self.0.options.run);
                 let request = request.clone();
                 let plan = plan.clone();
@@ -464,7 +478,7 @@ impl<S: MailStore> RouterState<S> {
             let pin = self.store.pin(&handle).ok()??;
             let (holder, held_route) = self.holder(&pin)?;
             (holder == endpoint && held_route == target)
-                .then(|| Destination::durable_target(&handle, pin.agent))
+                .then(|| Destination::durable_target(split_scoped(&handle).1, pin.agent))
         });
         Some(OwnerParticipant {
             instance: instance_id(route),
@@ -613,6 +627,7 @@ impl<S: MailStore> MailConnection<S> {
                 title: OWNER_NAME.into(),
                 handle: None,
                 node: None,
+                space: entry.sender.space,
             };
             let recipient = destination.recipient();
             let recipients = [(&recipient, Some(hub.as_str()))];

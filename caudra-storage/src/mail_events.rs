@@ -484,8 +484,6 @@ pub(crate) fn append(connection: &Connection, event: &NewMailEvent) -> Result<u6
     from_i64(seq, SEQ_FIELD)
 }
 
-/// The newest sequence number ever handed out, kept by AUTOINCREMENT even
-/// once its event is pruned.
 /// The space the topic message an event reports was sent from, unless
 /// retention dropped it.
 fn sent_from(
@@ -553,6 +551,8 @@ fn hide_parties(
     Ok(())
 }
 
+/// The newest sequence number ever handed out, kept by AUTOINCREMENT even
+/// once its event is pruned.
 fn last_seq(connection: &Connection) -> Result<u64, MailEventError> {
     let last: i64 = connection.query_row(
         "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'mail_events'), 0)",
