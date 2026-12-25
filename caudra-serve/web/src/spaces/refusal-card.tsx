@@ -27,10 +27,10 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
   const id = useId()
   const asking = useApp((state) => state.allowing !== null)
   const keepFocus = useKeptFocus(asking)
-  const { sessionId = "", rootSessionId = sessionId } = useContext(ServicesContext)
+  const { node, sessionId = "", rootSessionId = sessionId } = useContext(ServicesContext)
   const view = useApp((state) => {
-    const session = state.sessions[rootSessionId]
-    return session && followsSpaces(state, session.node) ? state.spaces : null
+    const machine = node ?? state.sessions[rootSessionId]?.node
+    return machine !== undefined && followsSpaces(state, machine) ? state.spaces : null
   })
   const askToAllow = useApp((state) => state.askToAllow)
   const { space } = refusal.by

@@ -124,6 +124,7 @@ test.each<[string, ChatServices, boolean]>([
   ["a subagent of an open chat", { sessionId: `${SESSION}/scout`, rootSessionId: SESSION }, true],
   ["a question beside an open chat", { rootSessionId: SESSION, sideThread: true }, true],
   ["a session that this page only watches", { sessionId: "s2", childConversation: true }, false],
+  ["an incognito chat on a machine that is not linked", { node: GPU.id, sideThread: true }, false],
 ])("whether the card of %s has a button", async (_, services, offered) => {
   const { store } = await mount(spacesHub(), <ServicesContext value={services}><RefusalCard refusal={SHELL} text={REASON} /></ServicesContext>)
   await act(async () => store.setState({ sessions: { [SESSION]: emptySession(SESSION, "/proj") } }))
