@@ -886,6 +886,14 @@ impl Triggers {
         if let Some(spaces) = &self.spaces {
             spaces.look();
         }
+        if let Some(mail) = &self.mail {
+            if let Err(error) = mail.budgets.tell() {
+                tracing::warn!(%error, "could not read the spent budgets for the inbox");
+            }
+            if let Err(error) = self.offer_on_change(mail, now_ms) {
+                tracing::warn!(%error, "could not offer the mail agents wait for again");
+            }
+        }
         let apps = match shared(&self.state_dir) {
             Ok(apps) => apps,
             Err(error) => {
@@ -903,14 +911,6 @@ impl Triggers {
             tracing::warn!(%error, "could not prune the apps' settled occurrences");
         }
         self.release_on_change(&apps, clock());
-        if let Some(mail) = &self.mail {
-            if let Err(error) = mail.budgets.tell() {
-                tracing::warn!(%error, "could not read the spent budgets for the inbox");
-            }
-            if let Err(error) = self.offer_on_change(mail, now_ms) {
-                tracing::warn!(%error, "could not offer the mail agents wait for again");
-            }
-        }
         let dependencies = Dependencies::read(&self.state_dir);
         let claim = match apps.claim(&self.holder, clock(), &policy, CLAIM_BATCH) {
             Ok(claim) => claim,
@@ -1006,14 +1006,18 @@ impl Triggers {
         }
     }
 
-    /// Offers the mail queued for agents again at the first pass, and once the spaces or the UTC
-    /// day moved, since the pause or the budget that held it may be over.
+    /// Offers the mail queued for agents again at the first pass, once the spaces or the UTC day
+    /// moved, since the pause or the budget that held it may be over, and after mail was held
+    /// because those could not be read.
     fn offer_on_change(&self, mail: &MailIngress, now_ms: u64) -> Result<(), String> {
         let spaces = (mail.budgets.spaces())
             .and_then(SpaceContext::current)
             .map_err(|error| error.to_string())?;
         let now = Some((spaces.tree().revision(), day_of(now_ms)));
         let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
+        if mail.router.take_unread() {
+            *offered = None;
+        }
         if *offered != now {
             if let Some(drains) = mail.router.offer_waiting()? {
                 self.commissioner.runtime.spawn(drains);

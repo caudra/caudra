@@ -106,7 +106,14 @@ impl MailStore for SqliteMailStore {
         self.told(dead)
     }
     fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String> {
-        self.told(self.queue.note_problem(id, reason))
+        let news = self
+            .queue
+            .note_problem(id, reason)
+            .map_err(|error| error.to_string())?;
+        if news {
+            self.tell();
+        }
+        Ok(news)
     }
     fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String> {
         self.queue.outcome(id).map_err(|error| error.to_string())
@@ -321,6 +328,9 @@ impl MailStore for SqliteMailStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::peers::mail::SettlementToken;
     use caudra_storage::StateDir;
     use caudra_storage::id::{AgentId, SessionId};
@@ -352,6 +362,7 @@ mod tests {
     const SETTLEMENT_TOKEN: &str = "settlement-token";
     const WRONG_TOKEN: &str = "wrong-token";
     const PROBLEM: &str = "Recipient offline";
+    const OTHER_PROBLEM: &str = "Recipient paused";
 
     fn store(sqlite: bool) -> (TempDir, Box<dyn MailStore>) {
         let temp = tempdir().unwrap();
@@ -655,6 +666,28 @@ mod tests {
         store.hold(&pin.agent, first).unwrap();
         store.hold(&pin.agent, last).unwrap();
         assert_eq!(store.holder(&pin.agent).unwrap(), Some(last));
+    }
+
+    #[test_case(PROBLEM, 1; "the_same_reason")]
+    #[test_case(OTHER_PROBLEM, 2; "another_reason")]
+    fn a_problem_changes_the_inbox_only_with_its_reason(next: &str, changes: usize) {
+        let temp = tempdir().unwrap();
+        let told = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&told);
+        let mut store = SqliteMailStore::open(&StateDir::from_path(temp.path().to_owned()))
+            .unwrap()
+            .telling(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }));
+        let pin = pin(ALIAS);
+        store.insert_pin(&pin).unwrap();
+        let row = store.enqueue(&mail(&pin)).unwrap();
+        told.store(0, Ordering::Relaxed);
+
+        store.note_problem(row, PROBLEM).unwrap();
+        store.note_problem(row, next).unwrap();
+
+        assert_eq!(told.load(Ordering::Relaxed), changes);
     }
 
     #[test_case(AdmissionStatus::Queued; "queued")]

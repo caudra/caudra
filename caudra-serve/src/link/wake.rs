@@ -74,19 +74,16 @@ impl LinkHub {
         let Some(router) = self.mail_router() else {
             return;
         };
-        let spaces = match self.budgets.spaces() {
-            Ok(spaces) => spaces.clone(),
-            Err(error) => {
-                tracing::error!(%error, "the spaces did not open, so mail wakes no agent");
-                return;
-            }
-        };
+        if let Err(error) = self.budgets.spaces() {
+            tracing::error!(%error, "the spaces did not open, so agents' mail waits until they do");
+        }
         let waker = AgentWaker {
             links: Arc::downgrade(self),
             own,
             runtime,
         };
-        router.set_wake_host(Arc::new(waker), Some(Arc::new(Budgets::new(spaces))));
+        let budgets = Budgets::new(self.store.clone());
+        router.set_wake_host(Arc::new(waker), Some(Arc::new(budgets)));
     }
 
     /// The node that opens an agent pinned to `node` in `cwd`, `new` when
@@ -373,7 +370,7 @@ async fn call(
     to_host
         .write_all(format!("{request}\n").as_bytes())
         .await
-        .map_err(|_| deferred(HOST_SILENT))?;
+        .map_err(|_| unanswered(HOST_SILENT))?;
     let longest = u64::try_from(SOCKET_LIMITS.max_frame_bytes).map_or(u64::MAX, |bytes| bytes + 1);
     let mut line = Vec::new();
     loop {
@@ -382,9 +379,9 @@ async fn call(
             .take(longest)
             .read_until(LINE_END, &mut line)
             .await
-            .map_err(|_| deferred(HOST_SILENT))?;
+            .map_err(|_| unanswered(HOST_SILENT))?;
         if read == 0 || line.last() != Some(&LINE_END) {
-            return Err(deferred(HOST_SILENT));
+            return Err(unanswered(HOST_SILENT));
         }
         let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
             continue;
@@ -421,6 +418,13 @@ fn deferred(reason: impl Into<String>) -> WakeRequest {
     }
 }
 
+/// The host may have opened the agent before it went silent.
+fn unanswered(reason: impl Into<String>) -> WakeRequest {
+    WakeRequest::Unanswered {
+        reason: reason.into(),
+    }
+}
+
 fn refused(reason: impl Into<String>) -> WakeRequest {
     WakeRequest::Refused {
         reason: reason.into(),
@@ -440,29 +444,44 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        AGENT_OPEN, HOST_REFUSED, MAX_CONTROLLER_BYTES, OPEN_ID, PIPE_CAPACITY, call, controller,
-        refused,
+        AGENT_OPEN, HOST_REFUSED, HOST_SILENT, MAX_CONTROLLER_BYTES, OPEN_ID, PIPE_CAPACITY,
+        WakeRequest, call, controller, refused,
     };
 
     const INVALID: &str = "Invalid params";
     const NO_MODEL: &str = "The space allows no model";
+    const CUT_SHORT: &str = r#"{"id":2,"res"#;
+
+    /// What a wake makes of a host that writes `answer` and ends.
+    fn answered(answer: &str) -> Result<(), WakeRequest> {
+        let (_requests, mut to_host) = piper::pipe(PIPE_CAPACITY);
+        let (from_host, mut host) = piper::pipe(PIPE_CAPACITY);
+        block_on(async {
+            host.write_all(answer.as_bytes()).await.unwrap();
+            drop(host);
+            let mut from_host = BufReader::new(from_host);
+            call(&mut to_host, &mut from_host, OPEN_ID, AGENT_OPEN, json!({})).await
+        })
+    }
 
     #[test_case(Value::Null, INVALID; "alone")]
     #[test_case(json!({"model": null}), INVALID; "beside_an_object")]
     #[test_case(json!(NO_MODEL), &format!("{INVALID}: {NO_MODEL}"); "with_its_reason")]
     fn a_refused_wake_says_what_the_host_answered(data: Value, said: &str) {
-        let (_requests, mut to_host) = piper::pipe(PIPE_CAPACITY);
-        let (from_host, mut host) = piper::pipe(PIPE_CAPACITY);
         let error = json!({"message": INVALID, "data": data});
         let answer = format!("{}\n", json!({"id": OPEN_ID, "error": error}));
 
-        let answered = block_on(async {
-            host.write_all(answer.as_bytes()).await.unwrap();
-            let mut from_host = BufReader::new(from_host);
-            call(&mut to_host, &mut from_host, OPEN_ID, AGENT_OPEN, json!({})).await
-        });
+        let refusal = refused(format!("{HOST_REFUSED}: {said}"));
+        assert_eq!(answered(&answer), Err(refusal));
+    }
 
-        assert_eq!(answered, Err(refused(format!("{HOST_REFUSED}: {said}"))));
+    #[test_case(""; "before_it_answered")]
+    #[test_case(CUT_SHORT; "within_its_answer")]
+    fn a_host_that_went_silent_may_have_opened_the_agent(answer: &str) {
+        let unanswered = WakeRequest::Unanswered {
+            reason: HOST_SILENT.into(),
+        };
+        assert_eq!(answered(answer), Err(unanswered));
     }
 
     #[test_case("deployer", "mail:deployer"; "short_route")]

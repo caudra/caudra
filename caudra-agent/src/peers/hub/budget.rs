@@ -8,9 +8,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use caudra_config::spaces::SpaceContext;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_providers::Model;
 use caudra_providers::spending::held_back;
+use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentBudget, AgentDefinition, WakeLimits};
 use caudra_storage::chains::{
     Chain, MICROS_PER_USD, Spend, SpendReport, TURN_KEY_NODE_SEPARATOR, day_of,
@@ -39,9 +40,10 @@ fn unrecorded(error: String) -> String {
 
 /// Agent wake limits and spend budgets, read from the hub's store, and the
 /// spaces the agents belong to.
+#[cfg_attr(test, derive(Default))]
 pub struct Budgets {
-    /// Kept so that no check has to open the spaces.
-    spaces: SpaceContext,
+    /// Where the spaces are stored, `None` for agents that belong to none.
+    spaces: Option<StateDir>,
     wakes: Mutex<HashMap<AgentId, WakeLog>>,
 }
 
@@ -80,26 +82,45 @@ impl WakeAdmission for Budgets {
                 check_daily(store, recipient, budget, day)?;
             }
         }
-        if request.stage != Stage::Send {
-            self.check_home(recipient, definition.model.as_deref())?;
-        }
         if request.stage == Stage::Wake {
             self.start_wake(recipient, definition.wake, request.now_ms)?;
         }
         Ok(())
     }
 
-    fn finished(&self, agent: &AgentId) {
-        if let Some(log) = lock(&self.wakes).get_mut(agent) {
-            log.running = log.running.saturating_sub(1);
+    /// Refuses while the space of `agent` is paused, or has spent the budget
+    /// that pays for its model.
+    fn check_home(
+        &self,
+        store: &mut dyn MailStore,
+        agent: &AgentId,
+    ) -> Result<(), AdmissionRefusal> {
+        let Some(state) = &self.spaces else {
+            return Ok(());
+        };
+        let Some(definition) = definition(store, agent)? else {
+            return Ok(());
+        };
+        let home = SpaceContext::enter_home(state, ItemKind::Agent, &agent.to_string())
+            .map_err(|error| AdmissionRefusal::Store(error.to_string()))?;
+        let view = home.held();
+        let held = view.check_running().err().or_else(|| {
+            let model = budgeted_model(&view, definition.model.as_deref())?;
+            held_back(&home, &model)
+        });
+        match held {
+            Some(refusal) => Err(AdmissionRefusal::Limit(refusal.to_string())),
+            None => Ok(()),
         }
     }
-}
 
-#[cfg(test)]
-impl Default for Budgets {
-    fn default() -> Self {
-        Self::new(SpaceContext::detached())
+    fn finished(&self, agent: &AgentId, put_off: bool) {
+        if let Some(log) = lock(&self.wakes).get_mut(agent) {
+            log.running = log.running.saturating_sub(1);
+            if put_off {
+                log.started_ms.pop_back();
+            }
+        }
     }
 }
 
@@ -143,29 +164,13 @@ impl<S: MailStore> RouterState<S> {
 }
 
 impl Budgets {
-    /// The budgets of a hub whose agents belong to `spaces`.
-    pub fn new(spaces: SpaceContext) -> Self {
+    /// The budgets of a hub whose agents belong to the spaces in `state`.
+    /// The hub keeps a [`SpaceContext`] of them, so that no check has to open
+    /// them again.
+    pub fn new(state: StateDir) -> Self {
         Self {
-            spaces,
+            spaces: Some(state),
             wakes: Mutex::default(),
-        }
-    }
-
-    /// Refuses while the space of `agent` is paused, or has spent the budget
-    /// that pays for `model`.
-    fn check_home(&self, agent: &AgentId, model: Option<&str>) -> Result<(), AdmissionRefusal> {
-        let Some(state) = self.spaces.state_dir() else {
-            return Ok(());
-        };
-        let home = SpaceContext::enter_home(state, ItemKind::Agent, &agent.to_string())
-            .map_err(|error| AdmissionRefusal::Store(error.to_string()))?;
-        let held = home
-            .check_running()
-            .err()
-            .or_else(|| held_back(&home, &Model::from_spec(model?).ok()?));
-        match held {
-            Some(refusal) => Err(AdmissionRefusal::Limit(refusal.to_string())),
-            None => Ok(()),
         }
     }
 
@@ -199,6 +204,13 @@ impl Budgets {
         log.running += 1;
         Ok(())
     }
+}
+
+/// The `model` of an agent of `home` when a budget there may have to pay for
+/// it. Most spaces have none, and looking up a model reads the config.
+fn budgeted_model(home: &SpaceView, model: Option<&str>) -> Option<Model> {
+    home.limits().budgets().next()?;
+    Model::from_spec(model?).ok()
 }
 
 /// A persistent agent's definition; `None` for any other recipient.
@@ -279,4 +291,29 @@ fn check_daily(
 /// `usd` in micro-USD, rounded up so a budget never admits past itself.
 pub fn usd_micros(usd: f64) -> u64 {
     (usd * MICROS_PER_USD).ceil() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_storage::spaces::GENERAL;
+    use tempfile::tempdir;
+
+    use super::{SpaceContext, StateDir, budgeted_model};
+    use crate::hold::tests::spend_dollars;
+
+    const MODEL: &str = "anthropic/claude-opus-4-8";
+
+    #[test]
+    fn a_model_is_looked_up_only_where_a_budget_may_have_to_pay_for_it() {
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_owned());
+        let looked_up = || {
+            let home = SpaceContext::enter(&state, None, GENERAL).unwrap().held();
+            budgeted_model(&home, Some(MODEL)).is_some()
+        };
+
+        assert!(!looked_up());
+        spend_dollars(&state, GENERAL);
+        assert!(looked_up());
+    }
 }
