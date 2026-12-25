@@ -12,6 +12,7 @@
 //! is saved before every model request, which is refused when the save fails, and again before
 //! [`run_turn`] returns.
 
+pub mod limits;
 pub mod servers;
 
 use std::fs;
@@ -43,6 +44,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tracing::warn;
 
+use self::limits::{Check, GuestLevel, HubGuard};
 use crate::agent::{
     Agent, AgentParams, AgentRunParams, History, HistorySnapshot, ProjectedCallIds, SessionCallIds,
     SharedHistory, build_system_prompt, environment_block,
@@ -56,8 +58,10 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use crate::session::persist::SessionRecord;
 use crate::tools::native::mcp_code;
 use crate::tools::{
-    DescriptionContext, FileReadTracker, PathLocks, SHELL_TOOL_NAME, ToolAudience, ToolFilter,
-    ToolRegistry,
+    DescriptionContext, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_GLOB_TOOL_NAME,
+    FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_WRITE_TOOL_NAME,
+    FileReadTracker, PathLocks, SHELL_TOOL_NAME, SOURCE_CODE_CONTEXT_TOOL_NAME,
+    SOURCE_CODE_REFS_TOOL_NAME, ToolAudience, ToolFilter, ToolRegistry,
 };
 use crate::types::ToolDoneEvent;
 use crate::{
@@ -66,6 +70,20 @@ use crate::{
     load_stored_session_with_cursor, record_tool_call, template,
 };
 
+/// The tools that work on a computer's own files and processes. None reaches the web, another
+/// computer, or the hub.
+pub const COMPUTER_TOOL_NAMES: &[&str] = &[
+    FILE_READ_TOOL_NAME,
+    FILE_GLOB_TOOL_NAME,
+    FILE_GREP_TOOL_NAME,
+    FILE_WRITE_TOOL_NAME,
+    FILE_EDIT_TOOL_NAME,
+    FILE_APPLY_PATCH_TOOL_NAME,
+    FILE_INDEX_TOOL_NAME,
+    SHELL_TOOL_NAME,
+    SOURCE_CODE_CONTEXT_TOOL_NAME,
+    SOURCE_CODE_REFS_TOOL_NAME,
+];
 /// Turns past this many model requests end as [`TurnEnd::MaxTurns`], whatever the caller asks.
 pub const MAX_TURNS: u32 = 64;
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -176,6 +194,10 @@ pub struct GuestTurn {
     pub mcp: Option<PickedServers>,
     /// The owner's answers under [`Access::Ask`].
     pub approvals: Receiver<Approval>,
+    /// The limits of the computer's space. While there are any, each call waits until its
+    /// [`Check`] is answered.
+    pub limits: Vec<GuestLevel>,
+    pub checks: Sender<Check>,
     /// An absolute, canonical directory the turn works in, which a resumed session must match.
     pub cwd: PathBuf,
     /// The guest's own state directory. An ephemeral one is refused.
@@ -300,6 +322,8 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         access,
         mcp,
         approvals,
+        limits,
+        checks,
         cwd,
         state_dir,
         binding,
@@ -323,7 +347,11 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
     }
     let _lease = SessionLease::acquire_within(&state_dir, session_id, LEASE_WAIT)?;
     let mut db = SessionDatabase::open(&state_dir)?;
+    let limited = !limits.is_empty();
     let space = SpaceContext::enter(&state_dir, Some(session_id), GENERAL)?;
+    let space = limits
+        .into_iter()
+        .try_fold(space, |space, level| level.hold(&space))?;
     let (mut session, cursor) = match start {
         Start::New => {
             if db.session_title(session_id)?.is_some() {
@@ -384,6 +412,13 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         Access::Ask => ToolFilter::All,
     };
     let permissions = Arc::new(PermissionManager::asking_for_changes(cwd.clone(), &picked));
+    permissions.enter(&space);
+    if limited {
+        permissions.set_tool_guard(Arc::new(HubGuard {
+            checks,
+            cancel: cancel.clone(),
+        }));
+    }
     let vars = template::env_vars_at(&cwd);
     let tools = registry.definitions(
         &vars,
@@ -916,6 +951,8 @@ mod tests {
                 access: Access::ReadOnly,
                 mcp: None,
                 approvals: flume::bounded(0).1,
+                limits: Vec::new(),
+                checks: flume::bounded(0).0,
                 cwd: self.cwd.clone(),
                 state_dir: self.state_dir.clone(),
                 binding: self.binding.clone(),

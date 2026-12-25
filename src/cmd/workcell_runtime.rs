@@ -126,12 +126,14 @@ mod computer_tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
+    use caudra_agent::computer::limits::{Check, GuestLevel, for_guest};
     use caudra_agent::computer::servers::{SessionServers, TurnServers};
     use caudra_agent::computer::{
         Access, Answer, Approval, GuestTurn, MAX_TURNS, PickedServers, Start, TurnEnd, TurnEvent,
         run_turn,
     };
     use caudra_agent::{AgentError, CancelToken};
+    use caudra_config::spaces::SpaceContext;
     use caudra_providers::model::Model;
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
@@ -156,6 +158,7 @@ mod computer_tests {
     const PATCH: &str = "file_apply_patch";
     const CODE: &str = "code";
     const EVENTS: usize = 64;
+    const SPACE: &str = "Release";
     const SERVER: &str = "scripted";
     const CONFIG: &str = ".config/caudra/mcp.toml";
     const MARK: &str = "return await scripted.mark({})";
@@ -225,37 +228,21 @@ done
         json!({ "command": format!("printf x >> {}", file.display()) })
     }
 
-    /// Runs one turn in `cwd` that makes `calls`, and returns each call the owner was asked about.
-    fn turn(
-        cwd: &Path,
-        access: Access,
-        calls: Vec<(&'static str, Value)>,
-        answers: &[Answer],
-    ) -> Vec<String> {
-        turn_with(cwd, access, None, calls, answers)
-    }
-
-    fn turn_with(
-        cwd: &Path,
-        access: Access,
-        mcp: Option<PickedServers>,
-        calls: Vec<(&'static str, Value)>,
-        answers: &[Answer],
-    ) -> Vec<String> {
-        let state = TempDir::new().unwrap();
-        let (events, received) = flume::bounded(EVENTS);
-        let (approve, approvals) = flume::unbounded();
-        let turn = GuestTurn {
+    /// A turn in `cwd` that makes `calls` and asks nobody.
+    fn guest_turn(cwd: &Path, state: &Path, calls: Vec<(&'static str, Value)>) -> GuestTurn {
+        GuestTurn {
             model: Model::from_spec(MODEL).unwrap(),
             provider: Arc::new(Script {
                 calls: Mutex::new(calls.into()),
             }),
             registry: computer_tools(cwd).unwrap(),
-            access,
-            mcp,
-            approvals,
+            access: Access::Ask,
+            mcp: None,
+            approvals: flume::unbounded().1,
+            limits: Vec::new(),
+            checks: flume::unbounded().0,
             cwd: cwd.to_owned(),
-            state_dir: StateDir::from_path(state.path().into()),
+            state_dir: StateDir::from_path(state.into()),
             binding: Binding {
                 hub: NodeId::generate(),
                 host: NodeId::generate(),
@@ -268,7 +255,40 @@ done
             prompt: SHELL.into(),
             max_turns: MAX_TURNS,
             cancel: CancelToken::none(),
+            events: flume::bounded(EVENTS).0,
+        }
+    }
+
+    /// Runs one turn in `cwd` that makes `calls`, and returns each call the owner was asked about.
+    fn turn(
+        cwd: &Path,
+        access: Access,
+        calls: Vec<(&'static str, Value)>,
+        answers: &[Answer],
+    ) -> Vec<String> {
+        turn_with(cwd, access, None, Vec::new(), calls, answers)
+    }
+
+    fn turn_with(
+        cwd: &Path,
+        access: Access,
+        mcp: Option<PickedServers>,
+        limits: Vec<GuestLevel>,
+        calls: Vec<(&'static str, Value)>,
+        answers: &[Answer],
+    ) -> Vec<String> {
+        let state = TempDir::new().unwrap();
+        let (events, received) = flume::bounded(EVENTS);
+        let (approve, approvals) = flume::unbounded();
+        let (checks, unchecked) = flume::unbounded::<Check>();
+        let turn = GuestTurn {
+            access,
+            mcp,
+            approvals,
+            limits,
+            checks,
             events,
+            ..guest_turn(cwd, state.path(), calls)
         };
         let owner = async {
             let mut left = answers.iter();
@@ -287,9 +307,46 @@ done
             assert_eq!(left.len(), 0);
             asked
         };
-        let (outcome, asked) = smol::block_on(zip(run_turn(turn), owner));
+        let hub = async {
+            while let Ok(check) = unchecked.recv_async().await {
+                check.send(()).unwrap();
+            }
+        };
+        let (outcome, (asked, ())) = smol::block_on(zip(run_turn(turn), zip(owner, hub)));
         assert_eq!(outcome.unwrap().end, TurnEnd::EndTurn);
         asked
+    }
+
+    /// What the hub sends with a turn in a space with `limits`.
+    fn sent(limits: Value) -> Vec<GuestLevel> {
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached().with_limits(SPACE, limits).unwrap();
+        for_guest(&space.held()).unwrap()
+    }
+
+    /// Offers [`SCRIPT`], which marks in `cwd`, to the computer whose home is `home`, and starts it
+    /// if it is `picked`.
+    fn scripted(home: &Path, cwd: &Path, picked: bool) -> (SessionServers, Option<TurnServers>) {
+        let script = home.join("server.sh");
+        let config = home.join(CONFIG);
+        fs::write(&script, SCRIPT).unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            format!(
+                "[mcp.{SERVER}]\ncommand = ['/bin/sh', '{}', '{}']\n",
+                script.display(),
+                cwd.display()
+            ),
+        )
+        .unwrap();
+        let state = StateDir::from_path(home.join("state"));
+        let names = if picked { vec![SERVER.into()] } else { vec![] };
+        let kept = SessionServers::default();
+        let session = SessionId::generate();
+        let servers =
+            smol::block_on(kept.take(home, &state, session, cwd.to_owned(), &names)).unwrap();
+        (kept, servers)
     }
 
     #[test_case(Access::Ask, &[Answer::Allow, Answer::Allow], "xx"; "allowed_once_each")]
@@ -343,30 +400,7 @@ done
     ) {
         let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let cwd = fs::canonicalize(work.path()).unwrap();
-        let script = home.path().join("server.sh");
-        let config = home.path().join(CONFIG);
-        fs::write(&script, SCRIPT).unwrap();
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
-        fs::write(
-            config,
-            format!(
-                "[mcp.{SERVER}]\ncommand = ['/bin/sh', '{}', '{}']\n",
-                script.display(),
-                cwd.display()
-            ),
-        )
-        .unwrap();
-        let state = StateDir::from_path(home.path().join("state"));
-        let names = if picked { vec![SERVER.into()] } else { vec![] };
-        let kept = SessionServers::default();
-        let servers = smol::block_on(kept.take(
-            home.path(),
-            &state,
-            SessionId::generate(),
-            cwd.clone(),
-            &names,
-        ))
-        .unwrap();
+        let (_kept, servers) = scripted(home.path(), &cwd, picked);
         let denied = cwd.join("denied");
         let calls = vec![
             (CODE, json!({ "code": MARK })),
@@ -378,10 +412,88 @@ done
             Access::ReadOnly => (&[], &[]),
         };
         let mcp = servers.as_ref().map(TurnServers::picked);
-        assert_eq!(turn_with(&cwd, access, mcp, calls, answers), expected);
+        assert_eq!(
+            turn_with(&cwd, access, mcp, Vec::new(), calls, answers),
+            expected
+        );
         let marks = fs::read_to_string(cwd.join("written")).unwrap_or_default();
         assert_eq!(marks, written);
         assert!(!denied.exists());
+    }
+
+    #[test_case(json!({"except": [SHELL, WRITE, PATCH]}); "blocked_by_name")]
+    #[test_case(json!({"only": ["computer"]}); "left_out_of_the_allowed")]
+    fn a_space_that_allows_computers_allows_their_own_tools(tools: Value) {
+        let work = TempDir::new().unwrap();
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let (ran, wrote) = (cwd.join("ran"), cwd.join("wrote"));
+        let calls = vec![
+            (SHELL, append(&ran)),
+            (WRITE, json!({ "filePath": wrote, "content": SHELL })),
+        ];
+        let limits = sent(json!({ "tools": tools }));
+        let answers = &[Answer::Allow; 2];
+        let asked = turn_with(&cwd, Access::Ask, None, limits, calls, answers);
+        assert_eq!(asked, [SHELL, WRITE]);
+        assert!(ran.exists() && wrote.exists());
+    }
+
+    #[test]
+    fn a_computer_refuses_a_command_its_space_blocks_without_asking() {
+        let work = TempDir::new().unwrap();
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let calls = ["touch blocked", "mkdir allowed"]
+            .map(|command| (SHELL, json!({ "command": command })))
+            .to_vec();
+        let limits = sent(json!({ "blocked": [{ "tool": SHELL, "scope": "touch *" }] }));
+        let asked = turn_with(&cwd, Access::Ask, None, limits, calls, &[Answer::Allow]);
+        assert_eq!(asked, [SHELL]);
+        assert!(cwd.join("allowed").exists() && !cwd.join("blocked").exists());
+    }
+
+    #[test_case(json!({"tools": {"except": ["mcp:scripted.mark"]}}); "blocked_tool")]
+    #[test_case(json!({"tools": {"only": ["computer"]}}); "tools_left_out_of_the_allowed")]
+    #[test_case(json!({"mcp_servers": {"except": [SERVER]}}); "blocked_server")]
+    fn a_picked_server_does_nothing_its_space_blocks(limits: Value) {
+        let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let (_kept, servers) = scripted(home.path(), &cwd, true);
+        let mcp = servers.as_ref().map(TurnServers::picked);
+        let calls = vec![(CODE, json!({ "code": MARK }))];
+        turn_with(&cwd, Access::Ask, mcp, sent(limits), calls, &[]);
+        assert!(!cwd.join("written").exists());
+    }
+
+    #[test]
+    fn a_call_waits_until_the_hub_checked_the_limits() {
+        let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let state = TempDir::new().unwrap();
+        let (_kept, servers) = scripted(home.path(), &cwd, true);
+        let (checks, unchecked) = flume::unbounded::<Check>();
+        let (trigger, cancel) = CancelToken::new();
+        let turn = GuestTurn {
+            mcp: servers.as_ref().map(TurnServers::picked),
+            limits: sent(json!({ "mcp_servers": { "only": [SERVER] } })),
+            checks,
+            cancel,
+            ..guest_turn(&cwd, state.path(), vec![(CODE, json!({ "code": MARK })); 2])
+        };
+        let marks = || fs::read_to_string(cwd.join("written")).unwrap_or_default();
+        let hub = async {
+            // Each snippet is checked, and then the call it makes.
+            for marked in ["", "", "x"] {
+                let check = unchecked.recv_async().await.unwrap();
+                assert_eq!(marks(), marked);
+                check.send(()).unwrap();
+            }
+            let unanswered = unchecked.recv_async().await.unwrap();
+            trigger.cancel();
+            unanswered
+        };
+        let (outcome, _unanswered) = smol::block_on(zip(run_turn(turn), hub));
+        assert_eq!(outcome.unwrap().end, TurnEnd::Cancelled);
+        assert_eq!(marks(), "x");
     }
 
     #[test]
