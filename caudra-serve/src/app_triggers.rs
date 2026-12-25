@@ -256,9 +256,14 @@ impl Commissioner {
         apps: &Arc<Apps>,
     ) -> Result<String, CommissionFailure> {
         let cwd = admitted_cwd(&request.cwd, &request.roots)?;
-        if let Err(error) = check_folder(space, &cwd) {
-            tracing::info!(%app, %trigger, cwd = %cwd.display(), %error, "the space of an app refused the session it commissioned");
-            return Err(HostFailure::new(FailureKind::Refused, NOT_OPENED).into());
+        let closed = || {
+            check_folder(space, &cwd).err().map(|error| {
+                tracing::info!(%app, %trigger, cwd = %cwd.display(), %error, "the space of an app refused the session it commissioned");
+                HostFailure::new(FailureKind::Refused, NOT_OPENED)
+            })
+        };
+        if let Some(failure) = closed() {
+            return Err(failure.into());
         }
         let slot = Working::take(&self.working).ok_or_else(|| {
             HostFailure::new(
@@ -317,6 +322,7 @@ impl Commissioner {
             Err(stopped) => stopped,
         };
         let failure = match (stopped, &stage) {
+            (Stopped::Refused(failure), Stage::Opening) => closed().unwrap_or(failure),
             (Stopped::Refused(failure), _) => failure,
             (_, Stage::Opening | Stage::Prompting(_)) => {
                 HostFailure::new(FailureKind::UnknownOutcome, UNKNOWN_OPENING)
@@ -1187,6 +1193,7 @@ pub(crate) fn now_ms() -> u64 {
 mod tests {
     use std::env;
     use std::fs;
+    use std::mem;
     #[cfg(unix)]
     use std::os::unix::fs::symlink as link_dir;
     #[cfg(windows)]
@@ -1750,20 +1757,37 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         );
     }
 
-    #[test]
-    fn a_refused_commission_names_no_project_or_space() {
+    #[test_case(false ; "before_the_host_is_asked")]
+    #[test_case(true ; "by_the_host")]
+    fn a_refused_commission_names_no_project_or_space(asks_the_host: bool) {
         let runtime = Runtime::new().unwrap();
         let (root, cwd) = rooted();
-        let fake = fake(&runtime, Script::default());
+        let refusing = Script {
+            refused: Some(SESSION_NEW),
+            ..Script::default()
+        };
+        let mut fake = fake(&runtime, refusing);
         let state = fake.state_dir();
         move_out(&state);
-        let project = SessionDatabase::open_state(&state)
-            .unwrap()
-            .project_registry()
-            .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
-            .unwrap()
-            .id;
-        projects::bind(&state, &cwd, project, DecidedBy::Operator).unwrap();
+        let folder = cwd.clone();
+        let close = move || {
+            let project = SessionDatabase::open_state(&state)
+                .unwrap()
+                .project_registry()
+                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+                .unwrap()
+                .id;
+            projects::bind(&state, &folder, project, DecidedBy::Operator).unwrap();
+        };
+        if asks_the_host {
+            let connect = mem::replace(&mut fake.commissioner.connect, Box::new(|_, _, _| false));
+            fake.commissioner.connect = Box::new(move |input, output, controller| {
+                close();
+                connect(input, output, controller)
+            });
+        } else {
+            close();
+        }
 
         let refused = commission(&fake, request(&cwd, root.path(), None)).unwrap_err();
 
