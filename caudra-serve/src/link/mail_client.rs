@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_agent::peers::mail::{
-    CommandAnswer, HUB_LOST, MailCommand, MailError, MailFrame, read_frame, write_frame,
+    CommandAnswer, HUB_LOST, MailActor, MailCommand, MailError, MailFrame, read_frame, write_frame,
 };
 use caudra_agent::peers::setup::HubReach;
 use caudra_agent::peers::{NO_HUB, NO_HUB_STATUS, PeerHost};
@@ -281,7 +281,11 @@ pub fn mail_command(
 pub fn hub_reach(state_dir: &StateDir, link: &LinkConfig) -> HubReach {
     let local =
         link.mail_hub.is_none() && link.auto_local && matches!(local_hub(state_dir), Ok(Some(_)));
-    match mail_command(state_dir, link, MailCommand::Status) {
+    let status = MailCommand::As {
+        actor: MailActor::Owner,
+        request: Box::new(MailCommand::Status),
+    };
+    match mail_command(state_dir, link, status) {
         Ok(CommandAnswer::Status { status }) if local => HubReach::Local { status: *status },
         Ok(CommandAnswer::Status { status }) => HubReach::Paired { status: *status },
         Ok(_) => HubReach::Failed {

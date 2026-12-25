@@ -13,7 +13,8 @@ use caudra_storage::StateDir;
 use caudra_storage::agents::{
     AgentDefinition, AgentError, AgentRegistry, ConversationBinding, Lifecycle, Revision,
 };
-use caudra_storage::id::{AgentId, SessionId};
+use caudra_storage::id::{AgentId, SessionId, SpaceId};
+use caudra_storage::spaces::{GENERAL, split_scoped};
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -59,6 +60,7 @@ pub(crate) struct AgentWaker {
 
 /// What the registry says a wake opens, once it rechecked the request.
 struct Wake {
+    space: SpaceId,
     node: String,
     definition: AgentDefinition,
     alias: Option<String>,
@@ -205,7 +207,7 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
         let store = links.store.clone();
         let current = wake.conversation.clone();
         let bound = registry(move || bind(&store, &agent, current.as_ref())).await?;
-        let request = json!({
+        let mut request = json!({
             "agentId": agent.to_string(),
             "conversationId": bound.session.to_string(),
             "generation": bound.generation,
@@ -219,6 +221,12 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
                 "permissionCeiling": wake.definition.permission_ceiling,
             },
         });
+        if wake.space != GENERAL {
+            request["space"] = json!(wake.space);
+        }
+        if !wake.definition.limits.is_empty() {
+            request["revision"]["limits"] = json!(wake.definition.limits);
+        }
         open(host.as_ref(), asked.controller, request).await
     };
     match woken.await {
@@ -275,8 +283,15 @@ fn recheck(
     let alias = registry
         .alias_of(agent)
         .map_err(unavailable)?
-        .map(|binding| binding.alias);
+        .map(|binding| split_scoped(&binding.alias).1.to_owned());
+    let space = registry.home(agent).map_err(unavailable)?;
+    if space != GENERAL && found.node != found.origin_hub {
+        return Err(refused(
+            "This machine cannot open an agent outside General.",
+        ));
+    }
     Ok(Wake {
+        space,
         node: found.node,
         definition: current.definition,
         alias,

@@ -1792,7 +1792,7 @@ pub enum AgentAction {
         ArgGroup::new("agent_changes")
             .required(true)
             .multiple(true)
-            .args(["agent_cwd", "model", "default_model", "agent_profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "enable", "disable"])
+            .args(["agent_cwd", "model", "default_model", "agent_profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "limits", "no_limits", "enable", "disable"])
     ))]
     Edit {
         #[command(flatten)]
@@ -1811,6 +1811,9 @@ pub enum AgentAction {
         /// Open new conversations with the default system prompt profile
         #[arg(long, conflicts_with = "agent_profile")]
         default_profile: bool,
+        /// Hold the agent only to the limits of its space
+        #[arg(long, conflicts_with = "limits")]
+        no_limits: bool,
         /// Let the agent wake again
         #[arg(long, conflicts_with = "disable")]
         enable: bool,
@@ -1871,6 +1874,9 @@ pub struct AgentDefinitionArgs {
     /// How many wakes of the agent may start in an hour
     #[arg(long, value_name = "N")]
     pub per_hour: Option<NonZeroU32>,
+    /// Hold the agent to the limits in this TOML file as well as to those of its space, or in standard input for -
+    #[arg(long, value_name = "FILE")]
+    pub limits: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

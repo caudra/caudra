@@ -1098,7 +1098,8 @@ fn linked_messaging(
 /// startup instead of leaving scripts to address an unnamed session.
 fn reserve_launch_name(host: &PeerHost, session: &mut AppSession, name: &str) -> Result<()> {
     let handle = parse_handle(name).map_err(|error| eyre!(error))?;
-    smol::block_on(host.reserve_handle(session.id, &handle)).map_err(|error| eyre!(error))?;
+    smol::block_on(host.reserve_in(session.id, &handle, session.space().unwrap_or(GENERAL)))
+        .map_err(|error| eyre!(error))?;
     session.meta.peer_controls.get_or_insert_default().handle = Some(handle);
     if setup::session_history_head(session).is_none() {
         session.set_title_if_auto(name.to_owned());
@@ -1131,7 +1132,8 @@ fn join_launch_groups(host: &PeerHost, session: &mut AppSession, groups: &[Strin
     if groups.is_empty() {
         return Ok(());
     }
-    smol::block_on(host.check_groups(groups)).map_err(|error| eyre!(error))?;
+    smol::block_on(host.check_groups_in(groups, session.space().unwrap_or(GENERAL)))
+        .map_err(|error| eyre!(error))?;
     let current = session
         .meta
         .peer_controls

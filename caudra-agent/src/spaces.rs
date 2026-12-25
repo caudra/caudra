@@ -20,6 +20,7 @@ use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 
 use crate::code::gateway::{GUARD_NAME_SEPARATOR, member_call};
+use crate::code::hosted::hosted_module;
 use crate::code::names::APPS_MODULE;
 use crate::code::{MODULE_DOCS, pstack};
 use crate::projects::{self, ProjectsError};
@@ -192,10 +193,22 @@ pub fn tool_names() -> impl Iterator<Item = String> {
     own.chain(calls)
 }
 
-/// The tools `limits` name that do not come with Caudra, most likely misspelled.
-/// It is no error, because a plugin may add one. The tools of MCP servers and
-/// apps are not judged.
-pub fn unknown_tools(limits: &Limits) -> BTreeSet<&str> {
+/// What to tell the user about each tool that `limits` name in vain. It is no
+/// error, because a plugin may add one. The tools of MCP servers and apps are
+/// not judged.
+pub fn tool_warnings(limits: &Limits) -> Vec<String> {
+    let warning = |tool| match hosted_module(tool) {
+        Some(module) => {
+            format!("naming the tool {tool:?} does nothing; name the module {module:?} instead")
+        }
+        None => format!(
+            "Caudra has no tool named {tool:?}; naming it does nothing unless a plugin adds it"
+        ),
+    };
+    unknown_tools(limits).into_iter().map(warning).collect()
+}
+
+fn unknown_tools(limits: &Limits) -> BTreeSet<&str> {
     let named = limits.tools.iter().flat_map(ItemSet::items);
     let unmatched = named.map(String::as_str).filter(|name| !names_a_tool(name));
     let blocked = limits.blocked.iter().map(|call| call.tool.as_str());
@@ -253,6 +266,10 @@ pub(crate) mod tests {
     const PROJECT: &str = "api";
     const NEW_FOLDER: &str = "website";
     const MODEL: &str = "test/model";
+    const NO_BASH: &str =
+        "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it";
+    const NO_SEND_MESSAGE: &str =
+        "naming the tool \"send_message\" does nothing; name the module \"messaging\" instead";
 
     pub(crate) struct Fixture {
         _directory: TempDir,
@@ -455,13 +472,11 @@ pub(crate) mod tests {
 
     #[test_case(json!({"tools": {"only": ["shell", "file_*", "computer", "history:search", "code"]}}), &[]; "tools_modules_calls_and_patterns")]
     #[test_case(json!({"tools": {"except": ["mcp:github", "apps:builds"]}}), &[]; "what_only_this_machine_has")]
-    #[test_case(json!({"tools": {"except": ["shell", "bash"]}}), &["bash"]; "a_wrong_name")]
-    #[test_case(json!({"tools": {"except": ["send_message"]}}), &["send_message"]; "the_tool_behind_a_module")]
-    #[test_case(json!({"blocked": [{"tool": "bash", "scope": "git push *"}, {"tool": "github.*", "scope": "*"}, {"tool": "send_message", "scope": "*"}]}), &["bash"]; "a_blocked_call_of_no_tool")]
-    fn limits_that_name_no_tool_are_found(limits: Value, unknown: &[&str]) {
-        let limits: Limits = from_value(limits).unwrap();
-        let found: Vec<&str> = unknown_tools(&limits).into_iter().collect();
-        assert_eq!(found, unknown);
+    #[test_case(json!({"tools": {"except": ["shell", "bash"]}}), &[NO_BASH]; "a_wrong_name")]
+    #[test_case(json!({"tools": {"except": ["send_message"]}}), &[NO_SEND_MESSAGE]; "the_tool_behind_a_module")]
+    #[test_case(json!({"blocked": [{"tool": "bash", "scope": "git push *"}, {"tool": "github.*", "scope": "*"}, {"tool": "send_message", "scope": "*"}]}), &[NO_BASH]; "a_blocked_call_of_no_tool")]
+    fn limits_that_name_a_tool_in_vain_are_told(limits: Value, warnings: &[&str]) {
+        assert_eq!(tool_warnings(&from_value(limits).unwrap()), warnings);
     }
 
     #[test]

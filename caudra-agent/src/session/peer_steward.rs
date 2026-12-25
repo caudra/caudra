@@ -14,6 +14,7 @@ use arc_swap::ArcSwap;
 use caudra_config::MessagingConfig;
 #[cfg(all(test, unix))]
 use caudra_config::PermissionsConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::StoredPeerControls;
 use event_listener::{Event, EventListener};
@@ -281,12 +282,15 @@ impl PeerRegistrar {
                 permissions.decision_context(json!({MAIL_SURFACE_KEY: MAIL_SURFACE})),
             ))
         });
-        let registered = self.host.register_screened(
+        let registered = self.host.register_in(
             descriptor,
             &self.messaging,
             controls,
             self.agent.as_ref(),
-            screener,
+            Some(screener),
+            self.permissions
+                .space()
+                .unwrap_or_else(SpaceContext::detached),
         );
         let peer = registered
             .inspect_err(|error| {

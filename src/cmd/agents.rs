@@ -11,10 +11,12 @@ use caudra_serve::agents::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, WakeLimits};
+use caudra_storage::spaces::limits::Limits;
 use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
+use super::limits;
 use super::message::{SEPARATOR, local_time};
 use crate::cli::{AgentAction, AgentDefinitionArgs, AgentTarget, CeilingArg, Cli, InboundArg};
 
@@ -67,9 +69,10 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
             json,
         } => {
             let request = CreateAgent {
+                space: None,
                 alias,
                 node,
-                definition: new_definition(cwd, definition, !disabled),
+                definition: new_definition(cwd, definition, !disabled)?,
             };
             (create_agent(state, &request)?, json)
         }
@@ -80,13 +83,14 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
             definition,
             default_model,
             default_profile,
+            no_limits,
             enable,
             disable,
         } => {
             let current = show_agent(state, &target.agent)?
                 .revision
                 .ok_or_else(|| eyre!(NO_DEFINITION))?;
-            let mut changed = edited(current.definition, definition);
+            let mut changed = edited(current.definition, definition)?;
             if let Some(cwd) = cwd {
                 changed.cwd = cwd;
             }
@@ -95,6 +99,9 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
             }
             if default_profile {
                 changed.profile = None;
+            }
+            if no_limits {
+                changed.limits = Limits::default();
             }
             if enable || disable {
                 changed.enabled = enable;
@@ -131,7 +138,11 @@ fn lifecycle(
 
 /// A build-mode definition working in `cwd`, with what `args` sets and the
 /// defaults for the rest.
-fn new_definition(cwd: String, args: AgentDefinitionArgs, enabled: bool) -> AgentDefinition {
+fn new_definition(
+    cwd: String,
+    args: AgentDefinitionArgs,
+    enabled: bool,
+) -> Result<AgentDefinition> {
     let defaults = AgentDefinition {
         cwd,
         model: None,
@@ -145,13 +156,15 @@ fn new_definition(cwd: String, args: AgentDefinitionArgs, enabled: bool) -> Agen
             per_hour: DEFAULT_PER_HOUR,
         },
         budget: None,
+        limits: Limits::default(),
         subscriptions: Default::default(),
     };
     edited(defaults, args)
 }
 
-fn edited(definition: AgentDefinition, args: AgentDefinitionArgs) -> AgentDefinition {
-    AgentDefinition {
+fn edited(definition: AgentDefinition, args: AgentDefinitionArgs) -> Result<AgentDefinition> {
+    let limits = args.limits.as_deref().map(limits::read).transpose()?;
+    Ok(AgentDefinition {
         model: args.model.or(definition.model),
         profile: args.profile.or(definition.profile),
         inbound_policy: args.inbound.map_or(definition.inbound_policy, name),
@@ -162,8 +175,9 @@ fn edited(definition: AgentDefinition, args: AgentDefinitionArgs) -> AgentDefini
                 .unwrap_or(definition.wake.max_concurrent),
             per_hour: args.per_hour.unwrap_or(definition.wake.per_hour),
         },
+        limits: limits.unwrap_or(definition.limits),
         ..definition
-    }
+    })
 }
 
 /// The name the hub stores for `value`, as clap spells it.
@@ -206,6 +220,13 @@ fn render(view: &AgentView) -> String {
         }
         parts.push(format!("{INBOUND_LABEL} {}", definition.inbound_policy));
         parts.push(format!("{CEILING_LABEL} {}", definition.permission_ceiling));
+        parts.extend(
+            definition
+                .limits
+                .parts()
+                .into_iter()
+                .map(|(part, value)| format!("{part} {value}")),
+        );
         if !definition.enabled {
             parts.push(DISABLED.to_owned());
         }
@@ -222,7 +243,10 @@ fn render(view: &AgentView) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use clap::Parser;
+    use tempfile::tempdir;
     use test_case::test_case;
 
     use super::{BUILD_MODE, DEFAULT_PER_HOUR, edited, name, new_definition};
@@ -230,6 +254,8 @@ mod tests {
 
     const CWD: &str = "/work/agent";
     const MODEL: &str = "anthropic/claude-test";
+    const LIMITS: &str = "effort = \"high\"\n";
+    const EFFORT: &str = "high";
 
     fn parsed(args: &[&str]) -> Option<AgentAction> {
         match Cli::try_parse_from(args).ok()?.command? {
@@ -241,6 +267,7 @@ mod tests {
     #[test_case(&["caudra", "agents", "edit", "deployer", "--model", MODEL], true; "model")]
     #[test_case(&["caudra", "agents", "edit", "@deployer", "--disable"], true; "disable")]
     #[test_case(&["caudra", "agents", "edit", "deployer", "--default-model"], true; "default_model")]
+    #[test_case(&["caudra", "agents", "edit", "deployer", "--no-limits"], true; "no_limits")]
     #[test_case(&["caudra", "agents", "edit", "deployer"], false; "no_change")]
     #[test_case(&["caudra", "agents", "edit", "deployer", "--enable", "--disable"], false; "enable_and_disable")]
     #[test_case(&["caudra", "agents", "edit", "not a name", "--disable"], false; "invalid_agent")]
@@ -262,7 +289,7 @@ mod tests {
         ]) else {
             panic!("create did not parse");
         };
-        let created = new_definition(CWD.to_owned(), definition, true);
+        let created = new_definition(CWD.to_owned(), definition, true).unwrap();
         let Some(AgentAction::Edit { definition, .. }) = parsed(&[
             "caudra",
             "agents",
@@ -276,7 +303,7 @@ mod tests {
             panic!("edit did not parse");
         };
 
-        let changed = edited(created, definition);
+        let changed = edited(created, definition).unwrap();
 
         assert_eq!(
             (
@@ -296,5 +323,29 @@ mod tests {
                 DEFAULT_PER_HOUR,
             )
         );
+    }
+
+    #[test]
+    fn an_edit_takes_its_limits_from_a_file_and_keeps_them_without_one() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("limits.toml");
+        fs::write(&file, LIMITS).unwrap();
+        let edit = |flags: &[&str]| {
+            let command = ["caudra", "agents", "edit", "deployer"];
+            match parsed(&[&command, flags].concat()) {
+                Some(AgentAction::Edit { definition, .. }) => definition,
+                _ => panic!("edit did not parse"),
+            }
+        };
+        let limited = new_definition(
+            CWD.to_owned(),
+            edit(&["--limits", file.to_str().unwrap()]),
+            true,
+        )
+        .unwrap();
+
+        let kept = edited(limited, edit(&["--model", MODEL])).unwrap();
+
+        assert_eq!(kept.limits.effort.as_deref(), Some(EFFORT));
     }
 }

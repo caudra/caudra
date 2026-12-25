@@ -16,10 +16,12 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{AgentId, SessionId};
+use crate::id::{AgentId, SessionId, SpaceId};
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize, to_i64,
 };
+use crate::spaces::limits::{Limits, LimitsError};
+use crate::spaces::{self, GENERAL, ItemKind, SpaceError, Spaces, scoped, split_scoped};
 use crate::topics::{MAX_PATTERNS, parse_pattern};
 use crate::{StateDir, StorageError};
 
@@ -103,18 +105,20 @@ const AGENT_COLUMNS: &str =
 const ALIAS_COLUMNS: &str = "alias, generation, agent_id, requires_agent_id, bound_ms, retired_ms";
 const REVISION_COLUMNS: &str = "agent_id, revision, cwd, model, profile, mode, inbound_policy, \
      permission_ceiling, enabled, max_concurrent, wakes_per_hour, budget, created_ms, topics, groups, \
-     broadcasts";
+     broadcasts, limits";
 const AGENT_ID_FIELD: &str = "agent_id";
 const LIFECYCLE_FIELD: &str = "agents.lifecycle";
 const TIME_FIELD: &str = "agent time";
 const GENERATION_FIELD: &str = "agent generation";
 const WAKE_FIELD: &str = "agent_revisions wake limit";
 const BUDGET_FIELD: &str = "agent_revisions.budget";
+pub(crate) const AGENT_LIMITS_FIELD: &str = "agent_revisions.limits";
 const TOPICS_FIELD: &str = "agent_revisions.topics";
 const GROUPS_FIELD: &str = "agent_revisions.groups";
 const SESSION_FIELD: &str = "agent_conversations.session_id";
 const PERSISTENT_FIELD: &str = "persistent agent count";
 const EMPTY_ALIAS: &str = "alias is empty";
+const SCOPED_ALIAS: &str = "An alias cannot contain a slash.";
 const LONG_ALIAS: &str = "alias is too long";
 const RELATIVE_CWD: &str = "cwd must be an absolute path on the agent's node";
 const LONG_CWD: &str = "cwd is too long";
@@ -127,6 +131,8 @@ const TOO_MANY_TOPICS: &str = "an agent subscribes to at most 16 topic patterns"
 const INVALID_TOPIC_PATTERN: &str = "a subscribed topic pattern is invalid";
 const TOO_MANY_GROUPS: &str = "an agent joins at most 16 consumer groups";
 const INVALID_GROUP_NAME: &str = "a consumer group name is empty or too long";
+/// Such a budget would start over at every wake, so it would limit nothing.
+pub const LIMITS_WITH_BUDGET: &str = "limits of an agent cannot hold a budget. Set `budget.daily_usd` in its definition, or give its space a budget";
 
 // `paused` stops wakes while mail still queues. `retired` is terminal: the
 // agent never wakes or changes again and its alias is a tombstone.
@@ -141,7 +147,11 @@ text_enum! {
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error(transparent)]
+    Space(#[from] SpaceError),
+    #[error(transparent)]
     Session(#[from] SessionError),
+    #[error(transparent)]
+    Limits(#[from] LimitsError),
     #[error("agent {0} is not registered")]
     UnknownAgent(AgentId),
     #[error("agent {0} is already registered")]
@@ -263,6 +273,9 @@ pub struct AgentDefinition {
     pub wake: WakeLimits,
     /// `None` spends without a limit of its own.
     pub budget: Option<AgentBudget>,
+    /// What the agent may use of what its space allows.
+    #[serde(default, skip_serializing_if = "Limits::is_empty")]
+    pub limits: Limits,
     #[serde(flatten)]
     pub subscriptions: AgentSubscriptions,
 }
@@ -442,13 +455,37 @@ impl AgentRegistry {
         definition: &AgentDefinition,
         now_ms: u64,
     ) -> Result<Revision, AgentError> {
+        self.create_in(GENERAL, agent, alias, definition, now_ms)
+    }
+
+    pub fn spaces(&self) -> Spaces<'_> {
+        self.database.spaces()
+    }
+
+    pub fn home(&self, id: &AgentId) -> Result<SpaceId, AgentError> {
+        Ok(spaces::home(
+            self.database.connection(),
+            ItemKind::Agent,
+            &id.to_string(),
+        )?)
+    }
+
+    pub fn create_in(
+        &mut self,
+        space: SpaceId,
+        agent: &NewAgent,
+        alias: Option<&str>,
+        definition: &AgentDefinition,
+        now_ms: u64,
+    ) -> Result<Revision, AgentError> {
         validate(definition)?;
         let transaction = self.immediate()?;
         register_on(&transaction, agent)?;
         if let Some(alias) = alias {
-            bind_on(&transaction, alias, &agent.id, now_ms)?;
+            validate_alias(alias)?;
+            bind_on(&transaction, &scoped(space, alias), &agent.id, now_ms)?;
         }
-        let revision = promote_on(&transaction, &agent.id, definition, now_ms)?;
+        let revision = promote_on(&transaction, &agent.id, space, definition, now_ms)?;
         transaction.commit()?;
         Ok(revision)
     }
@@ -463,7 +500,15 @@ impl AgentRegistry {
         validate(definition)?;
         let transaction = self.immediate()?;
         live_agent(&transaction, id)?;
-        let revision = promote_on(&transaction, id, definition, now_ms)?;
+        let alias: Option<String> = transaction
+            .query_row(
+                "SELECT alias FROM agent_aliases WHERE agent_id = ?1 AND retired_ms IS NULL",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let space = alias.as_deref().map_or(GENERAL, |key| split_scoped(key).0);
+        let revision = promote_on(&transaction, id, space, definition, now_ms)?;
         transaction.commit()?;
         Ok(revision)
     }
@@ -518,8 +563,10 @@ impl AgentRegistry {
         now_ms: u64,
     ) -> Result<AliasBinding, AgentError> {
         let transaction = self.immediate()?;
+        validate_alias(alias)?;
         live_agent(&transaction, agent)?;
-        let binding = bind_on(&transaction, alias, agent, now_ms)?;
+        let home = spaces::home(&transaction, ItemKind::Agent, &agent.to_string())?;
+        let binding = bind_on(&transaction, &scoped(home, alias), agent, now_ms)?;
         transaction.commit()?;
         Ok(binding)
     }
@@ -554,6 +601,10 @@ impl AgentRegistry {
         now_ms: u64,
     ) -> Result<AliasBinding, AgentError> {
         let transaction = self.immediate()?;
+        validate_alias(alias)?;
+        let home = spaces::home(&transaction, ItemKind::Agent, &new.to_string())?;
+        let alias = scoped(home, alias);
+        let alias = alias.as_str();
         let tombstone = match latest_binding(&transaction, alias)? {
             Some(binding) if binding.retired_ms.is_none() => {
                 return Err(AgentError::AliasLive(alias.to_owned()));
@@ -712,7 +763,7 @@ pub(crate) fn bind_on(
     agent: &AgentId,
     now_ms: u64,
 ) -> Result<AliasBinding, AgentError> {
-    validate_alias(alias)?;
+    validate_alias(split_scoped(alias).1)?;
     match latest_binding(connection, alias)? {
         Some(binding) if binding.retired_ms.is_none() => {
             return Err(AgentError::AliasTaken(alias.to_owned()));
@@ -762,6 +813,9 @@ pub(crate) fn agent_id(row: &Row<'_>, column: usize) -> Result<AgentId, SessionE
 }
 
 fn validate_alias(alias: &str) -> Result<(), AgentError> {
+    if alias.contains('/') {
+        return Err(AgentError::InvalidAlias(SCOPED_ALIAS));
+    }
     if alias.is_empty() {
         return Err(AgentError::InvalidAlias(EMPTY_ALIAS));
     }
@@ -822,6 +876,7 @@ fn live_agent(connection: &Connection, id: &AgentId) -> Result<Agent, AgentError
 fn promote_on(
     connection: &Connection,
     id: &AgentId,
+    space: SpaceId,
     definition: &AgentDefinition,
     now_ms: u64,
 ) -> Result<Revision, AgentError> {
@@ -842,6 +897,7 @@ fn promote_on(
         "UPDATE agents SET persistent = 1 WHERE agent_id = ?1",
         [id.to_string()],
     )?;
+    spaces::place(connection, ItemKind::Agent, &id.to_string(), space, "agent")?;
     insert_revision(connection, id, 1, definition, now_ms)
 }
 
@@ -860,10 +916,11 @@ fn insert_revision(
     definition: &AgentDefinition,
     now_ms: u64,
 ) -> Result<Revision, AgentError> {
+    let limits = (!definition.limits.is_empty()).then_some(&definition.limits);
     connection.execute(
         &format!(
             "INSERT INTO agent_revisions ({REVISION_COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         ),
         params![
             id.to_string(),
@@ -877,17 +934,12 @@ fn insert_revision(
             definition.enabled,
             definition.wake.max_concurrent.get(),
             definition.wake.per_hour.get(),
-            definition
-                .budget
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(StorageError::from)
-                .map_err(SessionError::from)?,
+            definition.budget.as_ref().map(json_text).transpose()?,
             to_i64(now_ms, TIME_FIELD)?,
             json_text(&definition.subscriptions.topics)?,
             json_text(&definition.subscriptions.groups)?,
             definition.subscriptions.broadcasts,
+            limits.map(json_text).transpose()?,
         ],
     )?;
     if let Some(dropped) = revision.checked_sub(MAX_REVISIONS) {
@@ -946,11 +998,15 @@ fn validate(definition: &AgentDefinition) -> Result<(), AgentError> {
     if let Some(budget) = &definition.budget {
         budget.validate()?;
     }
+    if definition.limits.budget.is_some() {
+        return Err(AgentError::InvalidDefinition(LIMITS_WITH_BUDGET));
+    }
+    definition.limits.validate()?;
     definition.subscriptions.validate()
 }
 
-fn json_text(values: &[String]) -> Result<String, AgentError> {
-    serde_json::to_string(values)
+fn json_text(value: &impl Serialize) -> Result<String, AgentError> {
+    serde_json::to_string(value)
         .map_err(|error| AgentError::Session(StorageError::from(error).into()))
 }
 
@@ -1016,6 +1072,11 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
         .get::<_, Option<String>>(11)?
         .map(|budget| deserialize_json(&budget, BUDGET_FIELD))
         .transpose()?;
+    let limits = row
+        .get::<_, Option<String>>(16)?
+        .map(|limits| deserialize_json(&limits, AGENT_LIMITS_FIELD))
+        .transpose()?
+        .unwrap_or_default();
     Ok(Revision {
         agent: agent_id(row, 0)?,
         revision: row.get(1)?,
@@ -1032,6 +1093,7 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
                 per_hour: wake(10)?,
             },
             budget,
+            limits,
             subscriptions: AgentSubscriptions {
                 topics: deserialize_json(&row.get::<_, String>(13)?, TOPICS_FIELD)?,
                 groups: deserialize_json(&row.get::<_, String>(14)?, GROUPS_FIELD)?,
@@ -1049,17 +1111,21 @@ mod tests {
     use std::thread;
 
     use rusqlite::params;
+    use serde_json::Value;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     use super::{
         AgentBudget, AgentDefinition, AgentError, AgentRegistry, AgentSubscriptions,
         DEFAULT_MAX_HOPS, EMPTY_FIELD, INVALID_GROUP_NAME, INVALID_HOPS, INVALID_TOPIC_PATTERN,
-        INVALID_USD, LONG_ALIAS, Lifecycle, MAX_ALIAS_BYTES, MAX_PERSISTENT_AGENTS, MAX_REVISIONS,
-        NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
+        INVALID_USD, LIMITS_WITH_BUDGET, LONG_ALIAS, Lifecycle, MAX_ALIAS_BYTES,
+        MAX_PERSISTENT_AGENTS, MAX_REVISIONS, NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
     };
     use crate::StateDir;
-    use crate::id::{AgentId, SessionId};
+    use crate::id::{AgentId, SessionId, SpaceId};
+    use crate::sessions::Session;
+    use crate::spaces::limits::{Budget, BudgetPeriod, Limits};
+    use crate::spaces::{self, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
 
     const ALIAS: &str = "ci-watcher";
     const OTHER_ALIAS: &str = "release-watcher";
@@ -1074,6 +1140,8 @@ mod tests {
     const NOW: u64 = 1_800_000_000_000;
     const BINDERS: usize = 4;
     const DAILY_USD: f64 = 5.0;
+    const EFFORT: &str = "high";
+    const OTHER_EFFORT: &str = "low";
     const TOPIC_PATTERN: &str = "ci.*";
     const INVALID_PATTERN: &str = "CI";
     const GROUP: &str = "reviewers";
@@ -1105,6 +1173,158 @@ mod tests {
         (temp, state, registry)
     }
 
+    fn private_space(registry: &AgentRegistry) -> SpaceId {
+        registry
+            .spaces()
+            .create(
+                NewSpace {
+                    name: ALIAS.into(),
+                    parent: GENERAL,
+                    limits: Default::default(),
+                    default_mode: None,
+                },
+                HUB,
+            )
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn move_preserves_pins_and_rolls_back_clashes() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let mut session = Session::<Value, Value, Value>::new("test/model", CWD);
+        session.set_space(Some(GENERAL));
+        registry.database.save(&session, None).unwrap();
+        let agent = new_agent();
+        registry
+            .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        let binding = registry
+            .bind_conversation(&agent.id, &session.id, None, NOW)
+            .unwrap();
+        let pin = new_agent();
+        registry.register(&pin).unwrap();
+        registry.bind_alias(OTHER_ALIAS, &pin.id, NOW).unwrap();
+        registry
+            .database
+            .connection()
+            .execute(
+                "UPDATE agents SET holder_session = ?2 WHERE agent_id = ?1",
+                params![pin.id.to_string(), session.id.to_string()],
+            )
+            .unwrap();
+        registry
+            .database
+            .spaces()
+            .move_sessions(&[session.id], space, HUB)
+            .unwrap();
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        assert_eq!(registry.conversation(&agent.id).unwrap(), Some(binding));
+        assert_eq!(
+            registry.alias_of(&pin.id).unwrap().unwrap().alias,
+            scoped(space, OTHER_ALIAS)
+        );
+        let other = new_agent();
+        registry
+            .create(&other, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        assert!(matches!(
+            registry
+                .database
+                .spaces()
+                .move_sessions(&[session.id], GENERAL, HUB),
+            Err(SpaceError::AliasConflict { .. })
+        ));
+        assert_eq!(
+            registry
+                .database
+                .spaces()
+                .session_space(session.id)
+                .unwrap(),
+            Some(space)
+        );
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        assert_eq!(
+            registry.alias_of(&agent.id).unwrap().unwrap().alias,
+            scoped(space, ALIAS)
+        );
+    }
+
+    #[test]
+    fn a_generated_alias_steps_aside_without_losing_its_pin() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let existing = NewAgent {
+            generated: true,
+            ..new_agent()
+        };
+        registry.register(&existing).unwrap();
+        let binding = registry.bind_alias(ALIAS, &existing.id, NOW).unwrap();
+        let incoming = new_agent();
+        registry
+            .create_in(private, &incoming, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry
+            .spaces()
+            .set_home(ItemKind::Agent, &incoming.id.to_string(), GENERAL, HUB)
+            .unwrap();
+        let moved = registry.alias_of(&existing.id).unwrap().unwrap();
+        assert_eq!(moved.alias, format!("{ALIAS}-2"));
+        assert_eq!(moved.generation, binding.generation);
+        assert_eq!(
+            registry.alias_of(&incoming.id).unwrap().unwrap().alias,
+            ALIAS
+        );
+    }
+
+    #[test]
+    fn agent_home_before_first_wake() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let agent = new_agent();
+        registry
+            .create_in(space, &agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        let tree = registry.database.spaces().tree().unwrap();
+        assert_eq!(
+            tree.access(GENERAL, ItemKind::Agent, &agent.id.to_string()),
+            None
+        );
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        assert!(registry.conversation(&agent.id).unwrap().is_none());
+        assert!(matches!(
+            registry.resolve(ALIAS, None).unwrap(),
+            Resolution::Unknown
+        ));
+        let key = scoped(space, ALIAS);
+        assert!(matches!(
+            registry.resolve(&key, None).unwrap(),
+            Resolution::Agent { .. }
+        ));
+        let other = new_agent();
+        assert!(
+            registry
+                .create(&other, Some(&key), &definition(), NOW)
+                .is_err()
+        );
+        registry
+            .create(&other, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry.retire_alias(&key, NOW).unwrap();
+        let new = new_agent();
+        registry
+            .create_in(space, &new, None, &definition(), NOW)
+            .unwrap();
+        registry
+            .reclaim_alias(ALIAS, &agent.id, &new.id, NOW)
+            .unwrap();
+        assert_eq!(
+            registry.resolve(&key, None).unwrap(),
+            Resolution::RequiresAgentId
+        );
+    }
+
     fn new_agent() -> NewAgent {
         NewAgent {
             id: AgentId::generate(),
@@ -1129,7 +1349,15 @@ mod tests {
                 per_hour: NonZeroU32::MIN,
             },
             budget: None,
+            limits: Default::default(),
             subscriptions: Default::default(),
+        }
+    }
+
+    fn limits(effort: &str) -> Limits {
+        Limits {
+            effort: Some(effort.into()),
+            ..Limits::default()
         }
     }
 
@@ -1155,6 +1383,7 @@ mod tests {
         let changed = AgentDefinition {
             model: Some(OTHER_MODEL.into()),
             budget: Some(budget(DAILY_USD)),
+            limits: limits(EFFORT),
             subscriptions: AgentSubscriptions {
                 topics: vec![TOPIC_PATTERN.into()],
                 groups: vec![GROUP.into()],
@@ -1184,6 +1413,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 1]
         );
+    }
+
+    #[test]
+    fn a_change_of_limits_reaches_every_agent() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        let held_to = |effort| AgentDefinition {
+            limits: limits(effort),
+            ..definition()
+        };
+        registry.update(&agent, 1, &held_to(EFFORT), NOW).unwrap();
+
+        let changed = spaces::rewrite_limits(registry.database.connection(), POLICY, |given| {
+            let held = given.effort.is_some();
+            if held {
+                *given = limits(OTHER_EFFORT);
+            }
+            held
+        })
+        .unwrap();
+
+        assert_eq!(changed, 1);
+        let current = registry.current(&agent).unwrap().unwrap();
+        assert_eq!(current.definition, held_to(OTHER_EFFORT));
     }
 
     #[test]
@@ -1425,6 +1678,7 @@ mod tests {
     #[test_case(|definition| definition.mode = String::new(), EMPTY_FIELD; "empty_mode")]
     #[test_case(|definition| definition.budget = Some(budget(-1.0)), INVALID_USD; "negative_budget")]
     #[test_case(|definition| definition.budget = Some(AgentBudget { max_hops: 0, ..budget(1.0) }), INVALID_HOPS; "zero_hops")]
+    #[test_case(|definition| definition.limits.budget = Some(Budget { usd: None, tokens: Some(1), per: BudgetPeriod::Day }), LIMITS_WITH_BUDGET; "a_budget_in_its_limits")]
     #[test_case(|definition| definition.subscriptions.topics = vec![INVALID_PATTERN.into()], INVALID_TOPIC_PATTERN; "invalid_topic")]
     #[test_case(|definition| definition.subscriptions.groups = vec![String::new()], INVALID_GROUP_NAME; "empty_group")]
     fn invalid_definitions_are_refused(change: fn(&mut AgentDefinition), reason: &str) {

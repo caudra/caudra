@@ -192,7 +192,7 @@ macro_rules! hooks_downgrade {
 #[cfg(test)]
 macro_rules! spaces_downgrade {
     () => {
-        "ALTER TABLE messages DROP COLUMN space_id; \
+        "ALTER TABLE agent_revisions DROP COLUMN limits; ALTER TABLE messages DROP COLUMN space_id; \
          DROP INDEX sessions_by_space; ALTER TABLE sessions DROP COLUMN space_id; \
          DROP TABLE session_uses; DROP TABLE space_spend; DROP TABLE space_revisions; \
          DROP TABLE space_items; DROP TABLE spaces;\n"

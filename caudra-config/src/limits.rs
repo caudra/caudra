@@ -114,8 +114,10 @@ pub enum LevelOwner {
         id: SpaceId,
         name: String,
     },
-    /// A subagent or agent definition that was given limits of its own.
+    /// A subagent that was given limits of its own.
     Task(String),
+    /// A persistent agent whose definition has limits.
+    Agent(String),
 }
 
 impl fmt::Display for LevelOwner {
@@ -126,6 +128,7 @@ impl fmt::Display for LevelOwner {
             }
             Self::Space { name, .. } => write!(formatter, "The space \"{name}\""),
             Self::Task(name) => write!(formatter, "The task \"{name}\""),
+            Self::Agent(name) => write!(formatter, "The agent \"{name}\""),
         }
     }
 }

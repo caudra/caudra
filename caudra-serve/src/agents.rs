@@ -12,13 +12,16 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use caudra_agent::peers::parse_handle;
 use caudra_agent::peers::setup::{HubReach, SetupFacts, SetupReport};
+use caudra_agent::spaces;
+use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{
     Agent, AgentDefinition, AgentError, AgentRegistry, AliasBinding, ConversationBinding,
     Lifecycle, NewAgent, Resolution, Revision,
 };
-use caudra_storage::id::{AgentId, Node, PeerName, canonical_id, canonical_slug};
+use caudra_storage::id::{AgentId, Node, PeerName, SpaceId, canonical_id, canonical_slug};
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredMode};
+use caudra_storage::spaces::{GENERAL, split_scoped};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -71,6 +74,8 @@ pub struct AgentView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAgent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
     /// None leaves the agent without an alias until it reclaims one.
     pub alias: Option<String>,
     /// The node the agent runs on; the hub's own when absent.
@@ -203,6 +208,20 @@ async fn create(
     if !pinnable {
         return Err(MailError::bad(UNKNOWN_NODE));
     }
+    let space = match request.space {
+        Some(space) => space,
+        None if node == hub => {
+            let state = mail.state.clone();
+            let cwd = definition.cwd.clone();
+            tokio::task::spawn_blocking(move || spaces::enter(&state, None, None, cwd.as_ref()))
+                .await
+                .map_err(MailError::internal)?
+                .map_err(|_| MailError::bad(INVALID_DEFINITION))?
+                .shown()
+                .space()
+        }
+        None => GENERAL,
+    };
     let agent = NewAgent {
         id: AgentId::generate(),
         node,
@@ -211,7 +230,13 @@ async fn create(
         created_ms: now_ms(),
     };
     let view = registry(&mail, move |registry| {
-        registry.create(&agent, alias.as_deref(), &definition, agent.created_ms)?;
+        registry.create_in(
+            space,
+            &agent,
+            alias.as_deref(),
+            &definition,
+            agent.created_ms,
+        )?;
         view(registry, &agent.id)
     })
     .await?;
@@ -338,20 +363,23 @@ fn view(registry: &AgentRegistry, id: &AgentId) -> Result<AgentView, AgentError>
         .filter(|agent| agent.persistent)
         .ok_or(AgentError::UnknownAgent(*id))?;
     Ok(AgentView {
-        alias: registry.alias_of(id)?,
+        alias: registry.alias_of(id)?.map(|mut binding| {
+            binding.alias = split_scoped(&binding.alias).1.to_owned();
+            binding
+        }),
         revision: registry.current(id)?,
         conversation: registry.conversation(id)?,
         agent,
     })
 }
 
-/// `definition` once its policy names parse as the agent's conversation
-/// reads them, in build mode. Storage bounds the rest.
+/// `definition` once its policy names and its limits parse as the agent's
+/// conversation reads them, in build mode. Storage bounds the rest.
 fn checked(definition: AgentDefinition) -> Result<AgentDefinition, MailError> {
     let mode = parsed::<StoredMode>(&definition.mode)?;
     parsed::<StoredInboundPolicy>(&definition.inbound_policy)?;
     parsed::<PermissionMode>(&definition.permission_ceiling)?;
-    if mode == StoredMode::Plan {
+    if mode == StoredMode::Plan || Level::check(&definition.limits).is_err() {
         return Err(MailError::bad(INVALID_DEFINITION));
     }
     Ok(definition)
@@ -364,11 +392,14 @@ fn parsed<T: DeserializeOwned>(name: &str) -> Result<T, MailError> {
 
 pub(crate) fn refusal(error: AgentError) -> MailError {
     let (status, reason) = match error {
+        AgentError::Space(_) => (StatusCode::BAD_REQUEST, INVALID_DEFINITION),
         AgentError::Session(error) => return MailError::internal(error),
         AgentError::UnknownAgent(_) => (StatusCode::NOT_FOUND, AGENT_NOT_FOUND),
         AgentError::UnknownAlias(_) => (StatusCode::NOT_FOUND, ALIAS_NOT_FOUND),
         AgentError::InvalidAlias(_) => (StatusCode::BAD_REQUEST, INVALID_ALIAS),
-        AgentError::InvalidDefinition(_) => (StatusCode::BAD_REQUEST, INVALID_DEFINITION),
+        AgentError::InvalidDefinition(_) | AgentError::Limits(_) => {
+            (StatusCode::BAD_REQUEST, INVALID_DEFINITION)
+        }
         AgentError::AgentExists(_) => (StatusCode::CONFLICT, AGENT_EXISTS),
         AgentError::AgentRetired(_) => (StatusCode::CONFLICT, AGENT_RETIRED),
         AgentError::NotPersistent(_) => (StatusCode::CONFLICT, NOT_PERSISTENT),
@@ -425,7 +456,7 @@ fn describe(reason: &str) -> String {
         ALIAS_NOT_FOUND => "No agent ever answered to that messaging name",
         INVALID_ALIAS => "That is not a messaging name",
         INVALID_DEFINITION => {
-            "The definition is invalid: the directory must be absolute, the mode build, and every field within its bounds"
+            "The definition is invalid: the directory must be absolute, the mode build, every field within its bounds, and the limits readable and without a budget"
         }
         UNKNOWN_NODE => "That node is neither the hub's own nor paired with it",
         AGENT_EXISTS => "An agent with that id exists already",

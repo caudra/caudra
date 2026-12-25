@@ -11,18 +11,21 @@ use std::fmt;
 use std::iter::successors;
 use std::str::FromStr;
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
+use crate::agents::AGENT_LIMITS_FIELD;
 use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{SessionId, SpaceId};
+use crate::id::{AgentId, MAX_PEER_NAME_BODY, SessionId, SpaceId};
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
+use crate::topics::parse_topic;
 use limits::{Limits, LimitsError, MICROS_PER_USD};
 
 /// The baseline above every space. No work happens in it, and nothing lives
@@ -31,6 +34,13 @@ pub const ALL_SPACES: SpaceId = SpaceId::from_bytes(1_u128.to_be_bytes());
 /// The space everything belongs to that no other space claims. Every machine
 /// has it under the same id.
 pub const GENERAL: SpaceId = SpaceId::from_bytes(2_u128.to_be_bytes());
+const TOPIC_TABLES: &[(&str, &str)] = &[
+    ("messages", "topic"),
+    ("cursors", "topic"),
+    ("message_topics", "name"),
+    ("mail_events", "topic"),
+];
+const GROUP_TABLES: &[(&str, &str)] = &[("work_groups", "name")];
 const ALL_SPACES_NAME: &str = "All spaces";
 const GENERAL_NAME: &str = "General";
 /// Between the names of a path such as `Caudra/Release`, so no name holds it.
@@ -45,7 +55,22 @@ pub const THIS_NODE: &str = "";
 pub const HUB_ACTOR: &str = "hub";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
-const TASK_LIMITS_FIELD: &str = "subagent_streams.task_spec.limits";
+/// Limits kept outside the tree: the field, how to read each with the two
+/// columns of its key, and how to write it back.
+const LIMITS_ELSEWHERE: [(&str, &str, &str); 2] = [
+    (
+        "subagent_streams.task_spec.limits",
+        "SELECT session_id, subagent_id, json_extract(task_spec, '$.limits')
+         FROM subagent_streams WHERE json_extract(task_spec, '$.limits') IS NOT NULL",
+        "UPDATE subagent_streams SET task_spec = json_set(task_spec, '$.limits', json(?3))
+         WHERE session_id = ?1 AND subagent_id = ?2",
+    ),
+    (
+        AGENT_LIMITS_FIELD,
+        "SELECT agent_id, revision, limits FROM agent_revisions WHERE limits IS NOT NULL",
+        "UPDATE agent_revisions SET limits = ?3 WHERE agent_id = ?1 AND revision = ?2",
+    ),
+];
 const MODE_FIELD: &str = "spaces.default_mode";
 const REVISION_FIELD: &str = "spaces.revision";
 const CREATED_FIELD: &str = "spaces.created_ms";
@@ -108,6 +133,7 @@ ALTER TABLE sessions ADD COLUMN space_id TEXT;
 UPDATE sessions SET space_id = 'spc_00000000000000000000000002';
 CREATE INDEX sessions_by_space ON sessions(space_id);
 ALTER TABLE messages ADD COLUMN space_id TEXT;
+ALTER TABLE agent_revisions ADD COLUMN limits TEXT CHECK(json_valid(limits));
 "#;
 
 macro_rules! space_columns {
@@ -160,6 +186,22 @@ pub enum SpaceError {
     Fixed(&'static str),
     #[error("a {0} stays in the space that named it")]
     Named(ItemKind),
+    #[error(
+        "Both {first} and {second} use @{alias}. Choose another name before moving them together."
+    )]
+    AliasConflict {
+        alias: String,
+        first: String,
+        second: String,
+    },
+    #[error("The destination already has a name {0:?}.")]
+    Taken(String),
+    #[error("Move this agent's project to move its conversation with it.")]
+    Bound,
+    #[error("There is no persistent agent with this ID.")]
+    NoAgent,
+    #[error("This topic name is invalid.")]
+    Topic,
     #[error("a space cannot be moved into itself")]
     Cycle,
     #[error("spaces nest at most {MAX_DEPTH} deep")]
@@ -549,6 +591,19 @@ impl SpaceTree {
         self.accesses(kind, item)?.get(&space).copied()
     }
 
+    /// The topic reached by a plain name. A share reserves the name in the receiving space.
+    pub fn topic(&self, space: SpaceId, name: &str) -> String {
+        self.items
+            .iter()
+            .find_map(|((kind, key), shares)| {
+                (*kind == ItemKind::Topic
+                    && shares.contains_key(&space)
+                    && split_scoped(key).1 == name)
+                    .then(|| key.clone())
+            })
+            .unwrap_or_else(|| scoped(space, name))
+    }
+
     fn accesses(&self, kind: ItemKind, item: &str) -> Option<&BTreeMap<SpaceId, Access>> {
         self.items.get(&(kind, item.to_owned()))
     }
@@ -783,15 +838,38 @@ impl Spaces<'_> {
                     })?;
                 }
             }
+            let aliases = connection
+                .prepare(
+                    "SELECT agent_id FROM agent_aliases WHERE retired_ms IS NULL AND alias GLOB ?1",
+                )?
+                .query_map([scoped(id, "*")], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for agent in aliases {
+                move_alias(connection, &agent, into)?;
+            }
+            for key in named_keys(connection, Some(ItemKind::Topic), TOPIC_TABLES, id)? {
+                move_named(
+                    connection,
+                    Some(ItemKind::Topic),
+                    TOPIC_TABLES,
+                    &key,
+                    into,
+                    actor,
+                )?;
+            }
+            for key in named_keys(connection, None, GROUP_TABLES, id)? {
+                move_named(connection, None, GROUP_TABLES, &key, into, actor)?;
+            }
             let named = tree
                 .items
                 .keys()
-                .filter(|(kind, item)| kind.is_named_per_space() && tree.home(*kind, item) == id);
+                .filter(|(kind, item)| *kind == ItemKind::Secret && tree.home(*kind, item) == id);
             for (kind, item) in named {
                 forget(connection, *kind, item, actor)?;
             }
             let ids = params![id.to_string(), into.to_string()];
             connection.execute("UPDATE sessions SET space_id = ?2 WHERE space_id = ?1", ids)?;
+            connection.execute("UPDATE messages SET space_id = ?2 WHERE space_id = ?1", ids)?;
             connection.execute(
                 "INSERT INTO space_spend (space, node, day, micros, tokens)
                  SELECT ?2, node, day, micros, tokens FROM space_spend WHERE space = ?1
@@ -818,6 +896,49 @@ impl Spaces<'_> {
         })
     }
 
+    pub fn move_agent(&self, id: AgentId, into: SpaceId, actor: &str) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let agent = id.to_string();
+            let mut active = connection.prepare_cached(
+                "SELECT 1 FROM agents WHERE agent_id = ?1 AND persistent AND lifecycle != 'retired'",
+            )?;
+            if !active.exists([&agent])? {
+                return Err(SpaceError::NoAgent);
+            }
+            if home(connection, ItemKind::Agent, &agent)? == into {
+                return Ok(());
+            }
+            let mut bound = connection.prepare_cached("SELECT 1 FROM agent_conversations WHERE agent_id = ?1")?;
+            if bound.exists([&agent])? {
+                return Err(SpaceError::Bound);
+            }
+            move_alias(connection, &agent, into)?;
+            place(connection, ItemKind::Agent, &agent, into, actor)
+        })
+    }
+
+    pub fn move_named(
+        &self,
+        kind: ItemKind,
+        key: &str,
+        into: SpaceId,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            check_holder(connection, into)?;
+            check_holder(connection, split_scoped(key).0)?;
+            let tables = match kind {
+                ItemKind::Topic => {
+                    parse_topic(split_scoped(key).1).map_err(|_| SpaceError::Topic)?;
+                    TOPIC_TABLES
+                }
+                ItemKind::Secret => &[],
+                _ => return Err(SpaceError::Named(kind)),
+            };
+            move_named(connection, Some(kind), tables, key, into, actor)
+        })
+    }
+
     /// Moves `item` to `space`. Whom it is shared with stays.
     pub fn set_home(
         &self,
@@ -826,6 +947,9 @@ impl Spaces<'_> {
         space: SpaceId,
         actor: &str,
     ) -> Result<(), SpaceError> {
+        if kind == ItemKind::Agent {
+            return self.move_agent(item.parse().map_err(|_| SpaceError::NoAgent)?, space, actor);
+        }
         self.write(|connection| {
             self.check_edit(Some(kind))?;
             place(connection, kind, item, space, actor)
@@ -845,7 +969,19 @@ impl Spaces<'_> {
         self.write(|connection| {
             self.check_edit(Some(kind))?;
             check_holder(connection, space)?;
-            if tree(connection)?.home(kind, item) == space {
+            let current = tree(connection)?;
+            if kind == ItemKind::Topic && access.is_some() {
+                let (from, name) = split_scoped(item);
+                check_holder(connection, from)?;
+                parse_topic(name).map_err(|_| SpaceError::Topic)?;
+                if current.topic(from, name) != item {
+                    return Err(SpaceError::Taken(name.into()));
+                }
+                if from != space {
+                    check_name(connection, Some(kind), TOPIC_TABLES, item, space)?;
+                }
+            }
+            if current.home(kind, item) == space {
                 return Ok(());
             }
             change_item(connection, kind, item, space, actor, |rows| {
@@ -868,6 +1004,23 @@ impl Spaces<'_> {
         Ok(session_space(self.connection, session)?)
     }
 
+    /// Only a session the hub does not store may supply its own space.
+    pub fn reported(
+        &self,
+        session: SessionId,
+        reported: SpaceId,
+    ) -> Result<Option<SpaceId>, SpaceError> {
+        let stored: Option<Option<String>> = self
+            .connection
+            .prepare_cached("SELECT space_id FROM sessions WHERE id = ?1")?
+            .query_row([session.as_bytes().as_slice()], |row| row.get(0))
+            .optional()?;
+        match stored {
+            Some(known) => Ok(known.map(|text| parse_space(&text)).transpose()?),
+            None => Ok(Some(reported)),
+        }
+    }
+
     /// Moves saved sessions to `space` and returns how many were elsewhere.
     pub fn move_sessions(
         &self,
@@ -877,12 +1030,26 @@ impl Spaces<'_> {
     ) -> Result<usize, SpaceError> {
         self.write(|connection| {
             check_holder(connection, space)?;
-            let mut place = connection.prepare_cached(
+            let mut assign = connection.prepare_cached(
                 "UPDATE sessions SET space_id = ?2 WHERE id = ?1 AND space_id IS NOT ?2",
+            )?;
+            let mut holders = connection.prepare_cached(
+                "SELECT agent_id, persistent FROM agents WHERE holder_session = ?1 OR agent_id IN
+                 (SELECT agent_id FROM agent_conversations WHERE session_id = ?1)",
             )?;
             let mut moved = Vec::new();
             for session in sessions {
-                if place.execute(params![session.as_bytes().as_slice(), space.to_string()])? > 0 {
+                if assign.execute(params![session.as_bytes().as_slice(), space.to_string()])? > 0 {
+                    let agents = holders.query_map([session.to_string()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                    })?;
+                    for agent in agents {
+                        let (agent, persistent) = agent?;
+                        move_alias(connection, &agent, space)?;
+                        if persistent {
+                            place(connection, ItemKind::Agent, &agent, space, actor)?;
+                        }
+                    }
                     moved.push(*session);
                 }
             }
@@ -1182,6 +1349,137 @@ impl Spaces<'_> {
     }
 }
 
+fn move_alias(connection: &Connection, agent: &str, into: SpaceId) -> Result<(), SpaceError> {
+    let binding = connection.query_row(
+        "SELECT alias, generated AND NOT persistent FROM agent_aliases JOIN agents USING(agent_id)
+         WHERE agent_id = ?1 AND retired_ms IS NULL",
+        [agent], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+    ).optional()?;
+    let Some((key, generated)) = binding else {
+        return Ok(());
+    };
+    let (from, alias) = split_scoped(&key);
+    if from == into {
+        return Ok(());
+    }
+    let target = scoped(into, alias);
+    let existing = connection.query_row(
+        "SELECT agent_id, generated AND NOT persistent AND retired_ms IS NULL
+         FROM agent_aliases JOIN agents USING(agent_id) WHERE alias = ?1 ORDER BY generation DESC LIMIT 1",
+        [&target], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+    ).optional()?;
+    let mut rename = connection.prepare_cached(
+        "UPDATE agent_aliases SET alias = ?2 WHERE agent_id = ?1 AND retired_ms IS NULL",
+    )?;
+    if let Some((other, can_move)) = existing {
+        if !generated && !can_move {
+            return Err(SpaceError::AliasConflict {
+                alias: alias.into(),
+                first: agent.into(),
+                second: other,
+            });
+        }
+        let mut taken =
+            connection.prepare_cached("SELECT 1 FROM agent_aliases WHERE alias = ?1")?;
+        for number in 2u64.. {
+            let suffix = format!("-{number}");
+            let end = alias.floor_char_boundary(MAX_PEER_NAME_BODY - suffix.len());
+            let candidate = scoped(
+                into,
+                &format!("{}{suffix}", alias[..end].trim_end_matches('-')),
+            );
+            if !taken.exists([&candidate])? {
+                rename.execute(params![if generated { agent } else { &other }, candidate])?;
+                break;
+            }
+        }
+        if generated {
+            return Ok(());
+        }
+    }
+    rename.execute(params![agent, target])?;
+    Ok(())
+}
+
+fn named_keys(
+    connection: &Connection,
+    kind: Option<ItemKind>,
+    tables: &[(&str, &str)],
+    from: SpaceId,
+) -> Result<BTreeSet<String>, SpaceError> {
+    let mut keys = BTreeSet::new();
+    for (table, field) in tables {
+        let sql = format!("SELECT DISTINCT {field} FROM {table} WHERE {field} GLOB ?1");
+        let mut statement = connection.prepare(&sql)?;
+        for key in statement.query_map([scoped(from, "*")], |row| row.get::<_, String>(0))? {
+            keys.insert(key?);
+        }
+    }
+    if let Some(kind) = kind {
+        keys.extend(
+            tree(connection)?
+                .items
+                .into_keys()
+                .filter_map(|(k, key)| (k == kind && split_scoped(&key).0 == from).then_some(key)),
+        );
+    }
+    Ok(keys)
+}
+
+fn check_name(
+    connection: &Connection,
+    kind: Option<ItemKind>,
+    tables: &[(&str, &str)],
+    key: &str,
+    into: SpaceId,
+) -> Result<(), SpaceError> {
+    let name = split_scoped(key).1;
+    let target = scoped(into, name);
+    if let Some(kind) = kind {
+        let tree = tree(connection)?;
+        if tree.accesses(kind, &target).is_some()
+            || (kind == ItemKind::Topic
+                && ![key, &target].contains(&tree.topic(into, name).as_str()))
+        {
+            return Err(SpaceError::Taken(name.into()));
+        }
+    }
+    for (table, field) in tables {
+        let sql = format!("SELECT 1 FROM {table} WHERE {field} = ?1");
+        if connection.prepare_cached(&sql)?.exists([&target])? {
+            return Err(SpaceError::Taken(name.into()));
+        }
+    }
+    Ok(())
+}
+
+fn move_named(
+    connection: &Connection,
+    kind: Option<ItemKind>,
+    tables: &[(&str, &str)],
+    key: &str,
+    into: SpaceId,
+    actor: &str,
+) -> Result<(), SpaceError> {
+    let (from, name) = split_scoped(key);
+    if from == into {
+        return Ok(());
+    }
+    check_name(connection, kind, tables, key, into)?;
+    let target = scoped(into, name);
+    for (table, field) in tables {
+        let sql = format!("UPDATE {table} SET {field} = ?2 WHERE {field} = ?1");
+        connection.execute(&sql, params![key, target])?;
+    }
+    if let Some(kind) = kind {
+        change_item(connection, kind, key, from, actor, |rows| {
+            rows.remove(&into);
+        })?;
+        rename(connection, kind, key, &target, actor)?;
+    }
+    Ok(())
+}
+
 fn revision(connection: &Connection) -> Result<u64, SessionError> {
     let revision = connection
         .prepare_cached("SELECT coalesce(max(revision), 0) FROM space_revisions")?
@@ -1189,7 +1487,7 @@ fn revision(connection: &Connection) -> Result<u64, SessionError> {
     from_i64(revision, REVISION_FIELD)
 }
 
-fn tree(connection: &Connection) -> Result<SpaceTree, SessionError> {
+pub(crate) fn tree(connection: &Connection) -> Result<SpaceTree, SessionError> {
     let mut spaces = Vec::new();
     let mut statement = connection.prepare_cached(SELECT_SPACES)?;
     let mut rows = statement.query([])?;
@@ -1256,9 +1554,9 @@ fn record(
     Ok(())
 }
 
-/// Applies `change` to the limits of every space and of every subagent, and
-/// returns how many of them it changed. The spaces of a hub keep theirs, which
-/// come with the names the hub uses.
+/// Applies `change` to the limits of every space, subagent and persistent
+/// agent, and returns how many of them it changed. The spaces of a hub keep
+/// theirs, which come with the names the hub uses.
 pub(crate) fn rewrite_limits(
     connection: &Connection,
     actor: &str,
@@ -1276,23 +1574,19 @@ pub(crate) fn rewrite_limits(
             changed += 1;
         }
     }
-    let tasks: Vec<(Vec<u8>, String, String)> = connection
-        .prepare(
-            "SELECT session_id, subagent_id, json_extract(task_spec, '$.limits')
-             FROM subagent_streams WHERE json_extract(task_spec, '$.limits') IS NOT NULL",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut update = connection.prepare(
-        "UPDATE subagent_streams SET task_spec = json_set(task_spec, '$.limits', json(?3))
-         WHERE session_id = ?1 AND subagent_id = ?2",
-    )?;
-    for (session, subagent, limits) in tasks {
-        let mut limits =
-            serde_json::from_str(&limits).map_err(|error| corrupt(TASK_LIMITS_FIELD, error))?;
-        if change(&mut limits) {
-            update.execute(params![session, subagent, encode(&limits)?])?;
-            changed += 1;
+    for (field, select, update) in LIMITS_ELSEWHERE {
+        let held: Vec<(Value, Value, String)> = connection
+            .prepare(select)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut update = connection.prepare(update)?;
+        for (owner, part, limits) in held {
+            let mut limits =
+                serde_json::from_str(&limits).map_err(|error| corrupt(field, error))?;
+            if change(&mut limits) {
+                update.execute(params![owner, part, encode(&limits)?])?;
+                changed += 1;
+            }
         }
     }
     Ok(changed)
@@ -2118,6 +2412,64 @@ mod tests {
                 micros: 10,
                 tokens: 14
             }
+        );
+    }
+
+    #[test]
+    fn delete_rekeys_topic_state() {
+        let (_directory, database) = database();
+        let owner = space(&database, "Owner", ALL_SPACES);
+        let reader = space(&database, "Reader", ALL_SPACES);
+        let topics = database.spaces();
+        let old = scoped(owner, NAME);
+        topics
+            .share(ItemKind::Topic, &old, reader, Some(Access::Read), ACTOR)
+            .unwrap();
+        assert!(matches!(
+            topics.share(ItemKind::Topic, NAME, reader, Some(Access::Use), ACTOR),
+            Err(SpaceError::Taken(_))
+        ));
+        let db = database.connection();
+        db.execute("INSERT INTO cursors VALUES ('session', ?1, 23)", [&old])
+            .unwrap();
+        db.execute(
+            "INSERT INTO message_topics VALUES (?1, '', 0, 1, 1, 1)",
+            [&old],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO mail_events(kind,topic,body,created_ms) VALUES ('topic', ?1, '{}', 0)",
+            [&old],
+        )
+        .unwrap();
+        db.execute("INSERT INTO messages(sender_route,message_id,kind,topic,sender_session,sender_name,sender_mode,sender_permission,external,text,created_ms,space_id) VALUES ('a','m','topic',?1,'s','n','build','ask',0,'hello',0,NULL), ('a','b','broadcast',NULL,'s','n','build','ask',0,'hello',0,?2)", params![old, owner.to_string()]).unwrap();
+        db.execute("INSERT INTO work_groups(name, patterns, concurrency,max_attempts,max_backlog,paused,created_ms,updated_ms) VALUES (?1,'[]',1,1,1,0,0,0)", [&old]).unwrap();
+        db.execute("INSERT INTO cursors VALUES ('session', ?1, 24)", [NAME])
+            .unwrap();
+        assert!(matches!(
+            topics.delete(owner, GENERAL, ACTOR),
+            Err(SpaceError::Taken(_))
+        ));
+        db.execute("DELETE FROM cursors WHERE topic = ?1", [NAME])
+            .unwrap();
+        topics.delete(owner, GENERAL, ACTOR).unwrap();
+        for (table, field) in TOPIC_TABLES.iter().chain(GROUP_TABLES) {
+            assert!(
+                db.prepare(&format!("SELECT 1 FROM {table} WHERE {field} = ?1"))
+                    .unwrap()
+                    .exists([NAME])
+                    .unwrap()
+            );
+        }
+        assert!(
+            db.prepare("SELECT 1 FROM messages WHERE kind='broadcast' AND space_id=?1")
+                .unwrap()
+                .exists([GENERAL.to_string()])
+                .unwrap()
+        );
+        assert_eq!(
+            topics.tree().unwrap().access(reader, ItemKind::Topic, NAME),
+            Some(Access::Read)
         );
     }
 

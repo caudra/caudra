@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::num::NonZeroU32;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -16,7 +17,9 @@ use caudra_agent::code::pstack;
 use caudra_agent::memory::store::collection_dir;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
 use caudra_storage::StateDir;
+use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent, WakeLimits};
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope};
+use caudra_storage::id::AgentId;
 use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::secrets::save_remembered_secret;
@@ -34,6 +37,7 @@ const NEIGHBORS: [&str; 3] = [OUTER, INNER, SIBLING];
 const WORD: &str = "lighthouse";
 /// Only what the owner holds spells this, so whoever reads it has reached the owner.
 const MARKER: &str = "ZEBRA-7431";
+const RELEASES: &str = "releases";
 /// A saved secret of the owner's. The name of a variable takes no `-`.
 const SECRET: &str = "ZEBRA_7431";
 const SECRET_VALUE: &str = "kept-by-the-owner";
@@ -191,30 +195,41 @@ const REACHES: &[(Reach, &[&str])] = &[
         ],
     ),
     (
+        Covered("task_control::commission_tests::task_control_hides_foreign_commissions"),
+        &["task_control"],
+    ),
+    (
         Covered("code::apps::tests::published::hidden_and_missing_apps_answer_alike"),
         &["apps.bind", "apps.checkout", "apps.open", "apps.rollback"],
     ),
     (
-        Open("messaging"),
+        Covered("peers::hub::commission::tests::nonparty_commission_actions_are_unknown"),
         &[
-            "task_control",
             "messaging.accept_commission",
             "messaging.cancel_commission",
-            "messaging.commission",
             "messaging.commissions",
             "messaging.complete_commission",
-            "messaging.complete_work",
             "messaging.decline_commission",
             "messaging.fail_commission",
-            "messaging.fail_work",
             "messaging.guide_commission",
-            "messaging.publish",
-            "messaging.read",
             "messaging.report_commission",
-            "messaging.retry_work",
-            "messaging.send",
-            "messaging.sessions",
             "messaging.show_commission",
+        ],
+    ),
+    (
+        Covered("peers::hub::tests::shared_agent_reply_requires_live_share"),
+        &["messaging.send", "messaging.commission"],
+    ),
+    (
+        Covered("peers::hub::tests::thread_and_catchup_lose_access"),
+        &["messaging.publish"],
+    ),
+    (
+        Covered("peers::hub::tests::foreign_work_is_unknown"),
+        &[
+            "messaging.complete_work",
+            "messaging.fail_work",
+            "messaging.retry_work",
             "messaging.work",
         ],
     ),
@@ -308,6 +323,10 @@ type Probe = (&'static [&'static str], fn(&Planted) -> Value);
 
 /// The calls that show what a space holds, asked for what the owner planted.
 const SHOWING: &[Probe] = &[
+    (&["messaging.sessions", "messaging.read"], |_| json!([])),
+    (&["messaging.read"], |_| json!([{"topic": RELEASES}])),
+    (&["messaging.read"], |_| json!([{"topic": "**"}])),
+    (&["messaging.read"], |_| json!([{"broadcast": true}])),
     (&["history.read"], |planted| {
         json!([planted.reference.to_string()])
     }),
@@ -750,6 +769,62 @@ impl Hub {
         planted
     }
 
+    fn plant_mail(&self) {
+        let owner = self
+            .database()
+            .spaces()
+            .tree()
+            .unwrap()
+            .find(OWNER)
+            .unwrap();
+        let state = StateDir::from_path(self.home.state());
+        let agent = NewAgent {
+            id: AgentId::generate(),
+            node: OWNER.into(),
+            origin_hub: OWNER.into(),
+            generated: false,
+            created_ms: 0,
+        };
+        let definition = AgentDefinition {
+            cwd: self.folder(OWNER).join(MARKER).display().to_string(),
+            model: None,
+            profile: None,
+            mode: "build".into(),
+            inbound_policy: "ask".into(),
+            permission_ceiling: "default".into(),
+            enabled: true,
+            wake: WakeLimits {
+                max_concurrent: NonZeroU32::MIN,
+                per_hour: NonZeroU32::MIN,
+            },
+            budget: None,
+            limits: Default::default(),
+            subscriptions: Default::default(),
+        };
+        AgentRegistry::open(&state)
+            .unwrap()
+            .create_in(
+                owner,
+                &agent,
+                Some("peer_sleeper"),
+                &definition,
+                agent.created_ms,
+            )
+            .expect("a sleeping agent");
+        let (mut acp, session) = self.open(OWNER, MODEL);
+        let code = snippet(&[
+            ("messaging.publish", json!([MARKER, {"topic": RELEASES}])),
+            (
+                "messaging.publish",
+                json!([WORD, {"topic": MARKER.to_ascii_lowercase()}]),
+            ),
+            ("messaging.publish", json!([MARKER, {"broadcast": true}])),
+        ]);
+        self.model
+            .play([Step::call(CODE_TOOL_NAME, json!({CODE_FIELD: code}))]);
+        acp.prompt(&session, PROBE);
+    }
+
     /// Gives the owner [`COLLECTION`], and returns the folder of its notes.
     fn collection(&self) -> PathBuf {
         let state = StateDir::from_path(self.home.state());
@@ -831,6 +906,7 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
 fn what_a_space_holds_is_shown_to_no_other() {
     let hub = Hub::start();
     let planted = hub.plant();
+    hub.plant_mail();
     let mut wrong = Vec::new();
     let told = hub.probe(OWNER, MODEL, SHOWING, &planted);
     for (call, answer) in told.answers {

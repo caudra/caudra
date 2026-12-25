@@ -8,19 +8,23 @@ use std::sync::Arc;
 use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
-use caudra_storage::id::{AgentId, MailTokenId, PeerName, SessionId, canonical_slug};
+use caudra_storage::id::{AgentId, MailTokenId, PeerName, SessionId, SpaceId, canonical_slug};
 use caudra_storage::messages::{
     HistoryChannel, MessageLog, MessageLogError, MessageRecipient, WorkItem,
 };
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::{GENERAL, scoped, split_scoped};
 
 use super::super::history::{HistoryWriter, MessageHistory};
-use super::super::mail::{Answered, CommandAnswer, LogChannel, LogEntry, MailCommand, SenderNode};
+use super::super::mail::{
+    Answered, CommandAnswer, LogChannel, LogEntry, MailActor, MailCommand, SenderNode,
+};
 use super::super::script::{check_label, parse_label, script_session};
 use super::super::topics::pattern_matches;
 use super::super::{
-    Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route, Sender, WireMode,
-    check_text, handle_address, lock, message_name, parse_handle_address, token, wall_ms,
+    Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, RecipientReceipt, Route,
+    STATUS_REFUSED, Sender, UNKNOWN_HANDLE, WireMode, check_text, handle_address, lock,
+    message_name, parse_handle_address, token, wall_ms,
 };
 use super::ledger::{Destination, Publisher};
 use super::requests::{self, Admitted, KeyedRequest, Plan, Settled};
@@ -73,6 +77,7 @@ impl HubHistory {
 /// Who sent a message from outside every session, as the hub attests it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalSender {
+    pub viewer: Option<SpaceId>,
     /// The name it sends under, such as `caudra message --from`.
     pub label: String,
     /// The ingress token it posted with.
@@ -145,12 +150,40 @@ impl<S: MailStore> MailRouter<S> {
             None => handle_address(&handle),
         };
         check_text(text)?;
-        let delivery = external_delivery(sender, PeerAudience::Direct, text)?;
+        let mut delivery = external_delivery(sender, PeerAudience::Direct, text)?;
+        let refused = |reason: &str| {
+            if reason != UNKNOWN_HANDLE || matches!(bound, Bound::Live(_)) {
+                return Err(reason.to_owned());
+            }
+            Ok(Answered::fresh(PublishReceipt {
+                message_id: delivery.message_id.clone(),
+                audience: PeerAudience::Direct,
+                recipients: vec![RecipientReceipt {
+                    title: target.clone(),
+                    target: String::new(),
+                    handle: None,
+                    status: STATUS_REFUSED.into(),
+                    reason: Some(reason.into()),
+                }],
+                skipped: 0,
+                queued: Vec::new(),
+            }))
+        };
+        self.refresh_detached();
+        let alias_key = {
+            let mut state = lock(&self.0.state);
+            if let Err(reason) = state.authorize(&target, &delivery) {
+                return refused(reason);
+            }
+            state
+                .alias_for(sender.viewer, &handle, agent)
+                .map_err(str::to_owned)?
+        };
         let router = &self.0;
         let now = (router.options.clock)();
         let request = key
             .map(|key| {
-                let principal = sender.key_principal(&delivery.sender.name);
+                let principal = sender.key_principal(&sender.label);
                 KeyedRequest::new(principal, key, &target, &delivery)
             })
             .transpose()
@@ -166,7 +199,10 @@ impl<S: MailStore> MailRouter<S> {
                 .map_err(|error| format!("{NOT_RECORDED}: {error}"))?
                 .map_err(|refusal| refusal.reason().to_owned())?;
             if let Admitted::Earlier(earlier) = admitted {
-                let earlier = self.resend(request, *earlier).await;
+                let earlier = match self.resend(request, *earlier, sender.viewer).await {
+                    Ok(earlier) => earlier,
+                    Err(reason) => return refused(reason),
+                };
                 return Ok(Answered {
                     answer: untargeted(earlier.publish_receipt()),
                     replay: Some(earlier.sender_route()),
@@ -176,14 +212,15 @@ impl<S: MailStore> MailRouter<S> {
         self.refresh_detached();
         let (holder, frozen, node) = {
             let mut state = lock(&router.state);
-            let holder = state.alias_holder(&handle);
+            state.redact_sender(&mut delivery, split_scoped(&alias_key).0);
+            let holder = state.alias_holder(&alias_key);
             let node = match (bound, &holder) {
                 (Bound::Live(_) | Bound::Saved(_), Some(peer)) => {
-                    state.recipient_node(&peer.target)
+                    state.recipient_node(&peer.target, sender.viewer)
                 }
-                _ => state.recipient_node(&target),
+                _ => state.recipient_node(&target, sender.viewer),
             };
-            (holder, state.qualified(&target), node)
+            (holder, state.qualified(&target, sender.viewer), node)
         };
         let route = match (bound, &holder) {
             (Bound::Any, _) | (Bound::Saved(_), None) => target.clone(),
@@ -202,6 +239,9 @@ impl<S: MailStore> MailRouter<S> {
             Bound::Saved(session) => Some(session),
             Bound::Any | Bound::Live(_) => None,
         };
+        let local = sender
+            .viewer
+            .is_none_or(|space| space == split_scoped(&alias_key).0);
         let destination = Destination {
             target: target.clone(),
             session: holder.as_ref().map_or_else(
@@ -210,14 +250,18 @@ impl<S: MailStore> MailRouter<S> {
             ),
             title: holder
                 .as_ref()
-                .map_or_else(|| handle_address(&handle), |peer| peer.name.clone()),
-            handle: Some(handle.clone()),
+                .filter(|_| local)
+                .map_or_else(|| target.clone(), |peer| peer.name.clone()),
+            handle: local.then(|| handle.clone()),
             node: None,
         };
         let recipient = MessageRecipient {
             session: destination.session.clone(),
-            name: holder.as_ref().map(|peer| peer.name.clone()),
-            handle: Some(handle),
+            name: holder
+                .as_ref()
+                .filter(|_| local)
+                .map(|peer| peer.name.clone()),
+            handle: destination.handle.clone(),
         };
         let stamp = root(&delivery);
         let entry = delivery.history_entry(now);
@@ -344,7 +388,36 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     async fn run(&self, node: SenderNode, command: MailCommand) -> Result<CommandAnswer, String> {
+        self.refresh_detached();
+        let (viewer, command) = match command {
+            MailCommand::As { actor, request } => {
+                let viewer = match actor {
+                    MailActor::Owner => None,
+                    MailActor::Session { session, space } => Some(
+                        lock(&self.0.state)
+                            .space_of(session, space)
+                            .ok_or(SESSION_UNREACHABLE)?,
+                    ),
+                };
+                (viewer, *request)
+            }
+            command => (Some(GENERAL), command),
+        };
+        if viewer.is_some()
+            && !matches!(
+                command,
+                MailCommand::Send { .. }
+                    | MailCommand::SendToSession { .. }
+                    | MailCommand::Publish { .. }
+                    | MailCommand::Broadcast { .. }
+                    | MailCommand::Status
+            )
+            && lock(&self.0.state).tree()?.is_divided()
+        {
+            return Err("Run this command in your own terminal, outside a session.".into());
+        }
         let script = |label: String, quiet: bool| ExternalSender {
+            viewer,
             label,
             token: None,
             node: node.clone(),
@@ -354,6 +427,7 @@ impl<S: MailStore> MailRouter<S> {
         };
         let now = (self.0.options.clock)();
         Ok(match command {
+            MailCommand::As { .. } => return Err(SESSION_UNREACHABLE.into()),
             MailCommand::Send {
                 from,
                 to,
@@ -372,32 +446,18 @@ impl<S: MailStore> MailRouter<S> {
                 key,
                 quiet,
             } => {
-                let live = lock(&self.0.state).session_handle(session);
-                let sent = match (live, saved_name) {
-                    (Some(handle), _) => {
-                        let bound = session.to_string();
-                        self.admit_external(
-                            &script(from, quiet),
-                            &handle_address(&handle),
-                            Some(&bound),
-                            &text,
-                            key,
-                        )
-                        .await?
-                    }
-                    (None, Some(name)) => {
-                        self.admit_bound(
-                            &script(from, quiet),
-                            &name,
-                            Bound::Saved(session),
-                            &text,
-                            key,
-                        )
-                        .await?
-                    }
-                    (None, None) => return Err(SESSION_UNREACHABLE.into()),
+                let (target, live) =
+                    lock(&self.0.state).session_target(session, viewer, saved_name.as_deref())?;
+                let id = session.to_string();
+                let bound = if live {
+                    Bound::Live(&id)
+                } else {
+                    Bound::Saved(session)
                 };
-                receipt(sent)
+                receipt(
+                    self.admit_bound(&script(from, quiet), &target, bound, &text, key)
+                        .await?,
+                )
             }
             MailCommand::Publish {
                 from,
@@ -475,7 +535,7 @@ impl<S: MailStore> MailRouter<S> {
                 self.managed(move |log| log.cancel_work(&work, now)).await?
             }
             MailCommand::Status => CommandAnswer::Status {
-                status: Box::new(self.status(Some(&node.id))),
+                status: Box::new(self.status_in(Some(&node.id), viewer)),
             },
         })
     }
@@ -518,19 +578,46 @@ impl<S: MailStore> RouterState<S> {
             .get(&owner.endpoint)?
             .roster
             .iter()
-            .find(|peer| self.owns(owner.endpoint, peer))
-            .filter(|peer| peer.session_id == owner.session)
+            .find(|peer| {
+                peer.session_id == owner.session && peer.alias_key().as_deref() == Some(alias)
+            })
             .cloned()
     }
 
-    /// The name a live copy of `session` holds, if one holds a name.
-    fn session_handle(&self, session: SessionId) -> Option<String> {
-        self.owners
+    fn session_target(
+        &mut self,
+        session: SessionId,
+        viewer: Option<SpaceId>,
+        saved: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        let live = self
+            .owners
             .iter()
             .filter(|(_, owner)| owner.session == session)
             .map(|(alias, _)| alias)
             .find(|alias| self.alias_holder(alias).is_some())
-            .cloned()
+            .cloned();
+        let (space, name) = match &live {
+            Some(alias) => split_scoped(alias),
+            None => (
+                self.space_of(session, viewer.unwrap_or(GENERAL))
+                    .ok_or(SESSION_UNREACHABLE)?,
+                saved.ok_or(SESSION_UNREACHABLE)?,
+            ),
+        };
+        if viewer.is_some_and(|viewer| viewer != space) {
+            return Err(SESSION_UNREACHABLE.into());
+        }
+        let target = if viewer.is_none() && self.tree()?.is_divided() {
+            let pin = self
+                .store
+                .pin(&scoped(space, name))?
+                .ok_or(SESSION_UNREACHABLE)?;
+            Destination::durable_target(name, pin.agent)
+        } else {
+            handle_address(name)
+        };
+        Ok((target, live.is_some()))
     }
 }
 
@@ -550,7 +637,7 @@ fn read_log(
             log.directory()?
                 .into_iter()
                 .map(|summary| summary.topic)
-                .filter(|topic| pattern_matches(&pattern, topic))
+                .filter(|topic| pattern_matches(&pattern, split_scoped(topic).1))
                 .collect(),
         ),
         LogChannel::With { handle } => HistoryChannel::Named(canonical_slug::<PeerName>(
@@ -609,7 +696,10 @@ fn external_delivery(
         sender: Sender {
             route: Route {
                 host: token()?,
-                session: script_session(&label),
+                session: match sender.viewer {
+                    Some(space) if space != GENERAL => script_session(&format!("{space}/{label}")),
+                    _ => script_session(&label),
+                },
                 generation: token()?,
             },
             name: label,
@@ -621,6 +711,7 @@ fn external_delivery(
             hook: None,
             node: Some(sender.node.clone()),
             ingress_token: sender.token.map(|token| token.to_string()),
+            viewer: sender.viewer,
             external_hold: sender.hold,
         },
         text: text.to_owned(),
