@@ -9,7 +9,8 @@ use super::{
     PermissionResourceKind, PermissionResourceSelector, PermissionRisk, PermissionRuleRecord,
     PermissionSubject, PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE,
     SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect, StructuredPermissionRule, ToolGuard,
-    command_pattern, hex_encode, normalize_configured_selector, permission_rule_intersects_request,
+    command_pattern, filesystem_permission_resource, hex_encode, normalize_configured_selector,
+    permission_rule_intersects_request,
 };
 use crate::decisions::{DecisionContext, Decisions};
 use crate::hooks::authorization::{
@@ -1109,6 +1110,15 @@ impl HookRules for PermissionManager {
                 future::pending::<()>().await;
             }
         }))
+    }
+
+    fn check_repository(&self, repository: &Path) -> Result<(), PermissionPolicyError> {
+        self.check_walls(&[filesystem_permission_resource(
+            PermissionResourceKind::File,
+            repository,
+            PermissionResourceAccess::Read,
+            &self.project_cwd(),
+        )])
     }
 
     fn decisions(&self) -> Option<Decisions> {

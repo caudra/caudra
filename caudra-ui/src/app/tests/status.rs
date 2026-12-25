@@ -392,6 +392,8 @@ const SPACE: &str = "Release";
 
 const RENAMED_SPACE: &str = "Canary";
 
+const SPACE_READ_EARLY: &str = "the space is read once in an interval";
+
 fn change_space(spaces: &Spaces<'_>, space: SpaceId, change: fn(&mut Space)) {
     spaces.update(space, None, SPACE_ACTOR, change).unwrap();
 }
@@ -438,6 +440,10 @@ fn a_space_change_reaches_the_chip(change: fn(&Spaces<'_>, SessionId, SpaceId), 
 
     change(&database.spaces(), app.state.session.id, space);
 
+    // The change may have taken longer than the interval.
+    app.last_space_read = app.last_space_read.map(|_| Instant::now());
+    assert_eq!(app.poll_space(), Dirty::NO, "{SPACE_READ_EARLY}");
+    app.last_space_read = None;
     assert_eq!(app.poll_space(), Dirty::YES);
     assert_eq!(status_glyphs(&mut app, StatusBarHitTarget::Space), shown);
 }

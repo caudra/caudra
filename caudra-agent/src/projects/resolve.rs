@@ -8,21 +8,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_files::scm::fingerprint::{Fingerprint, fingerprint};
-use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, Matches, ProjectRecord,
-    ProjectRegistry,
+    ProjectRegistry, ProjectRegistryError,
 };
+use caudra_storage::projects::keeps_documents;
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{GENERAL, ItemKind};
+use caudra_storage::{StateDir, checkout};
 use tracing::{info, warn};
 
 use super::matching::{Verdict, decide as judge, evidence, roots_agree};
 use super::{
-    ADOPTED_REVISION, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS, TOUCH_AFTER_MS,
-    bound, marker, open, project_kind,
+    ADOPTED_REVISION, BoundFolders, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS,
+    TOUCH_AFTER_MS, bound, marker, open, project_kind,
 };
 
 pub(super) struct Resolver {
@@ -41,8 +43,6 @@ impl Resolver {
         }
     }
 
-    /// Runs `work` on the kept connection, or a new one while another call
-    /// holds it, without holding the lock, as `work` may fingerprint.
     /// Whether a sole match binds from now on, as `[projects] auto_bind` says.
     pub(super) fn set_auto_bind(&self, auto_bind: bool) {
         self.auto_bind.store(auto_bind, Ordering::Relaxed);
@@ -52,12 +52,21 @@ impl Resolver {
         &self,
         work: impl FnOnce(&ProjectRegistry<'_>) -> Result<T, ProjectsError>,
     ) -> Result<T, ProjectsError> {
+        self.with_database(|database| work(&database.project_registry()))
+    }
+
+    /// Runs `work` on the kept connection, or a new one while another call
+    /// holds it, without holding the lock, as `work` may fingerprint.
+    fn with_database<T>(
+        &self,
+        work: impl FnOnce(&SessionDatabase) -> Result<T, ProjectsError>,
+    ) -> Result<T, ProjectsError> {
         let kept = self.slot().take();
         let database = match kept {
             Some(database) => database,
             None => open(&self.state)?,
         };
-        let result = work(&database.project_registry());
+        let result = work(&database);
         self.slot().get_or_insert(database);
         result
     }
@@ -73,7 +82,7 @@ impl Resolver {
         now: u64,
     ) -> Result<Option<ProjectMatch>, ProjectsError> {
         let auto_bind = self.auto_bind.load(Ordering::Relaxed);
-        self.with_registry(|registry| resolve(registry, folder, space, auto_bind, now))
+        self.with_database(|database| resolve(database, &self.state, folder, space, auto_bind, now))
     }
 
     pub(super) fn project_at(&self, cwd: &Path, space: SpaceId, now: u64) -> Option<ProjectMatch> {
@@ -105,14 +114,16 @@ impl ProjectResolver for Resolver {
 }
 
 pub(super) fn resolve(
-    registry: &ProjectRegistry<'_>,
+    database: &SessionDatabase,
+    state: &StateDir,
     folder: &Folder,
     space: SpaceId,
     auto_bind: bool,
     now: u64,
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
+    let registry = &database.project_registry();
     let Some(binding) = registry.binding(&folder.local_id)? else {
-        return decide(registry, folder, space, auto_bind, now);
+        return decide(database, state, folder, space, auto_bind, now);
     };
     let decision = &binding.decision;
     match (decision.state, decision.project, decision.decided_by) {
@@ -139,7 +150,7 @@ pub(super) fn resolve(
         {
             Ok(None)
         }
-        _ => decide(registry, folder, space, auto_bind, now),
+        _ => decide(database, state, folder, space, auto_bind, now),
     }
 }
 
@@ -228,7 +239,7 @@ fn refresh(
 }
 
 /// The project `binding` holds the folder to, if it is bound.
-fn current_match(
+pub(super) fn current_match(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
     binding: Option<Binding>,
@@ -280,9 +291,12 @@ fn contradicted(
 /// Decides a folder without a settled binding. The fingerprint is taken
 /// first, then the decision is made and stored in one transaction, so two
 /// sessions meeting a new folder at once create one project between them. It
-/// belongs to the `space` of the first.
+/// belongs to the owner the folder has so far, else to the `space` of the
+/// first. Only the user hands a folder to another space than its owner's, so a
+/// project of one is only suggested.
 fn decide(
-    registry: &ProjectRegistry<'_>,
+    database: &SessionDatabase,
+    state: &StateDir,
     folder: &Folder,
     space: SpaceId,
     auto_bind: bool,
@@ -290,7 +304,7 @@ fn decide(
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
     let fingerprint = fingerprint(&folder.tree);
     let marked = marker::read(&folder.tree);
-    registry.atomically(|registry| {
+    database.project_registry().atomically(|registry| {
         let current = registry.binding(&folder.local_id)?;
         if let Some(state) = current.as_ref().map(|binding| binding.decision.state)
             && matches!(
@@ -300,10 +314,22 @@ fn decide(
         {
             return current_match(registry, folder, current);
         }
-        let decision = match marked {
-            Some(project) => by_marker(registry, project, &fingerprint, space, auto_bind, now)?,
-            None => by_evidence(registry, &fingerprint, space, auto_bind)?,
+        let owner = owner(database, state, folder)?;
+        let home = owner.unwrap_or(space);
+        let mut decision = match marked {
+            Some(project) => by_marker(registry, project, &fingerprint, home, auto_bind, now)?,
+            None => by_evidence(registry, &fingerprint, home, auto_bind)?,
         };
+        if let (Some(owner), Some(project)) = (owner, decision.project)
+            && registry.home(project)? != owner
+        {
+            decision = Decision {
+                state: BindingState::Suggested,
+                project: None,
+                candidates: vec![project],
+                ..decision
+            };
+        }
         let project = decision
             .project
             .filter(|_| decision.state == BindingState::Bound);
@@ -325,6 +351,58 @@ fn decide(
         registry.upsert_binding(&folder.binding(decision, &fingerprint, now)?)?;
         Ok(project.map(|project| folder.matched(project, decided_by)))
     })
+}
+
+/// The space `folder` belongs to before it has a project: that of a folder
+/// around it that the user bound, else General while something is kept for it.
+/// A linked checkout belongs where its repository does. The folder it lies in
+/// comes last, because an agent can link one there to a repository elsewhere.
+fn owner(
+    database: &SessionDatabase,
+    state: &StateDir,
+    folder: &Folder,
+) -> Result<Option<SpaceId>, ProjectsError> {
+    let tree = database
+        .spaces()
+        .tree()
+        .map_err(ProjectRegistryError::from)?;
+    if !tree.is_divided() {
+        return Ok(None);
+    }
+    let folders = BoundFolders::read(&database.project_registry())?;
+    let around = |place: &Path| {
+        let bound = folders.bound_by_user(place)?;
+        Some(tree.home(ItemKind::Project, &bound.project.to_string()))
+    };
+    let owner = match around(&folder.state_root) {
+        None if keeps_something(database, state, folder)? => Some(GENERAL),
+        None => around(&folder.tree),
+        owner => owner,
+    };
+    Ok(owner)
+}
+
+/// Whether notes, private graphs or cards are kept for `folder`.
+fn keeps_something(
+    database: &SessionDatabase,
+    state: &StateDir,
+    folder: &Folder,
+) -> Result<bool, ProjectsError> {
+    if keeps_documents(state, &folder.tree) {
+        return Ok(true);
+    }
+    // The board of a folder that was no repository yet is under its own path.
+    let boards = [
+        folder.state_root.canonicalize().ok(),
+        checkout::discover(&folder.tree)
+            .map(|checkout| checkout.repository.as_path().to_path_buf()),
+    ];
+    for board in boards.iter().flatten() {
+        if database.has_cards(board)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn by_evidence(

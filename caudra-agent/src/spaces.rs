@@ -16,7 +16,8 @@ use caudra_config::spaces::SpaceContext;
 use caudra_config::{CODE_HOSTED_TOOLS, ToolKey, all_builtin_tool_names, is_builtin_tool};
 use caudra_storage::apps::AppError;
 use caudra_storage::id::{SessionId, SpaceId};
-use caudra_storage::project_identity::{ProjectId, ProjectMatch};
+use caudra_storage::paths::canonicalize_clean;
+use caudra_storage::project_identity::ProjectId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::spaces::limits::{ItemSet, Limits};
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError};
@@ -33,7 +34,8 @@ use crate::code::output::CALL_SOURCE;
 use crate::code::{MODULE_DOCS, pstack};
 use crate::mcp::SEPARATOR;
 use crate::mcp::config::{McpConfigSource, read_config};
-use crate::projects::{self, ProjectsError};
+use crate::permissions::{PermissionPolicyError, check_new_folder};
+use crate::projects::{self, Folder, ProjectsError};
 use crate::tools::native::report_to_parent;
 
 /// The tools that act on this machine itself, blocked where commands may run
@@ -64,6 +66,8 @@ pub enum EnterError {
     Space(#[from] SpaceError),
     #[error(transparent)]
     Project(#[from] ProjectsError),
+    #[error(transparent)]
+    Closed(#[from] PermissionPolicyError),
     #[error("this session works in {stored:?}; start a new session to work in {asked:?}")]
     Elsewhere { stored: String, asked: String },
     #[error(
@@ -127,7 +131,7 @@ pub fn enter(
             });
         }
         (Some(stored), _) => stored,
-        (None, asked) => space_for(state, &database, asked, cwd)?,
+        (None, asked) => space_for(state, &database, asked, cwd, None)?,
     };
     Ok(SpaceContext::enter(state, session, space)?)
 }
@@ -156,63 +160,95 @@ pub fn of_session(
 }
 
 /// Whether the agents of `space` may work in `cwd`, for a session that moves
-/// there. Blocks as [`enter`] does.
+/// there or that an app starts there. A folder new to Caudra has to be open to
+/// them already, as working in it would open it. Blocks as [`enter`] does.
 pub fn check_folder(space: &SpaceContext, cwd: &Path) -> Result<(), EnterError> {
     let view = space.current()?;
     if let Some(state) = space.state_dir() {
-        space_for(state, &open(state)?, Some(view.space()), cwd)?;
+        space_for(state, &open(state)?, Some(view.space()), cwd, Some(space))?;
     }
     Ok(())
 }
 
-/// The space a new session in `cwd` works in. A project that is created for the
-/// folder belongs to that space.
+/// The space a new session in `cwd` works in. A folder new to Caudra gets its
+/// project only once the one around it that the user bound allows the session,
+/// and the walls around `agents` too, unless the user starts the session.
 fn space_for(
     state: &StateDir,
     database: &SessionDatabase,
     asked: Option<SpaceId>,
     cwd: &Path,
+    agents: Option<&SpaceContext>,
 ) -> Result<SpaceId, EnterError> {
-    let spaces = database.spaces();
-    let wanted = asked.unwrap_or(GENERAL);
-    if !spaces.tree()?.is_used() {
-        return Ok(wanted);
+    let mut space = asked.unwrap_or(GENERAL);
+    if !database.spaces().tree()?.is_divided() {
+        return Ok(space);
     }
-    let Some(ProjectMatch {
-        project, confirmed, ..
-    }) = projects::find(state, cwd, wanted)?
-    else {
-        return Ok(wanted);
+    let cwd = canonicalize_clean(cwd);
+    let folder = Folder::of(&cwd);
+    let folders = projects::bound_folders(state)?;
+    let around = folders.bound_by_user(&cwd);
+    let bound = around.as_ref().map(|around| (around.project, true));
+    if folders.project_of(&folder.local_id).is_none() {
+        space = space_among(database, asked, &folder, bound.into_iter().collect())?;
+        if let Some(agents) = agents {
+            check_new_folder(agents, &cwd, &folder)?;
+        }
+    }
+    let own = projects::find(state, &cwd, space)?
+        .filter(|_| !around.is_some_and(|around| around.root.starts_with(&folder.tree)))
+        .map(|own| (own.project, own.confirmed));
+    space_among(
+        database,
+        asked,
+        &folder,
+        own.into_iter().chain(bound).collect(),
+    )
+}
+
+/// The space a session in `folder` works in, which the projects `holders` have,
+/// the nearest first, each with whether the user bound it.
+fn space_among(
+    database: &SessionDatabase,
+    asked: Option<SpaceId>,
+    folder: &Folder,
+    holders: Vec<(ProjectId, bool)>,
+) -> Result<SpaceId, EnterError> {
+    let (Some((nearest, _)), Some((outermost, bound))) = (holders.first(), holders.last()) else {
+        return Ok(asked.unwrap_or(GENERAL));
     };
-    let tree = spaces.tree()?;
-    let item = project.to_string();
-    let home = tree.home(ItemKind::Project, &item);
+    let tree = database.spaces().tree()?;
+    let home = |project: &ProjectId| tree.home(ItemKind::Project, &project.to_string());
     let open = match asked {
-        Some(asked) => tree.access(asked, ItemKind::Project, &item).is_some(),
-        None => confirmed || home == GENERAL,
+        Some(asked) => holders.iter().any(|(project, _)| {
+            let project = project.to_string();
+            tree.access(asked, ItemKind::Project, &project).is_some()
+        }),
+        None => {
+            let home_of_nearest = home(nearest);
+            home_of_nearest == GENERAL
+                || holders
+                    .iter()
+                    .any(|(project, bound)| *bound && home(project) == home_of_nearest)
+        }
     };
     if open {
-        return Ok(asked.unwrap_or(home));
+        return Ok(asked.unwrap_or_else(|| home(nearest)));
     }
-    let name = project_name(database, project)?;
-    let path = tree.path(home);
     Err(match asked {
-        Some(asked) if confirmed => EnterError::NotShared {
-            project: name,
-            home: path,
+        Some(asked) if *bound => EnterError::NotShared {
+            project: project_name(database, *outermost)?,
+            home: tree.path(home(outermost)),
             asked: tree.path(asked),
         },
-        _ => {
-            let (folder, local_id) = projects::checkout_of(cwd);
-            EnterError::Unconfirmed(Box::new(Guess {
-                folder,
-                local_id,
-                project,
-                name,
-                space: home,
-                home: path,
-            }))
-        }
+        _ => EnterError::Unconfirmed(Box::new(Guess {
+            folder: folder.tree.clone(),
+            local_id: folder.local_id.clone(),
+            project: *nearest,
+            name: project_name(database, *nearest)?,
+            space: home(nearest),
+            home: tree.path(home(nearest)),
+        })),
     })
 }
 
@@ -358,6 +394,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use caudra_storage::paths::config_dir_path;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::spaces::{Access, NewSpace};
     use serde_json::{Value, from_value, json};
@@ -366,17 +403,47 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::StoredSession;
+    use crate::tools::native::skill::SKILLS_SUBDIR;
+    use crate::worktree::git::fixture::git;
 
     const ACTOR: &str = "test";
     pub(crate) const OUTER: &str = "Caudra";
     pub(crate) const OTHER: &str = "Client";
     pub(crate) const PROJECT: &str = "api";
     const NEW_FOLDER: &str = "website";
+    const LIBRARY: &str = "library";
+    const COMMIT: [&str; 9] = [
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.test",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--message",
+        "initial",
+    ];
     const MODEL: &str = "test/model";
     const NO_BASH: &str =
         "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it";
     const NO_SEND_MESSAGE: &str =
         "naming the tool \"send_message\" does nothing; name the module \"messaging\" instead";
+
+    fn repository(root: PathBuf) -> PathBuf {
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet"]);
+        git(&root, &COMMIT);
+        root
+    }
+
+    fn link(repository: &Path, to: PathBuf) -> PathBuf {
+        let checkout = to.to_str().unwrap();
+        git(
+            repository,
+            &["worktree", "add", "--quiet", "--detach", checkout],
+        );
+        to
+    }
 
     pub(crate) struct Fixture {
         _directory: TempDir,
@@ -444,6 +511,70 @@ pub(crate) mod tests {
 
         fn enter(&self, asked: Option<SpaceId>) -> Result<SpaceId, EnterError> {
             self.resume(None, asked)
+        }
+
+        /// The space a session the user starts in `folder` works in.
+        fn enter_in(&self, folder: &Path, asked: Option<SpaceId>) -> Result<SpaceId, EnterError> {
+            enter(&self.state, None, asked, folder).map(|context| context.held().space())
+        }
+
+        /// Whether a session of `space` may move to `folder`.
+        fn check_in(&self, folder: &Path, space: SpaceId) -> Result<(), EnterError> {
+            check_folder(&self.context(space), folder)
+        }
+
+        /// The space of every project there is.
+        fn homes(&self) -> Vec<SpaceId> {
+            let database = open(&self.state).unwrap();
+            let registry = database.project_registry();
+            let projects = registry.list().unwrap();
+            let homes = projects.iter().map(|project| registry.home(project.id));
+            homes.map(Result::unwrap).collect()
+        }
+
+        /// A plain folder inside the working folder.
+        fn subfolder(&self) -> PathBuf {
+            let folder = self.cwd.join(NEW_FOLDER);
+            fs::create_dir(&folder).unwrap();
+            folder
+        }
+
+        /// A repository inside the working folder.
+        fn nested(&self) -> PathBuf {
+            repository(self.cwd.join(LIBRARY))
+        }
+
+        /// A linked checkout inside the working folder, of a repository beside it.
+        fn linked_inside(&self) -> PathBuf {
+            let library = repository(self.cwd.with_file_name(LIBRARY));
+            link(&library, self.cwd.join(NEW_FOLDER))
+        }
+
+        /// A linked checkout beside the working folder, of a repository inside it.
+        fn linked_beside(&self) -> PathBuf {
+            link(&self.nested(), self.cwd.with_file_name(NEW_FOLDER))
+        }
+
+        /// A repository inside a linked checkout of one of the same project.
+        fn nested_in_linked(&self) -> PathBuf {
+            let library = repository(self.cwd.with_file_name(LIBRARY));
+            projects::bind(&self.state, &library, self.project, DecidedBy::Operator).unwrap();
+            let linked = link(&library, self.cwd.with_file_name(NEW_FOLDER));
+            repository(linked.join(LIBRARY))
+        }
+
+        /// A repository inside the working folder, whose project the other space
+        /// may only read.
+        fn nested_to_read(&self) -> PathBuf {
+            let project = self.project.to_string();
+            self.share(ItemKind::Project, &project, Some(Access::Read));
+            self.nested()
+        }
+
+        /// A skill pack the user cloned.
+        fn skill_pack(&self) -> PathBuf {
+            let pack = self.project.to_string();
+            repository(config_dir_path().unwrap().join(SKILLS_SUBDIR).join(pack))
         }
 
         fn resume(
@@ -536,6 +667,93 @@ pub(crate) mod tests {
             Err(EnterError::NotShared { home, asked, .. }) if home == OUTER && asked == OTHER
         ));
         check_folder(&SpaceContext::detached(), &fixture.cwd).unwrap();
+    }
+
+    #[test_case(Fixture::subfolder; "a_plain_folder")]
+    #[test_case(Fixture::nested; "a_repository")]
+    #[test_case(Fixture::linked_inside; "a_linked_checkout")]
+    fn no_other_space_starts_in_a_folder_inside_one_the_user_bound(
+        inside: fn(&Fixture) -> PathBuf,
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let folder = inside(&fixture);
+        for space in [fixture.other, GENERAL] {
+            for started in [
+                fixture.enter_in(&folder, Some(space)).map(drop),
+                fixture.check_in(&folder, space),
+            ] {
+                assert!(matches!(
+                    started,
+                    Err(EnterError::NotShared { project, home, .. })
+                        if project == PROJECT && home == OUTER
+                ));
+            }
+        }
+        assert_eq!(projects::status(&fixture.state, &folder).unwrap(), None);
+        assert_eq!(fixture.homes(), [fixture.home]);
+    }
+
+    #[test_case(Fixture::subfolder, 1; "a_plain_folder")]
+    #[test_case(Fixture::nested, 2; "a_repository")]
+    #[test_case(Fixture::linked_inside, 2; "a_linked_checkout")]
+    fn a_folder_inside_one_the_user_bound_opens_in_its_space(
+        inside: fn(&Fixture) -> PathBuf,
+        projects: usize,
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let folder = inside(&fixture);
+
+        let [new_to_caudra, known] = [(); 2].map(|()| fixture.enter_in(&folder, None).unwrap());
+
+        assert_eq!([new_to_caudra, known], [fixture.home; 2]);
+        assert_eq!(fixture.homes(), vec![fixture.home; projects]);
+    }
+
+    #[test_case(Fixture::subfolder; "a_plain_folder")]
+    #[test_case(Fixture::nested; "a_repository")]
+    fn a_space_that_may_use_a_project_starts_in_the_folders_inside_its_own(
+        inside: fn(&Fixture) -> PathBuf,
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let folder = inside(&fixture);
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, Some(Access::Use));
+
+        fixture.check_in(&folder, fixture.other).unwrap();
+        let started = fixture.enter_in(&folder, Some(fixture.other));
+
+        assert_eq!(started.unwrap(), fixture.other);
+        assert!(fixture.homes().iter().all(|home| *home == fixture.home));
+    }
+
+    #[test]
+    fn a_marker_above_a_folder_the_user_bound_does_not_take_it_over() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let above = fixture.cwd.parent().unwrap();
+        projects::write_marker(above, ProjectId::generate(), false).unwrap();
+
+        assert_eq!(fixture.enter(None).unwrap(), fixture.home);
+        assert!(matches!(
+            fixture.enter(Some(fixture.other)),
+            Err(EnterError::NotShared { .. })
+        ));
+    }
+
+    #[test_case(Fixture::nested; "inside_a_folder_caudra_matched")]
+    #[test_case(Fixture::nested_to_read; "inside_one_it_may_only_read")]
+    #[test_case(Fixture::linked_beside; "whose_repository_is_inside_one")]
+    #[test_case(Fixture::nested_in_linked; "inside_a_linked_checkout")]
+    #[test_case(Fixture::skill_pack; "among_the_skills")]
+    fn only_the_user_starts_a_session_where_the_walls_are_closed(closed: fn(&Fixture) -> PathBuf) {
+        let fixture = Fixture::new(DecidedBy::Auto);
+        let folder = closed(&fixture);
+
+        let moved = fixture.check_in(&folder, fixture.other);
+
+        assert!(matches!(moved, Err(EnterError::Closed(_))));
+        assert_eq!(projects::status(&fixture.state, &folder).unwrap(), None);
+        let started = fixture.enter_in(&folder, Some(fixture.other));
+        assert_eq!(started.unwrap(), fixture.other);
     }
 
     #[test_case(|state, space, folder| enter(state, None, Some(space), folder).map(drop); "a_session_starts")]

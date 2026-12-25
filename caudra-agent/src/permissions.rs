@@ -110,6 +110,7 @@ pub use paths::{
     shell_permission_scope,
 };
 use paths::{SUBTREE_SCOPE_SUFFIX, bash_scope_parts, normalize_configured_selector};
+pub(crate) use walls::check_new_folder;
 
 #[cfg(test)]
 mod tests;

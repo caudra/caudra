@@ -2,7 +2,7 @@
 use axum::{body::Bytes, response::Response};
 use caudra_agent::learning::dream::placement::{Catalog, Row, catalog, reviewed};
 use caudra_agent::memory::store::project_scope;
-use caudra_agent::projects::binding_location;
+use caudra_agent::projects::{BoundFolders, binding_location};
 use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{Collection, CollectionPatch, check};
 use caudra_storage::memory_journal::MemoryJournal;
@@ -59,6 +59,7 @@ fn invalid(field: &'static str, message: &str) -> AdminError {
 struct Persisted {
     bindings: BTreeMap<String, Decision>,
     aliases: HashMap<ProjectId, ProjectId>,
+    folders: BoundFolders,
     tree: SpaceTree,
 }
 
@@ -90,7 +91,8 @@ impl ProjectResolver for Persisted {
 impl Persisted {
     fn catalog(&self, journal: &MemoryJournal, cwd: &Path) -> Result<Catalog, AdminError> {
         let mut rows = Catalog::new();
-        for meta in reviewed(&self.tree, self, cwd, journal.collections().list_shared()?) {
+        let shared = journal.collections().list_shared()?;
+        for meta in reviewed(&self.tree, &self.folders, self, cwd, shared) {
             if let Some(collection) = Collection::from_scope(&meta.scope) {
                 rows.insert(
                     meta.scope.clone(),
@@ -137,6 +139,10 @@ impl MemoryAdmin {
             .bindings()
             .map_err(|e| AdminError::Storage(e.to_string()))?;
         paths.extend(bindings.iter().map(|b| b.root.clone()));
+        let tree = journal
+            .spaces()
+            .tree()
+            .map_err(|e| AdminError::Storage(e.to_string()))?;
         let resolver = Persisted {
             bindings: bindings
                 .into_iter()
@@ -147,10 +153,9 @@ impl MemoryAdmin {
                 .map_err(|e| AdminError::Storage(e.to_string()))?
                 .into_iter()
                 .collect(),
-            tree: journal
-                .spaces()
-                .tree()
+            folders: BoundFolders::among(&tree, &registry)
                 .map_err(|e| AdminError::Storage(e.to_string()))?,
+            tree,
         };
         let row = journal
             .collections()
@@ -163,7 +168,8 @@ impl MemoryAdmin {
                 && match address {
                     Address::Local(id) => *id == local_project_id(path),
                     Address::Shared(_) => {
-                        !reviewed(&resolver.tree, &resolver, path, vec![row.clone()]).is_empty()
+                        let (tree, folders) = (&resolver.tree, &resolver.folders);
+                        !reviewed(tree, folders, &resolver, path, vec![row.clone()]).is_empty()
                     }
                 }
         });

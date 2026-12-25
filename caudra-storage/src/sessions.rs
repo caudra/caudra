@@ -2558,7 +2558,7 @@ where
     pub fn latest(cwd: &str, dir: &StateDir) -> Result<Option<Self>, SessionError> {
         let database = SessionDatabase::open(dir)?;
         database
-            .latest_id(cwd)?
+            .latest_id(cwd, None)?
             .map(|id| database.load(id))
             .transpose()
     }
@@ -2637,7 +2637,8 @@ mod tests {
         TitleSource, UnrecordedCall,
     };
     use crate::StateDir;
-    use crate::id::{ItemId, MessageId, SessionId};
+    use crate::id::{ItemId, MessageId, SessionId, SpaceId};
+    use crate::spaces::GENERAL;
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -4106,6 +4107,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(latest.title, "latest");
+    }
+
+    #[test]
+    fn the_latest_of_a_space_counts_one_without_a_space_as_generals() {
+        let (_temp, state_dir) = state_dir();
+        let [other, empty] = [7, 8].map(|byte| SpaceId::from_bytes([byte; 16]));
+        let [unplaced, placed] = [(None, 1000), (Some(other), 2000)].map(|(space, time)| {
+            let mut session = TestSession::new("m", "/project");
+            session.set_space(space);
+            save_with_time(&mut session, &state_dir, time);
+            session.id
+        });
+        let database = SessionDatabase::open(&state_dir).unwrap();
+
+        let latest = [None, Some(GENERAL), Some(other), Some(empty)]
+            .map(|space| database.latest_id("/project", space).unwrap());
+
+        assert_eq!(latest, [Some(placed), Some(unplaced), Some(placed), None]);
     }
 
     #[test]

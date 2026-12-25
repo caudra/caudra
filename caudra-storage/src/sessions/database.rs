@@ -192,7 +192,8 @@ macro_rules! hooks_downgrade {
 #[cfg(test)]
 macro_rules! spaces_downgrade {
     () => {
-        "ALTER TABLE agent_revisions DROP COLUMN limits; ALTER TABLE deliveries DROP COLUMN space_id; \
+        "ALTER TABLE agent_sessions DROP COLUMN name; ALTER TABLE agent_sessions DROP COLUMN limits; \
+         ALTER TABLE agent_revisions DROP COLUMN limits; ALTER TABLE deliveries DROP COLUMN space_id; \
          ALTER TABLE messages DROP COLUMN space_id; DROP INDEX sessions_by_space; ALTER TABLE sessions DROP COLUMN space_id; \
          DROP TABLE session_uses; DROP TABLE space_spend; DROP TABLE space_revisions; \
          DROP TABLE space_items; DROP TABLE spaces;\n"
@@ -903,7 +904,7 @@ use crate::hooks::{
     SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
     relocate_hooks, trim_hooks,
 };
-use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
+use crate::id::{Id, IdKind, ItemId, MessageId, SessionId, SpaceId};
 use crate::mail_journal::{self, JournalEntry, JournalWrite};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
@@ -5904,12 +5905,23 @@ impl SessionDatabase {
         Ok(saved)
     }
 
-    pub fn latest_id(&self, cwd: &str) -> Result<Option<SessionId>, SessionError> {
+    /// The newest session in `cwd`, of `space` when one is given. One saved
+    /// without a space is General's.
+    pub fn latest_id(
+        &self,
+        cwd: &str,
+        space: Option<SpaceId>,
+    ) -> Result<Option<SessionId>, SessionError> {
         self.connection
             .query_row(
                 "SELECT id FROM sessions WHERE cwd = ?1 \
+                 AND (?2 IS NULL OR coalesce(space_id, ?3) = ?2) \
                  ORDER BY updated_at DESC, id DESC LIMIT 1",
-                params![cwd],
+                params![
+                    cwd,
+                    space.map(|space| space.to_string()),
+                    spaces::GENERAL.to_string()
+                ],
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?
@@ -16688,7 +16700,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
         let before = database_file_snapshot(&state_dir);
         let read_only = SessionDatabase::open_read_only_nonblocking(&state_dir).unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         drop(read_only);
 
         let after = database_file_snapshot(&state_dir);
@@ -16743,7 +16755,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn posix_lock_observation_resolves_aliases() {
         let (temp, state_dir) = state_dir();
         let live = SessionDatabase::open_state(&state_dir).unwrap();
-        live.latest_id(CWD).unwrap();
+        live.latest_id(CWD, None).unwrap();
         let alias = temp.path().join(LOCK_PATH_ALIAS);
         symlink(live.path(), &alias).unwrap();
 
@@ -16758,7 +16770,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn posix_lock_observation_detects_descriptor_close(suffix: &str) {
         let (_temp, state_dir) = state_dir();
         let live = SessionDatabase::open_state(&state_dir).unwrap();
-        live.latest_id(CWD).unwrap();
+        live.latest_id(CWD, None).unwrap();
         let path = database_sidecar(&live.path(), suffix);
         let files = [path.clone()];
         assert_eq!(posix_locks(&files).len(), 1);
@@ -16819,7 +16831,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let (_temp, state_dir) = state_dir();
         let live = SessionDatabase::open_state(&state_dir).unwrap();
         // A read maps and locks the WAL index, as it is in any working session.
-        live.latest_id(CWD).unwrap();
+        live.latest_id(CWD, None).unwrap();
         let path = live.path();
         let files = [path.clone(), database_sidecar(&path, SHM_SUFFIX)];
         let held = posix_locks(&files);
@@ -16955,7 +16967,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             true,
         )
         .unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         assert_eq!(database_file_snapshot(&state_dir), before);
         drop(read_only);
         assert_eq!(database_file_snapshot(&state_dir), before);
@@ -16980,7 +16992,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             true,
         )
         .unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         drop(read_only);
 
         let after = database_file_snapshot(&state_dir);
@@ -17102,7 +17114,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             true,
         )
         .unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         assert_eq!(database_file_snapshot(&state_dir), before);
         drop(read_only);
         assert_eq!(database_file_snapshot(&state_dir), before);

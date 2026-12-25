@@ -9,10 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::peers::{PeerAgent, parse_handle};
 use caudra_agent::spaces;
-use caudra_config::limits::LevelOwner;
-use caudra_config::spaces::SpaceContext;
+use caudra_config::limits::Level;
 use caudra_storage::id::{AgentId, SessionRef, SpaceId};
-use caudra_storage::mail_journal::{MailJournal, SessionBind};
+use caudra_storage::mail_journal::{MailJournal, SessionBind, WokenAgent};
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionError, StoredInboundPolicy, StoredMode,
 };
@@ -128,6 +127,7 @@ pub(crate) fn parse(
     if request.revision.mode == Some(StoredMode::Plan) {
         return Err(invalid_params(PLAN_MODE));
     }
+    Level::check(&request.revision.limits).map_err(|error| invalid_params(&error))?;
     let alias = request
         .alias
         .map(|alias| parse_handle(&alias).map_err(|_| invalid_params(INVALID_ALIAS)))
@@ -151,15 +151,6 @@ impl AgentOpen {
             alias: self.alias.clone(),
             inbound: self.revision.inbound_policy.clone(),
         }
-    }
-
-    /// `space` with the limits of the revision, which hold until the
-    /// conversation opens again.
-    pub(crate) fn limited(&self, space: &SpaceContext) -> Result<SpaceContext, AcpError> {
-        let name = self.alias.clone().unwrap_or_else(|| self.agent.to_string());
-        space
-            .with_level(LevelOwner::Agent(name), self.revision.limits.clone())
-            .map_err(|refusal| invalid_params(&refusal))
     }
 
     /// `mode` held to the revision's permission ceiling. With no mode set,
@@ -186,8 +177,10 @@ impl AgentOpen {
 
     /// Binds the agent to `session` under its generation, unless a newer
     /// generation or another conversation holds it, before anything opens.
-    /// Binding the same conversation under the same generation again changes
-    /// nothing, so a retried open answers as the first did. Blocks on storage.
+    /// From then on the limits of the revision hold there, also while the
+    /// conversation runs. Binding the same conversation under the same
+    /// generation again changes nothing, so a retried open answers as the
+    /// first did. Blocks on storage.
     pub(crate) fn bind(&self, storage: &StateDir, session: &SessionRef) -> Result<(), AcpError> {
         spaces::enter(
             storage,
@@ -199,10 +192,16 @@ impl AgentOpen {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let id = self.agent.to_string();
+        let agent = WokenAgent {
+            id: &self.agent,
+            generation: self.generation,
+            name: self.alias.as_deref().unwrap_or(&id),
+            space: self.space,
+            limits: &self.revision.limits,
+        };
         let bound = MailJournal::open(storage)
-            .and_then(|mut journal| {
-                journal.bind_session(&self.agent, &session.id(), self.generation, now_ms)
-            })
+            .and_then(|mut journal| journal.bind_session(&agent, &session.id(), now_ms))
             .map_err(|error| internal(&error))?;
         match bound {
             SessionBind::Bound(_) => Ok(()),

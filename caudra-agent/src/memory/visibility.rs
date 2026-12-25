@@ -20,11 +20,11 @@ use caudra_storage::memory_collections::{
 };
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{BindingState, DecidedBy};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind};
+use caudra_storage::spaces::{Access, ItemKind};
 use tracing::warn;
 
 use super::store::{MemoryError, MemoryStore};
-use crate::projects;
+use crate::projects::{self, BoundFolders, ProjectsError, kept_access};
 
 /// How a shared collection reaches a session, the nearest first.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,17 +65,23 @@ impl ProjectResolver for RecordedProjects<'_> {
     }
 }
 
-/// What a session at `cwd` may do with the notes and the board of its folder.
-/// They follow the project the folder is bound to, and those of a folder
-/// without one are General's.
+/// What a session at `cwd` may do with the notes it keeps under `local_id`,
+/// which `folders` are asked about once there are other spaces.
 pub(crate) fn local_access(
-    resolver: &dyn ProjectResolver,
+    folders: impl FnOnce() -> Result<BoundFolders, ProjectsError>,
     cwd: &Path,
+    local_id: &str,
     view: &SpaceView,
 ) -> Option<Access> {
-    match resolver.project_for(cwd, view.space()) {
-        Some(at) => view.access(ItemKind::Project, &at.project.to_string()),
-        None => (view.space() == GENERAL).then_some(Access::Home),
+    if !view.tree().is_divided() {
+        return Some(Access::Home);
+    }
+    match folders() {
+        Ok(folders) => kept_access(view, folders.keeper_at(cwd, local_id)),
+        Err(error) => {
+            warn!(local_id, %error, "the folder's notes are not visible");
+            None
+        }
     }
 }
 
@@ -197,6 +203,8 @@ mod tests {
     use caudra_storage::memory_collections::CollectionDraft;
     use caudra_storage::memory_journal::MemoryJournal;
     use caudra_storage::project_identity::{NoProject, ProjectId, Target};
+    use caudra_storage::projects::local_project_id;
+    use caudra_storage::spaces::GENERAL;
     use tempfile::tempdir;
     use test_case::test_case;
 
@@ -468,21 +476,63 @@ mod tests {
     #[test]
     fn unbound_notes_belong_to_general() {
         let fixture = Fixture::new(DecidedBy::Operator);
-        let access = |resolver: &dyn ProjectResolver| {
-            [GENERAL, fixture.home, fixture.other]
-                .map(|space| local_access(resolver, &fixture.cwd, &fixture.context(space).held()))
-        };
-        fixture.share(
-            ItemKind::Project,
-            &fixture.project.to_string(),
-            Some(Access::Read),
-        );
-
-        assert_eq!(access(&NoProject), [Some(Access::Home), None, None]);
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, Some(Access::Read));
         assert_eq!(
-            access(&*session_resolver(&fixture.state)),
+            notes_of(&fixture, &fixture.cwd),
             [None, Some(Access::Home), Some(Access::Read)]
         );
+
+        projects::unbind(&fixture.state, &fixture.cwd).unwrap();
+
+        assert_eq!(
+            notes_of(&fixture, &fixture.cwd),
+            [Some(Access::Home), None, None]
+        );
+    }
+
+    #[test_case(DecidedBy::Operator, false, true ; "bound_by_the_user")]
+    #[test_case(DecidedBy::Operator, true, true ; "bound_by_the_user_and_marked")]
+    #[test_case(DecidedBy::Auto, false, false ; "matched_by_caudra")]
+    #[test_case(DecidedBy::Marker, true, false ; "bound_by_a_marker")]
+    fn notes_of_a_folder_go_to_a_project_around_it_only_where_the_user_bound_that(
+        decided_by: DecidedBy,
+        marked: bool,
+        go: bool,
+    ) {
+        let fixture = Fixture::new(decided_by);
+        if marked {
+            projects::write_marker(&fixture.cwd, fixture.project, false).unwrap();
+        }
+        let inside = fixture.cwd.join(DEEP);
+        fs::create_dir(&inside).unwrap();
+
+        let [general, home, _] = notes_of(&fixture, &inside);
+
+        let theirs = Some(Access::Home);
+        assert_eq!(
+            (general, home),
+            if go { (None, theirs) } else { (theirs, None) }
+        );
+    }
+
+    #[test]
+    fn nobody_looks_for_the_project_of_notes_while_general_is_alone() {
+        let view = SpaceContext::detached().held();
+
+        let access = local_access(|| unreachable!(), Path::new(CWD), LOCAL_SCOPE, &view);
+
+        assert_eq!(access, Some(Access::Home));
+    }
+
+    /// What General, the space of the fixture's project and the other one may
+    /// do with the notes of `folder`.
+    fn notes_of(fixture: &Fixture, folder: &Path) -> [Option<Access>; 3] {
+        [GENERAL, fixture.home, fixture.other].map(|space| {
+            let view = fixture.context(space).held();
+            let folders = || projects::bound_folders(&fixture.state);
+            local_access(folders, folder, &local_project_id(folder), &view)
+        })
     }
 
     #[test]

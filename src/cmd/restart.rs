@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use caudra_serve::Restarts;
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_ui::SessionAddress;
 use clap::CommandFactory;
@@ -125,15 +126,16 @@ impl Restart {
         }
     }
 
-    /// This Caudra again from `binary` on its sessions, with the forwarded
-    /// flags of `argv`, the arguments this process was started with.
+    /// This Caudra again from `binary` on its sessions, as [`restart_command`]
+    /// starts it.
     pub(super) fn relaunching(
         binary: &Path,
         argv: impl IntoIterator<Item = OsString>,
         attached: &[SessionAddress],
+        space: Option<SpaceId>,
     ) -> Result<Self, clap::Error> {
         Ok(Self {
-            commands: falling_back(binary, &resumed_args(argv, attached)?),
+            commands: falling_back(binary, &resumed_args(argv, attached, space)?),
             failed: RELAUNCH_FAILED,
             hint: RESUME_HINT,
         })
@@ -312,22 +314,26 @@ impl From<ExitCode> for Finish {
 }
 
 /// `binary` resumes this directory's tabs with the forwarded flags of `argv`,
-/// the arguments this process was started with.
+/// the arguments this process was started with. `space` is the one to work in
+/// when none of the tabs was saved.
 pub(super) fn restart_command(
     binary: &Path,
     argv: impl IntoIterator<Item = OsString>,
     attached: &[SessionAddress],
+    space: Option<SpaceId>,
 ) -> Result<Command, clap::Error> {
     let mut command = Command::new(binary);
-    command.args(resumed_args(argv, attached)?);
+    command.args(resumed_args(argv, attached, space)?);
     Ok(command)
 }
 
 fn resumed_args(
     argv: impl IntoIterator<Item = OsString>,
     attached: &[SessionAddress],
+    space: Option<SpaceId>,
 ) -> Result<Vec<OsString>, clap::Error> {
     let mut args = forwarded_args(argv)?;
+    args.extend(space.map(|space| format!("--space={space}").into()));
     args.extend(
         attached
             .iter()
@@ -409,11 +415,12 @@ mod tests {
     #[cfg(windows)]
     use std::process::Command;
 
+    use caudra_storage::id::SpaceId;
     use clap::CommandFactory;
     use clap::builder::ArgAction;
     use test_case::test_case;
 
-    use super::{CONTINUE, DROPPED, FORWARDED, binary_runs, forwarded_args};
+    use super::{CONTINUE, DROPPED, FORWARDED, binary_runs, forwarded_args, resumed_args};
     use crate::cli::Cli;
 
     const UNCLASSIFIED: &str = "every flag is either forwarded on restart or dropped";
@@ -471,6 +478,17 @@ mod tests {
     #[test_case(&["--dangerously-skip-permissions"], &[CONTINUE, "--yolo"]; "aliases_forward_by_their_name")]
     fn restart_keeps_run_wide_flags(argv: &[&str], expected: &[&str]) {
         assert_eq!(args(argv), expected);
+    }
+
+    #[test]
+    fn a_restart_works_in_the_space_it_names() {
+        let space = SpaceId::generate();
+        let argv = ["caudra", "--space", "Acme"].map(OsString::from);
+
+        let resumed = resumed_args(argv, &[], Some(space)).unwrap();
+
+        let named = format!("--space={space}");
+        assert_eq!(resumed, [CONTINUE, &named].map(OsString::from));
     }
 
     #[cfg(windows)]

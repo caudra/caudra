@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
-use crate::agents::AGENT_LIMITS_FIELD;
+use crate::agents::{AGENT_LIMITS_FIELD, ConversationBinding, conversation_row};
 use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
@@ -75,6 +75,7 @@ const LIMITS_ELSEWHERE: [(&str, &str, &str); 2] = [
 const MODE_FIELD: &str = "spaces.default_mode";
 const REVISION_FIELD: &str = "spaces.revision";
 const CREATED_FIELD: &str = "spaces.created_ms";
+const SESSION_LIMITS_FIELD: &str = "agent_sessions.limits";
 const ITEM_KIND_FIELD: &str = "space_items.kind";
 const ITEM_FIELD: &str = "space_items.item";
 const ITEM_ACCESS_FIELD: &str = "space_items.access";
@@ -139,6 +140,8 @@ CREATE INDEX sessions_by_space ON sessions(space_id);
 ALTER TABLE messages ADD COLUMN space_id TEXT;
 ALTER TABLE deliveries ADD COLUMN space_id TEXT;
 ALTER TABLE agent_revisions ADD COLUMN limits TEXT CHECK(json_valid(limits));
+ALTER TABLE agent_sessions ADD COLUMN limits TEXT CHECK(json_valid(limits));
+ALTER TABLE agent_sessions ADD COLUMN name TEXT;
 "#;
 
 macro_rules! space_columns {
@@ -358,6 +361,8 @@ pub enum Change {
         before: Option<SpaceId>,
         after: SpaceId,
     },
+    /// The conversation of `agent` is held to other limits from then on.
+    AgentLimits { agent: String },
     /// Whether `hub` decides about the spaces of this machine from then on.
     Hub { hub: String, managing: bool },
 }
@@ -374,7 +379,7 @@ impl Change {
                 ..
             } => !kind.is_named_per_space() && !before.is_empty() && !after.is_empty(),
             Self::Sessions { before, .. } => before.is_some(),
-            Self::Hub { .. } => false,
+            Self::AgentLimits { .. } | Self::Hub { .. } => false,
         }
     }
 }
@@ -1165,6 +1170,20 @@ impl Spaces<'_> {
         Ok(session_space(self.connection, session)?)
     }
 
+    /// The persistent agent whose conversation `session` is, by name, with the
+    /// limits it is held to. `None` when nothing limits it.
+    pub fn agent_limits(&self, session: SessionId) -> Result<Option<(String, Limits)>, SpaceError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT coalesce(name, agent_id), limits FROM agent_sessions
+             WHERE session_id = ?1 AND limits IS NOT NULL",
+        )?;
+        let mut rows = statement.query([session.to_string()])?;
+        Ok(match rows.next()? {
+            Some(row) => Some((row.get(0)?, json(row, 1, SESSION_LIMITS_FIELD)?)),
+            None => None,
+        })
+    }
+
     /// [`Self::session_space`], where an undecided or unsaved session is in
     /// General while there is no other space.
     pub fn settled_space(&self, session: SessionId) -> Result<Option<SpaceId>, SpaceError> {
@@ -1350,7 +1369,10 @@ impl Spaces<'_> {
                 }
                 self.move_sessions(&still, before, actor)?;
             }
-            Change::Space { .. } | Change::Sessions { .. } | Change::Hub { .. } => {
+            Change::Space { .. }
+            | Change::Sessions { .. }
+            | Change::AgentLimits { .. }
+            | Change::Hub { .. } => {
                 return Err(SpaceError::NoUndo);
             }
         }
@@ -1966,7 +1988,55 @@ pub(crate) fn rewrite_limits(
             }
         }
     }
+    for (conversation, mut limits) in limited_conversations(connection)? {
+        if change(&mut limits) {
+            let space = session_space(connection, conversation.session)?.unwrap_or(ALL_SPACES);
+            limit_agent(connection, &conversation.agent, &limits, space, actor)?;
+            changed += 1;
+        }
+    }
     Ok(changed)
+}
+
+/// The conversations of persistent agents on this machine that are held to
+/// limits.
+fn limited_conversations(
+    connection: &Connection,
+) -> Result<Vec<(ConversationBinding, Limits)>, SessionError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT agent_id, session_id, generation, bound_ms, limits FROM agent_sessions
+         WHERE limits IS NOT NULL",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut limited = Vec::new();
+    while let Some(row) = rows.next()? {
+        limited.push((conversation_row(row)?, json(row, 4, SESSION_LIMITS_FIELD)?));
+    }
+    Ok(limited)
+}
+
+/// Holds the conversation of `agent`, if this machine has it, to `limits` from
+/// now on. The change is recorded under `space`, so the conversation learns of
+/// it while it runs.
+pub(crate) fn limit_agent(
+    connection: &Connection,
+    agent: &AgentId,
+    limits: &Limits,
+    space: SpaceId,
+    actor: &str,
+) -> Result<(), SessionError> {
+    let limits = (!limits.is_empty()).then(|| encode(limits)).transpose()?;
+    let changed = connection
+        .prepare_cached(
+            "UPDATE agent_sessions SET limits = ?2 WHERE agent_id = ?1 AND limits IS NOT ?2
+             RETURNING coalesce(name, agent_id)",
+        )?
+        .query_row(params![agent.to_string(), limits], |row| row.get(0))
+        .optional()?;
+    match changed {
+        Some(agent) => record(connection, space, actor, &Change::AgentLimits { agent }),
+        None => Ok(()),
+    }
 }
 
 /// Checks that things may live in `space`.

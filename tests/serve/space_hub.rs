@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use caudra_agent::projects;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
 use caudra_storage::StateDir;
@@ -30,6 +31,8 @@ pub(super) const MODEL: &str = "scripted/scripted";
 pub(super) const PATCHING_MODEL: &str = "scripted/gpt-scripted";
 /// What the model says once its script has ended.
 pub(super) const DONE: &str = "done";
+/// Holds the folder of every project.
+const PROJECTS: &str = "projects";
 const PROMPT_TOKENS: u64 = 100;
 const ANSWER_TOKENS: u64 = 10;
 /// What every request takes, by the model's own account.
@@ -258,6 +261,17 @@ summarize_memory = false
         folder_of(&self.home, space)
     }
 
+    /// Marks the folder around those of every project as `space`'s, and has Caudra match it.
+    pub(super) fn mark_all_folders(&self, space: &str) {
+        let folder = self.folder(space);
+        let around = folder.parent().expect("the folder around it");
+        let state = StateDir::from_path(self.home.state());
+        let binding = projects::status(&state, &folder).expect("the projects");
+        let project = binding.and_then(|binding| binding.decision.project);
+        projects::write_marker(around, project.expect("its project"), false).expect("a marker");
+        run(self.home.caudra(&["project", "--path"]).arg(around));
+    }
+
     /// `caudra space` with `args`, as the user runs it.
     pub(super) fn space(&self, args: &[&str]) -> Command {
         self.home.caudra(&[&["space"], args].concat())
@@ -278,7 +292,7 @@ pub(super) fn project_of(space: &str) -> String {
 }
 
 fn folder_of(home: &Home, space: &str) -> PathBuf {
-    home.0.path().join(project_of(space))
+    home.0.path().join(PROJECTS).join(project_of(space))
 }
 
 pub(super) fn run(command: &mut Command) {

@@ -75,7 +75,7 @@ pub fn show(
     let folder = Folder::of(cwd);
     let now = now_millis();
     sweep_registry(&registry, now)?;
-    resolve(&registry, &folder, GENERAL, config.auto_bind, now)?;
+    resolve(&database, state, &folder, GENERAL, config.auto_bind, now)?;
     registry.atomically(|registry| {
         let binding = registry
             .binding(&folder.local_id)?

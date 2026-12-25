@@ -22,7 +22,9 @@ use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize, to_i64,
 };
 use crate::spaces::limits::{Limits, LimitsError};
-use crate::spaces::{self, GENERAL, ItemKind, SpaceError, Spaces, scoped, split_scoped};
+use crate::spaces::{
+    self, GENERAL, HUB_ACTOR, ItemKind, SpaceError, Spaces, limit_agent, scoped, split_scoped,
+};
 use crate::topics::{MAX_PATTERNS, parse_pattern};
 use crate::{StateDir, StorageError};
 
@@ -515,7 +517,8 @@ impl AgentRegistry {
     }
 
     /// Stores `definition` as the revision after `expected`, refusing with
-    /// [`AgentError::RevisionConflict`] when another write landed first.
+    /// [`AgentError::RevisionConflict`] when another write landed first. Its
+    /// limits hold at once in a conversation that runs on this machine.
     pub fn update(
         &mut self,
         id: &AgentId,
@@ -533,6 +536,8 @@ impl AgentRegistry {
             return Err(AgentError::RevisionConflict { expected, current });
         }
         let revision = insert_revision(&transaction, id, current + 1, definition, now_ms)?;
+        let home = spaces::home(&transaction, ItemKind::Agent, &id.to_string())?;
+        limit_agent(&transaction, id, &definition.limits, home, HUB_ACTOR)?;
         transaction.commit()?;
         Ok(revision)
     }
@@ -1696,6 +1701,31 @@ mod tests {
         assert_eq!(changed, 1);
         let current = registry.current(&agent).unwrap().unwrap();
         assert_eq!(current.definition, held_to(OTHER_EFFORT));
+    }
+
+    #[test]
+    fn new_limits_hold_in_the_conversation_this_machine_has() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        let session = SessionId::generate();
+        let bind = "INSERT INTO agent_sessions (agent_id, session_id, generation, bound_ms)
+                    VALUES (?1, ?2, 1, 0)";
+        registry
+            .database
+            .connection()
+            .execute(bind, [agent.to_string(), session.to_string()])
+            .unwrap();
+        let limited = AgentDefinition {
+            limits: limits(EFFORT),
+            ..definition()
+        };
+
+        let held = [(1, limited), (2, definition())].map(|(expected, definition)| {
+            registry.update(&agent, expected, &definition, NOW).unwrap();
+            registry.spaces().agent_limits(session).unwrap()
+        });
+
+        assert_eq!(held, [Some((agent.to_string(), limits(EFFORT))), None]);
     }
 
     #[test]

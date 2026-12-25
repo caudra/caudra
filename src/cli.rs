@@ -361,7 +361,7 @@ impl Cli {
                 || command.get_arguments().any(|arg| {
                     let id = arg.get_id().as_str();
                     matches.value_source(id) == Some(ValueSource::CommandLine)
-                        && !matches!(id, "incognito" | "model" | "provider_accounts")
+                        && !matches!(id, "incognito" | "model" | "provider_accounts" | "space")
                 }))
         {
             return Err(Self::command().error(ErrorKind::ArgumentConflict, INCOGNITO_CONFLICT));
@@ -3604,6 +3604,7 @@ mod tests {
 
     #[test_case(&[], true; "private_tab_only")]
     #[test_case(&["--model", "custom/model", "--account", "anthropic:auto"], true; "model_and_account")]
+    #[test_case(&["--space", "Acme"], true; "space")]
     #[test_case(&["--continue"], false; "no_resume")]
     #[test_case(&["--session", ATTACHED_SESSION], false; "no_saved_session")]
     #[test_case(&["--ephemeral"], false; "no_temp_database")]

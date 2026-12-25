@@ -1023,10 +1023,7 @@ impl Starter<'_> {
         reached(ctx, session, StartStep::Opening);
         let meta = request.meta.as_ref();
         let asked = requested_space(meta)?;
-        let mut space = entered(&ctx.storage, session.id(), asked, &request.cwd)?;
-        if let Some(agent) = &ctx.agent {
-            space = agent.limited(&space)?;
-        }
+        let space = entered(&ctx.storage, session.id(), asked, &request.cwd)?;
         let policy = ctx.params.model_policy.within(&space);
         let model = requested_model(&policy, &ctx.default_model, meta)?;
         let mode = match requested_mode(request.meta.as_ref())? {
@@ -1165,10 +1162,7 @@ impl Starter<'_> {
         };
         let held = handed.as_ref().and_then(HandedSession::space);
         let space = match &ctx.agent {
-            Some(agent) => {
-                let space = entered(&ctx.storage, session.id(), Some(agent.space), &cwd)?;
-                agent.limited(&space)?
-            }
+            Some(agent) => entered(&ctx.storage, session.id(), Some(agent.space), &cwd)?,
             None => reentered(&ctx.storage, session.id(), held, &cwd)?,
         };
         let policy = ctx.params.model_policy.within(&space);

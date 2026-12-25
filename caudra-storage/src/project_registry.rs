@@ -256,7 +256,11 @@ const TOUCH_BINDING: &str =
     "UPDATE project_bindings SET last_seen_ms = max(last_seen_ms, ?2) WHERE local_id = ?1";
 const MARK_ONE_ABSENT: &str = "UPDATE project_bindings SET state = 'absent', absent_ms = ?2 \
      WHERE local_id = ?1 AND state != 'absent'";
-const PRUNE_ABSENT: &str = "DELETE FROM project_bindings WHERE state = 'absent' AND absent_ms < ?1";
+/// Forgetting a folder of a space other than General would hand what is kept
+/// for it to General.
+const PRUNE_ABSENT: &str = "DELETE FROM project_bindings WHERE state = 'absent' AND absent_ms < ?1 \
+     AND NOT EXISTS (SELECT 1 FROM space_items \
+     WHERE kind = 'project' AND item = project_id AND access = 'home')";
 const FORGET_BINDING: &str = "DELETE FROM project_bindings WHERE local_id = ?1";
 
 const UPSERT_NODE_BINDING: &str = concat!(
@@ -482,6 +486,15 @@ impl ProjectRegistry<'_> {
         )?)
     }
 
+    /// The space `project` belongs to.
+    pub fn home(&self, project: ProjectId) -> Result<SpaceId, ProjectRegistryError> {
+        Ok(spaces::home(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+        )?)
+    }
+
     /// Stores a project as the registry that owns it holds it: its name,
     /// description, kind and revision replace the stored ones whatever
     /// revision those are at. An id merged into another is never stored
@@ -616,8 +629,7 @@ impl ProjectRegistry<'_> {
                 return Err(ProjectRegistryError::NotFound(id));
             }
         }
-        let home = |id: ProjectId| spaces::home(&transaction, ItemKind::Project, &id.to_string());
-        if home(from)? != home(into)? {
+        if self.home(from)? != self.home(into)? {
             return Err(ProjectRegistryError::Apart { from, into });
         }
         spaces::forget(
@@ -833,7 +845,7 @@ impl ProjectRegistry<'_> {
         Ok(touched > 0)
     }
 
-    /// Forgets the folders absent since before `cutoff`.
+    /// Forgets the folders of General absent since before `cutoff`.
     pub fn prune_absent_before(&self, cutoff: u64) -> Result<usize, ProjectRegistryError> {
         Ok(self
             .connection
@@ -1759,6 +1771,24 @@ mod tests {
         );
         assert!(registry.forget_binding(OTHER_LOCAL_ID).unwrap());
         assert!(registry.bindings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_kept_for_a_folder_of_another_space_stays_with_it_while_it_is_absent() {
+        let (_temp, database) = open();
+        let (projects, _) = apart(&database);
+        let registry = database.project_registry();
+        for (folder, project) in [LOCAL_ID, OTHER_LOCAL_ID].into_iter().zip(projects) {
+            let bound = decision(BindingState::Bound, Some(project));
+            registry.upsert_binding(&binding(folder, bound)).unwrap();
+            registry.mark_absent(folder, EARLY).unwrap();
+        }
+
+        assert_eq!(registry.prune_absent_before(LATEST).unwrap(), 1);
+
+        let kept = registry.binding(LOCAL_ID).unwrap().unwrap();
+        assert_eq!(kept.decision.project, Some(projects[0]));
+        assert_eq!(registry.binding(OTHER_LOCAL_ID).unwrap(), None);
     }
 
     #[test]

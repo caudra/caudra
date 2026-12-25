@@ -7,6 +7,7 @@
 //! block on the database and on git, so callers keep them off async
 //! executors.
 
+mod holders;
 mod manage;
 mod marker;
 pub mod matching;
@@ -14,7 +15,7 @@ pub mod operator;
 mod resolve;
 pub mod sync;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -23,6 +24,7 @@ use caudra_config::projects::AUTO_BIND_DEFAULT;
 use caudra_files::fs::confined;
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
+use caudra_storage::checkout::{self, Checkout};
 use caudra_storage::id::SpaceId;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver, Subpath};
@@ -30,12 +32,17 @@ use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind, ProjectRegistry,
     ProjectRegistryError,
 };
-use caudra_storage::projects::{local_project_id, project_root, state_root};
+use caudra_storage::projects::{
+    self as stored, AdoptReport, local_project_id, project_id, project_root, state_root,
+};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::{GENERAL, ItemKind};
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 use tracing::warn;
 
+pub use holders::BoundFolders;
+pub(crate) use holders::{BoundFolder, holding, kept_access};
 pub use manage::{
     FolderStatus, ListedProject, NamedProject, ProjectList, ProjectStatus, bind_named, list,
     lookup, merge, rename, show,
@@ -43,7 +50,7 @@ pub use manage::{
 pub use marker::{MARKER_PATH, write_marker};
 
 use matching::evidence;
-use resolve::Resolver;
+use resolve::{Resolver, current_match};
 
 const SUBPATH_SEPARATOR: &str = "/";
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -51,13 +58,13 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const TOUCH_AFTER_MS: u64 = HOUR_MS;
 /// How old a folder's fingerprint gets before a lookup takes it again.
 const RECHECK_AFTER_MS: u64 = 24 * HOUR_MS;
-/// How long an absent folder is kept before it is forgotten.
+/// How long an absent folder of General is kept before it is forgotten.
 const PRUNE_AFTER_MS: u64 = 90 * 24 * HOUR_MS;
 /// The issuer of a project first known from a checkout's marker.
 const MARKER_ISSUER: &str = "marker";
 /// The revision of a project taken under an id issued elsewhere.
 const ADOPTED_REVISION: u64 = 1;
-const GIT_MARKER: &str = ".git";
+pub(crate) const GIT_MARKER: &str = ".git";
 const UNKNOWN_NAME: &str = "no project named";
 const AMBIGUOUS_NAME: &str = "more than one project is named";
 const CHOOSE_ID: &str = "choose an id";
@@ -151,8 +158,8 @@ fn kept(state: &StateDir) -> Arc<Resolver> {
     Arc::clone(resolver)
 }
 
-/// Marks absent the folders whose checkout is gone, and forgets the absent
-/// ones not seen for 90 days.
+/// Marks absent the folders whose checkout is gone, and forgets those of
+/// General that were absent for 90 days.
 pub fn sweep(state: &StateDir, now: u64) -> Result<(), ProjectsError> {
     sweep_registry(&open(state)?.project_registry(), now)
 }
@@ -193,6 +200,36 @@ fn bind_with_marker(
     })
 }
 
+/// Stores whether `cwd`'s folder `belongs` to `project`, as the user answered
+/// when asked about a match Caudra made by itself. `false`, and nothing
+/// changes, when that match no longer stands.
+pub fn answer(
+    state: &StateDir,
+    cwd: &Path,
+    project: ProjectId,
+    belongs: bool,
+) -> Result<bool, ProjectsError> {
+    let database = open(state)?;
+    let folder = Folder::of(cwd);
+    let fingerprint = fingerprint(&folder.tree);
+    let now = now_millis();
+    database.project_registry().atomically(|registry| {
+        let matched = current_match(registry, &folder, registry.binding(&folder.local_id)?)?;
+        if !matched.is_some_and(|matched| matched.project == project && !matched.confirmed) {
+            return Ok(false);
+        }
+        let decision = match belongs {
+            true => {
+                registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+                bound(project, DecidedBy::Operator)
+            }
+            false => refused(),
+        };
+        settle(registry, &folder, decision, &fingerprint, now)?;
+        Ok(true)
+    })
+}
+
 /// Refuses every project for `cwd`'s folder, as the operator decided, so no
 /// evidence binds it again.
 pub fn unbind(state: &StateDir, cwd: &Path) -> Result<(), ProjectsError> {
@@ -214,34 +251,54 @@ pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsE
         .binding(&Folder::of(cwd).local_id)?)
 }
 
-/// A folder of this machine and the project it is bound to.
-pub(crate) struct BoundFolder {
-    pub(crate) local_id: String,
-    pub(crate) root: PathBuf,
-    pub(crate) project: ProjectId,
+/// Every folder of this machine that Caudra knows, without deciding anything.
+pub(crate) fn bound_folders(state: &StateDir) -> Result<BoundFolders, ProjectsError> {
+    kept(state).with_registry(|registry| Ok(BoundFolders::read(registry)?))
 }
 
-/// Every folder of this machine that is bound to a project, without deciding
-/// anything.
-pub(crate) fn bound_folders(state: &StateDir) -> Result<Vec<BoundFolder>, ProjectsError> {
-    kept(state).with_registry(|registry| {
-        let aliases: HashMap<_, _> = registry.aliases()?.into_iter().collect();
-        let folders = registry.bindings()?.into_iter().filter_map(|binding| {
-            let project = binding.decision.project?;
-            Some(BoundFolder {
-                local_id: binding.local_id,
-                root: binding.root.into(),
-                project: *aliases.get(&project).unwrap_or(&project),
+/// Where the sessions of this machine work, by the id their notes are kept
+/// under and by the one they were kept under before a repository was made around
+/// the folder.
+pub(crate) fn session_folders(state: &StateDir) -> Result<HashMap<String, PathBuf>, ProjectsError> {
+    let sessions = open(state)?.local_session_locations()?;
+    let folders: BTreeSet<_> = sessions.into_iter().map(|session| session.cwd).collect();
+    let places = |folder: String| {
+        let folder = Path::new(&folder);
+        let place = canonicalize_clean(folder);
+        [
+            (local_project_id(folder), state_root(&place)),
+            (project_id(folder), place),
+        ]
+    };
+    Ok(folders.into_iter().flat_map(places).collect())
+}
+
+/// Imports the notes and plans the linked checkout at `cwd` kept before it
+/// shared those of its repository, once. Those of another space stay where they
+/// are: an agent can write the files that link a folder to its own repository.
+/// Blocks.
+pub fn adopt_checkout_state(state: &StateDir, cwd: &Path) -> Result<AdoptReport, ProjectsError> {
+    let Some(linked) = checkout::discover(cwd).filter(Checkout::is_linked) else {
+        return Ok(AdoptReport::default());
+    };
+    let tree = open(state)?
+        .spaces()
+        .tree()
+        .map_err(ProjectRegistryError::from)?;
+    if tree.is_divided() {
+        let folders = bound_folders(state)?;
+        let home = |local_id: &str, place: &Path| {
+            let keeper = folders.keeper(local_id, Some(place));
+            keeper.map_or(GENERAL, |project| {
+                tree.home(ItemKind::Project, &project.to_string())
             })
-        });
-        Ok(folders.collect())
-    })
-}
-
-/// The checkout `cwd` is in, with the local id its folder is bound under.
-pub(crate) fn checkout_of(cwd: &Path) -> (PathBuf, String) {
-    let folder = Folder::of(cwd);
-    (folder.tree, folder.local_id)
+        };
+        let own = home(&project_id(&project_root(cwd)), &linked.root);
+        if own != home(&local_project_id(cwd), &linked.main_root) {
+            return Ok(AdoptReport::default());
+        }
+    }
+    Ok(stored::adopt_checkout_state(state, cwd).map_err(SessionError::from)?)
 }
 
 fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
@@ -301,13 +358,13 @@ fn project_kind(fingerprint: &Fingerprint) -> ProjectKind {
 }
 
 /// A working directory as binding sees it.
-struct Folder {
+pub(crate) struct Folder {
     /// The checkout the directory is in, which the fingerprint and the
     /// marker come from.
-    tree: PathBuf,
+    pub(crate) tree: PathBuf,
     /// Where the checkout's state lives: a linked worktree's main checkout.
-    state_root: PathBuf,
-    local_id: String,
+    pub(crate) state_root: PathBuf,
+    pub(crate) local_id: String,
     subpath: Subpath,
 }
 
@@ -322,7 +379,7 @@ impl Folder {
     /// `cwd` with its path made canonical, so every spelling of a folder
     /// lands on one binding. A directory without a repository above it
     /// belongs to the nearest marked directory it is in, if any.
-    fn of(cwd: &Path) -> Self {
+    pub(crate) fn of(cwd: &Path) -> Self {
         let cwd = canonicalize_clean(cwd);
         let root = project_root(&cwd);
         let plain = root == cwd && !cwd.join(GIT_MARKER).exists();
@@ -395,16 +452,18 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    use caudra_storage::board::NewCard;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::ProjectRecord;
+    use caudra_storage::projects::project_document_dirs;
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
-    use caudra_storage::spaces::{GENERAL, ItemKind};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::StoredSession;
+    use crate::code::board::repository_key;
     use crate::spaces::tests::space;
 
     const ACTOR: &str = "test";
@@ -423,6 +482,8 @@ mod tests {
     const SOURCE: &str = "src";
     const SOURCE_SUBPATH: &str = "src/";
     const NAME: &str = "repo";
+    const OWNER: &str = "owner";
+    const NOTE: &str = "note.md";
     const START: u64 = 1_000_000;
     const SAME_PROJECT: &str = "both checkouts must bind to one project";
     const ONE_PROJECT: &str = "concurrent first lookups must create exactly one project";
@@ -525,6 +586,11 @@ mod tests {
             database.spaces().session_space(session).unwrap()
         }
 
+        fn home_of(&self, project: ProjectId) -> SpaceId {
+            let database = open(&self.state).unwrap();
+            database.project_registry().home(project).unwrap()
+        }
+
         fn projects(&self) -> Vec<ProjectRecord> {
             open(&self.state)
                 .unwrap()
@@ -576,6 +642,45 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    fn rebind(fixture: &Fixture, folder: &Path) {
+        let other = fixture.create_project();
+        bind(&fixture.state, folder, other, DecidedBy::Auto).unwrap();
+    }
+
+    fn confirm(fixture: &Fixture, folder: &Path) {
+        let project = fixture.binding(folder).decision.project.unwrap();
+        bind(&fixture.state, folder, project, DecidedBy::Operator).unwrap();
+    }
+
+    fn refuse(fixture: &Fixture, folder: &Path) {
+        unbind(&fixture.state, folder).unwrap();
+    }
+
+    #[test_case(|_, _| (), true ; "that_still_stands")]
+    #[test_case(rebind, false ; "replaced_by_another")]
+    #[test_case(confirm, false ; "the_user_confirmed")]
+    #[test_case(refuse, false ; "the_user_refused")]
+    fn an_answer_settles_only_the_match_it_is_about(meanwhile: fn(&Fixture, &Path), stands: bool) {
+        for belongs in [true, false] {
+            let fixture = Fixture::new();
+            let folder = fixture.folder(FIRST);
+            let project = fixture.create_project();
+            bind(&fixture.state, &folder, project, DecidedBy::Auto).unwrap();
+            meanwhile(&fixture, &folder);
+            let before = fixture.binding(&folder).decision;
+
+            let settled = answer(&fixture.state, &folder, project, belongs).unwrap();
+
+            let expected = match (stands, belongs) {
+                (true, true) => bound(project, DecidedBy::Operator),
+                (true, false) => refused(),
+                (false, _) => before,
+            };
+            assert_eq!(settled, stands);
+            assert_eq!(fixture.binding(&folder).decision, expected);
+        }
     }
 
     #[test_case(true, true ; "auto_bind_binds")]
@@ -678,6 +783,49 @@ mod tests {
             tree.home(ItemKind::Project, &found.project.to_string()),
             space
         );
+    }
+
+    #[test_case(DecidedBy::Operator ; "the_user_bound")]
+    #[test_case(DecidedBy::Auto ; "the_move_confirms")]
+    fn a_project_moves_with_the_sessions_of_the_folders_inside_one(by: DecidedBy) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(PLAIN);
+        let session = fixture.session_in(&fixture.folder(&format!("{PLAIN}/{SOURCE}")));
+        let project = fixture.create_project();
+        bind(&fixture.state, &folder, project, by).unwrap();
+        let space = space(&fixture.state, NAME);
+
+        operator::move_to_space(&fixture.state, project, space, ACTOR).unwrap();
+
+        assert_eq!(fixture.space_of(session), Some(space));
+    }
+
+    #[test_case(Fixture::folder ; "a_folder")]
+    #[test_case(|fixture, name| fixture.worktree_of(&fixture.repository(FIRST), name) ; "a_linked_checkout")]
+    fn a_move_confirms_no_folder_that_holds_one_of_another_space(
+        place: fn(&Fixture, &str) -> PathBuf,
+    ) {
+        let fixture = Fixture::new();
+        let outer = fixture.folder(PLAIN);
+        let inner = place(&fixture, &format!("{PLAIN}/{SOURCE}"));
+        let [ours, theirs] = [&outer, &inner].map(|folder| {
+            let project = fixture.create_project();
+            bind(&fixture.state, folder, project, DecidedBy::Marker).unwrap();
+            project
+        });
+        let [space, elsewhere] = [NAME, SECOND].map(|name| space(&fixture.state, name));
+        let decider_after = |moves: &[(ProjectId, SpaceId)]| {
+            for (project, space) in moves {
+                operator::move_to_space(&fixture.state, *project, *space, ACTOR).unwrap();
+            }
+            fixture.binding(&outer).decision.decided_by
+        };
+
+        let apart = decider_after(&[(theirs, elsewhere), (ours, space)]);
+        let together = decider_after(&[(theirs, space), (ours, space)]);
+
+        assert_eq!(apart, Some(DecidedBy::Marker));
+        assert_eq!(together, Some(DecidedBy::Operator));
     }
 
     #[test]
@@ -801,9 +949,137 @@ mod tests {
         let later = resolver.project_for(&root, GENERAL).unwrap();
 
         assert_eq!(later, made);
-        let tree = open(&fixture.state).unwrap().spaces().tree().unwrap();
-        let project = made.project.to_string();
-        assert_eq!(tree.home(ItemKind::Project, &project), space);
+        assert_eq!(fixture.home_of(made.project), space);
+    }
+
+    /// Keeps a note for `folder`, which makes it General's.
+    fn keep_a_note(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let [_, notes] = project_document_dirs(&fixture.state, folder);
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(NOTE), NOTE).unwrap();
+        GENERAL
+    }
+
+    /// Keeps a card for `folder`, which makes it General's.
+    fn keep_a_card(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let card = NewCard {
+            title: NAME.to_owned(),
+            ..NewCard::default()
+        };
+        let board = repository_key(folder).unwrap();
+        open(&fixture.state)
+            .unwrap()
+            .create_card(&board, card)
+            .unwrap();
+        GENERAL
+    }
+
+    /// Binds `folder` to a project of the space it returns, as the user.
+    fn bind_apart(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let project = fixture.create_project();
+        let owner = space(&fixture.state, OWNER);
+        bind(&fixture.state, folder, project, DecidedBy::Operator).unwrap();
+        operator::move_to_space(&fixture.state, project, owner, ACTOR).unwrap();
+        owner
+    }
+
+    /// [`bind_apart`] for the folder that `folder` is in.
+    fn bind_around(fixture: &Fixture, folder: &Path) -> SpaceId {
+        bind_apart(fixture, folder.parent().unwrap())
+    }
+
+    #[test_case(keep_a_note, false ; "notes_kept_and_no_match")]
+    #[test_case(keep_a_note, true ; "notes_kept_and_a_marker_nobody_knows")]
+    #[test_case(keep_a_card, false ; "cards_kept_and_no_match")]
+    #[test_case(keep_a_card, true ; "cards_kept_and_a_marker_nobody_knows")]
+    #[test_case(bind_around, false ; "inside_a_bound_folder_and_no_match")]
+    #[test_case(bind_around, true ; "inside_a_bound_folder_and_a_marker_nobody_knows")]
+    fn a_project_made_for_a_folder_belongs_to_the_owner_it_has(
+        own: fn(&Fixture, &Path) -> SpaceId,
+        marked: bool,
+    ) {
+        let fixture = Fixture::new();
+        let owner = own(&fixture, &fixture.folder(FIRST));
+        let root = fixture.repository(FIRST);
+        if marked {
+            write_marker(&root, ProjectId::generate(), false).unwrap();
+        }
+        let space = space(&fixture.state, NAME);
+
+        let made = shared(&fixture.state).project_for(&root, space).unwrap();
+
+        assert_eq!(fixture.home_of(made.project), owner);
+    }
+
+    #[test_case(keep_a_card, false ; "cards_kept_and_its_remote")]
+    #[test_case(keep_a_card, true ; "cards_kept_and_its_marker")]
+    #[test_case(bind_around, false ; "inside_a_bound_folder_and_its_remote")]
+    #[test_case(bind_around, true ; "inside_a_bound_folder_and_its_marker")]
+    fn a_project_of_another_space_is_only_suggested_for_a_folder_with_an_owner(
+        own: fn(&Fixture, &Path) -> SpaceId,
+        marked: bool,
+    ) {
+        let asking: [fn(SpaceId, SpaceId) -> SpaceId; 3] =
+            [|space, _| space, |_, owner| owner, |_, _| GENERAL];
+        for asking in asking {
+            let fixture = Fixture::new();
+            let first = fixture.repository(FIRST);
+            let space = space(&fixture.state, NAME);
+            let resolver = shared(&fixture.state);
+            let theirs = resolver.project_for(&first, space).unwrap().project;
+            let second = fixture.folder(SECOND);
+            match marked {
+                true => write_marker(&second, theirs, false).unwrap(),
+                false => drop(fixture.clone_of(&first, SECOND)),
+            }
+            let owner = own(&fixture, &second);
+
+            let found = resolver.project_for(&second, asking(space, owner));
+
+            let decision = fixture.binding(&second).decision;
+            assert_eq!(found, None);
+            assert_eq!(
+                (decision.state, decision.candidates),
+                (BindingState::Suggested, vec![theirs])
+            );
+            bind(&fixture.state, &second, theirs, DecidedBy::Operator).unwrap();
+            assert!(resolver.project_for(&second, space).unwrap().confirmed);
+        }
+    }
+
+    #[test_case(false ; "a_repository_of_nobody")]
+    #[test_case(true ; "one_general_keeps_notes_for")]
+    fn a_checkout_linked_into_a_folder_brings_along_only_what_is_nobodys(kept: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.worktree_of(&main, &format!("{PLAIN}/{WORKTREE}"));
+        let mut owner = bind_around(&fixture, &worktree);
+        if kept {
+            owner = keep_a_note(&fixture, &main);
+        }
+
+        let made = shared(&fixture.state).project_for(&worktree, GENERAL);
+
+        assert_eq!(fixture.home_of(made.unwrap().project), owner);
+    }
+
+    #[test_case(|_, _| GENERAL, 1 ; "of_nobody")]
+    #[test_case(bind_apart, 0 ; "of_another_space")]
+    #[test_case(bind_around, 0 ; "inside_a_folder_of_another_space")]
+    fn a_checkout_takes_its_notes_only_to_a_repository_of_the_same_space(
+        own: fn(&Fixture, &Path) -> SpaceId,
+        copied: usize,
+    ) {
+        let fixture = Fixture::new();
+        space(&fixture.state, NAME);
+        keep_a_note(&fixture, &fixture.folder(WORKTREE));
+        let main = fixture.repository(&format!("{PLAIN}/{FIRST}"));
+        let worktree = fixture.worktree_of(&main, WORKTREE);
+        own(&fixture, &main);
+
+        let adopted = adopt_checkout_state(&fixture.state, &worktree).unwrap();
+
+        assert_eq!(adopted.copied, copied);
     }
 
     #[test_case(true, BindingState::Bound ; "auto_bind_binds")]

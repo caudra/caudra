@@ -600,13 +600,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_review_covers_only_collections_of_the_projects_space() {
+    #[test_case(""; "in_its_folder")]
+    #[test_case("nested"; "in_a_folder_inside_it")]
+    fn a_review_covers_only_collections_of_the_projects_space(folder: &str) {
         let fixture = Fixture::new(DecidedBy::Operator);
+        let cwd = fixture.cwd.join(folder);
+        std::fs::create_dir_all(&cwd).unwrap();
         let team = everywhere_in(&fixture.state, TEAM, fixture.home);
-        let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).unwrap();
+        let local = MemoryStore::for_cwd(&fixture.state, &cwd).unwrap();
 
-        let covered = catalog(&fixture.state, &fixture.cwd).unwrap();
+        let covered = catalog(&fixture.state, &cwd).unwrap();
 
         let scopes: Vec<&String> = covered.keys().collect();
         assert_eq!(scopes, [team.scope(), local.scope()]);

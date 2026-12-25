@@ -160,7 +160,7 @@ The definition of a [persistent agent](/docs/messaging/#persistent-agents) can h
 caudra agents edit release --limits release.toml
 ```
 
-New limits hold from the next time mail wakes the agent. `caudra agents edit release --no-limits` removes them. Caudra refuses a `budget` in this file. Set `daily_usd` in the [definition](/docs/messaging/#chains-and-budgets) instead, or give the space of the agent a budget.
+The limits hold for the conversation of the agent however it is opened, also when you continue it yourself with `caudra --session`. New limits hold at once, also while the conversation is open. For an agent on another machine they hold from the next message that wakes it. `caudra agents edit release --no-limits` removes them. Caudra refuses a `budget` in this file. Set `daily_usd` in the [definition](/docs/messaging/#chains-and-budgets) instead, or give the space of the agent a budget.
 
 ## What an agent sees
 

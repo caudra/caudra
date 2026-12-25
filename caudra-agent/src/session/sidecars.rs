@@ -463,12 +463,13 @@ impl SessionSidecars {
             return;
         }
         let at_home = {
-            let (state, cwd, space) = (
+            let (state, cwd, memory, space) = (
                 state.clone(),
                 PathBuf::from(assembler.cwd()),
+                assembler.memory_store().cloned(),
                 base.space.clone(),
             );
-            smol::unblock(move || owns_project(&state, &cwd, &space)).await
+            smol::unblock(move || owns_project(&state, &cwd, memory.as_deref(), &space)).await
         };
         if !at_home {
             return;

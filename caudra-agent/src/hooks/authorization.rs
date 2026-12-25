@@ -2,6 +2,7 @@
 //! check weighs, and whether a person approved it or the rules settled it without asking.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use caudra_config::{CODE_TOOL_NAME, ToolKey};
 use caudra_hooks::spec::ARM_SCOPE_PREFIX;
@@ -13,8 +14,8 @@ use super::entry::HookEntry;
 use crate::decisions::{DecisionContext, Decisions};
 use crate::permissions::{
     DECISION_SOURCE_USER_ALWAYS, DECISION_SOURCE_USER_ONCE, DECISION_SOURCE_USER_SESSION,
-    PermissionExecutorKind, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-    PermissionRisk, PermissionSubject,
+    PermissionExecutorKind, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
+    PermissionResourceKind, PermissionRisk, PermissionSubject,
 };
 use crate::tools::native;
 use crate::tools::registry::{PermissionIntent, PermissionScopes};
@@ -55,6 +56,11 @@ pub trait HookRules: Send + Sync {
     /// Resolves once the permission mode, a rule or autopilot's engagement may have changed
     /// after it was called.
     fn changed(&self) -> Boxed<()>;
+
+    /// Refuses a `repository` that is not open to the agents of the session's space.
+    fn check_repository(&self, _repository: &Path) -> Result<(), PermissionPolicyError> {
+        Ok(())
+    }
 
     /// The session's decision engine, which `decide` and `rerank` ask without a prompt.
     fn decisions(&self) -> Option<Decisions> {

@@ -497,7 +497,7 @@ impl<'a> Editor<'a> {
                 }
                 let mut returning = BTreeSet::new();
                 for project in self.undone.iter().filter_map(project_in) {
-                    returning.extend(working_on(self.database, &self.sessions, project)?);
+                    returning.extend(working_on(self.database, &self.sessions, project, None)?);
                 }
                 spaces.undo(change, &returning, self.actor)?;
                 self.bring_later_sessions(spaces, before)?;
@@ -1071,6 +1071,7 @@ impl Names<'_> {
                 };
                 format!("{sessions} moved to {}", self.space(*after))
             }
+            Change::AgentLimits { agent } => format!("agent {agent} limits changed"),
             Change::Hub { hub, managing } => {
                 let manages = if *managing { "now" } else { "no longer" };
                 format!("the hub {hub} {manages} manages this machine")
@@ -1118,6 +1119,7 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::agents::{AgentDefinition, AgentSubscriptions, NewAgent, WakeLimits};
     use caudra_storage::id::AgentId;
+    use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
@@ -1450,28 +1452,31 @@ mod tests {
 
     /// Moves the project to another space, which it was `shared` with before,
     /// and back. Answers where a session from before the move works then, one
-    /// that joined the project after it, and one that left it for another
-    /// folder.
-    fn sessions_of_an_undone_move(shared: Option<Access>) -> [String; 3] {
+    /// in a folder inside the project's, one that joined the project after the
+    /// move, and one that left it for another folder.
+    fn sessions_of_an_undone_move(shared: Option<Access>) -> [String; 4] {
         let fixture = Fixture::new(DecidedBy::Operator);
         let project = fixture.project.to_string();
         fixture.share(ItemKind::Project, &project, shared);
-        let [first, left] = [(); 2].map(|()| store_session(&fixture, fixture.home));
+        let [first, inside, left] = [(); 3].map(|()| store_session(&fixture, fixture.home));
+        let work_in = |session, folder: PathBuf| {
+            fs::create_dir(&folder).unwrap();
+            change_session(&fixture.state, session, |session| {
+                session.cwd = folder.to_str().unwrap().to_owned();
+            });
+        };
+        work_in(inside, fixture.cwd.join("src"));
         let there = take(fixture.other, ItemKind::Project, &project);
         let moved = made(&fixture.state, there, true).unwrap().change.unwrap();
         let later = store_session(&fixture, fixture.other);
-        let elsewhere = fixture.cwd.with_file_name("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
-        change_session(&fixture.state, left, |session| {
-            session.cwd = elsewhere.to_str().unwrap().to_owned();
-        });
+        work_in(left, fixture.cwd.with_file_name("elsewhere"));
 
         made(&fixture.state, Edit::Undo { change: moved }, true).unwrap();
 
         let database = open(&fixture.state).unwrap();
         let tree = database.spaces().tree().unwrap();
         assert_eq!(tree.home(ItemKind::Project, &project), fixture.home);
-        [first, later, left].map(|session| {
+        [first, inside, later, left].map(|session| {
             let space = database.spaces().session_space(session).unwrap();
             tree.path(space.unwrap())
         })
@@ -1479,13 +1484,14 @@ mod tests {
 
     #[test]
     fn undoing_a_project_move_takes_later_sessions_along() {
-        assert_eq!(sessions_of_an_undone_move(None), [OUTER, OUTER, OTHER]);
+        let sessions = sessions_of_an_undone_move(None);
+        assert_eq!(sessions, [OUTER, OUTER, OUTER, OTHER]);
     }
 
     #[test]
     fn later_sessions_stay_where_the_project_is_shared() {
-        let shared = Some(Access::Use);
-        assert_eq!(sessions_of_an_undone_move(shared), [OUTER, OTHER, OTHER]);
+        let sessions = sessions_of_an_undone_move(Some(Access::Use));
+        assert_eq!(sessions, [OUTER, OUTER, OTHER, OTHER]);
     }
 
     #[test_case(false; "is_gone")]
@@ -1653,7 +1659,7 @@ mod tests {
                 )
             })
             .collect();
-        let folder = projects::checkout_of(&fixture.cwd).0;
+        let folder = projects::Folder::of(&fixture.cwd).tree;
         let expected = [
             (ItemKind::Project, PROJECT, folder.to_str().unwrap(), OUTER),
             (ItemKind::Computer, "", "", OUTER),
@@ -1729,6 +1735,17 @@ mod tests {
             true,
         )
         .unwrap();
+        let woken = WokenAgent {
+            id: &AgentId::generate(),
+            generation: 1,
+            name: ALIAS,
+            space: fixture.home,
+            limits: &from_value(json!({"effort": "low"})).unwrap(),
+        };
+        MailJournal::open(&fixture.state)
+            .unwrap()
+            .bind_session(&woken, &SessionId::generate(), 0)
+            .unwrap();
         made(
             &fixture.state,
             Edit::Delete {
@@ -1745,12 +1762,13 @@ mod tests {
             .iter()
             .map(|change| change.lines.as_slice())
             .collect();
-        let expected: [&[&str]; 7] = [
+        let expected: [&[&str]; 8] = [
             &[
                 "Caudra deleted",
                 "project api belongs to Client",
                 "app builds belongs to Client",
             ],
+            &["agent reviewer limits changed"],
             &["Caudra limits changed, paused"],
             &["topic releases of Caudra is no longer shared"],
             &["topic releases belongs to Caudra, shared with Client (use)"],
@@ -1762,7 +1780,7 @@ mod tests {
         let undo = told.changes.iter().map(|change| change.undo);
         assert_eq!(
             undo.collect::<Vec<_>>(),
-            [false, true, false, false, true, true, false]
+            [false, false, true, false, false, true, true, false]
         );
     }
 
