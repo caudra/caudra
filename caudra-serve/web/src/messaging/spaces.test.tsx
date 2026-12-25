@@ -11,6 +11,8 @@ import type { Activity, AgentView, Participant, Snapshot, WorkGroup } from "@/st
 import { CLIENT, NEW_SPACE, RELEASE, spacesHub, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
 
 const TOPIC = "ci.failures"
+/** A topic that only the session of the other space takes. */
+const BUILDS = "builds"
 const JOBS = "jobs"
 const MESSAGE = "The build fails."
 const LAPTOP = "node_laptop"
@@ -38,7 +40,7 @@ const topic = (name: string) => ({ name, count: 0, latest_ms: null, revision: 1,
 const post = (seq: number, on: string): Activity => ({
   seq, created_ms: 0, kind: "post", topic: on, sender: "Writer", sender_session: "s-writer", sender_handle: null, statuses: [], unread: false, node: null, node_label: null, replies: 0, skipped: 0, root_seq: null, parent_seq: null,
 })
-const status = (session: string, space: SpaceId): SessionStatus => ({ session, state: "idle", holder: "server", subagents: [], more: 0, space })
+const status = (session: string, space?: SpaceId | null): SessionStatus => ({ session, state: "idle", holder: "server", subagents: [], more: 0, space })
 
 /** What the hub answers to a change, but for one of an agent. */
 const SAVED: Record<string, unknown> = {
@@ -84,7 +86,7 @@ async function open(search: Record<string, string>, ...spaces: SpaceId[]) {
     },
   }, <MessagingPage />, { at: `/hub/messaging?${new URLSearchParams(search)}` })
   await act(async () => {
-    if (space) store.setState({ statuses: { "s-builder": status("s-builder", space) } })
+    if (space) store.setState({ statuses: { "s-writer": status("s-writer"), "s-builder": status("s-builder", space) } })
     await store.getState().refreshMessaging()
   })
   await flush()
@@ -94,6 +96,7 @@ async function open(search: Record<string, string>, ...spaces: SpaceId[]) {
 const text = () => document.body.textContent ?? ""
 const button = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent!.trim() === name)!
 const field = (label: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)
+const topicNames = () => [...document.querySelectorAll("button[aria-current] .font-medium")].map(({ textContent }) => textContent)
 const submit = () => act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
 
 const lists = (store: AppStore, change: Partial<Snapshot>) =>
@@ -170,11 +173,32 @@ test("a session moves to its space as soon as its status tells it", async () => 
   expect(field("Select Builder on Laptop")).not.toBeNull()
 })
 
+test.each<[string, Record<string, SessionStatus>]>([
+  ["it has no status", {}],
+  ["its status has none", { "s-builder": status("s-builder", null) }],
+])("a session whose space is not known, as %s, is neither in a topic of General nor brings one of its own", async (_, statuses) => {
+  const { store } = await open({ view: "topics", topic: TOPIC }, CLIENT)
+  await lists(store, { topics: [topic(TOPIC)], participants: [{ ...live("s-builder", "Builder"), topics: [TOPIC, BUILDS] }] })
+  await act(async () => store.setState({ statuses }))
+  expect([field("Select Builder on Laptop"), topicNames()]).toEqual([null, [TOPIC]])
+
+  await act(async () => store.setState({ statuses: { "s-builder": status("s-builder", CLIENT) } }))
+  expect([field("Select Builder on Laptop"), topicNames()]).toEqual([null, [TOPIC, `Client · ${TOPIC}`, `Client · ${BUILDS}`]])
+})
+
+test("the session of an agent is in the space of the agent, also while it has no status", async () => {
+  const { store } = await open({ view: "topics", topic: TOPIC }, CLIENT)
+  await lists(store, { participants: [{ ...live("s-docs", "Docs"), agent: "agt_docs" }, { ...live("s-qa", "Tester"), agent: "agt_qa" }] })
+  await act(async () => store.setState({ statuses: {} }))
+
+  expect(["Docs", "Tester"].map((name) => field(`Select ${name} on Laptop`) !== null)).toEqual([true, false])
+})
+
 test("a topic that only a subscription names is listed in the space of its subscriber, and a pattern is not", async () => {
   const { store } = await open({ view: "topics" }, CLIENT)
   await lists(store, { topics: [] })
 
-  expect([...document.querySelectorAll("button .font-medium")].map(({ textContent }) => textContent)).toEqual([TOPIC, `Client · ${TOPIC}`])
+  expect(topicNames()).toEqual([TOPIC, `Client · ${TOPIC}`])
 })
 
 test("an agent of another space keeps its bare topics and groups in what the hub takes back", async () => {

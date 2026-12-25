@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import type { ItemKind } from "@/inbox/api"
 import { GENERAL, type SpaceId } from "@/spaces/api"
+import { divided } from "@/spaces/model"
 import { scopedMemberships } from "@/spaces/names"
 import { readNames } from "@/spaces/place"
 import { sessionSpace } from "@/spaces/scope"
@@ -43,17 +44,20 @@ export function useReadNames(): (text: string) => string {
   return text => readNames(spaces, text)
 }
 
-/** The space each participant works in, as far as this page knows now: its agent's, else its session's. */
-function participantSpaces(state: AppState, { agents, participants }: Snapshot): SpaceId[] {
-  const ofAgents = new Map(agents.map(({ agent, space }) => [agent.id, space]))
-  return participants.map(({ agent, session }) => ofAgents.get(agent ?? "") ?? sessionSpace(state, state.known[session] ?? { id: session }) ?? GENERAL)
+/** The space each participant works in, as far as this page knows now: its agent's, else its session's. Null while
+ * nothing told it, unless there is only General. */
+function participantSpaces(state: AppState, { agents, participants }: Snapshot): (SpaceId | null)[] {
+  const ofAgents = new Map(agents.map(({ agent, space = GENERAL }) => [agent.id, space]))
+  const untold = state.spaces && divided(state.spaces) ? null : GENERAL
+  return participants.map(({ agent, session }) => ofAgents.get(agent ?? "") ?? sessionSpace(state, state.known[session] ?? { id: session, space: untold }) ?? untold)
 }
 
-/** `data` with each participant in the space that `spaces` has for it, and with the topics that only a subscription names. */
-function inSpaces(data: Snapshot, spaces: SpaceId[]): Snapshot {
-  const participants = data.participants.map((peer, index) => {
+/** `data` with each participant in the space that `spaces` has for it, and with the topics that only a subscription
+ * names. It leaves out a participant whose space is not known, as its topics would read as those of General. */
+function inSpaces(data: Snapshot, spaces: (SpaceId | null)[]): Snapshot {
+  const participants = data.participants.flatMap((peer, index) => {
     const space = spaces[index]!
-    return space === GENERAL ? peer : { ...scopedMemberships(peer, space), space }
+    return space === null ? [] : space === GENERAL ? [peer] : [{ ...scopedMemberships(peer, space), space }]
   })
   const topics = new Map(data.topics.map(topic => [topic.name, topic]))
   for (const name of [...participants.map(peer => peer.topics), ...data.agents.map(agent => agent.revision?.definition.topics ?? [])].flat()) {
