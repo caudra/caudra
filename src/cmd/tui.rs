@@ -1602,12 +1602,28 @@ fn run_incognito(cli: Cli) -> Result<Finish> {
     let config = resolve_config(settings, &ConfigFlags::of(&cli), &[], &cwd)?;
     super::configure_native_tools(&config);
     skill::refresh(ToolRegistry::global());
+    let named = cli.space.as_deref();
+    let space = settled_space(
+        named,
+        calling_session(),
+        &storage,
+        None,
+        &cwd,
+        ask_at_terminal,
+    )?;
+    let host = incognito_host(config, storage, &space);
+    caudra_ui::run_incognito(host, cwd.to_string_lossy().into_owned(), cli.model)?;
+    Ok(Finish::Exit(ExitCode::SUCCESS))
+}
+
+fn incognito_host(config: Config, storage: StateDir, space: &SpaceContext) -> IncognitoHost {
     let mut host = IncognitoHost::new(
         storage,
         Arc::clone(ToolRegistry::global_arc()),
         config.agent,
         Arc::new(config.provider.model_policy),
     );
+    host.space = Some(space.held().space());
     host.default_model = config.provider.default_model;
     host.thinking = config
         .always_thinking
@@ -1616,8 +1632,7 @@ fn run_incognito(cli: Cli) -> Result<Finish> {
         connect: config.provider.connect_timeout,
         stream: config.provider.stream_timeout,
     };
-    caudra_ui::run_incognito(host, cwd.to_string_lossy().into_owned(), cli.model)?;
-    Ok(Finish::Exit(ExitCode::SUCCESS))
+    host
 }
 
 pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
@@ -3151,6 +3166,16 @@ mod tests {
         .unwrap();
 
         assert_eq!(opened.held().limits().max_effort(), Some(EFFORT));
+    }
+
+    #[test]
+    fn an_incognito_chat_works_in_the_space_it_was_started_for() {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let space = SpaceContext::enter(&spaces.storage, None, spaces.outer).unwrap();
+
+        let host = incognito_host(test_config(), spaces.storage.clone(), &space);
+
+        assert_eq!(host.space, Some(spaces.outer));
     }
 
     #[test_case(|_| None, true; "in_any_space")]
