@@ -72,9 +72,8 @@ use caudra_apps::{
     McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest, Received,
     Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
-use caudra_config::limits::Refusal;
 use caudra_config::load_global_permissions;
-use caudra_config::spaces::SpaceContext;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::StateDir;
 use caudra_storage::apps::AppBinding;
 use caudra_storage::chains::day_of;
@@ -321,7 +320,13 @@ impl Commissioner {
         let stopped = match opened {
             Ok(session) => {
                 tracing::info!(%app, %trigger, %session, %cwd, ?model, "an app commissioned a session");
-                self.watch_first_turn(client, session.clone(), slot, Arc::clone(apps));
+                self.watch_first_turn(
+                    client,
+                    session.clone(),
+                    slot,
+                    space.clone(),
+                    Arc::clone(apps),
+                );
                 return Ok(session);
             }
             Err(stopped) => stopped,
@@ -361,14 +366,16 @@ impl Commissioner {
 
     /// Holds `slot` while the session's first turn runs: until its prompt is answered or the
     /// host asks the session's clients something. Once the prompt is answered, records in `apps`
-    /// how the turn ended, with its last reply. Once the connection is lost, holds `slot` until
-    /// the status feed sees the session do anything but work, and records nothing: the
-    /// commission stays open until the next server starts.
+    /// how the turn ended, with its last reply, as skipped while the app's `space` is paused.
+    /// Once the connection is lost, holds `slot` until the status feed sees the session do
+    /// anything but work, and records nothing: the commission stays open until the next server
+    /// starts.
     fn watch_first_turn(
         &self,
         mut client: Client,
         session: String,
         slot: Working,
+        space: SpaceContext,
         apps: Arc<Apps>,
     ) {
         let session_id = session.parse::<SessionId>().ok();
@@ -383,7 +390,8 @@ impl Commissioner {
                         drop(slot);
                         let outcome = turn_outcome(&answer);
                         let recorded = task::spawn_blocking(move || {
-                            apps.commission_finished(&session, outcome, Some(&reply), now_ms())
+                            let paused = space.current().ok().and_then(|view| space_pause(&view));
+                            apps.commission_finished(&session, outcome, Some(&reply), paused, now_ms())
                                 .inspect_err(|error| tracing::warn!(%session, %error, "could not record the end of a commissioned session's first turn"))
                         })
                         .await;
@@ -946,7 +954,7 @@ impl Triggers {
                 let context = dependencies.context(clock(), apps.stalled_after());
                 preflight(meta, revision, bindings, &context)
             };
-            let fired = match space_pause(&host.host) {
+            let fired = match space_pause(&host.host.space().held()) {
                 Some(paused) => apps.skip(occurrence, &self.holder, paused),
                 None => apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready),
             };
@@ -1005,24 +1013,24 @@ impl Triggers {
         }
     }
 
-    /// Offers the mail queued for agents again at the first pass, once the spaces or the UTC day
-    /// moved, since the pause or the budget that held it may be over, and after mail was held
-    /// because those could not be read.
+    /// Offers the mail queued for every agent again at the first pass and once the spaces or the
+    /// UTC day moved, since the pause or the budget that held it may be over. Any other pass
+    /// offers what [`MailRouter::offer_again`] does.
     fn offer_on_change(&self, mail: &MailIngress, now_ms: u64) -> Result<(), String> {
         let spaces = (mail.budgets.spaces())
             .and_then(SpaceContext::current)
             .map_err(|error| error.to_string())?;
         let now = Some((spaces.tree().revision(), day_of(now_ms)));
         let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
-        if mail.router.take_unread() {
-            *offered = None;
+        let drains = if *offered == now {
+            mail.router.offer_again()?
+        } else {
+            mail.router.offer_waiting()?
+        };
+        if let Some(drains) = drains {
+            self.commissioner.runtime.spawn(drains);
         }
-        if *offered != now {
-            if let Some(drains) = mail.router.offer_waiting()? {
-                self.commissioner.runtime.spawn(drains);
-            }
-            *offered = now;
-        }
+        *offered = now;
         Ok(())
     }
 
@@ -1104,13 +1112,14 @@ impl Triggers {
             .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the space of an app did not open for its webhook"))
             .ok()?;
         let policy = trigger_policy();
-        Some(apps.receive_webhook(app, trigger, delivery, &policy, &host, space_pause(&host)))
+        let paused = space_pause(&host.space().held());
+        Some(apps.receive_webhook(app, trigger, delivery, &policy, &host, paused))
     }
 }
 
-/// Why no trigger of the app `host` serves runs now, while the app's space is paused.
-fn space_pause(host: &AgentAppHost) -> Option<&'static str> {
-    matches!(host.space().check_running(), Err(Refusal::Paused { .. })).then_some(SPACE_PAUSED)
+/// Why no trigger of an app runs now, while the `space` the app belongs to is paused.
+fn space_pause(space: &SpaceView) -> Option<&'static str> {
+    space.check_running().is_err().then_some(SPACE_PAUSED)
 }
 
 /// The route webhook deliveries arrive on, which no device credential opens.
@@ -2335,6 +2344,15 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         assert_eq!(statuses, [RunStatus::Failed]);
     }
 
+    /// Waits until the end of a commissioned session's first turn is recorded.
+    fn await_end(runtime: &Runtime, triggers: &Triggers) {
+        runtime
+            .block_on(async {
+                time::timeout(HEARING_TIMEOUT, triggers.commissioner.ended.notified()).await
+            })
+            .expect(UNRECORDED);
+    }
+
     /// The logs of the app's finished handler's runs, after a pass that runs them.
     fn finished_logs(triggers: &Triggers, apps: &Apps, at: u64) -> Vec<String> {
         triggers.pass(at, &CancelToken::none());
@@ -2367,11 +2385,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let at = mid_hour();
 
         triggers.pass(at, &CancelToken::none());
-        runtime
-            .block_on(async {
-                time::timeout(HEARING_TIMEOUT, triggers.commissioner.ended.notified()).await
-            })
-            .expect(UNRECORDED);
+        await_end(&runtime, &triggers);
         let logs = finished_logs(&triggers, &apps, at);
 
         let [logs] = &logs[..] else {
@@ -2521,7 +2535,8 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             OccurrenceKind::Commission => {
                 let session = SessionId::generate().to_string();
                 apps.commissioned(APP, trigger, &session).unwrap();
-                apps.commission_finished(&session, CommissionOutcome::Completed, None, now_ms())
+                let completed = CommissionOutcome::Completed;
+                apps.commission_finished(&session, completed, None, None, now_ms())
                     .unwrap();
             }
         }
@@ -2540,6 +2555,50 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             .collect();
         assert_eq!(paused, [OccurrenceStatus::Skipped]);
         assert_eq!(trigger_runs(&apps, APP), []);
+    }
+
+    #[test]
+    fn a_commission_that_ends_during_a_pause_never_runs_its_handler() {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let mut fake = fake(
+            &runtime,
+            Script {
+                turn: Turn::Ends,
+                ..Script::default()
+            },
+        );
+        let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
+        fake.apps.publish(&bundle(&source), None, &[]).unwrap();
+        let (state, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
+        let home = move_out(&state);
+        (SessionDatabase::open_state(&state).unwrap().spaces())
+            .set_home(ItemKind::App, FINISHER, home, ACTOR)
+            .unwrap();
+        let connect = mem::replace(&mut fake.commissioner.connect, Box::new(|_, _, _| false));
+        let paused = state.clone();
+        fake.commissioner.connect = Box::new(move |input, output, controller| {
+            set_paused(&paused, home, true);
+            connect(input, output, controller)
+        });
+        let triggers = Triggers::new(state, fake.commissioner, None, None);
+        let at = mid_hour();
+
+        triggers.pass(at, &CancelToken::none());
+        await_end(&runtime, &triggers);
+        set_paused(&triggers.state_dir, home, false);
+
+        assert!(finished_logs(&triggers, &apps, at).is_empty());
+        let ended = (apps
+            .occurrences(FINISHER, HOURLY, None, PAGE)
+            .unwrap()
+            .into_iter())
+        .find(|occurrence| occurrence.kind == OccurrenceKind::Commission)
+        .unwrap();
+        assert_eq!(
+            (ended.status, ended.detail.as_deref()),
+            (OccurrenceStatus::Skipped, Some(SPACE_PAUSED))
+        );
     }
 
     #[test]

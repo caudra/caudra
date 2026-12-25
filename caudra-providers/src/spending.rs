@@ -86,17 +86,21 @@ async fn admit(
     Ok((space, held_to(&view, model, opts)))
 }
 
-/// Why requests to `model` wait in `space` now, which is paused or has spent a
-/// budget. Any other refusal lasts, so the request that meets it fails instead.
-/// Blocks on storage.
-pub fn held_back(space: &SpaceContext, model: &Model) -> Option<Refusal> {
+/// Why `model` may be sent no request in `space` now. Blocks on storage.
+pub fn refusal(space: &SpaceContext, model: &Model) -> Option<Refusal> {
     let spec = model.spec();
-    let refusal = |price| space.check_request(ModelUse::Chat, &spec, price).err();
-    let refused = match refusal(Price::Known)? {
-        Refusal::Spent { .. } => refusal(price(model))?,
-        refused => refused,
-    };
-    refused.is_temporary().then_some(refused)
+    let refused = |price| space.check_request(ModelUse::Chat, &spec, price).err();
+    match refused(Price::Known)? {
+        Refusal::Spent { .. } => refused(price(model)),
+        refusal => Some(refusal),
+    }
+}
+
+/// The [`refusal`] that requests to `model` wait for in `space`, which is
+/// paused or has spent a budget. Any other lasts, so the request that meets it
+/// fails instead.
+pub fn held_back(space: &SpaceContext, model: &Model) -> Option<Refusal> {
+    refusal(space, model).filter(Refusal::is_temporary)
 }
 
 /// Whether anyone knows what `model` costs. Only one that runs on the user's

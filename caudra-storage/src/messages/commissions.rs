@@ -199,10 +199,11 @@ const NOTE_COLUMNS: &str = "seq, kind, author, body, message_id, interrupt, crea
 /// Delivery statuses of mail the hub or the recipient still holds unread.
 const UNREAD_STATUSES: &str = "('pending', 'queued', 'held', 'unknown')";
 /// The requests that never reached their assignee, as the hub gave up on
-/// their mail, each with ?2 or ?3 and why. One past its deadline ?1 fails
-/// for that.
+/// their mail, each with ?2 or ?3. One past its deadline ?1 fails for that.
+/// Why the mail waited stays with the assignee, whose space the requester may
+/// not know.
 const LOST_REQUESTS: &str = "SELECT c.commission_id,
-         CASE o.outcome WHEN 'expired' THEN ?2 ELSE ?3 END || coalesce(': ' || o.reason, '')
+         CASE o.outcome WHEN 'expired' THEN ?2 ELSE ?3 END
      FROM mail_outcomes o JOIN commissions c ON c.commission_id = CASE
          WHEN NOT json_valid(o.delivery) THEN NULL
          WHEN json_extract(o.delivery, '$.commission.guidance') IS NULL
@@ -3427,11 +3428,7 @@ mod tests {
         assert_eq!(failed.len(), 1);
         assert_eq!(
             (failed[0].id, failed[0].state, failed[0].reason.clone()),
-            (
-                requested.id,
-                CommissionState::Failed,
-                Some(format!("{lost}: {PROBLEM}"))
-            )
+            (requested.id, CommissionState::Failed, Some(lost.into()))
         );
         let owed = fixture.commissions().due_outcomes(PAGE).unwrap();
         assert_eq!(owed.len(), 1);
