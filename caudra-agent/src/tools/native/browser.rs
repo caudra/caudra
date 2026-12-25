@@ -43,7 +43,9 @@ use crate::browser_run::{COMPOSE_SYSTEM, Driver, RunSpec};
 use crate::cancel::CancelToken;
 use crate::code::pdf::engine::IsolatedPdfExtractor;
 use crate::engine_run::{Clock, SideComposer, Sleep};
-use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
+use crate::permissions::{
+    PermissionResourceAccess, PermissionResourceKind, PermissionRisk, physical_boundary_check,
+};
 use crate::scratch;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent, Tool,
@@ -831,8 +833,8 @@ impl ToolInvocation for BrowserCall {
     }
 
     /// Asks to write the file a screenshot or a save writes, and to read each file an upload sends,
-    /// as the file tools ask. An upload asks at the risk of a write, since the page can send the
-    /// file anywhere.
+    /// as the file tools ask. A file written below the scratch root is judged like one in the
+    /// project. An upload asks at the risk of a write, since the page can send the file anywhere.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -850,7 +852,15 @@ impl ToolInvocation for BrowserCall {
                     .collect(),
                 _ => return Ok(None),
             };
-            let mut intent = filesystem_intent(PermissionResourceKind::File, &accesses, &cwd);
+            let root = scratch::permission_root()
+                .map(PathBuf::from)
+                .filter(|scratch| {
+                    written
+                        .as_deref()
+                        .is_some_and(|path| physical_boundary_check(scratch, path) == Some(true))
+                })
+                .unwrap_or(cwd);
+            let mut intent = filesystem_intent(PermissionResourceKind::File, &accesses, &root);
             intent.risk = PermissionRisk::High;
             Ok(Some(intent))
         })
@@ -1767,13 +1777,16 @@ mod tests {
     use caudra_browser::network::{StatusClass, StatusFilter};
     use caudra_browser::routes::Fulfill;
     use caudra_config::spaces::CallerSpace;
+    use caudra_config::{Effect, PermissionRule, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::sessions::PermissionMode;
     use caudra_storage::spaces::GENERAL;
 
     use super::testing::{installed, installed_answering};
     use super::*;
+    use crate::agent::tool_dispatch::{self, Emit};
     use crate::background::BackgroundTasks;
     use crate::code::hosted::HostedCall;
     use crate::code::module::HostModule;
@@ -1785,6 +1798,7 @@ mod tests {
 
     const NO_SERVER: &str = "no server runs";
     const SHOT_FILE: &str = "shots/page.png";
+    const SECRETS_FILE: &str = ".env";
     const UPLOAD_SELECTOR: &str = "#resume";
     const UPLOAD_NAME: &str = "resume.pdf";
     const UPLOAD_BYTES: &[u8] = b"%PDF-1.7 \xff\xfe";
@@ -2382,6 +2396,52 @@ mod tests {
             )]
         };
         assert_eq!(intent.map(|intent| intent.resources), file.map(written));
+    }
+
+    fn browser_allowed() -> Vec<PermissionRule> {
+        vec![PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: None,
+            effect: Effect::Allow,
+        }]
+    }
+
+    #[test_case(SHOT_FILE, PermissionMode::Auto, Vec::new(), true ; "auto_saves_it")]
+    #[test_case(SHOT_FILE, PermissionMode::Ask, browser_allowed(), true ; "a_rule_for_the_browser_covers_it")]
+    #[test_case(SHOT_FILE, PermissionMode::Ask, Vec::new(), false ; "without_a_rule_it_asks")]
+    #[test_case(SECRETS_FILE, PermissionMode::Auto, browser_allowed(), false ; "a_protected_file_asks")]
+    fn a_screenshot_into_the_scratch_directory_asks_as_one_into_the_project(
+        file: &str,
+        mode: PermissionMode,
+        rules: Vec<PermissionRule>,
+        saved: bool,
+    ) {
+        let project = TempDir::new().unwrap();
+        let scratch = TempDir::new_in(scratch::permission_root().unwrap()).unwrap();
+        let (_fake, _turn) = installed(
+            None,
+            AgentReply::Ok(json!({"tab": TAB, PNG_FIELD: STANDARD.encode(PNG)})),
+        );
+
+        for directory in [&scratch, &project] {
+            let path = directory.path().join(file);
+            let mut ctx = stub_ctx_in(project.path(), rules.clone());
+            super::super::register(&ctx.registry).unwrap();
+            ctx.permissions.set_session_mode(Some(mode.clone()));
+            ctx.hosted = Some(HostedCall::new(NAME, CALLED_AS.to_owned()));
+
+            let done = smol::block_on(tool_dispatch::run(
+                &ctx.registry,
+                None,
+                CALL.to_owned(),
+                NAME,
+                &json!({"action": "screenshot", "path": path}),
+                &ctx,
+                Emit::Silent,
+            ));
+
+            assert_eq!(path.exists(), saved, "{}", done.output.as_text());
+        }
     }
 
     #[test]
