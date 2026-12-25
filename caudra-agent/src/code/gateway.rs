@@ -1942,8 +1942,9 @@ pub(super) fn mode_refusal(ctx: &ToolContext, name: &str) -> Option<ScriptError>
 }
 
 /// Holds a call to the session's space, its mode and the plugins' tool guards, then asks as its
-/// plan says. The user consented to the calls of a `picked` MCP server, so no mode holds them and
-/// nobody is asked.
+/// plan says. The space may change while the question is open, so it holds the call again after a
+/// yes. The user consented to the calls of a `picked` MCP server, so no mode holds them and nobody
+/// is asked.
 async fn authorize(
     ctx: &ToolContext,
     name: &str,
@@ -1959,7 +1960,7 @@ async fn authorize(
     if !admitted && let Some(refusal) = mode_refusal(ctx, name) {
         return Err(refusal);
     }
-    guard_tool_call(ctx, || guarded, input)
+    guard_tool_call(ctx, || guarded.clone(), input)
         .await
         .map_err(|denial| refuse(denial.to_string()))?;
     let Some(enforcement) = permission.0 else {
@@ -2003,7 +2004,8 @@ async fn authorize(
             false,
         )
         .await
-        .map_err(|error| refuse(error.to_string()))
+        .map_err(|error| refuse(error.to_string()))?;
+    within_space(ctx, &guarded)
 }
 
 /// The call as the snippet made it, `history.read(ref="…", limit=5000)`, then the module's
@@ -2069,8 +2071,8 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
-    use caudra_storage::spaces::GENERAL;
     use caudra_storage::spaces::limits::{ItemSet, Limits};
+    use caudra_storage::spaces::{GENERAL, Space};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
@@ -2104,8 +2106,8 @@ mod tests {
     };
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
-        PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode, PermissionResource,
-        PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+        PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, PermissionMode,
+        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     };
     use std::borrow::Cow;
 
@@ -2118,7 +2120,7 @@ mod tests {
         ToolInvocation, ToolRegistry,
     };
     use crate::tools::test_support::{
-        guarded_permissions, stub_ctx, stub_ctx_with, stub_ctx_with_permissions,
+        guarded_permissions, stub_ctx, stub_ctx_asking, stub_ctx_with, stub_ctx_with_permissions,
     };
     use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolSource};
     use crate::types::ToolOutput;
@@ -3370,6 +3372,54 @@ mod tests {
 
         assert!(error.message.contains(&quoted), "{error:?}");
         assert_eq!(gateway.finish()[0].refusal, None);
+    }
+
+    /// The owner changes the space while the user is asked, then the user says yes. The question
+    /// about a resource does not tell which server it is on, so its module asks the space itself.
+    #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), |space| space.limits.tools = all_but(PLANNED_CALL), LimitPart::Tool, PLANNED_CALL ; "a_blocked_call")]
+    #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), |space| space.paused = true, LimitPart::Tool, PLANNED_CALL ; "a_paused_space")]
+    #[test_case(read_resource(), |space| space.limits.mcp_servers = all_but(NAMESPACE), LimitPart::McpServer, NAMESPACE ; "a_resource_of_a_blocked_server")]
+    fn a_yes_runs_nothing_the_space_refuses_by_then(
+        call: ScriptCall,
+        edit: fn(&mut Space),
+        part: LimitPart,
+        item: &str,
+    ) {
+        let (_state_dir, state, space) = general();
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
+        permissions.enter(&space);
+        let (event_tx, events) = flume::unbounded();
+        let mut ctx = stub_ctx_asking(
+            &AgentMode::Build,
+            Arc::clone(&permissions),
+            &EventSender::new(event_tx, 0),
+        );
+        ctx.space = space.clone();
+        let read = json!({"contents": []});
+        let server = resource_stub_session(ResourceLists::default(), read).within(&space);
+        let module = FakeModule::default();
+        let runs = Arc::clone(&module.runs);
+        let gateway = Gateway::new(
+            ctx,
+            vec![Arc::new(McpModule::new(server)), Arc::new(module)],
+        );
+
+        let yes = async {
+            let request = loop {
+                let event = events.recv_async().await.unwrap().event;
+                if let AgentEvent::PermissionRequest(request) = event {
+                    break request;
+                }
+            };
+            change(&state, GENERAL, edit);
+            assert!(permissions.answer(&request.id, PermissionAnswer::AllowOnce));
+        };
+        let (reply, ()) = smol::block_on(future::zip(invoke(&gateway, call), yes));
+
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let refusal = space.check(part, item).unwrap_err();
+        assert_eq!(reply.unwrap_err().message, refusal.to_string());
+        assert_eq!(gateway.finish()[0].refusal.as_deref(), Some(&refusal));
     }
 
     #[test_case(json!({}), Ok(()) ; "nobody_is_asked")]

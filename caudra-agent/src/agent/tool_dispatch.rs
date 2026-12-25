@@ -50,7 +50,7 @@ use crate::{
     AgentError, AgentEvent, CancelToken, LuaToolProvenance, TextOutput, ToolAccounting,
     ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use caudra_config::limits::LimitPart;
+use caudra_config::limits::{LimitPart, Refusal};
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
@@ -531,12 +531,8 @@ pub(crate) async fn run_screened(
     let started = Instant::now();
     let entry = registry.get(canonical);
     let local = ctx.local_tools.get(canonical);
-    let hosted = ctx
-        .hosted
-        .as_ref()
-        .is_some_and(|hosted| hosted.is_for(canonical));
+    let hosted = runs_for_module(ctx, canonical);
     let space_refusal = match (local, &entry) {
-        // The gateway held the module call to the space under the call's own name.
         _ if hosted => None,
         (Some(local), _) if local.is_required() => ctx.space.check_running().err(),
         (None, None) => ctx.space.check_running().err(),
@@ -588,10 +584,7 @@ pub(crate) async fn run_screened(
             done.into()
         }
         _ if let Some(refusal) = space_refusal => {
-            let mut done =
-                ToolDoneEvent::error(id, refusal.to_string()).with_failure(ToolFailure::Denied);
-            done.tool = Arc::from(canonical);
-            done.into()
+            refused_by_space(id, Arc::from(canonical), &refusal)
         }
         _ if !available => {
             let message = if ctx.policy().is_read_only()
@@ -1208,6 +1201,13 @@ async fn run_inner(
         if let Err(refusal) = enforced {
             invocation.abandon(ctx).await;
             return done_error(refusal.failure, refusal.message);
+        }
+        // The space may have changed while the permission question was open.
+        if !runs_for_module(ctx, name)
+            && let Err(refusal) = ctx.space.check(LimitPart::Tool, name)
+        {
+            invocation.abandon(ctx).await;
+            return refused_by_space(id, tool_id, &refusal);
         }
 
         let header_result = invocation
@@ -2022,6 +2022,22 @@ fn emit_raw_start(
     emit.deliver(ctx, start);
 }
 
+/// Whether `tool` runs for a module call, which the gateway holds to the space under the call's
+/// own name.
+fn runs_for_module(ctx: &ToolContext, tool: &str) -> bool {
+    ctx.hosted
+        .as_ref()
+        .is_some_and(|hosted| hosted.is_for(tool))
+}
+
+/// How a call ends that the session's space refuses. The words are the space's, so no plugin is
+/// named as their author.
+fn refused_by_space(id: String, tool: Arc<str>, refusal: &Refusal) -> DispatchResult {
+    let mut done = ToolDoneEvent::error(id, refusal.to_string()).with_failure(ToolFailure::Denied);
+    done.tool = tool;
+    done.into()
+}
+
 /// A name neither registered nor local is left for the dispatcher to report as unknown.
 fn available_for_dispatch(registry: &ToolRegistry, name: &str, ctx: &ToolContext) -> bool {
     if !ctx.local_tools.contains_key(name) && !registry.has(name) {
@@ -2639,7 +2655,8 @@ mod tests {
     use std::sync::{Arc, LazyLock, Weak};
 
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
-    use caudra_config::limits::{Blocked, LevelOwner, Refusal};
+    use caudra_config::limits::{Blocked, LevelOwner};
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         DefaultEffect, Effect, PermissionRule, PermissionsConfig, SHELL_SYNC_REQUIRED, ToolKey,
     };
@@ -2655,7 +2672,8 @@ mod tests {
     use caudra_storage::shell_history::ShellExecutionState;
     use caudra_storage::shell_runs::reading::read;
     use caudra_storage::shell_runs::{RunOutcome, ShellRun, ShellRuns};
-    use caudra_storage::spaces::limits::BlockedCall;
+    use caudra_storage::spaces::limits::{BlockedCall, ItemSet};
+    use caudra_storage::spaces::{GENERAL, Space};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_workspace::{RecordScope, WorkspaceError, WorkspacePath};
     use futures_lite::future::poll_once;
@@ -2672,11 +2690,13 @@ mod tests {
     use crate::cancel::CancelToken;
     use crate::code::output::CodeOutput;
     use crate::decisions::{Decisions, Taint};
+    use crate::hold::tests::change;
     use crate::peers::{AssignedWork, PeerHistoryPage, StoredPeerMessage, TopicActivity};
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
-        GuardCall, PERMISSION_DENIED_PREFIX, PermissionAuthorityProfile, PermissionManager,
-        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+        GuardCall, PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionAuthorityProfile,
+        PermissionManager, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
+        PermissionRisk,
     };
     use crate::shell_eta::MIN_TRAINING_RUNS;
     use crate::tools::native;
@@ -2685,7 +2705,7 @@ mod tests {
     use crate::tools::native::skill::SKILL_FILE;
     use crate::tools::registry::{PermissionIntent, ToolSource};
     use crate::tools::test_support::{
-        GUARDED_TOOL_NAME, GuardedMock, guarded_permissions, stub_ctx_in,
+        GUARDED_TOOL_NAME, GuardedMock, guarded_permissions, stub_ctx_asking, stub_ctx_in,
     };
     use crate::tools::{
         BATCH_TOOL_NAME, CODE_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING, SKILL_TOOL_NAME,
@@ -6670,6 +6690,54 @@ mod tests {
             assert!(permissions.answer("vouched-asks", crate::permissions::PermissionAnswer::Deny));
             assert!(task.await.is_error);
             assert!(!executed.load(Ordering::SeqCst));
+        });
+    }
+
+    /// The owner changes the space while the user is asked, then the user says yes.
+    #[test_case(|space| space.limits.tools = Some(ItemSet::Except([VOUCHED_TOOL.into()].into())) ; "a_blocked_tool")]
+    #[test_case(|space| space.paused = true ; "a_paused_space")]
+    fn a_yes_runs_nothing_the_space_refuses_by_then(edit: fn(&mut Space)) {
+        smol::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let state = StateDir::from_path(dir.path().join("state"));
+            let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+            let permissions = vouching_permissions(dir.path(), Vouch::None, Vec::new());
+            permissions.enter(&space);
+            let executed = Arc::new(AtomicBool::new(false));
+            let registry = vouched_probe_registry(&executed);
+            let (event_tx, events) = flume::unbounded();
+            let mut ctx = stub_ctx_asking(
+                &AgentMode::Build,
+                Arc::clone(&permissions),
+                &EventSender::new(event_tx, 0),
+            );
+            ctx.space = space.clone();
+
+            let input = json!({});
+            let call = run(
+                &registry,
+                None,
+                "asked".into(),
+                VOUCHED_TOOL,
+                &input,
+                &ctx,
+                Emit::Silent,
+            );
+            let yes = async {
+                let event = events.recv_async().await.unwrap().event;
+                let AgentEvent::PermissionRequest(request) = event else {
+                    panic!("expected a permission request, got {event:?}");
+                };
+                change(&state, GENERAL, edit);
+                assert!(permissions.answer(&request.id, PermissionAnswer::AllowOnce));
+            };
+            let (done, ()) = future::zip(call, yes).await;
+
+            assert!(!executed.load(Ordering::SeqCst));
+            assert_eq!(done.accounting.outcome, Some(LedgerOutcome::Denied));
+            let refusal = space.check(LimitPart::Tool, VOUCHED_TOOL).unwrap_err();
+            assert_eq!(done.output.as_text(), refusal.to_string());
+            assert_eq!(done.output.refusal(), Some(refusal));
         });
     }
 
