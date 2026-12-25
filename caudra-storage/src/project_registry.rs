@@ -620,7 +620,9 @@ impl ProjectRegistry<'_> {
     }
 
     /// Records that `alias` now resolves to `project`, as when this machine
-    /// adopts a hub's id. A project stored under `alias` merges into it.
+    /// adopts a hub's id. A project stored under `alias` merges into it and
+    /// hands over its space, unless a hub manages this machine. Then only the
+    /// hub says where `project` belongs.
     pub fn add_alias(
         &self,
         alias: ProjectId,
@@ -633,6 +635,14 @@ impl ProjectRegistry<'_> {
         }
         if exists(&transaction, alias)? && !exists(&transaction, project)? {
             return Err(ProjectRegistryError::NotFound(project));
+        }
+        if spaces::managed_by(&transaction)?.is_some() {
+            spaces::forget(
+                &transaction,
+                ItemKind::Project,
+                &alias.to_string(),
+                SPACE_ACTOR,
+            )?;
         }
         fold(&transaction, alias, project)?;
         transaction.commit()?;
@@ -1524,6 +1534,21 @@ mod tests {
         let ([local, hub], space) = apart(&database);
         database.project_registry().add_alias(local, hub).unwrap();
         assert_eq!(home_of(&database, hub), space);
+    }
+
+    #[test]
+    fn a_managed_machine_leaves_the_space_of_an_adopted_id_to_its_hub() {
+        let (_hub_temp, hub) = open();
+        let ([local, _], space) = apart(&hub);
+        let (_temp, machine) = open();
+        let tree = hub.spaces().tree_for(LOCAL_NODE).unwrap();
+        machine.spaces().install(HUB_NODE, &tree).unwrap();
+        assert_eq!(home_of(&machine, local), space);
+
+        let registry = machine.project_registry();
+        let adopted = registry.create(NAME, ProjectKind::Git, HUB_NODE, true);
+        registry.add_alias(local, adopted.unwrap().id).unwrap();
+        assert_eq!(machine.spaces().tree().unwrap().items().count(), 0);
     }
 
     #[test]

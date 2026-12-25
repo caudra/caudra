@@ -1101,23 +1101,25 @@ impl Spaces<'_> {
         })
     }
 
-    /// Gives each computer a machine reports the home it has there, unless its
-    /// home or shares ever changed here.
-    pub fn take_computers(
+    /// Gives each thing of `kind` a machine reports the home it has there,
+    /// unless its home or shares ever changed here. The caller leaves out
+    /// projects the machine did not issue, because they had a home here before.
+    pub fn take_homes(
         &self,
+        kind: ItemKind,
         homes: &BTreeMap<String, SpaceId>,
         actor: &str,
     ) -> Result<(), SpaceError> {
         self.write(|connection| {
             let mut decided = connection.prepare_cached(
                 "SELECT 1 FROM space_revisions WHERE change ->> '$.on' = 'item'
-                 AND change ->> '$.kind' = 'computer' AND change ->> '$.item' = ?1",
+                 AND change ->> '$.kind' = ?1 AND change ->> '$.item' = ?2",
             )?;
-            for (computer, space) in homes {
-                if !decided.exists(params![computer])?
+            for (item, space) in homes {
+                if !decided.exists(params![kind.as_str(), item])?
                     && let Some(space) = self.resolve(*space)?
                 {
-                    place(connection, ItemKind::Computer, computer, space, actor)?;
+                    place(connection, kind, item, space, actor)?;
                 }
             }
             Ok(())
@@ -1447,7 +1449,7 @@ fn hubs(connection: &Connection) -> Result<Vec<(String, bool)>, SessionError> {
         .collect::<Result<_, _>>()?)
 }
 
-fn managed_by(connection: &Connection) -> Result<Option<String>, SessionError> {
+pub(crate) fn managed_by(connection: &Connection) -> Result<Option<String>, SessionError> {
     let newest = hubs(connection)?.into_iter().next();
     Ok(newest.and_then(|(hub, managing)| managing.then_some(hub)))
 }
@@ -2447,22 +2449,21 @@ mod tests {
         change(&spaces, caudra).unwrap();
     }
 
-    #[test]
-    fn a_home_is_taken_once() {
+    #[test_case(ItemKind::Computer; "computer")]
+    #[test_case(ItemKind::Project; "project")]
+    fn a_home_is_taken_once(kind: ItemKind) {
         let (_directory, hub) = database();
         let [caudra, deleted] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
         let spaces = hub.spaces();
         spaces.delete(deleted, caudra, ACTOR).unwrap();
         let home_after = |reported| {
-            let homes = [(COMPUTER.to_owned(), reported)].into();
-            spaces.take_computers(&homes, ACTOR).unwrap();
-            spaces.tree().unwrap().home(ItemKind::Computer, COMPUTER)
+            let homes = [(NAME.to_owned(), reported)].into();
+            spaces.take_homes(kind, &homes, ACTOR).unwrap();
+            spaces.tree().unwrap().home(kind, NAME)
         };
         assert_eq!(home_after(UNKNOWN), GENERAL);
         assert_eq!(home_after(deleted), caudra);
-        spaces
-            .set_home(ItemKind::Computer, COMPUTER, GENERAL, ACTOR)
-            .unwrap();
+        spaces.set_home(kind, NAME, GENERAL, ACTOR).unwrap();
         assert_eq!(home_after(caudra), GENERAL);
     }
 
