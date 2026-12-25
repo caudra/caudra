@@ -2033,6 +2033,9 @@ pub enum TokenAction {
         /// The sender name recipients see for the token's messages
         #[arg(long, value_name = "LABEL", value_parser = parse_label, allow_hyphen_values = true)]
         label: String,
+        /// The space the token reaches, by name, path, or id; General by default. --to and --topic name what is in it
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
         #[command(flatten)]
         scopes: TokenScopeArgs,
         #[command(flatten)]

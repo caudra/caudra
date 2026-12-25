@@ -137,6 +137,7 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 | Flag | Description |
 |------|-------------|
 | `--label <LABEL>` | The sender name recipients see for the token's messages |
+| `--space <SPACE>` | With `create`, the [space](/docs/spaces/) the token reaches, `General` by default. `--to` and `--topic` then name what is in that space, without its name in front |
 | `--to <NAME>` | A messaging name the token may send to. Repeat for more |
 | `--topic <PATTERN>` | A topic pattern the token may publish to. Repeat for more |
 | `--policy <hold\|accept>` | `hold`, the default, holds every message for review. `accept` lets each recipient's inbound policy decide |
