@@ -2407,6 +2407,19 @@ mod tests {
         assert!(!tree.get(caudra).unwrap().paused);
     }
 
+    /// Without a space only the history tells whose limits General has.
+    #[test]
+    fn a_hub_may_change_the_limits_it_set_on_general() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        for limits in [low_effort(), Limits::default()] {
+            edit(&hub, GENERAL, |space| space.limits = limits.clone());
+            sync(&hub, &machine);
+            let tree = machine.spaces().tree().unwrap();
+            assert_eq!(tree.get(GENERAL).unwrap().limits, limits);
+        }
+    }
+
     #[test]
     fn a_hub_with_a_new_key_takes_its_spaces_back() {
         let (_hub_directory, hub) = database();
