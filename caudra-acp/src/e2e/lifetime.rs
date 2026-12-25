@@ -17,6 +17,7 @@ use caudra_link::Channel;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
+use caudra_storage::spaces::GENERAL;
 use serde_json::json;
 use smol::{Task, Timer, future};
 use test_case::test_case;
@@ -113,7 +114,10 @@ struct Joined {
 /// session's snapshot.
 fn joined(host: &Host, serving: Serving, cwd: &Path, tab: TabParams) -> Joined {
     let open = match serving {
-        Serving::Spawned => Open::New { cwd: cwd.into() },
+        Serving::Spawned => Open::New {
+            cwd: cwd.into(),
+            space: GENERAL,
+        },
         Serving::PublishedTab => {
             let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
             let lease =

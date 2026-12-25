@@ -14,7 +14,7 @@ use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, AgentMode};
 use caudra_providers::ThinkingConfig;
 use caudra_storage::atomic_write_permissions;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::PermissionMode;
 use color_eyre::Result;
 use color_eyre::eyre::{OptionExt, Report, WrapErr, bail};
@@ -45,6 +45,7 @@ pub(super) enum Handoff {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Fresh {
     cwd: PathBuf,
+    space: SpaceId,
     target: PlanTarget,
     header: String,
     content: String,
@@ -62,6 +63,7 @@ impl From<HostPlanHandoff> for Fresh {
         } = handoff.plan;
         Self {
             cwd: handoff.cwd,
+            space: handoff.space,
             target,
             header,
             content,
@@ -75,6 +77,7 @@ impl From<Fresh> for HostPlanHandoff {
     fn from(fresh: Fresh) -> Self {
         let Fresh {
             cwd,
+            space,
             target,
             header,
             content,
@@ -104,6 +107,7 @@ impl From<Fresh> for HostPlanHandoff {
                 header,
             },
             cwd,
+            space,
             max_permission_mode,
         }
     }
@@ -247,6 +251,7 @@ mod tests {
     use caudra_acp::native::HostPlanHandoff;
     use caudra_agent::AgentMode;
     use caudra_agent::tools::native::plan::PlanTarget;
+    use caudra_storage::id::SpaceId;
     use caudra_storage::sessions::PermissionMode;
 
     use super::{Fresh, Handoff};
@@ -258,8 +263,10 @@ mod tests {
 
     #[test]
     fn a_handed_off_plan_opens_on_the_same_run() {
+        let space = SpaceId::generate();
         let fresh = Fresh {
             cwd: PathBuf::from(CWD),
+            space,
             target: PlanTarget::Local(PathBuf::from(PLAN)),
             header: HEADER.to_owned(),
             content: CONTENT.to_owned(),
@@ -276,6 +283,7 @@ mod tests {
         assert_eq!(handoff.input.plan.as_ref(), Some(&target));
         assert_eq!(handoff.plan.target, target);
         assert_eq!(handoff.cwd, PathBuf::from(CWD));
+        assert_eq!(handoff.space, space);
         assert_eq!(handoff.max_permission_mode, Some(PermissionMode::Ask));
     }
 }

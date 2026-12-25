@@ -31,12 +31,15 @@ use caudra_hooks::snapshot::{HookEvent, PauseSource};
 use caudra_link::Channel;
 use caudra_providers::Timeouts;
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{PermissionMode, SessionLease};
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionLease};
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::tool_calls::AbandonReason;
 use flume::{Receiver, Sender};
 use futures::io::AsyncReadExt;
+use serde_json::json;
 use smol::{Task, Timer, future};
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
@@ -49,7 +52,7 @@ use crate::native::{
     BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, HostPlanHandoff, LinkControllers, LinkLimits,
     NO_HOST_LUA, NativeLink, OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError,
     WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest,
-    WireResult,
+    WireResult, WireTransition,
 };
 use crate::owner::NativeAttachment;
 use crate::policy::{
@@ -59,7 +62,9 @@ use crate::policy::{
 use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
-use crate::test_support::{FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC};
+use crate::test_support::{
+    ACTOR, CLIENT_SPACE, FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC, client_space,
+};
 
 const BEFORE_SUBSCRIBING: usize = 8;
 const RACING: usize = 256;
@@ -171,7 +176,16 @@ pub(super) fn host(serving: Serving, adjust: impl FnOnce(&mut AcpParams)) -> Hos
 /// serves it on a host serving tabs.
 fn opened(host: &Host, serving: Serving, cwd: &Path) -> (NativeAttachment, Option<Publication>) {
     match serving {
-        Serving::Spawned => (open(host, Open::New { cwd: cwd.into() }), None),
+        Serving::Spawned => (
+            open(
+                host,
+                Open::New {
+                    cwd: cwd.into(),
+                    space: GENERAL,
+                },
+            ),
+            None,
+        ),
         Serving::PublishedTab => {
             let attachment = tab(host, cwd);
             let id = session_of(&attachment);
@@ -373,7 +387,13 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
         let host = host(Serving::Spawned, |_| {});
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let opener = open(&host, Open::New { cwd: cwd.clone() });
+        let opener = open(
+            &host,
+            Open::New {
+                cwd: cwd.clone(),
+                space: GENERAL,
+            },
+        );
         let asked: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
         let asking = Arc::clone(&asked);
         let factory: ChangeServiceFactory = Arc::new(move |dir: &Path| {
@@ -414,7 +434,13 @@ fn a_link_sends_the_hosts_hooks_and_each_event_its_runtime_announces() {
         let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let opener = open(&host, Open::New { cwd });
+        let opener = open(
+            &host,
+            Open::New {
+                cwd,
+                space: GENERAL,
+            },
+        );
         let hooks = opener.reads.runtimes.hooks().expect(NO_HOOKS);
         smol::block_on(hooks.handle().booted());
         let joined_at = hooks.handle().state();
@@ -513,7 +539,13 @@ fn a_link_sends_the_mirror_a_runtime_restarted_by_a_move_published() {
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let (moved_to, _moved) = client.project(MOVED_TO);
-        let opener = open(&host, Open::New { cwd });
+        let opener = open(
+            &host,
+            Open::New {
+                cwd,
+                space: GENERAL,
+            },
+        );
         let hooks = opener.reads.runtimes.hooks().expect(NO_HOOKS);
         smol::block_on(hooks.handle().booted());
         let booted = hooks.handle().state();
@@ -1024,6 +1056,47 @@ fn remote_picks_and_settings_run_as_the_front_end_s_do() {
     });
 }
 
+/// A link moves a session and picks its model only within the session's space, as the front end
+/// that opened it does.
+#[test]
+fn a_link_keeps_a_session_within_its_space() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (theirs, _) = client.project(MOVED_TO);
+        let state = StateDir::resolve().unwrap();
+        client_space(&state, &theirs);
+        let blocked = json!({"models": {"chat": {"except": [OFFLINE_SPEC]}}});
+        let blocked = serde_json::from_value(blocked).unwrap();
+        SessionDatabase::open_state(&state)
+            .unwrap()
+            .spaces()
+            .update(GENERAL, None, ACTOR, |general| general.limits = blocked)
+            .unwrap();
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        let moved = WireOperation::Transition {
+            transition: WireTransition::Rebind { cwd: theirs },
+        };
+        let moved = ask(&mut hub, 1, moved);
+        let picked = WireOperation::CommitSelection {
+            spec: OFFLINE_SPEC.into(),
+            thinking: THINKING_OFF.into(),
+            fast: false,
+        };
+        let picked = ask(&mut hub, 2, picked);
+        drop((hub, running));
+        shut(host, opener);
+
+        let moved = moved.unwrap_err().to_string();
+        assert!(moved.contains(CLIENT_SPACE), "{moved}");
+        let picked = picked.unwrap_err().to_string();
+        assert!(picked.contains(OFFLINE_SPEC), "{picked}");
+    });
+}
+
 /// The Lua of a tab's host, which records each click it runs and adopts each fork as the
 /// session it already is.
 #[derive(Default)]
@@ -1346,7 +1419,14 @@ fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
             host_lua: Some(Arc::new(RunsForks(host.host.fork_runner())) as Arc<dyn HostLua>),
             ..TabParams::default()
         };
-        let opener = open_tab(&host, Open::New { cwd }, tab);
+        let opener = open_tab(
+            &host,
+            Open::New {
+                cwd,
+                space: GENERAL,
+            },
+            tab,
+        );
         let source = session_of(&opener);
         queue(&opener, PROMPT, AgentMode::Build);
         script.reply(Reply::Text(REPLY));
@@ -1369,8 +1449,8 @@ fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
 }
 
 /// A session of a host that runs its forks and fresh sessions itself, as `caudra serve` does,
-/// whose new sessions start in yolo. It runs in ask, which every cap admits.
-fn implementing_host() -> (Host, NativeAttachment, PathBuf, Script) {
+/// whose new sessions start in yolo. It works in `space` and runs in ask, which every cap admits.
+fn implementing_host(space: SpaceId) -> (Host, NativeAttachment, PathBuf, Script) {
     let host = host(Serving::Spawned, |params| {
         params.permission_mode = Some(PermissionMode::Yolo);
     });
@@ -1380,7 +1460,14 @@ fn implementing_host() -> (Host, NativeAttachment, PathBuf, Script) {
         host_lua: Some(Arc::new(RunsForks(host.host.fork_runner())) as Arc<dyn HostLua>),
         ..TabParams::default()
     };
-    let opener = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+    let opener = open_tab(
+        &host,
+        Open::New {
+            cwd: cwd.clone(),
+            space,
+        },
+        tab,
+    );
     opener
         .reads
         .permissions
@@ -1442,7 +1529,7 @@ fn open_sessions(host: &Host) -> HashSet<SessionId> {
 #[test]
 fn a_plan_across_a_link_starts_in_a_fresh_session_on_the_host() {
     super::isolated(|| {
-        let (host, opener, cwd, script) = implementing_host();
+        let (host, opener, cwd, script) = implementing_host(GENERAL);
         let source = session_of(&opener);
         let policy = opening_policy(true, true, PermissionMode::Auto, &cwd);
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
@@ -1472,6 +1559,32 @@ fn a_plan_across_a_link_starts_in_a_fresh_session_on_the_host() {
     });
 }
 
+/// A plan's fresh session works in the space of the session that wrote the plan, also in a folder
+/// whose own space is another.
+#[test]
+fn a_plan_across_a_link_stays_in_the_space_it_was_written_in() {
+    super::isolated(|| {
+        let elsewhere = TempDir::new().unwrap();
+        let space = client_space(&StateDir::resolve().unwrap(), elsewhere.path());
+        let (host, opener, cwd, script) = implementing_host(space);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+        script.reply(Reply::Text(REPLY));
+
+        let implemented = ask(&mut hub, 1, clear_and_implement(&cwd));
+        script.requested();
+        let fresh = implemented_session(&implemented)
+            .and_then(|fresh| join(&host, fresh).unwrap().reads.permissions.space());
+        drop((hub, running));
+        shut(host, opener);
+
+        assert_eq!(
+            fresh.map(|fresh| fresh.shown().space()),
+            Some(space),
+            "{implemented:?}"
+        );
+    });
+}
+
 /// R-4HANDOFFOP: a link that may not start a session, as the link limits turn new sessions off or
 /// the session works outside its roots, or whose cap runs no code a plan file needs, starts no
 /// session for a plan it hands over, and the session it joined runs on.
@@ -1485,7 +1598,7 @@ fn a_plan_a_link_may_not_start_starts_no_session(
     refusal: &str,
 ) {
     super::isolated(|| {
-        let (host, opener, cwd, _script) = implementing_host();
+        let (host, opener, cwd, _script) = implementing_host(GENERAL);
         let source = session_of(&opener);
         let policy = opening_policy(allow_new_sessions, inside_root, cap, &cwd);
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
@@ -1508,7 +1621,7 @@ fn a_plan_a_link_may_not_start_starts_no_session(
 #[test]
 fn a_fork_across_a_link_runs_no_higher_than_the_link_s_cap() {
     super::isolated(|| {
-        let (host, opener, cwd, script) = implementing_host();
+        let (host, opener, cwd, script) = implementing_host(GENERAL);
         queue(&opener, PROMPT, AgentMode::Build);
         script.reply(Reply::Text(REPLY));
         texts_until_reply(&opener.events, &mut opener.events.snapshot.sequence.clone());
@@ -1544,7 +1657,7 @@ fn a_fork_a_link_may_not_start_opens_no_session(
     refusal: &str,
 ) {
     super::isolated(|| {
-        let (host, opener, cwd, script) = implementing_host();
+        let (host, opener, cwd, script) = implementing_host(GENERAL);
         let source = session_of(&opener);
         queue(&opener, PROMPT, AgentMode::Build);
         script.reply(Reply::Text(REPLY));
@@ -1571,7 +1684,7 @@ fn a_fork_a_link_may_not_start_opens_no_session(
 #[test]
 fn a_plan_handed_over_again_after_a_lost_reply_starts_no_second_session() {
     super::isolated(|| {
-        let (host, opener, cwd, script) = implementing_host();
+        let (host, opener, cwd, script) = implementing_host(GENERAL);
         let source = session_of(&opener);
         let policy = opening_policy(true, true, PermissionMode::Auto, &cwd);
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));

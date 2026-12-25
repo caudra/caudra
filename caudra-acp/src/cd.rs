@@ -97,16 +97,12 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use caudra_agent::engine::run_in_process;
     use caudra_agent::headless::HeldRewinds;
-    use caudra_agent::projects;
     use caudra_agent::session::cd::CD_NOT_A_DIRECTORY;
     use caudra_agent::session::control::{ControlError, TransitionReceipt};
     use caudra_storage::StateDir;
-    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
-    use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace};
+    use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::spaces::GENERAL;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -116,7 +112,9 @@ mod tests {
     use crate::commands::CD_COMMAND;
     use crate::outbound::ConnectionId;
     use crate::policy::OUTSIDE_ROOTS;
-    use crate::test_support::{AgentQueue, PROMPT_ID, TestServer, settled};
+    use crate::test_support::{
+        AgentQueue, CLIENT_SPACE, PROMPT_ID, TestServer, client_space, settled,
+    };
 
     const SESSION_PROMPT: &str = "session/prompt";
     const NESTED: &str = "nested";
@@ -129,8 +127,6 @@ mod tests {
     const RUN: u64 = 1;
     const ASKED: &str = "the move";
     const STATE: &str = "state";
-    const CLIENT: &str = "Client";
-    const ACTOR: &str = "test";
 
     /// A session working in a directory holding [`NESTED`] and [`FILE`], whose moves wait on
     /// the test's answer.
@@ -262,33 +258,15 @@ mod tests {
 
     #[test]
     fn cd_into_a_project_of_another_space_is_refused() {
-        run_in_process();
         let mut moving = Moving::new();
         let state = StateDir::from_path(moving.dir.path().join(STATE));
-        let database = SessionDatabase::open_state(&state).unwrap();
-        let project = database
-            .project_registry()
-            .create(NESTED, ProjectKind::Folder, LOCAL_NODE, false)
-            .unwrap()
-            .id;
-        projects::bind(&state, &moving.nested(), project, DecidedBy::Operator).unwrap();
-        let client = NewSpace {
-            name: CLIENT.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let client = database.spaces().create(client, ACTOR).unwrap().id;
-        database
-            .spaces()
-            .set_home(ItemKind::Project, &project.to_string(), client, ACTOR)
-            .unwrap();
+        client_space(&state, &moving.nested());
         moving.test.session_mut().space = SpaceContext::enter(&state, None, GENERAL).unwrap();
 
         moving.cd(NESTED);
 
         let refused = moving.refusal();
-        assert!(refused.contains(CLIENT), "{refused}");
+        assert!(refused.contains(CLIENT_SPACE), "{refused}");
     }
 
     #[test_case(false ; "from_a_plain_client")]
