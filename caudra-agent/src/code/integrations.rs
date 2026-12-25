@@ -607,6 +607,7 @@ async fn send(
         identity: connection.identity,
         operation: checked.operation,
         timeout: checked.timeout,
+        follows_redirects: true,
     };
     let answer = smol::unblock(move || {
         AgentAppHost::new(SecretSources::default(), Some(connections), ctx.cancel).connection(call)

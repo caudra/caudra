@@ -276,6 +276,7 @@ mod tests {
                 max_body: MAX_JSON_BYTES,
             }),
             timeout: MAX_HTTP_TIMEOUT,
+            follows_redirects: true,
         }
     }
 

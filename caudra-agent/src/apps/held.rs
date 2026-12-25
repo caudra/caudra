@@ -23,6 +23,8 @@ const NAME_SEPARATOR: &str = ":";
 /// Where a page of a tracker's search has its issues.
 const ITEMS: &str = "items";
 const KEY: &str = "key";
+/// Between an owner and a name. Without one, a repository is named by its number on the service.
+const PATH_SEPARATOR: char = '/';
 
 /// `github:alice on github.com`: what limits name a connection by.
 pub fn limit_name(connection: &Available) -> String {
@@ -50,14 +52,23 @@ impl SpaceConnections {
         view.check_running()?;
         let limits = view.limits();
         limits.check(LimitPart::Connection, &limit_name(connection))?;
-        if let Operation::Request(request) = operation {
-            let path = path_segments(&request.path).unwrap_or_default();
-            let named =
-                integration(&connection.service).and_then(|service| service.repository_of(&path));
-            match named {
-                Some(repository) => limits.check(LimitPart::Repository, &repository)?,
-                None => limits.check_unnamed(LimitPart::Repository)?,
+        match operation {
+            Operation::Request(request) => {
+                let path = path_segments(&request.path).unwrap_or_default();
+                let named = integration(&connection.service)
+                    .and_then(|service| service.repository_of(&path));
+                match named {
+                    Some(repository) => limits.check(LimitPart::Repository, &repository)?,
+                    None => limits.check_unnamed(LimitPart::Repository)?,
+                }
             }
+            Operation::Issue {
+                repo: Some(repo), ..
+            }
+            | Operation::Search {
+                repo: Some(repo), ..
+            } if !repo.contains(PATH_SEPARATOR) => limits.check_unnamed(LimitPart::Repository)?,
+            Operation::Issue { .. } | Operation::Search { .. } => {}
         }
         Ok(view)
     }
@@ -95,6 +106,11 @@ impl Connections for SpaceConnections {
             Ok(view) => view,
             Err(failure) => return ConnectionAnswer::failed(failure),
         };
+        let limited = view.limits().limits_part(LimitPart::Repository);
+        let call = ConnectionCall {
+            follows_redirects: call.follows_redirects && !limited,
+            ..call
+        };
         let mut answer = self.saved.call(call, cutoff);
         if let Ok(ConnectionReply::Data(data)) = &mut answer.reply
             && let Err(blocked) = withhold(view.limits(), data)
@@ -124,6 +140,7 @@ fn withhold(limits: &EffectiveLimits, data: &mut Value) -> Result<(), Blocked> {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use caudra_apps::HttpAnswer;
     use caudra_apps::connections::check_direct;
     use serde_json::json;
     use test_case::test_case;
@@ -134,9 +151,11 @@ mod tests {
     const JIRA: &str = "jira";
     const ALICE: &str = "alice";
     const REPOSITORIES: &str = "repositories";
+    const FOLLOWS_REDIRECTS: &str = "follows_redirects";
     const TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Answers every typed operation with `data`.
+    /// Answers a typed operation with `data`, and a request with whether it may
+    /// follow a redirect.
     struct Saved {
         data: Value,
     }
@@ -155,9 +174,22 @@ mod tests {
             Ok([GITHUB, JIRA].map(saved).into())
         }
 
-        fn call(&self, _call: ConnectionCall, _cutoff: Arc<Cutoff>) -> ConnectionAnswer {
+        fn call(&self, call: ConnectionCall, _cutoff: Arc<Cutoff>) -> ConnectionAnswer {
+            let reply = match call.operation {
+                Operation::Request(_) => ConnectionReply::Http(HttpAnswer {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: json!({FOLLOWS_REDIRECTS: call.follows_redirects})
+                        .to_string()
+                        .into_bytes(),
+                    truncated: false,
+                }),
+                Operation::Issue { .. } | Operation::Search { .. } => {
+                    ConnectionReply::Data(self.data.clone())
+                }
+            };
             ConnectionAnswer {
-                reply: Ok(ConnectionReply::Data(self.data.clone())),
+                reply: Ok(reply),
                 hidden: Vec::new(),
             }
         }
@@ -181,11 +213,12 @@ mod tests {
             identity: ALICE.to_owned(),
             operation: check_direct(kind, payload).unwrap().operation,
             timeout: TIMEOUT,
+            follows_redirects: true,
         };
         let cutoff = Arc::new(Cutoff::new(Instant::now() + TIMEOUT));
         match connections.call(call, cutoff).reply {
             Ok(ConnectionReply::Data(data)) => Ok(data),
-            Ok(ConnectionReply::Http(_)) => unreachable!("it answers with data alone"),
+            Ok(ConnectionReply::Http(answer)) => Ok(serde_json::from_slice(&answer.body).unwrap()),
             Err(failure) => Err(failure.message),
         }
     }
@@ -218,6 +251,26 @@ mod tests {
         assert_eq!(answered.is_ok(), sent, "{answered:?}");
     }
 
+    #[test_case(json!({}), true; "without_limits")]
+    #[test_case(json!({REPOSITORIES: {"except": ["octo/secret"]}}), false; "within_repositories")]
+    fn no_redirect_leads_out_of_the_repositories(limits: Value, follows: bool) {
+        let connections = held(limits, json!({}));
+        let request = json!({"method": "GET", "path": "repos/octo/moved"});
+        let answered = answer(&connections, GITHUB, "request", request).unwrap();
+        assert_eq!(answered[FOLLOWS_REDIRECTS], follows);
+    }
+
+    #[test_case("issue", json!({"key": "1", "repo": "4711"}); "issue")]
+    #[test_case("search", json!({"query": "plan", "repo": "4711"}); "search")]
+    fn a_repository_named_by_its_number_is_refused(kind: &str, payload: Value) {
+        let data = json!({"key": "octo/secret#1"});
+        let unlimited = held(json!({}), data.clone());
+        answer(&unlimited, GITHUB, kind, payload.clone()).unwrap();
+        let limits = json!({REPOSITORIES: {"except": ["octo/blocked"]}});
+        let refused = answer(&held(limits, data), GITHUB, kind, payload).unwrap_err();
+        assert!(refused.contains("does not say which one"), "{refused}");
+    }
+
     #[test]
     fn a_search_leaves_out_what_an_issue_is_refused_for() {
         let limits = json!({REPOSITORIES: {"except": ["SECRET"]}});
@@ -229,7 +282,7 @@ mod tests {
             "search",
             json!({"query": "plan"}),
         );
-        assert_eq!(found.unwrap(), json!({"items": [issue("PLAN-1")]}));
+        assert_eq!(found.unwrap()[ITEMS], json!([issue("PLAN-1")]));
 
         let connections = held(limits, issue("SECRET-2"));
         let refused = answer(&connections, JIRA, "issue", issue("SECRET-2")).unwrap_err();
