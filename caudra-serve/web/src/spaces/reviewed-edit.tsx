@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { cn } from "cn"
 import { CheckIcon, XIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
@@ -9,22 +9,28 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { useDebounced } from "#web/hooks/use-debounced"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { BusyIcon } from "#web/memory/busy-icon"
+import { editFailure } from "#web/spaces/saved"
 import { Refused } from "@/lib/api"
 import { GONE, refusedField, STALE, type SpaceEdit, type Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
 import { affectedText, andMore, CANCEL, LINKED_SESSIONS, MACHINES_STOP, SPACE_CHANGED, TRY_AGAIN, WHO_THIS_AFFECTS } from "@/spaces/text"
-import { failureText, remoteMachines, useApp } from "@/store"
+import { remoteMachines, useApp } from "@/store"
 
 export const PREVIEW_DELAY_MS = 300
 const MOST_AFFECTED = 10
+const SERVER_ERROR = 500
 
 interface Failure {
   message: string
   /** The field of the edit that the server does not take, null when it refused the whole of it. */
   field: string | null
-  /** Whether no server answered, so the same request may still go through. */
-  unanswered: boolean
+  /** The status of the answer, null when no server gave one. */
+  status: number | null
 }
+
+/** Whether the same request may still go through: no server answered it, the server failed, or it knows newer spaces that
+ * the page has yet to read. */
+const mayPassLater = ({ status }: Failure) => status === null || status === STALE || status >= SERVER_ERROR
 
 export interface ReviewedEdit {
   /** What the edit does, as the newest preview says. An older draft's while `busy`. */
@@ -44,9 +50,10 @@ export interface ReviewedEdit {
 /**
  * Previews `edit` a moment after its last change, and saves it once the preview of that very draft is back. Null is a
  * draft with nothing to save. Callers build `edit` from the spaces in the store, so a change elsewhere makes it anew
- * and it is previewed again. `base` is what the edit replaces: the user is told when that changed meanwhile.
+ * and it is previewed again. `onSaved` says that it was saved. `leave` closes the dialog after that, unless the user went
+ * elsewhere meanwhile. `base` is what the edit replaces: the user is told when that changed.
  */
-export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Written) => void, base?: unknown): ReviewedEdit {
+export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Written) => void, leave: (written: Written) => void, base?: unknown): ReviewedEdit {
   const client = useApp((state) => state.spacesClient)
   const revision = useApp((state) => state.spaces?.revision)
   const reread = useApp((state) => state.refreshSpaces)
@@ -58,14 +65,21 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
   const [saving, setSaving] = useState(false)
   const [conflict, setConflict] = useState(false)
   const draft = edit === null || revision === undefined ? null : JSON.stringify({ edit, revision, attempt })
-  const settled = useDebounced(draft, PREVIEW_DELAY_MS)
+  const settled = useDebounced(saving ? null : draft, PREVIEW_DELAY_MS)
+  const open = useRef(false)
+  useEffect(() => {
+    open.current = true
+    return () => { open.current = false }
+  }, [])
 
   async function refused(error: unknown, draft: string) {
     const refusal = error instanceof Refused ? error : null
-    const message = failureText(error, checkSignIn) ?? ""
-    if (refusal?.status === GONE) toast.error(message)
-    if (refusal?.status === GONE || refusal?.status === STALE) await reread()
-    setFailed({ draft, failure: { message, field: refusal && refusedField(refusal), unanswered: refusal === null } })
+    const status = refusal && refusal.status
+    const message = editFailure(error, checkSignIn)
+    if (message === null) return
+    if (status === GONE || !open.current) toast.error(message)
+    if (status === GONE || status === STALE) await reread()
+    setFailed({ draft, failure: { message, field: refusal && refusedField(refusal), status } })
   }
 
   useEffect(() => {
@@ -91,6 +105,7 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
       const written = await client.write(edit, { revision: answer.written.revision, preview: false })
       await reread()
       onSaved(written)
+      if (open.current) leave(written)
     } catch (error) {
       await refused(error, answer.draft)
       if (error instanceof Refused && error.status === STALE) setConflict(true)
@@ -103,7 +118,7 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
     busy,
     ready: previewed && !saving,
     saving,
-    changed: !saving && (conflict || JSON.stringify(base) !== opened),
+    changed: !saving && failure?.status !== STALE && (conflict || JSON.stringify(base) !== opened),
     failure,
     save,
     retry: () => setAttempt(attempt + 1),
@@ -188,7 +203,7 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
                 tone="danger"
                 role="alert"
                 data-testid="space-edit-failed"
-                action={failure.unanswered && <Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={review.retry}>{TRY_AGAIN}</Button>}
+                action={mayPassLater(failure) && <Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={review.retry}>{TRY_AGAIN}</Button>}
               >
                 {failure.message}
               </Notice>

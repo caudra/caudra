@@ -2,23 +2,28 @@ import { afterEach, expect, test } from "bun:test"
 import { act, useState } from "react"
 
 import { PREVIEW_DELAY_MS, problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
-import { buttonNamed, click, flush, mount, pause, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
+import { buttonNamed, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import type { Limits, Written } from "@/spaces/api"
 import { partOf, spaceOf, withPart } from "@/spaces/model"
-import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, TRY_AGAIN } from "@/spaces/text"
+import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
 import { useApp } from "@/store"
 import { refused, RELEASE, spacesHub, TEST_SPACES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
-const PRECONDITION_FAILED = 412
+const SIGNED_OUT = 401
 const NOT_FOUND = 404
+const PRECONDITION_FAILED = 412
 const UNPROCESSABLE = 422
-const GONE_TEXT = "This space no longer exists."
+const SERVER_ERROR = 500
+const UNKNOWN_SPACE = `No space ${RELEASE}.`
 const BAD_NAME = "The entry has an empty name."
 const STOPPED = { session: "s1", name: "Fix the build", space: RELEASE, stops: false, loses: ["the tool shell"] }
 
 afterEach(unmount)
 
 const draft = (text: string) => type(testId("draft"), text)
+const stale = () => refused(PRECONDITION_FAILED, { error: SPACE_CHANGED, kind: "stale_revision" })
+/** What the dialog says of a refusal and of a change elsewhere. */
+const told = () => [...testIds("space-changed"), ...testIds("space-edit-failed")].map(({ textContent }) => textContent)
 
 /** Blocks one more tool in Release, as the dialog of a limit does. */
 function BlockTool({ onSaved }: { onSaved: (written: Written) => void }) {
@@ -27,6 +32,7 @@ function BlockTool({ onSaved }: { onSaved: (written: Written) => void }) {
   const review = useReviewedEdit(
     tool === "" ? null : { kind: "change", id: RELEASE, patch: { limits: withPart(limits, "tools", { except: [tool] }) } },
     onSaved,
+    () => undefined,
     partOf(limits, "tools"),
   )
   return (
@@ -77,7 +83,7 @@ test("a save at an old revision keeps the draft, says so, and goes through at th
   const { saved } = await open(hub)
   await draft("browser")
   await pause()
-  hub.write = ({ revision }) => (revision === '"12"' ? refused(PRECONDITION_FAILED, { error: SPACE_CHANGED, kind: "stale_revision" }) : written({ revision: 13, change: 41 }))
+  hub.write = ({ revision }) => (revision === '"12"' ? stale() : written({ revision: 13, change: 41 }))
   hub.view = withSpace(TEST_SPACES, RELEASE, { limits: { tools: { only: ["file_read"] }, effort: "low" } })
   await click(saveButton())
   expect(testId("space-changed")?.textContent).toBe(SPACE_CHANGED)
@@ -87,6 +93,39 @@ test("a save at an old revision keeps the draft, says so, and goes through at th
   await pause()
   await click(saveButton())
   expect(hub.sent.at(-1)).toMatchObject({ preview: false, revision: '"13"', body: { limits: { tools: { except: ["browser"] }, effort: "low" } } })
+  expect(saved).toHaveLength(1)
+})
+
+test("spaces that cannot be read again after that say it once, and are read when asked", async () => {
+  const hub = spacesHub()
+  await open(hub)
+  await draft("browser")
+  await pause()
+  hub.write = ({ revision }) => (revision === '"12"' ? stale() : written({ revision: 13 }))
+  hub.view = new Response("down", { status: SERVER_ERROR })
+  await click(saveButton())
+  expect(told()).toEqual([SPACE_CHANGED])
+
+  hub.view = withSpace(TEST_SPACES, RELEASE, { paused: true })
+  await click(buttonNamed(TRY_AGAIN))
+  await pause()
+  await pause()
+  expect([told(), saveButton().disabled]).toEqual([[SPACE_CHANGED], false])
+})
+
+test("a draft that is being saved is not previewed again, as it would clash with itself", async () => {
+  const save = Promise.withResolvers<Written>()
+  const hub = spacesHub({ write: ({ preview }) => (preview ? written() : save.promise) })
+  const { store, saved } = await open(hub)
+  await draft("browser")
+  await pause()
+  await click(saveButton())
+  hub.view = withSpace(TEST_SPACES, RELEASE, { limits: { tools: { except: ["browser"] } } })
+  await act(async () => store.getState().refreshSpaces())
+  await pause()
+  expect(hub.sent.map(({ preview }) => preview)).toEqual([true, false])
+  await act(async () => save.resolve(written({ revision: 13, change: 40 })))
+  await flush()
   expect(saved).toHaveLength(1)
 })
 
@@ -134,25 +173,33 @@ test("a value the server does not take is told at its field, and nothing can be 
 
 test("a space that is gone is said, and the spaces are read again without it", async () => {
   const said = toastsSaid()
-  const hub = spacesHub({ write: () => refused(NOT_FOUND, { error: GONE_TEXT, kind: "unknown_space" }) })
+  const hub = spacesHub({ write: () => refused(NOT_FOUND, { error: UNKNOWN_SPACE, kind: "unknown_space" }) })
   await open(hub)
   const before = hub.read.length
   await draft("shell")
   await pause()
-  expect(said()).toEqual([[GONE_TEXT, false]])
+  expect(said()).toEqual([[SPACE_GONE, false]])
   expect(hub.read.length).toBe(before + 1)
 })
 
-test("a preview that no server answered can be asked for again", async () => {
-  let down = true
-  const hub = spacesHub({ write: () => (down ? Promise.reject(new Error("Network error")) : written()) })
+test.each<[string, () => Promise<Response>]>([
+  ["no server answered", () => Promise.reject(new Error("The disk is full."))],
+  ["the server failed", async () => refused(SERVER_ERROR, { error: "The disk is full.", kind: "unreadable" })],
+])("a preview can be asked for again when %s", async (_, write) => {
+  const hub = spacesHub({ write })
   await open(hub)
   await draft("shell")
   await pause()
-  const failed = testId("space-edit-failed")!
-  expect(failed.textContent).toBe("Network error")
-  down = false
+  expect(told()).toEqual(["The disk is full."])
+  hub.write = () => written()
   await click(buttonNamed(TRY_AGAIN))
   await pause()
-  expect([shows("space-edit-failed"), saveButton().disabled]).toEqual([false, false])
+  expect([told(), saveButton().disabled]).toEqual([[], false])
+})
+
+test("a browser that was signed out shows no reason, as the sign-in page says it", async () => {
+  await open(spacesHub({ write: () => refused(SIGNED_OUT, { error: "Sign in first.", kind: "signed_out" }) }))
+  await draft("shell")
+  await pause()
+  expect([told(), saveButton().disabled]).toEqual([[], true])
 })

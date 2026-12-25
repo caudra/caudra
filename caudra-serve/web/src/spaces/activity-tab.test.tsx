@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 
 import { buttonNamed, click, openSpaces, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { ALL_SPACES, SPACE_HISTORY_PATH, type SpaceChange } from "@/spaces/api"
-import { andMore, CHANGES_FAILED, TRY_AGAIN, UNDID } from "@/spaces/text"
+import { andMore, CHANGE_FAILED, CHANGES_FAILED, TRY_AGAIN, UNDID } from "@/spaces/text"
 import { refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
@@ -18,6 +18,15 @@ const lastRead = (hub: SpacesHub) => hub.read.findLast((path) => path.startsWith
 const undoOf = (change: number) => testId("space-change-undo", document.querySelector(`[data-testid="space-change"][data-change="${change}"]`)!)
 
 afterEach(unmount)
+
+/** A hub whose history holds the change 9 and cannot be read until `repair`. */
+function brokenHistory() {
+  const hub = spacesHub({ history: { changes: [entry(9)], more: false } })
+  const { fetch } = hub
+  let down = true
+  hub.fetch = (path, init) => (down && path.startsWith(SPACE_HISTORY_PATH) ? Promise.resolve(new Response("down", { status: SERVER_ERROR })) : fetch(path, init))
+  return { hub, repair: () => { down = false } }
+}
 
 test("a change is undone after a look at what that does, unless it has no way back", async () => {
   const said = toastsSaid()
@@ -39,6 +48,17 @@ test("an undo that the server refuses says why and cannot be saved", async () =>
   await pause()
   expect(testId("space-edit-failed")?.textContent).toBe(CHANGED_AGAIN)
   expect(saveButton().disabled).toBe(true)
+})
+
+test("a change that does not load cannot be undone unseen", async () => {
+  const { hub, repair } = brokenHistory()
+  await openSpaces(hub, { undo: 9 })
+  await pause()
+  expect([testId("space-undo-failed")?.textContent, hub.sent.length, saveButton().disabled]).toEqual([CHANGE_FAILED, 0, true])
+  repair()
+  await click(buttonNamed(TRY_AGAIN))
+  await pause()
+  expect([testId("space-undo-lines")?.textContent, saveButton().disabled]).toEqual(["change 9", false])
 })
 
 test("older changes follow the ones shown, and stay when a new one comes", async () => {
@@ -79,14 +99,10 @@ test("a change made since the page last read the time was made now", async () =>
 })
 
 test("changes that do not load say so and are read again when asked", async () => {
-  const hub = spacesHub()
-  const { fetch } = hub
-  let down = true
-  hub.fetch = (path, init) => (down && path.startsWith(SPACE_HISTORY_PATH) ? Promise.resolve(new Response("down", { status: SERVER_ERROR })) : fetch(path, init))
+  const { hub, repair } = brokenHistory()
   await openSpaces(hub, { space: RELEASE, tab: "activity" })
   expect(testId("space-changes-failed")?.textContent).toBe(CHANGES_FAILED)
-  down = false
-  hub.history = { changes: [entry(9)], more: false }
+  repair()
   await click(buttonNamed(TRY_AGAIN))
   expect([shows("space-changes-failed"), shown()]).toEqual([false, [9]])
 })

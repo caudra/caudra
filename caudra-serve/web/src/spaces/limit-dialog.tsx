@@ -169,10 +169,8 @@ export function LimitDialog({ view, space, part, close }: { view: SpacesView; sp
   const unchanged = draft === null || JSON.stringify(draft) === JSON.stringify(own)
   const review = useReviewedEdit(
     unchanged ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, draft) } },
-    ({ change }) => {
-      said(limitsSaved(space.name), change)
-      close()
-    },
+    ({ change }) => said(limitsSaved(space.name), change),
+    close,
     own,
   )
   const field = `limits.${part}`

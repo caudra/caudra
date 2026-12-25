@@ -1,7 +1,8 @@
+import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { choose, click, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
-import { SPACES_PATH } from "@/spaces/api"
+import { choose, click, flush, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
+import { SPACES_PATH, type Written } from "@/spaces/api"
 import {
   affectedText,
   DELETE,
@@ -57,6 +58,14 @@ test("a space inside a paused one names it, and its button resumes that one", as
   expect(hub.sent.map(({ path, body }) => [path, body])).toEqual([[`${SPACES_PATH}/${CAUDRA}`, { paused: false }]])
 })
 
+test("a space that is paused itself and from outside stays paused once it is resumed, and the toast says so", async () => {
+  const said = toastsSaid()
+  const paused = withSpace(withSpace(TEST_SPACES, CAUDRA, { paused: true }), CANARY, { paused: true })
+  await openSpaces(spacesHub({ view: paused, write: saves(CANARY) }), { space: CANARY })
+  await click(testId("space-resume"))
+  expect(said()).toEqual([[resumedSpace("Canary", "Caudra"), true]])
+})
+
 test("only another name is previewed, and one that is taken is told at its field", async () => {
   const said = toastsSaid()
   const hub = spacesHub()
@@ -105,14 +114,20 @@ test.each([
 
 test("a deleted space says first that nothing brings it back, and the page shows where everything went", async () => {
   const said = toastsSaid()
-  const hub = spacesHub({ write: saves(RELEASE) })
-  const { router } = await openSpaces(hub, { space: RELEASE, tab: "activity" })
+  const save = Promise.withResolvers<Written>()
+  const hub = spacesHub({ write: ({ preview }) => (preview ? written() : save.promise) })
+  const { router, store } = await openSpaces(hub, { space: RELEASE, tab: "activity" })
   await pick(DELETE)
   expect(testId("space-delete")?.textContent).toContain(DELETE_DETAIL)
   await choose(testId("space-delete-into"), "Client")
   await pause()
-  hub.view = { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) }
   await click(saveButton())
+  hub.view = { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) }
+  await act(async () => store.getState().refreshSpaces())
+  await flush()
+  expect(["space-gone", "space-delete"].map((id) => shows(id))).toEqual([false, true])
+  await act(async () => save.resolve(written({ revision: 13, change: 40, space: CLIENT })))
+  await flush()
   expect(hub.sent.at(-1)).toEqual({ method: "DELETE", path: `${SPACES_PATH}/${RELEASE}?into=${CLIENT}`, revision: '"12"', preview: false, body: undefined })
   expect([router.state.location.search, shows("space-delete")]).toEqual([{ space: CLIENT, tab: "activity" }, false])
   expect(said()).toEqual([[deletedSpace("Release"), false]])

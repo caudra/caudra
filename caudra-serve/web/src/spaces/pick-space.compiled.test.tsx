@@ -24,7 +24,7 @@ async function picked(select: string) {
 
 test("the dialogs that move and share, as the React Compiler builds them, open before a space is picked", async () => {
   const hub = spacesHub()
-  await mount(hub, <SpaceMenu view={TEST_SPACES} space={RELEASE_SPACE} create={nothing} go={nothing} />)
+  await mount(hub, <SpaceMenu view={TEST_SPACES} space={RELEASE_SPACE} create={nothing} remove={nothing} />)
   await pickFromMenu(testId("space-more"), MOVE_SPACE)
   expect(await picked("space-move-into")).toBe(true)
   unmount()

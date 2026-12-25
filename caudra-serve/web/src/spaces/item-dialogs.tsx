@@ -47,10 +47,8 @@ export function MoveItemDialog({ view, item, close }: ItemDialogProps) {
   const into = others.find(({ id }) => id === chosen)
   const review = useReviewedEdit(
     into === undefined ? null : { kind: "hold", id: into.id, items: [refOf(item)], access: "home" },
-    ({ change }) => {
-      said(movedItems([item.name], into?.name ?? ""), change)
-      close()
-    },
+    ({ change }) => said(movedItems([item.name], into?.name ?? ""), change),
+    close,
     item.home,
   )
   const title = moveItemTitle(item.name)
@@ -69,10 +67,8 @@ export function ShareItemDialog({ view, item, close }: ItemDialogProps) {
   const into = others.find(({ id }) => id === chosen)
   const review = useReviewedEdit(
     into === undefined ? null : { kind: "hold", id: into.id, items: [refOf(item)], access },
-    ({ change }) => {
-      said(sharedItems([item.name], into?.name ?? ""), change)
-      close()
-    },
+    ({ change }) => said(sharedItems([item.name], into?.name ?? ""), change),
+    close,
     item.shared,
   )
   const title = shareItemTitle(item.name)
@@ -87,10 +83,7 @@ export function ShareItemDialog({ view, item, close }: ItemDialogProps) {
 
 export function StopSharingDialog({ space, item, close }: Omit<ItemDialogProps, "view"> & { space: SpaceView }) {
   const said = useSaidSaved()
-  const review = useReviewedEdit({ kind: "hold", id: space.id, items: [refOf(item)], access: null }, ({ change }) => {
-    said(stoppedSharing(item.name, space.name), change)
-    close()
-  })
+  const review = useReviewedEdit({ kind: "hold", id: space.id, items: [refOf(item)], access: null }, ({ change }) => said(stoppedSharing(item.name, space.name), change), close)
   return <ReviewedDialog title={stopSharingTitle(item.name, space.name)} action={STOP_SHARING} icon={UnlinkIcon} review={review} close={close} testId="space-item-stop" />
 }
 
@@ -110,8 +103,8 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
     ({ change }) => {
       const names = chosen.map(({ name }) => name)
       said(way === "move" ? movedItems(names, space.name) : sharedItems(names, space.name), change)
-      close()
     },
+    close,
   )
   return (
     <ReviewedDialog title={addTitle(space.name)} action={ADD} icon={PlusIcon} review={review} fill close={close} testId="space-add">

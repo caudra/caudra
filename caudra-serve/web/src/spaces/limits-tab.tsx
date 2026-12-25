@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useId, useRef, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { cn } from "cn"
 import { ShieldAlertIcon } from "lucide-react"
@@ -35,16 +35,26 @@ const UNSET = "unset"
 const LINK = "inline-flex items-center underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11"
 const ROW = "grid items-start gap-x-3 py-2"
 
-/** The mode new sessions of the space start in, saved as it is chosen, and the machines that start them lower. */
+/** The mode new sessions of the space start in, saved as it is chosen, and the machines that start them lower. A choice
+ * made while another is being saved is saved after it. */
 function StartingMode({ space, readOnly }: { space: SpaceView; readOnly: boolean }) {
   const id = useId()
   const { saveNow } = useSaveNow()
   const [chosen, setChosen] = useState<string | null>(null)
+  const last = useRef<string | null>(null)
   const machines = remoteMachines({ nodeListing: useApp((state) => state.nodeListing) })
   const choose = async (value: string) => {
-    const mode = MODES.find((known) => known === value) ?? null
+    const saving = last.current !== null
+    last.current = value
     setChosen(value)
-    await saveNow({ kind: "change", id: space.id, patch: { default_mode: mode } }, modeSaved(space.name, mode))
+    if (saving) return
+    let saved: string | null
+    do {
+      saved = last.current
+      const mode = MODES.find((known) => known === saved) ?? null
+      await saveNow({ kind: "change", id: space.id, patch: { default_mode: mode } }, modeSaved(space.name, mode))
+    } while (saved !== last.current)
+    last.current = null
     setChosen(null)
   }
   return (

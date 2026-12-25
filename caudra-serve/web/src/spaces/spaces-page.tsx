@@ -10,6 +10,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tab
 import { PageHeader } from "#web/fleet/layout"
 import { ActivityTab } from "#web/spaces/activity-tab"
 import { ContentsTab } from "#web/spaces/contents-tab"
+import { DeleteSpaceDialog } from "#web/spaces/delete-space-dialog"
 import { LimitDialog } from "#web/spaces/limit-dialog"
 import { LimitsTab } from "#web/spaces/limits-tab"
 import { NewSpaceDialog } from "#web/spaces/new-space-dialog"
@@ -32,6 +33,7 @@ import {
   pausedByText,
   READING_SPACES,
   SHOW_SESSIONS,
+  SPACE_GONE,
   SPACES,
   SPACES_FAILED,
   TAB_NAMES,
@@ -58,7 +60,7 @@ function NoSpaces({ create, go }: { create: Create | null; go: Go }) {
   )
 }
 
-function SpaceHeader({ ref, view, space, counts, create, go }: { ref: Ref<HTMLElement>; view: SpacesView; space: SpaceView; counts: SpaceCounts; create: Create | null; go: Go }) {
+function SpaceHeader({ ref, view, space, counts, create, remove }: { ref: Ref<HTMLElement>; view: SpacesView; space: SpaceView; counts: SpaceCounts; create: Create | null; remove: () => void }) {
   const paused = pausedBy(view, space.id)
   return (
     <header ref={ref} className="flex scroll-mt-40 flex-wrap items-center gap-x-3 gap-y-2">
@@ -73,7 +75,7 @@ function SpaceHeader({ ref, view, space, counts, create, go }: { ref: Ref<HTMLEl
             <CountPills counts={counts} />
           </Link>
         )}
-        {create && <SpaceMenu view={view} space={space} create={create} go={go} />}
+        {create && <SpaceMenu view={view} space={space} create={create} remove={remove} />}
       </div>
     </header>
   )
@@ -86,9 +88,67 @@ function MachineNotes({ view, space }: { view: SpacesView; space: SpaceView }) {
   return <Notice tone="warning" data-testid="space-machines">{notes.map((note) => <p key={note}>{note}</p>)}</Notice>
 }
 
+/** Stands where the details of a space would, while the page does not know it. The space can be newer than what was read,
+ * so another read decides whether it is gone. */
+function UnknownSpace() {
+  const refreshSpaces = useApp((state) => state.refreshSpaces)
+  const failed = useApp((state) => state.spacesError !== null)
+  const [gone, setGone] = useState(false)
+  useEffect(() => {
+    let current = true
+    void refreshSpaces().then(() => { if (current) setGone(true) })
+    return () => { current = false }
+  }, [refreshSpaces])
+  if (failed) return null
+  if (!gone) return <p role="status" className="text-muted-foreground">{READING_SPACES}</p>
+  return <EmptyState icon={LayersIcon} role="alert" data-testid="space-gone">{SPACE_GONE}</EmptyState>
+}
+
+interface SpacesProps {
+  view: SpacesView
+  search: SpacesSearch
+  /** Null on a machine that takes its spaces from a hub. */
+  create: Create | null
+  go: Go
+}
+
+/** What the space `id` holds and allows. The dialog that deletes it stays when the space goes, until it shows where
+ * everything went. */
+function Details({ ref, header, id, counts, view, search, create, go }: SpacesProps & { ref: Ref<HTMLElement>; header: Ref<HTMLElement>; id: SpaceId; counts: SpaceCounts }) {
+  const [deleting, setDeleting] = useState<SpaceView | null>(null)
+  const space = spaceOf(view, id)
+  const tabs = SPACE_TABS.filter((tab) => tab !== "contents" || id !== ALL_SPACES)
+  const tab = tabs.find((known) => known === search.tab) ?? DEFAULT_TAB
+  return (
+    <section ref={ref} tabIndex={-1} aria-label={space?.name ?? DETAILS} className={cn("flex flex-col gap-4 rounded-xl border p-4 outline-none", search.space === undefined && "max-lg:hidden")} data-testid="space-details" data-space={space?.id}>
+      <Button variant="ghost" size="sm" className="-ml-2 self-start lg:hidden pointer-coarse:min-h-11" onClick={() => go({ space: undefined, edit: undefined })} data-testid="spaces-back">
+        <ArrowLeftIcon />
+        {BACK_TO_SPACES}
+      </Button>
+      {space === undefined && deleting === null && <UnknownSpace />}
+      {space !== undefined && (
+        <>
+          <SpaceHeader ref={header} view={view} space={space} counts={counts} create={create} remove={() => setDeleting(space)} />
+          <MachineNotes view={view} space={space} />
+          <Tabs value={tab} onValueChange={(value) => go({ tab: tabs.find((known) => known === value) })} className="gap-4">
+            <TabsList variant="line" aria-label={DETAILS} className="w-full justify-start border-b pointer-coarse:h-11">
+              {tabs.map((known) => <TabsTrigger key={known} value={known} className="flex-none px-2.5 pointer-coarse:min-h-11" data-testid={`space-tab-${known}`}>{TAB_NAMES[known]}</TabsTrigger>)}
+            </TabsList>
+            <TabsContent value="limits"><LimitsTab view={view} space={space} edit={create && ((part) => go({ edit: part }))} /></TabsContent>
+            <TabsContent value="contents"><ContentsTab view={view} space={space} /></TabsContent>
+            <TabsContent value="activity"><ActivityTab space={space} go={go} /></TabsContent>
+          </Tabs>
+          {search.edit !== undefined && create && <LimitDialog key={search.edit} view={view} space={space} part={search.edit} close={() => go({ edit: undefined }, true)} />}
+        </>
+      )}
+      {deleting !== null && <DeleteSpaceDialog view={view} space={deleting} close={() => setDeleting(null)} go={go} />}
+    </section>
+  )
+}
+
 /** The spaces as a tree beside the details of one, All spaces unless the address names another. A phone shows one of the
- * two at a time. `create` is null on a machine that takes its spaces from a hub. */
-function Spaces({ view, search, create, go }: { view: SpacesView; search: SpacesSearch; create: Create | null; go: Go }) {
+ * two at a time. */
+function Spaces({ view, search, create, go }: SpacesProps) {
   const items = useApp((state) => state.spaceItems)
   const counts = useSpaceCounts(view)
   const tree = useRef<HTMLDivElement>(null)
@@ -96,43 +156,27 @@ function Spaces({ view, search, create, go }: { view: SpacesView; search: Spaces
   const header = useRef<HTMLElement>(null)
   const chosen = search.space
   const lastChosen = useRef(chosen)
-  const space = spaceOf(view, chosen ?? ALL_SPACES) ?? view.spaces[0]
-  const tabs = SPACE_TABS.filter((tab) => tab !== "contents" || space.id !== ALL_SPACES)
-  const tab = tabs.find((known) => known === search.tab) ?? DEFAULT_TAB
+  const id = chosen ?? ALL_SPACES
   // The page stays scrolled where it was, so what opens has to be brought into view: a space with its row, or that row
   // on the way back.
   useEffect(() => {
-    const row = tree.current?.querySelector<HTMLElement>(`[data-space="${CSS.escape(chosen ?? lastChosen.current ?? "")}"]`)
-    if (chosen === undefined) row?.focus()
+    const opened = chosen ?? lastChosen.current
+    lastChosen.current = chosen
+    if (opened === undefined) return
+    const row = tree.current?.querySelector<HTMLElement>(`[data-space="${CSS.escape(opened)}"]`)
+    if (chosen === undefined) (row ?? tree.current)?.focus()
     else {
       details.current?.focus({ preventScroll: true })
       header.current?.scrollIntoView({ block: "nearest" })
       row?.scrollIntoView({ block: "nearest" })
     }
-    lastChosen.current = chosen
   }, [chosen])
   return (
     <div className="grid items-start gap-4 text-sm lg:grid-cols-[minmax(0,4fr)_minmax(0,5fr)]">
-      <div ref={tree} className={cn("rounded-xl border lg:sticky lg:top-4 lg:max-h-[calc(100dvh-5rem)] lg:scroll-py-12 lg:overflow-y-auto", chosen !== undefined && "max-lg:hidden")}>
-        <SpaceTree view={view} counts={counts} items={items?.items ?? []} selected={space.id} />
+      <div ref={tree} tabIndex={-1} className={cn("rounded-xl border outline-none lg:sticky lg:top-4 lg:max-h-[calc(100dvh-5rem)] lg:scroll-py-12 lg:overflow-y-auto", chosen !== undefined && "max-lg:hidden")}>
+        <SpaceTree view={view} counts={counts} items={items?.items ?? []} selected={id} />
       </div>
-      <section ref={details} key={space.id} tabIndex={-1} aria-label={space.name} className={cn("flex flex-col gap-4 rounded-xl border p-4 outline-none", chosen === undefined && "max-lg:hidden")} data-testid="space-details" data-space={space.id}>
-        <Button variant="ghost" size="sm" className="-ml-2 self-start lg:hidden pointer-coarse:min-h-11" onClick={() => go({ space: undefined })} data-testid="spaces-back">
-          <ArrowLeftIcon />
-          {BACK_TO_SPACES}
-        </Button>
-        <SpaceHeader ref={header} view={view} space={space} counts={counts[space.id]} create={create} go={go} />
-        <MachineNotes view={view} space={space} />
-        <Tabs value={tab} onValueChange={(value) => go({ tab: tabs.find((known) => known === value) })} className="gap-4">
-          <TabsList variant="line" aria-label={DETAILS} className="w-full justify-start border-b pointer-coarse:h-11">
-            {tabs.map((known) => <TabsTrigger key={known} value={known} className="flex-none px-2.5 pointer-coarse:min-h-11" data-testid={`space-tab-${known}`}>{TAB_NAMES[known]}</TabsTrigger>)}
-          </TabsList>
-          <TabsContent value="limits"><LimitsTab view={view} space={space} edit={create && ((part) => go({ edit: part }))} /></TabsContent>
-          <TabsContent value="contents"><ContentsTab view={view} space={space} /></TabsContent>
-          <TabsContent value="activity"><ActivityTab view={view} space={space} go={go} /></TabsContent>
-        </Tabs>
-      </section>
-      {search.edit !== undefined && create && <LimitDialog key={`${space.id} ${search.edit}`} view={view} space={space} part={search.edit} close={() => go({ edit: undefined }, true)} />}
+      <Details key={id} ref={details} header={header} id={id} counts={counts[id]} view={view} search={search} create={create} go={go} />
     </div>
   )
 }
@@ -154,16 +198,7 @@ export function SpacesPage() {
   useEffect(() => { if (revision !== undefined) void refreshSpaceItems() }, [store, revision])
   useEffect(() => { if (store.getState().nodeListing === null) void refreshNodes() }, [store])
 
-  const gone = view !== null && search.space !== undefined && spaceOf(view, search.space) === undefined
-  useEffect(() => {
-    if (!gone) return
-    let current = true
-    void refreshSpaces().then(() => { if (current) go({ space: undefined, edit: undefined }, true) })
-    return () => { current = false }
-  }, [gone])
-
-  const shown = gone ? { ...search, space: undefined, edit: undefined } : search
-  const empty = view !== null && !view.used && shown.space === undefined
+  const empty = view !== null && !view.used && search.space === undefined
   const create = view === null || view.managed_by !== null ? null : setParent
   return (
     <div className="flex flex-col gap-4" data-testid="spaces">
@@ -180,7 +215,7 @@ export function SpacesPage() {
               <p>{CHANGE_ON_HUB}</p>
             </Notice>
           )}
-          {empty ? <NoSpaces create={create} go={go} /> : <Spaces view={view} search={shown} create={create} go={go} />}
+          {empty ? <NoSpaces create={create} go={go} /> : <Spaces view={view} search={search} create={create} go={go} />}
           {parent !== null && <NewSpaceDialog view={view} parent={parent} close={() => setParent(null)} go={go} />}
         </>
       )}

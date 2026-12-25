@@ -24,7 +24,7 @@ export function Group({ title, children }: { title: string; children: ReactNode 
 /** Says what could not be loaded, and offers to try again. */
 export function LoadFailed({ retry, children, ...props }: { retry: () => void; children: string } & ComponentProps<"div">) {
   return (
-    <Notice tone="danger" role="alert" action={<Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={retry}>{TRY_AGAIN}</Button>} {...props}>
+    <Notice tone="danger" role="alert" action={<Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={retry}>{TRY_AGAIN}</Button>} {...props}>
       {children}
     </Notice>
   )

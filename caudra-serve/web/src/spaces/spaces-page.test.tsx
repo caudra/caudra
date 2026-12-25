@@ -1,10 +1,10 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { act } from "react"
 
-import { nextSearch, spacesSearch } from "#web/spaces/search"
-import { buttonNamed, choose, click, menuOf, openSpaces, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { nextSearch, SPACES_PAGE, spacesSearch } from "#web/spaces/search"
+import { buttonNamed, choose, click, flush, menuOf, openSpaces, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { undoHistory } from "@/lib/undo"
-import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACES_PATH } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACES_PATH, type SpacesView, type Written } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import {
   CHANGE_ON_HUB,
@@ -24,11 +24,12 @@ import {
   NOT_TOKENS,
   RENAME,
   SAME_AS_ABOVE,
+  SPACE_GONE,
   SPACES_FAILED,
   TRY_AGAIN,
   UNDO_CHANGE,
 } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, written } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, written } from "@/test/spaces"
 
 const SERVER_ERROR = 500
 const UNPROCESSABLE = 422
@@ -36,6 +37,7 @@ const CONFLICT = 409
 const EMPTY_NAME = "The limit tools holds an empty name."
 const NOT_NOW = "The spaces are being written by another process."
 const LIMITS_CHANGED = "Release limits changed"
+const WITHOUT_CLIENT: SpacesView = { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== CLIENT) }
 const TOOLS = [{ group: "", names: ["file_read", "shell"] }, { group: "browser", names: ["browser:save"] }]
 
 afterEach(unmount)
@@ -258,6 +260,35 @@ test("the starting mode is saved at once, or the server says why not", async () 
   expect(said()).toEqual([[modeSaved("Release", "auto"), true], [NOT_NOW, false]])
 })
 
+test("a mode chosen while another is being saved is saved after it", async () => {
+  const first = Promise.withResolvers<Written>()
+  const hub = spacesHub({ write: () => first.promise })
+  await openSpaces(hub, { space: RELEASE })
+  await choose(testId("space-mode"), "Ask")
+  await choose(testId("space-mode"), "Auto")
+  hub.write = saves(RELEASE)
+  hub.view = withSpace(TEST_SPACES, RELEASE, { default_mode: "ask" })
+  await act(async () => first.resolve(written({ revision: 13, change: 40 })))
+  await flush()
+  expect(hub.sent.map(({ revision, body }) => [revision, body])).toEqual([['"12"', { default_mode: "ask" }], ['"13"', { default_mode: "auto" }]])
+})
+
+test.each<[string, Written | Response, [string, boolean]]>([
+  ["is saved", written({ revision: 13, change: SAVED_CHANGE }), [limitsSaved("Release"), true]],
+  ["the server refuses", refused(CONFLICT, { error: NOT_NOW, kind: "managed" }), [NOT_NOW, false]],
+])("a limit that %s after the user left says so, and leaves them where they are", async (_, answer, toast) => {
+  const said = toastsSaid()
+  const save = Promise.withResolvers<Written | Response>()
+  const { router } = await openSpaces(spacesHub({ write: ({ preview }) => (preview ? written() : save.promise) }), { space: RELEASE, edit: "tools" })
+  await click(form("unset"))
+  await pause()
+  await click(saveButton())
+  await act(() => router.navigate({ to: "/" }))
+  await act(async () => save.resolve(answer))
+  await flush()
+  expect([router.state.location.pathname, said()]).toEqual(["/", [toast]])
+})
+
 test("a machine that starts sessions lower than the space says so, and one that has not heard of a pause", async () => {
   const gpu = testMachine(["auto"], { spaces: { confirmed: 12, blocked: null } })
   await openSpaces(spacesHub({ view: withSpace(TEST_SPACES, CAUDRA, { paused: true }) }), { space: RELEASE }, [gpu])
@@ -273,14 +304,35 @@ test("a machine that a hub manages shows its spaces and offers no change", async
   expect(says("tools").own).toBe("All except shell")
 })
 
-test("a space that is gone leaves the address, and a failed load can be tried again", async () => {
-  const hub = spacesHub({ view: new Response("down", { status: SERVER_ERROR }) })
-  const { router } = await openSpaces(hub, { space: "spc_gone", edit: "tools" })
-  expect(testId("spaces-failed")?.textContent).toBe(SPACES_FAILED)
-  hub.view = TEST_SPACES
+test("a space deleted elsewhere says so where its details were, and only the user leaves it", async () => {
+  const hub = spacesHub()
+  const { router, store } = await openSpaces(hub, { space: CLIENT, edit: "tools" })
+  hub.view = WITHOUT_CLIENT
+  await act(async () => store.getState().refreshSpaces())
+  await flush()
+  expect([testId("space-gone")?.textContent, shows("space-limit"), shows("space-limit-change")]).toEqual([SPACE_GONE, false, false])
+  await click(testId("spaces-back"))
+  expect([router.state.location.search, shownSpace()]).toEqual([{}, ALL_SPACES])
+  expect(document.activeElement === testId("space-tree")!.parentElement).toBe(true)
+})
+
+test("a space the page has not read yet is shown once it is, and said to be gone only when it is not there then", async () => {
+  const hub = spacesHub({ view: WITHOUT_CLIENT })
+  const { router } = await openSpaces(hub)
+  const open = async (space: string) => {
+    await act(() => router.navigate({ to: SPACES_PAGE, search: { space } }))
+    await flush()
+  }
+  hub.view = { ...TEST_SPACES, revision: 14 }
+  await open(CLIENT)
+  expect(shownSpace()).toBe(CLIENT)
+
+  hub.view = new Response("down", { status: SERVER_ERROR })
+  await open(NEW_SPACE)
+  expect([testId("spaces-failed")?.textContent, shows("space-gone")]).toEqual([SPACES_FAILED, false])
+  hub.view = { ...TEST_SPACES, revision: 15 }
   await click(buttonNamed(TRY_AGAIN))
-  expect([shows("spaces-failed"), shownSpace()]).toEqual([false, ALL_SPACES])
-  expect(router.state.location.search).toEqual({})
+  expect([shows("spaces-failed"), testId("space-gone")?.textContent]).toEqual([false, SPACE_GONE])
 })
 
 test("the address keeps what the page can show, and the keys of other pages", () => {

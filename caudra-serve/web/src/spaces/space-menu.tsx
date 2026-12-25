@@ -6,13 +6,11 @@ import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { Field } from "#web/env/env-sections"
 import { BusyIcon } from "#web/memory/busy-icon"
-import { DeleteSpaceDialog } from "#web/spaces/delete-space-dialog"
 import { SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved, useSaveNow } from "#web/spaces/saved"
-import type { Go } from "#web/spaces/search"
 import { ALL_SPACES, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { isFixed, pausedBy, within } from "@/spaces/model"
+import { ancestors, isFixed, pausedBy, within } from "@/spaces/model"
 import {
   DELETE,
   MOVE,
@@ -43,10 +41,7 @@ interface DialogProps {
 
 function PauseDialog({ space, close }: DialogProps) {
   const said = useSaidSaved()
-  const review = useReviewedEdit({ kind: "change", id: space.id, patch: { paused: true } }, ({ change }) => {
-    said(pausedSpace(space.name), change)
-    close()
-  })
+  const review = useReviewedEdit({ kind: "change", id: space.id, patch: { paused: true } }, ({ change }) => said(pausedSpace(space.name), change), close)
   return <ReviewedDialog title={pauseTitle(space.name)} detail={PAUSE_DETAIL} action={PAUSE} icon={PauseIcon} review={review} close={close} testId="space-pause" />
 }
 
@@ -57,10 +52,8 @@ function RenameDialog({ space, close }: DialogProps) {
   const name = written.trim()
   const review = useReviewedEdit(
     name === "" || name === space.name ? null : { kind: "change", id: space.id, patch: { name } },
-    ({ change }) => {
-      said(renamedSpace(space.name, name), change)
-      close()
-    },
+    ({ change }) => said(renamedSpace(space.name, name), change),
+    close,
     space.name,
   )
   const problem = problemAt(review, "name")
@@ -81,10 +74,8 @@ function MoveDialog({ view, space, close }: DialogProps) {
   const into = around.find(({ id }) => id === chosen)
   const review = useReviewedEdit(
     into === undefined ? null : { kind: "change", id: space.id, patch: { parent: into.id } },
-    ({ change }) => {
-      said(movedSpace(space.name, into?.name ?? ""), change)
-      close()
-    },
+    ({ change }) => said(movedSpace(space.name, into?.name ?? ""), change),
+    close,
     space.parent,
   )
   const title = moveSpaceTitle(space.name)
@@ -95,16 +86,21 @@ function MoveDialog({ view, space, close }: DialogProps) {
   )
 }
 
-/** The button that pauses `space` or resumes the one that holds it, and the menu of what else to do with it. */
-export function SpaceMenu({ view, space, create, go }: { view: SpacesView; space: SpaceView; create: (parent: SpaceId) => void; go: Go }) {
+/** The button that pauses `space` or resumes the one that holds it, and the menu of what else to do with it. `remove` asks
+ * before it deletes. */
+export function SpaceMenu({ view, space, create, remove }: { view: SpacesView; space: SpaceView; create: (parent: SpaceId) => void; remove: () => void }) {
   const { saving, saveNow } = useSaveNow()
-  const [open, setOpen] = useState<"pause" | "rename" | "move" | "delete" | null>(null)
+  const [open, setOpen] = useState<"pause" | "rename" | "move" | null>(null)
   const paused = pausedBy(view, space.id)
+  const resume = ({ id, name }: SpaceView) => {
+    const around = ancestors(view, id).findLast((outer) => outer.paused)
+    return saveNow({ kind: "change", id, patch: { paused: false } }, resumedSpace(name, around?.name))
+  }
   const dialog: DialogProps = { view, space, close: () => setOpen(null) }
   return (
     <div className="flex min-w-0 items-center gap-1">
       {paused !== null ? (
-        <Button size="sm" variant="outline" className="min-w-0 pointer-coarse:min-h-11" aria-disabled={saving} onClick={() => saving || void saveNow({ kind: "change", id: paused.id, patch: { paused: false } }, resumedSpace(paused.name))} data-testid="space-resume">
+        <Button size="sm" variant="outline" className="min-w-0 pointer-coarse:min-h-11" aria-disabled={saving} onClick={() => saving || void resume(paused)} data-testid="space-resume">
           <BusyIcon busy={saving} icon={PlayIcon} />
           <span className="truncate">{paused.id === space.id ? RESUME : resumeNamed(paused.name)}</span>
         </Button>
@@ -122,14 +118,13 @@ export function SpaceMenu({ view, space, create, go }: { view: SpacesView; space
           ...(isFixed(space.id) ? [] : [
             { label: RENAME, icon: PencilIcon, movesFocus: true, onSelect: () => setOpen("rename") },
             { label: MOVE_SPACE, icon: FolderInputIcon, movesFocus: true, onSelect: () => setOpen("move") },
-            { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => setOpen("delete") },
+            { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: remove },
           ]),
         ]}
       />
       {open === "pause" && <PauseDialog {...dialog} />}
       {open === "rename" && <RenameDialog {...dialog} />}
       {open === "move" && <MoveDialog {...dialog} />}
-      {open === "delete" && <DeleteSpaceDialog {...dialog} go={go} />}
     </div>
   )
 }

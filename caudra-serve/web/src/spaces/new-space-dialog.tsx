@@ -84,8 +84,8 @@ export function NewSpaceDialog({ view, parent, close, go }: { view: SpacesView; 
         preferences: draft.preferences,
       },
     },
+    () => said(createdSpace(name), null),
     ({ space }) => {
-      said(createdSpace(name), null)
       close()
       go({ space: space ?? undefined, tab: undefined, edit: undefined })
     },

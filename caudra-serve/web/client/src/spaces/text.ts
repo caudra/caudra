@@ -16,6 +16,7 @@ export const CANCEL = "Cancel"
 export const SAVE = "Save"
 export const TRY_AGAIN = "Try again"
 export const SPACE_CHANGED = "This space changed. Review it again before saving."
+export const SPACE_GONE = "This space no longer exists."
 export const WHO_THIS_AFFECTS = "Who this affects"
 export const NOTHING_USED = "No open session has used anything this blocks."
 export const HOLDS_FOR_OPEN = "This also holds for the sessions that are open now."
@@ -46,7 +47,8 @@ export const pauseTitle = (space: string) => `Pause ${space}?`
 export const pausedSpace = (space: string) => `Paused ${space}.`
 export const pausedByText = (space: string) => `Paused by ${space}`
 export const resumeNamed = (space: string) => `${RESUME} ${space}`
-export const resumedSpace = (space: string) => `Resumed ${space}.`
+/** `around` is a paused space around `space`, which holds it still. */
+export const resumedSpace = (space: string, around?: string) => `Resumed ${space}.${around === undefined ? "" : ` It stays paused while ${around} is.`}`
 export const SHOW_SESSIONS = "Show the sessions on Home"
 export const runningText = (count: number) => `${count} running`
 export const waitingText = (count: number) => `${count} waiting`
@@ -166,6 +168,7 @@ export const CHANGES = "Changes"
 export const NO_CHANGES = "Nothing was changed here yet."
 export const READING_CHANGES = "Reading the changes…"
 export const CHANGES_FAILED = "The changes could not be loaded."
+export const CHANGE_FAILED = "This change could not be loaded."
 export const SHOW_OLDER = "Show older"
 export const UNDO = "Undo"
 export const UNDO_CHANGE = "Undo this change?"
