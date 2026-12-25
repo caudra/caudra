@@ -1032,9 +1032,16 @@ struct ResolvedSessions {
     warnings: Vec<String>,
 }
 
-/// A new session for a UI generation left without a tab.
-fn fresh_tab(model_spec: &str, cwd: &Path, storage: &StateDir) -> Result<SessionTab> {
-    let session = AppSession::new(model_spec, &cwd.to_string_lossy());
+/// A new session for a UI generation left without a tab, in the `space` the
+/// last one worked in.
+fn fresh_tab(
+    model_spec: &str,
+    cwd: &Path,
+    space: Option<SpaceId>,
+    storage: &StateDir,
+) -> Result<SessionTab> {
+    let mut session = AppSession::new(model_spec, &cwd.to_string_lossy());
+    session.set_space(space);
     let lease = Arc::new(SessionLease::acquire(storage, session.id)?);
     setup::report_session_start(caudra_otel::emit::START_FRESH, Some(session.id));
     Ok(SessionTab {
@@ -1044,6 +1051,23 @@ fn fresh_tab(model_spec: &str, cwd: &Path, storage: &StateDir) -> Result<Session
         cursor: None,
         stopping: None,
     })
+}
+
+fn focused_space(tabs: &[SessionTab], focused: usize) -> Option<SpaceId> {
+    tabs.get(focused)?.session.space()
+}
+
+/// The space a restart has to name to go on where the focused tab worked. A
+/// saved session is reopened in its own, and General alone needs no name.
+fn space_to_name(
+    tabs: &[SessionTab],
+    focused: usize,
+    storage: &StateDir,
+) -> Result<Option<SpaceId>> {
+    let database = SessionDatabase::open_state(&storage.for_class(StateClass::Persistent))?;
+    let saved = database.saved_among(tabs.iter().map(|tab| tab.session.id))?;
+    let named = saved.is_empty() && database.spaces().tree()?.is_divided();
+    Ok(focused_space(tabs, focused).filter(|_| named))
 }
 
 fn local_runtime_cwd(
@@ -2131,6 +2155,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 match install_update(channel, &mut warnings) {
                     Updated::Current => (stopped, stopped_focus, None, None),
                     finished => {
+                        let space = space_to_name(&stopped, stopped_focus, &storage);
                         drop(stopped);
                         drop(sweeper);
                         drop(stack);
@@ -2140,7 +2165,11 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         }
                         return Ok(match finished {
                             Updated::Installed(binary) if !storage.is_ephemeral() => {
-                                match restart::restart_command(&binary, env::args_os(), &attach) {
+                                let command = space.and_then(|space| {
+                                    let argv = env::args_os();
+                                    Ok(restart::restart_command(&binary, argv, &attach, space)?)
+                                });
+                                match command {
                                     Ok(command) => Finish::Restart(Restart::resuming(command)),
                                     Err(error) => {
                                         eprintln!("{UPDATE_NO_RESTART}: {error}");
@@ -2164,7 +2193,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     .ok_or_else(|| RELAUNCH_UNKNOWN.to_owned())
                     .and_then(|binary| {
                         restart::binary_runs(binary)?;
-                        Restart::relaunching(binary, env::args_os(), &attach)
+                        let space = space_to_name(&stopped, stopped_focus, &storage)
+                            .map_err(|error| error.to_string())?;
+                        Restart::relaunching(binary, env::args_os(), &attach, space)
                             .map_err(|error| error.to_string())
                     });
                 match relaunch {
@@ -2194,6 +2225,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 focused: stopped_focus,
                 request,
             } => {
+                let space = focused_space(&stopped, stopped_focus);
                 let Executed { handled, notes } =
                     worktree::execute(request, stopped, stopped_focus, &storage, &worktrees);
                 warnings.extend(notes);
@@ -2205,7 +2237,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         tabs = kept;
                         focused = kept_focus;
                         if tabs.is_empty() {
-                            tabs.push(fresh_tab(&stack.model.spec(), &runtime_cwd, &storage)?);
+                            let model = stack.model.spec();
+                            tabs.push(fresh_tab(&model, &runtime_cwd, space, &storage)?);
                         }
                         stack.commands = discover_commands(
                             cli.no_commands,
@@ -2236,6 +2269,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             }
         };
         let started = Instant::now();
+        let space = focused_space(&reloaded, f);
         let restart_for_env = relocation.as_ref().is_some_and(|relocation| {
             relocation_requires_env_restart(
                 &reloaded,
@@ -2343,7 +2377,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             None => "rebuild runtime".into(),
         })?;
         if tabs.is_empty() {
-            tabs.push(fresh_tab(&new_stack.model.spec(), &reload_cwd, &storage)?);
+            let model = new_stack.model.spec();
+            tabs.push(fresh_tab(&model, &reload_cwd, space, &storage)?);
         }
         sweeper = RetentionSweeper::spawn(storage.clone(), new_stack.config.storage);
         stack = new_stack;
@@ -3214,6 +3249,31 @@ mod tests {
         let open: Vec<_> = resolved.tabs.iter().map(|tab| tab.session.id).collect();
         assert_eq!(open, [ours]);
         assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+    }
+
+    #[test_case(false, true; "of_a_tab_nobody_saved")]
+    #[test_case(true, false; "of_no_saved_tab")]
+    fn a_restart_names_the_space(saved: bool, named: bool) {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let (folder, storage) = (&spaces.folder, &spaces.storage);
+        let mut tab = fresh_tab(TEST_MODEL, folder, Some(spaces.outer), storage).unwrap();
+        if saved {
+            tab.session.save(storage).unwrap();
+        }
+
+        let space = space_to_name(&[tab], 0, storage).unwrap();
+
+        assert_eq!(space, named.then_some(spaces.outer));
+    }
+
+    #[test]
+    fn a_restart_names_no_space_while_general_is_the_only_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("storage"));
+        fs::create_dir(storage.path()).unwrap();
+        let tab = fresh_tab(TEST_MODEL, Path::new(TEST_CWD), Some(GENERAL), &storage).unwrap();
+
+        assert_eq!(space_to_name(&[tab], 0, &storage).unwrap(), None);
     }
 
     #[test_case("\nmaybe\ny\n", Some(true), 3; "only_a_word_that_answers_counts")]
@@ -4246,6 +4306,7 @@ mod tests {
                 OsString::from(format!("--attach={launched}")),
             ],
             &attached,
+            None,
         )
         .unwrap();
         let resumed =
