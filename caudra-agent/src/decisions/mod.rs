@@ -53,6 +53,7 @@ use caudra_providers::copilot_decisions::{
     decision_account, decision_headers, enterprise_decision_base_url,
 };
 use caudra_providers::decision_pricing::decision_cost;
+use caudra_providers::provider_accounts::ResolvedProviderAccount;
 use caudra_providers::spending;
 use caudra_storage::decision_log::{
     DecisionEffect, DecisionLabel, DecisionLog, DecisionLogError, DecisionRecord, EndpointKind,
@@ -629,8 +630,8 @@ struct Credential {
     /// no key change replaces: one handed in, or a Copilot sign-in, which
     /// renews its own token.
     key: Option<Option<KeyDigest>>,
-    /// The Copilot account of this machine, the way limits name it.
-    account: Option<String>,
+    /// The Copilot account this machine signs with.
+    account: Option<ResolvedProviderAccount>,
 }
 
 type KeyDigest = [u8; 32];
@@ -1269,7 +1270,7 @@ impl Decisions {
             let (spec, price) = (service.spec(&model), service.price(&model));
             let view = space.check_request(ModelUse::Decision, &spec, price)?;
             match &service.0.credential.account {
-                Some(account) => Ok(view.limits().check(LimitPart::ProviderAccount, account)?),
+                Some(account) => Ok(account.check(view.limits())?),
                 None => Ok(()),
             }
         })
@@ -1729,6 +1730,9 @@ mod tests {
     };
     use caudra_providers::decision_pricing::EntryPricePeriod;
     use caudra_providers::pricing::{Period, price_at};
+    use caudra_providers::provider_accounts::{
+        CredentialSource, ProviderAccountSecret, ResolvedProviderAccount,
+    };
     use caudra_providers::{ModelPricing, TokenUsage};
     use caudra_storage::chains::day_of;
     use caudra_storage::decision_log::{
@@ -1736,6 +1740,9 @@ mod tests {
     };
     use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::id::SessionId;
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName,
+    };
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -3727,19 +3734,26 @@ mod tests {
         assert!(requests.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn a_call_is_held_to_the_account_that_signs_it() {
+    #[test_case("work", CredentialSource::Stored; "its_own")]
+    #[test_case("work-hub", CredentialSource::Hub { hub: "hub".into(), provider_account: ProviderAccountName::new("work").unwrap() }; "one_a_hub_lends")]
+    fn a_call_is_held_to_the_account_that_signs_it(name: &str, source: CredentialSource) {
         const SIGNED_BY: &str = "copilot:work";
         let root = tempfile::tempdir().unwrap();
         let (mut service, requests) = answering(root.path());
-        Arc::get_mut(&mut service.0).unwrap().credential.account = Some(SIGNED_BY.into());
+        let account = ResolvedProviderAccount {
+            id: ProviderAccountId::new("copilot", ProviderAccountName::new(name).unwrap()),
+            secret: ProviderAccountSecret::Keyless,
+            source,
+            identity: AccountIdentity::default(),
+        };
+        Arc::get_mut(&mut service.0).unwrap().credential.account = Some(account);
         let limits = json!({"provider_accounts": {"except": [SIGNED_BY]}});
         let space = SpaceContext::detached()
             .with_limits(ENDPOINT_NAME, serde_json::from_value(limits).unwrap())
             .unwrap();
         let answer = smol::block_on(ask_advice(&service.in_space(&space)));
         assert!(
-            matches!(&answer, Some(Err(DecisionError::Blocked(reason))) if reason.contains(SIGNED_BY)),
+            matches!(&answer, Some(Err(DecisionError::Blocked(reason))) if reason.ends_with(SIGNED_BY)),
             "{answer:?}"
         );
         assert!(requests.lock().unwrap().is_empty());

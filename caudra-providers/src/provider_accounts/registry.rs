@@ -133,6 +133,15 @@ impl ProviderAccountSlot {
             .as_ref()
             .map_or(Billing::Api, ResolvedProviderAccount::billing)
     }
+
+    /// Refuses this account of `provider` when `limits` block it.
+    pub(crate) fn check(&self, limits: &EffectiveLimits, provider: &str) -> Result<(), Blocked> {
+        check_account(limits, provider, &self.name, self.lent_as())
+    }
+
+    fn lent_as(&self) -> Option<&ProviderAccountName> {
+        self.hub.as_ref().map(|lent| &lent.provider_account)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -427,9 +436,13 @@ impl SlugState {
     ) -> Option<&'s ProviderAccountName> {
         match &snapshot.selection {
             ProviderAccountSelection::Auto => None,
-            ProviderAccountSelection::Pinned(name) => limits
-                .is_none_or(|limits| check_account(limits, &self.slug, name).is_ok())
-                .then_some(name),
+            ProviderAccountSelection::Pinned(name) => {
+                let slot = snapshot.position(name.as_str());
+                let lent = slot.and_then(|index| snapshot.provider_accounts[index].lent_as());
+                limits
+                    .is_none_or(|limits| check_account(limits, &self.slug, name, lent).is_ok())
+                    .then_some(name)
+            }
         }
     }
 
@@ -443,7 +456,7 @@ impl SlugState {
         if slot.lend_only {
             return Some(Unusable::LendOnly);
         }
-        if limits.is_some_and(|limits| check_account(limits, &self.slug, &slot.name).is_err()) {
+        if limits.is_some_and(|limits| slot.check(limits, &self.slug).is_err()) {
             return Some(Unusable::Blocked);
         }
         if slot.provider_account.is_none() {
@@ -1483,13 +1496,20 @@ pub fn invalidate(provider: Option<&str>) {
 }
 
 /// Refuses `provider`'s account `name` when `limits` block it. Limits name it
-/// the way `--account` does, such as `anthropic:work`.
+/// the way `--account` does, such as `anthropic:work`, or by the name `lent`
+/// it has on the hub that lends it.
 pub(crate) fn check_account(
     limits: &EffectiveLimits,
     provider: &str,
     name: impl fmt::Display,
+    lent: Option<&ProviderAccountName>,
 ) -> Result<(), Blocked> {
-    limits.check(LimitPart::ProviderAccount, &format!("{provider}:{name}"))
+    let part = LimitPart::ProviderAccount;
+    let name = format!("{provider}:{name}");
+    match lent {
+        None => limits.check(part, &name),
+        Some(lent) => limits.check_either(part, &format!("{provider}:{lent}"), Some(&name)),
+    }
 }
 
 /// The provider account a subscription-only feature signs with: the pinned one when it
@@ -1518,8 +1538,7 @@ fn provider_account_where(
     accepts: impl Fn(&ResolvedProviderAccount) -> bool,
 ) -> Option<ResolvedProviderAccount> {
     provider_account_in(&slug_state(provider).ok()?.snapshot(), |account| {
-        accepts(account)
-            && limits.is_none_or(|limits| check_account(limits, provider, &account.id.name).is_ok())
+        accepts(account) && limits.is_none_or(|limits| account.check(limits).is_ok())
     })
 }
 
@@ -1531,7 +1550,7 @@ pub(crate) fn no_account(
     missing: AgentError,
 ) -> AgentError {
     unlimited
-        .and_then(|account| check_account(limits, &account.id.provider, &account.id.name).err())
+        .and_then(|account| account.check(limits).err())
         .map_or(missing, |blocked| Refusal::from(blocked).into())
 }
 
@@ -1544,7 +1563,7 @@ pub(crate) fn blocked_account(
     snapshot
         .provider_accounts
         .iter()
-        .find_map(|slot| check_account(limits, provider, &slot.name).err())
+        .find_map(|slot| slot.check(limits, provider).err())
 }
 
 /// The pinned provider account of `snapshot` when `accepts` takes its credential, else

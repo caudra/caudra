@@ -9,7 +9,7 @@ use caudra_config::limits::EffectiveLimits;
 use caudra_config::providers::ProvidersConfig;
 
 use super::policy::{self, Assessment, Candidate};
-use super::registry::{PoolSnapshot, SlugState, check_account, peer_state, percent};
+use super::registry::{PoolSnapshot, SlugState, peer_state, percent};
 use super::route::{ProviderAccountTier, Reroute, RerouteReason};
 use crate::model::{Model, ModelPurpose};
 use crate::model_registry;
@@ -147,9 +147,7 @@ pub(crate) fn subscription_standing(
         .iter()
         .filter(|slot| slot.billing().is_subscription())
         .filter(|slot| pinned.is_none_or(|name| slot.name == *name))
-        .filter(|slot| {
-            limits.is_none_or(|limits| check_account(limits, &state.slug, &slot.name).is_ok())
-        })
+        .filter(|slot| limits.is_none_or(|limits| slot.check(limits, &state.slug).is_ok()))
         .collect();
     if subscriptions.is_empty() {
         return None;

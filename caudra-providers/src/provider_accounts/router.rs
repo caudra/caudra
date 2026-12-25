@@ -23,7 +23,7 @@ use super::policy::{
     Selection, Unusable,
 };
 use super::registry::{
-    PoolSnapshot, SlugState, blocked_account, check_account, no_local_provider_account_error,
+    PoolSnapshot, SlugState, blocked_account, no_local_provider_account_error,
     no_provider_account_error, only_lend_only, percent, slug_state,
 };
 use super::resolved::{CredentialSource, ResolvedProviderAccount, SourceKind};
@@ -757,9 +757,9 @@ impl CacheWarm for RoutedWarm {
                 .filter(|index| {
                     let slot = &snapshot.provider_accounts[*index];
                     slot.local_provider_account().is_some()
-                        && view.as_deref().is_none_or(|view| {
-                            check_account(view.limits(), &state.slug, &slot.name).is_ok()
-                        })
+                        && view
+                            .as_deref()
+                            .is_none_or(|view| slot.check(view.limits(), &state.slug).is_ok())
                 })
                 .map(|index| {
                     self.router.routed_provider_account(

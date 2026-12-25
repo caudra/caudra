@@ -386,7 +386,7 @@ impl Route {
         let view = space
             .check_request(ModelUse::Chat, &self.model.spec(), price(&self.model))
             .map_err(|_| DENIED)?;
-        check_account(view.limits(), &self.slug, &self.account).map_err(|_| DENIED)?;
+        check_account(view.limits(), &self.slug, &self.account, None).map_err(|_| DENIED)?;
         self.maximum()?;
         let images = request.image_count() as u64;
         self.model.max_output_tokens = Some(self.output_cap);

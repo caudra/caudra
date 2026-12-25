@@ -391,6 +391,7 @@ fn described(change: &Change, tree: &SpaceTree) -> String {
         Change::Space {
             before: Some(before),
             after: Some(after),
+            ..
         } => {
             let changes = [
                 (before.name != after.name).then(|| format!("renamed to {}", after.name)),
@@ -411,6 +412,7 @@ fn described(change: &Change, tree: &SpaceTree) -> String {
         Change::Space {
             before: Some(before),
             after: None,
+            ..
         } => format!("{} deleted", before.name),
         Change::Space { after, .. } => {
             let name = after.as_ref().map_or("", |space| space.name.as_str());
@@ -431,6 +433,10 @@ fn described(change: &Change, tree: &SpaceTree) -> String {
         }
         Change::Sessions { sessions, after } => {
             format!("{} sessions moved to {}", sessions.len(), tree.path(*after))
+        }
+        Change::Hub { hub, managing } => {
+            let manages = if *managing { "now" } else { "no longer" };
+            format!("the hub {hub} {manages} manages this machine")
         }
     }
 }

@@ -8,6 +8,7 @@ pub mod limits;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::iter::successors;
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -19,6 +20,7 @@ use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{SessionId, SpaceId};
+use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
 use limits::{Limits, LimitsError, MICROS_PER_USD};
@@ -39,6 +41,8 @@ pub const MAX_DEPTH: usize = 8;
 pub const MAX_NAME_CHARS: usize = 64;
 /// The node name this machine's own spend is kept under.
 pub const THIS_NODE: &str = "";
+/// Who changed what a hub decided, in the history of a machine it manages.
+pub const HUB_ACTOR: &str = "hub";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
 const TASK_LIMITS_FIELD: &str = "subagent_streams.task_spec.limits";
@@ -46,6 +50,7 @@ const MODE_FIELD: &str = "spaces.default_mode";
 const REVISION_FIELD: &str = "spaces.revision";
 const CREATED_FIELD: &str = "spaces.created_ms";
 const ITEM_KIND_FIELD: &str = "space_items.kind";
+const ITEM_FIELD: &str = "space_items.item";
 const ITEM_ACCESS_FIELD: &str = "space_items.access";
 const CHANGE_FIELD: &str = "space_revisions.change";
 const DAY_FIELD: &str = "space_spend.day";
@@ -86,7 +91,7 @@ CREATE TABLE space_spend (
     day    INTEGER NOT NULL,
     micros INTEGER NOT NULL CHECK(micros >= 0),
     tokens INTEGER NOT NULL CHECK(tokens >= 0),
-    PRIMARY KEY(space, node, day)
+    PRIMARY KEY(space, day, node)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE session_uses (
     session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -124,6 +129,14 @@ const UPSERT_SPACE: &str = concat!(
 const SELECT_ITEMS: &str = "SELECT kind, item, space, access FROM space_items";
 const SELECT_ITEM: &str =
     "SELECT kind, item, space, access FROM space_items WHERE kind = ?1 AND item = ?2";
+/// What the tree for a machine names: each computer, and each project the
+/// registry still has, whose home or shares ever changed, and each memory
+/// collection the machine has.
+const SELECT_NAMED: &str = "
+    SELECT kind, item FROM (SELECT change ->> '$.kind' AS kind, change ->> '$.item' AS item
+                            FROM space_revisions WHERE change ->> '$.on' = 'item')
+    WHERE kind = 'computer' OR kind = 'project' AND item IN (SELECT id FROM projects)
+    UNION SELECT 'memory', collection FROM memory_sync_members WHERE node = ?1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceError {
@@ -153,6 +166,10 @@ pub enum SpaceError {
     TooDeep,
     #[error("{ALL_SPACES_NAME} only holds limits; pick a space inside it")]
     Baseline,
+    #[error("Change spaces on the hub that manages this machine.")]
+    Managed,
+    #[error("this machine has spaces or limits of its own")]
+    OwnSpaces,
 }
 
 impl From<rusqlite::Error> for SpaceError {
@@ -192,6 +209,12 @@ impl ItemKind {
     /// spaces may use one name. The key of such a thing is [`scoped`].
     pub fn is_named_per_space(self) -> bool {
         matches!(self, Self::Topic | Self::Secret)
+    }
+
+    /// Whether a hub decides about things of this kind for every machine it
+    /// manages. The rest belongs to the machine that has it.
+    pub fn travels(self) -> bool {
+        matches!(self, Self::Project | Self::Memory | Self::Computer)
     }
 }
 
@@ -234,6 +257,8 @@ pub enum Change {
     Space {
         before: Option<Box<Space>>,
         after: Option<Box<Space>>,
+        /// The space that took over what a removed one held.
+        into: Option<SpaceId>,
     },
     Item {
         kind: ItemKind,
@@ -245,6 +270,8 @@ pub enum Change {
         sessions: Vec<SessionId>,
         after: SpaceId,
     },
+    /// Whether `hub` decides about the spaces of this machine from then on.
+    Hub { hub: String, managing: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -278,6 +305,15 @@ impl fmt::Display for SpaceSpend {
         let usd = self.micros as f64 / MICROS_PER_USD;
         write!(formatter, "${usd:.2}, {} tokens", self.tokens)
     }
+}
+
+/// What a space spent on one UTC day, as machines tell each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaySpend {
+    pub space: SpaceId,
+    pub day: u64,
+    pub micros: u64,
+    pub tokens: u64,
 }
 
 /// The whole tree as of one revision. The default is the one every machine
@@ -570,6 +606,16 @@ impl SpaceTree {
     }
 }
 
+/// The spaces of a hub, as it sends them to a machine it manages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubTree {
+    /// Every space, and the things the hub decided about. Here a thing that
+    /// belongs to General has a row that says so.
+    pub tree: SpaceTree,
+    /// Each space that is gone, with the one that now has what it held.
+    pub gone: BTreeMap<SpaceId, SpaceId>,
+}
+
 /// A space to create.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSpace {
@@ -628,6 +674,7 @@ impl Spaces<'_> {
 
     pub fn create(&self, new: NewSpace, actor: &str) -> Result<Space, SpaceError> {
         self.write(|connection| {
+            self.check_edit(None)?;
             let space = Space {
                 id: SpaceId::generate(),
                 parent: Some(new.parent),
@@ -653,6 +700,7 @@ impl Spaces<'_> {
         edit: impl FnOnce(&mut Space),
     ) -> Result<Space, SpaceError> {
         self.write(|connection| {
+            self.check_edit(None)?;
             let tree = tree(connection)?;
             let before = tree.get(id).ok_or(SpaceError::NotFound(id))?.clone();
             if expected.is_some_and(|expected| expected != before.revision) {
@@ -683,8 +731,19 @@ impl Spaces<'_> {
     /// spend to `into`.
     pub fn delete(&self, id: SpaceId, into: SpaceId, actor: &str) -> Result<(), SpaceError> {
         self.write(|connection| {
+            self.check_edit(None)?;
             let tree = tree(connection)?;
-            let space = tree.get(id).ok_or(SpaceError::NotFound(id))?.clone();
+            let space = tree.get(id).ok_or(SpaceError::NotFound(id))?;
+            self.remove(space.clone(), into, actor)
+        })
+    }
+
+    /// Deletes `space`, also on a machine that a hub manages. The history
+    /// keeps the space as it is given here.
+    fn remove(&self, space: Space, into: SpaceId, actor: &str) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let tree = tree(connection)?;
+            let id = space.id;
             if id == ALL_SPACES || id == GENERAL {
                 return Err(SpaceError::Fixed("This space"));
             }
@@ -752,6 +811,7 @@ impl Spaces<'_> {
                 &Change::Space {
                     before: Some(Box::new(space)),
                     after: None,
+                    into: Some(into),
                 },
             )?;
             Ok(())
@@ -766,7 +826,10 @@ impl Spaces<'_> {
         space: SpaceId,
         actor: &str,
     ) -> Result<(), SpaceError> {
-        self.write(|connection| place(connection, kind, item, space, actor))
+        self.write(|connection| {
+            self.check_edit(Some(kind))?;
+            place(connection, kind, item, space, actor)
+        })
     }
 
     /// Shares `item` with `space`, or stops sharing it when `access` is
@@ -780,6 +843,7 @@ impl Spaces<'_> {
         actor: &str,
     ) -> Result<(), SpaceError> {
         self.write(|connection| {
+            self.check_edit(Some(kind))?;
             check_holder(connection, space)?;
             if tree(connection)?.home(kind, item) == space {
                 return Ok(());
@@ -903,6 +967,208 @@ impl Spaces<'_> {
         Ok(())
     }
 
+    /// The hub that decides about the spaces of this machine.
+    pub fn managed_by(&self) -> Result<Option<String>, SpaceError> {
+        Ok(managed_by(self.connection)?)
+    }
+
+    /// Refuses an edit of the tree, or of a thing of `kind`, that is up to the
+    /// hub that manages this machine.
+    pub fn check_edit(&self, kind: Option<ItemKind>) -> Result<(), SpaceError> {
+        if kind.is_none_or(ItemKind::travels) && self.managed_by()?.is_some() {
+            return Err(SpaceError::Managed);
+        }
+        Ok(())
+    }
+
+    /// The tree for the machine `node`. It names each thing whose home or
+    /// shares ever changed here, so that what went back to General or is no
+    /// longer shared arrives too.
+    pub fn tree_for(&self, node: &str) -> Result<HubTree, SpaceError> {
+        let connection = Scope::open(self.connection, TransactionBehavior::Deferred)?;
+        let mut tree = tree(&connection)?;
+        let mut statement = connection.prepare_cached(SELECT_NAMED)?;
+        let mut named = statement.query(params![node])?;
+        let mut items = BTreeMap::new();
+        while let Some(row) = named.next()? {
+            let kind = parse_column(row, 0, ITEM_KIND_FIELD)?;
+            let item: String = row.get(1)?;
+            let mut holders = tree.accesses(kind, &item).cloned().unwrap_or_default();
+            holders.insert(tree.home(kind, &item), Access::Home);
+            items.insert((kind, item), holders);
+        }
+        tree.items = items;
+        let gone = gone(&connection, &tree)?;
+        Ok(HubTree { tree, gone })
+    }
+
+    /// The space that has what `space` held: itself, or the one that took over
+    /// when it was deleted.
+    pub fn resolve(&self, space: SpaceId) -> Result<Option<SpaceId>, SpaceError> {
+        let connection = Scope::open(self.connection, TransactionBehavior::Deferred)?;
+        let tree = tree(&connection)?;
+        if tree.get(space).is_some() {
+            return Ok(Some(space));
+        }
+        Ok(gone(&connection, &tree)?.remove(&space))
+    }
+
+    /// Puts the tree `hub` sent in place of this machine's own, and returns
+    /// each project that moved with the space it is in now. A tree that is
+    /// refused changes nothing, and neither does the same one again.
+    pub fn install(
+        &self,
+        hub: &str,
+        HubTree { tree: sent, gone }: &HubTree,
+    ) -> Result<Vec<(ProjectId, SpaceId)>, SpaceError> {
+        self.write(|connection| {
+            let own = tree(connection)?;
+            let unknown =
+                |space: &Space| sent.get(space.id).is_none() && !gone.contains_key(&space.id);
+            let in_use = own.is_used() || own.spaces().any(|space| space.default_mode.is_some());
+            let managed_before = hubs(connection)?.iter().any(|(known, _)| known == hub);
+            if own.spaces().any(unknown) || in_use && !managed_before {
+                return Err(SpaceError::OwnSpaces);
+            }
+            for space in sent.spaces() {
+                sent.check(space)?;
+            }
+            if managed_by(connection)?.as_deref() != Some(hub) {
+                let change = Change::Hub {
+                    hub: hub.to_owned(),
+                    managing: true,
+                };
+                record(connection, ALL_SPACES, HUB_ACTOR, &change)?;
+            }
+
+            let unversioned = |space: &Space| Space {
+                revision: 0,
+                ..space.clone()
+            };
+            let changed: Vec<(Option<&Space>, &Space)> = sent
+                .outline()
+                .into_iter()
+                .map(|(_, after)| (own.get(after.id), after))
+                .filter(|(before, after)| before.map(unversioned) != Some(unversioned(after)))
+                .collect();
+            let removed: Vec<(&Space, SpaceId)> = own
+                .outline()
+                .into_iter()
+                .rev()
+                .filter_map(|(_, space)| Some((space, *gone.get(&space.id)?)))
+                .collect();
+            // Any name may go from one space to another.
+            let mut unname =
+                connection.prepare_cached("UPDATE spaces SET name = id WHERE id = ?1")?;
+            let renamed = changed.iter().filter_map(|(before, _)| *before);
+            for space in removed.iter().map(|(space, _)| *space).chain(renamed) {
+                unname.execute(params![space.id.to_string()])?;
+            }
+            for (before, after) in changed {
+                put(connection, before.cloned(), after.clone(), HUB_ACTOR)?;
+            }
+            for (space, into) in removed {
+                self.remove(space.clone(), into, HUB_ACTOR)?;
+            }
+            take_items(connection, hub, sent)
+        })
+    }
+
+    /// Ends what a hub other than `managing` decided here. Its spaces stay as
+    /// this machine's own, all but General paused, and what it said others
+    /// spent no longer counts.
+    pub fn release(&self, managing: Option<&str>) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let Some(hub) = managed_by(connection)?.filter(|hub| Some(hub.as_str()) != managing)
+            else {
+                return Ok(());
+            };
+            for space in tree(connection)?.spaces.into_values() {
+                let below_fixed = [ALL_SPACES, GENERAL].map(Some).contains(&space.parent);
+                if below_fixed && space.id != GENERAL && !space.paused {
+                    let mut paused = space.clone();
+                    paused.paused = true;
+                    put(connection, Some(space), paused, HUB_ACTOR)?;
+                }
+            }
+            connection.execute("DELETE FROM space_spend WHERE node = ?1", params![hub])?;
+            let change = Change::Hub {
+                hub,
+                managing: false,
+            };
+            record(connection, ALL_SPACES, HUB_ACTOR, &change)?;
+            Ok(())
+        })
+    }
+
+    /// Gives each thing of `kind` a machine reports the home it has there,
+    /// unless its home or shares ever changed here. The caller leaves out
+    /// projects the machine did not issue, because they had a home here before.
+    pub fn take_homes(
+        &self,
+        kind: ItemKind,
+        homes: &BTreeMap<String, SpaceId>,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let mut decided = connection.prepare_cached(
+                "SELECT 1 FROM space_revisions WHERE change ->> '$.on' = 'item'
+                 AND change ->> '$.kind' = ?1 AND change ->> '$.item' = ?2",
+            )?;
+            for (item, space) in homes {
+                if !decided.exists(params![kind.as_str(), item])?
+                    && let Some(space) = self.resolve(*space)?
+                {
+                    place(connection, kind, item, space, actor)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// What was spent since the UTC day `from_day`, without what `peer` said
+    /// itself, for [`Self::take_spend`] there.
+    pub fn spent_for(&self, peer: &str, from_day: u64) -> Result<Vec<DaySpend>, SpaceError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT space, day, sum(micros), sum(tokens) FROM space_spend
+             WHERE node != ?1 AND day >= ?2 GROUP BY space, day",
+        )?;
+        let mut rows = statement.query(params![peer, to_i64(from_day, DAY_FIELD)?])?;
+        let mut days = Vec::new();
+        while let Some(row) = rows.next()? {
+            days.push(DaySpend {
+                space: space_id(row, 0)?,
+                day: from_i64(row.get(1)?, DAY_FIELD)?,
+                micros: from_i64(row.get(2)?, MICROS_FIELD)?,
+                tokens: from_i64(row.get(3)?, TOKENS_FIELD)?,
+            });
+        }
+        Ok(days)
+    }
+
+    /// Counts what `peer` says was spent. A total only grows, so a report that
+    /// comes twice or late changes nothing.
+    pub fn take_spend(&self, peer: &str, days: &[DaySpend]) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let mut raise = connection.prepare_cached(
+                "INSERT INTO space_spend (space, node, day, micros, tokens)
+                 SELECT id, ?2, ?3, ?4, ?5 FROM spaces WHERE id = ?1
+                 ON CONFLICT(space, node, day) DO UPDATE SET
+                     micros = max(micros, excluded.micros), tokens = max(tokens, excluded.tokens)",
+            )?;
+            for spent in days {
+                raise.execute(params![
+                    spent.space.to_string(),
+                    peer,
+                    to_i64(spent.day, DAY_FIELD)?,
+                    to_i64(spent.micros, MICROS_FIELD)?,
+                    to_i64(spent.tokens, TOKENS_FIELD)?,
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
     /// Runs `work` in one transaction, the open one when there is one, as in
     /// [`ProjectRegistry::atomically`](crate::project_registry::ProjectRegistry::atomically).
     fn write<T>(
@@ -965,6 +1231,7 @@ fn put(
         &Change::Space {
             before: before.map(Box::new),
             after: Some(Box::new(after.clone())),
+            into: None,
         },
     )?;
     Ok(after)
@@ -990,14 +1257,19 @@ fn record(
 }
 
 /// Applies `change` to the limits of every space and of every subagent, and
-/// returns how many of them it changed.
+/// returns how many of them it changed. The spaces of a hub keep theirs, which
+/// come with the names the hub uses.
 pub(crate) fn rewrite_limits(
     connection: &Connection,
     actor: &str,
     change: impl Fn(&mut Limits) -> bool,
 ) -> Result<usize, SessionError> {
     let mut changed = 0;
-    for space in tree(connection)?.spaces.into_values() {
+    let own = match managed_by(connection)? {
+        Some(_) => BTreeMap::new(),
+        None => tree(connection)?.spaces,
+    };
+    for space in own.into_values() {
         let mut after = space.clone();
         if change(&mut after.limits) {
             put(connection, Some(space), after, actor)?;
@@ -1165,6 +1437,86 @@ pub(crate) fn session_space(
     space.flatten().map(|space| parse_space(&space)).transpose()
 }
 
+/// Each hub that began or stopped managing this machine and which of the two,
+/// the newest first.
+fn hubs(connection: &Connection) -> Result<Vec<(String, bool)>, SessionError> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT change ->> '$.hub', change ->> '$.managing' FROM space_revisions
+             WHERE change ->> '$.on' = 'hub' ORDER BY revision DESC",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn managed_by(connection: &Connection) -> Result<Option<String>, SessionError> {
+    let newest = hubs(connection)?.into_iter().next();
+    Ok(newest.and_then(|(hub, managing)| managing.then_some(hub)))
+}
+
+/// Each space that `tree` no longer has, with the one that has what it held:
+/// the first that still exists of those that took it over one after another.
+fn gone(
+    connection: &Connection,
+    tree: &SpaceTree,
+) -> Result<BTreeMap<SpaceId, SpaceId>, SessionError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT space, change ->> '$.into' FROM space_revisions
+         WHERE change ->> '$.into' IS NOT NULL ORDER BY revision",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut heirs = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        heirs.insert(space_id(row, 0)?, space_id(row, 1)?);
+    }
+    let exists = |space: &SpaceId| tree.get(*space).is_some();
+    let gone = heirs.iter().filter(|(space, _)| !exists(space));
+    Ok(gone
+        .filter_map(|(space, heir)| {
+            let last = successors(Some(heir), |heir| heirs.get(heir)).find(|heir| exists(heir))?;
+            Some((*space, *last))
+        })
+        .collect())
+}
+
+/// Gives each thing `sent` names the home and the shares it has on `hub`, and
+/// returns the projects that moved.
+fn take_items(
+    connection: &Connection,
+    hub: &str,
+    sent: &SpaceTree,
+) -> Result<Vec<(ProjectId, SpaceId)>, SpaceError> {
+    let own = tree(connection)?;
+    let mut accepted = connection.prepare_cached(
+        "SELECT 1 FROM memory_sync_accepted WHERE collection = ?1 AND hub = ?2 AND active = 1",
+    )?;
+    let mut moved = Vec::new();
+    for ((kind, item), holders) in &sent.items {
+        for space in holders.keys() {
+            check_holder(connection, *space)?;
+        }
+        let taken = match kind {
+            ItemKind::Memory => accepted.exists(params![item, hub])?,
+            _ => kind.travels(),
+        };
+        if !taken {
+            continue;
+        }
+        let home = sent.home(*kind, item);
+        change_item(connection, *kind, item, home, HUB_ACTOR, |rows| {
+            rows.clone_from(holders);
+            if home == GENERAL {
+                rows.remove(&GENERAL);
+            }
+        })?;
+        if *kind == ItemKind::Project && own.home(*kind, item) != home {
+            let project = item.parse().map_err(|error| corrupt(ITEM_FIELD, error))?;
+            moved.push((project, home));
+        }
+    }
+    Ok(moved)
+}
+
 fn space_from_row(row: &Row<'_>) -> Result<Space, SessionError> {
     Ok(Space {
         id: space_id(row, 0)?,
@@ -1233,11 +1585,18 @@ mod tests {
     use super::limits::ItemSet;
     use super::*;
     use crate::StateDir;
+    use crate::project_registry::{LOCAL_NODE, ProjectKind};
     use crate::sessions::Session;
 
     const ACTOR: &str = "test";
     const COMPUTER: &str = "pc_one";
+    const OWN_COMPUTER: &str = "pc_two";
     const NAME: &str = "builds";
+    const HUB: &str = "node_hub";
+    const OTHER_HUB: &str = "node_other_hub";
+    const MACHINE: &str = "node_machine";
+    const OTHER_MACHINE: &str = "node_other_machine";
+    const UNKNOWN: SpaceId = SpaceId::from_bytes([7; 16]);
 
     fn database() -> (TempDir, SessionDatabase) {
         let directory = tempdir().unwrap();
@@ -1260,6 +1619,59 @@ mod tests {
             )
             .unwrap()
             .id
+    }
+
+    fn manage(machine: &SessionDatabase) {
+        let change = Change::Hub {
+            hub: HUB.into(),
+            managing: true,
+        };
+        record(machine.connection(), ALL_SPACES, HUB_ACTOR, &change).unwrap();
+    }
+
+    fn edit(database: &SessionDatabase, id: SpaceId, edit: impl FnOnce(&mut Space)) {
+        database.spaces().update(id, None, ACTOR, edit).unwrap();
+    }
+
+    fn sync(hub: &SessionDatabase, machine: &SessionDatabase) -> Vec<(ProjectId, SpaceId)> {
+        let tree = hub.spaces().tree_for(MACHINE).unwrap();
+        machine.spaces().install(HUB, &tree).unwrap()
+    }
+
+    fn paths(database: &SessionDatabase) -> BTreeMap<SpaceId, String> {
+        let tree = database.spaces().tree().unwrap();
+        tree.spaces()
+            .map(|space| (space.id, tree.path(space.id)))
+            .collect()
+    }
+
+    /// Puts `COMPUTER`, as a thing of `kind`, in `space`.
+    fn hold(tree: &mut SpaceTree, kind: ItemKind, space: SpaceId) {
+        let holders = [(space, Access::Home)].into();
+        tree.items.insert((kind, COMPUTER.to_owned()), holders);
+    }
+
+    fn low_effort() -> Limits {
+        Limits {
+            effort: Some("low".into()),
+            ..Limits::default()
+        }
+    }
+
+    fn spend(amount: u64) -> SpaceSpend {
+        SpaceSpend {
+            micros: amount,
+            tokens: amount,
+        }
+    }
+
+    fn new(name: &str) -> NewSpace {
+        NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        }
     }
 
     #[test]
@@ -1339,8 +1751,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_change_of_limits_reaches_spaces_and_subagents() {
+    #[test_case(false, "low"; "of_its_own")]
+    #[test_case(true, "high"; "of_a_hub")]
+    fn a_change_of_limits_reaches_own_spaces_and_subagents(managed: bool, kept: &str) {
         let (_directory, mut database) = database();
         let limits = |effort: &str| Limits {
             effort: Some(effort.into()),
@@ -1364,6 +1777,9 @@ mod tests {
             .spaces()
             .update(caudra, None, ACTOR, |space| space.limits = limits("high"))
             .unwrap();
+        if managed {
+            manage(&database);
+        }
         let revision = database.spaces().revision().unwrap();
 
         let lower = |given: &mut Limits| {
@@ -1373,9 +1789,10 @@ mod tests {
             }
             lowered
         };
+        let spaces = usize::from(!managed);
         assert_eq!(
             rewrite_limits(database.connection(), ACTOR, lower).unwrap(),
-            2
+            spaces + 1
         );
         assert_eq!(
             rewrite_limits(database.connection(), ACTOR, lower).unwrap(),
@@ -1383,8 +1800,8 @@ mod tests {
         );
 
         let tree = database.spaces().tree().unwrap();
-        assert_eq!(tree.get(caudra).unwrap().limits, limits("low"));
-        assert_eq!(tree.revision(), revision + 1);
+        assert_eq!(tree.get(caudra).unwrap().limits, limits(kept));
+        assert_eq!(tree.revision(), revision + spaces as u64);
         let task: String = database
             .connection()
             .query_row("SELECT task_spec FROM subagent_streams", [], |row| {
@@ -1749,10 +2166,394 @@ mod tests {
         let Change::Space {
             before: Some(before),
             after: Some(after),
+            ..
         } = &history[0].change
         else {
             panic!("an edit keeps both sides");
         };
         assert!(!before.paused && after.paused);
+    }
+
+    #[test]
+    fn installing_twice_writes_nothing() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        space(&hub, "Release", caudra);
+        edit(&hub, GENERAL, |space| space.limits = low_effort());
+        let spaces = hub.spaces();
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, caudra, ACTOR)
+            .unwrap();
+        let access = Some(Access::Use);
+        spaces
+            .share(ItemKind::Computer, OWN_COMPUTER, caudra, access, ACTOR)
+            .unwrap();
+
+        sync(&hub, &machine);
+        let installed = machine.spaces().tree().unwrap();
+        assert_eq!(paths(&machine), paths(&hub));
+        assert_eq!(installed.get(GENERAL).unwrap().limits, low_effort());
+        assert!(installed.items().eq(spaces.tree().unwrap().items()));
+
+        sync(&hub, &machine);
+        assert_eq!(machine.spaces().tree().unwrap(), installed);
+    }
+
+    #[test]
+    fn a_tree_names_what_the_hub_decided_on_and_the_machine_has() {
+        let (_directory, hub) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let spaces = hub.spaces();
+        let registry = hub.project_registry();
+        let [back, deleted, _untouched] = [(); 3].map(|()| {
+            let project = registry.create(NAME, ProjectKind::Folder, LOCAL_NODE, false);
+            project.unwrap().id
+        });
+        for (project, space) in [(back, caudra), (back, GENERAL), (deleted, caudra)] {
+            spaces
+                .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
+                .unwrap();
+        }
+        registry.delete(deleted).unwrap();
+        spaces.set_home(ItemKind::App, NAME, caudra, ACTOR).unwrap();
+        hub.connection()
+            .execute(
+                "INSERT INTO memory_sync_members (collection, node)
+                 VALUES ('plans', ?1), ('private', ?2)",
+                [MACHINE, OTHER_MACHINE],
+            )
+            .unwrap();
+
+        let named: Vec<SpaceItem> = spaces.tree_for(MACHINE).unwrap().tree.items().collect();
+        let in_general = |kind, item: &str| SpaceItem {
+            kind,
+            item: item.to_owned(),
+            space: GENERAL,
+            access: Access::Home,
+        };
+        assert_eq!(
+            named,
+            [
+                in_general(ItemKind::Project, &back.to_string()),
+                in_general(ItemKind::Memory, "plans"),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_may_swap_and_be_reused() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let [caudra, client, old] =
+            ["Caudra", "Client", "Old"].map(|name| space(&hub, name, ALL_SPACES));
+        let [first, second] = [caudra, client].map(|parent| space(&hub, NAME, parent));
+        sync(&hub, &machine);
+
+        for (id, name) in [(caudra, "Between"), (client, "Caudra"), (caudra, "Client")] {
+            edit(&hub, id, |space| space.name = name.into());
+        }
+        for (id, parent) in [(first, ALL_SPACES), (second, caudra), (first, client)] {
+            edit(&hub, id, |space| space.parent = Some(parent));
+        }
+        hub.spaces().delete(old, GENERAL, ACTOR).unwrap();
+        space(&hub, "Old", ALL_SPACES);
+        sync(&hub, &machine);
+
+        assert_eq!(paths(&machine), paths(&hub));
+        let Change::Space { before, .. } =
+            &machine.spaces().history(Some(old), 1).unwrap()[0].change
+        else {
+            panic!("the last change of a deleted space is its deletion");
+        };
+        assert_eq!(before.as_ref().unwrap().name, "Old");
+    }
+
+    #[test]
+    fn a_removed_space_hands_over_along_the_chain() {
+        let (_hub_directory, hub) = database();
+        let (_directory, mut machine) = database();
+        let [first, second, back] =
+            ["First", "Second", "Back"].map(|name| space(&hub, name, ALL_SPACES));
+        let inner = space(&hub, "Inner", first);
+        let last = (0..MAX_DEPTH).fold(ALL_SPACES, |parent, level| {
+            space(&hub, &format!("Level {level}"), parent)
+        });
+        sync(&hub, &machine);
+        let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
+        session.set_space(Some(first));
+        machine.save(&session, None).unwrap();
+        let spaces = machine.spaces();
+        spaces.set_home(ItemKind::App, NAME, inner, ACTOR).unwrap();
+        spaces.charge(first, spend(5)).unwrap();
+
+        let undone = hub.spaces().tree().unwrap().get(back).unwrap().clone();
+        for (id, into) in [
+            (inner, first),
+            (first, second),
+            (second, last),
+            (back, last),
+        ] {
+            hub.spaces().delete(id, into, ACTOR).unwrap();
+        }
+        put(hub.connection(), None, undone, ACTOR).unwrap();
+        let tree = hub.spaces().tree_for(MACHINE).unwrap();
+        assert_eq!(
+            tree.gone,
+            [first, second, inner].map(|id| (id, last)).into()
+        );
+        spaces.install(HUB, &tree).unwrap();
+
+        assert_eq!(paths(&machine), paths(&hub));
+        assert_eq!(spaces.session_space(session.id).unwrap(), Some(last));
+        assert_eq!(spaces.tree().unwrap().home(ItemKind::App, NAME), last);
+        assert_eq!(spaces.spend(&[last].into(), 0).unwrap(), spend(5));
+    }
+
+    #[test_case(|machine, _| { space(machine, NAME, ALL_SPACES); }; "a_space_of_its_own")]
+    #[test_case(|machine, _| edit(machine, GENERAL, |space| space.limits = low_effort()); "limits_on_general")]
+    #[test_case(|machine, _| edit(machine, ALL_SPACES, |space| space.limits = low_effort()); "limits_on_all_spaces")]
+    #[test_case(|machine, _| edit(machine, GENERAL, |space| space.paused = true); "a_pause")]
+    #[test_case(|machine, _| edit(machine, GENERAL, |space| space.default_mode = Some(PermissionMode::Yolo)); "a_default_mode")]
+    #[test_case(|machine, hub| { machine.spaces().install(OTHER_HUB, &hub.spaces().tree_for(MACHINE).unwrap()).unwrap(); }; "the_spaces_of_another_hub")]
+    #[test_case(|machine, hub| { space(hub, NAME, ALL_SPACES); sync(hub, machine); }; "a_space_the_hub_lost")]
+    fn a_refused_tree_changes_nothing(prepare: fn(&SessionDatabase, &SessionDatabase)) {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        space(&hub, "Caudra", ALL_SPACES);
+        let tree = hub.spaces().tree_for(MACHINE).unwrap();
+        prepare(&machine, &hub);
+        let before = machine.spaces().tree().unwrap();
+        assert!(matches!(
+            machine.spaces().install(HUB, &tree),
+            Err(SpaceError::OwnSpaces)
+        ));
+        assert_eq!(machine.spaces().tree().unwrap(), before);
+    }
+
+    #[test_case(|tree, id| tree.spaces.get_mut(&id).unwrap().name = "Caudra/Release".into(); "a_name_that_is_a_path")]
+    #[test_case(|tree, _| { tree.spaces.remove(&GENERAL); }; "general_missing")]
+    #[test_case(|tree, _| hold(tree, ItemKind::Computer, ALL_SPACES); "a_computer_in_all_spaces")]
+    #[test_case(|tree, _| hold(tree, ItemKind::Computer, UNKNOWN); "a_computer_in_an_unknown_space")]
+    fn a_damaged_tree_changes_nothing(damage: fn(&mut SpaceTree, SpaceId)) {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let mut tree = hub.spaces().tree_for(MACHINE).unwrap();
+        damage(&mut tree.tree, caudra);
+        assert!(machine.spaces().install(HUB, &tree).is_err());
+        assert_eq!(machine.spaces().tree().unwrap(), SpaceTree::default());
+    }
+
+    #[test]
+    fn a_lower_revision_is_installed() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let backup = hub.spaces().tree_for(MACHINE).unwrap();
+        edit(&hub, caudra, |space| space.paused = true);
+        sync(&hub, &machine);
+        machine.spaces().install(HUB, &backup).unwrap();
+        let tree = machine.spaces().tree().unwrap();
+        assert!(!tree.get(caudra).unwrap().paused);
+    }
+
+    #[test]
+    fn a_withdrawn_share_arrives_and_unknown_computers_stay() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        sync(&hub, &machine);
+        let connection = machine.connection();
+        place(connection, ItemKind::Computer, OWN_COMPUTER, caudra, ACTOR).unwrap();
+        for access in [Some(Access::Use), None] {
+            hub.spaces()
+                .share(ItemKind::Computer, COMPUTER, caudra, access, ACTOR)
+                .unwrap();
+            sync(&hub, &machine);
+            let tree = machine.spaces().tree().unwrap();
+            assert_eq!(tree.access(caudra, ItemKind::Computer, COMPUTER), access);
+            assert_eq!(tree.home(ItemKind::Computer, OWN_COMPUTER), caudra);
+        }
+    }
+
+    #[test]
+    fn a_project_tells_once_that_it_moved() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let project = hub
+            .project_registry()
+            .create(NAME, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        for space in [caudra, GENERAL] {
+            hub.spaces()
+                .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
+                .unwrap();
+            assert_eq!(sync(&hub, &machine), [(project, space)]);
+            assert_eq!(sync(&hub, &machine), []);
+        }
+    }
+
+    #[test_case(ItemKind::Memory, Some((HUB, true)), true; "a_collection_from_this_hub")]
+    #[test_case(ItemKind::Memory, Some((OTHER_HUB, true)), false; "a_collection_from_another_hub")]
+    #[test_case(ItemKind::Memory, Some((HUB, false)), false; "a_collection_that_was_withdrawn")]
+    #[test_case(ItemKind::Memory, None, false; "a_collection_of_its_own")]
+    #[test_case(ItemKind::App, None, false; "an_app")]
+    fn a_machine_takes_only_what_the_hub_decides(
+        kind: ItemKind,
+        accepted: Option<(&str, bool)>,
+        taken: bool,
+    ) {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        if let Some((from, active)) = accepted {
+            machine
+                .connection()
+                .execute(
+                    "INSERT INTO memory_sync_accepted (collection, hub, accepted_ms, active)
+                     VALUES (?1, ?2, 0, ?3)",
+                    params![COMPUTER, from, active],
+                )
+                .unwrap();
+        }
+        let mut tree = hub.spaces().tree_for(MACHINE).unwrap();
+        hold(&mut tree.tree, kind, caudra);
+        machine.spaces().install(HUB, &tree).unwrap();
+        let home = machine.spaces().tree().unwrap().home(kind, COMPUTER);
+        assert_eq!(home == caudra, taken);
+    }
+
+    #[test_case(|spaces, _| spaces.create(new("Client"), ACTOR).map(drop); "create")]
+    #[test_case(|spaces, id| spaces.update(id, None, ACTOR, |space| space.paused = false).map(drop); "update")]
+    #[test_case(|spaces, id| spaces.delete(id, GENERAL, ACTOR); "delete")]
+    #[test_case(|spaces, id| spaces.set_home(ItemKind::Project, NAME, id, ACTOR); "move_a_project")]
+    #[test_case(|spaces, id| spaces.set_home(ItemKind::Memory, NAME, id, ACTOR); "move_a_collection")]
+    #[test_case(|spaces, id| spaces.share(ItemKind::Computer, NAME, id, Some(Access::Use), ACTOR); "share_a_computer")]
+    fn a_managed_machine_refuses_every_edit_of_what_travels(
+        change: fn(&Spaces<'_>, SpaceId) -> Result<(), SpaceError>,
+    ) {
+        let (_directory, machine) = database();
+        let caudra = space(&machine, "Caudra", ALL_SPACES);
+        manage(&machine);
+        let spaces = machine.spaces();
+        assert!(matches!(change(&spaces, caudra), Err(SpaceError::Managed)));
+        spaces.set_home(ItemKind::App, NAME, caudra, ACTOR).unwrap();
+        let access = Some(Access::Use);
+        spaces
+            .share(ItemKind::BrowserProfile, NAME, caudra, access, ACTOR)
+            .unwrap();
+        spaces.release(None).unwrap();
+        change(&spaces, caudra).unwrap();
+    }
+
+    #[test_case(ItemKind::Computer; "computer")]
+    #[test_case(ItemKind::Project; "project")]
+    fn a_home_is_taken_once(kind: ItemKind) {
+        let (_directory, hub) = database();
+        let [caudra, deleted] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
+        let spaces = hub.spaces();
+        spaces.delete(deleted, caudra, ACTOR).unwrap();
+        let home_after = |reported| {
+            let homes = [(NAME.to_owned(), reported)].into();
+            spaces.take_homes(kind, &homes, ACTOR).unwrap();
+            spaces.tree().unwrap().home(kind, NAME)
+        };
+        assert_eq!(home_after(UNKNOWN), GENERAL);
+        assert_eq!(home_after(deleted), caudra);
+        spaces.set_home(kind, NAME, GENERAL, ACTOR).unwrap();
+        assert_eq!(home_after(caudra), GENERAL);
+    }
+
+    #[test]
+    fn spend_counts_once() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let (_other_directory, other) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let charge = |database: &SessionDatabase, micros| {
+            database.spaces().charge(caudra, spend(micros)).unwrap();
+            database.spaces().spent_for(HUB, 0).unwrap()
+        };
+        let machines = [(MACHINE, &machine), (OTHER_MACHINE, &other)];
+        for (_, machine) in machines {
+            sync(&hub, machine);
+        }
+        charge(&hub, 1);
+        let early = charge(&machine, 10);
+        let unknown = DaySpend {
+            space: UNKNOWN,
+            ..early[0].clone()
+        };
+        let late = charge(&machine, 100);
+        let from_other = charge(&other, 1000);
+        let revision = hub.spaces().revision().unwrap();
+        for (node, days) in [
+            (MACHINE, &late),
+            (MACHINE, &late),
+            (MACHINE, &early),
+            (MACHINE, &vec![unknown]),
+            (OTHER_MACHINE, &from_other),
+        ] {
+            hub.spaces().take_spend(node, days).unwrap();
+        }
+        assert_eq!(hub.spaces().revision().unwrap(), revision);
+
+        for (node, machine) in machines {
+            let told = hub.spaces().spent_for(node, 0).unwrap();
+            machine.spaces().take_spend(HUB, &told).unwrap();
+        }
+        for database in [&hub, &machine, &other] {
+            let spaces = database.spaces();
+            let spent = spaces.spend(&[caudra].into(), 0).unwrap();
+            assert_eq!(spent, spend(1111));
+            let everywhere = spaces.spent_for(NAME, 0).unwrap();
+            assert_eq!(everywhere.iter().map(|day| day.micros).sum::<u64>(), 1111);
+        }
+        assert_eq!(
+            machine.spaces().spent_for(HUB, early[0].day + 2).unwrap(),
+            []
+        );
+    }
+
+    #[test]
+    fn release_pauses_all_but_general() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let [caudra, held] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
+        space(&hub, "Release", caudra);
+        let in_general = space(&hub, "Notes", GENERAL);
+        edit(&hub, GENERAL, |space| space.limits = low_effort());
+        edit(&hub, held, |space| space.paused = true);
+        sync(&hub, &machine);
+        let spaces = machine.spaces();
+        spaces.charge(GENERAL, spend(1)).unwrap();
+        for (peer, micros) in [(HUB, 10), (OTHER_MACHINE, 100)] {
+            let day = DaySpend {
+                space: GENERAL,
+                day: 0,
+                micros,
+                tokens: micros,
+            };
+            spaces.take_spend(peer, &[day]).unwrap();
+        }
+
+        let managed = spaces.tree().unwrap();
+        spaces.release(Some(HUB)).unwrap();
+        assert_eq!(spaces.tree().unwrap(), managed);
+
+        spaces.release(None).unwrap();
+        let released = spaces.tree().unwrap();
+        let paused = released.spaces().filter(|space| space.paused);
+        let paused: BTreeSet<SpaceId> = paused.map(|space| space.id).collect();
+        assert_eq!(paused, [caudra, held, in_general].into());
+        assert_eq!(released.get(GENERAL).unwrap().limits, low_effort());
+        assert_eq!(released.get(held), managed.get(held));
+        assert_eq!(spaces.spend(&[GENERAL].into(), 0).unwrap(), spend(101));
+
+        spaces.release(None).unwrap();
+        assert_eq!(spaces.tree().unwrap(), released);
     }
 }
