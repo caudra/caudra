@@ -7,8 +7,11 @@ import { ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { NodeEnvPage } from "#web/env/node-env-page"
 import Home from "#web/home/home"
+import { RailCard } from "#web/sessions/rail-card"
+import { SessionPickerBody } from "#web/sessions/send-to-session"
 import SessionStarter from "#web/sessions/session-starter"
-import { flush, mount, pickFromMenu, testId, testIds, unmount } from "#web/test/spaces"
+import { useSendTo } from "#web/sessions/use-send-to"
+import { cutAfter, flush, mount, pickFromMenu, testId, testIds, unmount } from "#web/test/spaces"
 import { CreateWebhook } from "#web/webhooks/webhooks-panel"
 import { HOME_TAB } from "@/center/model"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -78,6 +81,7 @@ const FAILED = reduce(emptySession(DONE, APP), [
 ])
 const CHAT = <TranscriptContext value={fixedTranscript(FAILED)}>{deriveRows(null, FAILED).rows.map((row) => <TimelineItem key={row.key} row={row} />)}</TranscriptContext>
 const SIDEBAR = <SidebarProvider open><ShellContext.Provider value={{} as Shell}><AppSidebar collapsible="none" /></ShellContext.Provider></SidebarProvider>
+const Picker = () => <SessionPickerBody sendTo={useSendTo({ kind: "app", app: "tracker" })} pick={() => undefined} start={() => undefined} />
 const press = (id: string) => act(async () => testId(id)!.click())
 
 async function open(screen: ReactNode, space?: SpaceId) {
@@ -130,6 +134,17 @@ test.each<[string, ReactNode, string, string, number, (() => Promise<unknown>) |
 
   expect(await named(null)).toBe(0)
   expect(await named(TEST_SPACES)).toBe(count)
+})
+
+test.each<[string, ReactNode, number]>([
+  ["The session list", SIDEBAR, ROWS.length],
+  ["The card of a session", <RailCard session={ROWS[0]!} pill={null} onReveal={() => undefined} />, 1],
+  ["Home, which also starts a chat,", <Home id={HOME_TAB} shown />, ROWS.length + 1],
+  ["The picker of a session", <Picker />, ROWS.length],
+])("%s cuts a long space name apart from the folder", async (_, screen, count) => {
+  await open(screen, CLIENT)
+
+  expect(cutAfter("Client")).toEqual(Array(count).fill("App · main"))
 })
 
 test("a session's secret moves to the sessions of its space, and the page says to which", async () => {

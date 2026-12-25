@@ -26,6 +26,9 @@ export const testId = (id: string, within: ParentNode = document) => within.quer
 /** Whether an element has the test ID `id`. Tests compare this, as the report of an unexpected element takes minutes. */
 export const shows = (id: string, within?: ParentNode) => testId(id, within) !== null
 export const testIds = (id: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)]
+/** What follows the name of `space` in each line that cuts the two apart. */
+export const cutAfter = (space: string, within: ParentNode = document) =>
+  [...within.querySelectorAll(".truncate")].filter(({ textContent }) => textContent === space).map(({ parentElement }) => parentElement!.lastElementChild!.textContent)
 export const saveButton = () => testId("space-edit-save") as HTMLButtonElement
 export const openTab = () => document.querySelector<HTMLElement>('[role="tabpanel"][data-state="active"]')
 export const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name) ?? null

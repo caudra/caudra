@@ -3,7 +3,7 @@ import { act } from "react"
 
 import { MessagingPage } from "#web/messaging/page"
 import { AGENT_SPACE, BROADCAST_SPACE, GROUP_SPACE, TOPIC_SPACE } from "#web/messaging/space-field"
-import { choose, click, flush, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
+import { choose, click, cutAfter, flush, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
 import type { SpaceId, SpacesView } from "@/spaces/api"
 import type { AppStore } from "@/store"
@@ -147,8 +147,7 @@ test.each<[string, string[]]>([
 ])("the %s view cuts a long space name apart from what comes after it", async (view, rest) => {
   await open({ view }, CLIENT)
 
-  const names = [...document.querySelectorAll("button .truncate")].filter(({ textContent }) => textContent === "Client")
-  expect(names.map(({ parentElement }) => parentElement!.lastElementChild!.textContent)).toEqual(rest)
+  expect(cutAfter("Client")).toEqual(rest)
 })
 
 test("a topic counts the subscribers and groups of its own space alone, and removes a pattern by its bare name", async () => {

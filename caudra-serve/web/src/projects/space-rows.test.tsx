@@ -9,7 +9,7 @@ import Home from "#web/home/home"
 import { ELSEWHERE } from "#web/projects/scope"
 import { activityLabel } from "#web/sessions/activity-mark"
 import { noSessionsIn } from "#web/sessions/session-list"
-import { click, flush, mount, testId, testIds, type, unmount } from "#web/test/spaces"
+import { click, cutAfter, flush, mount, testId, testIds, type, unmount } from "#web/test/spaces"
 import { chatTab, HOME_TAB } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
@@ -183,6 +183,7 @@ test.each<[string, SpaceId | null, ListedSession[], (string | undefined)[]]>([
 
   expect(read.filter((path) => path.startsWith(searchPath()))).toEqual([`${searchPath()}?${new URLSearchParams({ q: "build", ...(space && { space }) })}`])
   expect(testIds("match").map((element) => testId("match-place", element)?.textContent)).toEqual(places)
+  expect(testIds("match").flatMap((element) => cutAfter("Release", element))).toEqual(["App"])
 })
 
 test("the tab of a chat keeps its name while the picked space does not list it", async () => {
