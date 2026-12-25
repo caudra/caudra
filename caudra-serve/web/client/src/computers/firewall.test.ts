@@ -7,6 +7,7 @@ import {
   coveredText,
   decisionText,
   draftRule,
+  effectiveText,
   EMPTY_RULE,
   ENTER_DESTINATION,
   firewallApi,
@@ -154,6 +155,23 @@ test("changes name the mode, each added rule and each removed one", () => {
   expect(changeLines(RESTRICTED, RESTRICTED)).toEqual([])
   expect(changeLines(RESTRICTED, policyOf("restricted", [GITHUB]))).toEqual(["Allows github.com and subdomains on SSH", "Stops allowing pypi.org on HTTPS"])
   expect(changeLines(RESTRICTED, INTERNET)).toEqual(["Changes Restricted to Internet"])
+})
+
+test("changes name each website blocked and no longer blocked, but none that a parent covers", () => {
+  expect(changeLines(INTERNET, DENYING)).toEqual(["Blocks example.com and subdomains"])
+  expect(changeLines(DENYING, INTERNET)).toEqual(["Stops blocking example.com and subdomains"])
+  expect(changeLines(DENYING, { ...RESTRICTED, denied_hosts: ["cdn.example.com", "tracker.test"] })).toEqual([
+    "Changes Internet to Restricted",
+    "Allows pypi.org on HTTPS",
+    "Blocks tracker.test and subdomains",
+    "Stops blocking example.com and subdomains",
+  ])
+})
+
+test("what a firewall reaches counts the blocked websites, unless it reaches nothing", () => {
+  expect(effectiveText(DENYING)).toBe(`${effectiveText(INTERNET)} 1 website stays blocked, whatever else is allowed.`)
+  expect(effectiveText({ ...RESTRICTED, denied_hosts: ["cdn.pypi.org", "tracker.test"] })).toBe(`${effectiveText(RESTRICTED)} 2 websites stay blocked, whatever else is allowed.`)
+  for (const closed of [OFFLINE_POLICY, policyOf("restricted", [])]) expect(effectiveText(keepDenied(DENYING, closed))).toBe(effectiveText(closed))
 })
 
 test.each([
