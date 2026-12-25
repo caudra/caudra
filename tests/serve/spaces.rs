@@ -78,8 +78,9 @@ const MARK: &str = "mark";
 /// The tool of [`APP`] that shows its state.
 const READ: &str = "read";
 /// How a path is refused: by the walls, or by a call that never leaves the project.
-const REFUSED: [&str; 3] = [
+const REFUSED: [&str; 4] = [
     "is not open to the agents of this space",
+    "is or holds a folder of another space",
     "is outside the project",
     "is not a path inside the project",
 ];
