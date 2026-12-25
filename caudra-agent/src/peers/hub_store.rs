@@ -192,6 +192,10 @@ impl MailStore for SqliteMailStore {
         self.queue.attempted(id).map_err(|error| error.to_string())
     }
 
+    fn unattempted(&mut self, id: i64) -> Result<(), String> {
+        (self.queue.unattempted(id)).map_err(|error| error.to_string())
+    }
+
     #[cfg(debug_assertions)]
     fn delete(&mut self, id: i64) -> Result<(), String> {
         self.told(self.queue.delete(id))
@@ -491,6 +495,21 @@ mod tests {
         first.seen_ms = EXPIRES;
         assert_eq!(store.pin(ALIAS).unwrap(), Some(first));
         store.touch(&second.agent, EXPIRES).unwrap();
+    }
+
+    #[test_case(false; "memory")]
+    #[test_case(true; "sqlite")]
+    fn an_attempt_can_be_taken_back(sqlite: bool) {
+        let (_temp, mut store) = store(sqlite);
+        let pin = pin(ALIAS);
+        store.insert_pin(&pin).unwrap();
+        let id = store.enqueue(&mail(&pin)).unwrap();
+        store.attempted(id).unwrap();
+
+        for _ in 0..2 {
+            store.unattempted(id).unwrap();
+            assert_eq!(store.queued_row(id).unwrap().unwrap().attempts, 0);
+        }
     }
 
     #[test_case(false; "memory")]

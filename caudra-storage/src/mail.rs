@@ -493,6 +493,15 @@ impl MailQueue {
         Ok(())
     }
 
+    /// Takes back an attempt [`Self::attempted`] counted.
+    pub fn unattempted(&self, id: i64) -> Result<(), SessionError> {
+        self.database.connection().execute(
+            "UPDATE mail_queue SET attempts = attempts - 1 WHERE id = ?1 AND attempts > 0",
+            [id],
+        )?;
+        Ok(())
+    }
+
     /// Records why the last delivery attempt of an unadmitted row failed,
     /// which lists it in the inbox as a queue problem. Answers whether that
     /// is news.

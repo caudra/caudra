@@ -219,6 +219,8 @@ pub trait MailStore: Send + 'static {
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String>;
     fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String>;
     fn attempted(&mut self, id: i64) -> Result<(), String>;
+    /// Takes back an attempt [`Self::attempted`] counted.
+    fn unattempted(&mut self, id: i64) -> Result<(), String>;
     fn mark_admitted(&mut self, id: i64, admission: &StoredAdmission) -> Result<bool, String>;
     fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String>;
     fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String>;
@@ -527,6 +529,13 @@ impl MailStore for MemoryMailStore {
     fn attempted(&mut self, id: i64) -> Result<(), String> {
         if let Some(queued) = self.queue.get_mut(&id) {
             queued.attempts += 1;
+        }
+        Ok(())
+    }
+
+    fn unattempted(&mut self, id: i64) -> Result<(), String> {
+        if let Some(queued) = self.queue.get_mut(&id) {
+            queued.attempts = queued.attempts.saturating_sub(1);
         }
         Ok(())
     }
@@ -1715,6 +1724,7 @@ impl<S: MailStore> Router<S> {
                                 let mut state = lock(&self.state);
                                 state.waiters.remove(&row);
                                 state.offered.remove(&row);
+                                let _ = state.store.unattempted(row);
                                 let _ = state.store.note_problem(
                                     row,
                                     answer.reason.as_deref().unwrap_or(NO_ANSWER),
@@ -1727,9 +1737,6 @@ impl<S: MailStore> Router<S> {
                             None => {
                                 let mut state = lock(&self.state);
                                 state.offered.remove(&row);
-                                if let Err(error) = state.store.attempted(row) {
-                                    warn!(%error, row, "mail attempt not counted");
-                                }
                                 let _ = state.store.note_problem(row, NO_ANSWER);
                                 if state
                                     .holder(&pin)
@@ -2767,6 +2774,9 @@ impl<S: MailStore> RouterState<S> {
                 message_id: queued.mail.message_id.clone(),
                 digest: Sha256::digest(queued.mail.delivery.as_bytes()).into(),
             };
+            if let Err(error) = self.store.attempted(queued.id) {
+                warn!(%error, row = queued.id, "mail attempt not counted");
+            }
             let forward = self.forward(
                 owner.endpoint,
                 delivery,
@@ -3710,6 +3720,9 @@ mod tests {
         }
         fn attempted(&mut self, id: i64) -> Result<(), String> {
             self.store.attempted(id)
+        }
+        fn unattempted(&mut self, id: i64) -> Result<(), String> {
+            self.store.unattempted(id)
         }
         fn delete(&mut self, id: i64) -> Result<(), String> {
             self.store.delete(id)
@@ -6878,9 +6891,14 @@ mod tests {
         let hub = Hub::default();
         let holder = Node::link(&hub, NODE, Some(ALIAS));
         let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let attempts = |hub: &Hub| {
+            let state = lock(&hub.router.0.state);
+            state.store.queue.values().next().unwrap().attempts
+        };
         let first = delivery(&sender.route);
         sender.send(&handle_address(ALIAS), first.clone());
         let (id, received) = holder.delivered();
+        assert_eq!(attempts(&hub), 1, "a crash of the hub counts too");
         holder.answer_with(id, &received, status, Some(why));
         assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
         assert_eq!(hub.queued(), 1);
@@ -6889,11 +6907,7 @@ mod tests {
 
         let (id, received) = holder.delivered();
         assert_eq!(received.message_id, first.message_id);
-        let attempts = |hub: &Hub| {
-            let state = lock(&hub.router.0.state);
-            state.store.queue.values().next().unwrap().attempts
-        };
-        assert_eq!(attempts(&hub), 0, "a receiver that answers is not lost");
+        assert_eq!(attempts(&hub), 1, "a receiver that answers is not lost");
         holder.answer(id, &received);
         let second = delivery(&sender.route);
         sender.send(&handle_address(ALIAS), second.clone());
