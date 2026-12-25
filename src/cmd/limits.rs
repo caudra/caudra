@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use caudra_agent::spaces::unknown_tools;
+use caudra_agent::spaces::tool_warnings;
 use caudra_config::limits::Level;
 use caudra_storage::spaces::limits::Limits;
 use color_eyre::Result;
@@ -19,14 +19,12 @@ pub(super) fn read(file: &Path) -> Result<Limits> {
     Ok(limits)
 }
 
-/// Refuses limits no agent could be held to, and warns about tools that do not
-/// exist.
+/// Refuses limits no agent could be held to, and warns about tools they name in
+/// vain.
 pub(super) fn check(limits: &Limits) -> Result<()> {
     Level::check(limits)?;
-    for tool in unknown_tools(limits) {
-        eprintln!(
-            "warning: Caudra has no tool named {tool:?}; naming it does nothing unless a plugin adds it"
-        );
+    for warning in tool_warnings(limits) {
+        eprintln!("warning: {warning}");
     }
     Ok(())
 }
