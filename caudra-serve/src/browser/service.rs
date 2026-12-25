@@ -1002,13 +1002,14 @@ impl Browsers {
         asker: &Asker,
         request: AgentRequest,
     ) -> Result<Value, AgentError> {
-        let (project, session) = (asker.project.as_str(), asker.session.as_deref());
+        let project = asker.project.as_str();
+        let caller = asker.caller();
         let shown = self.shown(|name| asker.sees(name));
         if agent::opens_without_a_tab(&request)
             && let Some(held) = shown
                 .running()
                 .iter()
-                .find_map(|browser| browser.awaited_by(project, session))
+                .find_map(|browser| browser.awaited_by(project, caller.session))
         {
             return Err(BrowserError::UserHolds(held).into());
         }
@@ -1071,7 +1072,7 @@ impl Browsers {
         let own = &supervisor.profile().name;
         asker.check(own, &request)?;
         let listing = matches!(request, AgentRequest::Status);
-        let mut answer = agent::run(&supervisor, project, session, request).await?;
+        let mut answer = agent::run(&supervisor, project, caller, request).await?;
         if listing {
             let (running, tabs, active) = self.project_state(&shown, project, own);
             answer[RUNNING_FIELD] = json!(running);

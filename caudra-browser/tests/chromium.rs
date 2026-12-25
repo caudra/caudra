@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
-    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, NO_MATCH, ONE_CONDITION, PageHtml,
+    self, AgentRequest, Caller, DownloadedFile, NO_DOWNLOAD, NO_MATCH, ONE_CONDITION, PageHtml,
     SCHEME_REFUSED, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
@@ -542,7 +542,19 @@ static NET_PAGE: LazyLock<String> = LazyLock::new(|| {
 static NET_API_BODY: LazyLock<String> =
     LazyLock::new(|| format!(r#"{{"access_token":"{NET_CANARY}","user":"ada"}}"#));
 const FETCH_BLOCKED: &str = "blocked";
-const CONTEXT_POLICY: &str = "the context's own policy";
+const AGENT_POLICY: &str = "the agent's own policy";
+const ASKING: &str = "/asking";
+const ASKED: &str = "/asked";
+/// Asks for the second page in a frame and by itself, then for [`ASKED`] whatever came of it.
+const ASKING_PAGE: &str = "<!doctype html><title>Asking</title><body><script>const frame = document.createElement('iframe'); frame.src = origin + '/second'; document.body.append(frame); fetch(origin + '/second').catch(() => {}).then(() => fetch(origin + '/asked'))</script>";
+const RELAY: &str = "/relay.js";
+/// A service worker that sends each request of the pages it controls itself.
+const RELAY_BODY: &str = "addEventListener('activate', event => event.waitUntil(clients.claim())); addEventListener('fetch', event => event.respondWith(fetch(event.request)));";
+const CONTROLLED_BY_RELAY: &str = "navigator.serviceWorker.register('/relay.js').then(() => navigator.serviceWorker.controller || new Promise(taken => navigator.serviceWorker.oncontrollerchange = taken)).then(() => true)";
+const GO_BACK: &str = "setTimeout(() => history.back()), true";
+/// Opens the second page as a popup and says whether it loaded: a page that did not is of another
+/// origin, which its opener may not read.
+const OPEN_SECOND: &str = "(async () => { const popup = open('/second'); for (;;) { try { if (popup.location.href !== 'about:blank') return 'loaded'; } catch { return 'blocked'; } await new Promise(tick => setTimeout(tick, 20)); } })()";
 const HEAVY: &str = "/heavy";
 const HEAVY_ASSET_PREFIX: &str = "/heavy/";
 const HEAVY_ASSETS: usize = 200;
@@ -792,9 +804,25 @@ struct Lab {
     profile: PathBuf,
     site: String,
     state: TempDir,
+    /// What the agent's tabs are held to from its next call on.
+    policy: Mutex<Option<Arc<dyn RequestPolicy>>>,
 }
 
 impl Lab {
+    fn hold_to(&self, policy: Option<Arc<dyn RequestPolicy>>) {
+        *self.policy.lock().unwrap() = policy;
+    }
+
+    /// Holds the agent to a policy that blocks `path` of any site.
+    fn block(&self, path: &'static str) {
+        self.hold_to(Some(Arc::new(move |request: &Paused<'_>| {
+            match request.url.ends_with(path) {
+                true => Verdict::Block(AGENT_POLICY.into()),
+                false => Verdict::Allow,
+            }
+        })));
+    }
+
     /// Another profile's browser beside the lab's, on the same executable.
     fn other_profile(&self) -> Arc<Supervisor> {
         supervisor(
@@ -899,6 +927,7 @@ fn lab_loading(extensions: ProfileCheck, user_agent: WebUserAgent) -> Option<Lab
         profile: state.path().join(PROFILES).join(PROFILE),
         site: serve_site(),
         state,
+        policy: Mutex::default(),
     })
 }
 
@@ -1029,7 +1058,9 @@ async fn run_as(
     session: Option<&str>,
     request: AgentRequest,
 ) -> Result<Value, BrowserError> {
-    agent::run(&lab.supervisor, PROJECT, session, request).await
+    let policy = lab.policy.lock().unwrap().clone();
+    let caller = Caller { session, policy };
+    agent::run(&lab.supervisor, PROJECT, caller, request).await
 }
 
 /// Retries `check` until it yields a value or [`DEADLINE`] passes.
@@ -1060,10 +1091,14 @@ async fn evaluate(lab: &Lab, tab: &str, expression: &str) -> Value {
 }
 
 async fn open(lab: &Lab, path: &str) -> String {
+    open_url(lab, format!("{}{path}", lab.site)).await
+}
+
+async fn open_url(lab: &Lab, url: String) -> String {
     let opened = run(
         lab,
         AgentRequest::Open {
-            url: format!("{}{path}", lab.site),
+            url,
             profile: None,
             incognito: false,
             name: None,
@@ -4943,28 +4978,171 @@ async fn filters_set_while_the_browser_runs_apply_to_the_next_page_and_go_as_the
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_context_policy_holds_only_its_own_contexts_tabs() {
+async fn a_policy_holds_a_tab_until_the_agent_uses_it_without_one() {
     let Some(lab) = lab() else { return };
-    let incognito = open_incognito(&lab, LAB).await;
-    let default = open(&lab, LAB).await;
-    let browser = lab.supervisor.current().unwrap();
-    let context = browser.context_of_tab(&incognito).unwrap();
-    let policy: Arc<dyn RequestPolicy> =
-        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
-            true => Verdict::Block(CONTEXT_POLICY.into()),
-            false => Verdict::Allow,
-        });
+    let tab = open(&lab, LAB).await;
 
-    browser.set_context_policy(&context, Some(policy)).await;
+    lab.block(SECOND);
+    assert_eq!(evaluate(&lab, &tab, FETCH_SECOND).await, FETCH_BLOCKED);
+    blocked_reaches(&lab, &tab, 1).await;
+
+    lab.hold_to(None);
+    assert_eq!(evaluate(&lab, &tab, FETCH_SECOND).await, FETCHED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_rests_while_the_user_controls_the_tab() {
+    let Some(lab) = lab() else { return };
+    lab.block(SECOND);
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    take_over(&browser, &tab).await;
+    let as_the_user = fetches(&browser, &tab).await;
+    browser.hand_back(&tab, None).unwrap();
+
+    assert_eq!(as_the_user, FETCHED);
+    assert_eq!(fetches(&browser, &tab).await, FETCH_REFUSED);
+}
+
+fn navigating(tab: &str, url: &str) -> AgentRequest {
+    AgentRequest::Navigate {
+        tab: Some(tab.to_owned()),
+        url: url.to_owned(),
+        wait_for: None,
+    }
+}
+
+#[test_case(SECOND ; "to_the_page")]
+#[test_case(REDIRECT ; "to_a_redirect_there")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_navigation_a_policy_stops_says_why_and_leaves_the_agent_its_tab(path: &str) {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(REDIRECT, moved(SECOND)), (SECOND, html(SECOND_PAGE))]);
+    let tab = open(&lab, LAB).await;
+    let url = format!("{}{path}", site.site);
+    lab.block(SECOND);
+
+    let stopped = run(&lab, navigating(&tab, &url)).await;
+    let left = run(&lab, navigating(&tab, &format!("{}{LAB}", lab.site))).await;
 
     assert_eq!(
-        evaluate(&lab, &incognito, FETCH_SECOND).await,
-        FETCH_BLOCKED
+        stopped,
+        Err(BrowserError::Refused(format!(
+            "could not open {url}: {AGENT_POLICY}"
+        )))
     );
-    assert_eq!(evaluate(&lab, &default, FETCH_SECOND).await, FETCHED);
-    blocked_reaches(&lab, &incognito, 1).await;
-    browser.set_context_policy(&context, None).await;
-    assert_eq!(evaluate(&lab, &incognito, FETCH_SECOND).await, FETCHED);
+    assert!(left.is_ok(), "{left:?}");
+    assert!(site.heads_for(SECOND).is_empty());
+}
+
+/// One the tab opened before the policy held it, or shows again without asking for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_the_policy_blocks_is_refused_until_the_agent_leaves_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, SECOND).await;
+    let observing = || AgentRequest::Observe {
+        tab: Some(tab.clone()),
+        marks: false,
+        crops: Vec::new(),
+        run: None,
+    };
+    let refused = Err(BrowserError::Refused(AGENT_POLICY.to_owned()));
+    lab.block(SECOND);
+
+    assert_eq!(run(&lab, observing()).await, refused);
+    assert_eq!(run(&lab, evaluating(&tab)).await, refused);
+    run(&lab, navigating(&tab, &format!("{}{LAB}", lab.site)))
+        .await
+        .unwrap();
+    assert_eq!(evaluate(&lab, &tab, GO_BACK).await, true);
+
+    eventually(|| async { (run(&lab, observing()).await == refused).then_some(()) }).await;
+}
+
+/// A page's service worker sends its requests where interception never sees them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_holds_a_page_its_service_worker_controls() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![
+        (LAB, html(LAB_PAGE)),
+        (RELAY, javascript(RELAY_BODY)),
+        (SECOND, html(SECOND_PAGE)),
+    ]);
+    let tab = open_url(&lab, format!("{}{LAB}", site.site)).await;
+    assert_eq!(evaluate(&lab, &tab, CONTROLLED_BY_RELAY).await, true);
+    assert_eq!(evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await, FETCHED);
+
+    lab.block(SECOND);
+
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        FETCH_REFUSED
+    );
+    assert_eq!(site.heads_for(SECOND).len(), 1);
+}
+
+/// A popup asks for its page before the browser tells of the popup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_popup_never_asks_for_a_page_its_openers_policy_blocks() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(LAB, html(LAB_PAGE)), (SECOND, html(SECOND_PAGE))]);
+    lab.block(SECOND);
+    let opener = open_url(&lab, format!("{}{LAB}", site.site)).await;
+
+    assert_eq!(evaluate(&lab, &opener, OPEN_SECOND).await, FETCH_BLOCKED);
+    assert!(site.heads_for(SECOND).is_empty());
+}
+
+#[test_case(format!("'{ASKING}'") ; "loaded_from_the_site")]
+#[test_case(format!("URL.createObjectURL(new Blob([`{ASKING_PAGE}`], {{ type: '{HTML}' }}))") ; "written_by_its_opener")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_requests_of_a_popups_page_are_held_to_its_openers_policy(url: String) {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![
+        (LAB, html(LAB_PAGE)),
+        (ASKING, html(ASKING_PAGE)),
+        (SECOND, html(SECOND_PAGE)),
+    ]);
+    lab.block(SECOND);
+    let opener = open_url(&lab, format!("{}{LAB}", site.site)).await;
+
+    evaluate(&lab, &opener, &format!("window.open({url}), true")).await;
+
+    site.asked_for(ASKED, 1).await;
+    assert!(site.heads_for(SECOND).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_reopened_after_a_crash_is_held_to_its_policy_before_it_loads() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![
+        (ASKING, html(ASKING_PAGE)),
+        (SECOND, html(SECOND_PAGE)),
+    ]);
+    lab.block(SECOND);
+    open_url(&lab, format!("{}{ASKING}", site.site)).await;
+    site.asked_for(ASKED, 1).await;
+
+    kill_browser(&lab.profile);
+
+    site.asked_for(ASKED, 2).await;
+    assert!(site.heads_for(SECOND).is_empty());
+}
+
+/// A source map loads where interception never sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_map_the_policy_blocks_is_not_loaded() {
+    let Some(lab) = lab() else { return };
+    lab.block(ORIGIN_SCRIPT_MAP_PATH);
+    let tab = open(&lab, ORIGIN).await;
+    let mut viewer = DomViewer::open(&lab, &tab).await;
+    let copy = viewer.snapshot().await;
+
+    let made = grab(&mut viewer, copy.target("made")).await;
+
+    let created = &made["origins"]["created"][0]["file"];
+    assert_eq!(created, &ORIGIN_SCRIPT_PATH[1..], "{made}");
 }
 
 /// The page's own load time with nothing intercepted, with every request paused for a policy
@@ -5003,7 +5181,6 @@ async fn filtering_overhead_on_a_heavy_page() {
     eprintln!("one decision: {:?}", started.elapsed() / OVERHEAD_DECISIONS);
     let tab = open(&lab, LAB).await;
     let browser = lab.supervisor.current().unwrap();
-    let context = browser.context_of_tab(&tab).unwrap();
     let allow_all: Arc<dyn RequestPolicy> = Arc::new(|_: &Paused<'_>| Verdict::Allow);
     let mut millis: [Vec<f64>; 3] = Default::default();
     for _ in 0..OVERHEAD_RUNS {
@@ -5013,7 +5190,8 @@ async fn filtering_overhead_on_a_heavy_page() {
                 1 => (Some(Arc::clone(&allow_all)), None),
                 _ => (None, Some(Arc::clone(&engine))),
             };
-            browser.set_context_policy(&context, policy).await;
+            lab.hold_to(policy);
+            run(&lab, evaluating(&tab)).await.unwrap();
             lab.supervisor.set_filters(filters);
             time::sleep(SLACK).await;
             browser.navigate(&tab, &page).await.unwrap();
@@ -5102,6 +5280,11 @@ impl Recorder {
             .filter(|head| head.split_whitespace().nth(1) == Some(path))
             .cloned()
             .collect()
+    }
+
+    /// Waits until the site got `times` requests for `path`.
+    async fn asked_for(&self, path: &str, times: usize) {
+        eventually(|| async { (self.heads_for(path).len() == times).then_some(()) }).await;
     }
 
     /// The rule a `[web]` entry for this site's host and port makes.
@@ -5289,6 +5472,26 @@ async fn renders_and_prerenders_run_outside_the_profiles_filters() {
         reached.iter().any(|path| path == BANNER_PATH),
         "{reached:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prerendered_page_loads_nothing_the_callers_policy_blocks() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![
+        (ASKING, html(ASKING_PAGE)),
+        (SECOND, html(SECOND_PAGE)),
+        (REDIRECT, moved(SECOND)),
+    ]);
+    let loading = |path| prerender(&lab, format!("{}{path}", site.site), admitting(&[&site]));
+    lab.block(SECOND);
+
+    let page = loading(ASKING).await;
+    let redirected = loading(REDIRECT).await;
+
+    assert!(page.is_ok(), "{page:?}");
+    assert!(!site.heads_for(ASKED).is_empty());
+    assert!(redirected.is_err(), "{redirected:?}");
+    assert!(site.heads_for(SECOND).is_empty());
 }
 
 #[test_case(true, REACHED ; "a_listed_port")]
@@ -7605,15 +7808,8 @@ async fn a_delay_route_holds_the_request_back_then_lets_it_go_on() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_a_policy_blocks_stays_blocked_whatever_a_route_says() {
     let Some(lab) = lab() else { return };
-    let tab = open_incognito(&lab, LAB).await;
-    let browser = lab.supervisor.current().unwrap();
-    let context = browser.context_of_tab(&tab).unwrap();
-    let policy: Arc<dyn RequestPolicy> =
-        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
-            true => Verdict::Block(CONTEXT_POLICY.into()),
-            false => Verdict::Allow,
-        });
-    browser.set_context_policy(&context, Some(policy)).await;
+    let tab = open(&lab, LAB).await;
+    lab.block(SECOND);
 
     add_route(&lab, &tab, SECOND_PATTERN, Doing::Fulfill, None).await;
     add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, None).await;
@@ -7623,7 +7819,7 @@ async fn a_request_a_policy_blocks_stays_blocked_whatever_a_route_says() {
 
     assert_eq!(second, json!(FETCH_BLOCKED));
     assert_eq!(routed, json!(MOCKED));
-    assert_eq!(row[BLOCKED_FIELD], json!(CONTEXT_POLICY), "{row:#}");
+    assert_eq!(row[BLOCKED_FIELD], json!(AGENT_POLICY), "{row:#}");
     assert!(row.get(ROUTED_FIELD).is_none(), "{row:#}");
 }
 
@@ -7813,12 +8009,6 @@ async fn policies_and_routes_hold_the_requests_of_a_tabs_workers_and_frames_of_o
     let Some(lab) = lab() else { return };
     let tab = workers_tab(&lab, true).await;
     let browser = lab.supervisor.current().unwrap();
-    let context = browser.context_of_tab(&tab).unwrap();
-    let policy: Arc<dyn RequestPolicy> =
-        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
-            true => Verdict::Block(CONTEXT_POLICY.into()),
-            false => Verdict::Allow,
-        });
     let asked = [
         handing(IN_WORKER, SECOND),
         handing(IN_FRAME, SECOND),
@@ -7827,7 +8017,7 @@ async fn policies_and_routes_hold_the_requests_of_a_tabs_workers_and_frames_of_o
     ];
     let held = json!([FETCH_BLOCKED, FETCH_BLOCKED, MOCKED, MOCKED]);
 
-    browser.set_context_policy(&context, Some(policy)).await;
+    lab.block(SECOND);
     add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, None).await;
     let mut running = Vec::new();
     for expression in &asked {
@@ -7848,7 +8038,7 @@ async fn policies_and_routes_hold_the_requests_of_a_tabs_workers_and_frames_of_o
 
     assert_eq!(json!(running), held);
     assert_eq!(json!(started), held);
-    assert_eq!(blocked[BLOCKED_FIELD], json!(CONTEXT_POLICY), "{blocked:#}");
+    assert_eq!(blocked[BLOCKED_FIELD], json!(AGENT_POLICY), "{blocked:#}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2,19 +2,26 @@
 
 use caudra_agent::projects;
 use caudra_browser::hold::HandBack;
+use caudra_browser::policy::{DOCUMENT, Paused, Verdict};
+use caudra_config::limits::{Blocked, LevelOwner, LimitPart};
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::limits::{ItemSet, Limits};
 use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
 use test_case::test_case;
 
 use super::*;
-use crate::browser::asker::READ_SHARE;
+use crate::browser::asker::{Asker, READ_SHARE};
 
 const SPACE: &str = "Release";
 const PROJECT: &str = "app";
 const ACTOR: &str = "test";
+const SITE_HOST: &str = "127.0.0.1";
+/// The same site under another name.
+const OTHER_HOST: &str = "localhost";
+const UNUSED_HOST: &str = "example.com";
 const DOWNLOADS_A_FILE: &str = "Object.assign(document.createElement('a'), \
     { href: 'data:text/plain,notes', download: 'notes.txt' }).click()";
 
@@ -61,6 +68,28 @@ impl Rig {
 
     fn share_profile(&self, access: Option<Access>) {
         self.share(ItemKind::BrowserProfile, WORK_PROFILE, self.space, access);
+    }
+
+    /// Limits the space to every website but `host`, and says how it refuses that one.
+    fn block(&self, host: &str) -> String {
+        let limits = Limits {
+            websites: Some(ItemSet::Except([host.to_owned()].into())),
+            ..Limits::default()
+        };
+        SessionDatabase::open_state(&self.fixture.server.state_dir)
+            .unwrap()
+            .spaces()
+            .update(self.space, None, ACTOR, |space| space.limits = limits)
+            .unwrap();
+        let blocked = Blocked {
+            by: LevelOwner::Space {
+                id: self.space,
+                name: SPACE.to_owned(),
+            },
+            part: LimitPart::Website,
+            item: host.to_owned(),
+        };
+        blocked.to_string()
     }
 
     /// What an agent of `space` gets for `request` in the project.
@@ -252,4 +281,66 @@ fn a_shared_browser_names_no_session_of_another_space() {
 
     assert_eq!(sessions(rig.space, SESSION), [SESSION, SESSION]);
     assert_eq!(sessions(GENERAL, OTHER_SESSION), [Value::Null, Value::Null]);
+}
+
+#[test]
+fn a_tabs_policy_follows_the_websites_the_space_allows() {
+    let rig = Rig::over(Fixture::without_browser());
+    let policy = || {
+        let state = &rig.fixture.server.state_dir;
+        let space = SpaceContext::enter(state, None, rig.space).unwrap();
+        let asker = Asker::at(state, rig.fixture.project.path(), None, space).unwrap();
+        asker.caller().policy
+    };
+    let url = format!("https://{OTHER_HOST}/");
+    let request = Paused {
+        url: &url,
+        method: "GET",
+        resource: DOCUMENT,
+        page: &url,
+        navigation: true,
+    };
+
+    assert!(policy().is_none());
+    rig.block(UNUSED_HOST);
+    let policy = policy().unwrap();
+    assert_eq!(policy.decide(&request), Verdict::Allow);
+
+    let refusal = rig.block(OTHER_HOST);
+
+    assert_eq!(policy.decide(&request), Verdict::Block(refusal.into()));
+}
+
+#[test]
+fn website_limits_hold_what_the_tabs_of_a_space_load() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let rig = Rig::over(fixture);
+    let site = serve_site();
+    let other = site.replace(SITE_HOST, OTHER_HOST);
+    rig.block(UNUSED_HOST);
+    let opened = rig.answered(json!({ "action": "open", "url": site }));
+    let loads = || {
+        [&site, &other].map(|url| {
+            let expression =
+                format!("fetch('{url}', {{ mode: 'no-cors' }}).then(() => true, () => false)");
+            let evaluate =
+                json!({ "action": "evaluate", "tab": opened["tab"], "expression": expression });
+            rig.answered(evaluate)["value"].clone()
+        })
+    };
+    assert_eq!(loads(), [true, true]);
+
+    rig.block(OTHER_HOST);
+
+    assert_eq!(loads(), [true, false]);
+    let refusal = rig.block(SITE_HOST);
+    let observed = rig.asked(json!({ "action": "observe" }));
+    assert_eq!(observed, AgentReply::Error(refusal.clone()));
+    let navigated = rig.asked(json!({ "action": "navigate", "url": site }));
+    assert!(
+        matches!(&navigated, AgentReply::Error(error) if error.ends_with(&refusal)),
+        "{navigated:?}"
+    );
 }

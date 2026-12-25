@@ -623,10 +623,9 @@ async fn answered(browsers: &Browsers, call: AgentCall) -> Result<Value, AgentEr
     let space = calling_space(&state_dir, call.session.as_deref(), call.space)
         .await
         .map_err(|refusal| refusal.to_string())?;
-    let asker =
-        spawn_blocking(move || Asker::at(&state_dir, &call.directory, call.session, &space))
-            .await
-            .map_err(|error| error.to_string())??;
+    let asker = spawn_blocking(move || Asker::at(&state_dir, &call.directory, call.session, space))
+        .await
+        .map_err(|error| error.to_string())??;
     browsers.agent(&asker, call.request).await
 }
 
