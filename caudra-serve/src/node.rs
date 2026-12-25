@@ -39,7 +39,9 @@ use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 #[cfg(caudra_computers)]
 use crate::auth::require_command_line;
-use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
+use crate::auth::{
+    Auth, Principal, person_only, require_admitted_origin, require_cli, require_principal,
+};
 use crate::compression::compressed;
 use crate::computers;
 #[cfg(caudra_computers)]
@@ -695,8 +697,14 @@ fn services(state: Arc<NodeState>) -> Router {
             served_only(refusal, service, request, next)
         }))
     };
+    let persons = |routes: Router<Arc<NodeState>>| {
+        routes.route_layer(middleware::from_fn_with_state(
+            state.state_dir.clone(),
+            person_only,
+        ))
+    };
     let browsing = |routes: Router<Arc<NodeState>>| {
-        serving(LinkService::Browser, routes).route_layer(middleware::from_fn_with_state(
+        serving(LinkService::Browser, persons(routes)).route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             browser::unless_served_elsewhere,
         ))
@@ -710,7 +718,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     // A computer runs shells for whoever reaches it, so a hub reaches computers where it may
     // open terminals, and its agents' calls where it acts for its command line.
-    let computing = computers::routes();
+    let computing = persons(computers::routes());
     #[cfg(caudra_computers)]
     let computing = computing
         .merge(
@@ -720,7 +728,7 @@ fn services(state: Arc<NodeState>) -> Router {
             Arc::clone(&state),
             computers::unless_served_elsewhere,
         ));
-    let terminals = terminals.merge(computing);
+    let terminals = persons(terminals).merge(computing);
     let credentialed = Router::new()
         .merge(compressed_reads(serving(
             LinkService::Workbench,

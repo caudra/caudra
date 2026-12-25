@@ -201,6 +201,55 @@ fn a_restricted_firewall_reaches_only_the_mirrors_while_upgrading(
     });
 }
 
+#[test_case("github@1", UpdateResult::Skipped { reason: MIRRORS_BLOCKED.to_owned() }; "mirrors_blocked")]
+#[test_case("github@1+ubuntu@1", UpdateResult::Updated; "mirrors_open")]
+fn an_update_that_keeps_the_firewall_opens_no_mirrors(presets: &str, expected: UpdateResult) {
+    let fixture = Fixture::new();
+    ubuntu(&fixture, MIRRORS, 0);
+    block_on(async {
+        let computers = fixture.open().await;
+        let policy = Policy {
+            denied_hosts: vec![UPDATE_HOST.to_owned()],
+            ..Policy::from_presets(presets).unwrap()
+        };
+        computers.create(online(NAME, Some(policy))).await.unwrap();
+        let mut plan = computers
+            .plan_update(Some(&[NAME.to_owned()]))
+            .await
+            .unwrap();
+        plan.targets[0].keeps_firewall = true;
+        let results = computers
+            .update_all(&plan.targets, &|_, _| {}, &Cancel::never())
+            .await;
+        assert_eq!(results, [expected]);
+    });
+}
+
+#[test]
+fn opened_mirrors_leave_denied_hosts_denied() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let denied_hosts = vec![UPDATE_HOST.to_owned()];
+        let policy = Policy {
+            denied_hosts: denied_hosts.clone(),
+            ..Policy::offline()
+        };
+        let vm = computers.create(online(NAME, Some(policy))).await.unwrap();
+        let saved = computers.stored_firewall(vm.record.id).await.unwrap();
+        let mirrors = update_access(Some("ubuntu"), &[UPDATE_HOST.to_owned()]).unwrap();
+        computers
+            .open_mirrors(vm.record.id, vm.lifecycle.boot, &saved.unwrap(), &mirrors)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME).unwrap().denied_hosts,
+            denied_hosts
+        );
+    });
+}
+
 #[test]
 fn revocation_in_another_process_ends_work_and_releases_the_update_lock() {
     let fixture = Fixture::new();

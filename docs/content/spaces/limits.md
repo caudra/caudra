@@ -90,7 +90,7 @@ The name of a tool covers everything below it. `computer` covers `computer:exec`
 
 A host covers itself and all its subdomains, so `github.com` covers `api.github.com`. Write the host alone, without `https://`, a path, a port or `*.`.
 
-The limit holds for `webfetch` with every redirect it follows, for pages in the browser, for the requests of apps, and for packages that Typst downloads. New computers of the space get the list as their firewall.
+The limit holds for `webfetch` with every redirect it follows, for pages in the browser, for the requests of apps, and for packages that Typst downloads. Computers that agents of the space create get the list as their [firewall](/docs/spaces/computers/#websites-a-computer-can-reach).
 
 `websearch` sends the query to a search service and is not covered. Add it to `tools` to block it.
 

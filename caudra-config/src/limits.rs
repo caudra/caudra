@@ -512,6 +512,30 @@ impl EffectiveLimits {
         self.check(part, item).is_ok()
     }
 
+    /// The websites the levels allow alone, `None` when no level names any,
+    /// and the ones they block. Each stands for everything below it too.
+    pub fn websites(&self) -> (Option<BTreeSet<&str>>, BTreeSet<&str>) {
+        let mut allowed: Option<BTreeSet<&str>> = None;
+        let mut blocked = BTreeSet::new();
+        let sets = self
+            .levels
+            .iter()
+            .filter_map(|level| level.set(LimitPart::Website));
+        for set in sets {
+            if let Matcher::Hosts(hosts) = &set.items {
+                let named = hosts.iter().map(String::as_str);
+                match set.only {
+                    true => allowed.get_or_insert_default().extend(named),
+                    false => blocked.extend(named),
+                }
+            }
+        }
+        if let Some(allowed) = &mut allowed {
+            allowed.retain(|host| self.allows(LimitPart::Website, host));
+        }
+        (allowed, blocked)
+    }
+
     /// The calls the levels refuse: which level does, and the permission rule
     /// that finds such a call.
     pub fn blocked_calls(

@@ -184,8 +184,11 @@ Browser calls ask for [approval](/docs/permissions/) by kind:
 | Asks like | Calls |
 | --- | --- |
 | a read | `status`, `observe`, `read`, `console`, `network`, `wait_for` |
-| an edit | `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot |
+| an edit | `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff` |
+| a write of the file it saves | `screenshot`, `save` |
 | a read of each file it sends | an [upload](#browser-uploads) |
+
+If you allow the `browser` tool, `screenshot` and `save` can write in the project and in the [scratch directory](/docs/configuration/#directory-layout). Caudra still asks before they write anywhere else.
 
 ### Tab ids
 
@@ -212,7 +215,7 @@ caudra browser profile use            # back to the project's own profile
 caudra browser profile delete work    # deletes its cookies, history, and downloads
 ```
 
-The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones.
+The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones. Agents of a [space](/docs/spaces/computers/#browser-profiles-of-a-space) see only its own named profiles and those shared with it.
 
 - A second Caudra process cannot run or delete a profile that one process uses.
 - The state directory must sit on a file system with file locks. On one without them, the browser refuses to start.

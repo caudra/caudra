@@ -13,7 +13,8 @@
     {"action": "turn", "start": {"session": "ses_01mah68zwwegjt8hhcb05rdpd3", "open": {"kind": "resume"}, "retention": "guest_only", "access": "ask", "servers": ["docs"], "model": {"spec": "anthropic/claude-opus-5-6", "context_window": 200000, "max_output_tokens": 32000, "vision": true, "tool_examples": true, "reasoning": "gemini_generate_content"}}},
     {"action": "turn", "start": {"session": "ses_01mah68zwwegjt8hhcb05rdpd3", "open": {"kind": "resume"}, "retention": "incognito", "access": "ask", "servers": ["docs"], "model": {"spec": "anthropic/claude-opus-5-6", "context_window": 200000, "max_output_tokens": 32000, "vision": true, "tool_examples": true, "reasoning": "open_ai_chat_completions"}}},
     {"action": "turn", "start": {"session": "ses_01mah68zwwegjt8hhcb05rdpd3", "open": {"kind": "resume"}, "retention": "hub", "access": "ask", "servers": ["docs"], "model": {"spec": "anthropic/claude-opus-5-6", "context_window": 200000, "max_output_tokens": 32000, "vision": true, "tool_examples": true, "reasoning": "open_ai_responses"}}},
-    {"action": "turn", "start": {"session": "ses_01mah68zwwegjt8hhcb05rdpd3", "open": {"kind": "resume"}, "retention": "hub", "access": "ask", "servers": ["docs"], "model": {"spec": "anthropic/claude-opus-5-6", "context_window": 200000, "max_output_tokens": 32000, "vision": true, "tool_examples": true, "reasoning": "other"}}}
+    {"action": "turn", "start": {"session": "ses_01mah68zwwegjt8hhcb05rdpd3", "open": {"kind": "resume"}, "retention": "hub", "access": "ask", "servers": ["docs"], "model": {"spec": "anthropic/claude-opus-5-6", "context_window": 200000, "max_output_tokens": 32000, "vision": true, "tool_examples": true, "reasoning": "other"}}},
+    {"action": "turn", "start": {"session": "ses_01mah68zwwegjt8hhcb05rdpd3", "open": {"kind": "resume"}, "retention": "hub", "access": "ask", "servers": ["docs"], "limits": [{"owner": {"space": {"id": "spc_01mah68zwwegjt8hhcb05rdpd3", "name": "Release"}}, "tools": {"only": ["mcp:docs.search", "shell"]}, "mcp_servers": {"except": ["mail"]}, "blocked": [{"tool": "shell", "scope": "git push *"}]}, {"owner": {"agent": "builder"}, "tools": {"except": ["mcp:docs.publish"]}}, {"owner": {"task": "reviewer"}, "tools": {"except": ["mcp:docs.delete"]}}], "model": {"spec": "anthropic/claude-opus-5-6", "context_window": 200000, "max_output_tokens": 32000, "vision": true, "tool_examples": true, "reasoning": "other"}}}
   ],
   "history::Fetch": [
     "skip",
@@ -56,7 +57,8 @@
     {"type": "refused", "reason": "prompt"},
     {"type": "refused", "reason": "servers"},
     {"type": "refused", "reason": "cancelled"},
-    {"type": "refused", "reason": "unavailable"}
+    {"type": "refused", "reason": "unavailable"},
+    {"type": "check"}
   ],
   "turn::HubFrame": [
     {"type": "model", "event": {"type": "response_head"}},
@@ -89,7 +91,8 @@
     {"type": "answer", "approval": {"id": "call_1", "answer": "allow"}},
     {"type": "answer", "approval": {"id": "call_1", "answer": "allow_turn"}},
     {"type": "answer", "approval": {"id": "call_1", "answer": "deny"}},
-    {"type": "cancel"}
+    {"type": "cancel"},
+    {"type": "checked"}
   ],
   "ask::GuestAsk": [
     {"place": {"directory": "app"}, "model": "anthropic/claude-opus-5-6", "access": "read_only", "prompt": "Fix it."},

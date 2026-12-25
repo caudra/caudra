@@ -11,6 +11,7 @@ use caudra_agent::tools::native::computer::wire::{
 };
 use caudra_computer::desktop::shots::ShotError;
 use caudra_config::CODE_TOOL_NAME;
+use caudra_config::spaces::CallerSpace;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_serve::RECORD_FILE;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -20,8 +21,8 @@ use wait_timeout::ChildExt;
 
 use super::{BEARER, Browser, EXIT_TIMEOUT, Home, JSON_TYPE, SERVE_ANY_PORT, eventually};
 
-const FAKE_COMPUTERS_ENV: &str = "CAUDRA_COMPUTERS_FAKE";
-const FAKE_ON: &str = "1";
+pub(super) const FAKE_COMPUTERS_ENV: &str = "CAUDRA_COMPUTERS_FAKE";
+pub(super) const FAKE_ON: &str = "1";
 const PROVIDER_REPLAY_ENV: &str = "CAUDRA_PROVIDER_REPLAY";
 const HOME_ENV: &str = "HOME";
 const CASSETTE: &str = "cassette.json";
@@ -42,7 +43,7 @@ const CREATED_BY_FIELD: &str = "created_by";
 const NAME_FIELD: &str = "name";
 const INSTALLED_FIELD: &str = "installed";
 const SECRET_FIELD: &str = "secret";
-const COMPUTERS_PATH: &str = "/api/n/self/computers";
+pub(super) const COMPUTERS_PATH: &str = "/api/n/self/computers";
 const RUNTIME_PATH: &str = "/api/n/self/computers/runtime";
 const INSTALL_PATH: &str = "/api/n/self/computers/runtime/install";
 const SELF_PREFIX: &str = "/api/n/self";
@@ -138,6 +139,7 @@ fn claimed(browser: &Browser, secret: &str, session: &str, request: AgentRequest
     let call = AgentCall {
         version: PROTOCOL_VERSION,
         session: None,
+        space: CallerSpace::default(),
         user: false,
         computer: None,
         boot: None,
@@ -162,16 +164,21 @@ fn claimed(browser: &Browser, secret: &str, session: &str, request: AgentRequest
     serde_json::from_str(&text).expect("an agent reply")
 }
 
+/// Installs the kernel that [`FAKE_COMPUTERS_ENV`] fakes on the server of `browser`.
+pub(super) fn install_runtime(browser: &Browser) {
+    browser.json(Method::POST, INSTALL_PATH, Some(json!({ "consent": true })));
+    eventually(NOT_INSTALLED, || {
+        browser.json(Method::GET, RUNTIME_PATH, None)[INSTALLED_FIELD] == true
+    });
+}
+
 #[test]
 fn a_print_session_proves_its_computer_calls_and_an_impostor_cannot() {
     let home = Home::in_short_dir();
     let mut serve = home.caudra(&SERVE_ANY_PORT);
     serve.env(FAKE_COMPUTERS_ENV, FAKE_ON);
     let (_server, browser) = home.started(serve, None);
-    browser.json(Method::POST, INSTALL_PATH, Some(json!({ "consent": true })));
-    eventually(NOT_INSTALLED, || {
-        browser.json(Method::GET, RUNTIME_PATH, None)[INSTALLED_FIELD] == true
-    });
+    install_runtime(&browser);
 
     let events = print_session(&home);
 

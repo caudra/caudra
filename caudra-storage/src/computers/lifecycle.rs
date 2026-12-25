@@ -10,7 +10,7 @@ use super::templates::{
 };
 use super::{ComputerRecord, ComputerStore, ComputerStoreError, insert_record, parse_computer_id};
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::ComputerId;
+use crate::id::{ComputerId, SpaceId};
 use crate::sessions::{SessionError, from_i64, to_i64};
 
 pub(super) const COMPUTER: &str = "computer";
@@ -238,14 +238,16 @@ pub enum Origin {
 }
 
 impl ComputerStore {
+    /// Records a computer that belongs to `space` and is being created.
     pub fn insert_as(
         &mut self,
         record: &ComputerRecord,
         origin: &Origin,
+        space: SpaceId,
         claim: &Claim,
     ) -> Result<Lease, LifecycleError> {
         let transaction = self.immediate()?;
-        insert_record(&transaction, record)?;
+        insert_record(&transaction, record, space)?;
         let mut purpose = BootPurpose::Normal;
         let (kind, template, pinned, system, launch) = match origin {
             Origin::Independent { from } => {
@@ -698,6 +700,7 @@ mod tests {
     use crate::StateDir;
     use crate::computers::ComputerStore;
     use crate::computers::tests::{claim, fixture, record};
+    use crate::spaces::GENERAL;
 
     const NAME: &str = "review-82";
     const JOB: &str = "job-7";
@@ -708,7 +711,12 @@ mod tests {
         let (temp, mut store) = fixture();
         let mut other = ComputerStore::open(&StateDir::from_path(temp.path().to_owned())).unwrap();
         let created = store
-            .insert_as(&record(NAME), &Origin::Independent { from: None }, &claim())
+            .insert_as(
+                &record(NAME),
+                &Origin::Independent { from: None },
+                GENERAL,
+                &claim(),
+            )
             .unwrap();
         let computer = created.computer;
         let revision = store.finish(&created, true).unwrap();
@@ -740,7 +748,7 @@ mod tests {
     fn maintenance_survives_recovery_and_a_stop_until_the_next_normal_boot() {
         let (temp, mut store) = fixture();
         let record = record(NAME);
-        store.insert(&record).unwrap();
+        store.insert(&record, GENERAL).unwrap();
         let id = record.id;
         let start = store
             .begin_start(id, 0, &claim(), BootPurpose::Maintenance)
@@ -772,7 +780,12 @@ mod tests {
     fn every_change_moves_the_revision_by_one_and_only_a_boot_moves_the_boot() {
         let (_temp, mut store) = fixture();
         let created = store
-            .insert_as(&record(NAME), &Origin::Independent { from: None }, &claim())
+            .insert_as(
+                &record(NAME),
+                &Origin::Independent { from: None },
+                GENERAL,
+                &claim(),
+            )
             .unwrap();
         assert_eq!((created.revision, created.boot), (1, 1));
         let computer = created.computer;
@@ -807,6 +820,7 @@ mod tests {
                     from: None,
                     launch: launch.clone(),
                 },
+                GENERAL,
                 &claim(),
             )
             .unwrap();

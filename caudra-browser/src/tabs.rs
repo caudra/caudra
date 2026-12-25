@@ -18,7 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::process::Child;
 use tokio::sync::mpsc::WeakUnboundedSender;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast, mpsc, oneshot, watch};
 use tokio::time;
 
 use crate::BrowserError;
@@ -81,6 +81,9 @@ pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(3);
 const NETWORK_ENABLE: &str = "Network.enable";
 const NETWORK_EVENTS: &str = "Network.";
 const NETWORK_SENT: &str = "Network.requestWillBeSent";
+const REQUEST_PAUSED: &str = "Fetch.requestPaused";
+/// Sends a page's requests past its service worker, which would send them where none pauses.
+const BYPASS_SERVICE_WORKER: &str = "Network.setBypassServiceWorker";
 /// The mark a tab's watcher reads once it read every event Chromium sent before a hand-back.
 const HANDED_BACK: &str = "Caudra.handedBack";
 const TAB_DOMAINS: &[&str] = &[
@@ -155,6 +158,7 @@ struct Claim {
     owner: Owner,
     /// The name `open` reserved for it, `None` for a popup, which gets three random words.
     name: Option<String>,
+    policy: Option<Arc<dyn RequestPolicy>>,
 }
 
 /// A download, and the tab's project and context it started in.
@@ -184,6 +188,7 @@ pub(crate) struct Reopen {
     pub owner: Owner,
     pub project: String,
     pub name: String,
+    pub policy: Option<Arc<dyn RequestPolicy>>,
 }
 
 pub(crate) struct Tab {
@@ -224,13 +229,15 @@ pub(crate) struct Tab {
     /// The frames of the page below its main one, which a download names.
     frames: HashSet<String>,
     pub(crate) codrive: CoDrive,
+    /// What the agent that last used it may load in it, besides what the profile's filters block.
+    policy: Option<Arc<dyn RequestPolicy>>,
     /// Requests its policies blocked since the main frame last navigated.
     blocked: u64,
     /// The latest [`MAX_BLOCKED_KEPT`] of them, oldest first.
     blocked_requests: VecDeque<BlockedRequest>,
-    /// The URL patterns its requests pause at, for its policies or the agent's routes: none
-    /// while nothing intercepts them.
-    interception: Vec<String>,
+    /// Why a policy stopped the navigation [`Browser::navigate`] has under way.
+    stopped: Option<String>,
+    interception: Interception,
     /// The agent's routes of its requests, which stay through the user's takeover.
     routes: Routes,
     /// The requests a delay route holds back, by their `Fetch` request id. Whoever removes one
@@ -298,9 +305,11 @@ impl Tab {
             pause: Pause::default(),
             frames: HashSet::new(),
             codrive: CoDrive::default(),
+            policy: None,
             blocked: 0,
             blocked_requests: VecDeque::new(),
-            interception: Vec::new(),
+            stopped: None,
+            interception: Interception::default(),
             routes: Routes::default(),
             delays: HashMap::new(),
             last_agent_session: None,
@@ -318,6 +327,11 @@ impl Tab {
     /// Whether `key` names the tab: its name, or inside this crate its target.
     fn is(&self, key: &str) -> bool {
         self.id == key || self.target == key
+    }
+
+    /// The policy its requests are held to now: none while the user controls the tab.
+    fn policy(&self) -> Option<&dyn RequestPolicy> {
+        self.policy.as_deref().filter(|_| self.owner != Owner::User)
     }
 
     /// The user's hold of the tab while its waiter still waits.
@@ -584,6 +598,7 @@ impl Tab {
     fn intercepts(&self, params: &Value) -> bool {
         let url = params["request"]["url"].as_str().unwrap_or_default();
         self.interception
+            .patterns
             .iter()
             .any(|pattern| routes::matches(pattern, url))
     }
@@ -610,6 +625,16 @@ impl Tab {
         };
         self.network.on_event(method, params, seen);
     }
+}
+
+/// How the sessions of a tab and its frames catch its requests.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Interception {
+    /// The URL patterns requests pause at, for the tab's policies or the agent's routes: none
+    /// while nothing intercepts them.
+    patterns: Vec<String>,
+    /// Whether requests go past the page's service worker.
+    past_service_worker: bool,
 }
 
 /// A worker or frame of a tab's page.
@@ -648,8 +673,9 @@ struct Registry {
     claims: HashMap<String, Claim>,
     /// Pages [`Browser::open`] asked for that Chromium has not named yet.
     creating: usize,
-    /// The policy of each browser context that has one of its own, besides the profile's filters.
-    policies: HashMap<String, Arc<dyn RequestPolicy>>,
+    /// The popups a tab with a policy opened that the registry has not adopted yet, each with the
+    /// paused requests that wait until its own session intercepts what follows them.
+    popups: HashMap<String, Vec<Value>>,
 }
 
 impl Registry {
@@ -708,19 +734,16 @@ impl Registry {
         Some(context)
     }
 
-    /// The id of the browser context tab `tab` is in.
-    fn context_id<'a>(&'a self, tab: &'a Tab) -> Option<&'a str> {
-        match &tab.context {
-            TabContext::Default => self.default_context.as_deref(),
-            TabContext::Incognito(context) => Some(context),
+    /// Keeps the requests of page `info` waiting until it is adopted when a tab with a policy
+    /// opened it, or a popup that waits so itself.
+    fn hold_popup(&mut self, info: &Value) {
+        let held = info["openerId"].as_str().is_some_and(|opener| {
+            self.popups.contains_key(opener)
+                || self.tab(opener).is_some_and(|tab| tab.policy().is_some())
+        });
+        if held {
+            self.popups.insert(target_id(info).to_owned(), Vec::new());
         }
-    }
-
-    /// The policy of tab `tab`'s browser context.
-    fn context_policy(&self, tab: &Tab) -> Option<&dyn RequestPolicy> {
-        self.context_id(tab)
-            .and_then(|context| self.policies.get(context))
-            .map(|policy| policy.as_ref())
     }
 
     /// Makes `id` project `project`'s active tab; whether it was another before.
@@ -748,13 +771,15 @@ impl Registry {
                         project: project.to_owned(),
                         owner,
                         name: Some(name),
+                        policy: None,
                     },
                 );
             }
         }
     }
 
-    /// Who a popup of tab `opener` belongs to: its opener's project and owner.
+    /// Who a popup of tab `opener` belongs to: its opener's project and owner, under its
+    /// opener's policy.
     fn opener_claim(&self, opener: Option<&str>) -> Option<Claim> {
         opener
             .and_then(|opener| self.tab(opener))
@@ -763,6 +788,7 @@ impl Registry {
                 project: opener.project.clone(),
                 owner: opener.owner,
                 name: None,
+                policy: opener.policy.clone(),
             })
     }
 
@@ -790,6 +816,7 @@ impl Registry {
                 owner: tab.owner,
                 project: tab.project.clone(),
                 name: tab.id.clone(),
+                policy: tab.policy.clone(),
             })
             .collect()
     }
@@ -857,6 +884,9 @@ pub struct Browser {
     /// Held while a tab's interception changes, so Chromium hears the changes in the order the
     /// registry made them.
     interception: AsyncMutex<()>,
+    /// Set once the browser's own session pauses requests too, which it does from the first
+    /// policy of a tab on.
+    catching_popups: OnceCell<()>,
     /// Bumped whenever a hold ends or a tab goes, which wakes the sessions awaiting a hand-back.
     holds: watch::Sender<u64>,
     names: TabNames,
@@ -903,6 +933,7 @@ impl Browser {
             filters,
             blocked_due: AtomicBool::new(false),
             interception: AsyncMutex::new(()),
+            catching_popups: OnceCell::new(),
             holds: watch::Sender::new(0),
             names,
             user_agent,
@@ -1732,6 +1763,7 @@ impl Browser {
                     {
                         return;
                     }
+                    registry.hold_popup(info);
                 }
                 let browser = Arc::clone(self);
                 let info = info.clone();
@@ -1764,9 +1796,14 @@ impl Browser {
             }
             "Target.targetDestroyed" => {
                 let id = params["targetId"].as_str().unwrap_or_default();
-                locked(&self.registry).claims.remove(id);
+                {
+                    let mut registry = locked(&self.registry);
+                    registry.claims.remove(id);
+                    registry.popups.remove(id);
+                }
                 self.forget(id, false);
             }
+            REQUEST_PAUSED => self.on_popup_paused(&mut locked(&self.registry), params),
             "Browser.downloadWillBegin" => {
                 let download = Download {
                     guid: params["guid"].as_str().unwrap_or_default().to_owned(),
@@ -1970,9 +2007,7 @@ impl Browser {
     /// Forgets browser context `id`, which the caller disposed: a page that still shows up in a
     /// context the registry does not know never becomes a tab.
     pub(crate) fn retire_context(&self, id: &str) {
-        let mut registry = locked(&self.registry);
-        registry.contexts.remove(id);
-        registry.policies.remove(id);
+        locked(&self.registry).contexts.remove(id);
     }
 
     /// A new incognito context, whose pages are tabs and download into a directory of its own.
@@ -2020,7 +2055,6 @@ impl Browser {
         let deleted = {
             let mut registry = locked(&self.registry);
             registry.contexts.remove(id);
-            registry.policies.remove(id);
             let incognito = TabContext::Incognito(id.to_owned());
             registry
                 .downloads
@@ -2164,24 +2198,21 @@ impl Browser {
                         project,
                         owner,
                         name,
+                        policy,
                     } = claim.unwrap_or(Claim {
                         project: String::new(),
                         owner: Owner::Unclaimed,
                         name: None,
+                        policy: None,
                     });
                     let name = name.unwrap_or_else(|| self.names.reserve([]));
                     if !project.is_empty() && !registry.active.contains_key(&project) {
                         registry.activate(&project, &name);
                     }
-                    registry.tabs.push(Tab::new(
-                        name,
-                        &id,
-                        session.clone(),
-                        project,
-                        context,
-                        owner,
-                        info,
-                    ));
+                    let mut tab =
+                        Tab::new(name, &id, session.clone(), project, context, owner, info);
+                    tab.policy = policy;
+                    registry.tabs.push(tab);
                     true
                 }
                 None => {
@@ -2210,6 +2241,13 @@ impl Browser {
                 watcher.on_tab_event(&tab, &event, &children);
             }
         });
+        if locked(&self.registry).popups.contains_key(&id) {
+            self.sync_interception(&id).await;
+            self.cdp
+                .call(AUTO_ATTACH, child::auto_attach(true), Some(&session))
+                .await?;
+            self.release_popup(&id);
+        }
         self.identify(&session).await?;
         let session = Some(session.as_str());
         for method in TAB_DOMAINS {
@@ -2290,7 +2328,7 @@ impl Browser {
         let method = event["method"].as_str().unwrap_or_default();
         let from = event["sessionId"].as_str().unwrap_or_default();
         match method {
-            "Fetch.requestPaused" => return self.on_paused(id, from, params),
+            REQUEST_PAUSED => return self.on_paused(id, from, params),
             HANDED_BACK => {
                 self.with_tab(id, |tab| {
                     if params["handback"].as_u64() == Some(tab.handbacks)
@@ -2558,9 +2596,8 @@ impl Browser {
                 let wanted = self
                     .with_tab(id, |tab| tab.interception.clone())
                     .unwrap_or_default();
-                if !wanted.is_empty() {
-                    let (method, params) = interception_call(&wanted);
-                    self.cdp.call(method, params, session).await?;
+                if wanted != Interception::default() {
+                    self.intercept(child, &wanted).await?;
                 }
             }
             self.cdp
@@ -2599,58 +2636,90 @@ impl Browser {
         }
     }
 
+    /// Fails request `params`, which session `from` paused, when a policy of its tab `tab` blocks
+    /// it, the tab's own, then the profile's filters: whether one does.
+    fn blocks(self: &Arc<Self>, tab: &mut Tab, from: Option<&str>, params: &Value) -> bool {
+        let filters = self.filters.borrow().clone();
+        let policies = tab.policy().into_iter().chain(
+            filters
+                .as_deref()
+                .map(|engine| engine as &dyn RequestPolicy),
+        );
+        let request = Paused::of(params, &tab.target, &tab.url);
+        let Verdict::Block(reason) = policy::decide(policies, &request) else {
+            return false;
+        };
+        tracing::debug!(tab = tab.id, url = request.url, %reason, "blocked a request");
+        let navigation = request.navigation;
+        let blocked = BlockedRequest {
+            url: request.url.chars().take(MAX_BLOCKED_URL_CHARS).collect(),
+            resource: request.resource.to_owned(),
+            reason: reason.into_owned(),
+        };
+        self.cdp.notify(
+            "Fetch.failRequest",
+            json!({ "requestId": params["requestId"], "errorReason": BLOCKED_BY_CLIENT }),
+            from,
+        );
+        if navigation {
+            tab.stopped = Some(blocked.reason.clone());
+        }
+        if let Some(network_id) = params["networkId"].as_str() {
+            tab.network
+                .mark(network_id, Mark::Blocked(blocked.reason.clone()));
+        }
+        tab.blocked += 1;
+        if tab.blocked_requests.len() == MAX_BLOCKED_KEPT {
+            tab.blocked_requests.pop_front();
+        }
+        tab.blocked_requests.push_back(blocked);
+        self.tell_blocked_soon();
+        true
+    }
+
+    /// Answers request `params`, which the browser's own session paused after any session of its
+    /// page had: it waits while its page is a popup the registry has not adopted yet, whose
+    /// session missed it. One of a tab's main frame goes on unless a policy of the tab blocks it.
+    fn on_popup_paused(self: &Arc<Self>, registry: &mut Registry, params: &Value) {
+        let frame = params["frameId"].as_str().unwrap_or_default();
+        if let Some(waiting) = registry.popups.get_mut(frame) {
+            waiting.push(params.clone());
+            return;
+        }
+        let blocked = registry
+            .tab_mut(frame)
+            .is_some_and(|tab| self.blocks(tab, None, params));
+        if !blocked {
+            self.cdp.notify(
+                CONTINUE_REQUEST,
+                json!({ "requestId": params["requestId"] }),
+                None,
+            );
+        }
+    }
+
+    /// Answers the requests popup `id` waited with, now that its own session intercepts what
+    /// follows them.
+    fn release_popup(self: &Arc<Self>, id: &str) {
+        let mut registry = locked(&self.registry);
+        for params in registry.popups.remove(id).unwrap_or_default() {
+            self.on_popup_paused(&mut registry, &params);
+        }
+    }
+
     /// Answers request `params` that tab `id` paused on its session or a frame's, `from`, exactly
-    /// once: fails it when a policy blocks it, its browser context's own, then the profile's
-    /// filters; else does what the agent's newest route that matches it does; else lets it go on.
-    /// A tab gone meanwhile went with its sessions, and its requests with them.
+    /// once: fails it when a policy blocks it; else does what the agent's newest route that
+    /// matches it does; else lets it go on. A tab gone meanwhile went with its sessions, and its
+    /// requests with them.
     fn on_paused(self: &Arc<Self>, id: &str, from: &str, params: &Value) {
         let mut registry = locked(&self.registry);
-        let blocked: Option<BlockedRequest> = {
-            let Some(tab) = registry.tab(id) else {
-                return;
-            };
-            let filters = self.filters.borrow();
-            let policies = registry.context_policy(tab).into_iter().chain(
-                filters
-                    .as_deref()
-                    .map(|engine| engine as &dyn RequestPolicy),
-            );
-            let request = Paused::of(params, id, &tab.url);
-            match policy::decide(policies, &request) {
-                Verdict::Allow => None,
-                Verdict::Block(reason) => {
-                    tracing::debug!(tab = id, url = request.url, %reason, "blocked a request");
-                    self.cdp.notify(
-                        "Fetch.failRequest",
-                        json!({ "requestId": params["requestId"], "errorReason": BLOCKED_BY_CLIENT }),
-                        Some(from),
-                    );
-                    Some(BlockedRequest {
-                        url: request.url.chars().take(MAX_BLOCKED_URL_CHARS).collect(),
-                        resource: request.resource.to_owned(),
-                        reason: reason.into_owned(),
-                    })
-                }
-            }
-        };
         let Some(tab) = registry.tab_mut(id) else {
             return;
         };
-        let network_id = params["networkId"].as_str();
-        if let Some(request) = blocked {
-            if let Some(network_id) = network_id {
-                tab.network
-                    .mark(network_id, Mark::Blocked(request.reason.clone()));
-            }
-            tab.blocked += 1;
-            if tab.blocked_requests.len() == MAX_BLOCKED_KEPT {
-                tab.blocked_requests.pop_front();
-            }
-            tab.blocked_requests.push_back(request);
-            drop(registry);
-            self.tell_blocked_soon();
+        if self.blocks(tab, Some(from), params) {
             return;
         }
+        let network_id = params["networkId"].as_str();
         let request_id = &params["requestId"];
         let request = &params["request"];
         let Some(applied) = tab.routes.apply(
@@ -2772,24 +2841,24 @@ impl Browser {
     }
 
     /// Pauses tab `id`'s requests where its policies and the agent's routes need them: every
-    /// request while a policy holds them, the profile's filters or its context's own, else the
-    /// URLs its routes match, and none otherwise. While a delay route holds requests back the
-    /// tab keeps pausing, since `Fetch.disable` would let them go at once.
+    /// request while a policy holds them, the profile's filters or the tab's own, else the URLs
+    /// its routes match, and none otherwise. A tab with a policy of its own keeps its interception
+    /// while the user controls it, though the policy then blocks nothing. While a delay route
+    /// holds requests back the tab keeps pausing, since `Fetch.disable` would let them go at once.
     async fn sync_interception(&self, id: &str) {
         let _ordered = self.interception.lock().await;
         let filtering = self.filters.borrow().is_some();
-        let change = {
-            let mut registry = locked(&self.registry);
-            let policed = filtering
-                || registry
-                    .tab(id)
-                    .is_some_and(|tab| registry.context_policy(tab).is_some());
-            registry.tab_mut(id).and_then(|tab| {
-                let wanted = match policed {
-                    true => vec![PATTERN.to_owned()],
-                    false => tab.routes.patterns(),
+        let change = self
+            .with_tab(id, |tab| {
+                let policed = tab.policy.is_some();
+                let wanted = Interception {
+                    patterns: match filtering || policed {
+                        true => vec![PATTERN.to_owned()],
+                        false => tab.routes.patterns(),
+                    },
+                    past_service_worker: policed,
                 };
-                let holding = wanted.is_empty() && !tab.delays.is_empty();
+                let holding = wanted.patterns.is_empty() && !tab.delays.is_empty();
                 (tab.interception != wanted && !holding).then(|| {
                     tab.interception.clone_from(&wanted);
                     let frames = tab
@@ -2802,16 +2871,28 @@ impl Browser {
                     (sessions, wanted)
                 })
             })
-        };
+            .flatten();
         let Some((sessions, wanted)) = change else {
             return;
         };
-        let (method, params) = interception_call(&wanted);
         for session in sessions {
-            if let Err(error) = self.cdp.call(method, params.clone(), Some(&session)).await {
-                tracing::debug!(%error, tab = id, method, "could not change what a tab intercepts");
+            if let Err(error) = self.intercept(&session, &wanted).await {
+                tracing::debug!(%error, tab = id, "could not change what a tab intercepts");
             }
         }
+    }
+
+    /// Makes `session` catch requests as `wanted`. It does not wait for the page, which may be
+    /// stuck, to answer how it treats its service worker.
+    async fn intercept(&self, session: &str, wanted: &Interception) -> Result<(), CdpError> {
+        self.cdp.notify(
+            BYPASS_SERVICE_WORKER,
+            json!({ "bypass": wanted.past_service_worker }),
+            Some(session),
+        );
+        let (method, params) = interception_call(&wanted.patterns);
+        self.cdp.call(method, params, Some(session)).await?;
+        Ok(())
     }
 
     /// Follows the profile's filters to every tab as they change, until the browser closes.
@@ -2833,38 +2914,31 @@ impl Browser {
         }
     }
 
-    /// Holds the requests of browser context `context`'s tabs to `policy` too, before the
-    /// profile's filters, or to the filters alone with `None`. The context's tabs follow at once.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub async fn set_context_policy(&self, context: &str, policy: Option<Arc<dyn RequestPolicy>>) {
-        let tabs: Vec<String> = {
-            let mut registry = locked(&self.registry);
-            match policy {
-                Some(policy) => registry.policies.insert(context.to_owned(), policy),
-                None => registry.policies.remove(context),
-            };
-            registry
-                .tabs
-                .iter()
-                .filter(|tab| registry.context_id(tab) == Some(context))
-                .map(|tab| tab.id.clone())
-                .collect()
-        };
-        for tab in tabs {
-            self.sync_interception(&tab).await;
+    /// Holds the requests of tab `id` and of the popups it opens to `policy` too, before the
+    /// profile's filters, or to the filters alone with `None`.
+    pub(crate) async fn hold_to(
+        &self,
+        id: &str,
+        policy: Option<Arc<dyn RequestPolicy>>,
+    ) -> Result<(), BrowserError> {
+        if policy.is_some() {
+            self.catching_popups
+                .get_or_try_init(|| async {
+                    let (method, params) = interception_call(&[PATTERN.to_owned()]);
+                    self.cdp.call(method, params, None).await.map(drop)
+                })
+                .await?;
         }
+        self.with_tab(id, |tab| tab.policy = policy)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        self.sync_interception(id).await;
+        Ok(())
     }
 
-    /// The id of the browser context tab `id` is in.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn context_of_tab(&self, id: &str) -> Option<String> {
-        let registry = locked(&self.registry);
-        registry
-            .tab(id)
-            .and_then(|tab| registry.context_id(tab))
-            .map(str::to_owned)
+    /// Why the policy tab `id` is held to now blocks `url`, `None` when it does not.
+    pub(crate) fn refusal(&self, id: &str, url: &str) -> Option<String> {
+        self.with_tab(id, |tab| policy::refusal(tab.policy()?, url))
+            .flatten()
     }
 
     async fn refresh_history(&self, id: &str) {
@@ -2946,6 +3020,19 @@ impl Browser {
             self.navigate(&id, url).await?;
         }
         Ok(id)
+    }
+
+    /// Opens `tab` again, in its project, under the name and the policy it had.
+    pub(crate) async fn reopen(self: &Arc<Self>, tab: &Reopen) -> Result<(), BrowserError> {
+        let naming = Naming::Kept(tab.name.clone());
+        let id = self
+            .open_blank(&tab.url, tab.owner, &tab.project, false, naming)
+            .await?;
+        self.hold_to(&id, tab.policy.clone()).await?;
+        if tab.url != BLANK {
+            self.navigate(&id, &tab.url).await?;
+        }
+        Ok(())
     }
 
     /// [`Self::open`] short of loading `url`, which only names the tab: the blank tab's name.
@@ -3062,7 +3149,10 @@ impl Browser {
         let url = normalize_url(url);
         let call = async {
             if let Some(on) = self
-                .with_tab(id, |tab| tab.sources.stacks_at(&url))
+                .with_tab(id, |tab| {
+                    tab.stopped = None;
+                    tab.sources.stacks_at(&url)
+                })
                 .flatten()
             {
                 self.record_stacks(id, on).await;
@@ -3076,9 +3166,13 @@ impl Browser {
             Settled::Done(reply) => reply,
         };
         match reply["errorText"].as_str() {
-            Some(error) if !error.is_empty() => Err(BrowserError::Refused(format!(
-                "could not open {url}: {error}"
-            ))),
+            Some(error) if !error.is_empty() => {
+                let stopped = self.with_tab(id, |tab| tab.stopped.take()).flatten();
+                let reason = stopped.as_deref().unwrap_or(error);
+                Err(BrowserError::Refused(format!(
+                    "could not open {url}: {reason}"
+                )))
+            }
             _ => Ok(None),
         }
     }
@@ -3754,6 +3848,7 @@ mod tests {
                      owner,
                      project,
                      name,
+                     ..
                  }| (project, url, owner, name),
             )
             .collect();

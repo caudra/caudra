@@ -2,6 +2,7 @@
 //! with an [`AgentReply`], a refusal as much as a result.
 
 use std::collections::BTreeMap;
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,11 +28,15 @@ use caudra_computer::desktop::control::{Fence, Owner};
 use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
     AGENT_CREATOR, AdminAccess, Computer, Computers, CreateRequest, DisposableRequest,
-    DisposableSource, LinkedRequest, RegistryError, ReviewedAccess, USER_CREATOR, UpdatePlan,
+    DisposableSource, LinkedRequest, NO_ROOM, RegistryError, ReviewedAccess, USER_CREATOR,
+    UpdatePlan, UpdateSkip,
 };
+use caudra_config::computers::ComputerNetwork;
+use caudra_config::limits::LimitPart;
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{ComputerKind, Lifecycle, SystemState};
-use caudra_storage::id::ComputerId;
+use caudra_storage::computers::{ComputerKind, ComputerStoreError, Lifecycle, SystemState};
+use caudra_storage::id::{ComputerId, SpaceId};
+use caudra_storage::spaces::{Access, ItemKind};
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -43,13 +48,15 @@ use workcell_output_filter::{
 };
 use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecoder};
 
+use super::asker::Asker;
 use super::codrive::Permit;
 use super::{
     ComputerRefusal, ComputerService, ComputerView, created, desktop, firewall, launches, observe,
     plain, removed, service, started, stopped, templates, terminal_in, transfers, updates,
+    websites,
 };
 use crate::Peer;
-use crate::auth::{Principal, proven_session};
+use crate::auth::{Principal, calling_space, proven_session};
 use crate::lifetime::Lifetime;
 use crate::node::{self, NodeState};
 use crate::terminal::{Inside, Printed, TerminalId, TerminalInfo};
@@ -77,6 +84,11 @@ const USER_UPDATES: &str = "only a person can manage computer updates here";
 const UPDATE_NAMES: &str = "Name the computers to update.";
 const UPDATE_UNAPPROVED: &str = "Ask the user to approve the computers to update first.";
 const UPDATE_CHANGED: &str = "The computers to update changed. Check them again before retrying.";
+const SHARED_TEMPLATE: &str =
+    "Its template is shared by every space, so only the user can update it.";
+/// [`RegistryError::Settings`] for an agent that may not hear of every computer.
+const UNREADABLE: &str =
+    "the settings of a computer on this machine are unreadable. Ask the user to look into it";
 const STALE_BOOT: &str = "the computer restarted. Check it again before retrying";
 const NEEDS_BOOT: &str = "Review this computer and its current boot before trying again.";
 const CHANGED: &str =
@@ -156,23 +168,7 @@ async fn agent(
 }
 
 pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply {
-    let used = call.request.computer().map(str::to_owned);
-    let in_use = match (&used, service(state)) {
-        (Some(name), Ok(service)) => service
-            .computers()
-            .await
-            .ok()
-            .map(|computers| computers.in_use(name)),
-        _ => None,
-    };
-    let answered = answer(state, call).await;
-    drop(in_use);
-    if let Some(name) = used
-        && answered.is_ok()
-    {
-        used_now(state, &name).await;
-    }
-    match answered {
+    match answer(state, call).await {
         Ok(value) => AgentReply::Ok(value),
         Err(refusal) => {
             tracing::debug!(error = %refusal, "computer agent call refused");
@@ -181,23 +177,44 @@ pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply
     }
 }
 
-/// Marks computer `name` used now, which keeps it from the idle stop.
-async fn used_now(state: &NodeState, name: &str) {
-    let Ok(service) = service(state) else {
-        return;
-    };
-    if let Ok(computers) = service.computers().await
-        && let Err(error) = computers.touch(name).await
-    {
-        tracing::debug!(computer = %name, %error, "could not mark the computer used");
-    }
+fn accessible(lifecycle: &Lifecycle, asker: &Asker) -> bool {
+    asker.user
+        || match lifecycle.kind {
+            ComputerKind::Draft => false,
+            ComputerKind::Disposable => {
+                asker.session.is_some() && asker.session == lifecycle.launch.by
+            }
+            ComputerKind::Independent | ComputerKind::Linked => true,
+        }
 }
 
-fn accessible(lifecycle: &Lifecycle, user: bool, session: Option<&str>) -> bool {
-    user || match lifecycle.kind {
-        ComputerKind::Draft => false,
-        ComputerKind::Disposable => session.is_some() && session == lifecycle.launch.by.as_deref(),
-        ComputerKind::Independent | ComputerKind::Linked => true,
+/// What a space must be allowed to do with a computer for `request` to act on it.
+fn needs(request: &AgentRequest) -> Access {
+    let reads = request.is_read_only()
+        || matches!(
+            request,
+            AgentRequest::Download { .. }
+                | AgentRequest::Terminal {
+                    terminal: Some(_),
+                    ..
+                }
+                | AgentRequest::Describe { .. }
+                | AgentRequest::Desktop { .. }
+                | AgentRequest::AwaitControl { .. }
+        );
+    if reads { Access::Read } else { Access::Use }
+}
+
+/// `refusal` without the names of computers the caller may not hear of.
+fn anonymous(refusal: ComputerRefusal) -> ComputerRefusal {
+    let message = match refusal {
+        ComputerRefusal::Registry(RegistryError::TooManyRunning { .. }) => NO_ROOM,
+        ComputerRefusal::Registry(RegistryError::Settings { .. }) => UNREADABLE,
+        refusal => return refusal,
+    };
+    ComputerRefusal::Request {
+        status: StatusCode::CONFLICT,
+        message: message.to_owned(),
     }
 }
 
@@ -221,6 +238,7 @@ async fn published(computers: &Computers) -> Result<Value, RegistryError> {
 async fn private(
     computers: &Computers,
     owner: &str,
+    space: SpaceId,
     launch: PrivateLaunch,
 ) -> Result<Computer, RegistryError> {
     launch
@@ -249,6 +267,7 @@ async fn private(
                             home_gib,
                         },
                         owner,
+                        space,
                     )
                     .await;
             }
@@ -271,6 +290,7 @@ async fn private(
                 firewall: Policy::offline(),
             },
             owner,
+            space,
         )
         .await
 }
@@ -318,10 +338,14 @@ async fn review(
 async fn view(
     service: &ComputerService,
     computer: &Computer,
-    user: bool,
+    asker: &Asker,
 ) -> Result<Value, ComputerRefusal> {
-    let mut view = json!(ComputerView::from(computer));
-    if !user {
+    let view = ComputerView::from(computer);
+    let mut view = match asker.access(computer.record.id)? {
+        Some(Access::Home) => json!(view),
+        _ => json!(view.shared()),
+    };
+    if !asker.user {
         let computers = service.computers().await?;
         let review = review(&computers, computer).await?;
         view["review"] = json!(review);
@@ -332,8 +356,27 @@ async fn view(
     Ok(view)
 }
 
-async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, ComputerRefusal> {
+async fn answer(state: &Arc<NodeState>, mut call: AgentCall) -> Result<Value, ComputerRefusal> {
     let service = service(state)?;
+    let session = call.session.take();
+    let caller = mem::take(&mut call.space);
+    let asker = Asker {
+        user: call.user && session.is_none(),
+        space: calling_space(&state.state_dir, session.as_deref(), caller).await?,
+        session,
+    };
+    match perform(state, service, call, &asker).await {
+        Err(refusal) if asker.walled()? => Err(anonymous(refusal)),
+        answered => answered,
+    }
+}
+
+async fn perform(
+    state: &Arc<NodeState>,
+    service: &Arc<ComputerService>,
+    call: AgentCall,
+    asker: &Asker,
+) -> Result<Value, ComputerRefusal> {
     let expected = call
         .computer
         .as_deref()
@@ -343,34 +386,43 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: error.to_string(),
         })?;
-    let inside = call
-        .request
-        .terminal()
-        .map(|id| state.terminals.placed(TerminalId::from(id)))
-        .transpose()?
-        .map(|placed| placed.computer);
+    let inside = match call.request.terminal() {
+        Some(id) => Some(asker.inside(service, &state.terminals, id.into()).await?),
+        None => None,
+    };
     let name = inside
         .as_ref()
         .map(|inside| inside.name.as_str())
         .or_else(|| call.request.computer());
-    let target = if let Some(name) = name
-        && !matches!(call.request, AgentRequest::Create { .. })
-    {
+    let needs = needs(&call.request);
+    let mut target = None;
+    let mut used = None;
+    if let Some(name) = name {
         let computers = service.computers().await?;
-        let computer = computers.get(name).await?;
-        check_target(&computer, &call, expected, inside.as_ref())?;
-        if let Some(approved) = &call.review
-            && *approved != review(&computers, &computer).await?
-        {
-            return Err(ComputerRefusal::Request {
-                status: StatusCode::CONFLICT,
-                message: CHANGED.to_owned(),
-            });
+        let admitted = match call.request {
+            AgentRequest::Create { .. } if computers.id_of(name).await?.is_some() => {
+                let taken = ComputerStoreError::NameTaken(name.to_owned());
+                return Err(RegistryError::from(taken).into());
+            }
+            AgentRequest::Create { .. } => None,
+            _ => Some(asker.admit(&computers, name, needs).await?),
+        };
+        let in_use = call.request.computer().map(|_| computers.in_use(name));
+        if let Some(admitted) = admitted {
+            let computer = computers.get(name).await?;
+            check_target(&computer, admitted, &call, expected, inside.as_ref(), asker)?;
+            if let Some(approved) = &call.review
+                && *approved != review(&computers, &computer).await?
+            {
+                return Err(ComputerRefusal::Request {
+                    status: StatusCode::CONFLICT,
+                    message: CHANGED.to_owned(),
+                });
+            }
+            target = Some(computer);
         }
-        Some(computer)
-    } else {
-        None
-    };
+        used = in_use.map(|in_use| (in_use, Arc::clone(&computers), name.to_owned()));
+    }
     let expected = target.as_ref().map(|computer| computer.record.id);
     let access = match (&target, &call.review, &call.request) {
         (
@@ -397,13 +449,13 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     };
     let boot = target.as_ref().map(|computer| computer.lifecycle.boot);
     let expecting = expected.as_ref();
-    let session = call.session;
+    let session = asker.session.clone();
     let lease = call.lease;
     let apps = call.apps.as_deref();
-    Ok(match call.request {
+    let answered = match call.request {
         AgentRequest::Get { name } => {
             let computer = target.ok_or(RegistryError::Replaced(name))?;
-            let mut view = view(service, &computer, call.user).await?;
+            let mut view = view(service, &computer, asker).await?;
             let control = service.desktops().controls().watch(computer.record.id);
             let control = control.borrow();
             view[CONTROL_FIELD] = control.generation.into();
@@ -413,9 +465,12 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         AgentRequest::Describe { .. } => {
             let computer =
                 target.ok_or_else(|| RegistryError::Invalid(TERMINAL_LOST.to_owned()))?;
+            let walled = asker.walled()?;
             json!(DescribeReply {
-                computer: view(service, &computer, call.user).await?,
-                opener: inside.and_then(|terminal| terminal.opener),
+                computer: view(service, &computer, asker).await?,
+                opener: inside
+                    .and_then(|terminal| terminal.opener)
+                    .filter(|opener| !walled || session.as_ref() == Some(opener)),
             })
         }
         AgentRequest::Images => json!(service.images().await?),
@@ -424,21 +479,20 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             published(&computers).await?
         }
         AgentRequest::Private { launch } => {
-            let owner = session
-                .filter(|_| !call.user)
-                .ok_or_else(|| ComputerRefusal::Request {
-                    status: StatusCode::FORBIDDEN,
-                    message: SESSION_REQUIRED.to_owned(),
-                })?;
+            let owner = session.ok_or_else(|| ComputerRefusal::Request {
+                status: StatusCode::FORBIDDEN,
+                message: SESSION_REQUIRED.to_owned(),
+            })?;
+            let home = asker.space.held().space();
             let computer = service
-                .mutate(
-                    move |computers| async move { Ok(private(&computers, &owner, launch).await?) },
-                )
+                .mutate(move |computers| async move {
+                    Ok(private(&computers, &owner, home, launch).await?)
+                })
                 .await?;
-            view(service, &computer, false).await?
+            view(service, &computer, asker).await?
         }
         AgentRequest::Templates { request } => {
-            if !call.user || session.is_some() {
+            if !asker.user {
                 return Err(ComputerRefusal::Request {
                     status: StatusCode::FORBIDDEN,
                     message: USER_TEMPLATES.to_owned(),
@@ -447,7 +501,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             templates::request(service, request).await?
         }
         AgentRequest::Launches { request } => {
-            if !call.user || session.is_some() {
+            if !asker.user {
                 return Err(ComputerRefusal::Request {
                     status: StatusCode::FORBIDDEN,
                     message: USER_LAUNCHES.to_owned(),
@@ -456,7 +510,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             launches::request(service, request).await?
         }
         AgentRequest::Firewall { request } => {
-            if !call.user || session.is_some() {
+            if !asker.user {
                 return Err(ComputerRefusal::Request {
                     status: StatusCode::FORBIDDEN,
                     message: USER_FIREWALL.to_owned(),
@@ -469,10 +523,10 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::TransferStatus { .. }
         | AgentRequest::TransferCancel { .. }
         | AgentRequest::TemplateMirrors { .. }) => {
-            transfers::request(service, request, call.user, session).await?
+            transfers::request(service, request, asker).await?
         }
         AgentRequest::Updates { request } => {
-            if !call.user || session.is_some() {
+            if !asker.user {
                 return Err(ComputerRefusal::Request {
                     status: StatusCode::FORBIDDEN,
                     message: USER_UPDATES.to_owned(),
@@ -482,8 +536,8 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         }
         AgentRequest::UpdatePlan { names } => {
             let computers = service.computers().await?;
-            let names = updatable(&computers, names, call.user, session.as_deref()).await?;
-            json!(plan_for(&computers, names.as_deref(), call.user).await?)
+            let ids = updatable(&computers, names, needs, asker).await?;
+            json!(plan_for(&computers, ids.as_deref(), asker).await?)
         }
         AgentRequest::Update {
             names,
@@ -492,8 +546,8 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             wait_sec,
         } => {
             let computers = service.computers().await?;
-            let names = updatable(&computers, names, call.user, session.as_deref()).await?;
-            let planned = plan_for(&computers, names.as_deref(), call.user).await?;
+            let ids = updatable(&computers, names, needs, asker).await?;
+            let planned = plan_for(&computers, ids.as_deref(), asker).await?;
             match plan {
                 Some(approved) if !approved.same_as(&reply_of(&planned)) => {
                     return Err(ComputerRefusal::Request {
@@ -501,7 +555,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                         message: UPDATE_CHANGED.to_owned(),
                     });
                 }
-                None if !call.user => {
+                None if !asker.user => {
                     return Err(ComputerRefusal::Request {
                         status: StatusCode::CONFLICT,
                         message: UPDATE_UNAPPROVED.to_owned(),
@@ -509,21 +563,28 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 }
                 _ => {}
             }
-            let by = updater(call.user, session);
-            let job = updates::start(service, planned, restart_followers.into(), by).await?;
-            updates::wait(service, job, update_wait(wait_sec)).await?
+            let restarts = restart_followers.into();
+            let job = updates::start(service, planned, restarts, updater(asker)).await?;
+            updates::wait(service, job, update_wait(wait_sec), asker).await?
         }
         AgentRequest::UpdateStatus { job, wait_sec } => {
-            updates::check_started_by(service, job, updater(call.user, session).as_deref())?;
-            updates::wait(service, job, update_wait(wait_sec)).await?
+            updates::check_started_by(service, job, updater(asker).as_deref())?;
+            updates::wait(service, job, update_wait(wait_sec), asker).await?
         }
         AgentRequest::List => {
-            let mut listed = service.list().await?;
-            listed
-                .retain(|computer| accessible(&computer.lifecycle, call.user, session.as_deref()));
+            let mut listed = match asker.walled()? {
+                true => match service.computers().await {
+                    Err(ComputerRefusal::RuntimeMissing) => Vec::new(),
+                    computers => computers?.list_of(|id| asker.sees(id)).await?,
+                },
+                false => service.list().await?,
+            };
+            listed.retain(|computer| {
+                accessible(&computer.lifecycle, asker) && asker.sees(computer.record.id)
+            });
             let mut views = Vec::with_capacity(listed.len());
             for computer in listed {
-                views.push(view(service, &computer, call.user).await?);
+                views.push(view(service, &computer, asker).await?);
             }
             Value::Array(views)
         }
@@ -536,10 +597,17 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             network,
             restrict_admin,
         } => {
-            let created_by = match (call.user, session) {
+            let created_by = match (asker.user, session) {
                 (true, _) => USER_CREATOR.to_owned(),
                 (false, Some(session)) => session,
                 (false, None) => AGENT_CREATOR.to_owned(),
+            };
+            let computers = service.computers().await?;
+            let network = network.unwrap_or(computers.config().network);
+            let space = asker.space.held();
+            let firewall = match network {
+                ComputerNetwork::Public if !asker.user => websites::firewall(space.limits())?,
+                _ => None,
             };
             let request = CreateRequest {
                 name,
@@ -547,14 +615,15 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 cpus,
                 memory_mib,
                 disk_gib,
-                network,
-                firewall: None,
+                network: Some(network),
+                firewall,
                 project: None,
+                space: (!asker.user).then(|| space.space()),
                 created_by,
                 archive: None,
                 admin: AdminAccess::restricted_if(restrict_admin),
             };
-            view(service, &created(service, request).await?, call.user).await?
+            view(service, &created(service, request).await?, asker).await?
         }
         AgentRequest::Start { name }
             if let (Some(review), Some(id), Some(boot)) =
@@ -574,14 +643,14 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                     Ok(computer)
                 })
                 .await?;
-            view(service, &computer, call.user).await?
+            view(service, &computer, asker).await?
         }
         AgentRequest::Start { name } => match started(service, name.clone(), expected, boot).await?
         {
             Some(computer) if Some(computer.record.id) != expected => {
                 return Err(RegistryError::Replaced(name).into());
             }
-            Some(computer) => view(service, &computer, call.user).await?,
+            Some(computer) => view(service, &computer, asker).await?,
             None => json!({ "started": name }),
         },
         AgentRequest::Stop { name } => {
@@ -589,7 +658,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             if Some(computer.record.id) != expected {
                 return Err(RegistryError::Replaced(name).into());
             }
-            view(service, &computer, call.user).await?
+            view(service, &computer, asker).await?
         }
         AgentRequest::Remove { name, stop } => {
             removed(service, name.clone(), stop, expected, boot).await?;
@@ -738,19 +807,26 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::ForgetWait { .. }) => {
             desktop::hold(service, request, expected, boot, session).await?
         }
-    })
+    };
+    if let Some((in_use, computers, name)) = used {
+        drop(in_use);
+        if let Err(error) = computers.touch(&name).await {
+            tracing::debug!(computer = %name, %error, "could not mark the computer used");
+        }
+    }
+    Ok(answered)
 }
 
-/// Computers `names` once each is one the caller may use, every computer for the user when it
-/// names none.
+/// The IDs of computers `names` once the caller may do with each what it `needs`, every computer
+/// for the user when it names none.
 async fn updatable(
     computers: &Computers,
     names: Vec<String>,
-    user: bool,
-    session: Option<&str>,
-) -> Result<Option<Vec<String>>, ComputerRefusal> {
+    needs: Access,
+    asker: &Asker,
+) -> Result<Option<Vec<ComputerId>>, ComputerRefusal> {
     if names.is_empty() {
-        return match user {
+        return match asker.user {
             true => Ok(None),
             false => Err(ComputerRefusal::Request {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -758,21 +834,24 @@ async fn updatable(
             }),
         };
     }
+    let mut ids = Vec::with_capacity(names.len());
     for name in &names {
-        if !accessible(&computers.get(name).await?.lifecycle, user, session) {
+        ids.push(asker.admit(computers, name, needs).await?);
+        if !accessible(&computers.get(name).await?.lifecycle, asker) {
             return Err(ComputerRefusal::Request {
                 status: StatusCode::FORBIDDEN,
                 message: PRIVATE_COMPUTER.to_owned(),
             });
         }
     }
-    Ok(Some(names))
+    Ok(Some(ids))
 }
 
 /// Who an update job belongs to: `None` for the user, who sees every job, else the caller's
-/// session or the agent outside one.
-fn updater(user: bool, session: Option<String>) -> Option<String> {
-    (!user).then(|| session.unwrap_or_else(|| AGENT_CREATOR.to_owned()))
+/// session, or the space of an agent outside one.
+fn updater(asker: &Asker) -> Option<String> {
+    let space = || asker.space.held().space().to_string();
+    (!asker.user).then(|| asker.session.clone().unwrap_or_else(space))
 }
 
 pub(super) fn update_wait(wait_sec: Option<u64>) -> Duration {
@@ -781,16 +860,41 @@ pub(super) fn update_wait(wait_sec: Option<u64>) -> Duration {
     })
 }
 
-/// What an update of `names` does. Only the user updates the Caudra nodes in computers, so an
-/// agent's plan is about packages alone.
+/// What an update of computers `ids` does, of every computer without any. Only the user updates
+/// the Caudra nodes in computers, so the plan of an agent is about packages alone. Neither its
+/// space nor the one of a computer may limit websites for the update to open package mirrors
+/// there. Once there are spaces to keep apart, only the user updates the templates they share.
 async fn plan_for(
     computers: &Computers,
-    names: Option<&[String]>,
-    user: bool,
-) -> Result<UpdatePlan, RegistryError> {
-    let mut plan = computers.plan_update(names).await?;
-    if !user {
-        plan.nodes.clear();
+    ids: Option<&[ComputerId]>,
+    asker: &Asker,
+) -> Result<UpdatePlan, ComputerRefusal> {
+    let mut plan = match ids {
+        Some(ids) => computers.plan_update_ids(ids).await?,
+        None => computers.plan_update(None).await?,
+    };
+    if asker.user {
+        return Ok(plan);
+    }
+    plan.nodes.clear();
+    let walled = asker.walled()?;
+    if walled {
+        let templates = plan.targets.extract_if(.., |target| target.template);
+        let mirrored = plan.remote.drain(..);
+        let linked = templates
+            .flat_map(|target| target.linked)
+            .chain(mirrored.flat_map(|mirror| mirror.linked));
+        plan.skipped.extend(linked.map(|name| UpdateSkip {
+            name,
+            reason: SHARED_TEMPLATE.to_owned(),
+        }));
+    }
+    for target in &mut plan.targets {
+        let both = asker
+            .space
+            .through(ItemKind::Computer, &target.id.to_string())?;
+        target.keeps_firewall = both.held().limits().limits_part(LimitPart::Website);
+        target.hides_others = walled;
     }
     Ok(plan)
 }
@@ -859,20 +963,28 @@ async fn admitted<'a>(
     Ok(Some(service.codrives().admit(computer, lease)?))
 }
 
+/// Refuses `computer` to `call` unless it is the one `asker` was `admitted` to and stands as the
+/// caller last saw it.
 fn check_target(
     computer: &Computer,
+    admitted: ComputerId,
     call: &AgentCall,
     expected: Option<ComputerId>,
     inside: Option<&Inside>,
+    asker: &Asker,
 ) -> Result<(), ComputerRefusal> {
+    let replaced = || RegistryError::Replaced(computer.record.name.clone());
+    if admitted != computer.record.id {
+        return Err(replaced().into());
+    }
     let lifecycle = &computer.lifecycle;
-    if !accessible(lifecycle, call.user, call.session.as_deref()) {
+    if !accessible(lifecycle, asker) {
         return Err(ComputerRefusal::Request {
             status: StatusCode::FORBIDDEN,
             message: PRIVATE_COMPUTER.to_owned(),
         });
     }
-    if !call.user
+    if !asker.user
         && matches!(
             lifecycle.kind,
             ComputerKind::Linked | ComputerKind::Disposable
@@ -891,7 +1003,7 @@ fn check_target(
     if expected.is_some_and(|id| id != computer.record.id)
         || inside.is_some_and(|terminal| terminal.id != computer.record.id)
     {
-        return Err(RegistryError::Replaced(computer.record.name.clone()).into());
+        return Err(replaced().into());
     }
     if call.boot.is_some_and(|boot| boot != lifecycle.boot)
         || inside.is_some_and(|terminal| terminal.boot != lifecycle.boot)
@@ -1380,6 +1492,7 @@ mod tests {
     };
     use caudra_config::LinkService;
     use caudra_config::computers::is_observation_id;
+    use caudra_config::spaces::CallerSpace;
     use caudra_storage::auth::now_millis;
     use caudra_storage::computers::ComputerStore;
     use caudra_storage::id::{ComputerId, SessionId};
@@ -1573,6 +1686,7 @@ mod tests {
             self.sent(AgentCall {
                 version: PROTOCOL_VERSION,
                 session: session.map(str::to_owned),
+                space: CallerSpace::default(),
                 user: false,
                 computer: computer.map(str::to_owned),
                 boot: None,
@@ -1906,6 +2020,7 @@ mod tests {
         AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(session.to_owned()),
+            space: CallerSpace::default(),
             user: false,
             computer: None,
             boot: None,
@@ -2490,6 +2605,7 @@ mod tests {
         let call = AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
+            space: CallerSpace::default(),
             user: false,
             computer: None,
             boot: None,
@@ -2882,6 +2998,7 @@ mod tests {
         let call = AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
+            space: CallerSpace::default(),
             user: false,
             computer: None,
             boot: None,

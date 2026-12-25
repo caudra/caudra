@@ -5,6 +5,7 @@
 //! dropped request does not cancel.
 
 mod agent;
+mod asker;
 mod codrive;
 mod desktop;
 mod firewall;
@@ -15,6 +16,8 @@ mod observe;
 mod parity;
 mod relay;
 mod service;
+#[cfg(test)]
+mod space_tests;
 mod streams;
 mod templates;
 mod transfer;
@@ -23,6 +26,7 @@ mod unavailable;
 mod update_log;
 mod updates;
 mod viewer;
+mod websites;
 mod windows;
 
 use std::path::PathBuf;
@@ -51,12 +55,13 @@ use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::progress::Progress;
 use caudra_computer::registry::{
-    AdminAccess, Computer, CreateRequest, DesktopState, LifecycleView, NetworkDevice,
-    RegistryError, ResizePolicy, USER_CREATOR, size_limits,
+    AGENT_CREATOR, AdminAccess, Computer, CreateRequest, DesktopState, LifecycleView,
+    NetworkDevice, RegistryError, ResizePolicy, USER_CREATOR, size_limits,
 };
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
 use caudra_config::computers::ComputerNetwork;
+use caudra_config::limits::Refusal;
 use caudra_link::Acting;
 use caudra_link::control::ProcessKind;
 use caudra_storage::computers::{ComputerStoreError, LifecycleError};
@@ -208,6 +213,8 @@ pub(crate) enum ComputerRefusal {
     Clipboard(String),
     #[error("this machine's computers run in its `caudra serve`, which a hub reaches as well")]
     ServedElsewhere,
+    #[error(transparent)]
+    Space(#[from] Refusal),
 }
 
 impl From<JsonRejection> for ComputerRefusal {
@@ -247,6 +254,7 @@ impl ComputerRefusal {
             Self::RuntimeMissing => (StatusCode::CONFLICT, REASON_RUNTIME_MISSING),
             Self::ConsentRequired => (StatusCode::BAD_REQUEST, REASON_CONSENT_REQUIRED),
             Self::DeviceOnly => (StatusCode::FORBIDDEN, REASON_DEVICE_ONLY),
+            Self::Space(_) => (StatusCode::FORBIDDEN, REASON_INVALID),
             Self::Installing => (StatusCode::CONFLICT, REASON_INSTALLING),
             Self::Archive(_) => (StatusCode::BAD_REQUEST, REASON_INVALID),
             Self::ServedElsewhere => (StatusCode::CONFLICT, REASON_SERVED_ELSEWHERE),
@@ -378,7 +386,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         RegistryError::Backend(BackendError::TimedOut(_)) => {
             (StatusCode::GATEWAY_TIMEOUT, REASON_TIMED_OUT)
         }
-        RegistryError::Store(ComputerStoreError::Session(_))
+        RegistryError::Store(ComputerStoreError::Session(_) | ComputerStoreError::Space(_))
         | RegistryError::Backend(BackendError::SpawnFailed(_) | BackendError::Runtime(_))
         | RegistryError::Catalog(_)
         | RegistryError::Settings { .. }
@@ -469,6 +477,26 @@ impl<'a> From<&'a DesktopState> for DesktopView<'a> {
             DesktopState::Starting => Self::Starting,
             DesktopState::Ready => Self::Ready,
             DesktopState::Failed(reason) => Self::Failed { reason },
+        }
+    }
+}
+
+impl ComputerView<'_> {
+    /// The computer as another space sees it that it is shared with: without the folder, the
+    /// session, the clone and the machine it has to do with.
+    fn shared(self) -> Self {
+        Self {
+            project: None,
+            created_by: match self.created_by {
+                USER_CREATOR => USER_CREATOR,
+                _ => AGENT_CREATOR,
+            },
+            lifecycle: LifecycleView {
+                pending_clone: None,
+                transferring_to: None,
+                ..self.lifecycle
+            },
+            ..self
         }
     }
 }
@@ -757,6 +785,7 @@ async fn create(
         network,
         firewall,
         project: body.project,
+        space: None,
         created_by: USER_CREATOR.to_owned(),
         archive: body.archive,
         admin: body.admin,

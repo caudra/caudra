@@ -20,7 +20,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use caudra_config::ProjectsConfig;
+use caudra_config::limits::Refusal;
 use caudra_config::projects::AUTO_BIND_DEFAULT;
+use caudra_config::spaces::SpaceContext;
 use caudra_files::fs::confined;
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
@@ -36,7 +38,7 @@ use caudra_storage::projects::{
     self as stored, AdoptReport, local_project_id, project_id, project_root, state_root,
 };
 use caudra_storage::sessions::{SessionDatabase, SessionError};
-use caudra_storage::spaces::{GENERAL, ItemKind};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 use tracing::warn;
@@ -82,6 +84,8 @@ pub enum ProjectsError {
     Registry(#[from] ProjectRegistryError),
     #[error(transparent)]
     Storage(#[from] SessionError),
+    #[error(transparent)]
+    Space(#[from] Refusal),
     #[error("the folder's fingerprint could not be encoded: {0}")]
     Fingerprint(#[from] serde_json::Error),
     #[error("{MARKER_PATH}: {0}")]
@@ -254,6 +258,22 @@ pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsE
 /// Every folder of this machine that Caudra knows, without deciding anything.
 pub(crate) fn bound_folders(state: &StateDir) -> Result<BoundFolders, ProjectsError> {
     kept(state).with_registry(|registry| Ok(BoundFolders::read(registry)?))
+}
+
+/// What a session of `space` at `cwd` may do with what follows the project of
+/// its folder, such as the browser profile there. Blocks.
+pub fn folder_access(
+    state: &StateDir,
+    cwd: &Path,
+    space: &SpaceContext,
+) -> Result<Option<Access>, ProjectsError> {
+    if !space.current()?.tree().is_divided() {
+        return Ok(Some(Access::Home));
+    }
+    let keeper = bound_folders(state)?.keeper_at(cwd, &local_project_id(cwd));
+    // Read last: a project that another space makes in between counts as General's.
+    let view = space.current()?;
+    Ok(kept_access(&view, keeper))
 }
 
 /// Where the sessions of this machine work, by the id their notes are kept
@@ -681,6 +701,24 @@ mod tests {
             assert_eq!(settled, stands);
             assert_eq!(fixture.binding(&folder).decision, expected);
         }
+    }
+
+    #[test]
+    fn a_folder_is_generals_until_a_session_binds_it() {
+        let fixture = Fixture::new();
+        let folder = fixture.repository(FIRST);
+        let other = space(&fixture.state, NAME);
+        let spaces =
+            [GENERAL, other].map(|space| SpaceContext::enter(&fixture.state, None, space).unwrap());
+        let access = || {
+            let of = |space| folder_access(&fixture.state, &folder, space).unwrap();
+            spaces.each_ref().map(of)
+        };
+        assert_eq!(access(), [Some(Access::Home), None]);
+
+        resolve_session(&fixture.state, &ProjectsConfig::default(), &folder, other).unwrap();
+
+        assert_eq!(access(), [None, Some(Access::Home)]);
     }
 
     #[test_case(true, true ; "auto_bind_binds")]

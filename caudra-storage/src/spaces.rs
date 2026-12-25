@@ -1150,18 +1150,18 @@ impl Spaces<'_> {
             if current.home(kind, item) == space {
                 return Ok(());
             }
-            change_item(connection, kind, item, space, actor, |rows| {
+            Ok(change_item(connection, kind, item, space, actor, |rows| {
                 match access.filter(|access| *access != Access::Home) {
                     Some(access) => rows.insert(space, access),
                     None => rows.remove(&space),
                 };
-            })
+            })?)
         })
     }
 
     /// Forgets `item`, which no longer exists.
     pub fn forget_item(&self, kind: ItemKind, item: &str, actor: &str) -> Result<(), SpaceError> {
-        self.write(|connection| forget(connection, kind, item, actor))
+        self.write(|connection| Ok(forget(connection, kind, item, actor)?))
     }
 
     /// The space `session` belongs to, `None` while none was decided or the
@@ -2118,7 +2118,7 @@ fn change_item(
     space: SpaceId,
     actor: &str,
     edit: impl FnOnce(&mut BTreeMap<SpaceId, Access>),
-) -> Result<(), SpaceError> {
+) -> Result<(), SessionError> {
     let before = item_rows(connection, kind, item)?;
     let mut rows = before.iter().map(|row| (row.space, row.access)).collect();
     edit(&mut rows);
@@ -2156,8 +2156,7 @@ fn change_item(
             before: with_home(kind, item, before),
             after: with_home(kind, item, after),
         },
-    )?;
-    Ok(())
+    )
 }
 
 /// Gives `item` its home in `space`, in the transaction that makes or moves
@@ -2173,9 +2172,9 @@ pub(crate) fn place(
         return Err(SpaceError::Named(kind));
     }
     check_holder(connection, space)?;
-    change_item(connection, kind, item, space, actor, |rows| {
+    Ok(change_item(connection, kind, item, space, actor, |rows| {
         rehome(rows, space);
-    })
+    })?)
 }
 
 /// Forgets `item`, which `actor` removed.
@@ -2184,7 +2183,7 @@ pub(crate) fn forget(
     kind: ItemKind,
     item: &str,
     actor: &str,
-) -> Result<(), SpaceError> {
+) -> Result<(), SessionError> {
     let rows = item_rows(connection, kind, item)?;
     if rows.is_empty() {
         return Ok(());
@@ -2198,7 +2197,7 @@ pub(crate) fn forget(
         before,
         after: Vec::new(),
     };
-    Ok(record(connection, home, actor, &change)?)
+    record(connection, home, actor, &change)
 }
 
 /// Hands the home and the shares of `from`, which became `into`, to `into`,
@@ -2218,7 +2217,7 @@ pub(crate) fn rename(
         let home = tree.home(kind, from);
         change_item(connection, kind, into, home, actor, |into| *into = rows)?;
     }
-    forget(connection, kind, from, actor)
+    Ok(forget(connection, kind, from, actor)?)
 }
 
 /// The space `item` belongs to.

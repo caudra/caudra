@@ -9,11 +9,13 @@ use super::lifecycle::{
     held, insert_draft, release, required,
 };
 use super::{
-    ComputerRecord, ComputerStore, TemplateSource, insert_record, mirrors, parse_computer_id,
+    ComputerRecord, ComputerStore, SPACE_ACTOR, TemplateSource, insert_record, mirrors,
+    parse_computer_id,
 };
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::ComputerId;
 use crate::sessions::{SessionError, deserialize_json, from_i64, to_i64};
+use crate::spaces::{self, GENERAL, ItemKind};
 
 pub(super) const SYSTEM: &str = "template system";
 pub(super) const LAUNCH: &str = "be launched";
@@ -114,7 +116,7 @@ impl ComputerStore {
                 name: name.to_owned(),
             });
         }
-        insert_record(&transaction, draft)?;
+        insert_record(&transaction, draft, GENERAL)?;
         transaction.execute(
             "INSERT INTO computer_templates (template_id, name, last_version, revision, created_ms) \
              VALUES (?1, ?2, 0, 0, ?3)",
@@ -392,6 +394,7 @@ impl ComputerStore {
             [&id],
         )?;
         transaction.execute("DELETE FROM computers WHERE computer_id = ?1", [&id])?;
+        spaces::forget(&transaction, ItemKind::Computer, &id, SPACE_ACTOR)?;
         transaction.commit()?;
         Ok(())
     }
@@ -696,6 +699,7 @@ mod tests {
         Origin, Reference, TemplateSource,
     };
     use crate::id::ComputerId;
+    use crate::spaces::GENERAL;
 
     const TEMPLATE_NAME: &str = "dev-tools";
     const DRAFT: &str = "dev-tools-draft";
@@ -807,6 +811,7 @@ mod tests {
             .insert_as(
                 &record(LINKED),
                 &Origin::Linked { template, pinned },
+                GENERAL,
                 &claim(),
             )
             .unwrap()
@@ -1017,6 +1022,7 @@ mod tests {
             .insert_as(
                 &record(LINKED),
                 &Origin::Independent { from: Some(system) },
+                GENERAL,
                 &claim(),
             )
             .unwrap();
@@ -1051,6 +1057,7 @@ mod tests {
                 &Origin::Independent {
                     from: Some(candidate)
                 },
+                GENERAL,
                 &claim()
             ),
             Err(LifecycleError::State {
@@ -1059,7 +1066,7 @@ mod tests {
             })
         ));
         let created = store
-            .insert_as(&record(LINKED), &preview, &claim())
+            .insert_as(&record(LINKED), &preview, GENERAL, &claim())
             .unwrap();
         for id in [template, created.computer] {
             assert_eq!(

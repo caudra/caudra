@@ -15,8 +15,8 @@ use crate::firewall::Policy;
 use crate::registry::network::{UNKNOWN_PRESET, WRONG_DIGEST};
 use crate::registry::transfer::{ExportSource, FirewallBinding};
 use crate::registry::{
-    Computer, Computers, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome, MirrorReport,
-    RegistryError, UnreadHubProfile,
+    Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome,
+    MirrorReport, RegistryError, UnreadHubProfile,
 };
 
 const PROFILE: &str = "packages";
@@ -28,6 +28,8 @@ const TENURE: &str = "tenure";
 const HUB_SOURCE: &str = "hub";
 const DETACHED_SOURCE: &str = "detached";
 const UNREAD_REASON: &str = "unknown field `quota`";
+const SESSION: &str = "session";
+const DENIED: &str = "example.com";
 
 fn target(computer: &Computer, revision: u64) -> FirewallTarget {
     FirewallTarget {
@@ -73,6 +75,44 @@ fn image_create_installs_a_snapshot_before_boot_and_never_enables_a_disabled_dev
             .unwrap();
         assert_eq!(catalog["profiles"].as_array().unwrap().len(), 0);
         assert_eq!(catalog["presets"].as_array().unwrap().len(), 7);
+    });
+}
+
+#[test]
+fn restart_preserves_denies() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let denying = |mode| Policy {
+            denied_hosts: vec![DENIED.to_owned()],
+            ..mode
+        };
+        let create = CreateRequest {
+            network: Some(ComputerNetwork::Public),
+            firewall: Some(denying(Policy::internet())),
+            created_by: SESSION.to_owned(),
+            ..request(NAME, IMAGE)
+        };
+        let computers = fixture.open().await;
+        computers.create(create).await.unwrap();
+        computers.stop(NAME, None).await.unwrap();
+
+        let reopened = fixture.open().await;
+        reopened.start(NAME, None).await.unwrap();
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(denying(Policy::internet()))
+        );
+
+        let computer = reopened.get(NAME).await.unwrap();
+        let target = target(&computer, computer.lifecycle.firewall_revision);
+        reopened
+            .firewall_action(FirewallAction::Block { target })
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.backend.saved_policy(NAME),
+            Some(denying(Policy::offline()))
+        );
     });
 }
 

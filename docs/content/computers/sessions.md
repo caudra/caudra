@@ -61,7 +61,7 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 | `You and the computer` | Programs in the computer can [ask for a turn](#ask-from-inside-the-computer), within the same limits. Suggested for computers you keep |
 | `Only you` | Turns start only from the hub. Suggested for disposables |
 
-[Usage](/docs/serve/usage/#computers) shows what each computer spent.
+[Usage](/docs/serve/usage/#computers) shows what each computer spent. If the computer belongs to a [space](/docs/spaces/computers/#sessions-in-a-computer-of-a-space), the limits and the budget of that space hold as well.
 
 ## Start and continue a session in a computer
 

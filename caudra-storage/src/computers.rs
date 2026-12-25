@@ -26,8 +26,9 @@ pub(crate) use nodes::{NODE_RESTART, TABLES as NODE_BINDINGS};
 pub use templates::{Sealed, SystemId, SystemState, Template, TemplateSystem};
 
 use crate::StateDir;
-use crate::id::{ComputerId, IdParseError};
+use crate::id::{ComputerId, IdParseError, SpaceId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 pub(crate) const BOOT_PURPOSE: &str = r#"
 ALTER TABLE computer_lifecycles ADD COLUMN boot_purpose TEXT NOT NULL DEFAULT 'unconfirmed'
@@ -138,6 +139,7 @@ CREATE TABLE computers (
 
 const COLUMNS: &str = "computer_id, name, backend, image_ref, image_digest, project, created_by, \
      created_ms, used_ms, desktop_port, settings";
+const SPACE_ACTOR: &str = "computers";
 const COMPUTER_ID_FIELD: &str = "computers.computer_id";
 const DESKTOP_PORT_FIELD: &str = "computers.desktop_port";
 const CREATED_MS_FIELD: &str = "computers.created_ms";
@@ -151,11 +153,19 @@ pub enum ComputerStoreError {
     NameTaken(String),
     #[error("no computer is named `{0}`")]
     Unknown(String),
+    #[error(transparent)]
+    Space(Box<SpaceError>),
 }
 
 impl From<rusqlite::Error> for ComputerStoreError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Session(error.into())
+    }
+}
+
+impl From<SpaceError> for ComputerStoreError {
+    fn from(error: SpaceError) -> Self {
+        Self::Space(Box::new(error))
     }
 }
 
@@ -199,9 +209,14 @@ impl ComputerStore {
         })
     }
 
-    pub fn insert(&mut self, record: &ComputerRecord) -> Result<(), ComputerStoreError> {
+    /// Records a computer that belongs to `space`.
+    pub fn insert(
+        &mut self,
+        record: &ComputerRecord,
+        space: SpaceId,
+    ) -> Result<(), ComputerStoreError> {
         let transaction = self.immediate()?;
-        insert_record(&transaction, record)?;
+        insert_record(&transaction, record, space)?;
         lifecycle::insert_independent(&transaction, record.id)?;
         transaction.commit()?;
         Ok(())
@@ -286,22 +301,47 @@ impl ComputerStore {
         name: &str,
         computer: ComputerId,
     ) -> Result<bool, ComputerStoreError> {
-        let removed = self.database.connection().execute(
-            "DELETE FROM computers WHERE name = ?1 AND computer_id = ?2",
-            params![name, computer.to_string()],
-        )?;
-        Ok(removed > 0)
+        Ok(self.delete(name, Some(computer))?.is_some())
     }
 
     pub fn remove(&mut self, name: &str) -> Result<(), ComputerStoreError> {
-        let removed = self
-            .database
-            .connection()
-            .execute("DELETE FROM computers WHERE name = ?1", [name])?;
-        if removed == 0 {
-            return Err(ComputerStoreError::Unknown(name.to_owned()));
+        self.delete(name, None)?
+            .map(drop)
+            .ok_or_else(|| ComputerStoreError::Unknown(name.to_owned()))
+    }
+
+    /// Deletes the record of computer `name`, only while it is `expected`'s when that names one,
+    /// along with its home and shares, and returns whose record it was.
+    fn delete(
+        &mut self,
+        name: &str,
+        expected: Option<ComputerId>,
+    ) -> Result<Option<String>, ComputerStoreError> {
+        let transaction = self.immediate()?;
+        let deleted: Option<String> = transaction
+            .prepare_cached(
+                "DELETE FROM computers WHERE name = ?1 AND computer_id = coalesce(?2, computer_id) \
+                 RETURNING computer_id",
+            )?
+            .query_row(
+                params![name, expected.map(|computer| computer.to_string())],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(computer) = &deleted {
+            spaces::forget(&transaction, ItemKind::Computer, computer, SPACE_ACTOR)?;
         }
-        Ok(())
+        transaction.commit()?;
+        Ok(deleted)
+    }
+
+    /// The space computer `computer` belongs to.
+    pub fn space(&self, computer: ComputerId) -> Result<SpaceId, ComputerStoreError> {
+        Ok(spaces::home(
+            self.database.connection(),
+            ItemKind::Computer,
+            &computer.to_string(),
+        )?)
     }
 
     fn update(
@@ -331,6 +371,7 @@ impl ComputerStore {
 fn insert_record(
     transaction: &Transaction<'_>,
     record: &ComputerRecord,
+    space: SpaceId,
 ) -> Result<(), ComputerStoreError> {
     if record_named(transaction, &record.name)?.is_some() {
         return Err(ComputerStoreError::NameTaken(record.name.clone()));
@@ -351,7 +392,13 @@ fn insert_record(
             record.settings,
         ],
     )?;
-    Ok(())
+    Ok(spaces::place(
+        transaction,
+        ItemKind::Computer,
+        &record.id.to_string(),
+        space,
+        SPACE_ACTOR,
+    )?)
 }
 
 fn parse_computer_id(text: &str, field: &'static str) -> Result<ComputerId, SessionError> {
@@ -405,7 +452,9 @@ mod tests {
 
     use super::{Claim, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError};
     use crate::StateDir;
-    use crate::id::ComputerId;
+    use crate::id::{ComputerId, SpaceId};
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, SpaceError};
 
     const NAME: &str = "web-test";
     const OWNER: &str = "serve:1";
@@ -440,6 +489,17 @@ mod tests {
         }
     }
 
+    fn space(store: &ComputerStore, name: &str) -> SpaceId {
+        let space = NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let spaces = store.database.spaces();
+        spaces.create(space, OWNER).unwrap().id
+    }
+
     pub(super) fn claim() -> Claim {
         Claim {
             owner: OWNER.to_owned(),
@@ -452,7 +512,7 @@ mod tests {
     fn a_computer_recorded_without_an_origin_is_independent_and_idle() {
         let (_temp, mut store) = fixture();
         let recorded = record(NAME);
-        store.insert(&recorded).unwrap();
+        store.insert(&recorded, GENERAL).unwrap();
 
         let lifecycle = store.lifecycle(recorded.id).unwrap().unwrap();
 
@@ -467,10 +527,10 @@ mod tests {
     fn a_computer_round_trips_and_its_name_stays_unique() {
         let (_temp, mut store) = fixture();
         let first = record(NAME);
-        store.insert(&first).unwrap();
+        store.insert(&first, GENERAL).unwrap();
         assert_eq!(store.get(NAME).unwrap(), Some(first));
         assert!(matches!(
-            store.insert(&record(NAME)),
+            store.insert(&record(NAME), GENERAL),
             Err(ComputerStoreError::NameTaken(name)) if name == NAME
         ));
     }
@@ -478,7 +538,7 @@ mod tests {
     #[test]
     fn touching_never_moves_last_use_back_and_ports_digests_and_settings_are_kept() {
         let (_temp, mut store) = fixture();
-        store.insert(&record(NAME)).unwrap();
+        store.insert(&record(NAME), GENERAL).unwrap();
         store.touch(NAME, LATER).unwrap();
         store.touch(NAME, CREATED).unwrap();
         store.set_desktop_port(NAME, Some(DESKTOP_PORT)).unwrap();
@@ -496,8 +556,8 @@ mod tests {
         let (_temp, mut store) = fixture();
         let mut newer = record("newer");
         newer.created_ms = LATER;
-        store.insert(&newer).unwrap();
-        store.insert(&record(NAME)).unwrap();
+        store.insert(&newer, GENERAL).unwrap();
+        store.insert(&record(NAME), GENERAL).unwrap();
         let names: Vec<String> = store.list().unwrap().into_iter().map(|r| r.name).collect();
         assert_eq!(names, [NAME, "newer"]);
         store.remove(NAME).unwrap();
@@ -514,7 +574,7 @@ mod tests {
     fn settings_are_replaced_only_as_read(same_computer: bool, read: &str, replaced: bool) {
         let (_temp, mut store) = fixture();
         let recorded = record(NAME);
-        store.insert(&recorded).unwrap();
+        store.insert(&recorded, GENERAL).unwrap();
         let computer = match same_computer {
             true => recorded.id,
             false => ComputerId::generate(),
@@ -533,11 +593,50 @@ mod tests {
     fn a_record_is_removed_only_for_its_own_computer() {
         let (_temp, mut store) = fixture();
         let recorded = record(NAME);
-        store.insert(&recorded).unwrap();
+        store.insert(&recorded, GENERAL).unwrap();
 
         assert!(!store.remove_if(NAME, ComputerId::generate()).unwrap());
         assert!(store.get(NAME).unwrap().is_some());
         assert!(store.remove_if(NAME, recorded.id).unwrap());
         assert!(store.get(NAME).unwrap().is_none());
+    }
+
+    #[test]
+    fn computer_home_is_atomic() {
+        let (_temp, mut store) = fixture();
+        let recorded = record(NAME);
+        let release = space(&store, "Release");
+
+        assert!(matches!(
+            store.insert(&recorded, SpaceId::generate()),
+            Err(ComputerStoreError::Space(error)) if matches!(*error, SpaceError::NotFound(_))
+        ));
+        assert_eq!(store.get(NAME).unwrap(), None);
+        store.insert(&recorded, release).unwrap();
+        assert_eq!(store.space(recorded.id).unwrap(), release);
+    }
+
+    #[test]
+    fn stale_remove_preserves_home() {
+        let (_temp, mut store) = fixture();
+        let recorded = record(NAME);
+        let (release, client) = (space(&store, "Release"), space(&store, "Client"));
+        let id = recorded.id.to_string();
+        store.insert(&recorded, release).unwrap();
+        store
+            .database
+            .spaces()
+            .share(ItemKind::Computer, &id, client, Some(Access::Use), OWNER)
+            .unwrap();
+        let access = |store: &ComputerStore| {
+            let tree = store.database.spaces().tree().unwrap();
+            [release, client].map(|space| tree.access(space, ItemKind::Computer, &id))
+        };
+
+        assert!(!store.remove_if(NAME, ComputerId::generate()).unwrap());
+        assert_eq!(access(&store), [Some(Access::Home), Some(Access::Use)]);
+        assert!(store.remove_if(NAME, recorded.id).unwrap());
+        assert_eq!(access(&store), [None, None]);
+        assert_eq!(store.space(recorded.id).unwrap(), GENERAL);
     }
 }

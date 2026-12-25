@@ -27,6 +27,7 @@ use caudra_computer::registry::TRANSFER_PROTOCOL;
 use caudra_computer::registry::transfer::{
     ExportClaim, ExportManifest, ExportTicket, ImportTicket, Inventory,
 };
+use caudra_config::limits;
 use caudra_storage::atomic_write;
 use caudra_storage::id::ComputerId;
 use http::header::CONTENT_TYPE;
@@ -201,6 +202,12 @@ struct Refusal(StatusCode, String);
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+
+impl From<limits::Refusal> for Refusal {
+    fn from(refusal: limits::Refusal) -> Self {
+        Self(StatusCode::FORBIDDEN, refusal.to_string())
     }
 }
 

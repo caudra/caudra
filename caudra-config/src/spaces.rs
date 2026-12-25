@@ -11,13 +11,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-use caudra_storage::spaces::limits::{Budget, Limits, date_of};
+use caudra_storage::spaces::limits::{Budget, ItemSet, Limits, date_of};
 use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree, Spaces};
 use caudra_storage::{StateClass, StateDir};
 
@@ -283,6 +284,27 @@ impl OwnLevel {
     }
 }
 
+/// The space an agent works in, as its call to another Caudra process says it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerSpace {
+    pub space: SpaceId,
+    /// The lists of websites that hold for the agent and that the other process
+    /// cannot read from the tree by `space`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub websites: Vec<(LevelOwner, ItemSet)>,
+}
+
+/// A caller that says nothing works in General.
+impl Default for CallerSpace {
+    fn default() -> Self {
+        Self {
+            space: GENERAL,
+            websites: Vec::new(),
+        }
+    }
+}
+
 /// The space an agent works in, with the limits given to it alone.
 #[derive(Clone)]
 pub struct SpaceContext {
@@ -330,6 +352,47 @@ impl SpaceContext {
         let space = stored.space.unwrap_or(space);
         let view = SpaceView::new(space, stored.tree, stored.agent, &[], &[])?;
         Ok(Self::holding(Some(live), session, view))
+    }
+
+    /// Enters the space a call of `session` came from, with what `caller` says
+    /// holds for its agent.
+    pub fn enter_caller(
+        state: &StateDir,
+        session: Option<SessionId>,
+        caller: CallerSpace,
+    ) -> Result<Self, Refusal> {
+        let context = Self::enter(state, session, caller.space)?;
+        caller
+            .websites
+            .into_iter()
+            .try_fold(context, |context, (owner, websites)| {
+                let limits = Limits {
+                    websites: Some(websites),
+                    ..Limits::default()
+                };
+                context.with_level(owner, limits)
+            })
+    }
+
+    /// What a call to another process says of this context.
+    pub fn caller(&self) -> CallerSpace {
+        let view = self.shown();
+        let chain = view.tree.chain(view.space).unwrap_or_default();
+        let in_chain = |owner: &LevelOwner| {
+            matches!(owner, LevelOwner::Space { id, .. }
+                if chain.iter().any(|space| space.id == *id))
+        };
+        let levels = view.limits.levels().iter();
+        CallerSpace {
+            space: view.space,
+            websites: levels
+                .filter(|level| !in_chain(level.owner()))
+                .filter_map(|level| {
+                    let websites = level.limits().websites.clone()?;
+                    Some((level.owner().clone(), websites))
+                })
+                .collect(),
+        }
     }
 
     /// Enters the space `item` belongs to.
@@ -871,6 +934,35 @@ mod tests {
         let blocked = app.current().unwrap();
         assert!(!blocked.limits().allows(LimitPart::Tool, "write"));
         assert!(!blocked.limits().allows(LimitPart::Tool, SHELL));
+    }
+
+    /// The other process reads the lists of the caller's space and the ones above
+    /// it from the tree, so a call carries only the rest.
+    #[test]
+    fn a_call_carries_the_lists_of_websites_the_tree_does_not_hold() {
+        let (_directory, state) = state();
+        let (home, caller, session) = lent_app(&state);
+        for (space, blocked) in [(home, "home.test"), (caller, "caller.test")] {
+            let list = format!(r#"{{"websites":{{"except":["{blocked}"]}}}}"#);
+            edit(&state, space, |space| space.limits = limits(&list));
+        }
+        let agent = session
+            .through(ItemKind::App, APP)
+            .unwrap()
+            .with_limits("scout", limits(r#"{"websites":{"except":["task.test"]}}"#))
+            .unwrap();
+
+        let sent = serde_json::to_string(&agent.caller()).unwrap();
+        let received: CallerSpace = serde_json::from_str(&sent).unwrap();
+        assert_eq!((received.space, received.websites.len()), (caller, 2));
+        let entered = SpaceContext::enter_caller(&state, None, received).unwrap();
+
+        let view = entered.current().unwrap();
+        let allows = |host| view.limits().allows(LimitPart::Website, host);
+        assert_eq!(
+            ["home.test", "caller.test", "task.test", "other.test"].map(allows),
+            [false, false, false, true]
+        );
     }
 
     #[test]

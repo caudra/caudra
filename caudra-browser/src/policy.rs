@@ -1,6 +1,8 @@
 //! What a tab's page may load. While a tab has a policy, each HTTP(S) request it makes pauses at
 //! the request stage until the policy lets it go on or blocks it. The profile's filter lists are
-//! one policy; a browser context may carry one more of its own.
+//! one policy. A tab an agent uses may carry one more, which holds unless the user controls the tab.
+//! Chromium pauses no WebSocket, WebTransport or WebRTC connection, no request of a shared or
+//! service worker itself, and no page it loads ahead for a speculation rule.
 
 use std::borrow::Cow;
 
@@ -41,6 +43,17 @@ impl<'a> Paused<'a> {
             navigation: resource == DOCUMENT && params["frameId"].as_str() == Some(tab),
         }
     }
+
+    /// The load of `url` as the document of a tab's main frame.
+    fn page(url: &'a str) -> Self {
+        Self {
+            url,
+            method: "GET",
+            resource: DOCUMENT,
+            page: url,
+            navigation: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +63,8 @@ pub enum Verdict {
     Block(Cow<'static, str>),
 }
 
-/// Decides what a page may load. It runs once per request, so it answers from memory.
+/// Decides what a page may load. It runs once per request while the tab list waits, so it answers
+/// at once.
 pub trait RequestPolicy: Send + Sync {
     fn decide(&self, request: &Paused<'_>) -> Verdict;
 }
@@ -71,6 +85,18 @@ pub fn decide<'p>(
         .map(|policy| policy.decide(request))
         .find(|verdict| *verdict != Verdict::Allow)
         .unwrap_or(Verdict::Allow)
+}
+
+/// Why `policy` would not let a page at `url` load, `None` when it would or when it has no say
+/// because `url` is not on the web.
+pub(crate) fn refusal(policy: &dyn RequestPolicy, url: &str) -> Option<String> {
+    if !url.starts_with("http") {
+        return None;
+    }
+    match policy.decide(&Paused::page(url)) {
+        Verdict::Allow => None,
+        Verdict::Block(reason) => Some(reason.into_owned()),
+    }
 }
 
 #[cfg(test)]

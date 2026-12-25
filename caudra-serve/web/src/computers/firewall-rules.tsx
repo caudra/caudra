@@ -27,6 +27,7 @@ import {
   effectiveText,
   EMPTY_RULE,
   FIREWALL_MODES,
+  keepDenied,
   LIMITS,
   LIMITS_TITLE,
   MAX_RULES,
@@ -368,7 +369,8 @@ export function PolicyEditor({ node, policy, edit, disabled, presets, offered }:
   const presetCatalog = offered ?? (catalog?.state === "ready" ? catalog.presets : undefined)
   const [selected, setSelected] = useState<PresetRef[]>([])
   const [rules, setRules] = useState(policy.rules)
-  const change: EditPolicy = (next, refs = []) => {
+  const change: EditPolicy = (chosen, refs = []) => {
+    const next = keepDenied(policy, chosen)
     if (refs.length) setRules(next.rules)
     if (presets) edit?.(next, refs)
     else {

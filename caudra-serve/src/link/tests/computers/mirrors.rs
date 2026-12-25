@@ -8,8 +8,8 @@ use test_case::test_case;
 use super::{
     COMPUTER_PATH, HOME_GIB, ID_FIELD, IMAGES_PATH, Linked, NAME, NAME_PLACEHOLDER, RUNNING,
     SELF_NODE, SESSION, STOP_PATH, TEMPLATE_BASE, TEMPLATE_CPUS, TEMPLATE_DISK_GIB,
-    TEMPLATE_MEMORY_MIB, TEMPLATES_PATH, WAIT, computing, hub_call, json_of, listed, of, self_path,
-    start_transfer, targets, transfer_result,
+    TEMPLATE_MEMORY_MIB, TEMPLATES_PATH, Via, WAIT, agent, computing, hub_call, json_of, listed,
+    of, self_path, space, start_transfer, targets, transfer_result,
 };
 use crate::computers::NODE_MIRRORS;
 use crate::computers::transfers::{MIRRORS, PLAN, UPDATES, detached_there, independent_there};
@@ -116,6 +116,35 @@ fn sync(l: &Linked) -> Value {
     assert!(result["mirrors"][0]["error"].is_null(), "{result}");
     result["mirrors"][0].clone()
 }
+
+/// Every space shares a template, so an update of a computer that follows it reaches them all.
+#[test_case(false ; "without_spaces")]
+#[test_case(true ; "with_spaces")]
+fn an_agent_updates_the_template_of_its_computer(divided: bool) {
+    let (l, _) = computing();
+    let id = draft(&l);
+    publish(&l, &id);
+    link(&l, &id, true);
+    if divided {
+        space(&l);
+    }
+    let request = AgentRequest::UpdatePlan {
+        names: vec![FOLLOWER.to_owned()],
+    };
+
+    let plan = agent(&l, Via::Session, request).unwrap();
+
+    let named = [
+        &plan["targets"][0]["linked"][0],
+        &plan["skipped"][0]["name"],
+    ];
+    let expected = match divided {
+        false => [json!(FOLLOWER), Value::Null],
+        true => [Value::Null, json!(FOLLOWER)],
+    };
+    assert_eq!(named, expected.each_ref(), "{plan}");
+}
+
 #[test]
 fn transfer_linked_move_syncs_new_versions_and_keeps_a_retired_pin() {
     let (l, _) = computing();

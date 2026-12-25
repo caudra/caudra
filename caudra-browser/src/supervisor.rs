@@ -21,7 +21,7 @@ use crate::launch::launch;
 use crate::names::TabNames;
 use crate::profile::Profile;
 use crate::sandbox::Sandbox;
-use crate::tabs::{Browser, Files, Naming, Reopen};
+use crate::tabs::{Browser, Files, Reopen};
 use crate::wire::ServerMessage;
 
 /// Messages a slow viewer may fall behind by before it rereads the tab list.
@@ -379,20 +379,11 @@ impl Supervisor {
     }
 }
 
-/// Opens `tabs` again, each in its project under the name it had.
+/// Opens `tabs` again.
 async fn restore(browser: &Arc<Browser>, tabs: Vec<Reopen>) {
-    for Reopen {
-        url,
-        owner,
-        project,
-        name,
-    } in tabs
-    {
-        if let Err(error) = browser
-            .open(&url, owner, &project, false, Naming::Kept(name))
-            .await
-        {
-            tracing::warn!(%error, %url, project, "could not reopen a tab");
+    for tab in tabs {
+        if let Err(error) = browser.reopen(&tab).await {
+            tracing::warn!(%error, url = tab.url, project = tab.project, "could not reopen a tab");
         }
     }
 }

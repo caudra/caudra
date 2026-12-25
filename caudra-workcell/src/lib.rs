@@ -43,6 +43,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use caudra_agent::code::pdf::engine::IsolatedPdfExtractor;
+use caudra_agent::computer::COMPUTER_TOOL_NAMES;
 use caudra_agent::decisions::{
     CodeSymbol, DecisionFeature, rerank_source_code_context, source_code_context_out_of_deadline,
 };
@@ -76,7 +77,6 @@ use caudra_agent::{
     SnapshotLine, SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted,
     tally,
 };
-use caudra_config::limits::LimitPart;
 use caudra_config::{
     CODE_INTEL_TOOL_NAME, ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent,
 };
@@ -133,20 +133,6 @@ pub const OWNER: &str = "workcell";
 pub const MISSING_READ_TARGET: &str = "No such file or directory";
 /// How a shell result's `relative_workdir` names the project directory itself.
 pub const CURRENT_WORKDIR: &str = ".";
-/// The tools that work on a computer's own files and processes. None reaches the web, another
-/// computer, or the hub.
-pub const COMPUTER_TOOL_NAMES: &[&str] = &[
-    "file_read",
-    "file_glob",
-    "file_grep",
-    "file_write",
-    "file_edit",
-    "file_apply_patch",
-    "file_index",
-    "shell",
-    "source_code_context",
-    "source_code_refs",
-];
 pub const NATIVE_TOOL_NAMES: &[&str] = &[
     "file_read",
     "file_glob",
@@ -1222,8 +1208,8 @@ impl WorkcellInvocation {
                     .with_hop_check(Arc::new(move |url| {
                         space.check_url(url).map_err(|refusal| refusal.to_string())
                     }));
-                let every_website = !ctx.space.shown().limits().limits_part(LimitPart::Website);
-                let renderer = (every_website && RENDER_FALLBACK.load(Ordering::Relaxed))
+                let renderer = RENDER_FALLBACK
+                    .load(Ordering::Relaxed)
                     .then(|| browser::page_renderer(ctx))
                     .flatten();
                 let prepared = match renderer {

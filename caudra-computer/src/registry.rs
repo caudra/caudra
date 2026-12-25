@@ -22,7 +22,8 @@ use caudra_storage::computers::{
     BootPurpose, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lifecycle,
     LifecycleError,
 };
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, SpaceId};
+use caudra_storage::spaces::GENERAL;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -140,6 +141,8 @@ const NOTHING_TO_CHANGE: &str = "the new size is the computer's size already";
 const LIVE_ONLY: &str = "a disposable cannot restart. Choose a size it can use while running";
 const RESET_REQUIRED: &str = "save the size for the next start, then stop and start the computer. Stopping resets everything outside /home";
 const SETTINGS: &str = "computer's settings";
+/// [`RegistryError::TooManyRunning`] for someone who may not hear of every computer.
+pub const NO_ROOM: &str = "this machine runs as many computers as `[computers] max_running` allows. Stop one you use, or ask the user to stop one";
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -283,6 +286,8 @@ pub struct CreateRequest {
     pub network: Option<ComputerNetwork>,
     pub firewall: Option<Policy>,
     pub project: Option<String>,
+    /// The space it belongs to, General when unset.
+    pub space: Option<SpaceId>,
     /// [`USER_CREATOR`], [`AGENT_CREATOR`] or a session id.
     pub created_by: String,
     /// An image archive on this machine to load first, its first image named `image`.
@@ -853,13 +858,9 @@ impl Computers {
         };
         let mut spec = create_spec(&request.name, &image.reference, &settings, &self.config)?;
         if let Some(policy) = request.firewall {
-            if request.created_by != USER_CREATOR
-                || !self.backend.supports_firewall()
-                || spec.firewall.is_none()
-            {
+            if !self.backend.supports_firewall() || spec.firewall.is_none() {
                 return Err(RegistryError::Invalid(
-                    "A starting firewall requires a user launch with a managed network device."
-                        .to_owned(),
+                    "A starting firewall requires a managed network device.".to_owned(),
                 ));
             }
             spec.firewall = Some(policy.normalize()?.policy);
@@ -900,7 +901,9 @@ impl Computers {
             desktop_port,
             settings: encode(&request.name, &settings)?,
         };
-        self.with_store(move |store| store.insert(&record)).await?;
+        let space = request.space.unwrap_or(GENERAL);
+        self.with_store(move |store| store.insert(&record, space))
+            .await?;
         let started = Progress {
             archive: archive.as_ref().map(|held| file_name(held.archive.path())),
             ..Progress::of(match archive {
@@ -1672,7 +1675,16 @@ impl Computers {
 
     /// Every computer, oldest first, with what the backend says of it now.
     pub async fn list(&self) -> Result<Vec<Computer>, RegistryError> {
-        let records = self.with_store(|store| store.list()).await?;
+        self.list_of(|_| true).await
+    }
+
+    /// The computers of [`Self::list`] that are `wanted`, whatever the others hold.
+    pub async fn list_of(
+        &self,
+        wanted: impl Fn(ComputerId) -> bool,
+    ) -> Result<Vec<Computer>, RegistryError> {
+        let mut records = self.with_store(|store| store.list()).await?;
+        records.retain(|record| wanted(record.id));
         let mut states: HashMap<_, _> = self
             .with_store(|store| store.lifecycles())
             .await?
@@ -1694,6 +1706,13 @@ impl Computers {
                 Some(self.computer(record, state, info))
             })
             .collect()
+    }
+
+    /// The ID of computer `name`, without a look at the computer itself.
+    pub async fn id_of(&self, name: &str) -> Result<Option<ComputerId>, RegistryError> {
+        let name = name.to_owned();
+        let record = self.with_store(move |store| store.get(&name)).await?;
+        Ok(record.map(|record| record.id))
     }
 
     pub async fn get(&self, name: &str) -> Result<Computer, RegistryError> {
@@ -2821,7 +2840,10 @@ mod tests {
     use caudra_storage::computers::{
         Claim, ComputerKind, ComputerStore, ComputerStoreError, Intent, SystemId,
     };
-    use caudra_storage::id::{ComputerId, NodeId};
+    use caudra_storage::id::{ComputerId, NodeId, SpaceId};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
     use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
@@ -2988,6 +3010,24 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    pub(super) fn space(state: &StateDir, name: &str) -> SpaceId {
+        let space = NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = SessionDatabase::open_state(state).unwrap();
+        let made = database.spaces().create(space, USER_CREATOR).unwrap();
+        made.id
+    }
+
+    pub(super) fn access(state: &StateDir, space: SpaceId, computer: ComputerId) -> Option<Access> {
+        let database = SessionDatabase::open_state(state).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        tree.access(space, ItemKind::Computer, &computer.to_string())
     }
 
     fn request(name: &str, image: &str) -> CreateRequest {
@@ -3701,44 +3741,92 @@ mod tests {
         });
     }
 
+    /// Copies computer [`NAME`] of `source` to `target`, up to the commit: the target's registry,
+    /// the copy and the job.
+    async fn adopted(
+        source: &Fixture,
+        target: &Fixture,
+    ) -> (Computers, ComputerId, Option<ComputerId>) {
+        let computers = source.open().await;
+        computers.create(request(NAME, IMAGE)).await.unwrap();
+        let claim = claimed(&computers).await;
+        let job = Some(claim.job);
+        let computer = claim.source.id;
+        let export = computers
+            .export_for_job(
+                ExportSource::Computer { computer },
+                Default::default(),
+                job,
+                None,
+            )
+            .await
+            .unwrap();
+        let receiver = target.open().await;
+        let id = receiver
+            .prepare_import(export.manifest.clone(), job, None)
+            .await
+            .unwrap()
+            .import;
+        for part in &export.manifest.parts {
+            let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
+            receiver
+                .receive_part(id, &part.name, 0..part.size, part.size, body)
+                .await
+                .unwrap();
+        }
+        receiver.finish_import(id).await.unwrap();
+        receiver.adopt_import(id, NAME, job).await.unwrap();
+        receiver.activate_import(id, false, job).await.unwrap();
+        (receiver, id, job)
+    }
+
+    #[test]
+    fn transfer_rollback_forgets_target() {
+        let (source, target) = (Fixture::new(), Fixture::new());
+        block_on(async {
+            let (receiver, id, _) = adopted(&source, &target).await;
+            let release = space(&target.state, "Release");
+            SessionDatabase::open_state(&target.state)
+                .unwrap()
+                .spaces()
+                .set_home(ItemKind::Computer, &id.to_string(), release, USER_CREATOR)
+                .unwrap();
+
+            receiver.abort_import(id).await.unwrap();
+
+            assert_eq!(access(&target.state, release, id), None);
+        });
+    }
+
+    #[test_case(false ; "in_general")]
+    #[test_case(true ; "elsewhere")]
+    fn a_review_tells_a_computer_outside_general(outside: bool) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers
+                .create(CreateRequest {
+                    space: outside.then(|| space(&fixture.state, "Release")),
+                    ..request(NAME, IMAGE)
+                })
+                .await
+                .unwrap();
+
+            let review = computers.transfer_review().await.unwrap();
+
+            assert_eq!(review.computers[0].outside_general, outside);
+        });
+    }
+
     #[test]
     fn a_committed_import_refuses_abort_and_its_commit_repeats() {
         let source = Fixture::new();
         let target = Fixture::new();
         block_on(async {
-            let computers = source.open().await;
-            computers.create(request(NAME, IMAGE)).await.unwrap();
-            let claim = claimed(&computers).await;
-            let job = Some(claim.job);
-            let computer = claim.source.id;
-            let export = computers
-                .export_for_job(
-                    ExportSource::Computer { computer },
-                    Default::default(),
-                    job,
-                    None,
-                )
-                .await
-                .unwrap();
-            let receiver = target.open().await;
-            let id = receiver
-                .prepare_import(export.manifest.clone(), job, None)
-                .await
-                .unwrap()
-                .import;
-            for part in &export.manifest.parts {
-                let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).unwrap();
-                let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
-                receiver
-                    .receive_part(id, &part.name, 0..part.size, part.size, body)
-                    .await
-                    .unwrap();
-            }
-            receiver.finish_import(id).await.unwrap();
-            receiver.adopt_import(id, NAME, job).await.unwrap();
-            receiver.activate_import(id, false, job).await.unwrap();
+            let (receiver, id, job) = adopted(&source, &target).await;
             target.database(REFUSE_RELEASE);
             assert!(receiver.commit_import(id, false, job).await.is_err());
             assert!(matches!(
@@ -3913,12 +4001,15 @@ mod tests {
             };
             assert!(
                 computers
-                    .new_linked_by(request.clone(), OTHER)
+                    .new_linked_by(request.clone(), OTHER, GENERAL)
                     .await
                     .is_err()
             );
             request.firewall = None;
-            let linked = computers.new_linked_by(request, OTHER).await.unwrap();
+            let linked = computers
+                .new_linked_by(request, OTHER, GENERAL)
+                .await
+                .unwrap();
             assert_eq!(linked.record.created_by, OTHER);
             let id = linked.record.id;
             let boot = linked.lifecycle.boot;
@@ -4086,6 +4177,7 @@ mod tests {
                 .new_disposable(
                     disposable(DisposableSource::Template { template, version }),
                     USER_CREATOR,
+                    GENERAL,
                 )
                 .await
                 .unwrap();
@@ -4319,9 +4411,17 @@ mod tests {
             });
             request.firewall = policy.clone();
             let before = fixture.backend.launches().len();
-            assert!(owner.new_disposable(request.clone(), OTHER).await.is_err());
+            assert!(
+                owner
+                    .new_disposable(request.clone(), OTHER, GENERAL)
+                    .await
+                    .is_err()
+            );
             assert_eq!(fixture.backend.launches().len(), before);
-            let guest = owner.new_disposable(request, USER_CREATOR).await.unwrap();
+            let guest = owner
+                .new_disposable(request, USER_CREATOR, GENERAL)
+                .await
+                .unwrap();
             let launches = fixture.backend.launches();
             assert_eq!(launches[before].policy, policy);
             let name = runtime(&guest.record, &guest.lifecycle);
@@ -4390,9 +4490,14 @@ mod tests {
             let request = disposable(source);
             let mut invalid = request.clone();
             invalid.minutes = 0;
-            assert!(owner.new_disposable(invalid, USER_CREATOR).await.is_err());
+            assert!(
+                owner
+                    .new_disposable(invalid, USER_CREATOR, GENERAL)
+                    .await
+                    .is_err()
+            );
             let first = owner
-                .new_disposable(request.clone(), USER_CREATOR)
+                .new_disposable(request.clone(), USER_CREATOR, GENERAL)
                 .await
                 .unwrap();
             assert_eq!(first.settings.network, ComputerNetwork::None);
@@ -4411,7 +4516,10 @@ mod tests {
             assert_eq!(reopened.get(name).await.unwrap().record.id, id);
             assert!(reopened.reconcile_private(&first, end).await.unwrap());
             assert!(owner.get(name).await.is_err());
-            let next = owner.new_disposable(request, USER_CREATOR).await.unwrap();
+            let next = owner
+                .new_disposable(request, USER_CREATOR, GENERAL)
+                .await
+                .unwrap();
             assert_ne!(next.record.id, id);
             assert_ne!(next.record.name, *name);
         });
@@ -4813,6 +4921,35 @@ mod tests {
             ));
             assert!(!accepted);
             assert!(!failed);
+        });
+    }
+
+    #[test]
+    fn failed_creation_forgets_home() {
+        let fixture = Fixture::new();
+        let release = space(&fixture.state, "Release");
+        let held = |computer| access(&fixture.state, release, computer);
+        fixture.backend.fail_next_create();
+        block_on(async {
+            let computers = fixture.open().await;
+            let request = CreateRequest {
+                space: Some(release),
+                ..request(NAME, IMAGE)
+            };
+            let mut listed = None;
+
+            let created = computers
+                .create_then(
+                    request,
+                    |computer| listed = Some((computer.record.id, held(computer.record.id))),
+                    |_, _| {},
+                )
+                .await;
+
+            assert!(created.is_err());
+            let (id, while_created) = listed.unwrap();
+            assert_eq!(while_created, Some(Access::Home));
+            assert_eq!(held(id), None);
         });
     }
 

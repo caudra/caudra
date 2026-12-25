@@ -503,6 +503,7 @@ mod tests {
         AgentCall, AgentReply, AgentRequest, PROTOCOL_VERSION,
     };
     use caudra_agent::tools::native::computer::{Answer, ComputerReach};
+    use caudra_config::spaces::CallerSpace;
     use caudra_storage::StateDir;
     use futures_lite::future;
     use tempfile::TempDir;
@@ -541,6 +542,7 @@ mod tests {
         AgentCall {
             version: PROTOCOL_VERSION,
             session: None,
+            space: CallerSpace::default(),
             user: false,
             computer: None,
             boot: None,
