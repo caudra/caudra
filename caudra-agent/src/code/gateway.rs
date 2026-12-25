@@ -827,7 +827,7 @@ impl Gateway {
         } = plan;
         self.within_allowance()?;
         let name = row.qualified_name();
-        let guarded = guard_name(module, &row);
+        let guarded = guard_name(module, &row.server, &row.tool);
         let input = row.input.clone();
         let picked = module == MCP_MODULE && self.0.ctx.permissions.picked(&row.server);
         let index = self.begin(row);
@@ -1077,7 +1077,8 @@ impl Gateway {
         input: &Value,
     ) -> Result<usize, ScriptReply> {
         self.within_allowance().map_err(Err)?;
-        let mut refusal = within_space(&self.0.ctx, &guard_name(module, &row)).err();
+        let guarded = guard_name(module, &row.server, &row.tool);
+        let mut refusal = within_space(&self.0.ctx, &guarded).err();
         if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, input) {
             refusal.get_or_insert_with(|| {
                 ScriptError::new(
@@ -1888,15 +1889,15 @@ fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
     })
 }
 
-/// The name a tool guard knows a module call by: `mcp:<server>.<tool>` for a server's tool, and
-/// `<module>:<call>` for any other, such as `history:search`.
-fn guard_name(module: &str, row: &CodeCall) -> String {
-    let call = match module {
-        MCP_MODULE => row.qualified_name(),
-        APPS_MODULE if row.server != APPS_MODULE => row.qualified_name(),
-        _ => row.tool.clone(),
-    };
-    format!("{module}{GUARD_NAME_SEPARATOR}{call}")
+/// The name limits and tool guards know a module call by: `mcp:<server>.<tool>` for a server's
+/// tool, `apps:<app>.<tool>` for an app's, and `<module>:<call>` for any other, such as
+/// `history:search`.
+pub(crate) fn guard_name(module: &str, server: &str, tool: &str) -> String {
+    let with_server = module == MCP_MODULE || (module == APPS_MODULE && server != APPS_MODULE);
+    match with_server {
+        true => format!("{module}{GUARD_NAME_SEPARATOR}{server}{SEPARATOR}{tool}"),
+        false => format!("{module}{GUARD_NAME_SEPARATOR}{tool}"),
+    }
 }
 
 /// The row of a call its module planned none for. The tool of a server or an app takes one object
@@ -4052,12 +4053,7 @@ mod tests {
     #[test_case(MCP_MODULE, NAMESPACE, LOOKUP => "mcp:stub.lookup" ; "server_tool")]
     #[test_case(HISTORY_MODULE, HISTORY_MODULE, SEARCH_HELPER => "history:search" ; "module_call")]
     fn a_guard_knows_a_module_call_by_its_module(module: &str, server: &str, tool: &str) -> String {
-        let row = CodeCall {
-            server: server.to_owned(),
-            tool: tool.to_owned(),
-            ..CodeCall::default()
-        };
-        guard_name(module, &row)
+        guard_name(module, server, tool)
     }
 
     /// The reported bug: a slow tool's row read as a bare module call until the tool answered.

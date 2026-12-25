@@ -3165,16 +3165,20 @@ mod tests {
         const MCP_ROLE: &str = "tracker";
         const LINEAR: &str = "linear";
         const LIST_ISSUES: &str = "list_issues";
+        const READER: &str = "reader";
+        const ISSUES: &str = "issues";
         const READER_SOURCE: &str = r#"export const meta = {
   name: "reader",
   description: "Reads the issues.",
   tools: {
-    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+    issues: { description: "Lists the issues.", input: { type: "object" }, read_only: true },
   },
   uses: { mcp: { tracker: { server: "linear", tools: ["list_issues"] } } },
 };
 
-export async function noop(_input: {}, _ctx: AppContext) {}
+export async function issues(_input: {}, ctx: AppContext) {
+  return (await ctx.mcp.tracker.call("list_issues")).text;
+}
 "#;
         const DRAFT_DIRECTORY: &str = "draft";
         const FRESH_SCRATCH: &str = "fresh-scratch";
@@ -3396,6 +3400,27 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 format!("return await apps.publish({:?});", self.draft().display())
             }
 
+            /// Publishes an app that calls a tool of an MCP server.
+            fn publish_reader(&self) {
+                let answer = json!({"content": []});
+                let pool = Arc::new(mcp::stub_pool(LINEAR, &[(LIST_ISSUES, true)], answer));
+                mcp::install(&self.state(), Arc::clone(&pool));
+                let space = &self.ctx.space;
+                let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+                let server = pool.server(space, LINEAR, deadline, &CancelToken::none());
+                let role = McpRole {
+                    name: MCP_ROLE.to_owned(),
+                    server: Some(LINEAR.to_owned()),
+                    tools: vec![LIST_ISSUES.to_owned()],
+                };
+                let binding = mcp_binding(&role, &server.unwrap().unwrap(), "").unwrap();
+                let source = READER_SOURCE.as_bytes().to_vec();
+                let bundle = Bundle::new(vec![(APP_FILE.to_owned(), source)]).unwrap();
+                self.apps
+                    .publish_over(space.held().space(), &bundle, None, &[binding], &[])
+                    .unwrap();
+            }
+
             /// Publishes with `options`, answering a refusal as its message.
             fn publish_with(&self, options: &str) -> String {
                 format!(
@@ -3525,31 +3550,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         fn apps_list_reads_health_in_the_state_directory_the_module_opened() {
             smol::block_on(async {
                 let fixture = Fixture::yolo();
-                let pool = Arc::new(mcp::stub_pool(LINEAR, &[(LIST_ISSUES, true)], json!({})));
-                mcp::install(&fixture.state(), Arc::clone(&pool));
-                let server = pool
-                    .server(
-                        &fixture.ctx.space,
-                        LINEAR,
-                        Instant::now() + DISCOVERY_TIMEOUT,
-                        &CancelToken::none(),
-                    )
-                    .unwrap()
-                    .unwrap();
-                let role = McpRole {
-                    name: MCP_ROLE.to_owned(),
-                    server: Some(LINEAR.to_owned()),
-                    tools: vec![LIST_ISSUES.to_owned()],
-                };
-                let bundle = Bundle::new(vec![(
-                    APP_FILE.to_owned(),
-                    READER_SOURCE.as_bytes().to_vec(),
-                )])
-                .unwrap();
-                fixture
-                    .apps
-                    .publish(&bundle, None, &[mcp_binding(&role, &server, "").unwrap()])
-                    .unwrap();
+                fixture.publish_reader();
 
                 let listed = fixture.run("return await apps.list();").await;
 
@@ -3850,20 +3851,22 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             smol::block_on(async {
                 let (mut fixture, [owner, _]) = Fixture::apart().await;
                 fixture.enter(owner);
-                let call_both_ways = || async {
+                fixture.publish_reader();
+                let call_each_way = || async {
                     let gateway =
                         Gateway::new(fixture.ctx.clone(), vec![Arc::new(fixture.module())]);
                     let named = vec![json!(APP), json!(NOTES)];
                     for call in [
                         gateway.javascript_call(Some(APP), NOTES, vec![json!({})]),
                         gateway.javascript_call(Some(APPS_MODULE), CALL, named),
+                        gateway.javascript_call(Some(READER), ISSUES, vec![json!({})]),
                     ] {
                         gateway.call(call).reply().await.unwrap();
                     }
                     let rows = gateway.finish();
                     rows.iter().map(CodeCall::ledger_name).collect::<Vec<_>>()
                 };
-                let filed = call_both_ways().await;
+                let filed = call_each_way().await;
                 let tools = offered(&fixture.state(), owner, |session| {
                     for (tool, source) in &filed {
                         session.add_tool_usage(tool, source, ToolOutcome::Ok, 1, 1);
@@ -3877,7 +3880,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     })
                     .unwrap();
 
-                assert_eq!(call_both_ways().await, filed);
+                assert_eq!(call_each_way().await, filed);
                 let unused = format!("{APP}.{TOOL}({{ text: {NOTE:?} }})");
                 let refused = fixture.attempt(fixture.module(), &unused).await;
                 let unused = format!("{APPS_MODULE}:{APP}.{TOOL}");

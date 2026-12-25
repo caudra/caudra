@@ -25,7 +25,7 @@ use caudra_apps::bindings::{McpServer, McpTool};
 use caudra_apps::{
     FailureKind, HostFailure, McpAnswer, McpCall, McpCause, McpFailure, Redactor, Secret,
 };
-use caudra_config::limits::{LimitPart, MCP_TOOL_PREFIX};
+use caudra_config::limits::LimitPart;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{Effect, PermissionsConfig, ToolKey, load_global_permissions};
 use caudra_storage::StateDir;
@@ -36,6 +36,8 @@ use tracing::{info, warn};
 
 use super::{ToolLists, refused};
 use crate::cancel::CancelToken;
+use crate::code::gateway::guard_name;
+use crate::code::names::MCP_MODULE;
 use crate::mcp::call::CallScope;
 use crate::mcp::config::{McpConfig, McpServerStatus, RawTransport, load_user_config};
 #[cfg(debug_assertions)]
@@ -475,7 +477,7 @@ impl McpPool {
             write,
         } = call;
         let deadline = Instant::now() + timeout;
-        let limited = format!("{MCP_TOOL_PREFIX}{server}{SEPARATOR}{tool}");
+        let limited = guard_name(MCP_MODULE, &server, &tool);
         space.check(LimitPart::Tool, &limited).map_err(refused)?;
         let ReadConfig { config, .. } = self.servers.read();
         let server = server.as_str();

@@ -5,17 +5,18 @@
 pub mod activity;
 pub mod owner;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use caudra_apps::bindings::{MCP_SERVICE, granted_tool};
 use caudra_config::limits::{
     CARRIER_TOOLS, EffectiveLimits, Level, LevelOwner, LimitPart, MCP_TOOL_PREFIX, Refusal,
 };
 use caudra_config::mcp::MCP_FILE;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{CODE_HOSTED_TOOLS, ToolKey, all_builtin_tool_names, is_builtin_tool};
-use caudra_storage::apps::AppError;
+use caudra_storage::apps::{AppBinding, AppError};
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::ProjectId;
@@ -27,10 +28,10 @@ use thiserror::Error;
 
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use crate::agent::tool_dispatch::{SOURCE_LOCAL, SOURCE_NATIVE};
-use crate::code::gateway::{GUARD_NAME_SEPARATOR, member_call};
+use crate::code::gateway::{GUARD_NAME_SEPARATOR, guard_name, member_call};
 use crate::code::hosted::hosted_module;
 use crate::code::module::ModuleDoc;
-use crate::code::names::{APPS_MODULE, HISTORY_MODULE};
+use crate::code::names::{APPS_MODULE, HISTORY_MODULE, MCP_MODULE};
 use crate::code::output::CALL_SOURCE;
 use crate::code::{MODULE_DOCS, pstack};
 use crate::learning::runner::BACKGROUND_TOOLS;
@@ -295,7 +296,8 @@ fn modules() -> impl Iterator<Item = &'static ModuleDoc> {
 /// What this machine has besides the tools that come with Caudra.
 #[derive(Debug, Default)]
 pub struct InstalledNames {
-    pub apps: BTreeSet<String>,
+    /// Each app with the tools of MCP servers it may call, as limits name them.
+    pub apps: BTreeMap<String, BTreeSet<String>>,
     pub mcp_servers: BTreeSet<String>,
 }
 
@@ -303,10 +305,16 @@ impl InstalledNames {
     /// The apps in `database`, and the MCP servers configured beside the global
     /// `config`, none when that file cannot be read.
     pub fn read(database: &SessionDatabase, config: &Path) -> Result<Self, AppError> {
-        let apps = database.app_installations()?;
+        let mut apps = BTreeMap::new();
+        for app in database.app_installations()? {
+            let mut bindings = database.app_bindings(app.id)?;
+            bindings.retain(|binding| binding.service == MCP_SERVICE);
+            let tools = bindings.iter().flat_map(granted_tools).collect();
+            apps.insert(app.name, tools);
+        }
         let servers = read_config(&config.with_file_name(MCP_FILE), McpConfigSource::Global);
         Ok(Self {
-            apps: apps.into_iter().map(|app| app.name).collect(),
+            apps,
             mcp_servers: servers
                 .ok()
                 .flatten()
@@ -314,6 +322,13 @@ impl InstalledNames {
                 .unwrap_or_default(),
         })
     }
+}
+
+/// The tools of the MCP server in `binding` that it grants an app, as limits
+/// name them.
+fn granted_tools(binding: &AppBinding) -> impl Iterator<Item = String> {
+    let tools = binding.methods.iter().map(|method| granted_tool(method).0);
+    tools.map(|tool| guard_name(MCP_MODULE, &binding.connection, tool))
 }
 
 /// The names limits know `tool` by, which the usage of a session filed under
@@ -345,7 +360,7 @@ fn used_call(call: &str, installed: &InstalledNames) -> Vec<String> {
         return vec![of_module];
     }
     let of_server = format!("{MCP_TOOL_PREFIX}{call}");
-    if installed.apps.contains(server) {
+    if installed.apps.contains_key(server) {
         let of_app = [APPS_MODULE, call].join(GUARD_NAME_SEPARATOR);
         let shadow = installed.mcp_servers.contains(server).then_some(of_server);
         return [of_app].into_iter().chain(shadow).collect();
@@ -917,7 +932,9 @@ pub(crate) mod tests {
     #[test_case("github__list_issues", "unknown", &[]; "an_old_name_of_a_servers_tool")]
     fn recorded_names_become_names_of_limits(tool: &str, source: &str, names: &[&str]) {
         let installed = InstalledNames {
-            apps: ["builds", "lab"].map(str::to_owned).into(),
+            apps: ["builds", "lab"]
+                .map(|app| (app.to_owned(), BTreeSet::new()))
+                .into(),
             mcp_servers: ["lab".to_owned()].into(),
         };
         assert_eq!(used_tool(tool, source, &installed), names);
