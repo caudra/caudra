@@ -10,6 +10,7 @@ use jiff::ToSpan;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::format_integer;
 use crate::thinking::effort_rank;
 
 const MAX_LIMITS_BYTES: usize = 256 * 1024;
@@ -220,7 +221,7 @@ impl fmt::Display for Budget {
             formatter.write_str(" or ")?;
         }
         if let Some(tokens) = self.tokens {
-            write!(formatter, "{tokens} tokens")?;
+            write!(formatter, "{} tokens", format_integer(tokens))?;
         }
         write!(formatter, " a {}", self.per.noun())
     }
@@ -395,7 +396,7 @@ mod tests {
     }
 
     #[test_case(r#"{"usd":20.0,"per":"day"}"#, "$20 a day"; "whole_dollars")]
-    #[test_case(r#"{"usd":0.5,"tokens":9000,"per":"week"}"#, "$0.50 or 9000 tokens a week"; "both")]
+    #[test_case(r#"{"usd":0.5,"tokens":9000,"per":"week"}"#, "$0.50 or 9,000 tokens a week"; "both")]
     fn a_budget_reads_as_a_phrase(text: &str, expected: &str) {
         let budget: Budget = serde_json::from_str(text).unwrap();
         assert_eq!(budget.to_string(), expected);
