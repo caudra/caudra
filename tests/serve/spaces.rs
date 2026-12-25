@@ -100,7 +100,7 @@ const SHARED: &str = "yard";
 /// Few enough that a turn ends in time on a busy machine.
 const CALLS_A_TURN: usize = 15;
 /// Where the tests that [`Covered`] names are.
-const TESTED_SOURCES: &str = "caudra-agent/src";
+const TESTED_SOURCES: [&str; 2] = ["caudra-agent/src", "caudra-serve/src"];
 /// How far rustfmt indents what a module holds.
 const INDENT: usize = 4;
 const CODE_FIELD: &str = "code";
@@ -111,7 +111,7 @@ const RESULT: &str = "Result:";
 enum Reach {
     /// Nothing a space holds, for this reason.
     Nothing(&'static str),
-    /// Only what its own space holds, as this test of `caudra-agent` shows.
+    /// Only what its own space holds, as this test of `caudra-agent` or `caudra-serve` shows.
     Covered(&'static str),
 }
 
@@ -949,16 +949,17 @@ impl Hub {
     }
 }
 
-/// Whether `test`, as `module::test_name`, is in the module of `caudra-agent` it names.
+/// Whether `test`, as `module::test_name`, is in the module of a tested crate it names.
 fn exists(test: &str) -> bool {
     let mut modules: Vec<&str> = test.split("::").collect();
     let name = modules.pop().expect("a test");
-    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join(TESTED_SOURCES);
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
     (1..=modules.len()).any(|files| {
         let (file, inline) = modules.split_at(files);
-        let module = sources.join(file.join("/"));
-        [module.with_extension("rs"), module.join("mod.rs")]
+        TESTED_SOURCES
             .iter()
+            .map(|sources| workspace.join(sources).join(file.join("/")))
+            .flat_map(|module| [module.with_extension("rs"), module.join("mod.rs")])
             .filter_map(|file| fs::read_to_string(file).ok())
             .any(|source| holds(&source, inline, name))
     })
@@ -984,6 +985,7 @@ fn holds(source: &str, modules: &[&str], name: &str) -> bool {
 
 #[test_case("peers::hub::tests::foreign_work_is_unknown", true; "its_module")]
 #[test_case("code::apps::tests::published::hidden_and_missing_apps_answer_alike", true; "a_nested_module")]
+#[test_case("browser::tests::spaces::hidden_profile_equals_missing", true; "a_module_of_another_crate")]
 #[test_case("peers::hub::commission::tests::foreign_work_is_unknown", false; "a_module_beside_it")]
 #[test_case("code::apps::tests::hidden_and_missing_apps_answer_alike", false; "a_module_around_it")]
 #[test_case("peers::hub::foreign_work_is_unknown", false; "only_its_file")]
