@@ -386,6 +386,13 @@ async fn perform(
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: error.to_string(),
         })?;
+    if let (AgentRequest::ForgetWait { name, hold }, Some(session)) =
+        (&call.request, &asker.session)
+        && let Some(forgotten) =
+            desktop::forget_own_wait(service, name, expected, session, *hold).await?
+    {
+        return Ok(forgotten);
+    }
     let inside = match call.request.terminal() {
         Some(id) => Some(asker.inside(service, &state.terminals, id.into()).await?),
         None => None,

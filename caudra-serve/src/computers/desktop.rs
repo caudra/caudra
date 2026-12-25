@@ -502,6 +502,36 @@ pub(super) async fn hold(
     Ok(json!(state))
 }
 
+/// Ends the wait of `session` for computer `name`'s desktop, `None` when it has none. A session
+/// may stop waiting for a computer it may no longer use.
+pub(super) async fn forget_own_wait(
+    service: &ComputerService,
+    name: &str,
+    expected: Option<ComputerId>,
+    session: &str,
+    hold: Option<u64>,
+) -> Result<Option<Value>, ComputerRefusal> {
+    let named = match expected {
+        Some(computer) => Some(computer),
+        None => service.computers().await?.id_of(name).await?,
+    };
+    let controls = service.desktops().controls();
+    let holds = controls.holds();
+    let waits = |computer: &ComputerId| {
+        let holds = holds.borrow();
+        holds
+            .get(computer)
+            .is_some_and(|held| held.session == session)
+    };
+    let Some(computer) = named.filter(waits) else {
+        return Ok(None);
+    };
+    controls
+        .forget_wait(computer, session, hold)
+        .map_err(DesktopError::from)?;
+    Ok(Some(json!(HoldState::Forgotten)))
+}
+
 fn button_of(button: PointerButton) -> Button {
     match button {
         PointerButton::Left => Button::Left,
