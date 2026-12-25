@@ -728,7 +728,7 @@ impl<S: MailStore> RouterState<S> {
         let (space, name) = match &live {
             Some(alias) => split_scoped(alias),
             None => (
-                self.space_of(session, viewer.unwrap_or(GENERAL))
+                self.closed_space(session, viewer)
                     .ok_or(SESSION_UNREACHABLE)?,
                 saved.ok_or(SESSION_UNREACHABLE)?,
             ),

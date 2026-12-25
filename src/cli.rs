@@ -1682,7 +1682,7 @@ pub enum MessageAction {
         #[command(flatten)]
         message: MessageArgs,
     },
-    /// Send to every live session that receives broadcasts
+    /// Send to every live session that receives broadcasts. With more than one space, it reaches only those in General, or in the space of the session that runs the command
     Broadcast {
         #[command(flatten)]
         message: MessageArgs,

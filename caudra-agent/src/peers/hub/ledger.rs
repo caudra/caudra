@@ -8,7 +8,7 @@ use std::sync::Arc;
 use caudra_providers::PeerAudience;
 use caudra_storage::agents::Resolution;
 use caudra_storage::chains::ChainStamp;
-use caudra_storage::id::{AgentId, SpaceId};
+use caudra_storage::id::{AgentId, SessionId, SpaceId};
 use caudra_storage::messages::{
     DeliveryRecord, Freeze, HistoryChannel, MessageAudience, MessageChannel, MessageLog,
     MessageLogError, MessageRecipient, MessageRef, MessageThread, NewMessage, OWNER_SESSION,
@@ -229,13 +229,13 @@ impl HubHistory {
         async move { answered(decided.await) }
     }
 
-    /// Records `note` for `session`, or for `durable`, the queue of the
-    /// persistent agent the session runs as, when the message went there.
+    /// Records `note` for `session`, or for the queue of one of `agents`, the
+    /// persistent agents it ran as, when the message went there.
     fn note(
         &self,
         session: String,
         node: String,
-        durable: Option<String>,
+        agents: Vec<AgentId>,
         origin: NoteOrigin,
         note: HistoryNote,
         now_ms: u64,
@@ -276,15 +276,19 @@ impl HubHistory {
                             return Ok(());
                         };
                         Some(session)
+                    } else if agents.is_empty() {
+                        None
                     } else {
-                        match (durable, log.recorded(&sender_route, &message_id)?) {
-                            (Some(durable), Some(seq)) => log
-                                .deliveries(&[seq])?
-                                .into_iter()
-                                .any(|delivery| delivery.recipient_session == durable)
-                                .then_some(durable),
-                            _ => None,
-                        }
+                        let recorded = log.recorded(&sender_route, &message_id)?;
+                        log.deliveries(recorded.as_slice())?
+                            .into_iter()
+                            .map(|delivery| delivery.recipient_session)
+                            .find(|queue| {
+                                queue
+                                    .split_once(AGENT_SEPARATOR)
+                                    .and_then(|(_, agent)| agent.parse().ok())
+                                    .is_some_and(|agent| agents.contains(&agent))
+                            })
                     };
                     log.transition_on_node(
                         &sender_route,
@@ -707,19 +711,28 @@ impl<S> RouterState<S> {
 }
 
 impl<S: MailStore> RouterState<S> {
-    /// The space of the session `route` names: its roster's, else the one the
-    /// hub's database keeps for it, else `reported`. One that reports none is
-    /// in General while there is no other space.
+    /// The space of the session `route` names: its roster's, else that of a
+    /// closed session.
     fn space_at(&mut self, route: &Route, reported: Option<SpaceId>) -> Option<SpaceId> {
-        if let Some(peer) = self.peer(&route.target()) {
-            return Some(peer.space());
+        match self.peer(&route.target()) {
+            Some(peer) => Some(peer.space()),
+            None => self.closed_space(route.session, reported),
         }
+    }
+
+    /// The space the hub's database keeps for `session`, else `reported`. One
+    /// that reports none is in General while there is no other space.
+    pub(super) fn closed_space(
+        &mut self,
+        session: SessionId,
+        reported: Option<SpaceId>,
+    ) -> Option<SpaceId> {
         // Nobody works in All spaces, so there it stays unknown.
         let unknown = match self.tree().ok()?.is_divided() {
             true => ALL_SPACES,
             false => GENERAL,
         };
-        self.space_of(route.session, reported.unwrap_or(unknown))
+        self.space_of(session, reported.unwrap_or(unknown))
     }
 
     fn note_origin(
@@ -738,7 +751,7 @@ impl<S: MailStore> RouterState<S> {
         if !tree.is_divided() {
             return Some(NoteOrigin::Routed(GENERAL));
         }
-        let space = self.space_at(route, Some(GENERAL))?;
+        let space = self.space_at(route, None).unwrap_or(ALL_SPACES);
         let linked = match self.peer(&route.target()).cloned() {
             Some(peer) => self.link_to(endpoint, &peer, sender, message),
             None => self.link_to_closed(route.session, sender, message),
@@ -750,19 +763,17 @@ impl<S: MailStore> RouterState<S> {
         })
     }
 
-    /// The queue a publication reaches the persistent agent at that the
-    /// session `route` names runs as, while it holds the agent's alias.
-    fn durable_queue(&self, endpoint: u64, route: &Route) -> Option<String> {
-        let peer = self
-            .endpoints
-            .get(&endpoint)?
-            .roster
-            .iter()
-            .find(|peer| peer.session_id == route.session && self.owns(endpoint, peer))?;
-        Some(Destination::durable_target(
-            peer.handle.as_deref()?,
-            peer.agent?,
-        ))
+    /// The persistent agents whose names `session` held last, even once it
+    /// closed.
+    fn agents_of(&mut self, session: SessionId) -> Vec<AgentId> {
+        let held = self.store.held_by(session).unwrap_or_default();
+        held.into_iter()
+            .map(|pin| pin.agent)
+            .filter(|agent| {
+                let agent = self.store.agent(agent).ok().flatten();
+                agent.is_some_and(|agent| agent.persistent)
+            })
+            .collect()
     }
 }
 
@@ -786,21 +797,25 @@ impl<S: MailStore> MailConnection<S> {
         let (route, outbound) = {
             let mut state = lock(&router.state);
             state.helloed(self.endpoint)?;
-            // The token of a lease proves that the hub gave the session the
-            // work, so a closed session can still return or pause it.
             let reported = match &op {
                 WorkOp::Check { space, .. } => Some(space.unwrap_or(GENERAL)),
-                WorkOp::Release { .. }
-                | WorkOp::Renew { .. }
-                | WorkOp::Pause { .. }
-                | WorkOp::Finish { token: Some(_), .. } => Some(GENERAL),
                 _ => None,
             };
+            // The token of a lease proves that the hub gave the session the
+            // work, so a closed session can still return or pause it.
+            let leased = matches!(
+                op,
+                WorkOp::Release { .. }
+                    | WorkOp::Renew { .. }
+                    | WorkOp::Pause { .. }
+                    | WorkOp::Finish { token: Some(_), .. }
+            );
             let route = state
                 .attested_route(self.endpoint, route)
                 .and_then(|route| {
                     let space = state
                         .space_at(&route, reported)
+                        .or(leased.then_some(ALL_SPACES))
                         .ok_or_else(|| LedgerFailure::failed(NOT_ATTESTED))?;
                     Ok((route, space))
                 });
@@ -886,19 +901,18 @@ impl<S: MailStore> MailConnection<S> {
 
     pub(super) fn note(&self, route: &str, note: HistoryNote) -> Result<(), MailError> {
         let router = &self.router.0;
-        let (session, durable, origin, node) = {
+        let (session, agents, origin, node) = {
             let mut state = lock(&router.state);
             state.helloed(self.endpoint)?;
             let Ok(route) = state.attested_route(self.endpoint, route) else {
                 return Ok(());
             };
-            let durable = state.durable_queue(self.endpoint, &route);
             let Some(origin) = state.note_origin(self.endpoint, &route, &note) else {
                 return Ok(());
             };
             (
                 route.session.to_string(),
-                durable,
+                state.agents_of(route.session),
                 origin,
                 state.endpoints[&self.endpoint].node.id.clone(),
             )
@@ -911,7 +925,7 @@ impl<S: MailStore> MailConnection<S> {
             ledger.note(
                 session,
                 node,
-                durable,
+                agents,
                 origin,
                 note,
                 (router.options.clock)(),

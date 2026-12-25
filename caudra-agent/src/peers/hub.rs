@@ -24,6 +24,7 @@ use caudra_storage::chains::{
     CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, LINK_RETENTION_MS, LinkRecipient, MailLink,
     Spend, SpendReport,
 };
+use caudra_storage::fault::{self, Fault};
 use caudra_storage::id::{AgentId, CommissionId, SessionId, SpaceId};
 use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
@@ -1726,7 +1727,7 @@ impl<S: MailStore> Router<S> {
                                 let _ = state.store.note_problem(row, NO_ANSWER);
                                 if state
                                     .holder(&pin)
-                                    .is_some_and(|(holder, _)| holder != endpoint)
+                                    .is_some_and(|(holder, _)| holder.endpoint != endpoint)
                                 {
                                     deferred.clear();
                                     continue;
@@ -1789,6 +1790,7 @@ impl<S: MailStore> RouterState<S> {
                 self.tree = Arc::new(spaces.tree().map_err(|error| error.to_string())?);
             }
         }
+        fault::reached(Fault::SpacesRead).map_err(|error| error.to_string())?;
         Ok(Arc::clone(&self.tree))
     }
 
@@ -1829,13 +1831,25 @@ impl<S: MailStore> RouterState<S> {
         Ok(scoped(viewer.unwrap_or(GENERAL), name))
     }
 
-    /// The space and the address `agent` has now, unless its name was retired.
-    fn address_of(&mut self, agent: &AgentId) -> Result<Option<(SpaceId, String)>, String> {
-        let alias = self.store.alias(agent)?;
-        Ok(alias.map(|alias| {
+    /// The space `agent` works in, and the address it has there unless its name
+    /// was retired. A plain session the hub forgot has All spaces, where nobody
+    /// works.
+    fn address_of(&mut self, agent: &AgentId) -> Result<(SpaceId, Option<String>), String> {
+        if let Some(alias) = self.store.alias(agent)? {
             let (space, alias) = split_scoped(&alias);
-            (space, agent_address(alias, agent))
-        }))
+            return Ok((space, Some(agent_address(alias, agent))));
+        }
+        let persistent = self
+            .store
+            .agent(agent)?
+            .is_some_and(|agent| agent.persistent);
+        let tree = self.tree()?;
+        let space = if persistent || !tree.is_divided() {
+            tree.home(ItemKind::Agent, &agent.to_string())
+        } else {
+            ALL_SPACES
+        };
+        Ok((space, None))
     }
 
     /// The name `space` knows `agent` by: `alias`, `alias#agt_...` when
@@ -2553,33 +2567,26 @@ impl<S: MailStore> RouterState<S> {
             .collect()
     }
 
-    /// The live session holding `pin`'s alias, by endpoint and route.
-    fn holder(&mut self, pin: &AgentPin) -> Option<(u64, String)> {
-        let owner = *self.owners.get(&pin.alias)?;
+    /// The live session holding the alias `pin`'s agent has now, which a move
+    /// to another space changes, and its route.
+    fn holder(&mut self, pin: &AgentPin) -> Option<(Owner, String)> {
+        let alias = self.store.alias(&pin.agent).ok()??;
+        let owner = *self.owners.get(&alias)?;
         let endpoint = self.endpoints.get(&owner.endpoint)?;
         if endpoint.node.id != pin.node {
             return None;
         }
         let peer = endpoint.roster.iter().find(|peer| {
-            peer.session_id == owner.session && peer.alias_key().as_ref() == Some(&pin.alias)
+            peer.session_id == owner.session && peer.alias_key().as_ref() == Some(&alias)
         })?;
         let advertised = peer.agent;
         let route = peer.target.clone();
-        if self.space_of(peer.session_id, peer.space())? != split_scoped(&pin.alias).0 {
+        if self.space_of(peer.session_id, peer.space())? != split_scoped(&alias).0 {
             return None;
         }
-        if !self
-            .binding_allows(&pin.agent, owner.session, advertised)
+        self.binding_allows(&pin.agent, owner.session, advertised)
             .ok()?
-        {
-            return None;
-        }
-        match self.store.resolve(&pin.alias, Some(&pin.agent)).ok()? {
-            Resolution::Agent { agent, .. } if agent.id == pin.agent => {
-                Some((owner.endpoint, route))
-            }
-            _ => None,
-        }
+            .then_some((owner, route))
     }
 
     /// Hands `delivery` to `endpoint`, as mail its queue keeps until
@@ -2670,9 +2677,9 @@ impl<S: MailStore> RouterState<S> {
                 .into_iter()
                 .filter(|row| {
                     !held_back.contains(&row.id)
-                        && !self.offered.get(&row.id).is_some_and(|offered| {
-                            self.owners.get(&pin.alias) == Some(offered) && holder.is_some()
-                        })
+                        && !holder
+                            .as_ref()
+                            .is_some_and(|(owner, _)| self.offered.get(&row.id) == Some(owner))
                 })
                 .collect();
             let waiting = !rows.is_empty();
@@ -2682,7 +2689,7 @@ impl<S: MailStore> RouterState<S> {
             if next.is_none() && waiting && holder.is_some() {
                 return Next::Deferred;
             }
-            let Some((queued, (endpoint, route))) = next.zip(holder) else {
+            let Some((queued, (owner, route))) = next.zip(holder) else {
                 self.stop_drain(&pin.agent);
                 return Next::Ended;
             };
@@ -2748,7 +2755,7 @@ impl<S: MailStore> RouterState<S> {
                 warn!(%error, row = queued.id, "mail attempt not counted");
             }
             let Some(forward) = self.forward(
-                endpoint,
+                owner.endpoint,
                 delivery,
                 Some(queued.mail.expires_ms),
                 Some(settlement),
@@ -2756,9 +2763,7 @@ impl<S: MailStore> RouterState<S> {
                 self.stop_drain(&pin.agent);
                 return Next::Ended;
             };
-            if let Some(owner) = self.owners.get(&pin.alias) {
-                self.offered.insert(queued.id, *owner);
-            }
+            self.offered.insert(queued.id, owner);
             return Next::Offered {
                 row: queued.id,
                 sender: queued.mail.sender_route,
@@ -3326,22 +3331,25 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::{io, mem};
 
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
     use caudra_storage::agents::{
-        Agent, AgentBudget, AgentDefinition, AgentRegistry, ConversationBinding, DEFAULT_MAX_HOPS,
-        Lifecycle, NewAgent, Resolution, Revision, WakeLimits,
+        Agent, AgentBudget, AgentDefinition, AgentRegistry, AgentSubscriptions,
+        ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle, NewAgent, Resolution, Revision,
+        WakeLimits,
     };
     use caudra_storage::chains::{
         CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend,
         SpendReport, day_of,
     };
+    use caudra_storage::fault::{self, Fault};
     use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId, SpaceId};
     use caudra_storage::mail::{
-        Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
-        Settlement,
+        Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, MailQueue,
+        OutcomeKind, Settlement,
     };
     use caudra_storage::mail_events::{EventKind, MailEvents, NewMailEvent};
     use caudra_storage::messages::{
@@ -3350,7 +3358,7 @@ mod tests {
         WorkFilter, WorkOutcome, WorkRefusal, WorkState,
     };
     use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-    use caudra_storage::spaces::{Access, GENERAL, ItemKind, NewSpace, scoped};
+    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -4307,6 +4315,27 @@ mod tests {
         }
     }
 
+    /// Creates a persistent agent on `node` in `space` that no session holds.
+    fn create_agent(
+        registry: &mut AgentRegistry,
+        space: SpaceId,
+        node: &str,
+        alias: &str,
+    ) -> AgentId {
+        let agent = AgentId::generate();
+        let new = NewAgent {
+            id: agent,
+            node: node.into(),
+            origin_hub: HUB.into(),
+            generated: false,
+            created_ms: wall_ms(),
+        };
+        registry
+            .create_in(space, &new, Some(alias), &definition("accept"), wall_ms())
+            .unwrap();
+        agent
+    }
+
     fn persistent(hub: &Hub, session: SessionId) -> AgentId {
         let mut state = lock(&hub.router.0.state);
         let agent = state.store.pin(ALIAS).unwrap().unwrap().agent;
@@ -4430,17 +4459,7 @@ mod tests {
             );
             let owner = Node::link(&hub, NODE, None);
             let caller = Node::link(&hub, OTHER_NODE, Some(WAKEABLE_ALIAS));
-            let agent = AgentId::generate();
-            let new = NewAgent {
-                id: agent,
-                node: NODE.into(),
-                origin_hub: HUB.into(),
-                generated: false,
-                created_ms: wall_ms(),
-            };
-            registry
-                .create_in(private, &new, Some(ALIAS), &definition("accept"), wall_ms())
-                .unwrap();
+            let agent = create_agent(&mut registry, private, NODE, ALIAS);
             registry
                 .bind_conversation(&agent, &owner.route.session, None, wall_ms())
                 .unwrap();
@@ -4532,9 +4551,8 @@ mod tests {
             }
         }
 
-        /// Queues a post on [`TOPIC`] for [`GROUP`], both of the private
-        /// space, answering the work's name.
-        fn queue_work(&mut self) -> String {
+        /// Creates [`GROUP`] on [`TOPIC`], both of the private space.
+        fn create_group(&mut self) {
             self.log
                 .create_group(
                     &scoped(self.private, GROUP),
@@ -4543,6 +4561,11 @@ mod tests {
                     wall_ms(),
                 )
                 .unwrap();
+        }
+
+        /// Queues a post for the group it creates, answering the work's name.
+        fn queue_work(&mut self) -> String {
+            self.create_group();
             let (_, receipt) = self.post();
             assert_eq!(receipt.queued[0].group, GROUP);
             receipt.queued[0].work.clone()
@@ -4566,6 +4589,30 @@ mod tests {
 
         fn recall(&self, read: HistoryRead) -> HistoryAnswer {
             self.caller.recall(read).unwrap()
+        }
+
+        /// Has `assignee` do `commission`, answering what the history records
+        /// of its outcome.
+        fn outcome_of(
+            &self,
+            assignee: &Node<SqliteMailStore>,
+            commission: CommissionId,
+        ) -> LogEntry {
+            let token = assignee.lease(commission);
+            assignee.commission(CommissionOp::Complete {
+                commission,
+                token,
+                result: TEXT.into(),
+                evidence: Vec::new(),
+            });
+            assignee.commissioned().unwrap();
+            self.owner_log(LogChannel::All).remove(0)
+        }
+
+        fn retire_agent(&mut self) {
+            self.registry
+                .set_lifecycle(&self.agent, Lifecycle::Retired, wall_ms())
+                .unwrap();
         }
 
         fn work(&self, op: WorkOp) -> Result<WorkAnswer, String> {
@@ -4624,27 +4671,16 @@ mod tests {
             derived: true,
             ..peer(&fixture.caller.route, Some(MISSING_ALIAS))
         }]));
-        let incoming = NewAgent {
-            id: AgentId::generate(),
-            node: OTHER_NODE.into(),
-            origin_hub: HUB.into(),
-            generated: false,
-            created_ms: wall_ms(),
-        };
-        fixture
-            .registry
-            .create_in(
-                fixture.private,
-                &incoming,
-                Some(MISSING_ALIAS),
-                &definition("accept"),
-                wall_ms(),
-            )
-            .unwrap();
+        let incoming = create_agent(
+            &mut fixture.registry,
+            fixture.private,
+            OTHER_NODE,
+            MISSING_ALIAS,
+        );
         fixture
             .registry
             .spaces()
-            .move_agent(incoming.id, GENERAL, HUB)
+            .move_agent(incoming, GENERAL, HUB)
             .unwrap();
         fixture.caller.receive(MailFrame::List {
             id: CALL,
@@ -4657,7 +4693,7 @@ mod tests {
             panic!()
         };
         assert_eq!(peers[0].handle, None);
-        assert_eq!(asleep[0].agent, incoming.id);
+        assert_eq!(asleep[0].agent, incoming);
     }
 
     #[test]
@@ -4677,6 +4713,19 @@ mod tests {
         let receipt = receipt_of(smol::block_on(sent));
         assert_eq!(receipt.recipients[0].status, STATUS_QUEUED);
         assert!(fixture.caller.frames.is_empty());
+    }
+
+    #[test]
+    fn a_saved_name_of_an_unknown_session_does_not_reach_its_namesake_in_general() {
+        let fixture = Divided::new();
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        let sent = fixture.ask(to_session(SessionId::generate(), Some(WAKEABLE_ALIAS)));
+
+        assert_eq!(
+            smol::block_on(sent),
+            CommandAnswer::refused(SESSION_UNREACHABLE)
+        );
     }
 
     #[test]
@@ -5078,6 +5127,30 @@ mod tests {
         assert_eq!(item.state, WorkState::Pending);
     }
 
+    /// The hub no longer knows that the session worked in the private space,
+    /// so it takes it for no reader of General either.
+    #[test]
+    fn work_finished_by_a_closed_session_names_no_sender_of_general() {
+        let mut fixture = Divided::new();
+        fixture.share(ItemKind::Topic, Some(Access::Use));
+        fixture.create_group();
+        mem::swap(&mut fixture.owner, &mut fixture.caller);
+        fixture.post();
+        let claim = fixture.claim();
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        let finished = fixture.work(WorkOp::Finish {
+            work: claim.item.name,
+            token: Some(claim.token),
+            outcome: WorkOutcome::Completed(None),
+        });
+
+        let Ok(WorkAnswer::Item { item }) = finished else {
+            panic!("expected the work, got {finished:?}");
+        };
+        assert!(item.message.message.sender.name.is_empty());
+    }
+
     /// A linked machine reports its roster on its own time, so until then the
     /// hub knows no space for a session of it.
     #[test]
@@ -5112,6 +5185,56 @@ mod tests {
         let entries = fixture.owner_log(LogChannel::All);
         assert_eq!(entries[0].deliveries.len(), 1);
         assert_eq!(entries[0].deliveries[0].status, STATUS_CONSUMED);
+    }
+
+    #[test]
+    fn a_closed_session_whose_space_the_hub_lost_is_no_reader_in_general() {
+        let fixture = Divided::new();
+        fixture.share(ItemKind::Topic, Some(Access::Read));
+        fixture.admit_caller(None);
+        let (post, _) = fixture.post();
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        fixture.caller.note_reached(&post, STATUS_CONSUMED);
+
+        assert!(fixture.owner_log(LogChannel::All)[0].deliveries.is_empty());
+    }
+
+    #[test]
+    fn a_closed_sessions_note_finds_the_copy_its_agent_subscribed_to() {
+        let mut fixture = Divided::new();
+        let subscribed = AgentDefinition {
+            subscriptions: AgentSubscriptions {
+                topics: vec![TOPIC.into()],
+                ..AgentSubscriptions::default()
+            },
+            ..definition("accept")
+        };
+        fixture
+            .registry
+            .update(&fixture.agent, 1, &subscribed, wall_ms())
+            .unwrap();
+        fixture.admit_caller(None);
+        publish(
+            &fixture.caller,
+            Delivery {
+                audience: topic(),
+                ..delivery(&fixture.caller.route)
+            },
+        );
+        let received = fixture.owner.take();
+        fixture.caller.published().0.unwrap();
+        fixture.owner.receive(MailFrame::roster(Vec::new()));
+
+        fixture.owner.note_reached(&received, STATUS_CONSUMED);
+
+        let entries = fixture.owner_log(LogChannel::All);
+        let statuses: Vec<_> = entries[0]
+            .deliveries
+            .iter()
+            .map(|delivery| delivery.status.as_str())
+            .collect();
+        assert_eq!(statuses, [STATUS_CONSUMED]);
     }
 
     #[test]
@@ -5268,6 +5391,89 @@ mod tests {
         );
     }
 
+    #[test_case(false; "from_another_space")]
+    #[test_case(true; "from_the_same_space")]
+    fn a_requester_reads_where_its_commission_runs_only_from_the_same_space(same: bool) {
+        let fixture = Divided::new();
+        let target = if same {
+            fixture.admit_caller(Some(WAKEABLE_ALIAS));
+            handle_address(ALIAS)
+        } else {
+            fixture.share(ItemKind::Agent, Some(Access::Use));
+            fixture.address()
+        };
+        let (requester, assignee) = (&fixture.caller, &fixture.owner);
+        let (commission, _) = requester.request_of(assignee, &target);
+        assignee.lease(commission);
+        let placed = |reader: &Node<SqliteMailStore>| {
+            let mut answer = reader.commissioned().unwrap();
+            answer.commissions_mut()[0].live.is_some()
+        };
+
+        for op in [
+            CommissionOp::Show { commission },
+            CommissionOp::List { limit: 1 },
+            CommissionOp::Page {
+                before: None,
+                limit: 1,
+            },
+        ] {
+            requester.commission(op);
+            assert_eq!(placed(requester), same);
+        }
+        requester.commission(CommissionOp::Guide {
+            commission,
+            text: OTHER_TEXT.into(),
+            interrupt: false,
+        });
+        assignee.take();
+        assert_eq!(placed(requester), same);
+        assignee.commission(CommissionOp::Show { commission });
+        assert!(placed(assignee));
+    }
+
+    #[test]
+    fn mail_reaches_an_agent_that_moves_while_it_is_woken() {
+        let mut fixture = Divided::new();
+        let agent = create_agent(
+            &mut fixture.registry,
+            fixture.private,
+            OTHER_NODE,
+            MISSING_ALIAS,
+        );
+        let (entered, waking) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        fixture.caller.connection.router.set_wake_host(
+            Arc::new(WakeProbe {
+                entered,
+                release: released,
+            }),
+            None,
+        );
+        let sent = delivery(&fixture.owner.route);
+        fixture
+            .owner
+            .send(&handle_address(MISSING_ALIAS), sent.clone());
+        assert_eq!(smol::block_on(waking.recv_async()), Ok(agent));
+
+        fixture
+            .registry
+            .spaces()
+            .move_agent(agent, GENERAL, HUB)
+            .unwrap();
+        fixture
+            .registry
+            .bind_conversation(&agent, &fixture.caller.route.session, None, wall_ms())
+            .unwrap();
+        fixture.caller.receive(MailFrame::roster(vec![PeerInfo {
+            agent: Some(agent),
+            ..peer(&fixture.caller.route, Some(MISSING_ALIAS))
+        }]));
+        release.send(()).unwrap();
+
+        assert_eq!(fixture.caller.take().message_id, sent.message_id);
+    }
+
     #[test]
     fn a_commissions_outcome_reaches_a_requester_renamed_meanwhile() {
         let mut fixture = Divided::new();
@@ -5304,6 +5510,69 @@ mod tests {
     }
 
     #[test]
+    fn an_outcome_for_a_retired_requester_is_recorded_in_the_space_it_worked_in() {
+        let mut fixture = Divided::new();
+        fixture.admit_caller(Some(WAKEABLE_ALIAS));
+        let (commission, _) = fixture
+            .owner
+            .request_of(&fixture.caller, &handle_address(WAKEABLE_ALIAS));
+        fixture.retire_agent();
+
+        let outcome = fixture.outcome_of(&fixture.caller, commission);
+
+        assert_eq!(outcome.message.message.sender.space, Some(fixture.private));
+        assert_eq!(outcome.deliveries[0].space, Some(fixture.private));
+    }
+
+    #[test]
+    fn an_outcome_for_a_requester_the_hub_forgot_is_recorded_in_no_space_anyone_works_in() {
+        let fixture = Divided::new();
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        fixture.caller.receive(MailFrame::roster(vec![PeerInfo {
+            derived: true,
+            ..peer(&fixture.caller.route, Some(MISSING_ALIAS))
+        }]));
+        let (commission, _) = fixture
+            .caller
+            .request_of(&fixture.owner, &fixture.address());
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+        let mut queue = MailQueue::open(&fixture.state()).unwrap();
+        assert_eq!(queue.prune(wall_ms() + DAY_MS).unwrap(), 1);
+
+        let outcome = fixture.outcome_of(&fixture.owner, commission);
+
+        assert_eq!(outcome.message.message.sender.space, Some(ALL_SPACES));
+        assert_eq!(outcome.deliveries[0].space, Some(ALL_SPACES));
+    }
+
+    #[test]
+    fn an_approved_request_to_a_retired_agent_is_recorded_in_the_space_it_worked_in() {
+        let mut fixture = Divided::new();
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        fixture
+            .registry
+            .update(&fixture.agent, 1, &definition("hold"), wall_ms())
+            .unwrap();
+        fixture.caller.commission(CommissionOp::Request {
+            target: fixture.address(),
+            key: RETRY_KEY.into(),
+            deadline_ms: None,
+            delivery: Box::new(delivery(&fixture.caller.route)),
+        });
+        let Ok(CommissionAnswer::Requested { commission, .. }) = fixture.caller.commissioned()
+        else {
+            panic!("expected a commission");
+        };
+        fixture.retire_agent();
+
+        let router = &fixture.caller.connection.router;
+        smol::block_on(router.approve_commission(commission.id, commission.revision)).unwrap();
+
+        let request = fixture.owner_log(LogChannel::All).pop().unwrap();
+        assert_eq!(request.deliveries[0].space, Some(fixture.private));
+    }
+
+    #[test]
     fn spaces_are_read_and_rosters_placed_again_only_after_a_change() {
         let fixture = Divided::new();
         let router = &fixture.caller.connection.router;
@@ -5326,6 +5595,38 @@ mod tests {
         let changed = read();
         assert_ne!(changed.0, first.0);
         assert_ne!(changed.1, first.1);
+    }
+
+    #[test]
+    fn a_roster_waits_until_the_spaces_can_be_read() {
+        let fixture = Divided::new();
+        // One read compares the roster with the last one, and one places it.
+        for _ in 0..2 {
+            fault::at(Fault::SpacesRead, || Err(io::Error::other(DISK_FULL)));
+        }
+
+        fixture.caller.receive(MailFrame::roster(Vec::new()));
+
+        let caller = fixture.caller.route.target();
+        let state = &fixture.caller.connection.router.0.state;
+        assert!(lock(state).peer(&caller).is_some());
+        assert!(fixture.caller.handles().is_empty());
+    }
+
+    #[test]
+    fn an_agent_created_while_the_directory_is_read_shows_in_its_own_space_only() {
+        let fixture = Divided::new();
+        let (state, private) = (fixture.state(), fixture.private);
+        fault::at(Fault::SpacesRead, move || {
+            let mut registry = AgentRegistry::open(&state).unwrap();
+            create_agent(&mut registry, private, OTHER_NODE, MISSING_ALIAS);
+            Ok(())
+        });
+        let router = &fixture.caller.connection.router.0;
+        let registered = |space| lock(&router.state).directory(space).1.len();
+
+        assert_eq!(registered(GENERAL), 0);
+        assert_eq!(registered(private), 1);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use caudra_storage::messages::{
     request_digest,
 };
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::{Access, GENERAL, ItemKind, scoped, split_scoped};
+use caudra_storage::spaces::{Access, ItemKind, scoped, split_scoped};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -316,8 +316,8 @@ impl<S> RouterState<S> {
         S: MailStore,
     {
         match self.address_of(&commission.requester)? {
-            Some((space, _)) => self.named_in(space, &commission.assignee),
-            None => Ok(None),
+            (space, Some(_)) => self.named_in(space, &commission.assignee),
+            (_, None) => Ok(None),
         }
     }
 
@@ -337,6 +337,24 @@ impl<S> RouterState<S> {
         }
         let name = self.named_in(space, author).ok().flatten();
         delivery.sender.redact(name.as_deref().map(handle_address));
+    }
+
+    /// Leaves out of `answer`, for the agent `reader` in `space`, where an
+    /// agent of another space works.
+    fn redact_places(&mut self, answer: &mut CommissionAnswer, reader: &AgentId, space: SpaceId)
+    where
+        S: MailStore,
+    {
+        for commission in answer.commissions_mut() {
+            if commission.live.is_some()
+                && commission.assignee != *reader
+                && !self
+                    .address_of(&commission.assignee)
+                    .is_ok_and(|(home, _)| home == space)
+            {
+                commission.live = None;
+            }
+        }
     }
 
     /// Refuses a report on a commission whose chain `stamp` was stopped or
@@ -570,21 +588,22 @@ fn kept_answer(kept: &str) -> Option<CommissionAnswer> {
 }
 
 /// The owner's approval of `id` at revision `expected`, with the request mail it releases,
-/// whose pending delivery the approval records. The mail goes to the space and address the
-/// `assignee` has now, unless its name was retired. A held mail that does not read commits
+/// whose pending delivery the approval records. The mail goes to the `space` of the assignee and
+/// the `address` it has now, unless its name was retired. A held mail that does not read commits
 /// nothing.
 fn approve_held(
     log: &mut MessageLog,
     id: CommissionId,
     expected: u32,
     now: u64,
-    assignee: Option<(SpaceId, String)>,
+    (space, address): (SpaceId, Option<String>),
 ) -> Result<(Commission, Delivery), CommissionError> {
     log.commissions().approve(&id, expected, now, |mail| {
         let mut delivery =
             serde_json::from_str::<Delivery>(mail).map_err(|error| error.to_string())?;
-        let (space, address) = assignee.unwrap_or_else(|| (GENERAL, delivery.target.clone()));
-        delivery.target = address;
+        if let Some(address) = address {
+            delivery.target = address;
+        }
         Ok((party_recipient(&delivery.target, space), delivery))
     })
 }
@@ -830,7 +849,7 @@ impl<S: MailStore> Router<S> {
                 .is_some_and(|owner| owner.listed);
             (route, acting, unlisted)
         };
-        let agent = acting.agent;
+        let (agent, space) = (acting.agent, acting.space);
         let commission = |commission: Commission| CommissionAnswer::Commission {
             commission: Box::new(commission),
         };
@@ -844,7 +863,7 @@ impl<S: MailStore> Router<S> {
                 | CommissionOp::Progress { .. }
                 | CommissionOp::Guide { .. }
         );
-        let answer = match op {
+        let mut answer = match op {
             CommissionOp::Request {
                 target,
                 key,
@@ -1011,7 +1030,7 @@ impl<S: MailStore> Router<S> {
                     .map(|linked| linked.node.clone())
                     .ok_or_else(|| LedgerFailure::unavailable(HELLO_FIRST))?;
                 let guide = Guide {
-                    author: Some((agent, acting.space)),
+                    author: Some((agent, space)),
                     name: handle_address(&acting.handle),
                     node,
                 };
@@ -1048,6 +1067,7 @@ impl<S: MailStore> Router<S> {
         if changes {
             self.inbox_changed();
         }
+        lock(&self.state).redact_places(&mut answer, &agent, space);
         Ok(answer)
     }
 
@@ -1440,17 +1460,16 @@ impl<S: MailStore> Router<S> {
         mut delivery: Delivery,
     ) -> Mailed {
         let requester = lock(&self.state).address_of(&commission.requester);
-        let space = match requester {
-            Ok(Some((space, address))) => {
-                delivery.target = address;
-                space
-            }
-            Ok(None) => GENERAL,
+        let (space, address) = match requester {
+            Ok(requester) => requester,
             Err(error) => {
                 warn!(%error, commission = %commission.id, "commission requester alias unread");
                 return Mailed::unavailable(&delivery, HUB_STORE);
             }
         };
+        if let Some(address) = address {
+            delivery.target = address;
+        }
         let assignee = &commission.assignee;
         let ledger = match self
             .recorded(commission, &mut delivery, assignee, space)
@@ -1535,14 +1554,14 @@ impl<S: MailStore> Router<S> {
             {
                 return Err(OwnerRefusal::WrongState(INTERRUPT_COOLING.into()));
             }
-            let assignee = state
+            let (space, address) = state
                 .address_of(&current.assignee)
-                .map_err(OwnerRefusal::Unavailable)?
-                .ok_or_else(|| OwnerRefusal::WrongState(ALIAS_RETIRED.into()))?;
+                .map_err(OwnerRefusal::Unavailable)?;
+            let address = address.ok_or_else(|| OwnerRefusal::WrongState(ALIAS_RETIRED.into()))?;
             if let Some(stamp) = &current.chain {
                 state.chain_admits(&current.assignee, stamp, now)?;
             }
-            assignee
+            (space, address)
         };
         let from = match author {
             Some(_) => GuidanceFrom::Requester,
@@ -1976,6 +1995,7 @@ mod tests {
         NewMessage, REPORTS_EXHAUSTED, REPORTS_TOO_FAST, ReportKind, Requested,
     };
     use caudra_storage::sessions::StoredPeerControls;
+    use caudra_storage::spaces::GENERAL;
     use event_listener::Event;
     use futures_lite::future;
     use tempfile::TempDir;
@@ -2757,7 +2777,7 @@ mod tests {
             );
             let ledger = fixture.hub.0.ledger().unwrap();
             let (approved, held_mail) = commissions(ledger, move |log| {
-                approve_held(log, id, revision, now, None)
+                approve_held(log, id, revision, now, (GENERAL, None))
             })
             .await
             .unwrap();

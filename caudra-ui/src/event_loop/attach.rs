@@ -2331,7 +2331,10 @@ mod tests {
     fn a_commission_no_attempt_claimed_says_why_without_attaching() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let refusing: TabAttacher = Arc::new(|_, _, _| Box::pin(async { Err(String::new()) }));
-        let commission = watched_commission(None);
+        let commission = Commission {
+            state: CommissionState::Accepted,
+            ..watched_commission(None)
+        };
 
         with_loop(Some(recording(refusing, &asked)), None, |event_loop| {
             event_loop.dispatch(0, vec![watch(commission)]);

@@ -43,6 +43,8 @@ const CONVERSATION_LABEL: &str = "conversation";
 const GENERATION_LABEL: &str = "generation";
 const NAMED_BY_ID: &str = "senders name its id";
 const CREATED_LABEL: &str = "created";
+const LIMITS_IGNORED: &str =
+    "was saved without its limits, because the running Caudra server is older than this command";
 
 pub fn run(action: AgentAction, cli: &Cli) -> Result<()> {
     if cli.ephemeral {
@@ -160,7 +162,7 @@ fn check_saved(view: &AgentView, sent: &Limits) -> Result<()> {
         view.revision
             .as_ref()
             .is_some_and(|revision| revision.definition.limits == *sent),
-        "Agent {id} was saved without its limits, because the running Caudra server is older than this command. Restart the server with `caudra serve restart`, then set the limits with `caudra agents edit {id} --limits FILE`."
+        "Agent {id} {LIMITS_IGNORED}. Restart the server with `caudra serve restart`, then set the limits with `caudra agents edit {id} --limits FILE`."
     );
     Ok(())
 }
@@ -296,7 +298,7 @@ mod tests {
 
     use caudra_serve::agents::AgentView;
     use caudra_storage::StateDir;
-    use caudra_storage::agents::{Agent, AliasBinding, Lifecycle, Revision};
+    use caudra_storage::agents::{Agent, AliasBinding, Lifecycle};
     use caudra_storage::id::{AgentId, SpaceId};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
@@ -305,9 +307,7 @@ mod tests {
     use tempfile::tempdir;
     use test_case::test_case;
 
-    use super::{
-        BUILD_MODE, DEFAULT_PER_HOUR, check_saved, edited, name, new_definition, write_agents,
-    };
+    use super::{BUILD_MODE, DEFAULT_PER_HOUR, edited, name, new_definition, write_agents};
     use crate::cli::{AgentAction, AgentDefinitionArgs, CeilingArg, Cli, Command, InboundArg};
 
     const NODE: &str = "hub";
@@ -440,23 +440,114 @@ mod tests {
         }
     }
 
-    #[test_case(LIMITS, true; "kept")]
-    #[test_case("", false; "ignored")]
-    fn limits_an_older_server_ignored_fail_the_command(saved: &str, accepted: bool) {
-        let mut view = agent_in(GENERAL);
-        let mut definition =
-            new_definition(CWD.to_owned(), edit(&["--model", MODEL]), true).unwrap();
-        definition.limits = toml::from_str(saved).unwrap();
-        view.revision = Some(Revision {
-            agent: view.agent.id,
-            revision: 1,
-            definition,
-            created_ms: 0,
-        });
+    #[cfg(unix)]
+    mod with_an_older_server {
+        use std::fs;
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::process;
+        use std::thread;
 
-        let checked = check_saved(&view, &toml::from_str(LIMITS).unwrap());
+        use caudra_serve::agents::AgentView;
+        use caudra_storage::agents::Revision;
+        use caudra_storage::serve_record::serve_record_path;
+        use caudra_storage::spaces::GENERAL;
+        use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
+        use serde_json::json;
+        use tempfile::tempdir;
+        use test_case::test_case;
 
-        assert_eq!(checked.is_ok(), accepted);
+        use super::super::{LIMITS_IGNORED, new_definition, on_hub};
+        use super::{CWD, LIMITS, MODEL, agent_in, edit, parsed};
+
+        const LIMITS_FILE: &str = "limits.toml";
+        const SOCKET: &str = "older.sock";
+        const VERSION: &str = "0.0.0";
+        const URL: &str = "http://127.0.0.1:1";
+        /// The encoding of 32 bytes, as every server's secret is.
+        const SECRET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const RECORD_MODE: u32 = 0o600;
+        const CONTENT_LENGTH: &str = "content-length: ";
+
+        /// Runs a stand-in for the server of `state` that answers every request with `view`.
+        fn serve(state: &StateDir, view: &AgentView) -> ServeLock {
+            let lock = try_serve_lock(state).unwrap().unwrap();
+            let socket = state.persistent_path().join(SOCKET);
+            let listener = UnixListener::bind(&socket).unwrap();
+            let record = json!({
+                "pid": process::id(),
+                "version": VERSION,
+                "url": URL,
+                "socket": socket,
+                "secret": SECRET,
+            });
+            atomic_write_permissions(
+                &serve_record_path(state),
+                record.to_string().as_bytes(),
+                RECORD_MODE,
+            )
+            .unwrap();
+            let view = serde_json::to_string(view).unwrap();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    answer(stream.unwrap(), &view);
+                }
+            });
+            lock
+        }
+
+        fn answer(stream: UnixStream, view: &str) {
+            let mut request = BufReader::new(stream);
+            let head: Vec<String> = (request.by_ref().lines())
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let body = (head.iter())
+                .find_map(|line| line.strip_prefix(CONTENT_LENGTH))
+                .map_or(0, |length| length.parse().unwrap());
+            io::copy(&mut request.by_ref().take(body), &mut io::sink()).unwrap();
+            write!(
+                request.get_mut(),
+                "HTTP/1.1 200 OK\r\n{CONTENT_LENGTH}{}\r\nconnection: close\r\n\r\n{view}",
+                view.len()
+            )
+            .unwrap();
+        }
+
+        #[test_case(&["create", "--cwd", CWD], LIMITS, true; "create_kept")]
+        #[test_case(&["create", "--cwd", CWD], "", false; "create_ignored")]
+        #[test_case(&["edit", "deployer"], LIMITS, true; "edit_kept")]
+        #[test_case(&["edit", "deployer"], "", false; "edit_ignored")]
+        fn limits_an_older_server_ignored_fail_the_command(
+            command: &[&str],
+            saved: &str,
+            accepted: bool,
+        ) {
+            let directory = tempdir().unwrap();
+            let state = StateDir::from_path(directory.path().to_path_buf());
+            let file = directory.path().join(LIMITS_FILE);
+            fs::write(&file, LIMITS).unwrap();
+            let limits = ["--limits", file.to_str().unwrap()];
+            let action = parsed(&[&["caudra", "agents"], command, &limits].concat()).unwrap();
+            let mut definition =
+                new_definition(CWD.to_owned(), edit(&["--model", MODEL]), true).unwrap();
+            definition.limits = toml::from_str(saved).unwrap();
+            let mut view = agent_in(GENERAL);
+            view.revision = Some(Revision {
+                agent: view.agent.id,
+                revision: 1,
+                definition,
+                created_ms: 0,
+            });
+            let _server = serve(&state, &view);
+
+            let refusal = on_hub(&state, action, &mut io::sink())
+                .err()
+                .map(|error| error.to_string());
+
+            assert_eq!(refusal.is_none(), accepted, "{refusal:?}");
+            assert!(refusal.is_none_or(|refusal| refusal.contains(LIMITS_IGNORED)));
+        }
     }
 
     #[test]

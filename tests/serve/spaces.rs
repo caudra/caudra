@@ -99,6 +99,10 @@ const GUEST_FILE: &str = "/home/ubuntu/notes";
 const SHARED: &str = "yard";
 /// Few enough that a turn ends in time on a busy machine.
 const CALLS_A_TURN: usize = 15;
+/// Where the tests that [`Covered`] names are.
+const TESTED_SOURCES: &str = "caudra-agent/src";
+/// How far rustfmt indents what a module holds.
+const INDENT: usize = 4;
 const CODE_FIELD: &str = "code";
 /// Comes before what a snippet returned.
 const RESULT: &str = "Result:";
@@ -107,7 +111,7 @@ const RESULT: &str = "Result:";
 enum Reach {
     /// Nothing a space holds, for this reason.
     Nothing(&'static str),
-    /// Only what its own space holds, as this test shows.
+    /// Only what its own space holds, as this test of `caudra-agent` shows.
     Covered(&'static str),
 }
 
@@ -212,7 +216,9 @@ const REACHES: &[(Reach, &[&str])] = &[
         ],
     ),
     (
-        Covered("task_control::commission_tests::task_control_hides_foreign_commissions"),
+        Covered(
+            "tools::native::task_control::commission_tests::task_control_hides_foreign_commissions",
+        ),
         &["task_control"],
     ),
     (
@@ -943,26 +949,46 @@ impl Hub {
     }
 }
 
-/// The Rust sources of this crate and of those beside it.
-fn sources() -> String {
-    let mut sources = String::new();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut folders: Vec<PathBuf> = fs::read_dir(root)
-        .expect("the workspace")
-        .map(|member| member.expect("a member").path().join("src"))
-        .chain(["src", "tests"].map(|own| root.join(own)))
-        .collect();
-    while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(folder).into_iter().flatten() {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                folders.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                sources += &fs::read_to_string(path).expect("a source");
-            }
+/// Whether `test`, as `module::test_name`, is in the module of `caudra-agent` it names.
+fn exists(test: &str) -> bool {
+    let mut modules: Vec<&str> = test.split("::").collect();
+    let name = modules.pop().expect("a test");
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join(TESTED_SOURCES);
+    (1..=modules.len()).any(|files| {
+        let (file, inline) = modules.split_at(files);
+        let module = sources.join(file.join("/"));
+        [module.with_extension("rs"), module.join("mod.rs")]
+            .iter()
+            .filter_map(|file| fs::read_to_string(file).ok())
+            .any(|source| holds(&source, inline, name))
+    })
+}
+
+/// Whether `source` has the function `name` in the inline module that `modules` leads to. How far
+/// a line is indented says how many modules it is in.
+fn holds(source: &str, modules: &[&str], name: &str) -> bool {
+    let function = format!("fn {name}(");
+    let mut inside = Vec::new();
+    source.lines().any(|line| {
+        let item = line.trim_start();
+        let depth = (line.len() - item.len()) / INDENT;
+        if let Some((_, module)) =
+            (item.strip_suffix(" {")).and_then(|item| item.split_once("mod "))
+        {
+            inside.truncate(depth);
+            inside.push(module);
         }
-    }
-    sources
+        item.starts_with(&function) && inside.get(..depth) == Some(modules)
+    })
+}
+
+#[test_case("peers::hub::tests::foreign_work_is_unknown", true; "its_module")]
+#[test_case("code::apps::tests::published::hidden_and_missing_apps_answer_alike", true; "a_nested_module")]
+#[test_case("peers::hub::commission::tests::foreign_work_is_unknown", false; "a_module_beside_it")]
+#[test_case("code::apps::tests::hidden_and_missing_apps_answer_alike", false; "a_module_around_it")]
+#[test_case("peers::hub::foreign_work_is_unknown", false; "only_its_file")]
+fn a_test_exists_only_in_its_module(test: &str, expected: bool) {
+    assert_eq!(exists(test), expected);
 }
 
 #[test]
@@ -982,13 +1008,10 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
         .flatten()
         .flat_map(|(calls, _)| calls.iter().map(ToString::to_string))
         .collect();
-    let sources = sources();
     for (reach, names) in REACHES {
         let (Nothing(listed) | Covered(listed)) = reach;
         if let Covered(test) = reach {
-            let (_, name) = test.rsplit_once("::").expect("a test in a module");
-            let exists = sources.contains(&format!("fn {name}("));
-            assert!(exists, "{test} does not exist");
+            assert!(exists(test), "{test} does not exist");
         }
         for name in *names {
             let new = told.insert((*name).to_owned());

@@ -32,6 +32,9 @@ pub(super) struct Registered {
 
 impl<S: MailStore> RouterState<S> {
     pub(super) fn directory(&mut self, viewer: SpaceId) -> (Vec<PeerInfo>, Vec<Registered>) {
+        // The rows come first: a tree read before them would take an agent
+        // created in between for one of General.
+        let mut registered = self.registered(None);
         let Ok(tree) = self.tree() else {
             return Default::default();
         };
@@ -62,7 +65,6 @@ impl<S: MailStore> RouterState<S> {
                 Some(peer)
             })
             .collect();
-        let mut registered = self.registered(None);
         registered.retain_mut(|row| {
             let agent = &mut row.agent;
             if agent.live || !shared(agent.agent) {
