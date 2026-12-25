@@ -33,12 +33,20 @@ use super::{
     PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, normalize_scope_path,
 };
-use crate::projects::{BoundFolder, ProjectsError, bound_folders, checkout_of};
+use crate::projects::{BoundFolder, ProjectsError, bound_folders, checkout_of, checkouts_around};
 use crate::tools::native::skill::SKILLS_SUBDIR;
 use crate::tools::resolve_path;
 
 /// A folder that holds a path, and what the agent may do in it.
 type Holder = (PathBuf, Option<Access>);
+
+/// A project folder that holds a path.
+struct ProjectHolder {
+    root: PathBuf,
+    access: Option<Access>,
+    /// Whether the user bound the folder, so that it is open whole.
+    confirmed: bool,
+}
 
 #[derive(Debug, Error)]
 enum WallError {
@@ -179,24 +187,23 @@ impl Walls {
         Ok(())
     }
 
-    /// What the agent may do with `path`. A folder of a project it may use is
-    /// open whole, whichever other projects were found inside it.
+    /// What the agent may do with `path`. The nearest project folder decides,
+    /// and a confirmed one further out opens everything in it too.
     fn access(&self, path: &Path) -> Option<Access> {
         let caudras = self.caudras_holder(path);
-        let projects: Vec<_> = self
-            .projects(path)
-            .into_iter()
-            .filter(|(root, _)| {
-                caudras
-                    .as_ref()
-                    .is_none_or(|(above, _)| root.starts_with(above))
-            })
-            .map(|(_, access)| access)
-            .collect();
-        if projects.is_empty() {
-            return caudras.map_or(Some(Access::Use), |(_, access)| access);
+        let mut projects = self.projects(path);
+        if let Some((above, _)) = &caudras {
+            projects.retain(|holder| holder.root.starts_with(above));
         }
-        projects.into_iter().flatten().min()
+        let Some((nearest, outer)) = projects.split_last() else {
+            return caudras.map_or(Some(Access::Use), |(_, access)| access);
+        };
+        outer
+            .iter()
+            .filter(|holder| holder.confirmed && holder.root != nearest.root)
+            .chain([nearest])
+            .filter_map(|holder| holder.access)
+            .min()
     }
 
     /// The nearest holder of `path` among the folders Caudra keeps for itself.
@@ -228,29 +235,36 @@ impl Walls {
             .max_by_key(|(root, _)| root.components().count())
     }
 
-    /// The project folders `path` is in. In General they are all open, and
-    /// one that holds the user's home does not claim everything in it.
-    fn projects(&self, path: &Path) -> Vec<Holder> {
+    /// The project folders `path` is in, the nearest last. A checkout on disk
+    /// comes after an older binding of its place, and is never confirmed: an
+    /// agent can write the records that link one to its own repository. In
+    /// General all are open, and one that holds the user's home does not claim
+    /// everything in it.
+    fn projects(&self, path: &Path) -> Vec<ProjectHolder> {
         if self.view.space() == GENERAL {
             return Vec::new();
         }
-        let checkout = path
-            .ancestors()
-            .find(|directory| directory.is_dir())
-            .map(checkout_of)
-            .and_then(|(root, id)| Some((root, self.folder(&id)?.project)));
-        self.folders
+        let checkouts = checkouts_around(path)
+            .filter_map(|(root, id)| Some((root, self.folder(&id)?.project, false)));
+        let mut holders: Vec<_> = self
+            .folders
             .iter()
             .filter(|folder| path.starts_with(&folder.root))
-            .map(|folder| (folder.root.clone(), folder.project))
-            .chain(checkout)
-            .filter(|(root, _)| {
+            .map(|folder| (folder.root.clone(), folder.project, folder.confirmed))
+            .chain(checkouts)
+            .filter(|(root, ..)| {
                 self.home
                     .as_ref()
                     .is_none_or(|home| !home.starts_with(root))
             })
-            .map(|(root, project)| (root, self.project_access(project)))
-            .collect()
+            .map(|(root, project, confirmed)| ProjectHolder {
+                root,
+                access: self.project_access(project),
+                confirmed,
+            })
+            .collect();
+        holders.sort_by_key(|holder| holder.root.components().count());
+        holders
     }
 
     fn folder(&self, local_id: &str) -> Option<&BoundFolder> {
@@ -301,8 +315,8 @@ impl Walls {
         if self.view.space() == GENERAL
             || self
                 .projects(path)
-                .into_iter()
-                .any(|(_, access)| lets(access, reading))
+                .iter()
+                .any(|holder| holder.confirmed && lets(holder.access, reading))
         {
             return false;
         }
@@ -382,15 +396,18 @@ mod tests {
     const ACTOR: &str = "test";
     const NOTE: &str = "notes.md";
     const COLLECTION: &str = "recipes";
+    const REMOTE: &str = "https://example.test/ours.git";
 
     /// Three spaces that look at the same files: `caudra` holds the project
     /// in `ours`, and `client` the one in `theirs`, which has a linked
-    /// checkout, and which is also bound to a folder inside `ours`.
+    /// checkout, and which is also bound to a folder inside `ours`. In `work`,
+    /// which is nobody's, `client` holds the plain folder `client/api`.
     struct Fixture {
         _directory: TempDir,
         state: StateDir,
         caudra: SpaceId,
         client: SpaceId,
+        ours: ProjectId,
         theirs: ProjectId,
         base: PathBuf,
         config: PathBuf,
@@ -432,8 +449,9 @@ mod tests {
                     .unwrap();
                 id
             };
-            project("ours", caudra, &["ours"]);
+            let ours = project("ours", caudra, &["ours"]);
             let theirs = project("theirs", client, &["theirs", "ours/inner"]);
+            let api = project("api", client, &[]);
             let theirs_root = base.join("theirs");
             let identity = ["-c", "user.name=T", "-c", "user.email=t@example.test"];
             let commit = ["commit", "-q", "--allow-empty", "-m", "init"];
@@ -442,10 +460,21 @@ mod tests {
                 &theirs_root,
                 &["worktree", "add", "-q", "--detach", "../linked/theirs"],
             );
-            for plain in ["ours/vendor", "plain"] {
+            for plain in ["plain", "work/notes", "work/client/api"] {
                 fs::create_dir_all(base.join(plain)).unwrap();
             }
-            git(&base.join("ours/vendor"), &["init", "-q"]);
+            projects::bind(
+                &state,
+                &base.join("work/client/api"),
+                api,
+                DecidedBy::Operator,
+            )
+            .unwrap();
+            for unknown in ["ours/vendor", "linked/theirs/vendor"] {
+                let folder = base.join(unknown);
+                fs::create_dir_all(&folder).unwrap();
+                git(&folder, &["init", "-q"]);
+            }
             database
                 .spaces()
                 .set_home(ItemKind::Memory, COLLECTION, client, ACTOR)
@@ -458,6 +487,7 @@ mod tests {
                 state,
                 caudra,
                 client,
+                ours,
                 theirs,
                 base,
                 config: resolved(&config_dir_path().unwrap()),
@@ -551,6 +581,7 @@ mod tests {
     #[test_case(|all: &Fixture| all.base.join("ours/inner") => [true, true, true]; "a_project_both_hold")]
     #[test_case(|all: &Fixture| all.base.join("theirs") => [false, true, true]; "anothers_project")]
     #[test_case(|all: &Fixture| all.base.join("linked/theirs") => [false, true, true]; "a_linked_checkout_of_it")]
+    #[test_case(|all: &Fixture| all.base.join("linked/theirs/vendor") => [false, true, true]; "a_repository_in_that_nobody_knows")]
     #[test_case(|all: &Fixture| all.base.join("plain") => [true, true, true]; "a_folder_without_a_project")]
     #[test_case(|all: &Fixture| all.state.path().join(notes_of(&all.base.join("ours"))) => [true, false, false]; "its_notes")]
     #[test_case(|all: &Fixture| all.state.path().join(notes_of(&all.base.join("plain"))) => [false, false, true]; "notes_without_a_project")]
@@ -566,6 +597,73 @@ mod tests {
         let path = path(&fixture).join(NOTE);
         [fixture.caudra, fixture.client, GENERAL]
             .map(|space| read(&fixture.walls(space), &path).is_ok())
+    }
+
+    fn mark(all: &Fixture, project: ProjectId) {
+        projects::write_marker(&all.base.join("work"), project, false).unwrap();
+    }
+
+    fn give_the_remote_of_ours(all: &Fixture) {
+        let [ours, work] = ["ours", "work"].map(|folder| all.base.join(folder));
+        git(&work, &["init", "-q"]);
+        for repository in [&ours, &work] {
+            git(repository, &["remote", "add", "origin", REMOTE]);
+        }
+        projects::bind(&all.state, &ours, all.ours, DecidedBy::Operator).unwrap();
+    }
+
+    /// Links `work` to the repository in `ours` with files alone.
+    fn link_to_ours(all: &Fixture) {
+        let marker = all.base.join("work/.git");
+        let records = all.base.join("ours/.git/worktrees/work");
+        fs::create_dir_all(&records).unwrap();
+        fs::write(records.join("commondir"), "../..").unwrap();
+        fs::write(records.join("gitdir"), marker.to_str().unwrap()).unwrap();
+        fs::write(marker, format!("gitdir: {}", records.display())).unwrap();
+    }
+
+    #[test_case(|all| mark(all, ProjectId::generate()); "a_marker_with_an_unknown_id")]
+    #[test_case(|all| mark(all, all.ours); "a_marker_with_the_id_of_its_project")]
+    #[test_case(give_the_remote_of_ours; "a_repository_with_the_remote_of_its_project")]
+    #[test_case(link_to_ours; "a_linked_checkout_of_its_repository")]
+    fn an_agent_that_claims_a_folder_does_not_open_what_others_hold_in_it(claim: fn(&Fixture)) {
+        let fixture = Fixture::new();
+        let [work, notes, api] =
+            ["work", "work/notes", "work/client/api"].map(|folder| fixture.base.join(folder));
+        claim(&fixture);
+        projects::find(&fixture.state, &notes, fixture.caudra)
+            .unwrap()
+            .unwrap();
+        let caudra = fixture.walls_in("work/notes", fixture.caudra);
+        write(&caudra, &work.join(NOTE)).unwrap();
+        search(&caudra, &notes).unwrap();
+        assert!(matches!(
+            read(&caudra, &api.join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+        assert!(matches!(
+            search(&caudra, &work),
+            Err(WallError::HoldsClosed(_))
+        ));
+        let client = fixture.walls_in("work/client/api", fixture.client);
+        write(&client, &api.join(NOTE)).unwrap();
+        assert!(matches!(
+            read(&client, &work.join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn a_checkout_on_disk_wins_over_an_older_binding_of_its_place() {
+        let fixture = Fixture::new();
+        let [theirs, place] = ["theirs", "plain"].map(|folder| fixture.base.join(folder));
+        projects::bind(&fixture.state, &place, fixture.ours, DecidedBy::Operator).unwrap();
+        read(&fixture.walls(fixture.caudra), &place.join(NOTE)).unwrap();
+        git(&theirs, &["worktree", "add", "-q", "--detach", "../plain"]);
+        assert!(matches!(
+            read(&fixture.walls(fixture.caudra), &place.join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
     }
 
     #[test]

@@ -219,6 +219,9 @@ pub(crate) struct BoundFolder {
     pub(crate) local_id: String,
     pub(crate) root: PathBuf,
     pub(crate) project: ProjectId,
+    /// Whether the user bound it. Files that an agent can write bring about
+    /// every other binding.
+    pub(crate) confirmed: bool,
 }
 
 /// Every folder of this machine that is bound to a project, without deciding
@@ -232,6 +235,7 @@ pub(crate) fn bound_folders(state: &StateDir) -> Result<Vec<BoundFolder>, Projec
                 local_id: binding.local_id,
                 root: binding.root.into(),
                 project: *aliases.get(&project).unwrap_or(&project),
+                confirmed: binding.decision.decided_by == Some(DecidedBy::Operator),
             })
         });
         Ok(folders.collect())
@@ -242,6 +246,13 @@ pub(crate) fn bound_folders(state: &StateDir) -> Result<Vec<BoundFolder>, Projec
 pub(crate) fn checkout_of(cwd: &Path) -> (PathBuf, String) {
     let folder = Folder::of(cwd);
     (folder.tree, folder.local_id)
+}
+
+/// Every checkout that `path` is in, as [`checkout_of`] gives them.
+pub(crate) fn checkouts_around(path: &Path) -> impl Iterator<Item = (PathBuf, String)> {
+    path.ancestors()
+        .filter(|directory| directory.join(GIT_MARKER).exists())
+        .map(checkout_of)
 }
 
 fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
