@@ -105,7 +105,7 @@ use crate::session::live_media::LiveMedia;
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
-    answered, file_tool_call, session_has_content, tool_calls, turn_usage,
+    answered, file_refusal, file_tool_call, file_uses, session_has_content, tool_calls, turn_usage,
 };
 #[cfg(debug_assertions)]
 use crate::session::queue::{QueueReceiver, queue};
@@ -328,6 +328,8 @@ struct SessionStore {
     revert_pending: Option<Arc<RevertPending>>,
     /// What the session's running calls showed its clients before a save names it.
     live_media: LiveMedia,
+    /// What the session's runs are held to, which knows the refusal an error quotes.
+    space: Option<SpaceContext>,
 }
 
 /// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
@@ -627,6 +629,7 @@ impl SessionStore {
             cancels: None,
             turn: OpenTurn::default(),
             revert_pending: None,
+            space: None,
         }
     }
 
@@ -1011,8 +1014,8 @@ impl SessionStore {
     }
 
     /// Folds what `envelope` spent, the context its main chat now takes and the calls it
-    /// finished into the session's own totals, as the TUI folds them for `/usage` and `/tools`.
-    /// `true` when any of them moved.
+    /// finished into the session's own totals, as the TUI folds them for `/usage` and `/tools`,
+    /// with what they used and were refused. `true` when any of them moved.
     fn fold_usage(&mut self, envelope: &Envelope) -> bool {
         let event = &envelope.event;
         match event {
@@ -1022,7 +1025,20 @@ impl SessionStore {
                 for call in &calls {
                     file_tool_call(&mut self.session, call);
                 }
+                file_uses(&mut self.session, done);
                 !calls.is_empty()
+            }
+            AgentEvent::Error { message } => {
+                let refusal = self
+                    .space
+                    .as_ref()
+                    .and_then(|space| space.refusal_in(message));
+                let Some(refusal) = refusal else {
+                    return false;
+                };
+                let before = self.session.revision();
+                file_refusal(&mut self.session, &refusal);
+                self.session.revision() != before
             }
             AgentEvent::TurnComplete(_)
             | AgentEvent::ModelUsage { .. }
@@ -1047,6 +1063,7 @@ impl SessionStore {
     /// under one already.
     fn enter(&mut self, space: &SpaceContext) {
         self.session.set_space(Some(space.held().space()));
+        self.space = Some(space.clone());
     }
 
     fn set_system_prompt_profile(&mut self, name: Option<&str>) {
@@ -5859,6 +5876,7 @@ mod tests {
 
     use caudra_config::ToolKey;
     use caudra_config::decisions::{AutoRestriction, FeatureMode};
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart, ModelUse, Refusal};
     use caudra_hooks::event::{ArmedReason, EventDetail, GoalVerdict as FinishedVerdict};
     use caudra_hooks::request::GoalClaim;
     use caudra_hooks::snapshot::FiringStatus;
@@ -5923,7 +5941,9 @@ mod tests {
 
     use crate::types::{RenderDisplay, TodoPriority, TodoStatus};
     use crate::worktree::git::fixture::{Repository, git};
-    use crate::{GoalResult, GoalVerdict, PromptAdmission, SubagentHistoryError};
+    use crate::{
+        GoalResult, GoalVerdict, PromptAdmission, SubagentHistoryError, SubagentInfo, TextOutput,
+    };
 
     const PERMISSION_OPTION: &str = "allow_exact";
 
@@ -7694,6 +7714,63 @@ mod tests {
         assert_eq!(activity.main_model_turns, 2);
         assert_eq!(activity.subagent_model_turns, 1);
         assert!(activity.complete);
+    }
+
+    const ACCOUNT: &str = "work-api";
+    const ACCOUNT_PROVIDER: &str = "openai";
+
+    #[test_case(None; "in_the_main_chat")]
+    #[test_case(Some(child()); "in_a_subagent")]
+    fn a_finished_turn_files_its_account_and_blocks(subagent: Option<SubagentInfo>) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let space = SpaceContext::detached();
+        store.enter(&space);
+        let blocked = |part, item: &str| {
+            space.refuse(Refusal::Blocked(Blocked {
+                part,
+                item: item.to_owned(),
+                by: LevelOwner::Space {
+                    id: GENERAL,
+                    name: String::new(),
+                },
+            }))
+        };
+        let mut turn = answered(TURN_COST);
+        if let AgentEvent::TurnComplete(turn) = &mut turn {
+            turn.provider = ACCOUNT_PROVIDER.into();
+            turn.provider_account = Some(ACCOUNT.into());
+        }
+        let tool = blocked(LimitPart::Tool, PERMISSION_TOOL);
+        let mut refused = ToolDoneEvent::error(PERMISSION_REQUEST_ID.into(), String::new());
+        refused.output = ToolOutput::Plain(TextOutput::refused(tool.to_string(), &tool));
+        let message = blocked(LimitPart::Model(ModelUse::Chat), MODEL_SPEC).to_string();
+        for event in [
+            turn,
+            AgentEvent::ToolDone(Box::new(refused)),
+            AgentEvent::Error { message },
+        ] {
+            store
+                .record_event(&Envelope {
+                    subagent: subagent.clone(),
+                    ..main_run(event)
+                })
+                .unwrap();
+        }
+        let saves = store.writer.barrier(mem::take(&mut store.unacked), None);
+        smol::block_on(saves.acked()).unwrap();
+
+        let loaded = load(&tmp);
+        let uses = loaded.uses().iter();
+        assert_eq!(
+            uses.map(|used| (used.kind.as_str(), used.item.as_str(), used.blocked_by))
+                .collect::<Vec<_>>(),
+            [
+                ("models.chat", MODEL_SPEC, Some(GENERAL)),
+                ("provider_accounts", "openai:work-api", None),
+                ("tools", PERMISSION_TOOL, Some(GENERAL)),
+            ]
+        );
     }
 
     #[test]

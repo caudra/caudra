@@ -17,10 +17,12 @@ const MAX_LIMITS_BYTES: usize = 256 * 1024;
 pub const BLOCKED: &str = "blocked";
 const EFFORT: &str = "effort";
 const BUDGET: &str = "budget";
+/// The part of the limits that names provider accounts.
+pub(crate) const PROVIDER_ACCOUNTS: &str = "provider_accounts";
 /// Between the provider and the model of `anthropic/claude-opus-5`.
 const MODEL_SEPARATOR: char = '/';
 /// Between the provider and the account of `anthropic:work`.
-const ACCOUNT_SEPARATOR: char = ':';
+pub(crate) const ACCOUNT_SEPARATOR: char = ':';
 pub(super) const MICROS_PER_USD: f64 = 1_000_000.0;
 const EPOCH: Date = Date::constant(1970, 1, 1);
 const DAYS_PER_WEEK: u64 = 7;
@@ -305,7 +307,7 @@ impl Limits {
             ("models.decisions", &self.models.decisions),
             ("models.embeddings", &self.models.embeddings),
             ("models.images", &self.models.images),
-            ("provider_accounts", &self.provider_accounts),
+            (PROVIDER_ACCOUNTS, &self.provider_accounts),
             ("profiles", &self.profiles),
             ("skills", &self.skills),
             ("mcp_servers", &self.mcp_servers),

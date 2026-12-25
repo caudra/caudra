@@ -231,6 +231,9 @@ pub struct CodeCall {
     /// would show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted: Option<Box<HostedResult>>,
+    /// The saved connection the call went through, by its name in the limits.
+    #[serde(skip)]
+    pub connection: Option<String>,
 }
 
 /// A hosted tool's own card on a `code` call's row: what it shows from the moment the tool starts,

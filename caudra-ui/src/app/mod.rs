@@ -70,7 +70,7 @@ pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORT
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
 use caudra_agent::session::peer_steward::PeerHold;
 use caudra_agent::session::persist::{
-    SessionWriter, Spend, WarmingWrite, file_tool_call, tool_calls,
+    SessionWriter, Spend, WarmingWrite, file_refusal, file_tool_call, file_uses, tool_calls,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::scheduler::{self, WakeSuppression};
@@ -5854,6 +5854,12 @@ impl App {
         }
 
         record_tool_call(&envelope.event, || self.state.session_mut());
+        if let AgentEvent::Error { message } = &envelope.event
+            && let Some(space) = self.permissions.space()
+            && let Some(refusal) = space.refusal_in(message)
+        {
+            file_refusal(self.state.session_mut(), &refusal);
+        }
         let state = &mut self.state;
         state
             .turn
@@ -7960,6 +7966,7 @@ impl App {
                 writer.record_tool_call(call);
             }
         }
+        file_uses(self.state.session_mut(), done);
     }
 
     /// The one place a turn's spend is recorded. The session keeps its own

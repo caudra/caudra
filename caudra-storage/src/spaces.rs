@@ -25,7 +25,7 @@ use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
-use crate::sessions::{PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
+use crate::sessions::{ItemUse, PermissionMode, SessionDatabase, SessionError, from_i64, to_i64};
 use crate::topics::{MAX_TOPIC_BYTES, parse_topic};
 use crate::{StateDir, StorageError};
 use limits::{Limits, LimitsError, MICROS_PER_USD};
@@ -128,9 +128,8 @@ CREATE TABLE session_uses (
     session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     kind       TEXT NOT NULL,
     item       TEXT NOT NULL,
-    outcome    TEXT NOT NULL CHECK(outcome IN ('allowed', 'asked', 'blocked')),
-    count      INTEGER NOT NULL CHECK(count > 0),
-    PRIMARY KEY(session_id, kind, item, outcome)
+    blocked_by TEXT NOT NULL,
+    PRIMARY KEY(session_id, kind, item, blocked_by)
 ) STRICT, WITHOUT ROWID;
 INSERT INTO spaces (id, parent, name, created_ms) VALUES
     ('spc_00000000000000000000000001', NULL, 'All spaces', 0),
@@ -2293,6 +2292,19 @@ pub(crate) fn session_space(
         .query_row(params![session.as_bytes().as_slice()], |row| row.get(0))
         .optional()?;
     space.flatten().map(|space| parse_space(&space)).transpose()
+}
+
+/// Reads `kind`, `item` and `nullif(blocked_by, '')`, in columns that begin at
+/// `first`.
+pub(crate) fn item_use(row: &Row<'_>, first: usize) -> Result<ItemUse, SessionError> {
+    Ok(ItemUse {
+        kind: row.get(first)?,
+        item: row.get(first + 1)?,
+        blocked_by: row
+            .get::<_, Option<String>>(first + 2)?
+            .map(|space| parse_space(&space))
+            .transpose()?,
+    })
 }
 
 /// As [`Spaces::resolve`] answers it. General is never deleted, so it costs no

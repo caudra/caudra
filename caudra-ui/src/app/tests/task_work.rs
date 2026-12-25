@@ -1,4 +1,6 @@
 use super::*;
+use caudra_config::limits::{Blocked, LimitPart, ModelUse};
+use caudra_config::spaces::SpaceContext;
 use test_case::test_case;
 
 const TODO_NEXT_CALL: &str = "sticky-todo-next-call";
@@ -906,6 +908,57 @@ fn turn_complete_accumulates_usage_by_model() {
     let sub = &by_model[&format!("{TEST_PROVIDER}/sub-model")];
     assert_eq!(sub.input, 200);
     assert_eq!(sub.output, 75);
+}
+
+#[test_case(agent_msg; "in_the_main_chat")]
+#[test_case(|event| subagent_msg(event, TASK_ID, None); "in_a_subagent")]
+fn a_finished_turn_files_its_account_and_blocks(message: fn(AgentEvent) -> Msg) {
+    const MODEL: &str = "blocked-model";
+    const ACCOUNT: &str = "work";
+
+    let mut app = app_with_subagent();
+    let space = SpaceContext::detached();
+    app.permissions.enter(&space);
+    let blocked = |part, item: &str| {
+        space.refuse(Refusal::Blocked(Blocked {
+            part,
+            item: item.to_owned(),
+            by: LevelOwner::Space {
+                id: GENERAL,
+                name: String::new(),
+            },
+        }))
+    };
+    let mut turn = turn_complete(TokenUsage::default(), MODEL, None);
+    if let AgentEvent::TurnComplete(turn) = &mut turn {
+        turn.provider_account = Some(ACCOUNT.into());
+    }
+    let tool = blocked(LimitPart::Tool, SHELL_TOOL_NAME);
+    let mut refused = ToolDoneEvent::error("refused".into(), String::new());
+    refused.output = ToolOutput::Plain(TextOutput::refused(tool.to_string(), &tool));
+    let model = blocked(LimitPart::Model(ModelUse::Chat), MODEL).to_string();
+    for event in [
+        turn,
+        AgentEvent::ToolDone(Box::new(refused)),
+        AgentEvent::Error { message: model },
+    ] {
+        app.update(message(event));
+    }
+
+    let uses = app.state.session.uses().iter();
+    assert_eq!(
+        uses.map(|used| (used.kind.as_str(), used.item.as_str(), used.blocked_by))
+            .collect::<Vec<_>>(),
+        [
+            ("models.chat", MODEL, Some(GENERAL)),
+            (
+                "provider_accounts",
+                &*format!("{TEST_PROVIDER}:{ACCOUNT}"),
+                None
+            ),
+            ("tools", SHELL_TOOL_NAME, Some(GENERAL)),
+        ]
+    );
 }
 
 #[test]

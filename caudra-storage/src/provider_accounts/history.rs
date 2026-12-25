@@ -8,6 +8,7 @@ use rusqlite::{Transaction, params};
 use crate::endpoint_usage::{EndpointOwner, endpoints_counted_under};
 use crate::provider_rename::RENAME_ACTOR;
 use crate::sessions::{SessionDatabase, SessionError};
+use crate::spaces::limits::{ACCOUNT_SEPARATOR, PROVIDER_ACCOUNTS};
 use crate::spaces::rewrite_limits;
 use crate::{StateClass, StateDir, StorageError};
 
@@ -78,6 +79,15 @@ fn move_rows(
         "UPDATE inference_attempts SET account = ?3 \
          WHERE provider IN (SELECT value FROM json_each(?1)) AND account = ?2",
         params![keys, from, to],
+    )?;
+    transaction.execute(
+        &format!(
+            "UPDATE OR REPLACE session_uses \
+             SET item = substr(item, 1, length(item) - length(?2)) || ?3 \
+             WHERE kind = ?4 AND item IN \
+                 (SELECT value || '{ACCOUNT_SEPARATOR}' || ?2 FROM json_each(?1))"
+        ),
+        params![keys, from, to, PROVIDER_ACCOUNTS],
     )?;
     let switched_from = transaction.execute(
         "UPDATE provider_account_switches SET from_provider_account = ?3 \
