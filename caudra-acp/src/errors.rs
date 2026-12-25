@@ -3,6 +3,7 @@ use std::path::Path;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, ErrorCode, SessionId};
 use caudra_agent::session::control::ControlError;
+use caudra_config::limits::Refusal;
 use caudra_providers::UserFailure;
 use caudra_providers::provider_accounts::RefusedProviderAccount;
 use serde::de::DeserializeOwned;
@@ -44,7 +45,9 @@ pub(crate) const DATA_PROVIDER: &str = "provider";
 pub(crate) const DATA_PROVIDER_ACCOUNT: &str = "providerAccount";
 pub(crate) const DATA_HUB_PROVIDER_ACCOUNT: &str = "hubProviderAccount";
 pub(crate) const DATA_RENEWABLE: &str = "renewable";
+pub(crate) const DATA_REFUSAL: &str = "refusal";
 pub(crate) const SIGN_IN_REFUSED_KIND: &str = "signInRefused";
+pub(crate) const LIMIT_REFUSED_KIND: &str = "limitRefused";
 pub(crate) const RATE_LIMIT_KIND: &str = "rate_limit";
 pub(crate) const PLAN_CHOICE_NEEDED: &str = "the prompt would run in Plan behind work running outside Plan; send it again with _meta.caudra.planChoice \"queue\" to run it next or \"stop\" to stop that work";
 pub(crate) const PLAN_CHOICE_KIND: &str = "planChoice";
@@ -99,6 +102,19 @@ pub(crate) fn sign_in_refused(refused: Option<&RefusedProviderAccount>) -> AcpEr
         data[DATA_HUB_PROVIDER_ACCOUNT] = json!(hub_name);
     }
     described(ErrorCode::AuthRequired, AUTH_REQUIRED_DETAILS, data)
+}
+
+/// A turn that ended on a `refusal`, which a client can offer to lift.
+pub(crate) fn limit_refused(text: &str, refusal: &Refusal) -> AcpError {
+    described(
+        ErrorCode::InternalError,
+        text,
+        json!({
+            DATA_DETAILS: text,
+            DATA_KIND: LIMIT_REFUSED_KIND,
+            DATA_REFUSAL: refusal,
+        }),
+    )
 }
 
 /// A failure the agent or its provider reported, coded for what the client
@@ -316,12 +332,17 @@ pub(crate) fn parse_params<T: DeserializeOwned>(raw: &Value) -> Result<T, AcpErr
 mod tests {
     use caudra_agent::headless::RewindError;
     use caudra_agent::session::anchor::AnchorError;
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart, ModelUse};
     use caudra_providers::HistoryProjectionError;
-    use caudra_storage::id::MessageId;
+    use caudra_storage::id::{MessageId, SpaceId};
+    use caudra_storage::spaces::limits::{BlockedCall, Budget, BudgetPeriod};
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL};
+    use jiff::civil::date;
     use test_case::test_case;
 
     use super::*;
     use crate::native::WireControlError;
+    use crate::test_support::{OFFLINE_SPEC, spaces_fixture};
 
     const LOGIN_MISSING: &str = "no saved credentials for 'xai' — run `caudra auth login xai`";
     const REJECTED: &str =
@@ -360,6 +381,85 @@ mod tests {
 
         assert_eq!((in_process.code, across.code), (code, code));
         assert_eq!(across.message, in_process.message);
+    }
+
+    /// What the web client parses: each kind of refusal, every part of the limits, and every
+    /// owner of a limit.
+    #[test]
+    fn a_refused_turn_speaks_what_the_web_client_reads() {
+        let space = |id: SpaceId, name: &str| LevelOwner::Space {
+            id,
+            name: name.to_owned(),
+        };
+        let general = space(GENERAL, "General");
+        let blocked = [
+            (LimitPart::Tool, "shell"),
+            (LimitPart::Website, "example.com"),
+            (LimitPart::Model(ModelUse::Chat), OFFLINE_SPEC),
+            (LimitPart::Model(ModelUse::Decision), OFFLINE_SPEC),
+            (LimitPart::Model(ModelUse::Embedding), OFFLINE_SPEC),
+            (LimitPart::Model(ModelUse::Image), OFFLINE_SPEC),
+            (LimitPart::ProviderAccount, "openai:work"),
+            (LimitPart::Profile, "reviewer"),
+            (LimitPart::Skill, "deploy"),
+            (LimitPart::McpServer, "github"),
+            (LimitPart::Connection, "jira:alice"),
+            (LimitPart::Repository, "caudra/caudra"),
+        ]
+        .map(|(part, item)| {
+            Refusal::Blocked(Blocked {
+                part,
+                item: item.to_owned(),
+                by: general.clone(),
+            })
+        });
+        let others = [
+            Refusal::BlockedCall {
+                call: BlockedCall {
+                    tool: "shell".to_owned(),
+                    scope: "git push *".to_owned(),
+                },
+                by: space(ALL_SPACES, "All spaces"),
+            },
+            Refusal::Unnamed {
+                part: LimitPart::Repository,
+                by: LevelOwner::Agent("reviewer".to_owned()),
+            },
+            Refusal::Paused {
+                by: general.clone(),
+            },
+            Refusal::Spent {
+                by: LevelOwner::Task("scout".to_owned()),
+                budget: Budget {
+                    usd: Some(2.5),
+                    tokens: Some(200_000),
+                    per: BudgetPeriod::Week,
+                },
+                next: date(2026, 11, 2),
+            },
+            Refusal::Unpriced {
+                by: general.clone(),
+                model: OFFLINE_SPEC.to_owned(),
+            },
+            Refusal::Gone,
+            Refusal::Unreadable {
+                error: "database is locked".to_owned(),
+            },
+        ];
+        let told = blocked
+            .into_iter()
+            .chain(others)
+            .map(|refusal| {
+                let sentence = refusal.to_string();
+                let error = limit_refused(&sentence, &refusal);
+                assert_eq!(error.message, sentence);
+                let mut data = error.data.unwrap();
+                assert_eq!(data[DATA_DETAILS], sentence);
+                assert_eq!(data[DATA_KIND], LIMIT_REFUSED_KIND);
+                data[DATA_REFUSAL].take()
+            })
+            .collect();
+        spaces_fixture("refusals", &Value::Array(told));
     }
 
     /// Clients read the number, not the name: -32000 is what starts sign-in.

@@ -546,7 +546,9 @@ fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
     let allowed = space
         .current()
         .and_then(|space| Ok(space.limits().check(LimitPart::McpServer, server)?));
-    allowed.err().map(|refusal| refusal.to_string())
+    allowed
+        .err()
+        .map(|refusal| space.refuse(refusal).to_string())
 }
 
 #[derive(Default)]
@@ -3762,6 +3764,7 @@ mod tests {
             blocked_server(&space, RELOAD_SERVER),
             Some(Refusal::Gone.to_string())
         );
+        assert!(space.refusal_in(&Refusal::Gone.to_string()).is_some());
     }
 
     #[test]

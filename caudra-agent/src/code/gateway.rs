@@ -52,6 +52,7 @@ use super::types::{Fallback, Param, Type};
 use crate::agent::change_recording::{self, Recording};
 use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
+use crate::mcp::SEPARATOR;
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
 use crate::mcp::code::naming::closest;
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
@@ -709,6 +710,10 @@ impl Gateway {
             } = ending;
             call.status = status;
             call.failure = failure;
+            call.refusal = error
+                .as_deref()
+                .and_then(|error| self.0.ctx.space.refusal_in(error))
+                .map(Box::new);
             call.error = error;
             call.hosted = hosted;
             call.output = output.map(|mut output| {
@@ -1360,15 +1365,27 @@ impl Gateway {
         if let Err(spent) = self.within_allowance() {
             return Some(spent);
         }
-        let params: Vec<&str> = member.params.iter().map(|param| param.name).collect();
-        let index = self.begin(CodeCall {
-            server: doc.namespace.to_owned(),
-            tool: member.name.to_owned(),
-            called_as: doc.qualified(member),
-            input: bind(member.name, &params, call).map_or(Value::Null, Value::Object),
-            ..CodeCall::default()
-        });
+        let index = self.begin(unplanned_row(doc, call));
         self.refused(index, Instant::now(), refusal).err()
+    }
+
+    /// Hands on why `call` got no plan. A module that found the call refused by the session's
+    /// space leaves a row, where the user can lift that; the model reads only what the call throws.
+    fn unplanned(&self, doc: &ModuleDoc, call: &ScriptCall, error: ScriptError) -> ScriptError {
+        let ctx = &self.0.ctx;
+        if !ctx.call_allowance.is_spent() && ctx.space.refusal_in(&error.message).is_some() {
+            let index = self.begin(unplanned_row(doc, call));
+            self.settle(
+                index,
+                Instant::now(),
+                Ending {
+                    status: CodeCallStatus::Refused,
+                    error: Some(error.message.clone()),
+                    ..Ending::default()
+                },
+            );
+        }
+        error
     }
 
     /// Which calls of the module `doc` describes the session's space blocks.
@@ -1634,26 +1651,30 @@ impl ScriptHost for Gateway {
             Ok(module) => module,
             Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
-        let refused = self
-            .blocked(module.doc(), &call)
-            .or_else(|| self.unread(module.doc(), &call));
+        let doc = module.doc();
+        let refused = self.blocked(doc, &call).or_else(|| self.unread(doc, &call));
         if let Some(refusal) = refused {
             return ScriptInvocation::Ready(Err(refusal));
         }
-        let namespace = module.doc().namespace;
+        let namespace = doc.namespace;
         let timeout = call.timeout;
+        let asked = call.clone();
         match module.prepare(&self.0.ctx, call) {
             Prepared::Answer(invocation) => invocation,
             Prepared::Plan(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan?, timeout).await
+                    let plan = plan.map_err(|error| gateway.unplanned(doc, &asked, error))?;
+                    gateway.execute(namespace, *plan, timeout).await
                 }))
             }
             Prepared::Later(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan.await?, timeout).await
+                    let plan = plan
+                        .await
+                        .map_err(|error| gateway.unplanned(doc, &asked, error))?;
+                    gateway.execute(namespace, *plan, timeout).await
                 }))
             }
             Prepared::Tool(plan) => {
@@ -1869,6 +1890,25 @@ fn guard_name(module: &str, row: &CodeCall) -> String {
     format!("{module}{GUARD_NAME_SEPARATOR}{call}")
 }
 
+/// The row of a call its module planned none for. The tool of a server or an app takes one object
+/// of options, and `doc` lists what any other call takes.
+fn unplanned_row(doc: &ModuleDoc, call: &ScriptCall) -> CodeCall {
+    let server = call.namespace.clone().unwrap_or_default();
+    let listed = doc.member(&call.name).filter(|_| server == doc.namespace);
+    CodeCall {
+        tool: call.name.clone(),
+        called_as: format!("{server}{SEPARATOR}{}", call.name),
+        input: match listed {
+            Some(member) => {
+                bind(member.name, &member.param_names(), call).map_or(Value::Null, Value::Object)
+            }
+            None => Value::Object(call.kwargs.clone()),
+        },
+        server,
+        ..CodeCall::default()
+    }
+}
+
 /// The name limits and guards know a call of the `member` that `doc` lists by.
 pub(crate) fn member_call(doc: &ModuleDoc, member: &str) -> String {
     format!("{}{GUARD_NAME_SEPARATOR}{member}", doc.namespace)
@@ -2037,7 +2077,9 @@ mod tests {
     use crate::code::history::{self, UNSAVED};
     use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
-    use crate::code::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER, SEARCH_HELPER};
+    use crate::code::names::{
+        DECIDE_HELPER, DECISIONS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER, SEARCH_HELPER,
+    };
     use crate::code::runner::ScriptException;
     use crate::code::runner::{ReplState, ScriptRunner, install};
     use crate::code::types::TS_MEMBER_INDENT;
@@ -2045,7 +2087,8 @@ mod tests {
     use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
     use crate::mcp::{
-        McpSession, SEPARATOR, STUB_AUTHORITY, recognised_stub_session, stub_session_replying,
+        McpSession, STUB_AUTHORITY, recognised_stub_session, start_with_config,
+        stub_session_replying,
     };
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
@@ -2073,6 +2116,7 @@ mod tests {
     const LOOKUP_TOOL: &str = "stub.lookup";
     const WHOLE_SERVER: &str = "stub.*";
     const OTHER_TOOL: &str = "stub.other";
+    const RESOURCE: &str = "stub://status";
     /// A definition of the stub server other than the one it runs.
     const OTHER_AUTHORITY: &str = "global-authority";
     const LOOKUP_RESULT: &str = "the kitchen light is on";
@@ -3219,7 +3263,53 @@ mod tests {
             panic!("one row: {rows:?}");
         };
         assert_eq!(row.status, CodeCallStatus::Refused);
+        assert_eq!(row.refusal.as_deref(), Some(&refusal));
         assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
+    }
+
+    /// A session shows no server its space blocks, unless the limits changed since. Only the module
+    /// can tell which server a call uses, so it refuses while it plans.
+    #[test_case(NAMESPACE, LOOKUP, &[], json!({}), r#"MCP server `stub` is not connected (failed: The task "scout" blocks the MCP server stub)"# ; "a_servers_tool")]
+    #[test_case(MCP_MODULE, READ_RESOURCE_HELPER, &[NAMESPACE, RESOURCE], json!({"server": NAMESPACE, "uri": RESOURCE}), r#"The task "scout" blocks the MCP server stub"# ; "a_servers_resource")]
+    fn a_call_refused_before_its_plan_keeps_its_refusal(
+        namespace: &str,
+        name: &str,
+        args: &[&str],
+        input: Value,
+        text: &str,
+    ) {
+        let limits = json!({"mcp_servers": {"except": [NAMESPACE]}});
+        let unlimited = SpaceContext::detached();
+        let space = unlimited
+            .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let config = json!({"mcp": {NAMESPACE: {"command": [LOOKUP]}}});
+        let server = start_with_config(serde_json::from_value(config).unwrap(), &space).unwrap();
+        let server = McpSession::new(server, &unlimited);
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = space.clone();
+        let allowance = ctx.call_allowance.clone();
+        let gateway = Gateway::new(ctx, vec![Arc::new(McpModule::new(server))]);
+        let call = ScriptCall {
+            args: args.iter().map(|arg| json!(arg)).collect(),
+            ..plain_call(namespace, name)
+        };
+
+        let error = smol::block_on(invoke(&gateway, call.clone())).unwrap_err();
+
+        assert_eq!(error.message, text);
+        let rows = gateway.finish();
+        let [row] = rows.as_slice() else {
+            panic!("one row: {rows:?}");
+        };
+        let refusal = space.check(LimitPart::McpServer, NAMESPACE).unwrap_err();
+        assert_eq!(row.refusal.as_deref(), Some(&refusal));
+        assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
+        assert_eq!(row.input, input);
+
+        allowance.spend();
+        smol::block_on(invoke(&gateway, call)).unwrap_err();
+        assert!(gateway.finish().is_empty());
     }
 
     #[test_case(json!({}), Ok(()) ; "nobody_is_asked")]

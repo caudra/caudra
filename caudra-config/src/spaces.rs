@@ -912,6 +912,9 @@ mod tests {
         assert!(within.is_restrictive());
         assert!(within.allows("lab/small"));
         assert!(!within.allows("other/small") && !within.allows(MODEL));
+        assert!(held(&session.refusals).is_empty());
+        let refused = within.check("other/small").unwrap_err().to_string();
+        assert!(session.refusal_in(&refused).is_some());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! refusal and accounting, an MCP answer's helper. Those variants, and the
 //! `code` run whose calls nest whole cards, are mirrored.
 
+use caudra_config::limits::Refusal;
 use caudra_providers::DocumentSource;
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
@@ -198,6 +199,8 @@ wire_struct!(WireCodeCall from CodeCall {
     output: Option<WireMcpOutput>,
     error: Option<String>,
     failure: Option<ToolFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal: Option<Box<Refusal>>,
     duration_ms: u64,
     interactions: Vec<McpInteraction>,
     helper: Option<McpHelper>,

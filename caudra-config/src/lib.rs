@@ -4020,11 +4020,20 @@ impl ModelPolicy {
                 .is_some_and(|space| space.held().limits().limits_part(CHAT_MODEL))
     }
 
+    /// [`Self::check`] for picking from many models, which notes no refusal.
     pub fn allows(&self, spec: &str) -> bool {
-        self.check(spec).is_ok()
+        self.judge(spec).is_ok()
     }
 
     pub fn check(&self, spec: &str) -> Result<(), ModelRefusal> {
+        self.judge(spec).inspect_err(|refusal| {
+            if let (ModelRefusal::Space(blocked), Some(space)) = (refusal, &self.space) {
+                space.refuse(blocked.clone().into());
+            }
+        })
+    }
+
+    fn judge(&self, spec: &str) -> Result<(), ModelRefusal> {
         let listed = !self.has_allowed_models || self.allowed.is_match(spec);
         if !listed || self.excluded.is_match(spec) {
             return Err(ModelRefusal::Settings(spec.to_owned()));

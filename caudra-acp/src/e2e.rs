@@ -28,6 +28,7 @@ use caudra_agent::tools::{
     ToolExecResult, ToolInvocation, ToolRegistry, VIEW_IMAGE_TOOL_NAME,
 };
 use caudra_agent::{AgentConfig, ToolOutput};
+use caudra_config::limits::Refusal;
 use caudra_config::{ModelPolicy, ResumeInterrupted};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -240,10 +241,13 @@ enum Reply {
         name: &'static str,
         input: Value,
     },
+    /// Fails, as a provider does whose only account a space blocks.
+    Refused(Refusal),
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
 /// one when none is queued. A request for a title is answered at once.
+#[derive(Clone)]
 struct ScriptedModel {
     replies: Receiver<Reply>,
     requests: Sender<()>,
@@ -384,6 +388,7 @@ impl Provider for ScriptedModel {
                     smol::future::pending().await
                 }
                 Reply::Hang => smol::future::pending().await,
+                Reply::Refused(refusal) => return Err(refusal.into()),
             };
             Ok(scripted_response(vec![content], stop_reason))
         })
