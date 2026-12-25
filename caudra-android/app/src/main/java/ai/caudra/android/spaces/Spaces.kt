@@ -33,6 +33,8 @@ private const val PATH = "/api/spaces"
 private const val GENERAL = "spc_00000000000000000000000002"
 private const val STALE = 412
 private const val UNCONFIRMED = "Could not confirm the change. Refresh the spaces before you try again."
+private const val NOT_DOLLARS = "Write the dollars as a number, such as 20 or 7.50."
+private const val NOT_TOKENS = "Write the tokens as a whole number, such as 5,000,000."
 
 internal enum class Period(val now: String, val each: String) { DAY("today", "a day"), WEEK("this week", "a week"), MONTH("this month", "a month") }
 
@@ -116,6 +118,20 @@ internal fun tokensIn(text: String): Long? = text.filterNot { it == ',' || it.is
 
 /** Whether a raise may put `new` in the place of `now`. An amount the budget does not have stays out of it. */
 private fun <T : Comparable<T>> fits(now: T?, spent: T, new: T?) = if (now == null) new == null else new != null && new >= now && new > spent
+
+/** Why `new` does not fit, for its field. An amount nobody changed shows nothing there, even when it is spent. */
+private fun <T : Comparable<T>> raiseProblem(now: T, spent: T, new: T?, unread: String, shown: (T) -> String): String? = when {
+    new == null -> unread
+    new == now || fits(now, spent, new) -> null
+    spent < now -> "This is less than the budget now."
+    else -> "Write more than the ${shown(spent)} that were spent."
+}
+
+internal fun dollarsProblem(space: Space, new: Double?): String? =
+    space.budget?.usd?.let { raiseProblem(it, space.spent.usd, new, NOT_DOLLARS, ::cents) }
+
+internal fun tokensProblem(space: Space, new: Long?): String? =
+    space.budget?.tokens?.let { now -> raiseProblem(now, space.spent.tokens, new, NOT_TOKENS) { "${count(it)} tokens" } }
 
 /** The limits of `space` with `raised` as the amounts of its budget, null while that does not raise them above what was spent. */
 internal fun raisedLimits(space: Space, raised: Budget): JSONObject? {

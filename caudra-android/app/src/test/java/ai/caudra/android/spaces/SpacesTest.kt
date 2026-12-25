@@ -71,6 +71,22 @@ class SpacesTest {
         assertFalse(spent.takes("40", "5,000,000"))
     }
 
+    @Test fun anAmountThatIsTooLowSaysWhy() {
+        val budget = """{"budget":{"usd":20.0,"tokens":5000000,"per":"week"}}"""
+        fun Space.problems(usd: String, tokens: String) = listOf(dollarsProblem(this, dollarsIn(usd)), tokensProblem(this, tokensIn(tokens)))
+        val fine = listOf(null, null)
+        val working = limited(budget)
+        assertEquals(fine, working.problems("20", "5,000,000"))
+        assertEquals(fine, working.problems("20.01", "5,000,001"))
+        assertEquals(List(2) { "This is less than the budget now." }, working.problems("12", "4,999,999"))
+        assertEquals(listOf("Write the dollars as a number, such as 20 or 7.50.", "Write the tokens as a whole number, such as 5,000,000."), working.problems("", "a lot"))
+
+        val spent = limited(budget, usd = 20.3, tokens = 5_200_000)
+        assertEquals(fine, spent.problems("20", "5,000,000"))
+        assertEquals(fine, spent.problems("20.31", "5,200,001"))
+        assertEquals(listOf("Write more than the $20.30 that were spent.", "Write more than the 5,200,000 tokens that were spent."), spent.problems("20.30", "1"))
+    }
+
     @Test fun allowNamesTheEntriesThatGo() {
         val release = tree.spaces.last()
         val limits = "This changes the limits for every session in this space and its inner spaces."
