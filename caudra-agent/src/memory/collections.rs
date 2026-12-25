@@ -18,12 +18,13 @@ use caudra_storage::memory_collections::{
     Collection, CollectionMeta, LOCAL_COLLECTION, LOCAL_DESCRIPTION,
 };
 use caudra_storage::memory_journal::MemoryJournal;
+use caudra_storage::project_identity::ProjectResolver;
 use caudra_storage::projects::project_subdir;
 use caudra_storage::spaces::{Access, ItemKind};
 use tracing::warn;
 
 use super::audience::Audience;
-use super::store::{MemoryError, MemoryStore};
+use super::store::{MemoryError, MemoryStore, local_id_of_scope};
 use super::tree::{Block, VIEW};
 use super::visibility::{self, RecordedProjects, local_access, session_resolver};
 use crate::decisions::memory_placement::{Choice, Placement};
@@ -155,7 +156,7 @@ impl Collections {
             .filter_map(|meta| Visible::new(&view, meta, |own| Some(read(own.subdir()))))
             .collect();
         Ok(Self {
-            access: local_access(&projects, cwd, &view),
+            access: notes_access(&projects, cwd, Some(&local), &view),
             local: Some(local),
             visible,
             seat: None,
@@ -199,7 +200,11 @@ impl Collections {
                     .into_iter()
                     .filter_map(|meta| Visible::new(&view, meta, store))
                     .collect();
-                (local_access(&*session_resolver(state), cwd, &view), visible)
+                let resolver = session_resolver(state);
+                (
+                    notes_access(&*resolver, cwd, local.as_ref(), &view),
+                    visible,
+                )
             }
             None => (None, Vec::new()),
         };
@@ -254,7 +259,7 @@ impl Collections {
         let resolver = session_resolver(&seat.state);
         self.access = view
             .as_ref()
-            .and_then(|view| local_access(&*resolver, &seat.cwd, view));
+            .and_then(|view| notes_access(&*resolver, &seat.cwd, self.local.as_ref(), view));
         let selected = match (&view, self.visible.first()) {
             (Some(view), Some(first)) => rows_now(&first.shared.store)
                 .map(|(rows, reads)| visibility::select(&*resolver, &seat.cwd, view, rows, &reads))
@@ -547,6 +552,16 @@ impl Collections {
     }
 }
 
+/// What a session at `cwd` may do with the notes in `local`.
+fn notes_access(
+    resolver: &dyn ProjectResolver,
+    cwd: &Path,
+    local: Option<&Arc<MemoryStore>>,
+    view: &SpaceView,
+) -> Option<Access> {
+    local_access(resolver, cwd, local_id_of_scope(local?.scope())?, view)
+}
+
 /// Every shared row and when each collection's notes were last read.
 fn rows_now(
     store: &MemoryStore,
@@ -823,6 +838,7 @@ pub(crate) mod tests {
         CollectionDraft, CreatedBy, DEFAULT_COLLECTION, DEFAULT_DESCRIPTION,
     };
     use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
+    use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
     use tempfile::TempDir;
@@ -830,7 +846,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::memory::store::{Source, collection_dir};
-    use crate::spaces::tests::space;
+    use crate::projects;
+    use crate::spaces::tests::{Fixture, space};
+    use crate::worktree::git::fixture::{Repository, git};
 
     const WORK: &str = "work";
     pub(crate) const PRIVATE: &str = "private";
@@ -1160,6 +1178,33 @@ pub(crate) mod tests {
         assert!(!rendered.contains(LAST_NOTE));
         assert_eq!(view_range(&rendered), Some(0..rendered.len()));
         assert_eq!(collections.names().collect::<Vec<_>>(), [TEAM]);
+    }
+
+    #[test]
+    fn notes_of_a_folder_stay_with_general_when_a_repository_claims_it() {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let repository = Repository::new();
+        let (state, main) = (&spaces.state, &repository.root);
+        projects::bind(state, main, spaces.project, DecidedBy::Operator).unwrap();
+        let folder = repository.sibling(WORK);
+        fs::create_dir(&folder).unwrap();
+        let notes = MemoryStore::for_cwd(state, &folder).unwrap();
+        let mut sessions = [GENERAL, spaces.home].map(|space| {
+            let space = spaces.context(space);
+            Collections::open(state, &folder, Some(Arc::clone(&notes)), &space)
+        });
+        let mut opened = || {
+            sessions.each_mut().map(|collections| {
+                collections.revisit();
+                collections.local().is_some()
+            })
+        };
+        assert_eq!(opened(), [true, false]);
+
+        let claimed = folder.to_str().unwrap();
+        git(main, &["worktree", "add", "--quiet", "--detach", claimed]);
+
+        assert_eq!(opened(), [true, false]);
     }
 
     #[test_case(Access::Home, "", true, true ; "its_own")]

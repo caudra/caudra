@@ -104,6 +104,14 @@ impl ProjectResolver for Resolver {
         self.project_at(cwd, space, now_millis())
     }
 
+    fn project_of(&self, local_id: &str) -> Option<ProjectId> {
+        self.with_registry(|registry| Ok(registry.project_of(local_id)?))
+            .unwrap_or_else(|error| {
+                warn!(local_id, %error, "cannot read the folder's project");
+                None
+            })
+    }
+
     fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
         self.with_registry(|registry| Ok(registry.canonical(*a)? == registry.canonical(*b)?))
             .unwrap_or_else(|error| {

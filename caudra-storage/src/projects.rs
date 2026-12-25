@@ -23,7 +23,7 @@ use caudra_workspace::ProjectKey;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::checkout::{self, Checkout};
+use crate::checkout::{self, Checkout, RepositoryKey};
 use crate::local_documents::MEMORIES_DIR;
 use crate::paths::ensure_private_dir;
 use crate::plans::PLANS_DIR;
@@ -199,7 +199,7 @@ fn holds_files(directory: &Path) -> bool {
 pub fn local_project_id(cwd: &Path) -> String {
     linked_checkout(cwd).map_or_else(
         || project_id(&project_root(cwd)),
-        |checkout| shared_id(&checkout),
+        |checkout| repository_project_id(checkout.repository.as_path()),
     )
 }
 
@@ -207,15 +207,17 @@ fn linked_checkout(cwd: &Path) -> Option<Checkout> {
     checkout::discover(cwd).filter(Checkout::is_linked)
 }
 
-/// The main checkout's id. A bare repository is named for the repository plus
+/// The id of the main checkout of the repository whose canonical git common
+/// directory is `common`. A bare repository is named for the repository plus
 /// `.git`, which names nothing a reader looks for, so its id drops the suffix.
-fn shared_id(checkout: &Checkout) -> String {
-    let name = root_basename(&checkout.main_root);
+pub fn repository_project_id(common: &Path) -> String {
+    let main_root = RepositoryKey::recorded(common.to_path_buf()).main_root();
+    let name = root_basename(&main_root);
     let name = match name.strip_suffix(GIT_MARKER) {
-        Some(repository) if checkout.is_bare() => repository,
+        Some(repository) if main_root == common => repository,
         _ => name,
     };
-    named_id(name, &checkout.main_root)
+    named_id(name, &main_root)
 }
 
 /// A project's own corner of the scratch root, keyed on its checkout rather
@@ -266,7 +268,8 @@ pub fn adopt_checkout_state(state_dir: &StateDir, cwd: &Path) -> Result<AdoptRep
     let Some(checkout) = linked_checkout(cwd) else {
         return Ok(AdoptReport::default());
     };
-    let shared = Path::new(PROJECTS_DIR).join(shared_id(&checkout));
+    let shared_id = repository_project_id(checkout.repository.as_path());
+    let shared = Path::new(PROJECTS_DIR).join(&shared_id);
     let own_root = project_root(cwd);
     let mut import = Import {
         persistent: state_dir.persistent_path(),

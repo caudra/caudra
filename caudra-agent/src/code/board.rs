@@ -8,8 +8,10 @@ use caudra_config::{ToolKey, spaces::SpaceContext};
 use caudra_storage::{
     StateDir,
     board::{Board, BoardCard, BoardError, BoardLane, CardEdit, LinkKind, NewCard, Placement},
+    checkout,
     id::{Card, CardId, LaneId, SessionId},
     origin_spool::OriginSpool,
+    projects::{local_project_id, repository_project_id},
     sessions::{SessionDatabase, private_sessions},
     spaces::Access,
 };
@@ -241,11 +243,12 @@ impl HostModule for BoardModule {
             let read_only = operation.read_only();
             let (registry, folder) = (state.clone(), cwd.clone());
             let repository = smol::unblock(move || {
+                let repository = repository_key(&folder)
+                    .map_err(|error| runtime(format!("{NO_REPOSITORY}: {error}")))?;
                 if !read_only {
-                    check_access(&space, &registry, &folder, read_only)?;
+                    check_access(&space, &registry, &folder, &repository, read_only)?;
                 }
-                repository_key(&folder)
-                    .map_err(|error| runtime(format!("{NO_REPOSITORY}: {error}")))
+                Ok::<_, ScriptError>(repository)
             })
             .await?;
             let permission = if read_only {
@@ -268,7 +271,7 @@ impl HostModule for BoardModule {
                 run: Box::new(move |ctx| {
                     Box::pin(async move {
                         let value = smol::unblock(move || {
-                            check_access(&ctx.space, &state, &cwd, read_only)?;
+                            check_access(&ctx.space, &state, &cwd, &repository, read_only)?;
                             let database = SessionDatabase::open_state(&state).map_err(runtime)?;
                             database
                                 .local_session_cwd(session)
@@ -299,21 +302,37 @@ impl HostModule for BoardModule {
     }
 }
 
-/// Refuses what the agents of `space` may not do with the board of the folder
-/// `cwd`, which follows the folder's project. A change is checked before the
-/// user is asked about it, and every call once it runs.
+/// Refuses what the agents of `space` may not do with the board `repository`
+/// that the folder `cwd` shows, which follows the project of its repository. A
+/// change is checked before the user is asked about it, and every call once it
+/// runs.
 fn check_access(
     space: &SpaceContext,
     state: &StateDir,
     cwd: &Path,
+    repository: &Path,
     read_only: bool,
 ) -> Result<(), ScriptError> {
     let refused = |reason| Err(ScriptError::new(ScriptErrorKind::Permission, reason));
     let view = space.current()?;
-    match local_access(&*session_resolver(state), cwd, &view) {
+    let folder = folder_of(cwd, repository);
+    match local_access(&*session_resolver(state), cwd, &folder, &view) {
         None => refused(NO_ACCESS),
         Some(Access::Read) if !read_only => refused(READ_SHARE),
         Some(_) => Ok(()),
+    }
+}
+
+/// The id of the folder whose board `repository` is. That is not the one `cwd`
+/// is in when its `.git` file leads to a repository that does not list it.
+fn folder_of(cwd: &Path, repository: &Path) -> String {
+    let own = match checkout::discover(cwd) {
+        Some(checkout) => checkout.repository.as_path() == repository,
+        None => cwd.canonicalize().is_ok_and(|cwd| cwd == repository),
+    };
+    match own {
+        true => local_project_id(cwd),
+        false => repository_project_id(repository),
     }
 }
 
@@ -676,6 +695,7 @@ fn value_error(message: impl ToString) -> ScriptError {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         path::{Path, PathBuf},
         process::Command,
         sync::Arc,
@@ -685,11 +705,11 @@ mod tests {
     use caudra_storage::{
         StateDir,
         board::{CardRef, LinkKind, NewCard, RefKind},
-        id::{CardId, SessionId, SessionRef},
+        id::{CardId, SessionId, SessionRef, SpaceId},
         origin_spool::{OriginSpool, SpoolEvent},
         project_registry::DecidedBy,
         sessions::{SessionDatabase, SessionLease},
-        spaces::{Access, ItemKind},
+        spaces::{Access, GENERAL, ItemKind},
     };
     use serde_json::{Map, Value, json};
     use tempfile::TempDir;
@@ -709,8 +729,10 @@ mod tests {
         },
         history::tests::seed,
         permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode},
+        projects,
         spaces::tests::Fixture as SpaceFixture,
         tools::{ToolContext, ToolFailure, test_support::stub_ctx_with_permissions},
+        worktree::git::fixture::Repository,
     };
 
     const TITLE: &str = "Fix login";
@@ -799,6 +821,10 @@ mod tests {
     /// folder's project, which belongs to another one.
     fn from_another_space(access: Option<Access>) -> [ScriptReply; 2] {
         let (spaces, ctx) = sharing(access);
+        read_and_write(&spaces, ctx)
+    }
+
+    fn read_and_write(spaces: &SpaceFixture, ctx: ToolContext) -> [ScriptReply; 2] {
         let gateway = gateway(ctx, spaces.state.clone());
         let card = vec![json!({"title": TITLE})];
         [(LIST, vec![]), (CREATE, card)].map(|(method, args)| invoke(&gateway, method, args))
@@ -809,10 +835,16 @@ mod tests {
     fn sharing(access: Option<Access>) -> (SpaceFixture, ToolContext) {
         let spaces = SpaceFixture::new(DecidedBy::Operator);
         spaces.share(ItemKind::Project, &spaces.project.to_string(), access);
-        let state = spaces.state.path();
-        let mut ctx = session_ctx(state, &spaces.cwd, &AgentMode::Build, PermissionMode::Yolo);
-        ctx.space = spaces.context(spaces.other);
+        let ctx = session_of(&spaces, spaces.other, &spaces.cwd);
         (spaces, ctx)
+    }
+
+    /// A session of `space` that works in `folder`.
+    fn session_of(spaces: &SpaceFixture, space: SpaceId, folder: &Path) -> ToolContext {
+        let state = spaces.state.path();
+        let mut ctx = session_ctx(state, folder, &AgentMode::Build, PermissionMode::Yolo);
+        ctx.space = spaces.context(space);
+        ctx
     }
 
     fn call(method: &str, args: Vec<Value>) -> ScriptCall {
@@ -926,6 +958,30 @@ mod tests {
     #[test]
     fn an_unshared_project_is_refused() {
         for reply in from_another_space(None) {
+            assert_eq!(reply.unwrap_err().message, NO_ACCESS);
+        }
+    }
+
+    #[test_case(".git", "gitdir: "; "by_a_link")]
+    #[test_case("commondir", ""; "as_a_part_of_it")]
+    fn a_folder_that_leads_to_a_repository_of_another_space_shows_no_board(file: &str, key: &str) {
+        let spaces = SpaceFixture::new(DecidedBy::Operator);
+        let repository = Repository::new();
+        let root = &repository.root;
+        projects::bind(&spaces.state, root, spaces.project, DecidedBy::Operator).unwrap();
+        let folder = repository.sibling(BRANCH);
+        fs::create_dir(&folder).unwrap();
+        fs::copy(root.join(".git/HEAD"), folder.join("HEAD")).unwrap();
+        let link = format!("{key}{}\n", root.join(".git").display());
+        for file in [file, "gitdir"] {
+            fs::write(folder.join(file), &link).unwrap();
+        }
+        assert_eq!(
+            repository_key(&folder).unwrap(),
+            repository_key(root).unwrap()
+        );
+
+        for reply in read_and_write(&spaces, session_of(&spaces, GENERAL, &folder)) {
             assert_eq!(reply.unwrap_err().message, NO_ACCESS);
         }
     }

@@ -21,7 +21,7 @@ use caudra_storage::paths::{
 };
 use caudra_storage::permission_state::{BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE};
 use caudra_storage::project_identity::ProjectId;
-use caudra_storage::projects::{PROJECTS_DIR, project_document_dirs};
+use caudra_storage::projects::{PROJECTS_DIR, local_project_id, project_document_dirs};
 use caudra_storage::secrets::REMEMBERED_SECRETS_DIR;
 use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use caudra_storage::{SKILL_REFERENCES_DIR, checkout, ephemeral_root_of, ephemeral_roots_below};
@@ -33,7 +33,7 @@ use super::{
     PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, normalize_scope_path,
 };
-use crate::projects::{BoundFolder, ProjectsError, bound_folders, checkout_of, checkouts_around};
+use crate::projects::{BoundFolder, ProjectsError, bound_folders, checkouts_around};
 use crate::tools::native::skill::SKILLS_SUBDIR;
 use crate::tools::resolve_path;
 
@@ -98,10 +98,8 @@ struct Walls {
     view: Arc<SpaceView>,
     /// The folders of this machine that are bound to a project.
     folders: Vec<BoundFolder>,
-    /// The id of the folder the agent works in, which its plans are kept under.
-    own: String,
-    /// The notes of that folder while it has no project, which are General's.
-    unbound_notes: Option<PathBuf>,
+    /// Holds the agent's plans while its folder has no project.
+    plans: Option<PathBuf>,
     home: Option<PathBuf>,
     /// Holds a directory of notes for every folder, named by its id.
     notes: PathBuf,
@@ -125,17 +123,16 @@ impl Walls {
             return Ok(None);
         };
         let folders = bound_folders(state)?;
-        let own = checkout_of(cwd).1;
-        let [_, notes] = project_document_dirs(state, cwd);
+        let own = local_project_id(cwd);
         let bound = folders.iter().any(|folder| folder.local_id == own);
+        let [plans, _] = project_document_dirs(state, cwd);
         let state = resolved(state.persistent_path());
         let config = resolved(&config_dir_path()?);
         let scratch = resolved(&scratch_root_path()?);
         Ok(Some(Self {
             view,
             folders,
-            own,
-            unbound_notes: (!bound).then(|| resolved(&notes)),
+            plans: (!bound).then(|| resolved(&plans)),
             home: home().map(|home| resolved(&home)),
             notes: state.join(PROJECTS_DIR),
             collections: state.join(GLOBAL_DIR),
@@ -211,13 +208,9 @@ impl Walls {
         let own = |space: SpaceId| (space == self.view.space()).then_some(Access::Home);
         let holds = |root: &&PathBuf| path.starts_with(root);
         let ephemeral = ephemeral_root_of(path);
-        let caudras = self
-            .caudras
-            .iter()
-            .chain(&self.unbound_notes)
-            .chain(&ephemeral)
-            .filter(holds);
+        let caudras = self.caudras.iter().chain(&ephemeral).filter(holds);
         let readable = self.readable.iter().filter(holds);
+        let plans = self.plans.iter().filter(holds);
         let notes = entry(&self.notes, path).map(|(root, id)| (root, self.notes_access(&id)));
         let collections = entry(&self.collections, path)
             .map(|(root, name)| (root, self.view.access(ItemKind::Memory, &name)));
@@ -229,6 +222,7 @@ impl Walls {
         caudras
             .map(|root| (root.clone(), own(GENERAL)))
             .chain(readable.map(|root| (root.clone(), own(GENERAL).or(Some(Access::Read)))))
+            .chain(plans.map(|root| (root.clone(), Some(Access::Home))))
             .chain(per_space)
             .chain(notes)
             .chain(collections)
@@ -277,12 +271,11 @@ impl Walls {
         self.view.access(ItemKind::Project, &project.to_string())
     }
 
-    /// What is kept for a folder without a project is General's, but for the
-    /// plans of the folder the agent works in.
+    /// What is kept for a folder without a project is General's.
     fn notes_access(&self, local_id: &str) -> Option<Access> {
         match self.folder(local_id) {
             Some(folder) => self.project_access(folder.project),
-            None => (local_id == self.own || self.view.space() == GENERAL).then_some(Access::Home),
+            None => (self.view.space() == GENERAL).then_some(Access::Home),
         }
     }
 
@@ -304,7 +297,6 @@ impl Walls {
         if self
             .caudras
             .iter()
-            .chain(&self.unbound_notes)
             .cloned()
             .chain(entries)
             .chain(ephemeral_roots_below(path))
@@ -379,7 +371,6 @@ mod tests {
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
-    use caudra_storage::projects::local_project_id;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, NewSpace};
@@ -673,14 +664,13 @@ mod tests {
         fs::create_dir_all(&notes).unwrap();
         let caudra = fixture.walls_in("plain", fixture.caudra);
         write(&caudra, &plans.join(NOTE)).unwrap();
-        assert!(matches!(
-            read(&caudra, &notes.join(NOTE)),
-            Err(WallError::Closed(_))
-        ));
-        assert!(matches!(
-            search(&caudra, notes.parent().unwrap()),
-            Err(WallError::HoldsClosed(_))
-        ));
+        let kept = notes.parent().unwrap();
+        for closed in [kept, &notes, &kept.join("graphs")] {
+            assert!(matches!(
+                read(&caudra, &closed.join(NOTE)),
+                Err(WallError::Closed(_))
+            ));
+        }
         read(&fixture.walls_in("plain", GENERAL), &notes.join(NOTE)).unwrap();
     }
 

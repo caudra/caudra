@@ -18,8 +18,10 @@ use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{
     Collection, CollectionKind, CollectionMeta, CreatedBy, GLOBAL_DIR,
 };
+use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{BindingState, DecidedBy};
+use caudra_storage::projects::local_project_id;
 use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use tracing::warn;
 
@@ -58,6 +60,11 @@ impl ProjectResolver for RecordedProjects<'_> {
         })
     }
 
+    fn project_of(&self, local_id: &str) -> Option<ProjectId> {
+        let journal = self.0.journal();
+        journal.project_registry().project_of(local_id).ok()?
+    }
+
     fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
         let journal = self.0.journal();
         let registry = journal.project_registry();
@@ -65,16 +72,26 @@ impl ProjectResolver for RecordedProjects<'_> {
     }
 }
 
-/// What a session at `cwd` may do with the notes and the board of its folder.
-/// They follow the project the folder is bound to, and those of a folder
-/// without one are General's.
+/// What a session at `cwd` may do with the notes or the board of the folder
+/// `kept`. They follow the project that folder is bound to, and those of a
+/// folder without one are General's, unless the user bound a folder that
+/// `cwd` is in. The session's own folder is no answer: an agent can write the
+/// files that put it into another project.
 pub(crate) fn local_access(
     resolver: &dyn ProjectResolver,
     cwd: &Path,
+    kept: &str,
     view: &SpaceView,
 ) -> Option<Access> {
-    match resolver.project_for(cwd, view.space()) {
-        Some(at) => view.access(ItemKind::Project, &at.project.to_string()),
+    let around = resolver.project_for(cwd, view.space());
+    let project = match local_project_id(cwd) == kept {
+        true => resolver
+            .project_of(&local_project_id(&canonicalize_clean(cwd)))
+            .or_else(|| Some(around.filter(|at| at.confirmed)?.project)),
+        false => resolver.project_of(kept),
+    };
+    match project {
+        Some(project) => view.access(ItemKind::Project, &project.to_string()),
         None => (view.space() == GENERAL).then_some(Access::Home),
     }
 }
@@ -232,6 +249,10 @@ mod tests {
     impl ProjectResolver for Fake {
         fn project_for(&self, _cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
             self.at.clone()
+        }
+
+        fn project_of(&self, _local_id: &str) -> Option<ProjectId> {
+            None
         }
 
         fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
@@ -469,8 +490,11 @@ mod tests {
     fn unbound_notes_belong_to_general() {
         let fixture = Fixture::new(DecidedBy::Operator);
         let access = |resolver: &dyn ProjectResolver| {
-            [GENERAL, fixture.home, fixture.other]
-                .map(|space| local_access(resolver, &fixture.cwd, &fixture.context(space).held()))
+            let kept = local_project_id(&fixture.cwd);
+            [GENERAL, fixture.home, fixture.other].map(|space| {
+                let view = fixture.context(space).held();
+                local_access(resolver, &fixture.cwd, &kept, &view)
+            })
         };
         fixture.share(
             ItemKind::Project,
@@ -483,6 +507,26 @@ mod tests {
             access(&*session_resolver(&fixture.state)),
             [None, Some(Access::Home), Some(Access::Read)]
         );
+    }
+
+    #[test_case(DecidedBy::Marker, [Some(Access::Home), None] ; "bound_by_a_marker")]
+    #[test_case(DecidedBy::Operator, [None, Some(Access::Home)] ; "bound_by_the_user")]
+    fn notes_of_a_folder_go_to_a_project_around_it_only_where_the_user_bound_that(
+        decided_by: DecidedBy,
+        expected: [Option<Access>; 2],
+    ) {
+        let fixture = Fixture::new(decided_by);
+        projects::write_marker(&fixture.cwd, fixture.project, false).unwrap();
+        let inside = fixture.cwd.join(DEEP);
+        fs::create_dir(&inside).unwrap();
+        let resolver = session_resolver(&fixture.state);
+
+        let access = [GENERAL, fixture.home].map(|space| {
+            let view = fixture.context(space).held();
+            local_access(&*resolver, &inside, &local_project_id(&inside), &view)
+        });
+
+        assert_eq!(access, expected);
     }
 
     #[test]

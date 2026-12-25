@@ -20,7 +20,7 @@ use crate::id::SpaceId;
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
-use crate::spaces::{self, ItemKind, SpaceError};
+use crate::spaces::{self, GENERAL, ItemKind, SpaceError};
 
 /// The node an issuer or reporter is when it is this machine.
 pub const LOCAL_NODE: &str = "self";
@@ -772,6 +772,22 @@ impl ProjectRegistry<'_> {
         let mut statement = self.connection.prepare_cached(SELECT_BINDING)?;
         let mut rows = statement.query([local_id])?;
         Ok(rows.next()?.map(binding_from_row).transpose()?)
+    }
+
+    /// The project of the folder `local_id`, or its last one while the folder
+    /// is absent.
+    pub fn project_of(&self, local_id: &str) -> Result<Option<ProjectId>, ProjectRegistryError> {
+        self.binding(local_id)?
+            .and_then(|binding| binding.decision.project)
+            .map(|project| self.canonical(project))
+            .transpose()
+    }
+
+    /// The space that what is kept for the folder `local_id` belongs to: that
+    /// of its project, else General.
+    pub fn keeper(&self, local_id: &str) -> Result<SpaceId, ProjectRegistryError> {
+        self.project_of(local_id)?
+            .map_or(Ok(GENERAL), |project| self.home(project))
     }
 
     pub fn bindings(&self) -> Result<Vec<Binding>, ProjectRegistryError> {

@@ -22,6 +22,7 @@ pub use caudra_storage::learning::SKIPPED;
 use caudra_storage::learning::{
     FinishedRun, LEARN, LearningEdit, LearningProject, LearningRun, LearningStore, RunCap,
 };
+use caudra_storage::projects::local_project_id;
 use caudra_storage::spaces::{Access, GENERAL};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
@@ -41,7 +42,7 @@ use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::collections::{Collections, SharedStore};
-use crate::memory::store::{MemoryError, MemoryStore, now_ms};
+use crate::memory::store::{MemoryError, MemoryStore, local_id_of_scope, now_ms};
 use crate::memory::visibility::{local_access, session_resolver};
 use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
@@ -143,12 +144,20 @@ pub fn waiting(
     (recent && !forced).then_some(TOO_SOON)
 }
 
-/// Whether the project at `cwd` belongs to `space`, whose learner alone works
-/// on it. Blocks on storage and on git.
-pub(crate) fn owns_project(state: &StateDir, cwd: &Path, space: &SpaceContext) -> bool {
-    space
-        .current()
-        .is_ok_and(|view| local_access(&*session_resolver(state), cwd, &view) == Some(Access::Home))
+/// Whether the project at `cwd`, whose notes are in `memory`, belongs to
+/// `space`, whose learner alone works on it. Blocks on storage and on git.
+pub(crate) fn owns_project(
+    state: &StateDir,
+    cwd: &Path,
+    memory: Option<&MemoryStore>,
+    space: &SpaceContext,
+) -> bool {
+    let kept = memory
+        .and_then(|memory| local_id_of_scope(memory.scope()))
+        .map_or_else(|| local_project_id(cwd), str::to_owned);
+    space.current().is_ok_and(|view| {
+        local_access(&*session_resolver(state), cwd, &kept, &view) == Some(Access::Home)
+    })
 }
 
 /// What a runtime gives its learner.
@@ -378,13 +387,16 @@ impl Shared {
     /// Whether the session's space runs and still owns the project, which a
     /// pause or a move may have changed since the last wake.
     async fn may_run(&self) -> bool {
-        let (state, cwd, space) = (
+        let (state, cwd, memory, space) = (
             self.deps.state.clone(),
             self.deps.cwd.clone(),
+            self.deps.memory.clone(),
             self.host.space.clone(),
         );
-        smol::unblock(move || space.check_running().is_ok() && owns_project(&state, &cwd, &space))
-            .await
+        smol::unblock(move || {
+            space.check_running().is_ok() && owns_project(&state, &cwd, memory.as_deref(), &space)
+        })
+        .await
     }
 
     /// The history runs read and cite: the project's sessions in the

@@ -82,6 +82,11 @@ impl ProjectResolver for Persisted {
         })
     }
 
+    fn project_of(&self, local_id: &str) -> Option<ProjectId> {
+        let project = self.bindings.get(local_id)?.project?;
+        Some(self.canonical(project))
+    }
+
     fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
         self.canonical(*a) == self.canonical(*b)
     }

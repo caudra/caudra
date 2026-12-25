@@ -147,6 +147,10 @@ pub trait ProjectResolver: Send + Sync {
     /// belongs to `space`, whose session asks.
     fn project_for(&self, cwd: &Path, space: SpaceId) -> Option<ProjectMatch>;
 
+    /// The project of the folder `local_id`, or its last one while the folder
+    /// is absent. Decides nothing.
+    fn project_of(&self, local_id: &str) -> Option<ProjectId>;
+
     /// Whether `a` and `b` name one project, following merged ids.
     fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool;
 }
@@ -158,6 +162,10 @@ pub struct NoProject;
 
 impl ProjectResolver for NoProject {
     fn project_for(&self, _cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
+        None
+    }
+
+    fn project_of(&self, _local_id: &str) -> Option<ProjectId> {
         None
     }
 
@@ -177,6 +185,10 @@ mod tests {
     impl ProjectResolver for Fixed {
         fn project_for(&self, _cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
             Some(self.0.clone())
+        }
+
+        fn project_of(&self, _local_id: &str) -> Option<ProjectId> {
+            None
         }
 
         fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
