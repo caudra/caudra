@@ -1,0 +1,137 @@
+import { expect, mock, test } from "bun:test"
+
+import { chatTab } from "@/center/model"
+import type { SessionStatus } from "@/events/stream"
+import { SELF_NODE } from "@/lib/node"
+import type { Project } from "@/projects/api"
+import { heldPath, type ListedSession, type SessionPage } from "@/sessions/api"
+import { GENERAL, SPACES_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
+import { inPickedSpace, pickedName, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
+import { createAppStore, GROUP_KEY, SPACE_KEY, type TokenStorage } from "@/store"
+import { TEST_PAGE } from "@/test/page"
+import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES } from "@/test/spaces"
+
+const ID = "s1"
+const ROW = { root: "/work/app", sessions: "/api/n/self/projects/app/sessions" }
+const LISTED: ListedSession = { id: ID, cwd: ROW.root, title: null, name: "fix the build", space: RELEASE }
+const PROJECT: Project = { id: "app", root: ROW.root, name: "app", worktrees: null, sessions: [] }
+const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
+const WITHOUT_CAUDRA: SpacesView = { ...TEST_SPACES, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== CAUDRA) }
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
+const statusIn = (space?: SpaceId | null): Record<string, SessionStatus> =>
+  ({ [ID]: { session: ID, state: "working", holder: "server", subagents: [], more: 0, ...(space !== undefined && { space }) } })
+
+test.each<[string, SpaceId | null | undefined, Record<string, SessionStatus>, SpaceId | null]>([
+  ["General while neither its row nor its status names a space", undefined, {}, GENERAL],
+  ["the space of its row while it has no status", CLIENT, {}, CLIENT],
+  ["the space of its status, which is newer than its row", CLIENT, statusIn(RELEASE), RELEASE],
+  ["General once its status names no space", CLIENT, statusIn(), GENERAL],
+  ["no space while nobody decided it", CLIENT, statusIn(null), null],
+])("a session works in %s", (_, space, statuses, expected) => {
+  expect(sessionSpace({ statuses }, { id: ID, space })).toBe(expected)
+})
+
+test("a picked space holds the sessions of every space in it, and none that nobody decided", () => {
+  const held = (space: SpaceId | null) => [GENERAL, CAUDRA, RELEASE, CANARY, CLIENT, null].filter((of) => inPickedSpace({ space, spaces: TEST_SPACES, statuses: {} }, { id: ID, space: of }))
+  expect(held(CAUDRA)).toEqual([CAUDRA, RELEASE, CANARY])
+  expect(held(GENERAL)).toEqual([GENERAL])
+  expect(held(null)).toEqual([GENERAL, CAUDRA, RELEASE, CANARY, CLIENT, null])
+})
+
+test.each<[string, SpaceId[] | undefined, SpaceId[]]>([
+  ["its home and each it is shared with", [CLIENT, RELEASE], [CAUDRA, RELEASE, CLIENT]],
+  ["General while it names no space", undefined, [GENERAL]],
+])("a project shows in %s, and in the spaces around them", (_, spaces, expected) => {
+  const project = { ...PROJECT, ...(spaces && { spaces }) }
+  expect([GENERAL, CAUDRA, RELEASE, CLIENT].filter((space) => projectInPickedSpace({ space, spaces: TEST_SPACES }, project))).toEqual(expected)
+})
+
+test("the picked space has a name once the spaces are read", () => {
+  expect([null, TEST_SPACES].map((spaces) => pickedName({ space: RELEASE, spaces }))).toEqual([null, "Release"])
+})
+
+/** What a browser keeps beyond a page, starting with `kept`. */
+function browser(kept: Record<string, string> = {}) {
+  const saved = new Map(Object.entries(kept))
+  const storage: TokenStorage = { getItem: (key) => saved.get(key) ?? null, setItem: (key, value) => void saved.set(key, value), removeItem: (key) => void saved.delete(key) }
+  return { storage, picked: () => [GROUP_KEY, SPACE_KEY].map((key) => JSON.parse(saved.get(key) ?? "null") as unknown) }
+}
+
+/** The store of a page that loads with `storage`, its hub answering as `hub` and listing {@link LISTED}. */
+function load(storage: TokenStorage, hub = spacesHub()) {
+  const store = createAppStore({
+    page: TEST_PAGE,
+    fetch: async (path, init) => (path === heldPath() ? Response.json([]) : hub.fetch(path, init)),
+    storage,
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  const listSessions = mock(async (..._asked: unknown[]): Promise<SessionPage> => ({ sessions: [LISTED], nextCursor: null }))
+  store.setState({ listSessions })
+  return { hub, listSessions, store }
+}
+
+test("picking a space asks for its sessions and lets go of the picked row, as picking a row does of the space", async () => {
+  const { picked, storage } = browser()
+  const { listSessions, store } = load(storage)
+  await store.getState().refreshSpaces()
+
+  store.getState().pickProject(ROW)
+  store.getState().pickSpace(CAUDRA)
+  expect([store.getState().group, store.getState().space]).toEqual([null, CAUDRA])
+  expect(listSessions.mock.calls).toEqual([[undefined, false, undefined, CAUDRA]])
+  expect(picked()).toEqual([null, CAUDRA])
+
+  store.getState().pickProject(ROW)
+  expect([store.getState().group, store.getState().space]).toEqual([ROW, null])
+  expect(picked()).toEqual([ROW, null])
+})
+
+test("a page that loads again lists the space picked before it, and reads the spaces to tell whether it is still there", async () => {
+  const { hub, listSessions, store } = load(browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) }).storage)
+
+  await store.getState().refreshSessions()
+  await settled()
+
+  expect(listSessions.mock.calls).toEqual([[undefined, false, undefined, CAUDRA]])
+  expect(hub.read).toContain(SPACES_PATH)
+  expect(store.getState().space).toBe(CAUDRA)
+})
+
+test("a picked space learns the open chats that it does not list, as their tabs show them on", async () => {
+  const elsewhere: ListedSession = { ...LISTED, id: "s2", name: "deploy the portal", space: CLIENT }
+  const { listSessions, store } = load(browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) }).storage)
+  listSessions.mockImplementation(async (_cursor, _archived, _on, space) => ({ sessions: space === undefined ? [LISTED, elsewhere] : [LISTED], nextCursor: null }))
+  store.getState().openCenterTab(chatTab(elsewhere.id, SELF_NODE))
+
+  await store.getState().refreshSessions()
+  await settled()
+  await store.getState().refreshSessions()
+
+  expect(store.getState().known).toEqual({ [ID]: LISTED, [elsewhere.id]: elsewhere })
+  expect(listSessions.mock.calls.filter(([, , , space]) => space === undefined)).toHaveLength(1)
+})
+
+test("a page without a picked space reads no spaces to list the sessions", async () => {
+  const { hub, listSessions, store } = load(browser().storage)
+
+  await store.getState().refreshSessions()
+
+  expect(listSessions.mock.calls).toEqual([[undefined]])
+  expect(hub.read).not.toContain(SPACES_PATH)
+})
+
+test.each<[string, SpacesView]>([["it is deleted", WITHOUT_CAUDRA], ["General alone is left", ONLY_GENERAL]])("a picked space gives way to every project once %s", async (_, view) => {
+  const { picked, storage } = browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) })
+  const { listSessions, store } = load(storage, spacesHub({ view }))
+
+  await store.getState().refreshSpaces()
+
+  expect(store.getState().space).toBeNull()
+  expect(picked()).toEqual([null, null])
+  expect(listSessions.mock.calls).toEqual([[undefined]])
+})

@@ -6,7 +6,7 @@ import { MESSAGING, OWNER, type Activity as Entry, type ActivityPage, type Snaps
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
-import { useMailRequest, useTrace, type MessagingProps } from "./model"
+import { useMailRequest, useReadNames, useTrace, type MessagingProps } from "./model"
 
 const FIELD = "min-w-0 max-w-full rounded-md border bg-background px-2 py-1 text-sm"
 const HOUR = 3600000
@@ -26,6 +26,7 @@ function replyTarget(data: Snapshot, trace: Trace) {
 
 function Delivery({ data, search, go, compose, refresh }: MessagingProps) {
   const request = useMailRequest()
+  const read = useReadNames()
   const { trace, error } = useTrace(search.seq)
   const [failed, setFailed] = useState<string>()
   const mailbox = search.box === "messages"
@@ -44,7 +45,7 @@ function Delivery({ data, search, go, compose, refresh }: MessagingProps) {
       {error && <p role="alert">This message is no longer available. {error}</p>}
       {trace && <>
         <div>
-          <h3 className="break-words font-medium">{author(trace.message)} · {trace.message.topic ?? trace.message.kind}</h3>
+          <h3 className="break-words font-medium">{author(trace.message)} · {read(trace.message.topic ?? trace.message.kind)}</h3>
           <p className="text-xs text-muted-foreground">{time(trace.message.created_ms)} · {trace.message.node_label ?? "Machine not recorded"}</p>
         </div>
         <div className="whitespace-pre-wrap rounded-md bg-muted p-3 [overflow-wrap:anywhere]">{trace.text}</div>
@@ -67,7 +68,7 @@ function Delivery({ data, search, go, compose, refresh }: MessagingProps) {
           {row.status === "held" && <Button size="sm" variant="outline" onClick={() => go({ view: "inbox", box: "review" })}>Open review queue</Button>}
         </div>)}
         {trace.message.skipped > 0 && <p>Skipped: {trace.message.skipped}</p>}
-        {trace.work.map(item => <Button key={item.name} variant="outline" size="sm" onClick={() => go({ view: "work", group: item.group })}>{item.group} · {item.state}</Button>)}
+        {trace.work.map(item => <Button key={item.name} variant="outline" size="sm" onClick={() => go({ view: "work", group: item.group })}>{read(item.group)} · {item.state}</Button>)}
         {trace.thread.length > 1 && <div><h4 className="font-medium">Public thread</h4>
           {trace.thread.map(row => <button key={row.seq} disabled={row.seq === search.seq} className="block w-full border-b py-2 text-left hover:bg-muted disabled:font-medium" onClick={() => go({ view: "activity", seq: row.seq })}>{author(row)} · {time(row.created_ms)}</button>)}
         </div>}
@@ -80,6 +81,7 @@ function Feed(props: MessagingProps & { query: string }) {
   const { query, go, search } = props
   const updated = useApp(store => store.messaging.updated)
   const request = useMailRequest()
+  const read = useReadNames()
   const [page, setPage] = useState<ActivityPage>()
   const [before, setBefore] = useState<number>()
   const [error, setError] = useState<string>()
@@ -104,7 +106,7 @@ function Feed(props: MessagingProps & { query: string }) {
         <div className="divide-y rounded-lg border">
           {page?.items.map(item => <button key={item.seq} aria-current={item.seq === search.seq} className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left text-sm hover:bg-muted aria-current:bg-muted" onClick={() => go({ seq: item.seq })}>
             <span className="grid min-w-0 gap-1">
-              <span className="break-words font-medium">{item.unread && <span className="text-primary">Unread · </span>}{author(item)} · {item.topic ?? item.kind}</span>
+              <span className="break-words font-medium">{item.unread && <span className="text-primary">Unread · </span>}{author(item)} · {read(item.topic ?? item.kind)}</span>
               <span className="text-xs text-muted-foreground">{time(item.created_ms)} {item.node_label}{item.replies > 0 && ` · ${item.replies} replies`}</span>
             </span>
             <span className="flex flex-wrap gap-1">{item.statuses.map(status => <StatusPill key={status} label={status} tone={stateTone(status)} />)}</span>
@@ -119,6 +121,7 @@ function Feed(props: MessagingProps & { query: string }) {
 
 export function Activity(props: MessagingProps) {
   const { data, search, go } = props
+  const read = useReadNames()
   const [kind, setKind] = useState("")
   const [since, setSince] = useState("")
   const params = new URLSearchParams()
@@ -144,7 +147,7 @@ export function Activity(props: MessagingProps) {
         <option value="">All time</option>{RANGES.map(([name, value]) => <option key={name} value={value}>{name}</option>)}
       </select>
       <select aria-label="Filter by topic" className={FIELD} value={search.topic ?? ""} onChange={event => go({ topic: event.target.value || undefined, seq: undefined })}>
-        <option value="">Every topic</option>{data.topics.map(topic => <option key={topic.name}>{topic.name}</option>)}
+        <option value="">Every topic</option>{data.topics.map(topic => <option key={topic.name} value={topic.name}>{read(topic.name)}</option>)}
       </select>
       <select aria-label="Filter by session" className={FIELD} value={search.session ?? ""} onChange={event => go({ session: event.target.value || undefined, seq: undefined })}>
         <option value="">Every session</option>{data.participants.map(peer => <option key={peer.instance} value={mailbox ? peer.instance : peer.session}>{peer.name} · {peer.machine}</option>)}

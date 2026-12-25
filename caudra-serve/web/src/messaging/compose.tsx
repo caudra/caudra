@@ -1,6 +1,8 @@
 import { useId, useState } from "react"
 import { EyeIcon, SendIcon } from "lucide-react"
 
+import { GENERAL } from "@/spaces/api"
+import { scopedName } from "@/spaces/names"
 import { MESSAGING } from "@/store/messaging"
 import { Refused } from "@/lib/api"
 import { randomId } from "@/lib/random-id"
@@ -8,7 +10,7 @@ import { ComposerAction, ComposerFrame, ComposerInput } from "#web/composer/fram
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import { useMailRequest, type Audience, type MessagingProps } from "./model"
+import { useMailRequest, useReadNames, type Audience, type MessagingProps } from "./model"
 
 const FIELD = "h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm"
 const REFUSALS = new Map([
@@ -30,6 +32,7 @@ type Props = MessagingProps & { kind: Audience; target: string; close: () => voi
 
 export function Compose({ data, search, close, refresh, kind: initialKind, target: initialTarget }: Props) {
   const request = useMailRequest()
+  const read = useReadNames()
   const [kind, setKind] = useState(initialKind)
   const [target, setTarget] = useState(initialTarget)
   const [text, setText] = useState("")
@@ -40,9 +43,11 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   const [busy, setBusy] = useState(false)
   const messageField = useId()
   const machine = (id: string) => data.machines.find(node => node.node === id)?.machine ?? id
+  const place = (space = GENERAL, node: string) => read(scopedName(space, machine(node)))
+  const topicNamed = (text: string) => data.topics.find(topic => read(topic.name) === text)?.name ?? text
   const options = [
-    ...data.agents.map(({ agent, alias }) => ({ id: agent.id, name: alias ? `@${alias.alias}` : agent.id, node: agent.node })),
-    ...data.participants.map(peer => ({ id: peer.instance, name: `${peer.name} · ${peer.handle ? `@${peer.handle}` : peer.instance}`, node: peer.node })),
+    ...data.agents.map(({ agent, alias, space }) => ({ id: agent.id, name: alias ? `@${alias.alias}` : agent.id, place: place(space, agent.node) })),
+    ...data.participants.map(peer => ({ id: peer.instance, name: `${peer.name} · ${peer.handle ? `@${peer.handle}` : peer.instance}`, place: place(peer.space, peer.node) })),
   ]
   async function submit() {
     setBusy(true)
@@ -93,7 +98,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
                 <strong>{row.name}</strong> · {machine(row.node)} {search.node && search.node !== row.node && <span className="font-medium text-destructive">Outside scope</span>}
                 <p className="text-muted-foreground">{[...row.patterns, ...(row.may_wake ? ["May wake this agent"] : [])].join(" · ")}</p>
               </div>)}
-              {preview.groups.map(group => <p key={group}>{group} · One work item</p>)}
+              {preview.groups.map(group => <p key={group}>{read(group)} · One work item</p>)}
               <p>{preview.paused ? "Messaging is paused." : "This can start paid turns. Screening, budgets and recipient policies still apply."}</p>
             </>
           ) : (
@@ -105,10 +110,10 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
               }}><option value="direct">One participant</option><option value="topic">A topic</option><option value="broadcast">Everyone accepting broadcasts</option></select></label>
               {kind === "direct" && <label>Participant<select className={FIELD} value={target} onChange={event => setTarget(event.target.value)}>
                 <option value="">Choose a participant</option>
-                {options.map(item => <option key={item.id} value={item.id}>{item.name} · {machine(item.node)}</option>)}
+                {options.map(item => <option key={item.id} value={item.id}>{item.name} · {item.place}</option>)}
               </select></label>}
-              {kind === "topic" && <label>Topic<Input list="compose-topics" value={target} onChange={event => setTarget(event.target.value)} placeholder="ci.failures" />
-                <datalist id="compose-topics">{data.topics.filter(topic => !topic.archived).map(topic => <option key={topic.name} value={topic.name} />)}</datalist>
+              {kind === "topic" && <label>Topic<Input list="compose-topics" value={read(target)} onChange={event => setTarget(topicNamed(event.target.value))} placeholder="ci.failures" />
+                <datalist id="compose-topics">{data.topics.filter(topic => !topic.archived).map(topic => <option key={topic.name} value={read(topic.name)} />)}</datalist>
               </label>}
               <div>
                 <label htmlFor={messageField}>Message</label>

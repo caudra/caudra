@@ -3,9 +3,11 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore } from "@/store"
+import { CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
 import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
 import { CreateWebhook, MESSAGING_UNAVAILABLE, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList } from "#web/webhooks/webhooks-panel"
+import { choose as pick } from "#web/test/spaces"
 
 const SECRET = "secret-0123456789abcdef"
 const SIGNING_KEY = "signing-key-fedcba9876543210"
@@ -248,6 +250,39 @@ test("a created token's secret and signing key show once, in the dialog alone", 
   await click(byTestId("new-webhook"))
   expect(document.body.textContent).not.toContain(SECRET)
   expect(byTestId("webhook-form")).not.toBeNull()
+})
+
+test("a token of another space says so on its card and in its details", async () => {
+  const store = hubStore(fakeHub([TOKEN, { ...TOKEN, id: "mtk_release", scopes: { ...TOKEN.scopes, space: RELEASE } }]).fetch)
+  mount(store, <WebhookList />)
+  await act(async () => {
+    store.setState({ spaces: TEST_SPACES })
+    await store.getState().refreshWebhooks()
+  })
+
+  const cards = [...document.querySelectorAll(CARD)]
+  expect(cards.map((card) => card.querySelector('[data-testid="webhook-used"]')?.textContent)).toEqual([NEVER_USED, `Release · ${NEVER_USED}`])
+  const details = await openDetails(cards[1]!)
+  expect(details.querySelector('[data-testid="webhook-scopes"]')?.textContent).toContain("SpaceCaudra/ReleaseNames@house-agent")
+})
+
+test.each<[string, string | null, { space?: string }]>([
+  ["General unless another is picked", null, {}],
+  ["the picked space", "Client", { space: CLIENT }],
+])("a new token goes to %s", async (_, picked, expected) => {
+  const hub = fakeHub([])
+  const store = hubStore(hub.fetch)
+  store.setState({ spaces: TEST_SPACES })
+  mount(store, <CreateWebhook />)
+
+  await click(byTestId("new-webhook"))
+  expect(byTestId("webhook-space")?.textContent).toBe("General")
+  if (picked) await pick(byTestId("webhook-space"), picked)
+  await type("Label", LABEL)
+  await type("Messaging names", ALIAS)
+  await submit()
+
+  expect(hub.asked.filter(({ method }) => method === "POST").map(({ body }) => (body as NewMailToken).scopes)).toEqual([{ aliases: [ALIAS], topics: [], ...expected }])
 })
 
 test("a refused create keeps the form and says why in words", async () => {

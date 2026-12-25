@@ -28,6 +28,7 @@ import {
 import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { useOrganized } from "@/sessions/use-organized"
 import { inScope } from "#web/home/model"
+import { pickedName } from "@/spaces/scope"
 import { useApp } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))
@@ -49,6 +50,8 @@ const HEADING =
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
+
+export const noSessionsIn = (space: string) => `No sessions in ${space} yet.`
 
 export function noMatches(words: string): string {
   return `No sessions match “${words}”.`
@@ -513,13 +516,17 @@ function ArchivedSessions() {
 
 /** The newest sessions of the picked scope, a page at a time, or what a
  * search found. A page can hold none of the scope's sessions and still
- * not be the last, so the list is empty only once no page is left. */
+ * not be the last, so the list is empty only once no page is left. An empty
+ * space still lists what waits on the user or works in the others. */
 export function SessionList() {
   const listed = useApp((state) => state.listed)
-  const group = useApp((state) => state.group?.sessions ?? "all")
+  const scope = useApp((state) => state.group?.sessions ?? state.space ?? "all")
+  const spacePicked = useApp((state) => state.space !== null)
+  const space = useApp(pickedName)
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
   const more = useApp((state) => state.nextCursor !== null)
+  const empty = listed?.length === 0 && !more
   return (
     <SidebarGroup>
       {searching && <SidebarGroupLabel>{SEARCH_LABEL}</SidebarGroupLabel>}
@@ -530,12 +537,13 @@ export function SessionList() {
           <Note text={listError} testId="list-error" />
         ) : listed === null ? (
           <Note text={LISTING} />
-        ) : listed.length === 0 && !more ? (
-          <Note text={NO_SESSIONS} />
         ) : (
-          <OrganizedSessions />
+          <>
+            {(!empty || spacePicked) && <OrganizedSessions />}
+            {empty && (space === null ? <Note text={NO_SESSIONS} /> : <div className="mt-3"><Note text={noSessionsIn(space)} /></div>)}
+          </>
         )}
-        {!searching && <ArchivedSessions key={group} />}
+        {!searching && <ArchivedSessions key={scope} />}
       </SidebarGroupContent>
     </SidebarGroup>
   )

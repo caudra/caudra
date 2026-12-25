@@ -40,6 +40,7 @@ import { sessionOn, sessionTarget, type SocketTarget } from "@/nodes/routing"
 import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TaskRun, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
+import type { SpaceId } from "@/spaces/api"
 import type { AppState } from "@/store"
 import { createChatRuntime, explained, type ChatDeps } from "@/store/chat-runtime"
 import type { SendGate } from "@/store/send-gate"
@@ -238,8 +239,9 @@ export interface ChatState {
    * said when the terminal keeps it. */
   takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
   /** A page of the server's sessions, or of the linked process `target`
-   * names, newest first: the newest page, or the one `cursor` starts. */
-  listSessions: (cursor?: string, archived?: boolean, target?: SocketTarget) => Promise<SessionPage>
+   * names, newest first: the newest page, or the one `cursor` starts. `space`
+   * lists only those in it and in the spaces in it. */
+  listSessions: (cursor?: string, archived?: boolean, target?: SocketTarget, space?: SpaceId) => Promise<SessionPage>
 }
 
 /** The chat: a pure update in `chat/machine`, which a runtime runs, and the
@@ -547,10 +549,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const cwd = session.cwd ?? (await sessions.directory(sessionId)).cwd
         get().open({ id: sessionId, cwd, title: session.title, node: session.node })
       },
-      listSessions: (cursor, archived, target = { node: SELF_NODE }) =>
+      listSessions: (cursor, archived, target = { node: SELF_NODE }, space) =>
         runtime.withChannel(target, async (through) => {
           if (archived && !through.supportsSessionArrangement()) throw new Error("Select a project to view archived sessions on this server")
-          const listed = await through.listSessions(cursor, undefined, archived)
+          const listed = await through.listSessions(cursor, undefined, archived, space)
           const placed = target.node === SELF_NODE ? {} : { node: target.node }
           return { sessions: listed.sessions.map((info) => ({ ...listedSession(info), ...placed })), nextCursor: listed.nextCursor ?? null }
         }),

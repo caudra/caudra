@@ -75,6 +75,7 @@ import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, ty
 import { TOKENS_ESTIMATE, tokenEstimateSchema, type TokenEstimate } from "@/acp/tokens"
 import type { Link } from "@/media/editors"
 import type { BackgroundAnswer, Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
+import type { SpaceId } from "@/spaces/api"
 import {
   NATIVE_QUESTION,
   PERMISSION_RESOLVED,
@@ -263,8 +264,8 @@ export interface AcpChannel {
   loadSession: (sessionId: string, cwd: string, recoverHost?: boolean) => Promise<LoadSessionResponse>
   sessionTranscript: (sessionId: string, cursor: number, snapshotId: string) => Promise<SessionPage>
   /** The server's sessions, newest first, a page at a time; only those in
-   * `cwd` when it is given. */
-  listSessions: (cursor?: string, cwd?: string, archived?: boolean) => Promise<ListSessionsResponse>
+   * `cwd`, and in `space` and the spaces in it, when they are given. */
+  listSessions: (cursor?: string, cwd?: string, archived?: boolean, space?: SpaceId) => Promise<ListSessionsResponse>
   prompt: (
     sessionId: string,
     promptId: string,
@@ -584,7 +585,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       agent.request("session/load", { sessionId, cwd, mcpServers: [], _meta: { caudra: { transcript: { tail: true }, ...(recoverHost && { recoverHost }) } } }),
     sessionTranscript: async (sessionId, cursor, snapshotId) =>
       sessionTranscriptResultSchema.parse(await agent.request(SESSION_TRANSCRIPT, { sessionId, cursor, snapshotId })),
-    listSessions: (cursor, cwd, archived) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(archived ? { _meta: { caudra: { archived: true } } } : {}) }),
+    listSessions: (cursor, cwd, archived, space) => {
+      const caudra = { ...(archived ? { archived } : {}), ...(space === undefined ? {} : { space }) }
+      return agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(Object.keys(caudra).length === 0 ? {} : { _meta: { caudra } }) })
+    },
     prompt: (sessionId, promptId, content, steer, messageId, queued, planChoice) =>
       agent.request("session/prompt", {
         sessionId,

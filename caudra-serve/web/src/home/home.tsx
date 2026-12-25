@@ -26,7 +26,7 @@ import { MachineMark } from "#web/nodes/machine-mark"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
-import { NO_PROJECTS, PLACE_SEPARATOR, placeLabel } from "@/projects/api"
+import { NO_PROJECTS, PLACE_SEPARATOR } from "@/projects/api"
 import { MADE_BY, makerOf } from "@/projects/forest"
 import { ALL_PROJECTS, usePick } from "#web/projects/project-tree"
 import { usePlaceActivity } from "#web/projects/use-place-activity"
@@ -37,7 +37,8 @@ import { activity, age } from "@/sessions/organization"
 import { useSessionLabel } from "#web/sessions/session-row"
 import SessionStarter from "#web/sessions/session-starter"
 import { SetupChecklist } from "#web/home/setup-checklist"
-import { machineReachable, projectsOf, remoteMachines, useApp } from "@/store"
+import { sessionPlace } from "@/spaces/place"
+import { machineReachable, remoteMachines, useApp } from "@/store"
 import { useWorkbenchClient } from "#web/workbench/use-worktree"
 
 const OVERVIEW_LIMIT = 20
@@ -68,7 +69,7 @@ function SessionItem({ session }: { session: ListedSession }) {
   const open = useApp((state) => state.open)
   const title = useSessionLabel(session)
   const mark = useApp(useShallow((state) => activity(state, [session.id])))
-  const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
+  const place = useApp((state) => sessionPlace(state, session))
   return (
     <Row
       testId="home-session"
@@ -299,6 +300,8 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
       projectTree: state.projectTree,
       nodeProjects: state.nodeProjects,
       group: state.group,
+      space: state.space,
+      spaces: state.spaces,
       nodeListing: state.nodeListing,
       workingOrder: state.workingOrder,
     }))

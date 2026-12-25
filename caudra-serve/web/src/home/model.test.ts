@@ -29,6 +29,8 @@ function homeState(fields: Partial<HomeState> = {}): HomeState {
     projectTree: [APP, NOTES],
     nodeProjects: {},
     group: null,
+    space: null,
+    spaces: null,
     nodeListing: { kind: "listed", nodes: [] },
     workingOrder: [],
     ...fields,

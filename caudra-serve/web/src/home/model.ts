@@ -4,13 +4,14 @@ import { groupHolds, groupProject, PLACE_SEPARATOR, placeLabel, projectGroup, wo
 import { worktreeForest, type WorktreeNode } from "@/projects/forest"
 import type { ListedSession } from "@/sessions/api"
 import { byWorkingOrder, needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
+import { pickedName, projectInPickedSpace } from "@/spaces/scope"
 import { projectsOf, remoteMachines, type AppState, type RecentFile } from "@/store"
 import { browsable } from "@/workbench/model"
 
 /** What Home reads of the store. */
 export type HomeState = Pick<
   AppState,
-  "statuses" | "sessions" | "unseenSessions" | "known" | "listed" | "projectTree" | "nodeProjects" | "group" | "nodeListing" | "workingOrder"
+  "statuses" | "sessions" | "unseenSessions" | "known" | "listed" | "projectTree" | "nodeProjects" | "group" | "space" | "spaces" | "nodeListing" | "workingOrder"
 >
 
 export const RECENT_SESSIONS = 8
@@ -37,7 +38,8 @@ function homeProjects(state: HomeState): Project[] {
   return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)].flatMap((node) => projectsOf(state, node) ?? [])
 }
 
-/** Whether the picked row lists `session`, as every session is while none is picked. */
+/** Whether the picked row lists `session`, as every session is while none is picked. A picked space hides nothing that
+ * waits on the user or works, as the names of the spaces tell them apart. */
 export function inScope(state: HomeState, session: { node?: NodeId; cwd: string }): boolean {
   const { group } = state
   return group === null || (nodeOf(group) === nodeOf(session) && groupHolds(group, session.cwd, projectsOf(state, nodeOf(group)) ?? []))
@@ -92,7 +94,8 @@ export interface HomeSessions {
   unknown: string[]
 }
 
-/** The sessions Home shows, in the picked row's scope. */
+/** The sessions Home shows, in the picked row's scope. A picked space decides over the newest alone, which the list of
+ * its sessions names. */
 export function homeSessions(state: HomeState, limit = RECENT_SESSIONS): HomeSessions {
   const index = sessionIndex(state)
   const pressing: { row: ListedSession; pill: Attention }[] = []
@@ -110,7 +113,7 @@ export function homeSessions(state: HomeState, limit = RECENT_SESSIONS): HomeSes
   }
   const needs = pressing.sort((a, b) => ROLL_UP.indexOf(a.pill) - ROLL_UP.indexOf(b.pill) || newestFirst(a.row, b.row)).map(({ row }) => row)
   const shown = new Set([...needs, ...working].map((row) => row.id))
-  const candidates = state.group === null ? [...index.values()] : (state.listed ?? [])
+  const candidates = state.group === null && state.space === null ? [...index.values()] : (state.listed ?? [])
   const recent = candidates.filter((row) => !shown.has(row.id) && row.archivedAt == null && inScope(state, row)).sort(newestFirst).slice(0, limit)
   return { needs, working: byWorkingOrder(working, state.workingOrder), recent, unknown }
 }
@@ -158,11 +161,11 @@ function flatten(trees: PlaceTree[], depth: number): HomePlace[] {
   return trees.sort((a, b) => b.updated - a.updated).flatMap((tree) => [{ ...tree.place, depth }, ...flatten(tree.children, depth + 1)])
 }
 
-/** The checkouts in the picked row's scope, the most recently worked in
+/** The checkouts in the scope of the picked row or space, the most recently worked in
  * first, each followed by the linked worktrees sessions working in it added. */
 export function homePlaces(state: HomeState): HomePlace[] {
   const { group } = state
-  const projects = homeProjects(state).filter((project) => group === null || (nodeOf(project) === nodeOf(group) && groupProject(group, [project]) !== undefined))
+  const projects = homeProjects(state).filter((project) => group === null ? projectInPickedSpace(state, project) : nodeOf(project) === nodeOf(group) && groupProject(group, [project]) !== undefined)
   const alone = (place: HomePlace): PlaceTree => ({ place, children: [], updated: place.updated })
   const trees = projects.flatMap((project): PlaceTree[] => {
     if (project.worktrees === null) {
@@ -184,28 +187,28 @@ export function soleCheckout(places: HomePlace[]): { place: HomePlace; worktree:
   return { place, worktree: place.worktree, ref: { node: nodeOf(place.group), worktree: place.worktree.id } }
 }
 
-/** A recent file in the picked row's scope, and the place that holds it. */
+/** A recent file in the scope of the picked row or space, and the place that holds it. */
 export interface HomeFile {
   file: RecentFile
   place: string
 }
 
-/** The files this browser opened last in the picked row's scope, newest first, at most `limit`. */
+/** The files this browser opened last in the scope of the picked row or space, newest first, at most `limit`. */
 export function homeFiles(state: HomeState, files: RecentFile[], limit: number): HomeFile[] {
   const found: HomeFile[] = []
   for (const file of files) {
     if (found.length === limit) break
     const project = projectsOf(state, file.node)?.find((listed) => browsable(listed).some((tree) => tree.id === file.worktree))
     const tree = project && browsable(project).find((listed) => listed.id === file.worktree)
-    if (project === undefined || tree === undefined || !inScope(state, { node: file.node, cwd: tree.root })) continue
+    if (project === undefined || tree === undefined || !inScope(state, { node: file.node, cwd: tree.root }) || !projectInPickedSpace(state, project)) continue
     found.push({ file, place: project.worktrees === null ? project.name : `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })
   }
   return found
 }
 
-/** What Home calls the picked row, or null while none is picked. */
+/** What Home calls the picked row or space, or null while none is picked. */
 export function scopeName(state: HomeState): string | null {
-  return state.group === null ? null : placeLabel(state.group.root, projectsOf(state, nodeOf(state.group)) ?? [])
+  return state.group === null ? pickedName(state) : placeLabel(state.group.root, projectsOf(state, nodeOf(state.group)) ?? [])
 }
 
 /** The name of project `id` on `node`, or the id until listed. */

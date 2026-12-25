@@ -3,12 +3,13 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { hubSecretReply, secretReply, type AskedQuestion, type NativeAnswer } from "@/acp/controls"
-import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_ON_HUB, notKept, otherHolders, replaceOnHub, switchesFrom } from "@/chat/ask-words"
+import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_EVERYWHERE, KEEP_ON_HUB, keepInSpace, notKept, otherHolders, replaceOnHub, switchesFrom } from "@/chat/ask-words"
 import type { QuestionAsk } from "@/chat/question"
 import { emptySession } from "@/chat/reducer"
 import { HUB_ENV_KEEP_PATH, HUB_ENV_PATH, type HubEntry, type HubEnvReply } from "@/env/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
+import { CLIENT, TEST_SPACES } from "@/test/spaces"
 import { QuestionCard } from "#web/chat/question-card"
 import { LONE_SEAT, SEAT_SESSION } from "#web/test/seat"
 import { createAppStore, StoreContext } from "@/store"
@@ -133,6 +134,18 @@ test.each([
   expect(testId("secret-hub")).toBeNull()
   expect(card().textContent).not.toContain(KEEP_ON_HUB)
   expect(sent).toEqual([])
+})
+
+test.each<[string, string | null, string]>([
+  ["the space of the session, which alone shares what it keeps", CLIENT, keepInSpace("Client")],
+  ["every session while nobody decided the space of this one", null, KEEP_EVERYWHERE],
+])("a secret is kept for %s", async (_, space, words) => {
+  const { store } = await mount()
+  expect(card().textContent).toContain(KEEP_EVERYWHERE)
+
+  await act(async () => store.setState({ spaces: TEST_SPACES, statuses: { [SEAT_SESSION]: { session: SEAT_SESSION, state: "idle", holder: "server", subagents: [], more: 0, space } } }))
+
+  expect(card().textContent).toContain(words)
 })
 
 test("a managed node without an entry of the name keeps it in a new entry, labelled with the node's name, and answers its digest", async () => {

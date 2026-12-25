@@ -4,6 +4,8 @@ import { HEALTH, reasonText } from "@/apps/text"
 import { nodeOf } from "@/lib/node"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { loginEndText } from "@/provider-accounts/usage"
+import { sessionSpace } from "@/spaces/scope"
+import { placeInSpace } from "@/spaces/text"
 import { machineLabel, useApp } from "@/store"
 import { TONES, useAttention } from "#web/attention/context"
 import { groupLabel, HEADINGS, NEEDS_YOU, PRIORITIES, remaining } from "#web/attention/model"
@@ -17,7 +19,9 @@ function SessionTitle({ id }: { id: string }) {
   const title = useApp(state => state.sessions[id]?.title)
   const machine = useApp(state => machineLabel(state, nodeOf(state.statuses[id] ?? state.known[id])))
   const cwd = useApp(state => state.sessions[id]?.cwd)
-  return <>{known?.title || title || id}<span className="block text-xs text-muted-foreground">{[machine, known?.cwd ?? cwd].filter(Boolean).join(" · ")}</span></>
+  const folder = known?.cwd ?? cwd
+  const place = useApp(state => folder && placeInSpace(state.spaces, sessionSpace(state, { id, space: known?.space }), folder))
+  return <>{known?.title || title || id}<span className="block text-xs text-muted-foreground">{[machine, place].filter(Boolean).join(" · ")}</span></>
 }
 
 function details(issue: Issue) {

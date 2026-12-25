@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 
 import type { ItemKind } from "@/inbox/api"
+import { readNames } from "@/spaces/place"
 import { useApp } from "@/store"
 import { MESSAGING, type Snapshot, type Trace } from "@/store/messaging"
 
@@ -30,6 +31,12 @@ export type MessagingProps = {
 
 export function useMailRequest() {
   return useApp(state => state.mailRequest)
+}
+
+/** Reads the topics, groups and places in a text after the names of their spaces. */
+export function useReadNames(): (text: string) => string {
+  const spaces = useApp(state => state.spaces)
+  return text => readNames(spaces, text)
 }
 
 export function useMessaging(_search: MessagingSearch) {
