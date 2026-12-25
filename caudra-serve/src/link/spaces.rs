@@ -4,6 +4,7 @@
 //! mail for a conversation that is open there.
 
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use super::{LinkHub, Linked, NodeKind, blocking};
 
 /// How often the hub looks for spaces that another process changed.
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const UNREAD: &str = "could not read whether the spaces of this hub are in use";
 
 /// The spaces of this hub, as far as its machines follow them.
 pub(crate) struct HubSpaces {
@@ -31,6 +33,8 @@ pub(crate) struct HubSpaces {
     general: Mutex<Option<SpaceContext>>,
     /// Whether the last look found the spaces in use.
     used: watch::Sender<bool>,
+    /// Whether the last look could not read them, which the log then says.
+    unread: AtomicBool,
 }
 
 impl HubSpaces {
@@ -39,6 +43,7 @@ impl HubSpaces {
             state,
             general: Mutex::default(),
             used: watch::Sender::default(),
+            unread: AtomicBool::default(),
         }
     }
 
@@ -58,10 +63,13 @@ impl HubSpaces {
         let view = match view {
             Ok(view) => view,
             Err(error) => {
-                tracing::warn!(%error, "could not read whether the spaces of this hub are in use");
+                if !self.unread.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%error, "{UNREAD}");
+                }
                 return true;
             }
         };
+        self.unread.store(false, Ordering::Relaxed);
         let used = view.tree().is_used();
         if seen != Some(view.tree().revision()) {
             self.used

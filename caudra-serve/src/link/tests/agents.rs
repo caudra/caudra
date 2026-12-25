@@ -1257,7 +1257,7 @@ fn a_pass_offers_held_mail_again_after_a_resume(broken: bool) {
 
 /// Keeps the spaces in `state` from being read, or lets them be read again at
 /// the revision they had.
-fn hide_spaces(state: &StateDir, hidden: bool) {
+pub(super) fn hide_spaces(state: &StateDir, hidden: bool) {
     let (from, to) = if hidden {
         (REVISIONS_TABLE, HIDDEN_TABLE)
     } else {

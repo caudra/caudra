@@ -4,6 +4,7 @@
 //! sessions and projects.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,7 +38,9 @@ use tempfile::TempDir;
 use test_case::{test_case, test_matrix};
 use tokio::sync::oneshot;
 use tokio::time;
+use tracing::subscriber;
 
+use super::agents::hide_spaces;
 use super::hub_provider_accounts::{manage, managed, tell_management};
 use super::memory::bare_link;
 use super::native::Echo;
@@ -54,7 +57,8 @@ use crate::link::dial::LinkStore;
 use crate::link::linked::{ID_PARAMETER, NODE_REFUSED};
 use crate::link::mail::mail_only_policy;
 use crate::link::projects::keep_projects;
-use crate::link::{LinkHub, Selection, SpacesView};
+use crate::link::spaces::UNREAD;
+use crate::link::{HubSpaces, LinkHub, Selection, SpacesView};
 use crate::manage::library::mirror::MirrorLock;
 use crate::node::{AcpClient, Node, NodeLookup};
 use crate::projects::PROJECTS_PATH;
@@ -88,6 +92,7 @@ const MACHINE: &str = "studio";
 const RENAMED: &str = "attic";
 const REVISION: u64 = 3;
 const PIPE_BYTES: usize = 1024;
+const LOG: &str = "log";
 const SAID: &[u8] = b"a prompt";
 const WAITING: &str = "studio has not applied your spaces and limits yet. Try again in a moment.";
 const TOO_OLD: Unfit = Unfit {
@@ -1024,6 +1029,29 @@ fn a_machine_gets_sessions_once_it_applied_the_spaces() {
         answers[0]["result"]["protocolVersion"],
         json!(PROTOCOL_VERSION)
     );
+}
+
+#[test]
+fn the_log_says_once_each_time_that_the_spaces_cannot_be_read() {
+    let directory = private_dir();
+    let state = StateDir::from_path(directory.path().to_owned());
+    database(directory.path());
+    let log = directory.path().join(LOG);
+    let written = Arc::new(File::create(&log).unwrap());
+    let logger = tracing_subscriber::fmt().with_writer(written).finish();
+    let spaces = HubSpaces::new(state.clone());
+
+    subscriber::with_default(logger, || {
+        for _ in 0..2 {
+            hide_spaces(&state, true);
+            assert!(spaces.look() && spaces.look());
+            hide_spaces(&state, false);
+            assert!(!spaces.look());
+        }
+    });
+
+    let logged = fs::read_to_string(log).unwrap();
+    assert_eq!(logged.matches(UNREAD).count(), 2);
 }
 
 #[test]
