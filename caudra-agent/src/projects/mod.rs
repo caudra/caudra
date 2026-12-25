@@ -906,7 +906,7 @@ mod tests {
         let hub_state = fixture.hub_state();
         let hub = HubProjects::open(&hub_state).unwrap();
         let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
-        let offered = node.offer(&BTreeSet::new()).unwrap();
+        let offered = node.offer(&BTreeSet::new(), false).unwrap();
         hub.offer(MACHINE, &offered, &BTreeMap::new(), START)
             .unwrap();
         let install = || {
@@ -1305,7 +1305,7 @@ mod tests {
 
         let hub = HubProjects::open(&hub_state).unwrap();
         let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
-        let offered = node.offer(&BTreeSet::new()).unwrap();
+        let offered = node.offer(&BTreeSet::new(), false).unwrap();
         hub.offer(MACHINE, &offered, &BTreeMap::new(), START)
             .unwrap();
 

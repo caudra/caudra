@@ -19,6 +19,7 @@ use std::mem::{Discriminant, discriminant};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use caudra_agent::memory::sync as memory_sync;
 use caudra_agent::projects::sync::{
     self, HubProjects, NodeProjects, PROJECTS_SYNC_VERSION, ProjectsFrame, ProjectsSyncError,
     ReportedFolder, SpacesReport, read_frame, same_version, write_frame,
@@ -676,6 +677,11 @@ impl NodeChannel {
         }
     }
 
+    /// Whether this machine applied spaces the hub sent on this channel.
+    fn applied(&self) -> bool {
+        self.installed.applied.is_some()
+    }
+
     /// Offers every project no hub holds yet that is not in flight, once the
     /// hub heard which space each is in, then reports.
     async fn wake(
@@ -683,11 +689,14 @@ impl NodeChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
         loop {
-            let skip = self.in_flight.clone();
-            let projects = off(&self.sync, move |sync| sync.offer(&skip)).await?;
+            let (skip, applied) = (self.in_flight.clone(), self.applied());
+            let projects = off(&self.sync, move |sync| sync.offer(&skip, applied)).await?;
             self.install(writer).await?;
             if projects.is_empty() {
-                break;
+                if applied == self.applied() {
+                    break;
+                }
+                continue;
             }
             self.in_flight
                 .extend(projects.iter().map(|offered| offered.project.id));
@@ -705,7 +714,8 @@ impl NodeChannel {
         if !self.in_flight.is_empty() {
             return Ok(());
         }
-        let report = off(&self.sync, NodeProjects::report).await?;
+        let applied = self.applied();
+        let report = off(&self.sync, move |sync| sync.report(applied)).await?;
         self.sent.send(report, writer).await
     }
 
@@ -727,6 +737,9 @@ impl NodeChannel {
                 Ok((installed, sync.spent(now_millis())?))
             })
             .await?;
+        if installed.applied != self.installed.applied {
+            memory_sync::tell_changed();
+        }
         self.installed = Arc::new(installed.clone());
         self.sent
             .send(ProjectsFrame::SpacesReport(installed), writer)
@@ -763,7 +776,10 @@ impl NodeChannel {
         match frame {
             ProjectsFrame::Spaces(tree) => {
                 self.tree = Some(Arc::new(tree));
-                self.install(writer).await
+                match self.applied() {
+                    true => self.install(writer).await,
+                    false => self.wake(writer).await,
+                }
             }
             ProjectsFrame::Spent { days } => {
                 self.spent = Arc::new(days);

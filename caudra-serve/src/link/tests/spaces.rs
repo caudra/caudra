@@ -323,7 +323,7 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
     let state = StateDir::from_path(machine.state.as_ref().unwrap().path().to_owned());
     project(&database(state.persistent_path()));
     let node = NodeProjects::open(&state, machine.key.clone(), None).unwrap();
-    let projects = node.offer(&BTreeSet::new()).unwrap();
+    let projects = node.offer(&BTreeSet::new(), false).unwrap();
     let database = SessionDatabase::open_state(&hub.store).unwrap();
     let change = |name| {
         let space = space(&database, name, ALL_SPACES, Limits::default());

@@ -22,6 +22,7 @@ use crate::agents::{AGENT_LIMITS_FIELD, ConversationBinding, conversation_row};
 use crate::auth::now_millis;
 use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::fault::{self, Fault};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::project_identity::ProjectId;
 use crate::scope::Scope;
@@ -1518,6 +1519,9 @@ impl Spaces<'_> {
         let HubTree { tree: sent, gone } = hub_tree;
         self.write(|connection| {
             let own = self.replaceable(hub, hub_tree)?;
+            fault::reached(Fault::SpacesRead)
+                .map_err(StorageError::from)
+                .map_err(SessionError::from)?;
             if managed_by(connection)?.as_deref() != Some(hub) {
                 let change = Change::Hub {
                     hub: hub.to_owned(),
