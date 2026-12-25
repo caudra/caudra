@@ -142,11 +142,13 @@ impl Walls {
     /// The walls around an agent of `space` that works in the canonical `cwd`.
     /// `None` while no other space holds anything.
     fn around(space: &SpaceContext, cwd: &Path) -> Result<Option<Self>, WallError> {
-        let view = space.current()?;
-        let Some(state) = space.state_dir().filter(|_| view.tree().is_divided()) else {
+        let divided = space.current()?.tree().is_divided();
+        let Some(state) = space.state_dir().filter(|_| divided) else {
             return Ok(None);
         };
         let folders = bound_folders(state)?;
+        // Read last: a project that another space makes in between counts as General's.
+        let view = space.current()?;
         let own = local_project_id(cwd);
         let keeper = folders.keeper(&own, Some(&state_root(cwd)));
         let [plans, _] = project_document_dirs(state, cwd);

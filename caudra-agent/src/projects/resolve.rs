@@ -259,10 +259,10 @@ pub(super) fn current_match(
 }
 
 /// Whether the evidence of a folder of `space` becomes that of `project`, to
-/// which `decided_by` bound it. A marker can ship with any
-/// repository, so its remotes and roots never teach the registry what the
-/// project looks like. A guess does so only in the project's own space, as any
-/// agent there can give the project the remote of another repository.
+/// which `decided_by` bound it. A marker can ship with any repository, so its
+/// remotes and roots never teach the registry what the project looks like. A
+/// guess does so only in the project's own space, as any agent there can give
+/// the project the remote of another repository.
 fn vouches(
     registry: &ProjectRegistry<'_>,
     project: ProjectId,

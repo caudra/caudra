@@ -10,7 +10,7 @@ use caudra_storage::memory_collections::{
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::project_identity::ProjectResolver;
 use caudra_storage::projects::local_project_id;
-use caudra_storage::spaces::{GENERAL, ItemKind, SpaceTree};
+use caudra_storage::spaces::{ItemKind, SpaceTree};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -19,7 +19,7 @@ use super::Place;
 use crate::memory::collections::Collections;
 use crate::memory::store::{MemoryError, MemoryStore};
 use crate::memory::visibility;
-use crate::projects::BoundFolders;
+use crate::projects::{BoundFolders, keeper_home};
 
 #[derive(PartialEq, Eq)]
 pub struct Row {
@@ -74,12 +74,8 @@ pub fn reviewed(
     cwd: &Path,
     rows: Vec<CollectionMeta>,
 ) -> Vec<CollectionMeta> {
-    let space = folders
-        .keeper_at(cwd, &local_project_id(cwd))
-        .map_or(GENERAL, |project| {
-            tree.home(ItemKind::Project, &project.to_string())
-        });
-    let every_space = SpaceContext::detached().held();
+    let space = keeper_home(tree, folders.keeper_at(cwd, &local_project_id(cwd)));
+    let every_space = SpaceContext::detached();
     let mut rows = visibility::select(resolver, cwd, &every_space, rows, &HashMap::new());
     rows.retain(|meta| {
         Collection::from_scope(&meta.scope)

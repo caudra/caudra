@@ -1612,8 +1612,8 @@ mod tests {
             }]
         );
         let seen = |cwd: &Path| {
-            let view = SpaceContext::detached().held();
-            visibility::select(&*resolver, cwd, &view, rows.clone(), &HashMap::new())
+            let space = SpaceContext::detached();
+            visibility::select(&*resolver, cwd, &space, rows.clone(), &HashMap::new())
                 .iter()
                 .any(|row| row.scope == created)
         };

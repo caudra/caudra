@@ -157,9 +157,7 @@ pub(crate) fn owns_project(
     let kept = memory
         .and_then(|memory| local_id_of_scope(memory.scope()))
         .map_or_else(|| local_project_id(cwd), str::to_owned);
-    space.current().is_ok_and(|view| {
-        local_access(|| bound_folders(state), cwd, &kept, &view) == Some(Access::Home)
-    })
+    local_access(|| bound_folders(state), cwd, &kept, space) == Some(Access::Home)
 }
 
 /// What a runtime gives its learner.

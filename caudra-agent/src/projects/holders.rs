@@ -7,15 +7,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::iter;
 use std::path::{Path, PathBuf};
 
-use caudra_config::spaces::SpaceView;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::checkout;
+use caudra_storage::id::SpaceId;
 use caudra_storage::paths::{canonicalize_clean, home};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{DecidedBy, ProjectRegistry, ProjectRegistryError};
 use caudra_storage::projects::{local_project_id, state_root};
 use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceTree};
 
-use super::GIT_MARKER;
+use super::{GIT_MARKER, ProjectsError};
 
 /// A folder that is bound to a project.
 #[derive(Clone)]
@@ -179,4 +180,25 @@ pub(crate) fn kept_access(view: &SpaceView, keeper: Option<ProjectId>) -> Option
         Some(project) => view.access(ItemKind::Project, &project.to_string()),
         None => (view.space() == GENERAL).then_some(Access::Home),
     }
+}
+
+/// The [`kept_access`] of the agents of `space` as it stands now. The `keeper`
+/// is looked for only once there are other spaces.
+pub(crate) fn current_access(
+    space: &SpaceContext,
+    keeper: impl FnOnce() -> Result<Option<ProjectId>, ProjectsError>,
+) -> Result<Option<Access>, ProjectsError> {
+    if !space.current()?.tree().is_divided() {
+        return Ok(Some(Access::Home));
+    }
+    let keeper = keeper()?;
+    // Read last: a project that another space makes in between counts as General's.
+    Ok(kept_access(&*space.current()?, keeper))
+}
+
+/// The space whose agents work on what the project `keeper` has.
+pub(crate) fn keeper_home(tree: &SpaceTree, keeper: Option<ProjectId>) -> SpaceId {
+    keeper.map_or(GENERAL, |project| {
+        tree.home(ItemKind::Project, &project.to_string())
+    })
 }

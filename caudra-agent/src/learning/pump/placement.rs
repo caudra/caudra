@@ -163,7 +163,7 @@ impl Batch {
             stores,
             shown,
             ground,
-            audience: Audience::read(state, cwd, &space.held()),
+            audience: Audience::read(state, cwd, space),
         })
     }
 

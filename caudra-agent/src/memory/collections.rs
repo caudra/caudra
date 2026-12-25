@@ -143,21 +143,22 @@ impl Collections {
         cwd: &Path,
         space: &SpaceContext,
     ) -> Result<Self, MemoryError> {
-        let Ok(view) = space.current() else {
-            return Ok(Self::default());
-        };
         let journal = Arc::new(Mutex::new(MemoryJournal::open_read_only(state)?));
         let read = |subdir: PathBuf| MemoryStore::read_only(state, subdir, Arc::clone(&journal));
         let local = read(project_subdir(cwd));
         let projects = RecordedProjects(&local);
         let (rows, reads) = rows_now(&local)?;
-        let visible = visibility::select(&projects, cwd, &view, rows, &reads)
+        let selected = visibility::select(&projects, cwd, space, rows, &reads);
+        let Ok(view) = space.current() else {
+            return Ok(Self::default());
+        };
+        let visible = selected
             .into_iter()
             .filter_map(|meta| Visible::new(&view, meta, |own| Some(read(own.subdir()))))
             .collect();
         let folders = || Ok(BoundFolders::read(&local.journal().project_registry())?);
         Ok(Self {
-            access: notes_access(folders, cwd, Some(&local), &view),
+            access: notes_access(folders, cwd, Some(&local), space),
             local: Some(local),
             visible,
             seat: None,
@@ -188,27 +189,21 @@ impl Collections {
             cwd: cwd.to_path_buf(),
             space: space.clone(),
         };
-        let (access, visible) = match seat.view() {
-            Some(view) => {
-                let store = |collection: &Collection| {
-                    MemoryStore::global(state, collection)
-                        .inspect_err(
-                            |error| warn!(%collection, %error, "memory collection unavailable"),
-                        )
-                        .ok()
-                };
-                let visible = visibility::visible(state, cwd, &view)
-                    .into_iter()
-                    .filter_map(|meta| Visible::new(&view, meta, store))
-                    .collect();
-                let folders = || bound_folders(state);
-                (notes_access(folders, cwd, local.as_ref(), &view), visible)
-            }
-            None => (None, Vec::new()),
+        let store = |collection: &Collection| {
+            MemoryStore::global(state, collection)
+                .inspect_err(|error| warn!(%collection, %error, "memory collection unavailable"))
+                .ok()
         };
+        let selected = visibility::visible(state, cwd, space);
+        let visible = seat.view().map_or_else(Vec::new, |view| {
+            selected
+                .into_iter()
+                .filter_map(|meta| Visible::new(&view, meta, store))
+                .collect()
+        });
         Self {
+            access: notes_access(|| bound_folders(state), cwd, local.as_ref(), space),
             local,
-            access,
             visible,
             seat: Some(seat),
         }
@@ -253,21 +248,20 @@ impl Collections {
             return false;
         };
         let before = self.accesses();
-        let view = seat.view();
-        self.access = view.as_ref().and_then(|view| {
-            let folders = || bound_folders(&seat.state);
-            notes_access(folders, &seat.cwd, self.local.as_ref(), view)
-        });
+        let folders = || bound_folders(&seat.state);
+        self.access = notes_access(folders, &seat.cwd, self.local.as_ref(), &seat.space);
         let resolver = session_resolver(&seat.state);
-        let selected = match (&view, self.visible.first()) {
-            (Some(view), Some(first)) => rows_now(&first.shared.store)
-                .map(|(rows, reads)| visibility::select(&*resolver, &seat.cwd, view, rows, &reads))
+        let selected = self.visible.first().map_or_else(Vec::new, |first| {
+            rows_now(&first.shared.store)
+                .map(|(rows, reads)| {
+                    visibility::select(&*resolver, &seat.cwd, &seat.space, rows, &reads)
+                })
                 .unwrap_or_else(|error| {
                     warn!(%error, "memory collections unreadable, every shared one is left out");
                     Vec::new()
-                }),
-            _ => Vec::new(),
-        };
+                })
+        });
+        let view = seat.view();
         self.visible.retain_mut(|visible| {
             let meta = selected
                 .iter()
@@ -452,7 +446,7 @@ impl Collections {
         let audience = self
             .seat
             .as_ref()
-            .and_then(|seat| Some(Audience::read(&seat.state, &seat.cwd, &*seat.view()?)))
+            .map(|seat| Audience::read(&seat.state, &seat.cwd, &seat.space))
             .unwrap_or_default();
         for visible in &self.visible {
             let (meta, store) = (&visible.meta, &visible.shared.store);
@@ -551,14 +545,14 @@ impl Collections {
     }
 }
 
-/// What a session at `cwd` may do with the notes in `local`.
+/// What a session of `space` at `cwd` may do with the notes in `local`.
 fn notes_access(
     folders: impl FnOnce() -> Result<BoundFolders, ProjectsError>,
     cwd: &Path,
     local: Option<&Arc<MemoryStore>>,
-    view: &SpaceView,
+    space: &SpaceContext,
 ) -> Option<Access> {
-    local_access(folders, cwd, local_id_of_scope(local?.scope())?, view)
+    local_access(folders, cwd, local_id_of_scope(local?.scope())?, space)
 }
 
 /// Every shared row and when each collection's notes were last read.

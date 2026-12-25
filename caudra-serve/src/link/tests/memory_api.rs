@@ -1306,7 +1306,7 @@ fn the_hub_itself_holds_a_collection_as_self_until_it_stops_using_it() {
     let again = rig.assign(TEAM, SELF_NODE, false);
     let held_hidden = assigned_to(&rig, TEAM, SELF_NODE);
     let listed_hidden = listed_json(&rig, ID_FIELD, TEAM)[USED_HERE_FIELD].clone();
-    let every_space = SpaceContext::detached().held();
+    let every_space = SpaceContext::detached();
     let seen = visibility::visible(&rig.hub_state(), Path::new(SESSION_CWD), &every_space);
     let added = rig.assign(TEAM, SELF_NODE, true);
 

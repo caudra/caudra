@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use caudra_config::spaces::SpaceView;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::private_file::PrivateFile;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, Target};
 use caudra_storage::project_registry::{ProjectRecord, ProjectRegistryError};
@@ -31,8 +31,8 @@ pub(crate) struct Audience {
 }
 
 impl Audience {
-    pub(crate) fn read(state: &StateDir, cwd: &Path, view: &SpaceView) -> Self {
-        let at = session_resolver(state).project_for(cwd, view.space());
+    pub(crate) fn read(state: &StateDir, cwd: &Path, space: &SpaceContext) -> Self {
+        let at = session_resolver(state).project_for(cwd, space.held().space());
         let (projects, aliases): (HashMap<ProjectId, ProjectRecord>, _) =
             SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
                 .ok()
@@ -47,6 +47,8 @@ impl Audience {
                         .ok()
                 })
                 .unwrap_or_default();
+        // Read last: a project that another space makes in between counts as General's.
+        let view = space.shown();
         Self {
             hidden: projects
                 .keys()
@@ -205,7 +207,7 @@ mod tests {
             )
             .unwrap();
         projects::bind(&state, cwd.path(), billing.id, DecidedBy::Operator).unwrap();
-        let audience = Audience::read(&state, cwd.path(), &SpaceContext::detached().held());
+        let audience = Audience::read(&state, cwd.path(), &SpaceContext::detached());
         let mut target = Target {
             project: alias,
             subpath: None,
@@ -233,8 +235,8 @@ mod tests {
             subpath: None,
         };
         let targets = |space| {
-            let view = fixture.context(space).held();
-            Audience::read(&fixture.state, &fixture.cwd, &view).targets(slice::from_ref(&target))
+            Audience::read(&fixture.state, &fixture.cwd, &fixture.context(space))
+                .targets(slice::from_ref(&target))
         };
 
         assert_ne!(targets(fixture.home), NO_TARGETS);

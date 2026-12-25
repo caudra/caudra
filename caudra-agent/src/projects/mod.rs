@@ -38,13 +38,13 @@ use caudra_storage::projects::{
     self as stored, AdoptReport, local_project_id, project_id, project_root, state_root,
 };
 use caudra_storage::sessions::{SessionDatabase, SessionError};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind};
+use caudra_storage::spaces::Access;
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 use tracing::warn;
 
 pub use holders::BoundFolders;
-pub(crate) use holders::{BoundFolder, holding, kept_access};
+pub(crate) use holders::{BoundFolder, current_access, holding, keeper_home, kept_access};
 pub use manage::{
     FolderStatus, ListedProject, NamedProject, ProjectList, ProjectStatus, bind_named, list,
     lookup, merge, rename, show,
@@ -267,13 +267,9 @@ pub fn folder_access(
     cwd: &Path,
     space: &SpaceContext,
 ) -> Result<Option<Access>, ProjectsError> {
-    if !space.current()?.tree().is_divided() {
-        return Ok(Some(Access::Home));
-    }
-    let keeper = bound_folders(state)?.keeper_at(cwd, &local_project_id(cwd));
-    // Read last: a project that another space makes in between counts as General's.
-    let view = space.current()?;
-    Ok(kept_access(&view, keeper))
+    current_access(space, || {
+        Ok(bound_folders(state)?.keeper_at(cwd, &local_project_id(cwd)))
+    })
 }
 
 /// Where the sessions of this machine work, by the id their notes are kept
@@ -308,10 +304,7 @@ pub fn adopt_checkout_state(state: &StateDir, cwd: &Path) -> Result<AdoptReport,
     if tree.is_divided() {
         let folders = bound_folders(state)?;
         let home = |local_id: &str, place: &Path| {
-            let keeper = folders.keeper(local_id, Some(place));
-            keeper.map_or(GENERAL, |project| {
-                tree.home(ItemKind::Project, &project.to_string())
-            })
+            keeper_home(&tree, folders.keeper(local_id, Some(place)))
         };
         let own = home(&project_id(&project_root(cwd)), &linked.root);
         if own != home(&local_project_id(cwd), &linked.main_root) {
@@ -482,7 +475,7 @@ mod tests {
         list_remembered_secrets, load_remembered_secret, save_remembered_secret,
     };
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
-    use caudra_storage::spaces::{HubTree, SpaceError, scoped};
+    use caudra_storage::spaces::{GENERAL, HubTree, ItemKind, SpaceError, scoped};
     use caudra_storage::state::hold_alone;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;

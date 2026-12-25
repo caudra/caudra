@@ -127,7 +127,7 @@ impl MemoryReads {
 impl App {
     pub(super) fn open_memory_inspector(&mut self) -> Vec<Action> {
         let cwd = PathBuf::from(&self.state.session.cwd);
-        let every_space = SpaceContext::detached().held();
+        let every_space = SpaceContext::detached();
         let collections = visibility::visible(&self.storage, &cwd, &every_space)
             .into_iter()
             .filter_map(|meta| Collection::from_scope(&meta.scope))

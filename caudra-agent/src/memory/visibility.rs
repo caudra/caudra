@@ -12,7 +12,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::spaces::SpaceView;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{
@@ -24,7 +24,7 @@ use caudra_storage::spaces::{Access, ItemKind};
 use tracing::warn;
 
 use super::store::{MemoryError, MemoryStore};
-use crate::projects::{self, BoundFolders, ProjectsError, kept_access};
+use crate::projects::{self, BoundFolders, ProjectsError, current_access};
 
 /// How a shared collection reaches a session, the nearest first.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,31 +65,25 @@ impl ProjectResolver for RecordedProjects<'_> {
     }
 }
 
-/// What a session at `cwd` may do with the notes it keeps under `local_id`,
-/// which `folders` are asked about once there are other spaces.
+/// What a session of `space` at `cwd` may do with the notes it keeps under
+/// `local_id`, which `folders` are asked about once there are other spaces.
 pub(crate) fn local_access(
     folders: impl FnOnce() -> Result<BoundFolders, ProjectsError>,
     cwd: &Path,
     local_id: &str,
-    view: &SpaceView,
+    space: &SpaceContext,
 ) -> Option<Access> {
-    if !view.tree().is_divided() {
-        return Some(Access::Home);
-    }
-    match folders() {
-        Ok(folders) => kept_access(view, folders.keeper_at(cwd, local_id)),
-        Err(error) => {
-            warn!(local_id, %error, "the folder's notes are not visible");
-            None
-        }
-    }
+    current_access(space, || Ok(folders()?.keeper_at(cwd, local_id))).unwrap_or_else(|error| {
+        warn!(local_id, %error, "the folder's notes are not visible");
+        None
+    })
 }
 
-/// The shared collections a session at `cwd` sees, in [`select`]'s order.
-/// None when the rows cannot be read.
-pub fn visible(state: &StateDir, cwd: &Path, view: &SpaceView) -> Vec<CollectionMeta> {
+/// The shared collections a session of `space` at `cwd` sees, in [`select`]'s
+/// order. None when the rows cannot be read.
+pub fn visible(state: &StateDir, cwd: &Path, space: &SpaceContext) -> Vec<CollectionMeta> {
     match shared_rows(state) {
-        Ok((rows, last_reads)) => select(&*session_resolver(state), cwd, view, rows, &last_reads),
+        Ok((rows, last_reads)) => select(&*session_resolver(state), cwd, space, rows, &last_reads),
         Err(error) => {
             warn!(%error, "memory collections unreadable, only local memory is visible");
             Vec::new()
@@ -114,17 +108,26 @@ pub fn shared_rows(
     Ok((rows.list_shared()?, journal.last_reads()?))
 }
 
-/// The shared `rows` a session at `cwd` sees: of those its space knows of,
-/// the ones a target covers, the most specific target first, then those seen
-/// everywhere. Ties go to the collection whose notes were read last
-/// (`last_reads`, by scope), then by name.
+/// The shared `rows` a session of `space` at `cwd` sees: of those its space
+/// knows of, the ones a target covers, the most specific target first, then
+/// those seen everywhere. Ties go to the collection whose notes were read last
+/// (`last_reads`, by scope), then by name. None when it cannot be told what
+/// holds in the space. That is read here, after the `rows`: a collection that
+/// another space makes in between counts as General's.
 pub fn select(
     resolver: &dyn ProjectResolver,
     cwd: &Path,
-    view: &SpaceView,
+    space: &SpaceContext,
     rows: Vec<CollectionMeta>,
     last_reads: &HashMap<String, i64>,
 ) -> Vec<CollectionMeta> {
+    let view = match space.current() {
+        Ok(view) => view,
+        Err(error) => {
+            warn!(%error, "no shared memory is visible");
+            return Vec::new();
+        }
+    };
     let at = resolver.project_for(cwd, view.space());
     let mut reached: Vec<(Reach, CollectionMeta)> = rows
         .into_iter()
@@ -199,7 +202,7 @@ fn folders(state: &StateDir) -> io::Result<Vec<Collection>> {
 
 #[cfg(test)]
 mod tests {
-    use caudra_config::spaces::SpaceContext;
+    use caudra_config::ProjectsConfig;
     use caudra_storage::memory_collections::CollectionDraft;
     use caudra_storage::memory_journal::MemoryJournal;
     use caudra_storage::project_identity::{NoProject, ProjectId, Target};
@@ -356,8 +359,8 @@ mod tests {
         resolver: &dyn ProjectResolver,
         rows: Vec<CollectionMeta>,
     ) -> Vec<CollectionMeta> {
-        let view = SpaceContext::detached().held();
-        select(resolver, Path::new(CWD), &view, rows, &HashMap::new())
+        let space = SpaceContext::detached();
+        select(resolver, Path::new(CWD), &space, rows, &HashMap::new())
     }
 
     #[test_case(BILLING, false, &[DEEP, ALIAS, NEAR, WHOLE, EVERYWHERE] ; "deepest_target_first")]
@@ -439,8 +442,8 @@ mod tests {
             (format!("{GLOBAL_DIR}/{READ_LATER}"), LATER_MS),
         ]);
 
-        let view = SpaceContext::detached().held();
-        let selected = select(&NoProject, Path::new(CWD), &view, rows, &last_reads);
+        let space = SpaceContext::detached();
+        let selected = select(&NoProject, Path::new(CWD), &space, rows, &last_reads);
 
         assert_eq!(names(&selected), [READ_LATER, READ_EARLIER, UNREAD]);
     }
@@ -450,6 +453,8 @@ mod tests {
         let directory = tempdir().unwrap();
         let state = StateDir::from_path(directory.path().to_owned());
         let owner = space(&state, WHOLE);
+        let entered = |space| SpaceContext::enter(&state, None, space).unwrap();
+        let (owners, generals) = (entered(owner), entered(GENERAL));
         let collection = Collection::new(OTHER).unwrap();
         let journal = MemoryJournal::open(&state).unwrap();
         let rows = journal.collections();
@@ -464,13 +469,27 @@ mod tests {
         rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
         fs::create_dir_all(state.persistent_path().join(collection.subdir())).unwrap();
 
-        let seen_from = |space| {
-            let view = SpaceContext::enter(&state, None, space).unwrap().held();
-            names(&visible(&state, Path::new(CWD), &view)).contains(&OTHER)
+        let seen_from = |space| names(&visible(&state, Path::new(CWD), space)).contains(&OTHER);
+
+        assert!(seen_from(&owners));
+        assert!(!seen_from(&generals));
+    }
+
+    #[test]
+    fn a_project_another_space_makes_meanwhile_is_not_generals() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let folder = fixture.cwd.with_file_name(NEAR);
+        fs::create_dir(&folder).unwrap();
+        let general = fixture.context(GENERAL);
+        let folders = || {
+            let config = ProjectsConfig::default();
+            projects::resolve_session(&fixture.state, &config, &folder, fixture.other).unwrap();
+            projects::bound_folders(&fixture.state)
         };
 
-        assert!(seen_from(owner));
-        assert!(!seen_from(GENERAL));
+        let access = local_access(folders, &folder, &local_project_id(&folder), &general);
+
+        assert_eq!(access, None);
     }
 
     #[test]
@@ -518,9 +537,9 @@ mod tests {
 
     #[test]
     fn nobody_looks_for_the_project_of_notes_while_general_is_alone() {
-        let view = SpaceContext::detached().held();
+        let space = SpaceContext::detached();
 
-        let access = local_access(|| unreachable!(), Path::new(CWD), LOCAL_SCOPE, &view);
+        let access = local_access(|| unreachable!(), Path::new(CWD), LOCAL_SCOPE, &space);
 
         assert_eq!(access, Some(Access::Home));
     }
@@ -529,9 +548,9 @@ mod tests {
     /// do with the notes of `folder`.
     fn notes_of(fixture: &Fixture, folder: &Path) -> [Option<Access>; 3] {
         [GENERAL, fixture.home, fixture.other].map(|space| {
-            let view = fixture.context(space).held();
             let folders = || projects::bound_folders(&fixture.state);
-            local_access(folders, folder, &local_project_id(folder), &view)
+            let space = fixture.context(space);
+            local_access(folders, folder, &local_project_id(folder), &space)
         })
     }
 

@@ -34,7 +34,7 @@ use crate::{
         BOARD_RESOURCE, PermissionExecutorKind, PermissionResource, PermissionResourceAccess,
         PermissionResourceKind, PermissionRisk, PermissionSubject,
     },
-    projects::{bound_folders, kept_access},
+    projects::{ProjectsError, bound_folders, current_access},
     tools::{
         CODE_TOOL_NAME, ToolContext, ToolFailure, native,
         registry::{PermissionIntent, PermissionScopes},
@@ -313,13 +313,14 @@ fn check_access(
     read_only: bool,
 ) -> Result<(), ScriptError> {
     let refused = |reason| Err(ScriptError::new(ScriptErrorKind::Permission, reason));
-    let view = space.current()?;
-    if !view.tree().is_divided() {
-        return Ok(());
-    }
-    let folders = bound_folders(state).map_err(runtime)?;
-    let keeper = folders.keeper(&folder_of(cwd, repository), Some(repository));
-    match kept_access(&view, keeper) {
+    let access = current_access(space, || {
+        Ok(bound_folders(state)?.keeper(&folder_of(cwd, repository), Some(repository)))
+    });
+    let access = access.map_err(|error| match error {
+        ProjectsError::Space(refusal) => refusal.into(),
+        error => runtime(error),
+    })?;
+    match access {
         None => refused(NO_ACCESS),
         Some(Access::Read) if !read_only => refused(READ_SHARE),
         Some(_) => Ok(()),
