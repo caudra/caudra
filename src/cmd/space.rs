@@ -164,6 +164,12 @@ fn perform(
             } else {
                 let item_id = item_id(state, &database, &item)?;
                 spaces.set_home(item.kind, &item_id, space, ACTOR)?;
+                if item.kind == ItemKind::App {
+                    eprintln!(
+                        "note: triggers and webhooks of {item_id} now run in {} and use the secrets saved there",
+                        tree.path(space)
+                    );
+                }
             }
             space
         }
