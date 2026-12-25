@@ -5978,6 +5978,19 @@ impl SessionDatabase {
             .optional()?)
     }
 
+    /// The `provider/model` that session `id` sends its requests to. `None`
+    /// for no session.
+    pub fn session_model(&self, id: SessionId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT model FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// What session `id` used, as its usage files it.
     pub fn used_by_session(&self, id: SessionId) -> Result<UsedBySession, SessionError> {
         let mut tools = self.connection.prepare_cached(

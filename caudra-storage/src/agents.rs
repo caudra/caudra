@@ -1106,6 +1106,7 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::num::NonZeroU32;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -1125,7 +1126,7 @@ mod tests {
     use crate::id::{AgentId, SessionId, SpaceId};
     use crate::sessions::Session;
     use crate::spaces::limits::{Budget, BudgetPeriod, Limits};
-    use crate::spaces::{self, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
+    use crate::spaces::{self, Access, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
 
     const ALIAS: &str = "ci-watcher";
     const OTHER_ALIAS: &str = "release-watcher";
@@ -1171,6 +1172,10 @@ mod tests {
         let state = StateDir::from_path(temp.path().to_owned());
         let registry = AgentRegistry::open(&state).unwrap();
         (temp, state, registry)
+    }
+
+    fn newest_batch(registry: &AgentRegistry) -> u64 {
+        registry.spaces().history(None, None, 1).unwrap()[0].batch
     }
 
     fn private_space(registry: &AgentRegistry) -> SpaceId {
@@ -1278,9 +1283,11 @@ mod tests {
         );
     }
 
-    #[test_case(true; "with_its_session")]
-    #[test_case(false; "alone")]
-    fn an_undone_move_returns_an_agent_with_its_alias(bound: bool) {
+    #[test_case(true, None; "with_its_session")]
+    #[test_case(false, None; "alone")]
+    #[test_case(true, Some(Access::Use); "with_its_session_while_shared")]
+    #[test_case(false, Some(Access::Use); "alone_while_shared")]
+    fn an_undone_move_returns_an_agent_with_its_alias(bound: bool, shared: Option<Access>) {
         let (_temp, _, mut registry) = fixture();
         let space = private_space(&registry);
         let mut session = Session::<Value, Value, Value>::new("test/model", CWD);
@@ -1289,6 +1296,11 @@ mod tests {
         let agent = new_agent();
         registry
             .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        let key = agent.id.to_string();
+        registry
+            .spaces()
+            .share(ItemKind::Agent, &key, space, shared, HUB)
             .unwrap();
         if bound {
             registry
@@ -1301,14 +1313,73 @@ mod tests {
         } else {
             registry
                 .spaces()
-                .set_home(ItemKind::Agent, &agent.id.to_string(), space, HUB)
+                .set_home(ItemKind::Agent, &key, space, HUB)
                 .unwrap();
         }
         assert_eq!(registry.home(&agent.id).unwrap(), space);
-        let move_batch = registry.spaces().history(None, None, 1).unwrap()[0].batch;
-        registry.spaces().undo(move_batch, HUB).unwrap();
-        assert_eq!(registry.home(&agent.id).unwrap(), GENERAL);
+        let returning = [session.id].into();
+        registry
+            .spaces()
+            .undo(newest_batch(&registry), &returning, HUB)
+            .unwrap();
+        let tree = registry.spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Agent, &key), GENERAL);
+        assert_eq!(tree.access(space, ItemKind::Agent, &key), shared);
         assert_eq!(registry.alias_of(&agent.id).unwrap().unwrap().alias, ALIAS);
+    }
+
+    #[test]
+    fn an_undone_move_leaves_an_agent_with_the_conversation_that_stays() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let mut session = Session::<Value, Value, Value>::new("test/model", CWD);
+        session.set_space(Some(GENERAL));
+        registry.database.save(&session, None).unwrap();
+        let agent = new_agent();
+        registry
+            .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry
+            .bind_conversation(&agent.id, &session.id, None, NOW)
+            .unwrap();
+        registry
+            .spaces()
+            .move_sessions(&[session.id], space, HUB)
+            .unwrap();
+
+        registry
+            .spaces()
+            .undo(newest_batch(&registry), &BTreeSet::new(), HUB)
+            .unwrap();
+
+        assert_eq!(
+            registry.spaces().session_space(session.id).unwrap(),
+            Some(space)
+        );
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+    }
+
+    #[test]
+    fn the_move_of_a_retired_agent_has_no_undo() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let agent = new_agent();
+        registry
+            .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry
+            .spaces()
+            .set_home(ItemKind::Agent, &agent.id.to_string(), space, HUB)
+            .unwrap();
+        registry
+            .set_lifecycle(&agent.id, Lifecycle::Retired, NOW)
+            .unwrap();
+        assert!(matches!(
+            registry
+                .spaces()
+                .undo(newest_batch(&registry), &BTreeSet::new(), HUB),
+            Err(SpaceError::Changed)
+        ));
     }
 
     #[test]

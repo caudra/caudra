@@ -433,19 +433,45 @@ pub fn hand_over_remembered(
     Ok(dropped)
 }
 
+/// Whether the space `into` has a secret of its own under the name of the remembered secret
+/// `key`, which therefore cannot move there.
+pub(crate) fn stays_behind(
+    state_dir: &StateDir,
+    config: &Path,
+    key: &str,
+    into: SpaceId,
+) -> Result<bool, SecretError> {
+    let (_, name) = split_scoped(key);
+    match movable(state_dir, key, into) {
+        Err(SecretError::Taken(_)) => Ok(true),
+        Ok(_) if into == GENERAL => {
+            let file = GlobalShellEnvFile::load(config)?;
+            let entry = file.set().get(name);
+            Ok(entry.is_some() && entry != Some(&remembered_reference(state_dir, name)?))
+        }
+        moved => moved.map(|_| false),
+    }
+}
+
+/// The value of the remembered secret `key`, unless `into` remembers another one under its name.
+fn movable(state_dir: &StateDir, key: &str, into: SpaceId) -> Result<SecretValue, SecretError> {
+    let (_, name) = split_scoped(key);
+    let value = remembered_value(state_dir, key)?;
+    let own = load_remembered_secret(state_dir, &scoped(into, name))?;
+    match own.is_some_and(|own| own != value.expose()) {
+        true => Err(SecretError::Taken(name.to_owned())),
+        false => Ok(value),
+    }
+}
+
 fn copy_remembered(
     state_dir: &StateDir,
     config: &Path,
     key: &str,
     into: SpaceId,
 ) -> Result<(), SecretError> {
-    let (_, name) = split_scoped(key);
-    let value = remembered_value(state_dir, key)?;
-    let target = scoped(into, name);
-    let own = load_remembered_secret(state_dir, &target)?;
-    if own.is_some_and(|own| own != value.expose()) {
-        return Err(SecretError::Taken(name.to_owned()));
-    }
+    let value = movable(state_dir, key, into)?;
+    let target = scoped(into, split_scoped(key).1);
     save_remembered(state_dir, config, &target, &value, ForeignEntry::Refuse)
 }
 

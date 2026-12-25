@@ -158,6 +158,21 @@ pub(crate) struct PoolSnapshot {
 }
 
 impl PoolSnapshot {
+    /// Refuses `provider` when `limits` block each of its accounts here.
+    fn check(&self, limits: &EffectiveLimits, provider: &str) -> Result<(), Blocked> {
+        let mut answer = Ok(());
+        for slot in &self.provider_accounts {
+            if slot.local_provider_account().is_some() {
+                let checked = slot.check(limits, provider);
+                if checked.is_ok() {
+                    return checked;
+                }
+                answer = answer.and(checked);
+            }
+        }
+        answer
+    }
+
     pub(crate) fn mode(&self) -> SelectionMode {
         match self.selection {
             ProviderAccountSelection::Auto => SelectionMode::Auto,
@@ -1554,6 +1569,12 @@ pub(crate) fn no_account(
         .map_or(missing, |blocked| Refusal::from(blocked).into())
 }
 
+/// Refuses `provider` when `limits` block every account of it that this
+/// machine's sessions may sign with.
+pub fn check_provider(provider: &str, limits: &EffectiveLimits) -> Result<(), Blocked> {
+    slug_state(provider).map_or(Ok(()), |state| state.snapshot().check(limits, provider))
+}
+
 /// The refusal of the first account of `snapshot` that `limits` block.
 pub(crate) fn blocked_account(
     snapshot: &PoolSnapshot,
@@ -2041,6 +2062,8 @@ pub(crate) mod test_support {
 mod tests {
     use std::env;
 
+    use caudra_config::limits::{Level, LevelOwner};
+    use serde_json::{from_value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -2185,6 +2208,32 @@ mod tests {
         assert_eq!(names(&slots), vec![(WORK.into(), true)]);
         let refused = check_local_provider_account(SLUG, &pool(slots)).unwrap_err();
         assert!(refused.to_string().contains(EVERY_LEND_ONLY), "{refused}");
+    }
+
+    #[test_case(&[WORK], true; "one_is_left")]
+    #[test_case(&[WORK, PERSONAL], false; "none_is_left")]
+    fn a_provider_is_refused_once_limits_block_each_account(blocked: &[&str], allowed: bool) {
+        let slots = union(
+            SLUG,
+            &spec(&[], false, None),
+            &[ProviderAccountDef {
+                lend_only: true,
+                ..definition(TEAM, None)
+            }],
+            vec![
+                stored(TEAM, KEY, 1),
+                stored(WORK, KEY, 2),
+                stored(PERSONAL, OTHER_KEY, 3),
+            ],
+        );
+        let blocked: Vec<String> = blocked
+            .iter()
+            .map(|name| format!("{SLUG}:{name}"))
+            .collect();
+        let limits = from_value(json!({"provider_accounts": {"except": blocked}})).unwrap();
+        let level = Level::new(LevelOwner::Task(SLUG.to_owned()), limits).unwrap();
+        let limits = EffectiveLimits::new(vec![Arc::new(level)]);
+        assert_eq!(pool(slots).check(&limits, SLUG).is_ok(), allowed);
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub fn held_back(space: &SpaceContext, model: &Model) -> Option<Refusal> {
 
 /// Whether anyone knows what `model` costs. Only one that runs on the user's
 /// own hardware, or that a provider lists or the user declares as free, is.
-pub(crate) fn price(model: &Model) -> Price {
+pub fn price(model: &Model) -> Price {
     if model.billed_cost(&TokenUsage::default(), false).is_some() {
         return Price::Known;
     }

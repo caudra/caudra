@@ -983,8 +983,7 @@ impl Spaces<'_> {
             if home(connection, ItemKind::Agent, &agent)? == into {
                 return Ok(());
             }
-            let mut bound = connection.prepare_cached("SELECT 1 FROM agent_conversations WHERE agent_id = ?1")?;
-            if bound.exists([&agent])? {
+            if has_conversation(connection, &agent)? {
                 return Err(SpaceError::Bound);
             }
             move_alias(connection, &agent, into)?;
@@ -1161,8 +1160,14 @@ impl Spaces<'_> {
     }
 
     /// Puts back what the edit `batch` changed, as an edit that can be undone
-    /// as well. What already is as it was before stays as it is.
-    pub fn undo(&self, batch: u64, actor: &str) -> Result<(), SpaceError> {
+    /// as well. What already is as it was before stays as it is. Of the
+    /// sessions it moved, only the `returning` ones go back.
+    pub fn undo(
+        &self,
+        batch: u64,
+        returning: &BTreeSet<SessionId>,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
         self.write(|connection| {
             let mut statement = connection.prepare_cached(SELECT_BATCH)?;
             let revisions = revisions_from(statement.query([batch_number(batch)])?)?;
@@ -1170,17 +1175,22 @@ impl Spaces<'_> {
                 return Err(SpaceError::NoUndo);
             }
             for revision in revisions {
-                self.put_back(revision.change, actor)?;
+                self.put_back(revision.change, returning, actor)?;
             }
             Ok(())
         })
         .map_err(|error| match error {
-            SpaceError::NotFound(_) => SpaceError::Changed,
+            SpaceError::NotFound(_) | SpaceError::NoAgent => SpaceError::Changed,
             error => error,
         })
     }
 
-    fn put_back(&self, change: Change, actor: &str) -> Result<(), SpaceError> {
+    fn put_back(
+        &self,
+        change: Change,
+        returning: &BTreeSet<SessionId>,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
         let connection = self.connection;
         match change {
             Change::Space {
@@ -1206,22 +1216,27 @@ impl Spaces<'_> {
                 if now == before {
                     return Ok(());
                 }
-                if now != after {
+                let home = home_in(&before);
+                let mut expected = holders(&after);
+                let away = home_in(&now) != home;
+                if kind == ItemKind::Agent && has_conversation(connection, &item)? {
+                    // It lives where its conversation does, which was put back first.
+                    if away && home_in(&after) != home {
+                        return Ok(());
+                    }
+                    rehome(&mut expected, home);
+                }
+                if holders(&now) != expected {
                     return Err(SpaceError::Changed);
                 }
                 for held in &before {
                     check_holder(connection, held.space)?;
                 }
-                let home = home_in(&before);
-                if kind == ItemKind::Agent {
+                if kind == ItemKind::Agent && away {
                     self.set_home(kind, &item, home, actor)?;
                 }
                 change_item(connection, kind, &item, home, actor, |rows| {
-                    *rows = before
-                        .iter()
-                        .map(|held| (held.space, held.access))
-                        .filter(|held| *held != (GENERAL, Access::Home))
-                        .collect();
+                    *rows = holders(&before);
                 })?;
             }
             Change::Sessions {
@@ -1231,7 +1246,9 @@ impl Spaces<'_> {
             } => {
                 let mut still = Vec::new();
                 for session in sessions {
-                    if session_space(connection, session)? == Some(after) {
+                    if returning.contains(&session)
+                        && session_space(connection, session)? == Some(after)
+                    {
                         still.push(session);
                     }
                 }
@@ -1854,6 +1871,29 @@ fn home_in(holders: &[SpaceItem]) -> SpaceId {
         .map_or(GENERAL, |held| held.space)
 }
 
+/// The rows for `holders`, which leave out that something lives in General.
+fn holders(holders: &[SpaceItem]) -> BTreeMap<SpaceId, Access> {
+    holders
+        .iter()
+        .map(|held| (held.space, held.access))
+        .filter(|held| *held != (GENERAL, Access::Home))
+        .collect()
+}
+
+/// Gives the thing with these `rows` its home in `space`.
+fn rehome(rows: &mut BTreeMap<SpaceId, Access>, space: SpaceId) {
+    rows.retain(|holder, access| *holder != space && *access != Access::Home);
+    if space != GENERAL {
+        rows.insert(space, Access::Home);
+    }
+}
+
+fn has_conversation(connection: &Connection, agent: &str) -> Result<bool, SessionError> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM agent_conversations WHERE agent_id = ?1")?
+        .exists([agent])?)
+}
+
 /// Rewrites whom `item` belongs to and is shared with, recording the change
 /// under `space` when there is one.
 fn change_item(
@@ -1919,10 +1959,7 @@ pub(crate) fn place(
     }
     check_holder(connection, space)?;
     change_item(connection, kind, item, space, actor, |rows| {
-        rows.retain(|holder, access| *holder != space && *access != Access::Home);
-        if space != GENERAL {
-            rows.insert(space, Access::Home);
-        }
+        rehome(rows, space);
     })
 }
 
@@ -2882,7 +2919,7 @@ mod tests {
         });
 
         let spaces = database.spaces();
-        spaces.undo(changed, "phone").unwrap();
+        spaces.undo(changed, &BTreeSet::new(), "phone").unwrap();
 
         let tree = spaces.tree().unwrap();
         let undone = tree.get(id).unwrap();
@@ -2940,7 +2977,7 @@ mod tests {
         let spaces = database.spaces();
         let before = spaces.tree().unwrap();
         assert!(matches!(
-            spaces.undo(changed, ACTOR),
+            spaces.undo(changed, &BTreeSet::new(), ACTOR),
             Err(SpaceError::Changed)
         ));
         assert_eq!(spaces.tree().unwrap(), before);
@@ -2951,24 +2988,29 @@ mod tests {
         let (_directory, mut database) = database();
         let [caudra, client, release] =
             ["Caudra", "Client", "Release"].map(|name| space(&database, name, ALL_SPACES));
-        let sessions = [caudra, client, caudra, release].map(|space| {
+        let sessions = [caudra, client, caudra, caudra, release].map(|space| {
             let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
             session.set_space(Some(space));
             database.save(&session, None).unwrap();
             session.id
         });
         let spaces = database.spaces();
-        assert_eq!(spaces.move_sessions(&sessions, release, ACTOR).unwrap(), 3);
+        assert_eq!(spaces.move_sessions(&sessions, release, ACTOR).unwrap(), 4);
         let moved = newest(&database, None);
         spaces
             .move_sessions(&sessions[2..3], client, ACTOR)
             .unwrap();
+        let elsewhere = sessions[3];
+        let returning = sessions
+            .into_iter()
+            .filter(|session| *session != elsewhere)
+            .collect();
 
-        spaces.undo(moved, ACTOR).unwrap();
+        spaces.undo(moved, &returning, ACTOR).unwrap();
 
         assert_eq!(
             sessions.map(|session| spaces.session_space(session).unwrap()),
-            [caudra, client, client, release].map(Some)
+            [caudra, client, client, release, release].map(Some)
         );
     }
 
@@ -2993,7 +3035,7 @@ mod tests {
         assert!(!can_undo(&spaces.history(None, None, 1).unwrap()));
         for number in [changed, changed + 1, u64::MAX] {
             assert!(matches!(
-                spaces.undo(number, ACTOR),
+                spaces.undo(number, &BTreeSet::new(), ACTOR),
                 Err(SpaceError::NoUndo)
             ));
         }
@@ -3019,7 +3061,9 @@ mod tests {
         let after = state();
 
         for expected in [&before, &after, &before] {
-            spaces.undo(newest(&database, None), ACTOR).unwrap();
+            spaces
+                .undo(newest(&database, None), &BTreeSet::new(), ACTOR)
+                .unwrap();
             assert_eq!(state(), *expected);
         }
     }
