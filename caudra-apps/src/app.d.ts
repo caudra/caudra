@@ -233,7 +233,10 @@ interface CommissionFinishedEvent {
   /** The trigger whose handler commissioned the session. */
   trigger: string;
   session: string;
-  /** `cancelled` when the user stopped the turn, or the server stopped before it ended. */
+  /**
+   * `cancelled` when the user stopped the turn, or the server stopped before it ended. `failed`
+   * also when a spent budget stopped it, although the session goes on with the turn later.
+   */
   outcome: "completed" | "failed" | "cancelled";
   /**
    * The text of the session's last reply, at most 16 KiB of it, or null when it wrote none. It
