@@ -49,7 +49,7 @@ use std::time::Duration;
 use crate::tools::{ToolContext, ToolFilter};
 use crate::{AgentError, McpPromptRef, Message};
 use arc_swap::{ArcSwap, Guard};
-use caudra_config::limits::{LimitPart, MCP_TOOL_PREFIX};
+use caudra_config::limits::{LimitPart, MCP_TOOL_PREFIX, Refusal as SpaceRefusal};
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{
     AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
@@ -541,12 +541,16 @@ impl McpManagerInner {
     }
 }
 
+/// Whether the limits of `space` allow `server`, paused or not.
+fn check_server(space: &SpaceContext, server: &str) -> Result<(), SpaceRefusal> {
+    let view = space.current()?;
+    Ok(view.limits().check(LimitPart::McpServer, server)?)
+}
+
 /// Why `space` keeps `server` from starting, if it does.
 fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
-    let allowed = space
-        .current()
-        .and_then(|space| Ok(space.limits().check(LimitPart::McpServer, server)?));
-    allowed.err().map(|refusal| refusal.to_string())
+    let refused = check_server(space, server).err()?;
+    Some(refused.to_string())
 }
 
 #[derive(Default)]
@@ -1139,7 +1143,8 @@ impl McpSession {
         self.handle.read_resource(server, uri, scope).await
     }
 
-    /// [`McpHandle::get_prompt`] on a server the agent's space allows.
+    /// [`McpHandle::get_prompt`] on a server the agent's space allows. A pause is left to the
+    /// request the prompt is for.
     pub async fn get_prompt(
         &self,
         qualified_name: &str,
@@ -1147,7 +1152,7 @@ impl McpSession {
         scope: &CallScope,
     ) -> Result<Vec<protocol::PromptMessage>, McpError> {
         if let Some((server, _)) = qualified_name.split_once(SEPARATOR) {
-            self.space.check(LimitPart::McpServer, server)?;
+            check_server(&self.space, server)?;
         }
         self.handle
             .get_prompt(qualified_name, arguments, scope)
@@ -3115,6 +3120,7 @@ mod tests {
     use crate::code::module::HostModule;
     use crate::code::names::{MCP_MODULE, READ_RESOURCE_HELPER, RESOURCES_HELPER, SEARCH_HELPER};
     use crate::code::runner::ScriptCall;
+    use crate::hold::tests::pause;
     use crate::mcp::code::module::McpModule;
     use crate::mcp::code::naming::BINDING_SERVER;
     use crate::mcp::inbound::Inbound;
@@ -3778,6 +3784,21 @@ mod tests {
         let prompt = format!("{STUB_SERVER}{SEPARATOR}{FAKE_TOOL}");
         let prompt = smol::block_on(session.get_prompt(&prompt, &HashMap::new(), &scope));
         assert!(matches!(prompt, Err(McpError::Limited(_))));
+    }
+
+    #[test]
+    fn a_pause_is_left_to_the_request_a_prompt_is_for() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let mut session = resource_stub_session(ResourceLists::default(), json!({"contents": []}));
+        session.space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        pause(&state, GENERAL, true);
+        let scope = CallScope::none();
+        let read = smol::block_on(session.read_resource(STUB_SERVER, RESOURCE_URI, &scope));
+        assert!(matches!(read, Err(McpError::Limited(_))));
+        let prompt = format!("{STUB_SERVER}{SEPARATOR}{FAKE_TOOL}");
+        let prompt = smol::block_on(session.get_prompt(&prompt, &HashMap::new(), &scope));
+        assert!(!matches!(prompt, Err(McpError::Limited(_))));
     }
 
     fn tool_def(server: &str, raw: &str, description: &str, schema: Value) -> McpToolDef {

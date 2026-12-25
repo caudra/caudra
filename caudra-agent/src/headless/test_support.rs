@@ -16,7 +16,7 @@ use caudra_config::ToolKey;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::limits::ModelUse;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-use caudra_config::spaces::{Price, SpaceContext};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     AutopilotConfig, HooksConfig, MessagingConfig, ModelPolicy, PermissionRule, ResumeInterrupted,
     SnapshotsConfig,
@@ -27,6 +27,7 @@ use caudra_hooks::snapshot::{ArmOrigin, FiringStatus, FiringSummary, HookEvent};
 use caudra_hooks::spec::HookSpec;
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::provider::Provider;
+use caudra_providers::spending::price;
 use caudra_providers::{
     AgentError, CacheKey, HistoryItem, Message, ProviderEvent, RequestOptions, StopReason,
     StreamResponse, Timeouts, TokenUsage, active_history_items, expand_message,
@@ -460,7 +461,7 @@ impl Provider for ScriptedProvider {
                 futures_lite::future::pending::<()>().await;
             }
             if let Some(space) = &options.space {
-                space.check_request(ModelUse::Chat, &model.spec(), Price::Known)?;
+                space.check_request(ModelUse::Chat, &model.spec(), price(model))?;
             }
             self.requests.lock().unwrap().push(messages.to_vec());
             self.models.lock().unwrap().push(model.id.clone());

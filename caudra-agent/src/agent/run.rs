@@ -20,6 +20,7 @@ use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::provider_accounts::{self, Reroute};
 use caudra_providers::provider_rename::renamed_provider;
+use caudra_providers::spending::held_back;
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HarnessNotice, HistoryItem, HistoryItemKind, Message, Model, ModelError,
@@ -138,6 +139,7 @@ use caudra_storage::media::MediaStore;
 use caudra_storage::memory_journal::MemoryJournalError;
 use caudra_storage::memory_nudges::NudgeEvent;
 use caudra_storage::now_epoch;
+use caudra_storage::sessions::TitleSource;
 use caudra_storage::spaces::Access;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -1275,7 +1277,8 @@ impl<'h> Agent<'h> {
                 self.recent_calls = RecentCalls::with_threshold(steering.repeat_threshold());
             }
         }
-        if inputs.last().is_some_and(|input| input.resume) {
+        let resumes = inputs.last().is_some_and(|input| input.resume);
+        if resumes {
             let prompted = inputs.iter().any(|input| !input.preamble.is_empty());
             let reminded = inputs
                 .iter()
@@ -1376,8 +1379,8 @@ impl<'h> Agent<'h> {
             }
         }
 
-        if self.should_generate_title(&message) {
-            self.spawn_title(message).detach();
+        if let Some(opening) = self.opening_prompt(message, resumes) {
+            self.spawn_title(opening).detach();
         }
 
         // Every frontend enters here, so busy time is measured here; a turn
@@ -1389,16 +1392,10 @@ impl<'h> Agent<'h> {
         let space = self.space.clone();
         let (trigger, token) = self.cancel.child();
         let outer = mem::replace(&mut self.cancel, token);
-        let (mut result, pause) =
+        let (result, pause) =
             hold::until_paused(&space, trigger, self.run_retrying(peer_wake)).await;
         self.cancel = outer;
-        // A person who stopped the run meanwhile has the last word.
-        if let Some(refusal) = pause
-            && matches!(result, Err(AgentError::Cancelled))
-            && !self.cancel.is_cancelled()
-        {
-            result = Err(refusal.into());
-        }
+        let mut result = hold::settled(result, pause, self.cancel.is_cancelled());
         if let Some(peers) = &self.peers {
             peers.end_turn();
         }
@@ -1425,6 +1422,7 @@ impl<'h> Agent<'h> {
             &result,
             self.config.resume_interrupted,
             self.cancel.is_cancelled(),
+            || held_back(&space, &self.model).is_some(),
         )
         .is_some();
         let reason = match result {
@@ -1532,13 +1530,23 @@ impl<'h> Agent<'h> {
 
     /// Only the prompt that opens a session can name it: `rollback_len` is the
     /// history length before this run, so zero means nothing came before. A
-    /// resumed session already carries a title and never asks for another.
-    fn should_generate_title(&self, prompt: &str) -> bool {
-        self.config.generate_titles
-            && self.is_main_session()
-            && self.session_id.is_some()
-            && self.rollback_len == 0
-            && !prompt.trim().is_empty()
+    /// resumed session already carries a title and never asks for another,
+    /// unless the turn it resumes got no reply yet. What refused that turn
+    /// refused its title too, so the run that takes it up asks again.
+    fn opening_prompt(&self, prompt: String, resumes: bool) -> Option<String> {
+        if !self.config.generate_titles || !self.is_main_session() || self.session_id.is_none() {
+            return None;
+        }
+        let replied = |message: &Message| matches!(message.role, Role::Assistant);
+        let opening = if self.rollback_len == 0 {
+            prompt
+        } else if resumes && !self.history.as_slice().iter().any(replied) {
+            let mut items = self.history.active_items().iter();
+            items.find_map(TitleSource::first_user_text)?.to_owned()
+        } else {
+            return None;
+        };
+        (!opening.trim().is_empty()).then_some(opening)
     }
 
     /// Detached: nobody waits for a title, and a turn must not pay for one.
@@ -6985,6 +6993,7 @@ mod tests {
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::spaces::ItemKind;
 
+    const REFUSED_PROMPT: &str = "a prompt a limit refused";
     const DEFAULT_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const DEFAULT_MODEL_PRICING: ModelPricing = ModelPricing {
         input: 3.0,
@@ -14406,10 +14415,7 @@ mod tests {
     #[test_case(|a| a.config.generate_titles = false, false ; "disabled_in_config")]
     #[test_case(|a| a.root_tool_use_id = Some("call-1".into()), false ; "subagent_run")]
     #[test_case(|a| a.audience = ToolAudience::GENERAL_SUB, false ; "not_the_main_audience")]
-    fn should_generate_title_only_for_a_session_opening_prompt(
-        adjust: fn(&mut Agent<'_>),
-        expected: bool,
-    ) {
+    fn only_the_prompt_that_opens_a_session_names_it(adjust: fn(&mut Agent<'_>), names: bool) {
         const PROMPT: &str = "add refresh token support";
         let mut history = History::default();
         let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
@@ -14418,7 +14424,26 @@ mod tests {
         ));
         adjust(&mut agent);
 
-        assert_eq!(agent.should_generate_title(PROMPT), expected);
+        let opening = agent.opening_prompt(PROMPT.into(), false);
+        assert_eq!(opening.as_deref(), names.then_some(PROMPT));
+    }
+
+    #[test_case(true, false => Some(REFUSED_PROMPT.to_owned()); "without_a_reply")]
+    #[test_case(true, true => None; "with_a_reply")]
+    #[test_case(false, false => None; "not_resumed")]
+    fn a_turn_that_got_no_reply_names_the_session_when_it_goes_on(
+        resumes: bool,
+        replied: bool,
+    ) -> Option<String> {
+        let mut prior = vec![Message::user(REFUSED_PROMPT.into())];
+        if replied {
+            prior.push(text_response(StopReason::EndTurn).message);
+        }
+        let mut history = History::new(prior);
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
+        agent.session_id = Some(SessionRef::from_id(SessionId::generate()));
+        agent.rollback_len = agent.history.len();
+        agent.opening_prompt("what the run after it was sent".into(), resumes)
     }
 
     /// Yields once before answering. A provider that answers on its first poll
@@ -14599,7 +14624,7 @@ mod tests {
             caudra_storage::id::SessionId::generate(),
         ));
 
-        assert!(!agent.should_generate_title("   \n\t"));
+        assert_eq!(agent.opening_prompt("   \n\t".into(), false), None);
     }
 
     #[test_case(true,  Some(170_000), true  ; "enabled_and_over_threshold")]

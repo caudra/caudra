@@ -1651,6 +1651,7 @@ impl RunLoop {
             return ControlFlow::Break(Cut::NextTurn);
         }
         let (keeps_route, run_kind) = (picked.keeps_route, picked.run_kind);
+        let model_picked = self.take_pick().await;
         self.begin_run(&mut input, picked, started, &mut deliveries)
             .await;
         let input_mode = input.mode.clone();
@@ -1668,9 +1669,13 @@ impl RunLoop {
         let event_tx = EventSender::new(self.agent_tx.clone(), self.run_id);
         let error_tx = event_tx.clone();
         self.assembler.adopt_settings();
-        let prepared = self
-            .prepare_turn(input, &mut batched, &input_mode, keeps_route)
-            .await;
+        let prepared = match model_picked {
+            Ok(()) => {
+                self.prepare_turn(input, &mut batched, &input_mode, keeps_route)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let turn = match prepared {
             Ok(turn) => turn,
             Err(error) => {
@@ -1864,10 +1869,29 @@ impl RunLoop {
         (next, armed)
     }
 
-    /// Whether the session's space is paused, or out of budget for the model it runs on.
+    /// Whether the session's space is paused, or out of budget for the model a run nobody
+    /// prompted takes.
     fn space_held(&self) -> bool {
-        let slot = self.assembler.effective_model_slot().load();
-        held_back(&self.assembler.base().space, &slot.model).is_some()
+        self.model_held(self.assembler.effective_model_slot())
+    }
+
+    /// Whether the session's space is paused, or out of budget for the model in `slot`.
+    fn model_held(&self, slot: &ArcSwap<ModelSlot>) -> bool {
+        held_back(&self.assembler.base().space, &slot.load().model).is_some()
+    }
+
+    /// Puts the model a host picked since the last run in force.
+    async fn take_pick(&self) -> Result<(), AgentError> {
+        let Some(selected) = self.model_rx.try_iter().last() else {
+            return Ok(());
+        };
+        select_model(
+            &self.assembler,
+            &self.live_model,
+            selected,
+            (&self.params.model_policy, self.params.timeouts),
+        )
+        .await
     }
 
     /// Waits for the input the scheduler admits next, with the run it armed and the id held
@@ -2499,29 +2523,19 @@ impl RunLoop {
 
     /// Puts the selection a client settled on in force without a run.
     async fn adopt(&mut self, input: AgentInput) {
+        let picked = self.take_pick().await;
         let Self {
             queue_rx,
             assembler,
             history,
-            live_model,
-            model_rx,
             params,
             sidecars,
             ..
         } = self;
-        let adopted = async {
-            if let Some(selected) = model_rx.try_iter().last() {
-                select_model(
-                    assembler,
-                    live_model,
-                    selected,
-                    (&params.model_policy, params.timeouts),
-                )
-                .await?;
-            }
-            assembler.adopt_selection(&input).await
-        }
-        .await;
+        let adopted = match picked {
+            Ok(()) => assembler.adopt_selection(&input).await,
+            Err(error) => Err(error),
+        };
         match adopted {
             Ok(slot) => {
                 sidecars.publish(assembler, history, &slot);
@@ -2707,6 +2721,7 @@ impl RunLoop {
         armed: &mut Option<ArmedRun>,
         queued_run: &mut Option<QueuedRun<'_>>,
     ) {
+        let picked = self.take_pick().await;
         let Self {
             agent_tx,
             assembler,
@@ -2716,9 +2731,7 @@ impl RunLoop {
             forwarder_flush,
             goal,
             history,
-            live_model,
             mode_route,
-            model_rx,
             params,
             permissions,
             saved_run,
@@ -2738,15 +2751,7 @@ impl RunLoop {
         *last_run = Some(*run_id);
         *run_id += 1;
         assembler.adopt_settings();
-        if let Some(selected) = model_rx.try_iter().last()
-            && let Err(error) = select_model(
-                assembler,
-                live_model,
-                selected,
-                (&params.model_policy, params.timeouts),
-            )
-            .await
-        {
+        if let Err(error) = picked {
             let _ = event_tx.send(AgentEvent::Error {
                 message: error.user_message(),
             });
@@ -2798,7 +2803,9 @@ impl RunLoop {
         }
         let stop = cancel_on_stop(cancels, &compaction, cancel_rx, Some(id));
         let cache_warmer = sidecars.cache_warmer();
-        let compacted = compact_between_runs(
+        let space = assembler.base().space.clone();
+        let (trigger, token) = compaction.token().child();
+        let compacting = compact_between_runs(
             assembler,
             history,
             Compaction {
@@ -2813,9 +2820,10 @@ impl RunLoop {
                     options,
                 },
             },
-            compaction.token(),
-        )
-        .await;
+            &token,
+        );
+        let (compacted, pause) = hold::until_paused(&space, trigger, compacting).await;
+        let compacted = hold::settled(compacted, pause, compaction.token().is_cancelled());
         stop.cancel().await;
         compaction.finish();
         let (usage, compacted) = match compacted {
@@ -2837,13 +2845,17 @@ impl RunLoop {
                     reason: DoneReason::Cancelled,
                 });
             } else {
-                queued_run
-                    .iter_mut()
-                    .for_each(|run| run.fail(session_queue));
                 error!(%error, "compaction failed");
                 let _ = event_tx.send(AgentEvent::Error {
                     message: error.user_message(),
                 });
+                // A limit that passes leaves the queue and the session's work alone.
+                if matches!(&error, AgentError::Refused(refusal) if refusal.is_temporary()) {
+                    return;
+                }
+                queued_run
+                    .iter_mut()
+                    .for_each(|run| run.fail(session_queue));
             }
             cancel_rx.drain();
             work_stop.stop(background.as_ref()).await;
@@ -3409,7 +3421,10 @@ impl RunLoop {
         started: Instant,
         deliveries: &mut Deliveries,
     ) {
-        let space_held = self.space_held();
+        let refused = self.model_held(match picked.keeps_route {
+            true => self.assembler.effective_model_slot(),
+            false => self.assembler.model_slot(),
+        });
         let Self {
             client_hooks,
             hooks,
@@ -3462,7 +3477,7 @@ impl RunLoop {
         let closes_interruption = run_notice.close();
         held_resume.supersede();
         // A run the space refuses leaves the reminder to the one that goes on.
-        let reminder = (!space_held).then(|| held_resume.take_reminder()).flatten();
+        let reminder = (!refused).then(|| held_resume.take_reminder()).flatten();
         let resumed = reminder.is_some_and(|(nudge, resume)| {
             input.preamble.insert(0, nudge);
             input.resume |= resume;
@@ -3552,15 +3567,7 @@ impl RunLoop {
                 message: message.into(),
             });
         }
-        if let Some(selected) = self.model_rx.try_iter().last() {
-            select_model(
-                &self.assembler,
-                &self.live_model,
-                selected,
-                (&self.params.model_policy, self.params.timeouts),
-            )
-            .await?;
-        }
+        self.take_pick().await?;
         let route = self.assembler.route(input_mode, keeps_route).await?;
         batched.insert(0, input);
         self.assembler.prepare(&self.history, batched, route).await
@@ -3650,6 +3657,12 @@ impl RunLoop {
         cancel: &CancelToken,
         result: &'result Result<DoneReason, AgentError>,
     ) -> (bool, Option<&'result Refusal>) {
+        // A stop that lands as the run ends is still a stop.
+        let stopped = stop.cancel().await.unwrap_or_default();
+        let cancelled = stopped || cancel.is_cancelled();
+        run.finish();
+        let resume_interrupted = self.assembler.base().config.resume_interrupted;
+        let held = held_end(result, resume_interrupted, cancelled, || self.space_held());
         let Self {
             assembler,
             background,
@@ -3660,17 +3673,7 @@ impl RunLoop {
             work_stop,
             ..
         } = self;
-        // A stop that lands as the run ends is still a stop.
-        let stopped = stop.cancel().await.unwrap_or_default();
-        let cancelled = stopped || cancel.is_cancelled();
-        run.finish();
         sidecars.after_turn(assembler);
-
-        let held = held_end(
-            result,
-            assembler.base().config.resume_interrupted,
-            cancelled,
-        );
         if let Some(refusal) = held {
             cancels.bump_epoch();
             held_resume.hold_turn(refusal);
@@ -4035,7 +4038,7 @@ mod tests {
         next_selection, plan_ready, select_plan, sender, told, tool_done,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
-    use crate::hold::tests::{Hold, pause};
+    use crate::hold::tests::{Hold, pause, spend_dollars};
     use crate::hooks::handle::HookHandle;
     use crate::hooks::manager::GOAL_ACTIVE;
     use crate::library::{self, Library, LibraryRoots, LiveSession};
@@ -5934,6 +5937,22 @@ mod tests {
         });
     }
 
+    /// Waits for the title the session generated.
+    async fn titled(handle: &InteractiveHandle) -> String {
+        within(TITLE_NEVER_ARRIVED, async {
+            loop {
+                let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                if let AgentEvent::SessionTitle {
+                    title: Some(title), ..
+                } = envelope.event
+                {
+                    break title;
+                }
+            }
+        })
+        .await
+    }
+
     #[test]
     fn a_title_answered_before_the_session_stops_is_stored() {
         smol::block_on(async {
@@ -5943,18 +5962,7 @@ mod tests {
             };
             let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
-            let titled = within(TITLE_NEVER_ARRIVED, async {
-                loop {
-                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
-                    if let AgentEvent::SessionTitle {
-                        title: Some(title), ..
-                    } = envelope.event
-                    {
-                        break title;
-                    }
-                }
-            })
-            .await;
+            let titled = titled(&handle).await;
 
             within(SESSION_NEVER_STOPPED, shutdown_interactive(handle)).await;
 
@@ -6809,9 +6817,16 @@ mod tests {
 
     const SPACE_PAUSED: &str = "The space \"Release\" is paused";
 
+    const SPACE_SPENT: &str = "The space \"Release\" has spent its budget of";
+
     const FAILED_MARKER: &str = "[Run failed: ";
 
     const RESUMED_SUMMARY: &str = "main turn";
+
+    /// Costs money, unlike [`FREE_SPEC`].
+    const PRICED_SPEC: &str = "openai/gpt-5.6-sol";
+
+    const FREE_SPEC: &str = "ollama/llama3";
 
     /// Which of the runs started so far nobody prompted.
     fn automatic_runs(handle: &InteractiveHandle) -> Vec<bool> {
@@ -6845,6 +6860,22 @@ mod tests {
     async fn refused(handle: &InteractiveHandle, text: &str) -> Vec<String> {
         handle.queue.prompt(prompt(text)).unwrap();
         errors_at_rest(handle).await
+    }
+
+    /// Waits for the error a compaction ends with, which can come after the loop rests, and then
+    /// for the loop to rest.
+    async fn compaction_error(handle: &InteractiveHandle) -> String {
+        let told = within(HELD_TURN, async {
+            loop {
+                let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                if let AgentEvent::Error { message } = envelope.event {
+                    break message;
+                }
+            }
+        })
+        .await;
+        within(HELD_TURN, loop_rested(handle)).await;
+        told
     }
 
     /// Waits for the run that takes up the turn `PROMPT` started, which ended with `notices`,
@@ -7228,6 +7259,156 @@ mod tests {
             assert_eq!(errors, [SPACE_PAUSED], "{ONLY_ENDS}");
             assert!(!owed, "{ONLY_ENDS}");
             assert_eq!(stored_open_run(&session), None, "{ONLY_ENDS}");
+        });
+    }
+
+    /// The model that compacts a conversation can be out of budget while the one that answers
+    /// is not.
+    #[test]
+    fn a_budget_another_model_spent_holds_no_turn() {
+        const NOT_HELD: &str = "a turn whose own model still runs ends like a failed one";
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                model: Model::from_spec(FREE_SPEC).unwrap(),
+                ..TestSession::new(false)
+            });
+            spend_dollars(&session.state_dir, space);
+            let context = SpaceContext::enter(&session.state_dir, None, space).unwrap();
+            let other = Model::from_spec(PRICED_SPEC).unwrap();
+            let spent = held_back(&context, &other).unwrap();
+            let refusal = spent.to_string();
+            session.provider.errors.lock().unwrap().push(spent.into());
+            let handle = session.spawn_session(true).await;
+            let ended = refused(&handle, PROMPT).await;
+            let owed = handle.restored.resume_owed();
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(ended, [refusal], "{NOT_HELD}");
+            assert_eq!(runs, [false], "{NOT_HELD}");
+            assert!(!owed, "{NOT_HELD}");
+        });
+    }
+
+    fn slot_on(session: &TestSession, spec: &str) -> Arc<ModelSlot> {
+        Arc::new(ModelSlot {
+            model: Model::from_spec(spec).unwrap(),
+            provider: Arc::clone(&session.provider) as Arc<dyn Provider>,
+            home: None,
+        })
+    }
+
+    /// The person picks a model the budget lets run and prompts again.
+    #[test_case(false; "in_a_session_on_its_own")]
+    #[test_case(true; "in_a_tab")]
+    fn a_prompt_on_a_model_that_runs_takes_up_the_held_turn(in_a_tab: bool) {
+        smol::block_on(async {
+            let free = Model::from_spec(FREE_SPEC).unwrap();
+            let (mut session, space) = in_a_space(TestSession {
+                model: free.clone(),
+                ..TestSession::new(false)
+            });
+            if in_a_tab {
+                (session, _) = slotted(session);
+            }
+            spend_dollars(&session.state_dir, space);
+            let handle = session.spawn_session(true).await;
+            let shares = handle.shares();
+            for slot in [&shares.model_slot, &shares.effective_model_slot] {
+                slot.store(slot_on(&session, PRICED_SPEC));
+            }
+            let notices = refused(&handle, PROMPT).await;
+            if in_a_tab {
+                shares.model_slot.store(slot_on(&session, FREE_SPEC));
+            } else {
+                handle.set_model(free).await.unwrap();
+            }
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            within(HELD_TURN, wait_for_turn(&handle.event_rx)).await;
+            within(HELD_TURN, loop_rested(&handle)).await;
+            let runs = automatic_runs(&handle);
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(notices.as_slice(), [notice] if is_held_notice(notice)),
+                "{HELD_TURN}: {notices:?}"
+            );
+            assert_eq!(runs, [false, false], "{HELD_TURN}");
+            assert_eq!(
+                last_mentions(&session, [PROMPT, SECOND_PROMPT, NUDGE_OPEN]),
+                [1, 1, 1],
+                "{HELD_TURN}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_session_whose_first_turn_was_held_gets_its_title() {
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                titles: true,
+                ..TestSession::new(false)
+            });
+            pause(&session.state_dir, space, true);
+            let handle = session.spawn_session(true).await;
+            refused(&handle, PROMPT).await;
+            pause(&session.state_dir, space, false);
+            let titled = titled(&handle).await;
+            within(SESSION_NEVER_STOPPED, shutdown_interactive(handle)).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.title, titled);
+        });
+    }
+
+    /// A tab finds the queue of its session paused after a run that failed.
+    #[test]
+    fn a_compaction_a_budget_refused_leaves_the_queue_and_the_work_alone() {
+        const LEFT_ALONE: &str = "a limit that passes ends the compaction and nothing beside it";
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let handle = session.spawn_session(true).await;
+            let controller = ControllerId::generate();
+            handle.queue.allow_next_turn(controller, true);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(LEFT_ALONE, wait_for_turn(&handle.event_rx)).await;
+            within(LEFT_ALONE, loop_rested(&handle)).await;
+            let tasks = handle.background.clone().expect(NO_RUNTIME);
+            let shell = background_shell(&tasks).await;
+            Hold::SpentBudget.begin(&session.state_dir, space);
+            handle.queue.allow_next_turn(controller, true);
+            handle.queue.compact(None, None).unwrap();
+            let ended = compaction_error(&handle).await;
+            let running = tasks.running_shells();
+            let paused = handle.queue.sender().controller_paused();
+            shutdown_interactive(handle).await;
+
+            assert!(ended.starts_with(SPACE_SPENT), "{LEFT_ALONE}: {ended}");
+            assert!(
+                matches!(running.as_slice(), [(task, _)] if *task == shell),
+                "{LEFT_ALONE}: {running:?}"
+            );
+            assert!(!paused, "{LEFT_ALONE}");
+        });
+    }
+
+    #[test]
+    fn a_pause_cuts_off_a_compaction() {
+        const CUT_OFF: &str = "a pause ends a compaction whose summary is still being written";
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession::new(false));
+            let handle = session.spawn_session(true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(CUT_OFF, wait_for_turn(&handle.event_rx)).await;
+            let _unanswered = hold_requests(&session);
+            handle.queue.compact(None, None).unwrap();
+            let requested = session.started.recv_async();
+            within(CUT_OFF, requested).await.unwrap();
+            pause(&session.state_dir, space, true);
+            let ended = compaction_error(&handle).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(ended, SPACE_PAUSED, "{CUT_OFF}");
         });
     }
 
