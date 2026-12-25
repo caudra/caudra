@@ -149,12 +149,12 @@ pub enum Refusal {
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
     Paused { by: LevelOwner },
-    #[error("{by} has spent its budget of {budget}{}", starts_over(*.next))]
+    #[error("{by} has spent its budget of {budget}; it starts over on {next} (UTC)")]
     Spent {
         by: LevelOwner,
         budget: Budget,
-        /// The UTC date the next period starts on, for a budget that has one.
-        next: Option<Date>,
+        /// The UTC date the next period starts on.
+        next: Date,
     },
     #[error(
         "{by} has a budget in dollars, and the price of {model} is unknown; use a model with a known price, or set the budget in tokens"
@@ -172,12 +172,6 @@ impl Refusal {
             error: error.to_string(),
         }
     }
-}
-
-fn starts_over(next: Option<Date>) -> String {
-    next.map_or_else(String::new, |next| {
-        format!("; it starts over on {next} (UTC)")
-    })
 }
 
 #[derive(Debug, Error)]
