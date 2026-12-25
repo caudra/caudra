@@ -32,7 +32,8 @@ const REVISION = "7"
 const EXPIRES_AT = Date.UTC(2100, 0, 1)
 const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
 
-const ENV: EnvReply = {
+/** Without `space_secrets`, as the server answers while no other space has a secret. */
+const ENV: Omit<EnvReply, "space_secrets"> = {
   revision: REVISION, set: [], pass: [], host: [], remembered: [{ name: "DEPLOY_TOKEN" }], lent: [],
   session_secrets: [{ name: "PREVIEW_TOKEN", session_id: WORKING, title: "Ship it", expires_at_ms: EXPIRES_AT, expired: false }],
 }
