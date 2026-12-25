@@ -562,9 +562,9 @@ mod tests {
         assert!(choices.iter().all(|id| error.contains(&id.to_string())));
     }
 
-    fn space_in(database: &SessionDatabase) -> SpaceId {
+    fn space_in(database: &SessionDatabase, name: &str) -> SpaceId {
         let space = NewSpace {
-            name: NAME.to_owned(),
+            name: name.to_owned(),
             parent: ALL_SPACES,
             limits: Limits::default(),
             default_mode: None,
@@ -649,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_moves_with_the_sessions_of_all_its_folders() {
+    fn a_project_moves_with_the_sessions_of_its_space_in_all_its_folders() {
         let fixture = Fixture::new();
         let main = fixture.repository(FIRST);
         let worktree = fixture.worktree_of(&main, WORKTREE);
@@ -660,17 +660,22 @@ mod tests {
         assert!(!found.confirmed, "{UNCONFIRMED}");
         let moving = [&main, &worktree, &removed].map(|cwd| fixture.session_in(cwd));
         let staying = fixture.session_in(&plain);
+        let guest = fixture.session_in(&main);
         git(&main, &["worktree", "remove", removed.to_str().unwrap()]);
 
         let database = open(&fixture.state).unwrap();
-        let space = space_in(&database);
+        let [space, elsewhere] = [NAME, SECOND].map(|name| space_in(&database, name));
+        let guests = [guest];
+        let spaces = database.spaces();
+        assert_eq!(spaces.move_sessions(&guests, elsewhere, ACTOR).unwrap(), 1);
         let moved = operator::move_to_space(&fixture.state, found.project, space, ACTOR).unwrap();
 
         assert_eq!(moved, moving.len());
         assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 3]);
         assert_eq!(fixture.space_of(staying), Some(GENERAL));
+        assert_eq!(fixture.space_of(guest), Some(elsewhere));
         assert!(resolver.project_for(&main).unwrap().confirmed);
-        let tree = database.spaces().tree().unwrap();
+        let tree = spaces.tree().unwrap();
         assert_eq!(
             tree.home(ItemKind::Project, &found.project.to_string()),
             space
@@ -678,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_moves_a_project_with_its_sessions_only_once() {
+    fn a_hub_moves_a_project_with_the_sessions_of_its_space_only_once() {
         let fixture = Fixture::new();
         let main = fixture.repository(FIRST);
         let worktree = fixture.worktree_of(&main, WORKTREE);
@@ -687,19 +692,27 @@ mod tests {
         let moving = [&main, &worktree].map(|cwd| fixture.session_in(cwd));
         let hub = open(&StateDir::from_path(fixture.base.join(HUB))).unwrap();
         hub.project_registry().take(&fixture.projects()[0]).unwrap();
-        let space = space_in(&hub);
-        hub.spaces()
-            .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
-            .unwrap();
-        let tree = hub.spaces().tree_for(MACHINE).unwrap();
+        let move_on_the_hub = |name| {
+            let space = space_in(&hub, name);
+            hub.spaces()
+                .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
+                .unwrap();
+            (space, hub.spaces().tree_for(MACHINE).unwrap())
+        };
 
+        let (space, tree) = move_on_the_hub(NAME);
         operator::install_tree(&fixture.state, HUB, &tree).unwrap();
         assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 2]);
         assert!(resolver.project_for(&main).unwrap().confirmed);
 
-        let later = fixture.session_in(&main);
+        let guest = fixture.session_in(&main);
         operator::install_tree(&fixture.state, HUB, &tree).unwrap();
-        assert_eq!(fixture.space_of(later), Some(GENERAL));
+        assert_eq!(fixture.space_of(guest), Some(GENERAL));
+
+        let (elsewhere, tree) = move_on_the_hub(SECOND);
+        operator::install_tree(&fixture.state, HUB, &tree).unwrap();
+        assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(elsewhere); 2]);
+        assert_eq!(fixture.space_of(guest), Some(GENERAL));
     }
 
     #[test_case("", "" ; "root")]
