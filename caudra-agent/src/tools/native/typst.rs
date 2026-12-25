@@ -54,7 +54,9 @@ use crate::code::typst::{TypstAction, TypstOutput};
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, PermissionRisk, UnaskedStanding, filesystem_permission_resource,
+    physical_boundary_check,
 };
+use crate::scratch;
 use crate::tools::image_bytes::prepare_bytes;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
@@ -616,16 +618,22 @@ fn output_paths(
         .collect())
 }
 
-/// Asks for each path of `kind` with its access, as the file tools ask: a write is a high risk.
+/// Asks for each path of `kind` with its access, as the file tools ask: a write is a high risk, and
+/// one below the scratch root is judged like one in the project.
 pub(crate) fn filesystem_intent(
     kind: PermissionResourceKind,
     accesses: &[(&Path, PermissionResourceAccess)],
     cwd: &Path,
 ) -> PermissionIntent {
+    let scratch = scratch::permission_root().map(PathBuf::from);
     let resources = accesses
         .iter()
         .map(|(path, access)| {
-            filesystem_permission_resource(kind.clone(), path, access.clone(), cwd)
+            let root = scratch.as_deref().filter(|scratch| {
+                *access == PermissionResourceAccess::Write
+                    && physical_boundary_check(scratch, path) == Some(true)
+            });
+            filesystem_permission_resource(kind.clone(), path, access.clone(), root.unwrap_or(cwd))
         })
         .collect();
     let risk = match accesses
@@ -1953,6 +1961,21 @@ mod tests {
     fn refused_as(error: ToolError, failure: ToolFailure, message: &str) {
         assert_eq!(error.failure, failure, "{}", error.message);
         assert!(error.message.contains(message), "{}", error.message);
+    }
+
+    #[test_case(&scratch::permission_root().unwrap(), PermissionResourceAccess::Write, false ; "written_below_the_scratch_root")]
+    #[test_case(&scratch::permission_root().unwrap(), PermissionResourceAccess::Read, true ; "read_below_the_scratch_root")]
+    #[test_case("/", PermissionResourceAccess::Write, true ; "written_elsewhere")]
+    fn a_file_outside_the_project_counts_as_inside_only_when_written_to_scratch(
+        folder: &str,
+        access: PermissionResourceAccess,
+        outside: bool,
+    ) {
+        let project = TempDir::new().unwrap();
+        let file = Path::new(folder).join(PDF);
+        let kind = PermissionResourceKind::File;
+        let intent = filesystem_intent(kind, &[(&file, access)], project.path());
+        assert_eq!(intent.resources[0].requires_prompt, outside);
     }
 
     #[test_case("compile" ; "compile")]

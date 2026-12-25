@@ -43,9 +43,7 @@ use crate::browser_run::{COMPOSE_SYSTEM, Driver, RunSpec};
 use crate::cancel::CancelToken;
 use crate::code::pdf::engine::IsolatedPdfExtractor;
 use crate::engine_run::{Clock, SideComposer, Sleep};
-use crate::permissions::{
-    PermissionResourceAccess, PermissionResourceKind, PermissionRisk, physical_boundary_check,
-};
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
 use crate::scratch;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent, Tool,
@@ -833,8 +831,8 @@ impl ToolInvocation for BrowserCall {
     }
 
     /// Asks to write the file a screenshot or a save writes, and to read each file an upload sends,
-    /// as the file tools ask. A file written below the scratch root is judged like one in the
-    /// project. An upload asks at the risk of a write, since the page can send the file anywhere.
+    /// as the file tools ask. An upload asks at the risk of a write, since the page can send the
+    /// file anywhere.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -852,15 +850,7 @@ impl ToolInvocation for BrowserCall {
                     .collect(),
                 _ => return Ok(None),
             };
-            let root = scratch::permission_root()
-                .map(PathBuf::from)
-                .filter(|scratch| {
-                    written
-                        .as_deref()
-                        .is_some_and(|path| physical_boundary_check(scratch, path) == Some(true))
-                })
-                .unwrap_or(cwd);
-            let mut intent = filesystem_intent(PermissionResourceKind::File, &accesses, &root);
+            let mut intent = filesystem_intent(PermissionResourceKind::File, &accesses, &cwd);
             intent.risk = PermissionRisk::High;
             Ok(Some(intent))
         })
