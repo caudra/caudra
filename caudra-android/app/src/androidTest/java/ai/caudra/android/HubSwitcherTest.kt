@@ -29,11 +29,11 @@ class HubSwitcherTest {
         profiles.update(laptop.id, HubProfile())
     }
 
-    private fun show(others: List<Server> = emptyList(), offline: Boolean = false, lock: (() -> Unit)? = null) {
+    private fun show(others: List<Server> = emptyList(), offline: Boolean = false, spaces: (() -> Unit)? = null, lock: (() -> Unit)? = null) {
         val state = HubState(active = studio, servers = listOf(studio) + others, offline = offline, live = !offline)
         ui.setContent { CaudraTheme {
             HubSwitcher(state, studio, profiles, { "Address of ${it.name}" }, {}, { action = it.id },
-                { action = "reconnect" }, { action = "settings" }, { action = "add" }, lock)
+                { action = "reconnect" }, spaces, { action = "settings" }, { action = "add" }, lock)
         } }
     }
 
@@ -41,6 +41,7 @@ class HubSwitcherTest {
         show(offline = true)
         ui.onNodeWithText("Offline").assertIsDisplayed()
         ui.onNodeWithText("Switch hub").assertDoesNotExist()
+        ui.onNodeWithText("Spaces").assertDoesNotExist()
         ui.onNodeWithText("Lock now").assertDoesNotExist()
         ui.onNodeWithText("Reconnect").performClick()
         ui.runOnIdle { assertEquals("reconnect", action) }
@@ -48,12 +49,14 @@ class HubSwitcherTest {
         ui.runOnIdle { assertEquals("settings", action) }
     }
 
-    @Test fun switchAndLockTargetTheRightAction() {
-        show(listOf(laptop, Server("fixture-build", "Build server"))) { action = "lock" }
+    @Test fun switchSpacesAndLockTargetTheRightAction() {
+        show(listOf(laptop, Server("fixture-build", "Build server")), spaces = { action = "spaces" }) { action = "lock" }
         ui.onNodeWithText("Connected").assertIsDisplayed()
         ui.onNodeWithText("Address of Laptop").assertDoesNotExist()
         ui.onNodeWithText("Laptop").performClick()
         ui.runOnIdle { assertEquals(laptop.id, action) }
+        ui.onNodeWithText("Spaces").performClick()
+        ui.runOnIdle { assertEquals("spaces", action) }
         ui.onNodeWithText("Lock now").performClick()
         ui.runOnIdle { assertEquals("lock", action) }
     }

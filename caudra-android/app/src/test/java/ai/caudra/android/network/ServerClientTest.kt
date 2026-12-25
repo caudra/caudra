@@ -1,5 +1,7 @@
 package ai.caudra.android.network
 
+import ai.caudra.android.spaces.SpacesApi
+import ai.caudra.android.spaces.SpacesModel
 import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -11,6 +13,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -78,6 +82,7 @@ class ServerClientTest {
     private val link = "$origin/#code=once"
     private val server = Server(SERVER, "Desk")
     private val tickets = AtomicInteger()
+    private val spaceReads = AtomicInteger()
     @Volatile private var challenge: (RecordedRequest) -> MockResponse = ::proof
     @Volatile private var answer: (RecordedRequest) -> MockResponse = { MockResponse().setResponseCode(404) }
 
@@ -260,7 +265,7 @@ class ServerClientTest {
                             } else """{"protocolVersion":1}"""
                         }
                         "session/list" -> if (rpc.getJSONObject("params").optString("cursor") == "next") {
-                            """{"sessions":[{"sessionId":"b","cwd":"/tmp"},{"sessionId":"old","_meta":{"caudra":{"archivedAt":"2026-01-01"}}},{"sessionId":"private","_meta":{"caudra":{"incognito":true}}}]}"""
+                            """{"sessions":[{"sessionId":"b","cwd":"/tmp","_meta":{"caudra":{"space":"spc_b"}}},{"sessionId":"old","_meta":{"caudra":{"archivedAt":"2026-01-01"}}},{"sessionId":"private","_meta":{"caudra":{"incognito":true}}}]}"""
                         } else """{"sessions":[{"sessionId":"a","cwd":"/work/project","title":null,
                             "updatedAt":"1970-01-01T01:00:02.321500+01:00","_meta":{"caudra":{"firstPrompt":"Title","lastReply":"A reply"}}}],"nextCursor":"next"}"""
                         else -> "{}"
@@ -276,6 +281,7 @@ class ServerClientTest {
         val feed = withTimeout(5_000) { client.updates(server).first { it.live } }
         val rows = requireNotNull(feed.rows)
         assertEquals(listOf("a", "b", "a", "b"), rows.map { it.id })
+        assertEquals(listOf(null, "spc_b", null, "spc_b"), rows.map { it.space })
         val first = Session("a", "self", "Title", "project", "A reply", "waiting", 2321, "Desk", "/work/project", hasReply = true)
         assertTrue(requireNotNull(rows.first().waitingSince) > 0)
         assertEquals(first.copy(canArrange = true, blocker = "unknown", waitingSince = rows.first().waitingSince), rows.first())
@@ -564,6 +570,48 @@ class ServerClientTest {
         assertSame(clocks, client.computerClocks(server))
         client.forget(server)
         assertNotSame(clocks, client.computerClocks(server))
+    }
+
+    /** Opens a stream that tells `events` to `spaces`, whose reads find them `used`, until `seen`. */
+    private suspend fun follow(spaces: SpacesModel, events: String, used: Boolean, seen: () -> Boolean) = coroutineScope {
+        answer = { request ->
+            when (request.path) {
+                "/api/events" -> MockResponse().setBody("event: snapshot\ndata: []\n\n$events").setHeader("Content-Length", 1024 * 1024)
+                "/api/spaces" -> MockResponse().setBody("""{"revision":4,"used":$used,"spaces":[]}""").also { spaceReads.incrementAndGet() }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val following = listOf(launch { spaces.watch() }, launch { client.updates(server).collect {} })
+        withTimeout(5_000) { while (!seen()) delay(1) }
+        following.forEach { it.cancelAndJoin() }
+        client.reset()
+    }
+
+    @Test fun spacesAreFetchedOnceTheHubAnnouncesThem() = runBlocking {
+        client.pair(link)
+        val revision = client.spacesRevision(server)
+        val announced = "event: spaces\ndata: {\"revision\":4}\n\n"
+        fun opened() = SpacesModel(SpacesApi(client, server), revision)
+        val spaces = opened()
+        follow(spaces, "", used = true) { revision.value == 0L }
+        assertNull(revision.value)
+        assertEquals(0, spaceReads.get())
+        follow(spaces, announced, used = true) { spaces.tree != null }
+        assertEquals(1, spaceReads.get())
+        val again = opened()
+        follow(again, announced, used = true) { again.tree != null }
+        assertEquals(2, spaceReads.get())
+    }
+
+    @Test fun aStreamThatNamesNoSpacesHasUsedOnesReadAgain() = runBlocking {
+        client.pair(link)
+        val revision = client.spacesRevision(server)
+        val spaces = SpacesModel(SpacesApi(client, server), revision)
+        follow(spaces, "event: spaces\ndata: {\"revision\":4}\n\n", used = true) { spaces.tree != null }
+        follow(spaces, "", used = false) { spaces.tree?.used == false }
+        assertEquals(2, spaceReads.get())
+        follow(spaces, "", used = false) { revision.value == 0L }
+        assertEquals(2, spaceReads.get())
     }
 
     @Test fun aCallMayBoundHowLongTheServerStaysSilent() = runBlocking {

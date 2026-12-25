@@ -20,6 +20,10 @@ import ai.caudra.android.notifications.WithAlertSettings
 import ai.caudra.android.notifications.WithSessionFollows
 import ai.caudra.android.share.ShareDestination
 import ai.caudra.android.share.mergeShare
+import ai.caudra.android.spaces.LocalSpaces
+import ai.caudra.android.spaces.Spaces
+import ai.caudra.android.spaces.SpacesModel
+import ai.caudra.android.spaces.WithSpaces
 import ai.caudra.android.terminal.Terminals
 import ai.caudra.android.workspace.ArchivedSessions
 import ai.caudra.android.workspace.Place
@@ -147,7 +151,9 @@ class MainActivity : GuardedActivity() {
                             LaunchedEffect(problem) { problem?.let { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() } }
                             if (drafts == null) Loading() else CompositionLocalProvider(LocalDrafts provides drafts.orEmpty()) {
                                 WithAlertSettings(model.client, server) {
-                                    WithSessionFollows(model.push, server) { Dashboard(model, state, server, if (access.enabled) ::lockNow else null) }
+                                    WithSessionFollows(model.push, server) {
+                                        WithSpaces(model.client, server) { spaces -> Dashboard(model, state, server, spaces, if (access.enabled) ::lockNow else null) }
+                                    }
                                 }
                             }
                         }
@@ -197,7 +203,7 @@ private enum class Tab(val title: Int, val icon: ImageVector) {
     Home(R.string.home, Icons.Rounded.Home), Workspace(R.string.workspace, Icons.Rounded.Workspaces), Apps(R.string.apps, Icons.Rounded.Apps)
 }
 
-private enum class Overlay { Terminals, ResumeTerminal, Computers, Inbox, Archived, Notifications, Settings }
+private enum class Overlay { Terminals, ResumeTerminal, Computers, Inbox, Archived, Notifications, Spaces, Settings }
 private data class Conversation(val session: Session?)
 
 internal fun HubState.resolve(server: Server, node: String, id: String, blocker: String? = null): Session? {
@@ -227,7 +233,7 @@ private fun Loading() {
 }
 
 @Composable
-private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: (() -> Unit)?) {
+private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: SpacesModel, lock: (() -> Unit)?) {
     val profile = model.profiles.display(server)
     val name = profile.label(state.servers.map(model.profiles::display))
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
@@ -478,6 +484,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
             }
             Overlay.Computers -> Computers(remember(server) { model.computers(server) }) { overlay = null }
             Overlay.Archived -> ArchivedSessions(model.client, server, { overlay = null }, model::refresh)
+            Overlay.Spaces -> Spaces(spaces) { overlay = null }
         }
         return
     }
@@ -585,6 +592,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
     }
     if (menu) HubSwitcher(state, server, model.profiles, model.client::lastOrigin, dismiss = { menu = false },
         select = { menu = false; model.select(it) }, reconnect = { menu = false; model.refresh() },
+        spaces = LocalSpaces.current?.let { { menu = false; overlay = Overlay.Spaces } },
         settings = { menu = false; overlay = Overlay.Settings }, add = { menu = false; model.pairing(true) },
         lock = lock?.let { now -> { menu = false; now() } })
 }

@@ -1,0 +1,122 @@
+package ai.caudra.android.spaces
+
+import ai.caudra.android.chat.objects
+import ai.caudra.android.chat.text
+import ai.caudra.android.network.Server
+import ai.caudra.android.network.ServerClient
+import ai.caudra.android.review.Load
+import ai.caudra.android.review.load
+import ai.caudra.android.review.value
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+private const val PATH = "/api/spaces"
+/** The space of everything that was put in no other. */
+private const val GENERAL = "spc_00000000000000000000000002"
+
+internal enum class Period(val now: String) { DAY("today"), WEEK("this week"), MONTH("this month") }
+
+internal data class Budget(val usd: Double?, val tokens: Long?)
+
+/** What a space and those inside it spent in the period of its budget, or this month without one. */
+internal data class Spent(val usd: Double, val tokens: Long, val per: Period)
+
+internal data class Space(
+    val id: String, val parent: String?, val name: String, val path: String, val depth: Int, val limits: JSONObject, val paused: Boolean, val spent: Spent,
+) {
+    val budget = limits.optJSONObject("budget")?.run { Budget((opt("usd") as? Number)?.toDouble(), (opt("tokens") as? Number)?.toLong()) }
+}
+
+internal data class SpaceTree(val revision: Long, val used: Boolean, val spaces: List<Space>) {
+    operator fun get(id: String?): Space? = spaces.find { it.id == id }
+
+    /** The name of the space a session is in, null for General and while nobody decided its space. */
+    fun nameOf(id: String?): String? = get(id)?.takeIf { it.id != GENERAL }?.name
+
+    /** The space whose pause holds `space`: itself, or the innermost one around it. */
+    fun pausedBy(space: Space): Space? = generateSequence(space) { get(it.parent) }.firstOrNull(Space::paused)
+}
+
+/** The spaces of the open hub, null while nobody uses spaces there. */
+internal val LocalSpaces = compositionLocalOf<SpaceTree?> { null }
+
+private fun JSONObject.space(): Space {
+    val spent = getJSONObject("spent")
+    return Space(getString("id"), text("parent"), getString("name"), getString("path"), getInt("depth"), getJSONObject("limits"), getBoolean("paused"),
+        Spent(spent.getDouble("usd"), spent.getLong("tokens"), Period.valueOf(spent.getString("per").uppercase(Locale.ROOT))))
+}
+
+internal fun parseSpaces(text: String): SpaceTree =
+    JSONObject(text).run { SpaceTree(getLong("revision"), getBoolean("used"), objects("spaces").map { it.space() }) }
+
+private fun cents(usd: Double) = String.format(Locale.US, "$%,.2f", usd)
+private fun dollars(usd: Double) = cents(usd).removeSuffix(".00")
+private fun count(tokens: Long) = String.format(Locale.US, "%,d", tokens)
+
+internal fun spendText(space: Space): String {
+    val (usd, tokens, per) = space.spent
+    val amounts = listOfNotNull(
+        space.budget?.usd?.let { "${cents(usd)} of ${dollars(it)}" },
+        space.budget?.tokens?.let { "${count(tokens)} of ${count(it)} tokens" },
+    )
+    return "${amounts.ifEmpty { listOf(cents(usd)) }.joinToString()} ${per.now}"
+}
+
+internal fun pauseText(tree: SpaceTree, space: Space): String? =
+    tree.pausedBy(space)?.let { if (it.id == space.id) "Paused" else "Paused by ${it.name}" }
+
+internal class SpacesApi(private val client: ServerClient, private val server: Server) {
+    suspend fun tree(): SpaceTree = withContext(Dispatchers.Default) { parseSpaces(client.request(server, "GET", PATH)) }
+}
+
+/** The spaces of a hub as last read. */
+internal class SpacesModel(private val api: SpacesApi, private val revisions: StateFlow<Long?>) {
+    private val turn = Mutex()
+    var tree by mutableStateOf<SpaceTree?>(null)
+        private set
+    /** Why the last read failed, while it did. */
+    var problem by mutableStateOf<String?>(null)
+        private set
+    var reading by mutableStateOf(false)
+        private set
+
+    /** Reads the spaces whenever the hub tells a revision. A hub whose last space went while the phone was away tells none,
+     * so spaces that were used are also read again when a stream opens. */
+    suspend fun watch() = revisions.collectLatest { revision ->
+        if (revision != null && (revision > 0 || tree?.used == true)) read()
+    }
+
+    /** Reads the spaces, and keeps the last ones when that fails. */
+    suspend fun read() = turn.withLock {
+        reading = true
+        try {
+            val read = load(api::tree)
+            tree = read.value ?: tree
+            problem = (read as? Load.Failed)?.message
+        } finally {
+            reading = false
+        }
+    }
+}
+
+/** Follows the spaces of `server` for `content`. */
+@Composable
+internal fun WithSpaces(client: ServerClient, server: Server, content: @Composable (SpacesModel) -> Unit) {
+    val spaces = remember(server) { SpacesModel(SpacesApi(client, server), client.spacesRevision(server)) }
+    LaunchedEffect(spaces) { spaces.watch() }
+    CompositionLocalProvider(LocalSpaces provides spaces.tree?.takeIf(SpaceTree::used)) { content(spaces) }
+}

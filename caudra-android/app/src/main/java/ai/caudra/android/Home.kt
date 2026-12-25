@@ -5,6 +5,8 @@ import ai.caudra.android.network.Session
 import ai.caudra.android.notifications.FollowAction
 import ai.caudra.android.notifications.LocalSessionFollows
 import ai.caudra.android.notifications.SilenceIcon
+import ai.caudra.android.spaces.LocalSpaces
+import ai.caudra.android.spaces.SpaceTree
 import ai.caudra.android.workspace.Catalog
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.PlaceRow
@@ -107,8 +109,9 @@ private const val MATCH_CONTEXT = 18
 
 internal val Session.key get() = "$node/$id"
 internal val LocalDrafts = compositionLocalOf { emptySet<String>() }
-private val Session.contextLabel get() = listOf(project, machine.takeUnless { node == "self" }.orEmpty())
-    .filter(String::isNotBlank).joinToString(" · ")
+internal fun Session.contextLabel(spaces: SpaceTree?) =
+    listOf(spaces?.nameOf(space).orEmpty(), project, machine.takeUnless { node == "self" }.orEmpty())
+        .filter(String::isNotBlank).joinToString(" · ")
 
 internal enum class Filter(val label: String) {
     All("All"), Waiting("Needs you"), Working("Working"), Finished("New results"), Recent("Recent")
@@ -260,7 +263,7 @@ private fun Priority(session: Session, open: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(if (session.status == "failed") Icons.Rounded.ErrorOutline else if (waiting) Icons.Rounded.FrontHand else Icons.Rounded.ChatBubbleOutline, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(session.contextLabel.ifBlank { "Session" }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                Text(session.contextLabel(LocalSpaces.current).ifBlank { "Session" }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
                 SilenceIcon(session)
                 Timestamp(session)
             }
@@ -413,8 +416,9 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
             val reason = session.reason.takeUnless { grouped && (session.unseen || session.status == "working" && session.mode != "plan") }
             if (reason != null) Text(reason, color = if (waiting) colors.onSurface else colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelLarge)
-            if (session.contextLabel.isNotEmpty()) Text(session.contextLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val match = if (query.isBlank() || session.title.contains(query, true) || session.contextLabel.contains(query, true)) null
+            val context = session.contextLabel(LocalSpaces.current)
+            if (context.isNotEmpty()) Text(context, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val match = if (query.isBlank() || session.title.contains(query, true) || context.contains(query, true)) null
                 else (session.searchFields + listOfNotNull(place?.title, place?.root, place?.machine)).firstOrNull { it.contains(query, true) }
             if (match != null) {
                 val value = if (match == session.preview) previewText(match).text.takeIf { it.contains(query, true) } ?: match else match
