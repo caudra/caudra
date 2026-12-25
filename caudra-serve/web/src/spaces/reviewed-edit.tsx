@@ -82,7 +82,7 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
       fail(SIGNED_OUT)
     })
     if (message === null) return
-    if (status === GONE || !open.current) toast.error(message)
+    if (!open.current) toast.error(message)
     if (status === GONE || status === STALE) await reread()
     fail(message)
   }
@@ -99,7 +99,8 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
   }, [settled])
 
   const previewed = answer !== null && answer.draft === draft
-  const failure = failed !== null && failed.draft === draft ? failed.failure : null
+  // Without the space it chose there is no draft, but the dialog still says why.
+  const failure = failed !== null && (failed.draft === draft || (draft === null && failed.failure.status === GONE)) ? failed.failure : null
   const busy = saving || (draft !== null && !previewed && failure === null)
 
   const save = async () => {

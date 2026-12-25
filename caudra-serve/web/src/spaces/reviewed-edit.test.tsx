@@ -7,14 +7,12 @@ import { SPACES_PATH, type Limits, type Written } from "@/spaces/api"
 import { partOf, spaceOf, withPart } from "@/spaces/model"
 import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
 import { INFO_PATH, SIGNED_OUT, UNAUTHORIZED, useApp } from "@/store"
-import { refused, RELEASE, spacesHub, TEST_SPACES, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { refused, RELEASE, spacesHub, TEST_SPACES, unknownSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
 
-const NOT_FOUND = 404
 const CONFLICT = 409
 const PRECONDITION_FAILED = 412
 const UNPROCESSABLE = 422
 const SERVER_ERROR = 500
-const UNKNOWN_SPACE = `No space ${RELEASE}.`
 const BAD_NAME = "The entry has an empty name."
 const NOT_NOW = "The spaces are being written by another process."
 const DISK_FULL = "The disk is full."
@@ -182,14 +180,14 @@ test("a value the server does not take is told at its field, and nothing can be 
   expect([shows("space-edit-failed"), saveButton().disabled]).toEqual([false, true])
 })
 
-test("a space that is gone is said, and the spaces are read again without it", async () => {
+test("a space that is gone is said in the dialog alone, and the spaces are read again without it", async () => {
   const said = toastsSaid()
-  const hub = spacesHub({ write: () => refused(NOT_FOUND, { error: UNKNOWN_SPACE, kind: "unknown_space" }) })
+  const hub = spacesHub({ write: () => unknownSpace(RELEASE) })
   await open(hub)
   const before = hub.read.length
   await draft("shell")
   await pause()
-  expect(said()).toEqual([[SPACE_GONE, false]])
+  expect([told(), said()]).toEqual([[SPACE_GONE], []])
   expect(hub.read.length).toBe(before + 1)
 })
 
