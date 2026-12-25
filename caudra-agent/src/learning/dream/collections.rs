@@ -18,7 +18,6 @@ use caudra_storage::memory_groups::{BodyChange, RunLedger};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
 use caudra_storage::project_identity::ProjectMatch;
 use caudra_storage::sessions::SessionError;
-use caudra_storage::spaces::ItemKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
@@ -29,9 +28,12 @@ use crate::learning::apply::{
     self, COLLECTION_TARGET, CollectionItem, CollectionPlan, Dropped, FEW_NOTES,
     MIN_COLLECTION_NOTES, NAME_TAKEN, REPEATED, SECRET, UNAVAILABLE, UNDESCRIBED,
 };
-use crate::memory::store::{MemoryError, MemoryStore, Source, collection_dir, now_ms};
+use crate::memory::store::{
+    MemoryError, MemoryStore, Source, collection_dir, local_id_of_scope, now_ms,
+};
 use crate::memory::sync;
 use crate::permissions::review::redact_text;
+use crate::projects::{BoundFolders, keeper_home};
 
 pub const NOT_REACHED: &str = "names a collection this dream may not change";
 pub const DEFAULT_KEPT: &str = "the default collection is never retired";
@@ -492,10 +494,9 @@ fn unless_moved<T>(
 /// Puts back what collection edit `stored` changed, while the row still
 /// holds what the run left: a collection the run created goes once it is
 /// empty again, an edited one gets its words back, keeping the run's
-/// sensitivity, and a retired one comes back empty in the space it
-/// belonged to. False when the row
-/// moved, or the collection the run created still holds notes, which the
-/// log says.
+/// sensitivity, and a retired one comes back empty in the space of the
+/// dream's project. False when the row moved, or the collection the run
+/// created still holds notes, which the log says.
 pub(super) fn undo(
     stored: &StoredEdit,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
@@ -545,7 +546,10 @@ pub(super) fn undo(
                 .spaces()
                 .tree()
                 .map_err(CollectionStoreError::from)?;
-            let space = tree.home(ItemKind::Memory, collection.as_str());
+            let folders = BoundFolders::among(&tree, &journal.project_registry())
+                .map_err(CollectionStoreError::from)?;
+            let keeper = local_id_of_scope(project.scope()).and_then(|id| folders.keeper(id, None));
+            let space = keeper_home(&tree, keeper);
             match journal.mirrors_any()? {
                 true => rows.request(&collection, &before, CreatedBy::Dreamer, space)?,
                 false => rows.create(&collection, &before, CreatedBy::Dreamer, space)?,
@@ -657,7 +661,8 @@ mod tests {
     };
     use caudra_storage::memory_groups::{ChangeGroup, Expected, Holds, Ledger, NoteChange};
     use caudra_storage::memory_journal::{EntryOrigin, Provenance};
-    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::spaces::{GENERAL, ItemKind};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -668,6 +673,7 @@ mod tests {
     };
     use crate::learning::dream::report::{DreamReport, MIRRORED_TARGET, NOT_SHOWN, validate};
     use crate::learning::dream::{ShownNote, accept_op, revert_op, revert_run};
+    use crate::projects;
     use crate::spaces::tests::space;
 
     const PROJECT: &str = "/work/project";
@@ -738,9 +744,24 @@ mod tests {
             }
         }
 
+        /// The dreamer of a project that belongs to another space.
         fn elsewhere() -> Self {
+            crate::engine::run_in_process();
             let mut fixture = Self::new();
             fixture.space = space(&fixture.state, OTHER);
+            let project = {
+                let journal = fixture.memory.journal();
+                let registry = journal.project_registry();
+                let made = registry.create(OTHER, ProjectKind::Folder, LOCAL_NODE, false);
+                let project = made.unwrap().id;
+                let (key, spaces) = (project.to_string(), journal.spaces());
+                spaces
+                    .set_home(ItemKind::Project, &key, fixture.space, OWNER)
+                    .unwrap();
+                project
+            };
+            let folder = Path::new(PROJECT);
+            projects::bind(&fixture.state, folder, project, DecidedBy::Operator).unwrap();
             fixture
         }
 
@@ -761,6 +782,17 @@ mod tests {
                 .unwrap();
             fs::create_dir_all(collection_dir(&self.state, &collection)).unwrap();
             MemoryStore::global(&self.state, &collection).unwrap()
+        }
+
+        /// Lets `space` make a collection `name` and retire it again.
+        fn use_up(&self, name: &str, space: SpaceId) {
+            let collection = Collection::new(name).unwrap();
+            let journal = self.memory.journal();
+            let rows = journal.collections();
+            let draft = CollectionDraft::default();
+            let made = rows.create(&collection, &draft, CreatedBy::Operator, space);
+            let row = made.unwrap();
+            rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
         }
 
         fn row(&self, name: &str) -> Option<CollectionMeta> {
@@ -1111,6 +1143,7 @@ mod tests {
         let op = json!({"op": "retire_collection", "name": WORK});
         let dreamt = fixture.dream(vec![op], &ground);
         assert!(fixture.row(WORK).is_none(), "{:?}", reasons(&dreamt));
+        fixture.use_up(WORK, GENERAL);
 
         let reverted = revert_op(&fixture.learning, dreamt.run, 0, &fixture.store_for());
 
