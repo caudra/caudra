@@ -60,7 +60,7 @@ pub const PROJECTS_FEATURE: &str = "projects";
 pub const FIREWALL_FEATURE: &str = "firewall";
 /// Offered by a process that reads for whom a mail command runs, which a hub
 /// that predates it would close the mail channel over.
-pub const SPACES_FEATURE: &str = "spaces";
+pub const MAIL_ACTOR_FEATURE: &str = "mail_actor";
 /// The most [`Message::PunchRequest`]s a hub answers over one link.
 pub const MAX_PUNCH_ROUNDS: u32 = 3;
 /// The bytes of a [`PunchKey`].

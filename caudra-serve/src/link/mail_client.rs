@@ -16,7 +16,7 @@ use caudra_agent::peers::mail::{
 use caudra_agent::peers::setup::HubReach;
 use caudra_agent::peers::{NO_HUB, NO_HUB_STATUS, PeerHost};
 use caudra_config::{LinkConfig, LinkService};
-use caudra_link::control::{Counter, Hello, ProcessKind, SPACES_FEATURE};
+use caudra_link::control::{Counter, Hello, MAIL_ACTOR_FEATURE, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, OpenHeader, Session,
@@ -372,7 +372,7 @@ pub(super) async fn command_over(
     let driven = tokio::spawn(driver);
     let answered = time::timeout(MAIL_COMMAND_TIMEOUT, async {
         let hub = link.ready().await.map_err(unreachable)?.peer;
-        let command = if hub.features.contains(SPACES_FEATURE) {
+        let command = if hub.features.contains(MAIL_ACTOR_FEATURE) {
             command
         } else {
             without_spaces(command)?

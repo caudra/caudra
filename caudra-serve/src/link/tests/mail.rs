@@ -21,7 +21,7 @@ use caudra_agent::peers::{
     handle_address,
 };
 use caudra_config::{InboundPolicy, LinkConfig, LinkService, MessagingConfig};
-use caudra_link::control::{Counter, Policy, ProcessKind, SPACES_FEATURE};
+use caudra_link::control::{Counter, MAIL_ACTOR_FEATURE, Policy, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{
     AddressKind, Channel, ChannelKind, CloseCode, HubAddress, HubTrust, Link, LinkError,
@@ -707,7 +707,7 @@ async fn read_by_hub(offers: bool, command: MailCommand) -> Result<MailCommand, 
         ProcessKind::Server,
     );
     if !offers {
-        greeting.features.remove(SPACES_FEATURE);
+        greeting.features.remove(MAIL_ACTOR_FEATURE);
     }
     let options = LinkOptions {
         addresses: Vec::new(),
