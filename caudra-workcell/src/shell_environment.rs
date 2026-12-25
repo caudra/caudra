@@ -8,6 +8,7 @@ use caudra_agent::lent_env::{HubLayer, LentRow, LentStatus};
 use caudra_agent::origin_capture::{OriginCapture, SESSION_VARIABLE};
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::lent_rows;
+use caudra_agent::tools::ToolContext;
 use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::shell_visible_environment;
 use caudra_storage::id::SessionId;
@@ -39,12 +40,11 @@ pub(crate) fn local_shell_environment(
 
 /// Names and counts, never values: `DOCKER_HOST, AWS_* (3 names), SSH_AUTH_SOCK (unset),
 /// GH_TOKEN (session secret), AWS_PROFILE (lent by hub: prod)`.
-pub(crate) fn forwarded_summary(
-    config: &ShellEnvConfig,
-    secrets: Option<&SessionSecrets>,
-) -> String {
-    let hub = HubLayer::current();
-    summary(config, secrets, &hub, lent_rows(config, secrets, &hub))
+pub(crate) fn forwarded_summary(ctx: &ToolContext) -> String {
+    let env = ctx.shell_env();
+    let secrets = ctx.secrets.as_ref();
+    let hub = HubLayer::for_space(ctx.space.shown().space());
+    summary(&env.config, secrets, &hub, lent_rows(&env, secrets, &hub))
 }
 
 fn summary(

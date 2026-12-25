@@ -61,6 +61,7 @@ use crate::permissions::{
     PermissionResourceKind, filesystem_permission_resource,
 };
 use crate::secrets::SessionSecrets;
+use crate::secrets::scope::SpaceShellEnv;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
@@ -700,6 +701,11 @@ impl ToolContext {
                 ) && !roots.admits(Path::new(&resource.value))
             })
             .then_some(refusal)
+    }
+
+    /// The `[agent.shell_env]` this agent's local shell commands receive.
+    pub fn shell_env(&self) -> SpaceShellEnv {
+        SpaceShellEnv::of(&self.config.shell_env, &self.space)
     }
 
     /// This context for a subagent called `name` that is also held to

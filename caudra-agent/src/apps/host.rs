@@ -1,7 +1,7 @@
-//! What an app's tool reaches from an agent session: the system clock, the secrets the session's
-//! shell commands receive, requests through the installed transport under `[apps]`'s network
-//! policy, the user's connections, decision engine and MCP servers, all within the limits of the
-//! space the call runs in. A session's cancellation stops the call.
+//! What an app's tool reaches from an agent session: the system clock, the secrets of the app's
+//! own space, requests through the installed transport under `[apps]`'s network policy, the
+//! user's connections, decision engine and MCP servers, all within the limits of the space the
+//! call runs in. A session's cancellation stops the call.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,6 @@ use caudra_apps::{
     HostFailure, HttpAnswer, McpAnswer, McpCall, McpFailure, OutboundRequest, Secret,
 };
 use caudra_config::global_env_value;
-use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::spaces::SpaceContext;
 use caudra_integrations::cutoff::Cutoff;
 use caudra_integrations::transport::Method;
@@ -27,6 +26,7 @@ use super::mcp::{self, McpPool};
 use super::{AppTransport, Connections, decisions, refused, settings};
 use crate::cancel::CancelToken;
 use crate::secrets::SessionSecrets;
+use crate::secrets::scope::SpaceShellEnv;
 
 pub const UNSET_SECRET: &str = "is not set: save it with request_secret, or in /secrets";
 pub const NO_TRANSPORT: &str = "HTTP is unavailable in this process";
@@ -34,11 +34,12 @@ pub const CANCELLED: &str = "the call was cancelled";
 pub const CONNECTION_TIMED_OUT: &str = "the connection call took longer than its timeout";
 pub const UNKNOWN_OUTCOME: &str = "the request may already have reached the service";
 
-/// Where a session's secrets come from, in the order a name is looked up.
+/// Where an app's secrets come from, in the order a name is looked up.
 #[derive(Clone, Default)]
 pub struct SecretSources {
+    /// Those of the session that calls the app, unless it works in another space than the app's.
     pub session: Option<SessionSecrets>,
-    pub shell_env: ShellEnvConfig,
+    pub shell_env: SpaceShellEnv,
 }
 
 /// One call's host. Each call gets its own, and the session's cancellation stops the call
@@ -98,7 +99,7 @@ impl AgentAppHost {
                 .and_then(|(_, value)| value.into_string().ok())
         });
         session
-            .or_else(|| self.secrets.shell_env.set.get(name).cloned())
+            .or_else(|| self.secrets.shell_env.config.set.get(name).cloned())
             .or_else(|| global_env_value(name).ok().flatten())
             .filter(|value| !value.is_empty())
     }
@@ -196,7 +197,6 @@ impl AppHost for AgentAppHost {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::future::ready;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
@@ -220,22 +220,12 @@ mod tests {
     const OK: u16 = 200;
 
     fn host(set: &[(&str, &str)]) -> AgentAppHost {
-        let shell_env = ShellEnvConfig {
-            set: set
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect::<BTreeMap<_, _>>(),
-            ..ShellEnvConfig::default()
-        };
-        AgentAppHost::new(
-            SpaceContext::detached(),
-            SecretSources {
-                session: None,
-                shell_env,
-            },
-            None,
-            CancelToken::none(),
-        )
+        let mut secrets = SecretSources::default();
+        for (name, value) in set {
+            let set = &mut secrets.shell_env.config.set;
+            set.insert((*name).to_owned(), (*value).to_owned());
+        }
+        AgentAppHost::new(SpaceContext::detached(), secrets, None, CancelToken::none())
     }
 
     #[test]

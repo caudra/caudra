@@ -1,7 +1,7 @@
 //! The Local tab: what Caudra can see, what `[agent.shell_env]` forwards of it, and why the rest
 //! stays behind.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use caudra_agent::env_report::{
     Forwarding, HostVariable, HubUse, PassMatches, Unforwardable, forwarding, host_environment,
@@ -14,6 +14,10 @@ use caudra_config::EnvSource;
 use caudra_config::interpolation::holds_reference;
 use caudra_config::shell_env::GlobalShellEnvFile;
 use caudra_providers::catalog_providers;
+use caudra_storage::id::SpaceId;
+use caudra_storage::secrets::list_remembered_secrets;
+use caudra_storage::spaces::GENERAL;
+use tracing::warn;
 use workcell_tool_contract::shell_env::{EnvPattern, looks_secret};
 
 use crate::components::escape_terminal_controls;
@@ -52,8 +56,11 @@ pub(crate) struct LocalEnvironment {
     /// shell command receives.
     pub(crate) variables: BTreeMap<String, HostVariable>,
     pub(crate) credentials: HashSet<String>,
-    /// The session's own secrets, then the `set` entries that read a remembered secret's file.
+    /// The session's own secrets, then the ones its space remembers.
     pub(crate) secrets: Vec<SecretListing>,
+    /// The `set` entries that read the file of a secret General remembers. Only
+    /// [`Self::secrets`] lists those, and only in General.
+    pub(crate) references: Vec<String>,
     /// What the managing hub lends this machine, by name and never by value.
     pub(crate) lent: Vec<LentRow>,
     /// The `set` names the hub serving from here gave another entry, or none.
@@ -61,25 +68,35 @@ pub(crate) struct LocalEnvironment {
 }
 
 impl LocalEnvironment {
-    pub(crate) fn capture(file: GlobalShellEnvFile, vault: &SessionSecrets) -> Self {
-        let hub = HubLayer::current();
+    pub(crate) fn capture(
+        file: GlobalShellEnvFile,
+        vault: &SessionSecrets,
+        space: SpaceId,
+    ) -> Self {
+        let state = vault.state_dir();
+        let hub = HubLayer::for_space(space);
         let variables = host_environment();
-        let lent = hub_rows(&file, vault.state_dir(), Some(vault), &variables, &hub);
+        let lent = hub_rows(&file, state, Some(vault), &variables, &hub);
         let hub_uses = file
             .set()
             .keys()
             .filter_map(|name| Some((name.clone(), HubUse::of(&hub, name)?)))
             .collect();
+        let references = remembered_names(state, file.set());
+        let remembered = if space == GENERAL {
+            references.iter().cloned().collect()
+        } else {
+            list_remembered_secrets(state, space).unwrap_or_else(|error| {
+                warn!(%space, %error, "remembered secrets did not list");
+                BTreeSet::new()
+            })
+        };
         let mut secrets = vault.listing();
-        secrets.extend(
-            remembered_names(vault.state_dir(), file.set())
-                .into_iter()
-                .map(|name| SecretListing {
-                    name,
-                    scope: SecretScope::Remembered,
-                    expires_at: None,
-                }),
-        );
+        secrets.extend(remembered.into_iter().map(|name| SecretListing {
+            name,
+            scope: SecretScope::Remembered,
+            expires_at: None,
+        }));
         let credentials = catalog_providers()
             .into_iter()
             .flat_map(|provider| provider.env_keys)
@@ -89,6 +106,7 @@ impl LocalEnvironment {
             variables,
             credentials,
             secrets,
+            references,
             lent,
             hub_uses,
         }
@@ -137,7 +155,7 @@ pub(super) fn local_rows(environment: &LocalEnvironment) -> Vec<EnvRow> {
     let mut rows: Vec<EnvRow> = file
         .set()
         .iter()
-        .filter(|(name, _)| environment.secret(name, SecretScope::Remembered).is_none())
+        .filter(|(name, _)| !environment.references.contains(name))
         .map(|(name, value)| {
             let row = set_row(name, value);
             match environment.hub_uses.get(name) {

@@ -26,6 +26,7 @@ use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, TriggerKind, TriggerSpec, parse_app, run_tests, validate_dir,
 };
+use caudra_config::limits::Refusal;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
@@ -65,6 +66,7 @@ use crate::permissions::{
     PermissionResourceKind, PermissionRisk, PermissionSubject, PromptReason, UnaskedStanding,
 };
 use crate::scratch;
+use crate::secrets::scope::SpaceShellEnv;
 use crate::tools::native::peers;
 use crate::tools::registry::{PermissionIntent, PermissionScopes, ToolError};
 use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolFailure, native};
@@ -595,7 +597,8 @@ impl AppsModule {
                         principal: Principal::Session,
                         id: session.as_deref(),
                     };
-                    let host = host(&child, space, connections, state_dir);
+                    let secrets = app_secrets(&child, &name).map_err(ToolError::from)?;
+                    let host = host(&child, space, secrets, connections, state_dir);
                     apps.invoke(&name, &tool, input, &revision, caller, &host)
                         .map_err(failure)
                 })
@@ -747,7 +750,11 @@ impl AppsModule {
                     if state == TrialState::Installed {
                         check_access(&child.space, &meta.name, Access::Read)?;
                     }
-                    let host = host(&child, child.space.clone(), None, state_dir);
+                    let secrets = SecretSources {
+                        session: child.secrets.clone(),
+                        shell_env: child.shell_env(),
+                    };
+                    let host = host(&child, child.space.clone(), secrets, None, state_dir);
                     let trial =
                         smol::unblock(move || apps.try_draft(&bundle, &tool, input, state, &host))
                             .await
@@ -1953,19 +1960,25 @@ fn record_use(apps: &Apps, name: &str, session: Option<&str>, kind: SourceUse) {
 fn host(
     ctx: &ToolContext,
     space: SpaceContext,
+    secrets: SecretSources,
     connections: Option<Arc<dyn Connections>>,
     state_dir: Option<StateDir>,
 ) -> AgentAppHost {
-    AgentAppHost::new(
-        space,
-        SecretSources {
-            session: ctx.secrets.clone(),
-            shell_env: ctx.config.shell_env.clone(),
-        },
-        connections,
-        ctx.cancel.clone(),
-    )
-    .serving_in(state_dir)
+    AgentAppHost::new(space, secrets, connections, ctx.cancel.clone()).serving_in(state_dir)
+}
+
+/// What the installed app `name` looks secrets up in when `ctx`'s agent calls it: those of the
+/// app's own space, with the session's only while it works there too. Blocks.
+fn app_secrets(ctx: &ToolContext, name: &str) -> Result<SecretSources, Refusal> {
+    let home = match ctx.space.state_dir() {
+        Some(state) => SpaceContext::enter_home(state, ItemKind::App, name)?,
+        None => ctx.space.clone(),
+    };
+    let at_home = home.shown().space() == ctx.space.shown().space();
+    Ok(SecretSources {
+        session: ctx.secrets.clone().filter(|_| at_home),
+        shell_env: SpaceShellEnv::of(&ctx.config.shell_env, &home),
+    })
 }
 
 /// The installed apps an agent in `space` may know of.
@@ -3097,9 +3110,10 @@ mod tests {
         use caudra_integrations::cutoff::Cutoff;
         use caudra_storage::apps::SessionUse;
         use caudra_storage::id::SessionId;
+        use caudra_storage::secrets::save_remembered_secret;
         use caudra_storage::sessions::SessionDatabase;
         use caudra_storage::spaces::limits::Limits;
-        use caudra_storage::spaces::{ALL_SPACES, NewSpace};
+        use caudra_storage::spaces::{ALL_SPACES, NewSpace, scoped};
         use flume::Receiver;
         use futures_lite::future;
         use serde_json::json;
@@ -3107,7 +3121,7 @@ mod tests {
         use test_case::test_case;
 
         use super::super::*;
-        use super::{APP, READ_TOOL as NOTES, TOOL};
+        use super::{APP, READ_TOOL as NOTES, SECRET, TOOL};
         use crate::cancel::CancelToken;
         use crate::code::app_tabs::AppTabHost;
         use crate::code::gateway::Gateway;
@@ -3117,6 +3131,7 @@ mod tests {
         };
         use crate::peers::NO_HUB;
         use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
+        use crate::secrets::SecretVaults;
         use crate::tools::FILE_READ_TOOL_NAME;
         use crate::tools::test_support::stub_ctx_asking;
         use crate::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -3769,6 +3784,28 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 };
                 let refused = future::or(fixture.attempt(fixture.module(), call), approving).await;
                 assert_eq!(refused, json!(not_installed(APP).message));
+            });
+        }
+
+        #[test]
+        fn an_app_looks_secrets_up_in_its_own_space() {
+            smol::block_on(async {
+                let (mut fixture, [owner, guest]) = Fixture::apart().await;
+                let state = fixture.state();
+                for (space, value) in [(owner, OWNER), (guest, GUEST)] {
+                    save_remembered_secret(&state, &scoped(space, SECRET), value).unwrap();
+                }
+                let session = SecretVaults::for_session(&state, SessionId::generate());
+                fixture.ctx.secrets = Some(session);
+
+                let borrowed = app_secrets(&fixture.ctx, APP).unwrap();
+                assert!(borrowed.session.is_none());
+                assert_eq!(borrowed.shell_env.config.set[SECRET], OWNER);
+
+                fixture.enter(owner);
+                let own = app_secrets(&fixture.ctx, APP).unwrap();
+                assert!(own.session.is_some());
+                assert_eq!(own.shell_env.config.set[SECRET], OWNER);
             });
         }
 

@@ -3104,7 +3104,7 @@ async fn run(
     analysis: &ShellCommandAnalysis,
     aim: &Aim<'_>,
 ) -> ToolExecResult {
-    let redactor = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref()).redactor;
+    let redactor = LocalShell::capture(ctx).redactor;
     let asked = exec_timeout_secs(exec.timeout_sec).unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
     let timeout_secs = match ctx.deadline.remaining() {
         Ok(Some(remaining)) => asked.min(remaining.as_secs().max(MIN_EXEC_TIMEOUT_SECS)),

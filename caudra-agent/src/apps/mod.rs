@@ -49,6 +49,7 @@ use thiserror::Error;
 pub use self::decisions::decisions_target;
 use self::host::{AgentAppHost, SecretSources};
 use crate::cancel::CancelToken;
+use crate::secrets::scope::SpaceShellEnv;
 
 /// A request on its way. Dropping it cancels the request.
 pub type Sending = Pin<Box<dyn Future<Output = Result<HttpAnswer, HostFailure>> + Send>>;
@@ -158,8 +159,8 @@ pub fn configure(
 }
 
 /// The host of a call of `app` no agent makes, from the web UI or a trigger. The app's own space
-/// limits it and pays for it. No session is behind the call, so it looks a secret up in the
-/// global `[agent.shell_env]`, then in this process's environment. Blocks.
+/// limits it and pays for it. No session is behind the call, so it looks a secret up in what the
+/// agents of that space receive, then in this process's environment. Blocks.
 pub fn home_host(
     state: &StateDir,
     app: &str,
@@ -168,7 +169,7 @@ pub fn home_host(
     let space = SpaceContext::enter_home(state, ItemKind::App, app)?;
     let secrets = SecretSources {
         session: None,
-        shell_env: settings().shell_env,
+        shell_env: SpaceShellEnv::of(&settings().shell_env, &space),
     };
     let host = AgentAppHost::new(space, secrets, Some(connections(state)), cancel);
     Ok(host.serving_in(Some(state.clone())))

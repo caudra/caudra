@@ -11,7 +11,7 @@ use caudra_config::{EnvSource, env_source, shell_visible_environment};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::SessionId;
-use caudra_storage::secrets::{ListedSessionSecret, list_session_secrets};
+use caudra_storage::secrets::{ListedSessionSecret, is_remembered_secret, list_session_secrets};
 use caudra_storage::sessions::persistent_session_titles;
 use caudra_terminal_host::PANE_ENVIRONMENT;
 use serde::Serialize;
@@ -340,7 +340,7 @@ pub fn hub_rows(
         patterns: &patterns,
         set: file.set(),
         visible: &visible,
-        state_dir: Some(state_dir),
+        remembered: &|name| is_remembered_secret(state_dir, name),
         secrets,
     })
 }

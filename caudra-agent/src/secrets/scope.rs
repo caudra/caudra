@@ -1,23 +1,32 @@
-//! Moves a secret between this session and every session. The secret card and the `/env` editor
-//! both call these, so each move runs in one place. A remembered secret is a file under the
-//! state directory plus `[agent.shell_env] set NAME = "{file:<path>}"` in the global
-//! `caudra.toml`, and the two change in an order that never leaves the reference pointing at a
-//! missing file, which would fail the config load.
+//! Moves a secret between this session and every session of its space. The secret card and the
+//! `/env` editor both call these, so each move runs in one place. A remembered secret goes by its
+//! [`scoped`] key and is a file under the state directory. In General it is also
+//! `[agent.shell_env] set NAME = "{file:<path>}"` in the global `caudra.toml`, and the two change
+//! in an order that never leaves the reference pointing at a missing file, which would fail the
+//! config load. The secrets of other spaces stay out of the config: [`SpaceShellEnv`] reads them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
 use caudra_config::interpolation::FILE_OPEN;
-use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
-use caudra_storage::StateDir;
+use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvConfig, ShellEnvEdit};
+use caudra_config::spaces::SpaceContext;
+use caudra_storage::id::SpaceId;
 use caudra_storage::secrets::{
-    delete_remembered_secret, load_remembered_secret, remembered_path, save_remembered_secret,
+    delete_remembered_secret, delete_space_secrets, is_remembered_secret, list_remembered_secrets,
+    load_remembered_secret, remembered_path, save_remembered_secret,
 };
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{GENERAL, ItemKind, SpaceError, scoped, split_scoped};
+use caudra_storage::{StateClass, StateDir};
+use tracing::warn;
 
 use super::{SecretError, SecretScope, SecretValue, SessionSecrets, check_name};
+use crate::lent_env::HubLayer;
 
+const SPACE_ACTOR: &str = "secrets";
 const REFERENCE_CLOSE: char = '}';
 const REFERENCE_FORBIDDEN: &[char] = &['{', '}'];
 
@@ -26,6 +35,75 @@ const REFERENCE_FORBIDDEN: &[char] = &['{', '}'];
 pub enum ForeignEntry {
     Refuse,
     Replace,
+}
+
+/// `[agent.shell_env]` as the agents of one space receive it. No `Debug`, so its values cannot
+/// reach a log.
+#[derive(Clone, Default)]
+pub struct SpaceShellEnv {
+    /// What the user wrote, with the remembered secrets the space may use in `set`.
+    pub config: ShellEnvConfig,
+    /// The names in `set` that are remembered secrets.
+    pub secrets: BTreeSet<String>,
+}
+
+impl SpaceShellEnv {
+    /// What the user wrote in `config` reaches every space, but outside General no entry the hub
+    /// chose another value for, or none. A remembered secret reaches the space that remembers it,
+    /// where it wins over any other value, and those it is shared with, where it only fills a
+    /// name that is free.
+    pub fn of(config: &ShellEnvConfig, space: &SpaceContext) -> Self {
+        let mut env = Self {
+            config: config.clone(),
+            secrets: BTreeSet::new(),
+        };
+        let Some(state) = space.state_dir() else {
+            return env;
+        };
+        let view = space.shown();
+        if view.space() != GENERAL {
+            let chosen = HubLayer::current().choices;
+            env.config.set.retain(|name, _| !chosen.contains_key(name));
+        }
+        env.config.set.retain(|name, _| {
+            let remembered = is_remembered_secret(state, name);
+            let visible = view.sees(ItemKind::Secret, name);
+            if remembered && visible {
+                env.secrets.insert(name.clone());
+            }
+            !remembered || visible
+        });
+        for shared in view.tree().items() {
+            if shared.kind == ItemKind::Secret
+                && shared.space == view.space()
+                && !env.config.set.contains_key(split_scoped(&shared.item).1)
+            {
+                env.add(state, &shared.item);
+            }
+        }
+        if view.space() != GENERAL {
+            let own = list_remembered_secrets(state, view.space()).unwrap_or_else(|error| {
+                warn!(space = %view.space(), %error, "remembered secrets did not list");
+                BTreeSet::new()
+            });
+            for name in own {
+                env.add(state, &scoped(view.space(), &name));
+            }
+        }
+        env
+    }
+
+    fn add(&mut self, state: &StateDir, key: &str) {
+        let (_, name) = split_scoped(key);
+        match load_remembered_secret(state, key) {
+            Ok(Some(value)) => {
+                self.config.set.insert(name.to_owned(), value);
+                self.secrets.insert(name.to_owned());
+            }
+            Ok(None) => {}
+            Err(error) => warn!(name, %error, "a remembered secret did not load"),
+        }
+    }
 }
 
 /// `{file:<path>}` for the remembered file of `name`.
@@ -52,17 +130,17 @@ fn is_remembered(state_dir: &StateDir, set: &BTreeMap<String, String>, name: &st
         .is_ok_and(|reference| set.get(name).is_some_and(|value| *value == reference))
 }
 
-/// Moves the session's `name` to every session: writes the remembered file, points `set` at it,
-/// then drops the session copy, whose shell commands read the file until the config reloads.
-/// Refuses with [`SecretError::ForeignEntry`] when `set` already holds another value for `name`,
-/// unless `foreign` is [`ForeignEntry::Replace`].
+/// Moves the session's secret to every session of the space `key` names: writes the remembered
+/// file, in General points `set` at it, then drops the session copy, whose shell commands read
+/// the file until the config reloads. Refuses with [`SecretError::ForeignEntry`] when `set`
+/// already holds another value for the name, unless `foreign` is [`ForeignEntry::Replace`].
 pub fn remember(
     secrets: &SessionSecrets,
     config: &Path,
-    name: &str,
+    key: &str,
     foreign: ForeignEntry,
 ) -> Result<(), SecretError> {
-    remember_against(secrets, &GlobalShellEnvFile::load(config)?, name, foreign)
+    remember_against(secrets, &GlobalShellEnvFile::load(config)?, key, foreign)
 }
 
 /// [`remember`] against `file` as it was read, so the config changes only while it still holds
@@ -70,33 +148,34 @@ pub fn remember(
 pub fn remember_against(
     secrets: &SessionSecrets,
     file: &GlobalShellEnvFile,
-    name: &str,
+    key: &str,
     foreign: ForeignEntry,
 ) -> Result<(), SecretError> {
+    let (_, name) = split_scoped(key);
     check_name(name)?;
     let value = secrets
         .value(name)
         .ok_or_else(|| SecretError::NotFound(name.to_owned()))?;
-    save_remembered_against(secrets.state_dir(), file, name, &value, foreign)?;
-    secrets.note_remembered(name);
+    save_remembered_against(secrets.state_dir(), file, key, &value, foreign)?;
+    secrets.note_remembered(key);
     secrets.remove(name)?;
     Ok(())
 }
 
-/// Saves `value` as the remembered secret `name` of every session: the file, then the `set`
-/// reference to it, with [`remember`]'s rule for a `set` entry it does not own. A caller outside
-/// any session, such as the web, saves a new secret this way.
+/// Saves `value` as the remembered secret `key`: the file, then in General the `set` reference to
+/// it, with [`remember`]'s rule for a `set` entry it does not own. A caller outside any session,
+/// such as the web, saves a new secret this way.
 pub fn save_remembered(
     state_dir: &StateDir,
     config: &Path,
-    name: &str,
+    key: &str,
     value: &SecretValue,
     foreign: ForeignEntry,
 ) -> Result<(), SecretError> {
     save_remembered_against(
         state_dir,
         &GlobalShellEnvFile::load(config)?,
-        name,
+        key,
         value,
         foreign,
     )
@@ -108,12 +187,16 @@ pub fn save_remembered(
 pub fn save_remembered_against(
     state_dir: &StateDir,
     file: &GlobalShellEnvFile,
-    name: &str,
+    key: &str,
     value: &SecretValue,
     foreign: ForeignEntry,
 ) -> Result<(), SecretError> {
+    let (space, name) = split_scoped(key);
     check_name(name)?;
     value.check()?;
+    if space != GENERAL {
+        return Ok(save_remembered_secret(state_dir, key, value.expose())?);
+    }
     let reference = remembered_reference(state_dir, name)?;
     let current = file.set().get(name);
     let owned = current == Some(&reference);
@@ -150,82 +233,89 @@ fn modified(state_dir: &StateDir, name: &str) -> Option<SystemTime> {
         .ok()
 }
 
-/// Moves the remembered `name` back to this session alone, with a fresh lifetime: the vault gets
-/// the value, then the `set` entry goes, then the file.
+/// Moves the remembered secret `key` back to this session alone, with a fresh lifetime: the vault
+/// gets the value, then the secret is deleted.
 pub fn forget_to_session(
     secrets: &SessionSecrets,
     config: &Path,
-    name: &str,
+    key: &str,
 ) -> Result<(), SecretError> {
     let state_dir = secrets.state_dir();
-    let value = load_remembered_secret(state_dir, name)?
-        .ok_or_else(|| SecretError::NotFound(name.to_owned()))?;
-    secrets.set(name, SecretValue::new(value))?;
-    let file = GlobalShellEnvFile::load(config)?;
-    if is_remembered(state_dir, file.set(), name) {
-        file.apply(ShellEnvEdit::RemoveValue(name.to_owned()))?;
-    }
-    delete_remembered_secret(state_dir, name)?;
-    Ok(())
+    let (_, name) = split_scoped(key);
+    secrets.set(name, remembered_value(state_dir, key)?)?;
+    delete_remembered(state_dir, config, key)
 }
 
-/// Gives `name` a new value in `scope`. A remembered secret keeps its reference; only its file
-/// changes, which this session's shell commands read from now on and other sessions at their
-/// next config load.
+fn remembered_value(state_dir: &StateDir, key: &str) -> Result<SecretValue, SecretError> {
+    load_remembered_secret(state_dir, key)?
+        .map(SecretValue::new)
+        .ok_or_else(|| SecretError::NotFound(split_scoped(key).1.to_owned()))
+}
+
+/// Gives the secret `key` names a new value in `scope`. A remembered secret keeps its reference;
+/// only its file changes, which this session's shell commands read from now on and other sessions
+/// at their next config load.
 pub fn replace(
     secrets: &SessionSecrets,
     config: &Path,
-    name: &str,
+    key: &str,
     scope: SecretScope,
     value: SecretValue,
 ) -> Result<(), SecretError> {
     match scope {
-        SecretScope::Session => secrets.set(name, value),
+        SecretScope::Session => secrets.set(split_scoped(key).1, value),
         SecretScope::Remembered => {
-            replace_remembered(secrets.state_dir(), config, name, &value)?;
-            secrets.note_remembered(name);
+            replace_remembered(secrets.state_dir(), config, key, &value)?;
+            secrets.note_remembered(key);
             Ok(())
         }
     }
 }
 
-/// Gives the remembered secret `name` a new value in its file, from outside any session.
+/// Gives the remembered secret `key` a new value in its file, from outside any session.
 pub fn replace_remembered(
     state_dir: &StateDir,
     config: &Path,
-    name: &str,
+    key: &str,
     value: &SecretValue,
 ) -> Result<(), SecretError> {
+    let (space, name) = split_scoped(key);
     check_name(name)?;
     value.check()?;
-    if !is_remembered(state_dir, GlobalShellEnvFile::load(config)?.set(), name) {
+    let known = if space == GENERAL {
+        is_remembered(state_dir, GlobalShellEnvFile::load(config)?.set(), name)
+    } else {
+        is_remembered_secret(state_dir, key)
+    };
+    if !known {
         return Err(SecretError::NotFound(name.to_owned()));
     }
-    Ok(save_remembered_secret(state_dir, name, value.expose())?)
+    Ok(save_remembered_secret(state_dir, key, value.expose())?)
 }
 
-/// Deletes `name` from `scope`. A remembered secret loses its `set` entry before its file.
+/// Deletes the secret `key` names from `scope`.
 pub fn delete(
     secrets: &SessionSecrets,
     config: &Path,
-    name: &str,
+    key: &str,
     scope: SecretScope,
 ) -> Result<(), SecretError> {
+    let (_, name) = split_scoped(key);
     match scope {
         SecretScope::Session if secrets.remove(name)? => Ok(()),
         SecretScope::Session => Err(SecretError::NotFound(name.to_owned())),
-        SecretScope::Remembered => delete_remembered(secrets.state_dir(), config, name),
+        SecretScope::Remembered => delete_remembered(secrets.state_dir(), config, key),
     }
 }
 
-/// Deletes the remembered secret `name` from outside any session: its `set` entry, then its
-/// file.
+/// Deletes the remembered secret `key` from outside any session: whom it is shared with, so that
+/// a later secret of its name starts unshared, its `set` entry, then its file.
 pub fn delete_remembered(
     state_dir: &StateDir,
     config: &Path,
-    name: &str,
+    key: &str,
 ) -> Result<(), SecretError> {
-    delete_remembered_against(state_dir, &GlobalShellEnvFile::load(config)?, name)
+    delete_remembered_against(state_dir, &GlobalShellEnvFile::load(config)?, key)
 }
 
 /// [`delete_remembered`] against `file` as it was read, so the config changes only while it
@@ -233,16 +323,76 @@ pub fn delete_remembered(
 pub fn delete_remembered_against(
     state_dir: &StateDir,
     file: &GlobalShellEnvFile,
-    name: &str,
+    key: &str,
 ) -> Result<(), SecretError> {
-    let referenced = is_remembered(state_dir, file.set(), name);
+    SessionDatabase::open_state(&state_dir.for_class(StateClass::Persistent))
+        .map_err(SpaceError::from)?
+        .spaces()
+        .forget_item(ItemKind::Secret, key, SPACE_ACTOR)?;
+    delete_unshared(state_dir, file, key)
+}
+
+fn delete_unshared(
+    state_dir: &StateDir,
+    file: &GlobalShellEnvFile,
+    key: &str,
+) -> Result<(), SecretError> {
+    let referenced = is_remembered(state_dir, file.set(), key);
     if referenced {
-        file.apply(ShellEnvEdit::RemoveValue(name.to_owned()))?;
+        file.apply(ShellEnvEdit::RemoveValue(key.to_owned()))?;
     }
-    match delete_remembered_secret(state_dir, name)? || referenced {
+    match delete_remembered_secret(state_dir, key)? || referenced {
         true => Ok(()),
-        false => Err(SecretError::NotFound(name.to_owned())),
+        false => Err(SecretError::NotFound(split_scoped(key).1.to_owned())),
     }
+}
+
+/// Moves the remembered secret `key` to the space `into`, which shares it with nobody. A value
+/// `into` already has under that name wins, so the secret then stays where it is.
+pub fn move_remembered(
+    state_dir: &StateDir,
+    config: &Path,
+    key: &str,
+    into: SpaceId,
+) -> Result<(), SecretError> {
+    copy_remembered(state_dir, config, key, into)?;
+    delete_remembered(state_dir, config, key)
+}
+
+/// Moves everything the space `from` remembers to `into` in the deletion of `from`, whose own
+/// transaction drops the shares. Returns the names `into` already has a value of its own for,
+/// whose other value is gone.
+pub fn move_all_remembered(
+    state_dir: &StateDir,
+    config: &Path,
+    from: SpaceId,
+    into: SpaceId,
+) -> Result<Vec<String>, SecretError> {
+    let mut dropped = Vec::new();
+    for name in list_remembered_secrets(state_dir, from)? {
+        match copy_remembered(state_dir, config, &scoped(from, &name), into) {
+            Ok(()) => {}
+            Err(SecretError::Taken(_) | SecretError::ForeignEntry(_)) => dropped.push(name),
+            Err(error) => return Err(error),
+        }
+    }
+    delete_space_secrets(state_dir, from)?;
+    Ok(dropped)
+}
+
+fn copy_remembered(
+    state_dir: &StateDir,
+    config: &Path,
+    key: &str,
+    into: SpaceId,
+) -> Result<(), SecretError> {
+    let (_, name) = split_scoped(key);
+    let value = remembered_value(state_dir, key)?;
+    let target = scoped(into, name);
+    if is_remembered_secret(state_dir, &target) {
+        return Err(SecretError::Taken(name.to_owned()));
+    }
+    save_remembered(state_dir, config, &target, &value, ForeignEntry::Refuse)
 }
 
 #[cfg(test)]
@@ -252,18 +402,23 @@ mod tests {
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
     use caudra_storage::id::SessionId;
-    use caudra_storage::secrets::is_remembered_secret;
+    use caudra_storage::spaces::Access;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::secrets::SecretVaults;
+    use crate::spaces::tests::space;
 
     const NAME: &str = "CLOUDFLARE_API_TOKEN";
     const OTHER_NAME: &str = "HCLOUD_TOKEN";
+    const UNSHARED_NAME: &str = "GH_TOKEN";
     const VALUE: &str = "secret-canary-4711";
     const REPLACED: &str = "secret-canary-0815";
+    const LENDERS: &str = "secret-canary-2342";
     const FOREIGN: &str = "configured-elsewhere";
+    const BORROWER: &str = "Client";
+    const LENDER: &str = "Company";
 
     struct Fixture {
         _temp: TempDir,
@@ -312,8 +467,8 @@ mod tests {
                 .cloned()
         }
 
-        /// What a fresh config load hands shell commands under `NAME`.
-        fn loaded(&self) -> Option<String> {
+        /// `[agent.shell_env]` as a fresh config load reads it.
+        fn shell_env(&self) -> ShellEnvConfig {
             load_global_config(&self.config)
                 .unwrap()
                 .settings
@@ -321,9 +476,44 @@ mod tests {
                 .unwrap()
                 .agent
                 .shell_env
-                .set
-                .get(NAME)
-                .cloned()
+        }
+
+        /// What a fresh config load hands shell commands under `NAME`.
+        fn loaded(&self) -> Option<String> {
+            self.shell_env().set.get(NAME).cloned()
+        }
+
+        fn space(&self, name: &str) -> SpaceId {
+            space(self.state_dir(), name)
+        }
+
+        fn remember(&self, key: &str, value: &str) {
+            let value = SecretValue::new(value.to_owned());
+            let state_dir = self.state_dir();
+            save_remembered(state_dir, &self.config, key, &value, ForeignEntry::Refuse).unwrap();
+        }
+
+        fn remembered(&self, key: &str) -> Option<String> {
+            load_remembered_secret(self.state_dir(), key).unwrap()
+        }
+
+        fn share(&self, key: &str, with: SpaceId) {
+            SessionDatabase::open_state(self.state_dir())
+                .unwrap()
+                .spaces()
+                .share(ItemKind::Secret, key, with, Some(Access::Use), SPACE_ACTOR)
+                .unwrap();
+        }
+
+        /// What the agents of `space` receive once the config loaded.
+        fn received(&self, space: SpaceId) -> SpaceShellEnv {
+            let space = SpaceContext::enter(self.state_dir(), None, space).unwrap();
+            SpaceShellEnv::of(&self.shell_env(), &space)
+        }
+
+        /// As [`Self::received`], as names and values.
+        fn values(&self, space: SpaceId) -> Vec<(String, String)> {
+            self.received(space).config.set.into_iter().collect()
         }
 
         fn session_value(&self) -> Option<String> {
@@ -644,5 +834,146 @@ mod tests {
             Some(remembered_reference(fixture.state_dir(), NAME).unwrap())
         );
         assert!(fixture.loaded().is_some());
+    }
+
+    fn entry(name: &str, value: &str) -> (String, String) {
+        (name.to_owned(), value.to_owned())
+    }
+
+    #[test]
+    fn a_space_gets_own_and_shared_secrets_not_generals() {
+        let fixture = Fixture::new(None);
+        let [borrower, lender] = [BORROWER, LENDER].map(|name| fixture.space(name));
+        fixture.remember(NAME, VALUE);
+        fixture.remember(&scoped(borrower, OTHER_NAME), REPLACED);
+        for name in [NAME, OTHER_NAME, UNSHARED_NAME] {
+            fixture.remember(&scoped(lender, name), LENDERS);
+        }
+        for name in [NAME, OTHER_NAME] {
+            fixture.share(&scoped(lender, name), borrower);
+        }
+
+        assert_eq!(
+            fixture.values(borrower),
+            [entry(NAME, LENDERS), entry(OTHER_NAME, REPLACED)]
+        );
+        let secrets = fixture.received(borrower).secrets;
+        assert_eq!(secrets, [NAME, OTHER_NAME].map(str::to_owned).into());
+    }
+
+    #[test]
+    fn general_without_shares_keeps_its_environment() {
+        let fixture = Fixture::new(Some(FOREIGN));
+        let lender = fixture.space(LENDER);
+        fixture.remember(OTHER_NAME, VALUE);
+        fixture.remember(&scoped(lender, UNSHARED_NAME), LENDERS);
+
+        assert_eq!(
+            fixture.values(GENERAL),
+            [entry(NAME, FOREIGN), entry(OTHER_NAME, VALUE)]
+        );
+        let secrets = fixture.received(GENERAL).secrets;
+        assert_eq!(secrets, [OTHER_NAME.to_owned()].into());
+    }
+
+    #[test]
+    fn a_user_written_entry_reaches_every_space() {
+        let fixture = Fixture::new(Some(FOREIGN));
+        let [borrower, lender] = [BORROWER, LENDER].map(|name| fixture.space(name));
+        fixture.remember(&scoped(lender, NAME), LENDERS);
+        fixture.share(&scoped(lender, NAME), borrower);
+        assert_eq!(fixture.values(borrower), [entry(NAME, FOREIGN)]);
+
+        fixture.remember(&scoped(borrower, NAME), VALUE);
+        assert_eq!(fixture.values(borrower), [entry(NAME, VALUE)]);
+    }
+
+    #[test]
+    fn saving_outside_general_leaves_the_config_alone() {
+        let fixture = Fixture::saved(Some(FOREIGN));
+        let key = scoped(SpaceId::generate(), NAME);
+
+        remember(
+            &fixture.secrets,
+            &fixture.config,
+            &key,
+            ForeignEntry::Refuse,
+        )
+        .unwrap();
+
+        assert_eq!(fixture.set_entry().as_deref(), Some(FOREIGN));
+        assert_eq!(fixture.remembered(&key).as_deref(), Some(VALUE));
+        assert_eq!(fixture.session_value(), None);
+    }
+
+    #[test]
+    fn a_secret_moves_to_another_space_and_back() {
+        let fixture = Fixture::new(None);
+        let lender = fixture.space(LENDER);
+        fixture.remember(NAME, VALUE);
+
+        move_remembered(fixture.state_dir(), &fixture.config, NAME, lender).unwrap();
+        assert_eq!(fixture.set_entry(), None);
+        assert_eq!(fixture.values(GENERAL), []);
+        assert_eq!(fixture.values(lender), [entry(NAME, VALUE)]);
+
+        let key = scoped(lender, NAME);
+        move_remembered(fixture.state_dir(), &fixture.config, &key, GENERAL).unwrap();
+        assert_eq!(fixture.values(GENERAL), [entry(NAME, VALUE)]);
+        assert_eq!(fixture.values(lender), []);
+    }
+
+    #[test]
+    fn moving_a_secret_keeps_the_targets_value() {
+        let fixture = Fixture::new(Some(FOREIGN));
+        let lender = fixture.space(LENDER);
+        fixture.remember(OTHER_NAME, VALUE);
+        for name in [NAME, OTHER_NAME, UNSHARED_NAME] {
+            fixture.remember(&scoped(lender, name), LENDERS);
+        }
+        let own = |name| scoped(lender, name);
+
+        let foreign = move_remembered(fixture.state_dir(), &fixture.config, &own(NAME), GENERAL);
+        assert!(matches!(foreign, Err(SecretError::ForeignEntry(name)) if name == NAME));
+        let taken = move_remembered(
+            fixture.state_dir(),
+            &fixture.config,
+            &own(OTHER_NAME),
+            GENERAL,
+        );
+        assert!(matches!(taken, Err(SecretError::Taken(name)) if name == OTHER_NAME));
+        assert_eq!(
+            fixture.remembered(&own(OTHER_NAME)).as_deref(),
+            Some(LENDERS)
+        );
+
+        let mut dropped =
+            move_all_remembered(fixture.state_dir(), &fixture.config, lender, GENERAL).unwrap();
+        dropped.sort();
+        assert_eq!(dropped, [NAME, OTHER_NAME]);
+        assert_eq!(
+            fixture.values(GENERAL),
+            [
+                entry(NAME, FOREIGN),
+                entry(UNSHARED_NAME, LENDERS),
+                entry(OTHER_NAME, VALUE)
+            ]
+        );
+        assert_eq!(fixture.remembered(&own(NAME)), None);
+    }
+
+    #[test]
+    fn a_deleted_secrets_name_starts_unshared() {
+        let fixture = Fixture::new(None);
+        let [borrower, lender] = [BORROWER, LENDER].map(|name| fixture.space(name));
+        let key = scoped(lender, NAME);
+        fixture.remember(&key, LENDERS);
+        fixture.share(&key, borrower);
+        assert_eq!(fixture.values(borrower), [entry(NAME, LENDERS)]);
+
+        delete_remembered(fixture.state_dir(), &fixture.config, &key).unwrap();
+        fixture.remember(&key, REPLACED);
+
+        assert_eq!(fixture.values(borrower), []);
     }
 }
