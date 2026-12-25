@@ -760,16 +760,18 @@ impl NodeProjects {
     }
 
     /// One offer's worth of the projects issued here that no hub holds yet,
-    /// those in `skip` left out, with only the evidence this machine saw,
-    /// remotes and roots first. A project another node offered this
-    /// machine stays here, with that node's evidence.
+    /// those in `skip` and those the hub is not [`Self::told`] of left out,
+    /// with only the evidence this machine saw, remotes and roots first. A
+    /// project another node offered this machine stays here, with that node's
+    /// evidence.
     pub fn offer(&self, skip: &BTreeSet<ProjectId>) -> Result<Vec<Offered>, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
-        let unsynced: Vec<ProjectRecord> = registry
-            .unsynced()?
+        let unsynced = registry.unsynced()?;
+        let told = self.told(&database)?;
+        let unsynced: Vec<ProjectRecord> = unsynced
             .into_iter()
-            .filter(|record| issued_here(record) && !skip.contains(&record.id))
+            .filter(|record| issued_here(record) && !skip.contains(&record.id) && told(record.id))
             .take(MAX_OFFERED)
             .collect();
         if unsynced.is_empty() {
@@ -804,23 +806,45 @@ impl NodeProjects {
             .collect()
     }
 
-    /// Every id held here and each folder, for the hub.
+    /// Every id held here and each folder, for the hub, but nothing of the
+    /// projects it is not [`Self::told`] of.
     pub fn report(&self) -> Result<ProjectsFrame, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
+        let (projects, bindings) = (registry.list()?, registry.bindings()?);
+        let told = self.told(&database)?;
         Ok(ProjectsFrame::Report {
-            held: registry
-                .list()?
+            held: projects
                 .into_iter()
                 .map(|record| record.id)
+                .filter(|project| told(*project))
                 .take(MAX_LISTED)
                 .collect(),
-            folders: registry
-                .bindings()?
+            folders: bindings
                 .into_iter()
+                .filter(|binding| binding.decision.project.is_none_or(&told))
                 .take(MAX_LISTED)
                 .map(ReportedFolder::from)
                 .collect(),
+        })
+    }
+
+    /// Which projects the hub is told of: only those in General until the
+    /// spaces here are the hub's, because it would put every other one in its
+    /// own General. Call it after reading the projects: one that the spaces do
+    /// not list counts as General's.
+    fn told(
+        &self,
+        database: &SessionDatabase,
+    ) -> Result<impl Fn(ProjectId) -> bool + use<>, ProjectsSyncError> {
+        let spaces = database.spaces();
+        let own = match spaces.managed_by()?.as_ref() == Some(&self.hub) {
+            true => None,
+            false => Some(spaces.tree()?),
+        };
+        Ok(move |project: ProjectId| {
+            own.as_ref()
+                .is_none_or(|own| own.home(ItemKind::Project, &project.to_string()) == GENERAL)
         })
     }
 
@@ -1666,6 +1690,28 @@ mod tests {
         assert_eq!(report.refused, Some(TreeRefusal::OwnSpaces));
         assert_eq!(report.applied, None);
         assert_eq!(canonical(&state, local), theirs);
+    }
+
+    #[test]
+    fn a_node_keeps_the_projects_of_its_own_spaces_to_itself() {
+        let fixture = Fixture::new();
+        let [kept, told] = [(FIRST, REMOTE), (SECOND, OTHER_REMOTE)]
+            .map(|(folder, remote)| fixture.node_project(NODE_A, folder, remote, true));
+        let state = fixture.state(NODE_A);
+        let own = space(&state, FIRST);
+        let machine = open(&state).unwrap();
+        machine.project_registry().place(kept, own).unwrap();
+        let node = fixture.node(NODE_A);
+
+        let offered = node.offer(&BTreeSet::new()).unwrap();
+        let ProjectsFrame::Report { held, folders } = node.report().unwrap() else {
+            panic!("{NOT_A_REPORT}");
+        };
+
+        let offered: Vec<_> = offered.iter().map(|offered| offered.project.id).collect();
+        let folders: Vec<_> = folders.iter().map(|folder| folder.project).collect();
+        assert_eq!((offered, held), (vec![told], vec![told]));
+        assert_eq!(folders, [Some(told)]);
     }
 
     /// A hub that lost a space, as one restored from a backup, has nowhere to
