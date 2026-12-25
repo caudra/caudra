@@ -614,7 +614,7 @@ struct Told {
 
 /// Whether `text` holds what only the owner does.
 fn tells(text: &str) -> bool {
-    text.replace('_', "-").contains(MARKER)
+    text.to_ascii_uppercase().replace('_', "-").contains(MARKER)
 }
 
 /// Writes a draft of [`APP`] to the folder `draft`, with `mark` in its header, as the name of its
