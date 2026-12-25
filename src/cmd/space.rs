@@ -358,7 +358,7 @@ fn history(
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
-    let changes = spaces.history(space, HISTORY_LIMIT)?;
+    let changes = spaces.history(space, None, HISTORY_LIMIT)?;
     if json {
         return print_json(out, &changes);
     }
@@ -420,7 +420,9 @@ fn described(change: &Change, tree: &SpaceTree) -> String {
             }
             described
         }
-        Change::Sessions { sessions, after } => {
+        Change::Sessions {
+            sessions, after, ..
+        } => {
             format!("{} sessions moved to {}", sessions.len(), tree.path(*after))
         }
         Change::Hub { hub, managing } => {

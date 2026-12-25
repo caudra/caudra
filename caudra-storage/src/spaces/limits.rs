@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::thinking::effort_rank;
 
 const MAX_LIMITS_BYTES: usize = 256 * 1024;
-const BLOCKED: &str = "blocked";
+/// The part of the limits that names blocked calls.
+pub const BLOCKED: &str = "blocked";
+const EFFORT: &str = "effort";
+const BUDGET: &str = "budget";
 /// Between the provider and the model of `anthropic/claude-opus-5`.
 const MODEL_SEPARATOR: char = '/';
 /// Between the provider and the account of `anthropic:work`.
@@ -36,6 +39,18 @@ pub enum LimitsError {
     EmptyItem(&'static str),
     #[error("these limits are larger than {MAX_LIMITS_BYTES} bytes")]
     TooLarge,
+}
+
+impl LimitsError {
+    /// The part of the limits that is wrong, `None` when it is all of them.
+    pub fn part(&self) -> Option<&'static str> {
+        match self {
+            Self::Effort(_) => Some(EFFORT),
+            Self::EmptyBudget | Self::BudgetUsd => Some(BUDGET),
+            Self::EmptyItem(part) => Some(part),
+            Self::TooLarge => None,
+        }
+    }
 }
 
 /// Which items of one kind a level allows. `Only` also blocks items that
@@ -331,10 +346,10 @@ impl Limits {
             .collect();
         parts.extend(self.blocked.iter().map(|call| (BLOCKED, call.to_string())));
         if let Some(effort) = &self.effort {
-            parts.push(("effort", format!("at most {effort}")));
+            parts.push((EFFORT, format!("at most {effort}")));
         }
         if let Some(budget) = &self.budget {
-            parts.push(("budget", budget.to_string()));
+            parts.push((BUDGET, budget.to_string()));
         }
         parts
     }
