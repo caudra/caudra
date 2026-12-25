@@ -58,11 +58,11 @@ test("people choose between spaces once there is one besides General", () => {
   expect(divided({ ...TEST_SPACES, spaces: TEST_SPACES.spaces.slice(0, 2) })).toBe(false)
 })
 
-test("a pause holds the spaces in it, and a space that is paused itself is named first", () => {
+test("a pause holds the spaces in it, and the innermost of several is named", () => {
   const paused = withSpace(TEST_SPACES, CAUDRA, { paused: true })
-  expect(pausedBy(paused, CANARY)?.id).toBe(CAUDRA)
-  expect(pausedBy(withSpace(paused, CANARY, { paused: true }), CANARY)?.id).toBe(CANARY)
-  expect(pausedBy(paused, CLIENT)).toBeNull()
+  const holders = (view: SpacesView) => [CAUDRA, RELEASE, CANARY, CLIENT].map((id) => pausedBy(view, id)?.name)
+  expect(holders(paused)).toEqual(["Caudra", "Caudra", "Caudra", undefined])
+  expect(holders(withSpace(paused, RELEASE, { paused: true }))).toEqual(["Caudra", "Release", "Release", undefined])
 })
 
 test.each<[Mode | null, string[], Mode | null]>([

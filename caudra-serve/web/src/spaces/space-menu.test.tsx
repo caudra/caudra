@@ -1,8 +1,8 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { buttonNamed, choose, click, flush, offeredBy, openSpaces, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
-import { SPACES_PATH, type Written } from "@/spaces/api"
+import { buttonNamed, changeElsewhere, choose, click, flush, offeredBy, openSpaces, pause, pickFromMenu, press, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
+import { SPACES_PATH, type SpaceView, type Written } from "@/spaces/api"
 import {
   affectedText,
   CANCEL,
@@ -65,6 +65,27 @@ test("a pause says that linked machines follow it also when nobody here stops, a
   expect([saveButton().disabled, testId("space-review")?.textContent]).toEqual([false, ""])
 })
 
+test("Escape closes a dialog, but not while it saves", async () => {
+  const save = Promise.withResolvers<Written>()
+  await openSpaces(spacesHub({ write: ({ preview }) => (preview ? written() : save.promise) }), { space: RELEASE })
+  for (const saving of [false, true]) {
+    await click(testId("space-pause-start"))
+    await pause()
+    if (saving) await click(saveButton())
+    await press(testId("space-pause"), "Escape")
+    expect(shows("space-pause")).toBe(saving)
+  }
+})
+
+test("a second click on Resume asks for nothing while the first is saved", async () => {
+  const save = Promise.withResolvers<Written>()
+  const hub = spacesHub({ view: withSpace(TEST_SPACES, RELEASE, { paused: true }), write: () => save.promise })
+  await openSpaces(hub, { space: RELEASE })
+  await click(testId("space-resume"))
+  await click(testId("space-resume"))
+  expect(hub.sent).toHaveLength(1)
+})
+
 test("a space inside a paused one names it, and its button resumes that one", async () => {
   const hub = spacesHub({ view: withSpace(TEST_SPACES, CAUDRA, { paused: true }) })
   await openSpaces(hub, { space: CANARY })
@@ -105,6 +126,20 @@ test("only another name is previewed, and one that is taken is told at its field
   expect(said()).toEqual([[renamedSpace("Release", "Nightly"), true]])
 })
 
+test.each<[string, Partial<SpaceView>]>([
+  [RENAME, { name: "Nightly" }],
+  [MOVE_SPACE, { parent: CLIENT }],
+])("the dialog behind %j says when what it changes was changed elsewhere, and nothing of other changes", async (action, same) => {
+  const hub = spacesHub()
+  const { store } = await openSpaces(hub, { space: RELEASE })
+  await pick(action)
+  const saysSo = async (change: Partial<SpaceView>) => {
+    await changeElsewhere(hub, store, withSpace(hub.view, RELEASE, change))
+    return shows("space-changed")
+  }
+  expect([await saysSo({ paused: true }), await saysSo(same)]).toEqual([false, true])
+})
+
 test("a space moves neither into itself nor to where it is", async () => {
   const said = toastsSaid()
   const hub = spacesHub({ write: saves(RELEASE) })
@@ -138,9 +173,7 @@ test("a deleted space says first that nothing brings it back, and the page shows
   await choose(testId("space-delete-into"), "Client")
   await pause()
   await click(saveButton())
-  hub.view = { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) }
-  await act(async () => store.getState().refreshSpaces())
-  await flush()
+  await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== RELEASE && id !== CANARY) })
   expect(["space-gone", "space-delete"].map((id) => shows(id))).toEqual([false, true])
   await act(async () => save.resolve(written({ revision: 13, change: 40, space: CLIENT })))
   await flush()

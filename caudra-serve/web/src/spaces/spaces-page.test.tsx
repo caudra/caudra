@@ -2,13 +2,15 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { act } from "react"
 
 import { nextSearch, SPACES_PAGE, spacesSearch } from "#web/spaces/search"
-import { buttonNamed, choose, click, flush, menuOf, openSpaces, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, choose, click, flush, menuOf, openSpaces, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { undoHistory } from "@/lib/undo"
-import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACES_PATH, type SpacesView, type Written } from "@/spaces/api"
+import type { LinkedNode } from "@/nodes/api"
+import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACES_PATH, type Limits, type SpacesView, type Written } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import {
   CHANGE_ON_HUB,
   HOLDS_EVERYWHERE,
+  HOLDS_FOR_OPEN,
   KEEP_WORK_APART,
   DELETE,
   limitsSaved,
@@ -22,12 +24,16 @@ import {
   notAdded,
   NOT_DOLLARS,
   NOT_TOKENS,
+  OFFLINE_SPENDING,
   RENAME,
   SAME_AS_ABOVE,
+  SHELL_GETS_AROUND,
+  SLIGHTLY_OVER,
   SPACE_GONE,
   SPACES_FAILED,
   TRY_AGAIN,
   UNDO_CHANGE,
+  WHO_THIS_AFFECTS,
 } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, written } from "@/test/spaces"
 
@@ -70,17 +76,26 @@ test("a limit shows what the space sets, and below it what each space around set
   expect(says("tools")).toEqual({ own: "All except browser", around: [] })
 })
 
+test("the tools say that an agent with shell gets around the space, unless none has it there", async () => {
+  await openSpaces(spacesHub({ view: withSpace(TEST_SPACES, CLIENT, { shell: false }) }), { space: CAUDRA })
+  expect(testId("space-shell", limitRow("tools"))?.textContent).toBe(SHELL_GETS_AROUND)
+  await click(treeRow(CLIENT))
+  expect(shows("space-shell")).toBe(false)
+})
+
 test("the tree shows where each space is, what it holds, and which one runs, is paused, or has spent its budget", async () => {
   const items = [testItem("project", "prj_1", "website", { home: CAUDRA }), testItem("project", "prj_2", "caudra", { home: CAUDRA })]
-  const spent = withSpace(TEST_SPACES, CLIENT, { paused: true, limits: { budget: { usd: 5, per: "day" } }, spent: { usd: 5, tokens: 0, per: "day" } })
-  const { store } = await openSpaces(spacesHub({ view: withSpace(spent, RELEASE, { paused: true }), items: { revision: 12, items } }))
+  const limits: Limits = { budget: { usd: 5, per: "day" } }
+  const spent = withSpace(TEST_SPACES, CLIENT, { limits, spent: { usd: 5, tokens: 0, per: "day" } })
+  const view = withSpace(withSpace(spent, GENERAL, { limits, spent: { usd: 1, tokens: 0, per: "day" } }), RELEASE, { paused: true })
+  const { store } = await openSpaces(spacesHub({ view, items: { revision: 12, items } }))
   await act(async () => store.setState({ statuses: { s1: { session: "s1", state: "working", subagents: [], more: 0, holder: "server", space: CANARY } } }))
   expect(testIds("space-row").map(({ dataset }) => dataset.space)).toEqual([ALL_SPACES, GENERAL, CAUDRA, RELEASE, CANARY, CLIENT])
   expect(testId("space-summary", treeRow(CAUDRA))?.textContent).toBe("caudra and website · starts in YOLO · limits tools")
   expect([RELEASE, CANARY, CAUDRA].map((id) => shows("space-paused", treeRow(id)))).toEqual([true, true, false])
   expect([ALL_SPACES, CAUDRA, CANARY, CLIENT].map((id) => testId("space-running", treeRow(id))?.textContent)).toEqual(["1 running", "1 running", "1 running", undefined])
   expect(treeRow(CLIENT).textContent).toContain("$5.00 of $5 today")
-  expect(treeRow(CLIENT).querySelector('[role="progressbar"]') !== null).toBe(true)
+  expect([GENERAL, CLIENT].map((id) => treeRow(id).querySelector('[data-slot="progress-indicator"]')!.classList.contains("bg-destructive"))).toEqual([false, true])
   await click(treeRow(CLIENT))
   expect(shownSpace()).toBe(CLIENT)
   expect(treeRow(CLIENT).getAttribute("aria-current")).toBe("page")
@@ -218,6 +233,16 @@ test("blocked commands name a tool and a pattern each, without the blanks around
   expect(hub.sent.at(-1)?.body).toEqual({ limits: {} })
 })
 
+test("the dialog of a limit says that nobody loses anything by its change, and when the limit changed elsewhere", async () => {
+  const hub = spacesHub()
+  const { store } = await openSpaces(hub, { space: RELEASE, edit: "skills" })
+  await click(form("only"))
+  await pause()
+  expect([testId("space-review")?.textContent, shows("space-changed")]).toEqual([`${WHO_THIS_AFFECTS}${HOLDS_FOR_OPEN}`, false])
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { limits: { skills: { only: ["review"] } } }))
+  expect(shows("space-changed")).toBe(true)
+})
+
 test("a budget is dollars, tokens or both in a period", async () => {
   const hub = spacesHub()
   await openSpaces(hub, { space: CLIENT, edit: "budget" })
@@ -240,6 +265,14 @@ test.each([
     expect([text, saveButton().disabled, testId("space-limit")!.textContent!.includes(problem)]).toEqual([text, true, true])
   }
   expect(hub.sent).toEqual([])
+})
+
+test.each<[string, LinkedNode[], string]>([
+  ["no machine", [], SLIGHTLY_OVER],
+  ["a machine", [testMachine(["yolo"])], OFFLINE_SPENDING],
+])("a budget on a hub that links %s says how it can be passed", async (_, nodes, sentence) => {
+  await openSpaces(spacesHub(), { space: CLIENT, edit: "budget" }, nodes)
+  expect(testId("space-limit")?.textContent).toContain(sentence)
 })
 
 test("the starting mode is saved at once, or the server says why not", async () => {
@@ -319,9 +352,7 @@ test("a machine that a hub manages offers nothing while it has no spaces", async
 test("a space deleted elsewhere says so where its details were, which take the focus, and only the user leaves it", async () => {
   const hub = spacesHub()
   const { router, store } = await openSpaces(hub, { space: CLIENT, edit: "tools" })
-  hub.view = WITHOUT_CLIENT
-  await act(async () => store.getState().refreshSpaces())
-  await flush()
+  await changeElsewhere(hub, store, WITHOUT_CLIENT)
   expect([testId("space-gone")?.textContent, shows("space-limit"), shows("space-limit-change")]).toEqual([SPACE_GONE, false, false])
   expect(document.activeElement === testId("space-details")).toBe(true)
   await click(testId("spaces-back"))

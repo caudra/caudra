@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act, useState } from "react"
 
 import { PREVIEW_DELAY_MS, problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
-import { buttonNamed, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { SPACES_PATH, type Limits, type Written } from "@/spaces/api"
 import { partOf, spaceOf, withPart } from "@/spaces/model"
 import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
@@ -11,16 +11,19 @@ import { refused, RELEASE, spacesHub, TEST_SPACES, withSpace, written, type Spac
 
 const SIGNED_OUT = 401
 const NOT_FOUND = 404
+const CONFLICT = 409
 const PRECONDITION_FAILED = 412
 const UNPROCESSABLE = 422
 const SERVER_ERROR = 500
 const UNKNOWN_SPACE = `No space ${RELEASE}.`
 const BAD_NAME = "The entry has an empty name."
+const NOT_NOW = "The spaces are being written by another process."
 const STOPPED = { session: "s1", name: "Fix the build", space: RELEASE, stops: false, loses: ["the tool shell"] }
 
 afterEach(unmount)
 
 const draft = (text: string) => type(testId("draft"), text)
+const drafted = () => (testId("draft") as HTMLInputElement).value
 const stale = () => refused(PRECONDITION_FAILED, { error: SPACE_CHANGED, kind: "stale_revision" })
 /** What the dialog says of a refusal and of a change elsewhere. */
 const told = () => [...testIds("space-changed"), ...testIds("space-edit-failed")].map(({ textContent }) => textContent)
@@ -84,16 +87,24 @@ test("a save at an old revision keeps the draft, says so, and goes through at th
   await draft("browser")
   await pause()
   hub.write = ({ revision }) => (revision === '"12"' ? stale() : written({ revision: 13, change: 41 }))
-  hub.view = withSpace(TEST_SPACES, RELEASE, { limits: { tools: { only: ["file_read"] }, effort: "low" } })
+  hub.view = withSpace(TEST_SPACES, RELEASE, { limits: { tools: { except: ["shell"] }, effort: "low" } })
   await click(saveButton())
-  expect(testId("space-changed")?.textContent).toBe(SPACE_CHANGED)
-  expect((testId("draft") as HTMLInputElement).value).toBe("browser")
-  expect([saved.length, saveButton().disabled]).toEqual([0, true])
+  expect([told(), drafted(), saveButton().disabled, saved]).toEqual([[SPACE_CHANGED], "browser", true, []])
 
   await pause()
   await click(saveButton())
   expect(hub.sent.at(-1)).toMatchObject({ preview: false, revision: '"13"', body: { limits: { tools: { except: ["browser"] }, effort: "low" } } })
   expect(saved).toHaveLength(1)
+})
+
+test("a save that the server refuses says why and keeps the draft", async () => {
+  const hub = spacesHub()
+  const { saved } = await open(hub)
+  await draft("browser")
+  await pause()
+  hub.write = () => refused(CONFLICT, { error: NOT_NOW, kind: "managed" })
+  await click(saveButton())
+  expect([told(), drafted(), saved]).toEqual([[NOT_NOW], "browser", []])
 })
 
 test("spaces that cannot be read again after that say it once, and are read when asked", async () => {
@@ -121,8 +132,7 @@ test("a draft that is being saved is not previewed again, as it would clash with
   await draft("browser")
   await pause()
   await click(saveButton())
-  hub.view = withSpace(TEST_SPACES, RELEASE, { limits: { tools: { except: ["browser"] } } })
-  await act(async () => store.getState().refreshSpaces())
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { limits: { tools: { except: ["browser"] } } }))
   await pause()
   expect(hub.sent.map(({ preview }) => preview)).toEqual([true, false])
   await act(async () => save.resolve(written({ revision: 13, change: 40 })))
@@ -138,8 +148,7 @@ test.each<[string, Limits, boolean]>([
   const { store } = await open(hub)
   await draft("browser")
   await pause()
-  hub.view = withSpace(TEST_SPACES, RELEASE, { limits })
-  await act(async () => store.getState().refreshSpaces())
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { limits }))
   expect(shows("space-changed")).toBe(told)
   expect(saveButton().disabled).toBe(true)
   await pause()
