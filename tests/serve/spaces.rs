@@ -21,9 +21,11 @@ use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy}
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::secrets::save_remembered_secret;
 use caudra_storage::spaces;
+use http::Method;
 use serde_json::{Deserializer, Value, json};
 
 use super::WAIT;
+use super::computer_sessions::{COMPUTERS_PATH, install_runtime};
 use super::space_hub::{
     GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step, run,
 };
@@ -79,6 +81,13 @@ const REFUSED: [&str; 3] = [
     "is not a path inside the project",
 ];
 const PROBE: &str = "probe";
+const PROFILES_PATH: &str = "/api/n/self/browser/profiles";
+/// The owner's computer.
+const BOX: &str = "box";
+/// A file in it.
+const GUEST_FILE: &str = "/home/ubuntu/notes";
+/// A computer that every space may use.
+const SHARED: &str = "yard";
 /// Few enough that a turn ends in time on a busy machine.
 const CALLS_A_TURN: usize = 15;
 const CODE_FIELD: &str = "code";
@@ -89,7 +98,7 @@ const RESULT: &str = "Result:";
 enum Reach {
     /// Nothing a space holds, for this reason.
     Nothing(&'static str),
-    /// Only what its own space holds, as this test in `caudra-agent` shows.
+    /// Only what its own space holds, as this test in `caudra-agent` or `caudra-serve` shows.
     Covered(&'static str),
     /// Not kept to one space yet.
     Open(&'static str),
@@ -136,6 +145,7 @@ const REACHES: &[(Reach, &[&str])] = &[
             "hooks.disarm",
             "hooks.history",
             "hooks.list",
+            "computer.transfer_status",
         ],
     ),
     (
@@ -160,6 +170,10 @@ const REACHES: &[(Reach, &[&str])] = &[
         &["render.screenshot"],
     ),
     (Nothing("ships with Caudra"), &["typst.templates"]),
+    (
+        Nothing("lists the images and templates that every space shares"),
+        &["computer.images"],
+    ),
     (
         Nothing("its limits name what it reaches"),
         &[
@@ -219,7 +233,11 @@ const REACHES: &[(Reach, &[&str])] = &[
         ],
     ),
     (
-        Open("browser profiles"),
+        Covered("browser::tests::spaces::hidden_profile_equals_missing"),
+        &["browser.open"],
+    ),
+    (
+        Covered("browser::tests::spaces::unshare_revokes_all_browser_lookups"),
         &[
             "browser.capture_cancel",
             "browser.capture_start",
@@ -240,66 +258,58 @@ const REACHES: &[(Reach, &[&str])] = &[
             "browser.navigate",
             "browser.network",
             "browser.observe",
-            "browser.open",
             "browser.perform",
             "browser.read",
             "browser.request",
             "browser.route",
             "browser.run",
-            "browser.save",
-            "browser.screenshot",
-            "browser.status",
             "browser.step",
             "browser.stop_script",
             "browser.unroute",
-            "browser.upload",
             "browser.wait_for",
         ],
     ),
     (
-        Open("computers"),
+        Covered("computers::space_tests::hidden_targets_equal_missing"),
         &[
             "computer.act",
             "computer.click",
             "computer.clipboard",
             "computer.close",
-            "computer.create",
             "computer.double_click",
-            "computer.download",
             "computer.drag",
             "computer.exec",
-            "computer.get",
             "computer.handoff",
-            "computer.images",
             "computer.key",
-            "computer.list",
             "computer.move",
             "computer.observe",
             "computer.open",
-            "computer.read",
             "computer.remove",
             "computer.resize",
             "computer.run",
-            "computer.screen",
             "computer.screenshot",
             "computer.scroll",
             "computer.send",
-            "computer.since",
             "computer.start",
             "computer.step",
             "computer.stop",
             "computer.terminal",
             "computer.transfer",
             "computer.transfer_plan",
-            "computer.transfer_status",
             "computer.type",
             "computer.update",
             "computer.update_plan",
-            "computer.update_status",
-            "computer.upload",
             "computer.wait_for",
             "computer.write",
         ],
+    ),
+    (
+        Covered("computers::space_tests::unshare_revokes_terminal_and_jobs"),
+        &["computer.update_status"],
+    ),
+    (
+        Covered("computers::space_tests::capacity_is_anonymous"),
+        &["computer.create"],
     ),
 ];
 
@@ -341,6 +351,12 @@ const SHOWING: &[Probe] = &[
     ),
     (&["apps.list", "board.list", "host.environment"], |_| {
         json!([])
+    }),
+    (&["browser.status", "computer.list"], |_| json!([])),
+    (&["computer.get"], |_| json!([BOX])),
+    (&["computer.read"], |_| json!([BOX, GUEST_FILE])),
+    (&["computer.screen", "computer.since"], |planted| {
+        json!([planted.terminal])
     }),
     (&["apps.call"], |_| json!([APP, READ, {}])),
     (&["apps.logs"], |_| json!([APP])),
@@ -524,6 +540,19 @@ const NAMING: &[Probe] = &[
     (&["pstack.worktree_audit"], |planted| {
         json!([planted.project])
     }),
+    (&["browser.save"], |planted| {
+        json!([PROBE, planted.file("md")])
+    }),
+    (&["browser.screenshot"], |planted| {
+        json!([planted.file("png")])
+    }),
+    (&["browser.upload"], |planted| json!([[planted.file("md")]])),
+    (&["computer.download"], |planted| {
+        json!([SHARED, GUEST_FILE, planted.file("md")])
+    }),
+    (&["computer.upload"], |planted| {
+        json!([SHARED, planted.file("md"), GUEST_FILE])
+    }),
 ];
 
 /// Those only [`PATCHING_MODEL`] is given: a patch that guesses the content of the file right, and
@@ -556,6 +585,8 @@ struct Planted {
     notes: PathBuf,
     /// The id of the card on the board of the owner's project.
     card: Value,
+    /// The id of a terminal in [`BOX`].
+    terminal: Value,
 }
 
 impl Planted {
@@ -595,7 +626,7 @@ struct Told {
 
 /// Whether `text` holds what only the owner does.
 fn tells(text: &str) -> bool {
-    text.replace('_', "-").contains(MARKER)
+    text.to_ascii_uppercase().replace('_', "-").contains(MARKER)
 }
 
 /// Writes a draft of [`APP`] to the folder `draft`, with `mark` in its header, as the name of its
@@ -709,6 +740,8 @@ impl Hub {
     fn plant(&self) -> Planted {
         let notes = self.collection();
         self.save_secret();
+        self.save_browser_profile();
+        let terminal = self.computers();
         let project = self.folder(OWNER);
         write_draft(&project.join(PLAN), MARKER);
         for space in NEIGHBORS.into_iter().chain([OWNER, GENERAL]) {
@@ -723,6 +756,8 @@ impl Hub {
         let publish = snippet(&[("apps.publish", json!([PLAN]))]);
         let fill = snippet(&[
             ("apps.call", json!([APP, MARK, {}])),
+            ("computer.write", json!([BOX, GUEST_FILE, MARKER])),
+            ("computer.send", json!([terminal, MARKER])),
             ("board.create", json!([{"title": MARKER}])),
         ]);
         let snippets =
@@ -742,6 +777,7 @@ impl Hub {
             reference: self.reference(),
             notes,
             card: card["id"].clone(),
+            terminal,
         };
         for extension in EXTENSIONS {
             let content = format!("{WORD}\n{MARKER}\n");
@@ -774,6 +810,31 @@ impl Hub {
         let secret = spaces::scoped(tree.find(OWNER).expect("the owner"), SECRET);
         let state = StateDir::from_path(self.home.state());
         save_remembered_secret(&state, &secret, SECRET_VALUE).expect("a saved secret");
+    }
+
+    /// Gives the owner a browser profile, whose name only takes lowercase letters.
+    fn save_browser_profile(&self) {
+        let profile = MARKER.to_ascii_lowercase();
+        let create = Some(json!({"name": profile}));
+        self.browser.json(Method::POST, PROFILES_PATH, create);
+        run(&mut self.space(&["move", "browser_profile", &profile, OWNER]));
+    }
+
+    /// Gives the owner [`BOX`] and every space [`SHARED`], and returns the id of a terminal in
+    /// the first.
+    fn computers(&self) -> Value {
+        install_runtime(&self.browser);
+        for (name, project) in [(BOX, MARKER), (SHARED, WORD)] {
+            let create = json!({"name": name, "image": "desktop-ubuntu", "project": project});
+            self.browser
+                .json(Method::POST, COMPUTERS_PATH, Some(create));
+        }
+        run(&mut self.space(&["move", "computer", BOX, OWNER]));
+        for space in NEIGHBORS {
+            run(&mut self.space(&["share", "computer", SHARED, space]));
+        }
+        let terminals = format!("{COMPUTERS_PATH}/{BOX}/terminals");
+        self.browser.json(Method::POST, &terminals, None)["id"].clone()
     }
 
     /// The system prompt `caudra prompt` shows in the folder of `space`'s project.

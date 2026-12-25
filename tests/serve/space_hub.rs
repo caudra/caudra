@@ -1,6 +1,7 @@
 //! A server whose sessions talk to a scripted model, with some spaces and a project in each.
 
 use std::collections::VecDeque;
+use std::env;
 use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -16,6 +17,7 @@ use caudra_storage::sessions::SessionDatabase;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
+use super::computer_sessions::{FAKE_COMPUTERS_ENV, FAKE_ON};
 use super::session_holders::{Acp, chunk, completion, finish};
 use super::{Browser, CONFIG_HOME, Home, NAMESPACE, Server};
 
@@ -155,7 +157,7 @@ impl ScriptedModel {
 pub(super) struct Hub {
     pub(super) model: ScriptedModel,
     runtime: Runtime,
-    browser: Browser,
+    pub(super) browser: Browser,
     _server: Server,
     pub(super) home: Home,
 }
@@ -175,6 +177,7 @@ impl Hub {
         let model = ScriptedModel::start();
         let config = home.0.path().join(CONFIG_HOME).join(NAMESPACE);
         let (version, address) = (PROVIDERS_FORMAT.latest, model.address);
+        let never_a_browser = env::current_exe().expect("this test's path");
         fs::write(
             config.join(PROVIDERS_FILE),
             format!(
@@ -215,6 +218,8 @@ tool = true
 pstack = true
 [telemetry]
 enabled = false
+[browser]
+executable = {never_a_browser:?}
 [agent]
 generate_titles = {titles}
 summarize_memory = false
@@ -239,7 +244,9 @@ summarize_memory = false
             run(&mut create);
             run(&mut home.caudra(&["space", "move", "project", &project_of(space), space]));
         }
-        let (server, browser) = home.started(home.serve(), None);
+        let mut serve = home.serve();
+        serve.env(FAKE_COMPUTERS_ENV, FAKE_ON);
+        let (server, browser) = home.started(serve, None);
         Self {
             model,
             runtime: Runtime::new().expect("runtime"),
