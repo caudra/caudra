@@ -2,21 +2,121 @@ import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
 import { buttonNamed, changeElsewhere, click, flush, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
-import { ALL_SPACES, SPACE_HISTORY_PATH, type SpaceChange } from "@/spaces/api"
-import { andMore, CHANGE_FAILED, CHANGES_FAILED, TRY_AGAIN, UNDID } from "@/spaces/text"
-import { refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
+import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACES_PATH, type SetPart, type SpaceActivity, type SpaceChange } from "@/spaces/api"
+import fixture from "@/spaces/fixtures/activity.json"
+import { andMore, CHANGE_FAILED, CHANGES_FAILED, INSIDE_COMPUTERS, LATEST_COMMANDS, NOTHING_BLOCKED, NOTHING_USED_YET, PAGES_OPENED, TRY_AGAIN, UNDID, USED_FAILED } from "@/spaces/text"
+import { activityPath, CAUDRA, CLIENT, NOTHING_DONE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
 const MINUTE_MS = 60_000
 const CHANGED_AGAIN = "Caudra/Release changed again after that, so this can no longer be undone."
 const OF_RELEASE = `${SPACE_HISTORY_PATH}?space=${RELEASE}`
 
+const FILLED = fixture as SpaceActivity
+const BLOCKED: SpaceActivity["blocked"][number] = {
+  refusal: { refusal: "blocked", part: "tool", item: "browser:open", by: { space: { id: RELEASE, name: "Release" } } },
+  text: 'The space "Release" blocks the tool browser:open',
+  session: { id: "ses_2", title: "", at: 0 },
+}
+
+const used = (part: SetPart, item: string, sessions = 1, title = "Fix the build") => ({ part, item, sessions, first: { id: "ses_1", title, at: 0 } })
+const usedItems = () => testIds("space-use").map(({ firstElementChild }) => firstElementChild!.textContent)
+/** Which of `words` the part of the tab above the changes says. */
+const says = (...words: string[]) => words.map((text) => testId("space-usage")!.textContent!.includes(text))
+const activityReads = (hub: SpacesHub) => hub.read.filter((path) => path.endsWith("/activity"))
 const entry = (change: number, extra: Partial<SpaceChange> = {}): SpaceChange => ({ change, at_ms: 0, actor: "cli", lines: [`change ${change}`], undo: true, ...extra })
 const shown = () => testIds("space-change").map(({ dataset }) => Number(dataset.change))
 const lastRead = (hub: SpacesHub) => hub.read.findLast((path) => path.startsWith(SPACE_HISTORY_PATH))
 const undoOf = (change: number) => testId("space-change-undo", document.querySelector(`[data-testid="space-change"][data-change="${change}"]`)!)
 
 afterEach(unmount)
+
+test("the tab shows all that the server tells of a space", async () => {
+  await openSpaces(spacesHub({ activity: FILLED }), { space: RELEASE, tab: "activity" })
+  expect(usedItems().toSorted()).toEqual(FILLED.used.map(({ item }) => item).toSorted())
+  expect(testIds("space-command").map(({ textContent }) => textContent)).toEqual(FILLED.commands)
+  expect(testIds("space-blocked").map((row) => [row.querySelector("p")!.textContent, Date.parse(row.querySelector("time")!.dateTime)])).toEqual(FILLED.blocked.map(({ text, session }) => [text, session.at]))
+  expect([shows("space-offer"), shows("space-not-counted")]).toEqual([FILLED.offer !== null, FILLED.nodes.length > 0])
+  expect(says(NOTHING_USED_YET, NOTHING_BLOCKED)).toEqual([false, false])
+})
+
+test("what sessions used stands by part in the order of the limits, each with the session that used it first", async () => {
+  const activity = { ...NOTHING_DONE, used: [used("models.chat", "openai/gpt-6", 2, ""), used("websites", "docs.rs"), used("tools", "shell", 1200), used("tools", "file_read")] }
+  await openSpaces(spacesHub({ activity }), { space: RELEASE, tab: "activity" })
+  const rows = (part: HTMLElement) => testIds("space-use", part).map(({ children }) => [...children].map(({ textContent }) => textContent))
+  expect(testIds("space-uses").map((part) => [part.querySelector("h4")!.textContent, part.textContent!.includes(PAGES_OPENED), rows(part)])).toEqual([
+    ["Tools", false, [["shell", "1,200 sessions", "First used in Fix the build"], ["file_read", "1 session", "First used in Fix the build"]]],
+    ["Websites", true, [["docs.rs", "1 session", "First used in Fix the build"]]],
+    ["Chat models", false, [["openai/gpt-6", "2 sessions", "First used in Untitled session"]]],
+  ])
+  expect(testId("space-session")?.getAttribute("href")).toBe("/sessions/ses_1")
+})
+
+test("ten names of a part show until all are asked for, and the focus goes to the tab", async () => {
+  const names = Array.from({ length: 12 }, (_, index) => `tool_${index}`)
+  await openSpaces(spacesHub({ activity: { ...NOTHING_DONE, used: names.map((name) => used("tools", name)) } }), { space: RELEASE, tab: "activity" })
+  const all = testId("space-uses-all")!
+  expect([usedItems(), all.textContent]).toEqual([names.slice(0, 10), "Show all 12"])
+  act(() => all.focus())
+  await click(all)
+  expect([usedItems(), shows("space-uses-all"), document.activeElement === openTab()]).toEqual([names, false, true])
+})
+
+test("a space where nothing happened says so", async () => {
+  await openSpaces(spacesHub(), { space: RELEASE, tab: "activity" })
+  expect(says(NOTHING_USED_YET, NOTHING_BLOCKED, LATEST_COMMANDS)).toEqual([true, true, false])
+  expect(["space-offer", "space-not-counted", "space-computers"].map((id) => shows(id))).toEqual([false, false, false])
+})
+
+test("the tab names the linked machines it does not count, and says that it leaves out the computers of the space", async () => {
+  const machine = testMachine([])
+  const items = { revision: 12, items: [testItem("computer", "c", "build-box", { home: RELEASE })] }
+  await openSpaces(spacesHub({ activity: { ...NOTHING_DONE, nodes: [machine.id] }, items }), { space: RELEASE, tab: "activity" }, [machine])
+  expect(testId("space-not-counted")?.textContent).toBe("Work on gpu is not counted, so Caudra suggests no limits here.")
+  expect(testId("space-computers")?.textContent).toBe(INSIDE_COMPUTERS)
+})
+
+test("the activity is read when the tab opens, and again only at another revision of the spaces", async () => {
+  const hub = spacesHub({ activity: { ...NOTHING_DONE, used: [used("tools", "shell")] } })
+  const { store } = await openSpaces(hub, { space: RELEASE, tab: "activity" })
+  hub.activity = { ...NOTHING_DONE, used: [used("tools", "memory")] }
+  await changeElsewhere(hub, store, TEST_SPACES)
+  expect([activityReads(hub), usedItems()]).toEqual([[activityPath(RELEASE)], ["shell"]])
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, CLIENT, { paused: true }))
+  expect([activityReads(hub), usedItems()]).toEqual([[activityPath(RELEASE), activityPath(RELEASE)], ["memory"]])
+})
+
+test("while no space or limit is in use, the tab shows the changes and asks for nothing else", async () => {
+  const hub = spacesHub({ view: { ...TEST_SPACES, used: false }, history: { changes: [entry(9)], more: false }, activity: FILLED })
+  await openSpaces(hub, { space: GENERAL, tab: "activity" })
+  expect([shown(), shows("space-usage"), activityReads(hub)]).toEqual([[9], false, []])
+})
+
+test("what was blocked is allowed in the space that refused it, by the name that has now, and the focus goes to the tab with the row", async () => {
+  const renamed = withSpace(TEST_SPACES, RELEASE, { name: "Launch" })
+  const hub: SpacesHub = spacesHub({
+    view: renamed,
+    activity: { ...NOTHING_DONE, blocked: [BLOCKED] },
+    write: (sent) => {
+      if (!sent.preview) Object.assign(hub, { view: withSpace(renamed, RELEASE, { limits: {} }), activity: NOTHING_DONE })
+      return saves(RELEASE)(sent)
+    },
+  })
+  await openSpaces(hub, { space: CAUDRA, tab: "activity" })
+  const allow = testId("space-allow-start")!
+  expect([allow.textContent, document.getElementById(allow.getAttribute("aria-describedby")!)?.textContent]).toEqual(["Allow in Launch", BLOCKED.text])
+  expect([testId("space-session")?.textContent, testId("space-session")?.getAttribute("href")]).toEqual(["Untitled session", "/sessions/ses_2"])
+  act(() => allow.focus())
+  await click(allow)
+  await click(saveButton())
+  expect(hub.sent.at(-1)).toEqual({ method: "POST", path: `${SPACES_PATH}/${RELEASE}/allow`, revision: '"12"', preview: false, body: { part: "tool", item: "browser:open" } })
+  expect([shows("space-allow"), shows("space-blocked"), document.activeElement === openTab()]).toEqual([false, false, true])
+})
+
+test("a machine that a hub manages shows what was blocked without a way to allow it", async () => {
+  await openSpaces(spacesHub({ view: { ...TEST_SPACES, managed_by: "Home hub" }, activity: { ...NOTHING_DONE, blocked: [BLOCKED] } }), { space: RELEASE, tab: "activity" })
+  expect([shows("space-blocked"), shows("space-allow-start")]).toEqual([true, false])
+})
 
 test("a change is undone after a look at what that does, unless it has no way back", async () => {
   const said = toastsSaid()
@@ -98,13 +198,16 @@ test("a change made since the page last read the time was made now", async () =>
   expect(testId("space-change")?.querySelector("time")?.textContent).toBe("now")
 })
 
-test("changes that do not load say so and are read again when asked", async () => {
-  const hub = spacesHub({ history: { changes: [entry(9)], more: false }, down: [SPACE_HISTORY_PATH] })
+test.each([
+  ["space-usage-failed", USED_FAILED, activityPath(RELEASE), [[], [9]]],
+  ["space-changes-failed", CHANGES_FAILED, SPACE_HISTORY_PATH, [["shell"], []]],
+])("%s says so beside what did load, which is read again when asked", async (failed, words, path, loaded) => {
+  const hub = spacesHub({ activity: { ...NOTHING_DONE, used: [used("tools", "shell")] }, history: { changes: [entry(9)], more: false }, down: [path] })
   await openSpaces(hub, { space: RELEASE, tab: "activity" })
-  expect(testId("space-changes-failed")?.textContent).toBe(CHANGES_FAILED)
+  expect([testId(failed)?.textContent, [usedItems(), shown()]]).toEqual([words, loaded])
   hub.down = []
   await click(buttonNamed(TRY_AGAIN))
-  expect([shows("space-changes-failed"), shown()]).toEqual([false, [9]])
+  expect([shows(failed), usedItems(), shown()]).toEqual([false, ["shell"], [9]])
 })
 
 test.each(["space-changes-older", "space-tab-activity"])("the focus stays at %s, or goes to the tab when that is gone", async (focused) => {

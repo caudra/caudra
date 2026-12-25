@@ -7,6 +7,7 @@ import { choiceKey } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldLabel, fieldsOf, optionLabel, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
 import { QuestionCard } from "#web/chat/question-card"
+import { LimitsHint } from "#web/chat/limits-hint"
 import { BoundedText } from "#web/chat/show-more"
 import { Diff, ToolContent } from "#web/chat/tool-content"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
@@ -267,7 +268,12 @@ export function FormCard({ ask, answer, seat }: { ask: FormAsk; answer: Answer; 
 export function AskCard({ ask, answer, seat }: { ask: Ask; answer: Answer; seat: AskSeat }) {
   switch (ask.kind) {
     case "permission":
-      return <PermissionCard ask={ask} answer={answer} />
+      return (
+        <>
+          <PermissionCard ask={ask} answer={answer} />
+          <LimitsHint sessionId={seat.sessionId} />
+        </>
+      )
     case "form":
       return <FormCard ask={ask} answer={answer} seat={seat} />
     case "question":

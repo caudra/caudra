@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 import { signedIn, type Refused } from "@/lib/api"
-import { blockedCallSchema, budgetSchema, periodSchema, type BlockedCall, type LimitPart } from "@/spaces/refusal"
+import { blockedCallSchema, budgetSchema, periodSchema, refusalSchema, type BlockedCall, type LimitPart } from "@/spaces/refusal"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const JSON_TYPE = "application/json"
@@ -56,6 +56,12 @@ const LIMITS = {
 const limitsSchema = z.looseObject(LIMITS)
 /** What one space limits. A part that is missing holds as the spaces around it say. */
 export type Limits = z.infer<z.ZodObject<typeof LIMITS>>
+const setPartSchema = z.enum([
+  "tools", "mcp_servers", "skills", "profiles", "websites", "connections", "repositories", "provider_accounts",
+  "models.chat", "models.decisions", "models.embeddings", "models.images",
+])
+/** A part of the limits that is a set of names, by its path in the document. */
+export type SetPart = z.infer<typeof setPartSchema>
 
 const spaceSchema = z.object({
   id: z.string(),
@@ -116,6 +122,20 @@ const choicesSchema = z.object({
 })
 export type SpaceChoices = z.infer<typeof choicesSchema>
 
+const sessionLinkSchema = z.object({ id: z.string(), title: z.string(), at: z.number() })
+const activitySchema = z.object({
+  /** What sessions of the space and of those in it used, the most used of a part first. */
+  used: z.array(z.object({ part: setPartSchema, item: z.string(), sessions: z.number(), first: sessionLinkSchema })),
+  /** What was refused and still would be, the newest first. `text` says it in a sentence. */
+  blocked: z.array(z.object({ refusal: refusalSchema, text: z.string(), session: sessionLinkSchema })),
+  commands: z.array(z.string()),
+  /** The ids of the linked machines whose work is not counted. */
+  nodes: z.array(z.string()),
+  /** The tools to propose as the only ones, once the last sessions needed no new one. */
+  offer: z.object({ tools: z.array(z.string()) }).nullable(),
+})
+export type SpaceActivity = z.infer<typeof activitySchema>
+
 const writtenSchema = z.object({
   /** The revision after a save, or the one to save with after a preview. */
   revision: z.number(),
@@ -166,6 +186,7 @@ export interface SpacesClient {
   /** The newest changes of `space`, or of all, that came before the change `before`. */
   history: (space: SpaceId | null, before: number | null) => Promise<SpaceHistory>
   choices: () => Promise<SpaceChoices>
+  activity: (space: SpaceId) => Promise<SpaceActivity>
   /** Writes `edit` while the spaces are at `revision`, or only says what it would do as a preview. */
   write: (edit: SpaceEdit, at: { revision: number; preview: boolean }) => Promise<Written>
 }
@@ -210,6 +231,7 @@ export function spacesClient(fetch: Fetch, storage: TokenStorage): SpacesClient 
     items: () => read(itemsSchema, SPACE_ITEMS_PATH),
     history: (space, before) => read(historySchema, asked(SPACE_HISTORY_PATH, { space, before: before === null ? null : String(before) })),
     choices: () => read(choicesSchema, SPACE_CHOICES_PATH),
+    activity: (space) => read(activitySchema, `${spacePath(space)}/activity`),
     write: async (edit, { revision, preview }) => {
       const { method, path, into = null, body } = requestOf(edit)
       const headers: Record<string, string> = { "If-Match": `"${revision}"` }

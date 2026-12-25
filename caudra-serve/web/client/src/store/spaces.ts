@@ -1,9 +1,12 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { nodeOf, SELF_NODE } from "@/lib/node"
-import { spacesClient, type SpaceItems, type SpacesClient, type SpacesView } from "@/spaces/api"
+import { spacesClient, type SpaceId, type SpaceItems, type SpacesClient, type SpacesView } from "@/spaces/api"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
+
+/** Where the browser keeps the offer of a space that the user put off, followed by the id of the space. */
+const PUT_OFF_KEY = "caudra-space-offer:"
 
 export interface SpacesState {
   spacesClient: SpacesClient
@@ -20,6 +23,12 @@ export interface SpacesState {
   watchSpaces: () => () => void
   /** Hears that the spaces changed, which can change what the session list shows. */
   hearSpaces: () => void
+  /** The tools the server offers as the only ones of a space, once a chat asked, or null for none to show. */
+  spaceOffers: Record<SpaceId, string[] | null>
+  /** Asks for the offer of `space`, once for each `session`. */
+  askSpaceOffer: (session: string, space: SpaceId) => Promise<void>
+  /** Hides the offer of `space` in this browser until it holds other tools. */
+  putOffSpaceOffer: (space: SpaceId) => void
 }
 
 /** Runs `read` and hands on what it gave, unless a read that began later already did. */
@@ -40,6 +49,8 @@ function inOrder<T>(read: () => Promise<T>, landed: (value: T) => void, failed: 
 export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], SpacesState> {
   return (set, get, store) => {
     const client = spacesClient(fetch, storage)
+    const asked = new Set<string>()
+    const showOffer = (space: SpaceId, tools: string[] | null) => set(({ spaceOffers }) => ({ spaceOffers: { ...spaceOffers, [space]: tools } }))
     const refreshSpaces = inOrder(
       client.spaces,
       (spaces) => set({ spaces, spacesError: null }),
@@ -69,6 +80,22 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
         void refreshSpaces()
         const { group, hearSessions } = get()
         hearSessions(group === null ? SELF_NODE : nodeOf(group))
+      },
+      spaceOffers: {},
+      askSpaceOffer: async (session, space) => {
+        if (asked.has(session)) return
+        asked.add(session)
+        const { offer } = await client.activity(space).catch(() => ({ offer: null }))
+        const isPutOff = offer !== null && storage.getItem(PUT_OFF_KEY + space) === JSON.stringify(offer.tools)
+        showOffer(space, offer === null || isPutOff ? null : offer.tools)
+      },
+      putOffSpaceOffer: (space) => {
+        try {
+          storage.setItem(PUT_OFF_KEY + space, JSON.stringify(get().spaceOffers[space]))
+        } catch {
+          // Private browsing and full storage hide the offer for this page only.
+        }
+        showOffer(space, null)
       },
     }
   }

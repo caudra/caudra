@@ -7,15 +7,18 @@ import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
 import { BudgetFields } from "#web/spaces/budget-fields"
+import { Option } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
 import { SetEditor, type Choices } from "#web/spaces/set-editor"
-import type { SpacesView, SpaceView } from "@/spaces/api"
+import type { SetPart, SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { inherited, partOf, SHELL, withPart, type Part, type PartValues, type SetPart } from "@/spaces/model"
+import { holdsComputer, inherited, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall } from "@/spaces/refusal"
 import {
   ADD_PATTERN,
+  ALSO_CAUDRAS_TOOLS,
+  INSIDE_COMPUTERS,
   limitsSaved,
   LIST_FAILED,
   NO_LIMIT,
@@ -27,11 +30,15 @@ import {
   PATTERNS_WORK,
   quietText,
   REMOVE_PATTERN,
+  REST_STAYS_OPEN,
   SAME_AS_ABOVE,
   SAVE,
   setBy,
+  SHELL_GETS_AROUND,
   SLIGHTLY_OVER,
   spellingText,
+  STOP_ASKING,
+  stopAskingDetail,
   TOOL,
 } from "@/spaces/text"
 import { remoteMachines, StoreContext, useApp } from "@/store"
@@ -160,14 +167,17 @@ function BudgetEditor({ value, onChange, problem }: EditorProps<"budget">) {
 
 const EDITORS: { [P in Exclude<Part, SetPart>]: ComponentType<EditorProps<P>> } = { blocked: BlockedEditor, effort: EffortEditor, budget: BudgetEditor }
 
-/** Changes one part of the limits of `space`, and shows first which open sessions lose something by it. */
-export function LimitDialog({ view, space, part, close }: { view: SpacesView; space: SpaceView; part: Part; close: () => void }) {
+/** Changes one part of the limits of `space`, and shows first which open sessions lose something by it. `offer` holds the
+ * names to propose as the only ones of `part`, and lets new sessions use them without asking. */
+export function LimitDialog({ view, space, part, offer, close }: { view: SpacesView; space: SpaceView; part: Part; offer?: string[]; close: () => void }) {
   const said = useSaidSaved()
+  const items = useApp((state) => state.spaceItems)
   const own = partOf(space.limits, part)
-  const [draft, setDraft] = useState<PartValues[Part] | undefined | null>(own)
+  const [draft, setDraft] = useState<PartValues[Part] | undefined | null>(offer ? { only: offer } : own)
+  const [stopAsking, setStopAsking] = useState(false)
   const unchanged = draft === null || JSON.stringify(draft) === JSON.stringify(own)
   const review = useReviewedEdit(
-    unchanged ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, draft) } },
+    unchanged ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, draft), ...(stopAsking && { default_mode: "yolo" }) } },
     ({ change }) => said(limitsSaved(space.name), change),
     close,
     own,
@@ -175,9 +185,32 @@ export function LimitDialog({ view, space, part, close }: { view: SpacesView; sp
   const field = `limits.${part}`
   const around = inherited(view, space.id, part).map((outer) => setBy(outer.space, outer.value))
   const unset = space.parent === null ? { label: NO_LIMIT } : { label: SAME_AS_ABOVE, detail: around.join(" · ") || undefined }
+  const holdsShell = typeof draft === "object" && draft !== null && "only" in draft && draft.only.includes(SHELL)
   const Editor = (Object.hasOwn(EDITORS, part) ? EDITORS[part as keyof typeof EDITORS] : SetPartEditor) as ComponentType<EditorProps<Part>>
   return (
-    <ReviewedDialog title={partInSpace(part, space.name)} action={SAVE} review={review} quiet={quietText(part)} fields={[field]} fill close={close} testId="space-limit">
+    <ReviewedDialog
+      title={partInSpace(part, space.name)}
+      action={SAVE}
+      review={review}
+      quiet={quietText(part)}
+      fields={[field]}
+      fill
+      below={offer && (
+        <>
+          {holdsShell && <Notice tone="warning" data-testid="space-offer-shell">{SHELL_GETS_AROUND}</Notice>}
+          <Option label={STOP_ASKING} detail={stopAskingDetail(space.name)} on={stopAsking} turn={setStopAsking} testId="space-stop-asking" />
+        </>
+      )}
+      close={close}
+      testId="space-limit"
+    >
+      {offer && (
+        <div className="flex flex-col gap-1 text-xs text-muted-foreground" data-testid="space-offer-notes">
+          <p>{ALSO_CAUDRAS_TOOLS}</p>
+          <p>{REST_STAYS_OPEN}</p>
+          {items !== null && holdsComputer(view, space.id, items.items) && <p>{INSIDE_COMPUTERS}</p>}
+        </div>
+      )}
       <Editor part={part} value={draft ?? undefined} onChange={setDraft} unset={unset} problem={problemAt(review, field)} />
     </ReviewedDialog>
   )

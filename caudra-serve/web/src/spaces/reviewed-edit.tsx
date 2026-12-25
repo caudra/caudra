@@ -189,13 +189,15 @@ interface ReviewedDialogProps extends ChangesProps {
   /** For an editor with much in it. A phone shows it at full height, so it stays still while its content grows and
    * shrinks. The editor gives way to the review until three rows of it are left, then the review does. */
   fill?: boolean
+  /** What stays in sight below the editor while that scrolls. */
+  below?: ReactNode
   close: () => void
   testId: string
   children?: ReactNode
 }
 
 /** The one dialog every change of the spaces goes through: what to change, who that affects, and the button that saves. */
-export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, harmless, item, fields = [], fill = false, close, testId, children }: ReviewedDialogProps) {
+export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destructive = false, review, quiet, harmless, item, fields = [], fill = false, below, close, testId, children }: ReviewedDialogProps) {
   const returnFocus = useFocusReturn(true)
   const { failure } = review
   return (
@@ -208,6 +210,7 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
         <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); void review.save() }}>
           {children && <DialogBody className={cn("flex flex-col gap-4 *:shrink-0", fill && "min-h-33 shrink-999")}>{children}</DialogBody>}
           <div className="-mt-4 flex max-h-[40dvh] min-h-0 flex-col overflow-y-auto *:not-empty:mt-4">
+            {below}
             {review.changed && <Notice tone="warning" role="alert" data-testid="space-changed">{SPACE_CHANGED}</Notice>}
             {failure !== null && !fields.includes(failure.field ?? "") && (
               <Notice

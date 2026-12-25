@@ -2,10 +2,9 @@ import { useEffect, useId, useState, type ReactNode } from "react"
 import { PlusIcon } from "lucide-react"
 
 import { Input } from "#web/components/ui/input"
-import { Switch } from "#web/components/ui/switch"
 import { Field } from "#web/env/env-sections"
 import { BudgetFields } from "#web/spaces/budget-fields"
-import { ItemChecks, LoadFailed, SpaceSelect } from "#web/spaces/parts"
+import { ItemChecks, LoadFailed, Option, SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
 import type { Go } from "#web/spaces/search"
@@ -41,19 +40,6 @@ function Section({ title, hint, children }: { title: string; hint?: string; chil
       {hint && <p className="-mt-1 text-xs text-muted-foreground">{hint}</p>}
       {children}
     </fieldset>
-  )
-}
-
-function Option({ label, detail, on, turn, testId }: { label: string; detail: string; on: boolean; turn: (on: boolean) => void; testId: string }) {
-  const id = useId()
-  return (
-    <label className="flex min-h-11 cursor-pointer items-start gap-3">
-      <Switch checked={on} onCheckedChange={turn} aria-labelledby={id} aria-describedby={`${id}-detail`} className="mt-0.5" data-testid={testId} />
-      <span className="flex min-w-0 flex-col gap-0.5">
-        <span id={id} className="font-medium">{label}</span>
-        <span id={`${id}-detail`} className="text-xs text-muted-foreground">{detail}</span>
-      </span>
-    </label>
   )
 }
 

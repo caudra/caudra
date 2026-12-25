@@ -140,7 +140,7 @@ function Details({ ref, header, id, counts, view, search, create, go }: SpacesPr
             </TabsList>
             <TabsContent value="limits"><LimitsTab view={view} space={space} edit={create && ((part) => go({ edit: part }))} /></TabsContent>
             <TabsContent value="contents"><ContentsTab view={view} space={space} /></TabsContent>
-            <TabsContent value="activity"><ActivityTab space={space} go={go} /></TabsContent>
+            <TabsContent value="activity"><ActivityTab view={view} space={space} go={go} /></TabsContent>
           </Tabs>
           {search.edit !== undefined && create && <LimitDialog key={search.edit} view={view} space={space} part={search.edit} close={() => go({ edit: undefined }, true)} />}
         </>

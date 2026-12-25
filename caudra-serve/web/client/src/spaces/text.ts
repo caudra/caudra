@@ -171,6 +171,30 @@ export const STOP_SHARING = "Stop sharing"
 export const stopSharingTitle = (item: string, space: string) => `${STOP_SHARING} ${item} with ${space}?`
 export const stoppedSharing = (item: string, space: string) => `Stopped sharing ${item} with ${space}.`
 
+export const USED_SO_FAR = "Used so far"
+export const NOTHING_USED_YET = "No session has used anything here yet."
+export const READING_USED = "Reading what was used and blocked…"
+export const USED_FAILED = "What was used and blocked could not be loaded."
+export const PAGES_OPENED = "Pages agents opened or fetched. What a page loads by itself is not listed."
+export const INSIDE_COMPUTERS = "Sessions inside computers follow the same limits. What they used is not listed here."
+export const notCounted = (machines: string[]) => `Work on ${listText(machines)} is not counted, so Caudra suggests no limits here.`
+export const sessionsText = (count: number) => `${countText(count)} ${count === 1 ? "session" : "sessions"}`
+export const FIRST_USED_IN = "First used in"
+export const showAll = (count: number) => `Show all ${countText(count)}`
+export const LATEST_COMMANDS = "Latest shell commands"
+export const COMMANDS_NEVER_LIMIT = "These commands are shown for information. They never become a limit."
+export const BLOCKED_LATELY = "Blocked lately"
+export const NOTHING_BLOCKED = "No recent call is blocked here."
+
+export const REVIEW_LIMITS = "Review limits"
+export const NOT_NOW = "Not now"
+export const limitToUsed = (space: string) => `Limit ${space} to the tools it used?`
+export const noNewTool = (space: string) => `The last five sessions in ${space} needed no new tool.`
+export const ALSO_CAUDRAS_TOOLS = "The list also holds the tools Caudra needs to find other tools and to learn from your sessions."
+export const REST_STAYS_OPEN = "Websites, models, accounts and connections stay open. You can limit them in Limits."
+export const STOP_ASKING = "Stop asking (YOLO)"
+export const stopAskingDetail = (space: string) => `New sessions in ${space} start in YOLO and use these tools without asking. Open sessions keep their mode.`
+
 export const CHANGES = "Changes"
 export const NO_CHANGES = "Nothing was changed here yet."
 export const READING_CHANGES = "Reading the changes…"
