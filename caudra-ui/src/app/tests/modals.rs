@@ -1080,6 +1080,7 @@ fn badge(app: &mut App) -> Rect {
 #[test_case(open_context_modal ; "context")]
 #[test_case(open_tools_modal   ; "tools")]
 #[test_case(open_computers_modal ; "computers")]
+#[test_case(open_spaces_modal  ; "spaces")]
 #[test_case(open_help_modal    ; "help")]
 fn the_docs_badge_opens_the_docs_above_the_modal_until_esc(open: fn(&mut App)) {
     let mut app = app_without_splash();
@@ -2741,6 +2742,7 @@ fn open_peer_manager(app: &mut App) {
 #[test_case(open_skills_modal  ; "skills_modal")]
 #[test_case(open_storage_modal ; "storage_modal")]
 #[test_case(open_computers_modal ; "computers_modal")]
+#[test_case(open_spaces_modal  ; "spaces_modal")]
 #[test_case(open_system_prompt_modal ; "system_prompt_modal")]
 #[test_case(open_projection_modal ; "projection_modal")]
 #[test_case(open_goal_panel    ; "goal_panel")]
@@ -2777,6 +2779,7 @@ fn a_press_outside_a_modal_dismisses_it(open: fn(&mut App)) {
 #[test_case(open_skills_modal  ; "skills_modal")]
 #[test_case(open_storage_modal ; "storage_modal")]
 #[test_case(open_computers_modal ; "computers_modal")]
+#[test_case(open_spaces_modal  ; "spaces_modal")]
 #[test_case(open_system_prompt_modal ; "system_prompt_modal")]
 #[test_case(open_projection_modal ; "projection_modal")]
 #[test_case(open_goal_panel    ; "goal_panel")]

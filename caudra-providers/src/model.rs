@@ -50,6 +50,7 @@ const PAST_HALF_PERCENT: u128 = 50;
 const FEW_UNITS: u128 = 10;
 const MANY_UNITS: u128 = 100;
 const TOKEN_SUFFIXES: CountSuffixes = ["k", "m", "b"];
+const DIGIT_GROUP: usize = 3;
 pub const COUNT_SUFFIXES: CountSuffixes = ["K", "M", "B"];
 const GPT_PREFIX: &str = "gpt-";
 const GPT_4_PREFIX: &str = "gpt-4";
@@ -1306,6 +1307,20 @@ impl TokenUsage {
 
 pub fn format_tokens(tokens: u64) -> String {
     compact_count(tokens, &TOKEN_SUFFIXES)
+}
+
+/// A whole number in full, such as `1,830,000`.
+pub fn format_integer(value: u64) -> String {
+    let digits = value.to_string();
+    let separators = digits.len().saturating_sub(1) / DIGIT_GROUP;
+    let mut grouped = String::with_capacity(digits.len().saturating_add(separators));
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 /// A count at the width a table cell or a chip can spare: `999`, `1.2k`,

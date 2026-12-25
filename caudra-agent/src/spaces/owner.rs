@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use caudra_config::limits::{Allowance, Level, LevelError, LimitPart, ModelUse, allow};
 use caudra_config::spaces::{Price, SpaceView};
-use caudra_providers::Model;
 use caudra_providers::provider_accounts::check_provider;
 use caudra_providers::spending::price;
+use caudra_providers::{Model, format_integer};
 use caudra_storage::agents::AgentRegistry;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
@@ -24,7 +24,7 @@ use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
-use caudra_storage::spaces::limits::{BudgetPeriod, Limits};
+use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
     ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Revision, SpaceError,
     SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
@@ -42,6 +42,9 @@ use crate::secrets::scope::{DroppedSecret, hand_over_remembered, stays_behind};
 /// How many changes [`history`] answers at once.
 const HISTORY_PAGE: usize = 50;
 const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
+const CENTS: u64 = 100;
+const MICROS_PER_CENT: u64 = 10_000;
+const NO_CENTS: &str = ".00";
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
@@ -896,6 +899,33 @@ pub struct Spent {
     pub amount: SpaceSpend,
     /// The period it counts, up to now.
     pub per: BudgetPeriod,
+}
+
+impl Spent {
+    /// Says it against the space's own `budget`, as in `$12.30 of $20 this
+    /// week`, or in dollars when it has none.
+    pub fn of(&self, budget: Option<&Budget>) -> String {
+        let spent = dollars(self.amount.micros);
+        let amount = match budget {
+            None => spent,
+            Some(budget) => {
+                let usd = budget
+                    .micros()
+                    .map(|usd| format!("{spent} of {}", dollars(usd).trim_end_matches(NO_CENTS)));
+                let tokens = budget.tokens.map(|tokens| {
+                    let spent = format_integer(self.amount.tokens);
+                    format!("{spent} of {} tokens", format_integer(tokens))
+                });
+                usd.into_iter().chain(tokens).collect::<Vec<_>>().join(", ")
+            }
+        };
+        format!("{amount} {}", self.per.current())
+    }
+}
+
+fn dollars(micros: u64) -> String {
+    let cents = micros.saturating_add(MICROS_PER_CENT / 2) / MICROS_PER_CENT;
+    format!("${}.{:02}", format_integer(cents / CENTS), cents % CENTS)
 }
 
 /// What `space` spent in the current period of its own budget, or this month
@@ -1754,6 +1784,22 @@ mod tests {
         assert!(!second.more);
         assert_eq!(second.changes.last().unwrap().change, 1);
         assert_eq!(second.changes[0].change, last - 1);
+    }
+
+    #[test_case(None, "$12.30 this month" ; "without_one")]
+    #[test_case(Some(json!({"usd": 20, "per": "week"})), "$12.30 of $20 this week" ; "in_dollars")]
+    #[test_case(Some(json!({"usd": 1234.5, "per": "day"})), "$12.30 of $1,234.50 today" ; "with_cents")]
+    #[test_case(Some(json!({"tokens": 5_000_000, "per": "week"})), "1,830,000 of 5,000,000 tokens this week" ; "in_tokens")]
+    #[test_case(Some(json!({"usd": 20, "tokens": 5_000_000, "per": "month"})), "$12.30 of $20, 1,830,000 of 5,000,000 tokens this month" ; "in_both")]
+    fn spending_is_said_against_the_budget(budget: Option<Value>, expected: &str) {
+        let budget: Option<Budget> = budget.map(|budget| from_value(budget).unwrap());
+        let spent = Spent {
+            amount: SpaceSpend::new(12.299, 1_830_000),
+            per: budget
+                .as_ref()
+                .map_or(BudgetPeriod::Month, |budget| budget.per),
+        };
+        assert_eq!(spent.of(budget.as_ref()), expected);
     }
 
     #[test]

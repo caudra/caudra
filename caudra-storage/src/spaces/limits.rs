@@ -167,6 +167,15 @@ impl BudgetPeriod {
             Self::Month => "month",
         }
     }
+
+    /// The current one, as in `$12.30 this week`.
+    pub const fn current(self) -> &'static str {
+        match self {
+            Self::Day => "today",
+            Self::Week => "this week",
+            Self::Month => "this month",
+        }
+    }
 }
 
 /// The date of the UTC day `day` counts from the epoch.

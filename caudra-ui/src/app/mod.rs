@@ -172,6 +172,7 @@ use crate::components::session_relocation::SessionRelocationPicker;
 use crate::components::settings_modal::{RoleEdit, SettingsModal};
 use crate::components::shell_modal::ShellModal;
 use crate::components::skills_modal::SkillsModal;
+use crate::components::spaces_modal::{SpacesAction, SpacesModal};
 use crate::components::stash_picker::StashPicker;
 use crate::components::status_bar::{
     PendingTrust, StatusBar, StatusBarHit, StatusBarHitTarget, context_share, model_leaf,
@@ -685,6 +686,7 @@ pub struct App {
     task_picker_inputs: Option<tasks::PickerInputs>,
     pub(super) shell_modal: ShellModal,
     pub(crate) computers_modal: ComputersModal,
+    spaces_modal: SpacesModal,
     pub(crate) peer_manager: PeerManager,
     /// What the tab tells the session's runtime of whether its peer may take messages and work.
     pub(crate) peer_hold: PeerHold,
@@ -1170,6 +1172,7 @@ impl App {
             task_picker_inputs: None,
             shell_modal: ShellModal::new(),
             computers_modal: ComputersModal::new(),
+            spaces_modal: SpacesModal::new(),
             peer_manager: PeerManager::new(),
             peer_hold: PeerHold::default(),
             hook_link: hooks::HookLink::default(),
@@ -2623,6 +2626,7 @@ impl App {
             }
             return None;
         }
+        try_picker!(self.spaces_modal);
         try_picker!(self.session_picker);
         try_picker!(self.session_relocation_picker);
         try_picker!(self.worktree_picker);
@@ -3332,6 +3336,12 @@ impl App {
             guard_repeat!(false);
             let action = self.computers_modal.handle_key(key);
             return Some(self.handle_computers_action(action));
+        }
+        if self.spaces_modal.is_open() {
+            keyboard_text!(spaces_modal, self.spaces_modal.text_input_active());
+            guard_repeat!(false);
+            let action = self.spaces_modal.handle_key(key);
+            return Some(self.handle_spaces_action(action));
         }
         if self.memory_inspector.is_open() {
             if self.memory_inspector.text_input_active()
@@ -4793,6 +4803,19 @@ impl App {
     pub(super) fn handle_computers_action(&mut self, action: ComputersAction) -> Vec<Action> {
         if let ComputersAction::Copy { text, label } = action {
             self.copy_labelled(&text, label);
+        }
+        Vec::new()
+    }
+
+    /// Lists the spaces of this machine, at the one the session works in.
+    fn open_spaces(&mut self) {
+        let current = self.space.get().map(SpaceView::space);
+        self.spaces_modal.open(&self.storage, current);
+    }
+
+    fn handle_spaces_action(&mut self, action: SpacesAction) -> Vec<Action> {
+        if let SpacesAction::Copy(text) = action {
+            self.copy_labelled(&text, COPIED_SELECTION);
         }
         Vec::new()
     }
@@ -6607,6 +6630,10 @@ impl App {
             }
             "/storage" => self.execute_storage(&cmd.args),
             "/computers" => vec![Action::OpenComputers],
+            "/space" => {
+                self.open_spaces();
+                vec![]
+            }
             "/logs" => {
                 self.logs_modal.open();
                 vec![]
@@ -7139,7 +7166,7 @@ impl App {
         inline_image::set_local_root(Path::new(&self.state.session.cwd));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 55] {
+    fn overlays(&self) -> [&dyn Overlay; 56] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7188,6 +7215,7 @@ impl App {
             &self.task_picker,
             &self.shell_modal,
             &self.computers_modal,
+            &self.spaces_modal,
             &self.peer_manager,
             &self.hooks_modal,
             &self.question_form,
@@ -7199,7 +7227,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 56] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7248,6 +7276,7 @@ impl App {
             &mut self.task_picker,
             &mut self.shell_modal,
             &mut self.computers_modal,
+            &mut self.spaces_modal,
             &mut self.peer_manager,
             &mut self.hooks_modal,
             &mut self.question_form,
@@ -7566,6 +7595,7 @@ impl App {
             | self.poll_usage()
             | self.storage_modal.poll(&self.storage_slot)
             | self.computers_modal.poll()
+            | self.spaces_modal.poll()
             | self.decisions_modal.poll(&self.decisions_slot)
             | self.autopilot_panel.poll()
             | self.goal_panel.poll()
@@ -8171,6 +8201,9 @@ impl App {
         try_picker!(self.task_picker);
         try_picker!(self.shell_modal);
         if self.computers_modal.handle_text(text, true) {
+            return;
+        }
+        if self.spaces_modal.handle_text(text, true) {
             return;
         }
         try_picker!(self.session_picker);

@@ -159,6 +159,7 @@ const TIP_HOOKS_FAILED: &str = "failed since you last looked";
 const TIP_HOOKS_PAUSED: &str = "Paused until you send input or resume them in /hooks";
 const TIP_HOOKS_APPROVAL: &str = "awaiting approval, which arming them again asks for";
 const CLICK_MODE: &str = "Click to switch between plan and build";
+const CLICK_SPACE: &str = "Click to see your spaces";
 pub(crate) const CLICK_MODEL: &str = "Click to pick a model";
 const CLICK_THINKING: &str = "Click to change it";
 const CLICK_GOAL: &str = "Click to open the goal";
@@ -418,7 +419,7 @@ impl StatusBarHitTarget {
     pub fn accepts_click(self) -> bool {
         !matches!(
             self,
-            Self::Space | Self::ChatName | Self::Cwd | Self::Message(_) | Self::RequestWait
+            Self::ChatName | Self::Cwd | Self::Message(_) | Self::RequestWait
         )
     }
 }
@@ -2045,8 +2046,7 @@ fn clickable(ctx: &StatusBarContext<'_>, target: StatusBarHitTarget) -> bool {
 fn hoverable(ctx: &StatusBarContext<'_>, target: StatusBarHitTarget) -> bool {
     matches!(
         target,
-        StatusBarHitTarget::Space
-            | StatusBarHitTarget::ChatName
+        StatusBarHitTarget::ChatName
             | StatusBarHitTarget::Cwd
             | StatusBarHitTarget::Message(_)
             | StatusBarHitTarget::RequestWait
@@ -2138,6 +2138,7 @@ fn chip_body(
 fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
     Some(match target {
         StatusBarHitTarget::Mode => CLICK_MODE,
+        StatusBarHitTarget::Space => CLICK_SPACE,
         StatusBarHitTarget::Model => CLICK_MODEL,
         StatusBarHitTarget::Thinking => CLICK_THINKING,
         StatusBarHitTarget::Goal => CLICK_GOAL,
@@ -2157,7 +2158,6 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Questions => CLICK_QUESTIONS,
         StatusBarHitTarget::Overflow => CLICK_OVERFLOW,
         StatusBarHitTarget::BackToMain
-        | StatusBarHitTarget::Space
         | StatusBarHitTarget::ChatName
         | StatusBarHitTarget::Cwd
         | StatusBarHitTarget::RequestWait
@@ -3105,8 +3105,8 @@ mod tests {
     const OUTER_SPACE: &str = "Caudra";
     const SPACE: &str = "Release";
     const LONG_SPACE: &str = "Release candidates for the spring";
-    const PAUSED_ABOVE_TIP: &str =
-        "This session works in Caudra/Release\nThe space \"Caudra\" is paused";
+    const PAUSED_ABOVE_TIP: &str = "This session works in Caudra/Release\n\
+        The space \"Caudra\" is paused\nClick to see your spaces";
     const SPACE_COST_YOLO_MSG: &str = "a long space name must leave the yolo chip its columns";
 
     /// The glyphs a hit claims, read back out of the bar it was measured on.
@@ -5913,9 +5913,10 @@ mod tests {
         );
     }
 
-    const ALL_CONTROLS: [StatusBarHitTarget; 10] = [
+    const ALL_CONTROLS: [StatusBarHitTarget; 11] = [
         StatusBarHitTarget::BackToMain,
         StatusBarHitTarget::Mode,
+        StatusBarHitTarget::Space,
         StatusBarHitTarget::Model,
         StatusBarHitTarget::Thinking,
         StatusBarHitTarget::Goal,
@@ -5925,8 +5926,9 @@ mod tests {
         StatusBarHitTarget::Hooks,
         StatusBarHitTarget::Retry,
     ];
-    const TASK_CONTROLS: [StatusBarHitTarget; 6] = [
+    const TASK_CONTROLS: [StatusBarHitTarget; 7] = [
         StatusBarHitTarget::BackToMain,
+        StatusBarHitTarget::Space,
         StatusBarHitTarget::Model,
         StatusBarHitTarget::Thinking,
         StatusBarHitTarget::Context,
@@ -5952,9 +5954,11 @@ mod tests {
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + RETRY_REMAINING,
         };
+        let space = space_view(paused_above);
         let (text, hits, _) = render_at(Fixture {
             width: TASK_BAR_WIDTH,
             main_chat: false,
+            space: Some(&space),
             goal: Some(&goal),
             autopilot: Some(&autopilot),
             retry_info: Some(&retry),
@@ -5978,7 +5982,8 @@ mod tests {
     /// Every control that opens a command carries that command's scope, so the
     /// bar cannot refuse a click the palette accepts. `Mode`, `BackToMain`,
     /// `Retry` and `Thinking` are absent because their click runs no command.
-    const SCOPED_COMMANDS: [(StatusBarHitTarget, &str); 10] = [
+    const SCOPED_COMMANDS: [(StatusBarHitTarget, &str); 11] = [
+        (StatusBarHitTarget::Space, "/space"),
         (StatusBarHitTarget::ProviderAccount, "/providers"),
         (StatusBarHitTarget::Model, "/model"),
         (StatusBarHitTarget::Goal, "/goal"),

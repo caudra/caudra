@@ -3065,6 +3065,10 @@ fn open_computers_modal(app: &mut App) {
     app.computers_modal.open(&state, no_machines);
 }
 
+fn open_spaces_modal(app: &mut App) {
+    app.execute_command(cmd("/space"), 0);
+}
+
 fn open_system_prompt_modal(app: &mut App) {
     app.execute_command(cmd("/system-prompt"), 0);
 }

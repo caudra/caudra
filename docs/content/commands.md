@@ -49,6 +49,7 @@ The TUI offers every command below. The [web UI](/docs/serve/composer/#commands-
 | `/context` | `[all]` | Inspect active context window usage |  |  |
 | `/storage` | `[all]` | Inspect what the state directory holds |  |  |
 | `/computers` |  | List this machine's computers and read the sessions kept from them |  |  |
+| `/space` |  | Show your spaces and what they spent, and pause or resume them |  |  |
 | `/logs` |  | Browse the structured log |  |  |
 | `/docs` | `[page]` | Read Caudra's documentation, or search it |  |  |
 | `/search` | `[chat\|project\|all\|<words>]` | Search this chat, this project's past sessions, or every project's |  |  |

@@ -44,7 +44,8 @@ pub use history::{
 pub use model::{
     Billing, COUNT_SUFFIXES, FastPricing, Model, ModelEntry, ModelError, ModelFacts, ModelFamily,
     ModelGeneration, ModelInfo, ModelMarker, ModelPricing, ModelPurpose, PricingTier,
-    StaticReasoningOption, ThinkingSupport, TokenUsage, compact_count, format_tokens,
+    StaticReasoningOption, ThinkingSupport, TokenUsage, compact_count, format_integer,
+    format_tokens,
 };
 pub use pricing::{ModelSpend, NOT_BILLED_MARK, SessionSpend, model_cost, settle_session};
 pub use provider::WireRequest;

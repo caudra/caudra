@@ -105,8 +105,6 @@ A session works in the space of its folder's project. A folder without a project
 
 When you move a project, the sessions of its former space move along. Sessions of other spaces that worked on the shared project stay where they are. Apart from that, a session changes its space only when you [delete the space](#move-or-delete-a-space). If a session is open in a tab while it moves, its MCP servers keep running until you open it again.
 
-In the terminal, the status bar names the space after the mode, as `[Release]`. A paused space shows as `[Release: paused]`. Hover over it for the full path and for the space that is paused. The name appears once you create a second space, set a limit or pause a space. A tab you opened with [`/attach`](/docs/commands/) shows none.
-
 ## Permission mode of a space
 
 A space can set the [permission mode](/docs/permissions/) its sessions start in. New spaces start in YOLO, and `General` leaves your own setting in place. The first of these that is set decides:
@@ -123,6 +121,16 @@ A session takes the mode when it starts or is opened again. An inner space does 
 Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves. A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
 
 `caudra space pause Acme` pauses a space and every space inside it, and `caudra space resume Acme` lets them work again.
+
+## In the terminal
+
+`/space` lists your spaces and shows what each one spent of its [budget](/docs/spaces/limits/#set-a-budget), or what it spent this month without one. The space your session works in is marked `current`.
+
+- `Enter` pauses the selected space. Caudra asks you first, because the pause also stops the work in the spaces inside it. On a paused space, `Enter` resumes it at once.
+- Type to search the list. `Ctrl+R` reads it again.
+- For everything else, such as limits and budgets, use [`caudra space`](/docs/cli/spaces/).
+
+The status bar names the space of your session after the mode, as `[Release]`. A paused space shows as `[Release: paused]`. Hover over the name for the full path and for the space that is paused. Click it to open the list. The name appears once you create a second space, set a limit or pause a space. A tab you opened with [`/attach`](/docs/commands/) shows none.
 
 ## Move or delete a space
 
