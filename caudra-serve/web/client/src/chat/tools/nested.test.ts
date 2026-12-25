@@ -134,11 +134,11 @@ const snippetOf = (...calls: CodeCall[]): ToolOutput => ({ Code: { code: "", cal
 test.each<[string, StructuredTool["output"], ReturnType<typeof refusalsOf>]>([
   ["a call", REFUSED, [SHELL_BLOCKED]],
   ["a snippet", SNIPPET_REFUSED, [SHEET_BLOCKED]],
-  ["a snippet that went on to try the same again", snippetOf(SHEET_CALL, SHEET_CALL, HOSTED_CALL), [SHEET_BLOCKED, SHELL_BLOCKED]],
+  ["a snippet that went on to try the same again", snippetOf({ ...SHEET_CALL, error: "An older error" }, HOSTED_CALL, SHEET_CALL), [SHEET_BLOCKED, SHELL_BLOCKED]],
   ["a snippet whose tool carries the refusal in its output too", snippetOf({ ...HOSTED_CALL, ...SHELL_BLOCKED, error: SHELL_BLOCKED.text }), [SHELL_BLOCKED]],
   ["a batch", batchOf(PLAIN, REFUSED, REFUSED, SNIPPET_REFUSED), [SHELL_BLOCKED, SHEET_BLOCKED]],
   ["a call whose output is not loaded", outputIn("deferred-refused.json"), [{ refusal: SHELL_BLOCKED.refusal }, { refusal: SHEET_BLOCKED.refusal }]],
-])("what a space refused of %s is told once each, with its error", (_, output, told) => {
+])("what a space refused of %s is told once each, with its last error", (_, output, told) => {
   expect(refusalsOf({ structured: { output } })).toEqual(told)
 })
 

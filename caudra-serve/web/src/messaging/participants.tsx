@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { ArrowLeftIcon, BotIcon, MailIcon, MessagesSquareIcon, NetworkIcon, PlusIcon, XIcon } from "lucide-react"
 
 import { SELF_NODE } from "@/lib/node"
+import { spaceBefore } from "@/spaces/text"
 import { useApp } from "@/store"
 import type { ActivityPage, Snapshot } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { useOpenSession } from "#web/router"
+import { SpaceLine } from "#web/spaces/space-line"
 import { AgentEditor, type AgentAction } from "./agent-editor"
 import { MembershipEditor, NO_CONTROL, placeOf, recipients, SELECT, type Memberships, type Recipient, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
@@ -160,6 +162,7 @@ function ParticipantDetail({ data, go, compose, target, edit, command }: Messagi
 
 export function Participants(props: MessagingProps) {
   const { data, search, go } = props
+  const spaces = useApp(state => state.spaces)
   const read = useReadNames()
   const [query, setQuery] = useState("")
   const [checked, setChecked] = useState<string[]>([])
@@ -202,8 +205,8 @@ export function Participants(props: MessagingProps) {
             <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={!t.live?.control && !t.agent?.revision} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
             <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
               <Icon className="size-4 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1"><span className="block truncate font-medium">{t.name}</span>
-                <span className="block truncate text-xs text-muted-foreground">{read(placeOf(t))} · {t.agent ? "Agent" : "Session"}{handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}</span>
+              <span className="grid min-w-0 flex-1"><span className="truncate font-medium">{t.name}</span>
+                <SpaceLine space={spaceBefore(spaces, t.space)} rest={`${t.machine} · ${t.agent ? "Agent" : "Session"}${handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}`} className="text-xs text-muted-foreground" />
               </span>
               <span className="text-xs">{state}</span>
             </button>

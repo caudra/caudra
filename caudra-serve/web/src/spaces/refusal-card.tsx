@@ -2,57 +2,69 @@ import { useContext, useId } from "react"
 import { Link } from "@tanstack/react-router"
 import { cn } from "cn"
 
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { AllowDialog, SPACE_BUTTON } from "#web/spaces/allow-dialog"
+import { AllowDialog } from "#web/spaces/allow-dialog"
 import { SPACES_PAGE } from "#web/spaces/search"
 import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { ServicesContext } from "@/chat/transcript"
 import { SEND_AGAIN } from "@/hub-provider-accounts/text"
 import type { AllowEdit } from "@/spaces/api"
-import { allowanceOf, limitToOpen, spaceOf, type SpaceRefusal } from "@/spaces/model"
-import { allowIn, allowWords, blockedBy, openNamed, spaceLabel, thingText } from "@/spaces/text"
+import { allowanceOf, limitToOpen, type SpaceRefusal } from "@/spaces/model"
+import { allowIn, allowWords, blockedBy, namedThing, openNamed, spaceLabel } from "@/spaces/text"
 import { followsSpaces, useApp } from "@/store"
 
-/** Gives a link the height that `timeline.css` gives the buttons of the chat, and their centered text. */
-const OPEN_LINK = cn(SPACE_BUTTON, "min-h-8 text-center")
+/** Leaves half of a wide card to its text. In a narrow one a long name takes a row of its own. */
+const BUTTON = "max-w-full @md:max-w-[50cqw] pointer-coarse:min-h-11"
+/** Gives a link the height that `timeline.css` gives the buttons of the chat. */
+const LINK = cn(BUTTON, "min-h-8")
 
 /** What a space refused in a chat, and the button that lifts it. `text` is the error of the call, or of the turn when that
- * `ended`. There is no button once the space is gone, nor in a chat on a machine with spaces of its own. While a hub
- * manages this machine, the card can open the limits and allow nothing. */
+ * `ended`. A call shows its error itself, so the card under it only names what was blocked, where the refusal says that.
+ * There is no button once the space is gone, nor in a chat on a machine with spaces of its own. While a hub manages this
+ * machine, the card can open the limits and allow nothing. */
 export default function RefusalCard({ refusal, text, ended = false }: { refusal: SpaceRefusal; text?: string; ended?: boolean }) {
   const id = useId()
   const asking = useApp((state) => state.allowing !== null)
   const keepFocus = useKeptFocus(asking)
-  const { sessionId = "", rootSessionId = sessionId } = useContext(ServicesContext)
+  const { node, sessionId = "", rootSessionId = sessionId } = useContext(ServicesContext)
   const view = useApp((state) => {
-    const session = state.sessions[rootSessionId]
-    return session && followsSpaces(state, session.node) ? state.spaces : null
+    const machine = node ?? state.sessions[rootSessionId]?.node
+    return machine !== undefined && followsSpaces(state, machine) ? state.spaces : null
   })
   const askToAllow = useApp((state) => state.askToAllow)
-  const space = view ? spaceOf(view, refusal.by.space.id) : undefined
+  const { space } = refusal.by
+  const label = view ? spaceLabel(view, space.id) : undefined
   const allowed = view && allowanceOf(view, refusal)
-  const edit: AllowEdit | null = allowed && { kind: "allow", id: allowed.space.id, allowance: allowed.allowance }
+  const edit: AllowEdit | null = allowed && { kind: "allow", id: space.id, allowance: allowed.allowance }
   const written = useApp((state) => state.allowed[JSON.stringify(edit)])
-  const words = allowed && allowWords(allowed.space, allowed.allowance)
+  const words = view && allowed && allowWords(view, allowed.space, allowed.allowance)
   // A later change of the space, such as the undo, may have blocked it again.
   const said = words && written && allowed.space.revision <= written.revision ? (written.change === null ? words.unchanged : words.saved) : null
   const opens = limitToOpen(refusal)
+  const told = !ended && ("item" in refusal || "call" in refusal) ? namedThing(refusal) : text
   return (
-    <div tabIndex={-1} className="my-1 rounded-lg" onFocus={keepFocus} data-testid="refusal-card">
+    <div tabIndex={-1} className="@container my-1 rounded-lg" onFocus={keepFocus} data-ended={ended ? "error" : undefined} data-testid="refusal-card">
       <Notice
         id={id}
         tone={said === null ? "warning" : "info"}
         action={
-          view && space && said === null && (edit && words ? (
-            <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">{allowIn(spaceLabel(view, space.id)!)}</Button>
+          label !== undefined && said === null && (edit && words ? (
+            <Button size="sm" variant="outline" className={BUTTON} title={allowIn(label)} aria-describedby={id} onClick={() => askToAllow(edit, words)} data-testid="refusal-allow">
+              <span className="truncate">{allowIn(label)}</span>
+            </Button>
           ) : opens && (
-            <Button asChild size="sm" variant="outline" className={OPEN_LINK}><Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} aria-describedby={id} data-testid="refusal-open">{openNamed(space.name)}</Link></Button>
+            <Button asChild size="sm" variant="outline" className={LINK}>
+              <Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} title={openNamed(label)} aria-describedby={id} data-testid="refusal-open" {...{ [COPY_SKIP]: true }}>
+                <span className="truncate">{openNamed(label)}</span>
+              </Link>
+            </Button>
           ))
         }
       >
-        <p className="font-medium">{blockedBy(space?.name ?? refusal.by.space.name)}</p>
-        {text !== undefined ? <p className="whitespace-pre-wrap">{text}</p> : ("item" in refusal || "call" in refusal) && <p className="font-mono">{thingText(refusal)}</p>}
+        <p className="font-medium">{blockedBy(label ?? space.name)}</p>
+        {told !== undefined && <p className="whitespace-pre-wrap">{told}</p>}
         {said !== null && <p className="text-foreground" data-testid="refusal-allowed">{ended ? `${said} ${SEND_AGAIN}` : said}</p>}
       </Notice>
     </div>

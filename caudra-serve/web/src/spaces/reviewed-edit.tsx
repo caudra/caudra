@@ -14,7 +14,7 @@ import { Refused } from "@/lib/api"
 import { GONE, refusedField, STALE, type SpaceEdit, type Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
 import { affectedText, andMore, CANCEL, LINKED_SESSIONS, MACHINES_STOP, removesEntry, SPACE_CHANGED, TRY_AGAIN, WHO_THIS_AFFECTS } from "@/spaces/text"
-import { remoteMachines, useApp } from "@/store"
+import { remoteMachines, SIGNED_OUT, useApp } from "@/store"
 
 export const PREVIEW_DELAY_MS = 300
 const MOST_AFFECTED = 10
@@ -75,11 +75,16 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
   async function refused(error: unknown, draft: string) {
     const refusal = error instanceof Refused ? error : null
     const status = refusal && refusal.status
-    const message = editFailure(error, checkSignIn)
+    const fail = (message: string) => setFailed({ draft, failure: { message, field: refusal && refusedField(refusal), status } })
+    const message = editFailure(error, async () => {
+      await checkSignIn()
+      // The sign-in page has closed the dialog by now, unless another window signed in again.
+      fail(SIGNED_OUT)
+    })
     if (message === null) return
-    if (status === GONE || !open.current) toast.error(message)
+    if (!open.current) toast.error(message)
     if (status === GONE || status === STALE) await reread()
-    setFailed({ draft, failure: { message, field: refusal && refusedField(refusal), status } })
+    fail(message)
   }
 
   useEffect(() => {
@@ -94,7 +99,8 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
   }, [settled])
 
   const previewed = answer !== null && answer.draft === draft
-  const failure = failed !== null && failed.draft === draft ? failed.failure : null
+  // Without the space it chose there is no draft, but the dialog still says why.
+  const failure = failed !== null && (failed.draft === draft || (draft === null && failed.failure.status === GONE)) ? failed.failure : null
   const busy = saving || (draft !== null && !previewed && failure === null)
 
   const save = async () => {

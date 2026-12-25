@@ -3241,6 +3241,7 @@ state.seen = seen;"#;
     const PLAN_STOPS_HOOKS: &str = "plan mode must stop a hook armed before it from acting";
     const NOTHING_COMMITTED: &str = "a firing refused before it ended must commit no state";
     const PAUSE_KEEPS_QUEUED: &str = "a paused space must keep what a hook queued before";
+    const PAUSED_NEVER_RUNS: &str = "an event of a paused space must not run after the resume";
     const REPLACED_HAS_NO_EFFECT: &str = "a firing of a replaced registration must deliver nothing";
     const PROMPT_KEPT_WHOLE: &str = "a queued prompt must survive a restart whole";
     const DELIVERY_FOLLOWS_SPEC: &str = "a prompt hook must deliver as its spec's delivery says";
@@ -4686,12 +4687,21 @@ state.seen = seen;"#
             let queued_before = live.claim(fixture.gate()).await;
             pause(&fixture.state_dir, GENERAL, false);
             live.signal(settled());
-            let resumed = live.ended(COURIER).await;
+            live.ended(COURIER).await;
+            live.barrier().await;
+            let fired: Vec<_> = (live.firings(COURIER).iter())
+                .map(|firing| firing.status)
+                .collect();
 
             assert_eq!(paused.status, FiringStatus::Paused);
             assert_eq!(paused.reason.as_deref(), Some(SPACE_PAUSED));
             assert!(queued_before.is_some(), "{PAUSE_KEEPS_QUEUED}");
-            assert_eq!(resumed.status, FiringStatus::Completed);
+            let around_the_pause = [
+                FiringStatus::Completed,
+                FiringStatus::Paused,
+                FiringStatus::Completed,
+            ];
+            assert_eq!(fired, around_the_pause, "{PAUSED_NEVER_RUNS}");
             live.stop().await;
         });
     }

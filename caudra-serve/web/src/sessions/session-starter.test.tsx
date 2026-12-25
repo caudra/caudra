@@ -291,17 +291,23 @@ test("a chat the person gives up leaves what was written in the starter, without
   expect([submitDraft.mock.calls, complete.mock.calls]).toEqual([[], []])
 })
 
-test("the chip names the space the chat asks for, else the home of its project, as for an incognito chat", async () => {
+test("the chip names the space the chat asks for, else the home of its project, and an incognito chat asks for the same one", async () => {
   const { store, container } = mountStarter({ projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }], offersIncognito: true })
   await act(async () => store.setState({ spaces: TEST_SPACES }))
+  const incognito = container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!
   const named = (space: SpaceId) => {
     act(() => store.setState({ space }))
     return chip(container).textContent
   }
 
-  expect([RELEASE, CAUDRA].map(named)).toEqual(["Release · app", "Client · app"])
-  act(() => container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!.click())
-  expect(named(RELEASE)).toBe("Client · app")
+  expect([CAUDRA, RELEASE].map(named)).toEqual(["Client · app", "Release · app"])
+  act(() => incognito.click())
+  expect(chip(container).textContent).toBe("Release · app")
+  await start(container)
+  expect(named(CAUDRA)).toBe("Client · app")
+  act(() => incognito.click())
+  await start(container)
+  expect(Object.values(store.getState().incognito.getState()).map((chat) => chat.space)).toEqual([RELEASE, undefined])
 })
 
 test("with no place known it asks for one, and cannot start until one is picked", () => {

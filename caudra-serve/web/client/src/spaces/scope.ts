@@ -2,7 +2,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { checkoutAt, type Project } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { GENERAL, type SpaceId } from "@/spaces/api"
-import { spaceOf, startSpace, within } from "@/spaces/model"
+import { startSpace, within } from "@/spaces/model"
 import type { AppState } from "@/store"
 
 type Picked = Pick<AppState, "space" | "spaces">
@@ -40,9 +40,4 @@ export function askedSpace({ space, projectTree, nodeProjects }: Pick<AppState, 
   if (!projects) return null
   const project = checkoutAt(cwd, projects)?.project
   return startSpace(space, project?.spaces === undefined ? null : project)
-}
-
-/** The name of the picked space, or null while none is picked or the spaces are not read yet. */
-export function pickedName({ space, spaces }: Picked): string | null {
-  return (space !== null && spaces !== null && spaceOf(spaces, space)?.name) || null
 }

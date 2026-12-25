@@ -41,7 +41,7 @@ import { sessionOn, sessionTarget, type SocketTarget } from "@/nodes/routing"
 import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TaskRun, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
-import type { SpaceId } from "@/spaces/api"
+import { GENERAL, type SpaceId } from "@/spaces/api"
 import { askedSpace } from "@/spaces/scope"
 import type { AppState } from "@/store"
 import { createChatRuntime, explained, type ChatDeps } from "@/store/chat-runtime"
@@ -167,7 +167,9 @@ export interface ChatState {
   /** The new sessions the page is asking for, by request, oldest first. */
   starts: Record<string, Start>
   /** Says whether the folder of the start `request` belongs to the project its server matched it with, and sends the
-   * start again. Resolves to why the server did not take the answer, after which the start still waits. */
+   * start again for the space of that answer: the project's, else the one it asked for, else General. The server refuses
+   * that start where someone decided the folder otherwise meanwhile. Resolves to why the server did not take the answer,
+   * after which the start still waits. */
   answerProject: (request: string, belongs: boolean) => Promise<string | null>
   /** Gives up the start `request`, which waits for an answer about its folder. */
   cancelStart: (request: string) => void
@@ -494,13 +496,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       answerProject: async (request, belongs) => {
         const start = get().starts[request]
         if (start?.question === undefined) return null
-        const { localId, project } = start.question
+        const { localId, project, space } = start.question
         try {
           await projects.answer({ node: start.node === SELF_NODE ? null : start.node, local_id: localId }, project.id, belongs)
         } catch (error) {
           if (!decidedMeanwhile(error)) return failureText(error, get().refresh)
         }
-        dispatch({ type: "NewSessionRetry", request })
+        dispatch({ type: "NewSessionRetry", request, space: belongs ? space.id : start.space ?? GENERAL })
         void get().refreshProjects()
         return null
       },

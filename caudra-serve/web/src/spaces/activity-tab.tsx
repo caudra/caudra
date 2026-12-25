@@ -7,7 +7,7 @@ import { Button } from "#web/components/ui/button"
 import { useMachineName } from "#web/computers/held"
 import { useNow } from "#web/hooks/use-now"
 import { BusyIcon } from "#web/memory/busy-icon"
-import { AllowDialog, SPACE_BUTTON } from "#web/spaces/allow-dialog"
+import { AllowDialog } from "#web/spaces/allow-dialog"
 import { Group, LoadFailed } from "#web/spaces/parts"
 import type { Go } from "#web/spaces/search"
 import { SuggestedLimits } from "#web/spaces/suggested-limits"
@@ -50,6 +50,8 @@ import { failureText, useApp } from "@/store"
 
 const MOST_LINES = 10
 const MOST_USES = 10
+/** The look of a button that names a space, whose name can take more than one line. */
+const SPACE_BUTTON = "relative h-auto min-h-7 max-w-full py-1 whitespace-normal wrap-anywhere pointer-coarse:min-h-11"
 
 /** Hands what `read` answers to `landed`, now and again whenever the spaces or `about` change. */
 function useReadAgain<T>(read: () => Promise<T>, landed: (answer: T) => void, about: unknown[]) {
@@ -228,7 +230,7 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
           </Group>
         </>
       )}
-      {allowing && <AllowDialog edit={{ kind: "allow", id: allowing.space.id, allowance: allowing.allowance }} words={allowWords(allowing.space, allowing.allowance)} close={() => setAllowing(null)} />}
+      {allowing && <AllowDialog edit={{ kind: "allow", id: allowing.space.id, allowance: allowing.allowance }} words={allowWords(view, allowing.space, allowing.allowance)} close={() => setAllowing(null)} />}
     </div>
   )
 }

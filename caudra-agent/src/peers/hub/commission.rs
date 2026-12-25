@@ -59,8 +59,9 @@ pub const INTERRUPT_COOLING: &str = "Guidance interrupted this commission less t
 /// Why a repeat of a request whose commission was pruned before the hub kept its answer refuses.
 pub const ANSWER_FORGOTTEN: &str =
     "The commission this request made is gone, and the hub kept no answer to repeat";
-/// Why the hub took back guidance still queued as its commission finished.
-pub const GUIDANCE_UNREAD: &str = "The commission finished before its assignee read the guidance";
+/// Why the hub took back mail still queued for the assignee as the
+/// commission it is about finished.
+pub const COMMISSION_OVER: &str = "The commission finished before its assignee read this";
 /// How long an interrupt keeps another from its commission.
 pub const INTERRUPT_COOLDOWN_MS: u64 = 10 * 60 * 1000;
 /// The name the owner's guidance goes out under.
@@ -1061,6 +1062,7 @@ impl<S: MailStore> Router<S> {
                 if let Some(holder) = holder {
                     self.revoke(id, &holder, CANCELLED_BY_REQUESTER);
                 }
+                self.take_back_mail(&cancelled).await;
                 commission(cancelled)
             }
         };
@@ -1618,38 +1620,36 @@ impl<S: MailStore> Router<S> {
         })
     }
 
-    /// Takes back the guidance on finished `commission` the hub still
-    /// queues for its assignee, answering how much of all of it the
-    /// assignee never confirmed it read.
-    async fn take_back_guidance(&self, commission: &Commission) -> u32 {
-        let route = commission_route(&commission.id).target();
+    /// Takes back the request of finished `commission` and the guidance on
+    /// it that the hub still queues for its assignee, answering how much of
+    /// all the guidance the assignee never confirmed it read.
+    async fn take_back_mail(&self, commission: &Commission) -> u32 {
+        let id = commission.id;
         let now = (self.options.clock)();
         {
             let mut state = lock(&self.state);
-            state.interrupts.remove(&commission.id);
+            state.interrupts.remove(&id);
             let queued = state
                 .store
                 .queued(&commission.assignee)
-                .inspect_err(
-                    |error| warn!(%error, commission = %commission.id, "queued guidance unread"),
-                )
+                .inspect_err(|error| warn!(%error, commission = %id, "queued mail unread"))
                 .unwrap_or_default();
             for row in queued {
-                if row.mail.sender_route != route
-                    || row.admission.is_some()
+                if row.admission.is_some()
                     || state.offered.contains_key(&row.id)
+                    || !is_about(&row.mail.delivery, id)
                 {
                     continue;
                 }
-                if let Err(error) = state.store.reject(row.id, GUIDANCE_UNREAD, now) {
-                    warn!(%error, row = row.id, "unread guidance not taken back");
+                if let Err(error) = state.store.reject(row.id, COMMISSION_OVER, now) {
+                    warn!(%error, row = row.id, commission = %id, "unread mail not taken back");
                 }
             }
         }
         let Ok(ledger) = self.ledger() else {
             return 0;
         };
-        let id = commission.id;
+        let route = commission_route(&id).target();
         commissions(ledger, move |log| {
             log.commissions().unread_guidance(&id, &route)
         })
@@ -1697,7 +1697,7 @@ impl<S: MailStore> Router<S> {
                         warn!(%error, commission = %commission.id, "commission assignee alias unread");
                         None
                     });
-                let unread = self.take_back_guidance(&commission).await;
+                let unread = self.take_back_mail(&commission).await;
                 let delivery = outcome_delivery(&commission, (assignee, unread), &self.hub);
                 let receipt = self
                     .mail_requester(&commission, delivery)
@@ -1745,9 +1745,10 @@ impl<S: MailStore> Router<S> {
         }
     }
 
-    /// Fails every commission past its deadline, takes back the leases on
-    /// them, and mails every requester the outcome it is owed. Answers when
-    /// to look again: the next deadline, or sooner while an outcome waits.
+    /// Fails every commission past its deadline or whose request is lost,
+    /// takes back the leases on them, and mails every requester the outcome
+    /// it is owed. Answers when to look again: the next deadline, or sooner
+    /// while an outcome waits.
     async fn expire_commissions(self: &Arc<Self>) -> Option<u64> {
         let ledger = self.ledger().ok()?;
         let now = (self.options.clock)();
@@ -1935,6 +1936,12 @@ impl<S: MailStore> MailRouter<S> {
     }
 }
 
+/// Whether the queued `delivery` is about the commission `id`.
+fn is_about(delivery: &str, id: CommissionId) -> bool {
+    serde_json::from_str::<Delivery>(delivery)
+        .is_ok_and(|delivery| delivery.commission.is_some_and(|tag| tag.id == id))
+}
+
 /// Runs the owner's `job` on the history after everything queued before it.
 async fn owned<T: Send + 'static>(
     ledger: &HubHistory,
@@ -1951,7 +1958,7 @@ async fn owned<T: Send + 'static>(
 }
 
 /// Fails commissions as their deadlines pass on the hub's clock, for as
-/// long as `router` lives. A new deadline wakes it early.
+/// long as `router` lives. A new deadline or mail given up on wakes it early.
 pub(super) fn watch_deadlines<S: MailStore>(router: Weak<Router<S>>) {
     smol::spawn(async move {
         loop {
@@ -2074,7 +2081,7 @@ mod tests {
     const GUIDANCE_SPACING_MS: u64 = 30_001;
     const KEPT_LEASE: &str = "an interrupt must stop only the step and keep the lease";
     const TAKEN_BACK: &str =
-        "the hub must take back guidance it still queues once the commission finished";
+        "the hub must take back what it still queues for the assignee once the commission finished";
     const SPANNED: &str = "a claim must open the span, only a turn after an ended one resumes it, and its end must close it";
     const REQUESTER_OBSERVES: &str =
         "only the requester must observe how its commission finished, once";
@@ -4071,6 +4078,33 @@ mod tests {
                     .is_some_and(|text| text.contains(&unread)),
                 "{outcome:?}"
             );
+        }));
+    }
+
+    #[test_case(false; "by_its_requester")]
+    #[test_case(true; "by_the_owner")]
+    fn a_request_unread_when_its_commission_is_cancelled_is_taken_back(by_owner: bool) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            fixture.hub.set_paused(true).unwrap();
+            let requested = fixture.request(TEXT, None).await.unwrap().commission;
+            let assignee = fixture.agent(ASSIGNEE);
+            let waiting = || {
+                let mut state = lock(&fixture.hub.0.state);
+                state.store.queued(&assignee).unwrap().len()
+            };
+            assert_eq!(waiting(), 1);
+
+            if by_owner {
+                let cancelling =
+                    (fixture.hub).cancel_commission(requested.id, requested.revision, REASON);
+                cancelling.await.unwrap();
+            } else {
+                let cancelling = fixture.requester.cancel_commission(requested.id, REASON);
+                cancelling.await.unwrap();
+            }
+
+            assert_eq!(waiting(), 0, "{TAKEN_BACK}");
         }));
     }
 

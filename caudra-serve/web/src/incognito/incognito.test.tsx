@@ -9,6 +9,7 @@ import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { prefillText } from "@/status/prefill-words"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { TEST_PAGE } from "@/test/page"
+import { RELEASE, TEST_SPACES } from "@/test/spaces"
 import { Listeners, type Socket } from "@/transport/socket"
 import IncognitoTab, { ALLOW_ONCE, CLOSE_INCOGNITO, FOLLOW_UP, SEND, STOP } from "#web/incognito/incognito-tab"
 import SessionStarter, { START_INCOGNITO } from "#web/sessions/session-starter"
@@ -226,6 +227,19 @@ test("a turn streams its answer and tools, asks once for each permission, and ta
   expect(sockets[1]!.sent).toEqual([expect.objectContaining({ question: FOLLOW_UP_TEXT, history: [{ question: QUESTION, answer: ANSWER }] })])
   const asked = itemsOf(store.getState().incognito.getState()[id]!.session).filter((item) => item.type === "message" && item.role === "user")
   expect(asked).toMatchObject([{ text: QUESTION }, { text: FOLLOW_UP_TEXT }])
+})
+
+test("what a space blocks can be allowed from an incognito chat", async () => {
+  const { store, sockets } = setup()
+  store.setState({ spaces: TEST_SPACES })
+  const { container } = render(store, chatTab(store).view)
+  await settle()
+  const refusal = { refusal: "blocked", part: "tool", item: TOOL, by: { space: { id: RELEASE, name: "Release" } } }
+  const meta = { caudra: { toolName: TOOL, output: { Plain: { text: "", state: { refusal } } } } }
+  act(() => sockets[0]!.open())
+  act(() => sockets[0]!.say({ type: "session", update: { sessionUpdate: "tool_call", toolCallId: "c1", title: TOOL, status: "failed", _meta: meta } }))
+  await act(async () => { await import("#web/spaces/refusal-card") })
+  expect(container.querySelector('[data-testid="refusal-allow"]')?.textContent).toBe("Allow in Release")
 })
 
 test("the prompt's prefill shows over the composer, and its focus moves to the prompt as the answer starts", async () => {

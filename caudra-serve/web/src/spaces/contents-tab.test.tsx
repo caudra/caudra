@@ -19,12 +19,13 @@ import {
   sharedItems,
   sharedWith,
   SHARES_BROWSER,
+  SPACE_GONE,
   STOP_SHARING,
   stoppedSharing,
   TRY_AGAIN,
 } from "@/spaces/text"
 import { NO_COMPUTERS } from "@/store/computers"
-import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, type SpacesHub } from "@/test/spaces"
+import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
 const READ_HERE = `${belongsTo("Caudra")} · read only`
 
@@ -135,6 +136,22 @@ test.each<[string, Partial<SpaceItem>]>([
   hub.items = { revision: 13, items: [{ ...CAUDRA_PROJECT, ...same }] }
   await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
   expect(shows("space-changed")).toBe(true)
+})
+
+test("a chosen space that is gone is said in the dialog alone, until another is chosen", async () => {
+  const said = toastsSaid()
+  const hub = holding([PROFILE], { write: () => unknownSpace(CLIENT) })
+  await openContents(hub)
+  await pick(PROFILE, MOVE_ITEM)
+  await choose(testId("space-item-into"), "Client")
+  hub.view = WITHOUT_CLIENT
+  await pause()
+  expect([testId("space-edit-failed")?.textContent, said()]).toEqual([SPACE_GONE, []])
+
+  hub.write = saves(CAUDRA)
+  await choose(testId("space-item-into"), "Caudra")
+  await pause()
+  expect([shows("space-edit-failed"), saveButton().disabled]).toEqual([false, false])
 })
 
 test("the focus goes back to its row after a dialog, and to the tab when that row is gone", async () => {

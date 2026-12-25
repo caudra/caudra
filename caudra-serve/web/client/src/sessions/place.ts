@@ -3,6 +3,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { startRoots } from "@/nodes/routing"
 import { checkouts, type Project } from "@/projects/api"
 import { GENERAL } from "@/spaces/api"
+import { projectInPickedSpace } from "@/spaces/scope"
 import { everyProject, projectsOf, sessionNode, type AppState } from "@/store"
 
 /** Where a session may start on a machine: its projects, and the roots it shares that none of them covers. */
@@ -35,17 +36,19 @@ export function latestCheckout(projects: Project[]): SessionPlace | null {
 }
 
 /** Where a new session starts unless the user picks elsewhere: `place` when
- * it names a directory, else the picked sidebar row, else the latest checkout
- * the picked space may use, else the focused chat's directory, else the
- * checkout whose sessions changed last. */
+ * it names a directory, else the picked sidebar row, else the focused chat's
+ * directory, else the checkout whose sessions changed last. In a picked space
+ * it is the latest checkout that this space may use, else the latest that a
+ * space in it may, else none, as every other folder is another space's. */
 export function defaultPlace(state: AppState, place?: Partial<SessionPlace>): SessionPlace | null {
   if (place?.cwd !== undefined) return { node: place.node ?? SELF_NODE, cwd: place.cwd }
   const node = place?.node
   if (state.group !== null && (node === undefined || node === nodeOf(state.group))) return { node: nodeOf(state.group), cwd: state.group.root }
   const { space } = state
   const projects = node === undefined ? everyProject(state) : projectsOf(state, node) ?? []
-  const usable = space === null ? null : latestCheckout(projects.filter(({ spaces = [GENERAL] }) => spaces.includes(space)))
-  if (usable !== null) return usable
+  if (space !== null) {
+    return latestCheckout(projects.filter(({ spaces = [GENERAL] }) => spaces.includes(space))) ?? latestCheckout(projects.filter((project) => projectInPickedSpace(state, project)))
+  }
   const active = state.activeSessionId === null ? undefined : state.sessions[state.activeSessionId]
   if (active?.cwd && (node === undefined || node === sessionNode(state, state.activeSessionId))) return { node: sessionNode(state, state.activeSessionId), cwd: active.cwd }
   return latestCheckout(projects)

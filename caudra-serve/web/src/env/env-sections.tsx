@@ -79,9 +79,10 @@ import {
 } from "@/env/text"
 import { hostGroup, hostGroups, switchable, type NodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { GENERAL } from "@/spaces/api"
-import { divided, spaceOf } from "@/spaces/model"
+import { GENERAL, type SpaceId } from "@/spaces/api"
+import { divided } from "@/spaces/model"
 import { sharingSpace } from "@/spaces/place"
+import { spaceLabel } from "@/spaces/text"
 import { useApp } from "@/store"
 
 const STATUS_TONES: Record<LentStatus["state"], PillTone> = { active: "ok", overridden: "warn", unavailable: "muted", refused: "error" }
@@ -307,8 +308,16 @@ function SecretDialog({ env, target, onClose }: { env: NodeEnv; target: SecretTa
 interface SecretRow {
   name: string
   scope: SecretScope
+  /** A space other than General, whose sessions get the secret. */
+  space?: { id: SpaceId; path: string }
   session?: { id: string; title?: string | null; expiresAtMs: number; expired: boolean }
   hub?: SetRow["hub"]
+}
+
+/** Says whose sessions get a saved secret: all of them, or those of its space once there is one besides General. */
+function SavedFor({ space }: Pick<SecretRow, "space">) {
+  const label = useApp(({ spaces }) => (spaces !== null && divided(spaces) && spaceLabel(spaces, space?.id ?? GENERAL)) || space?.path || null)
+  return <StatusPill size="sm" label={inSpace(ALL_SESSIONS, label)} className={label === null ? undefined : "h-auto max-w-full whitespace-normal wrap-anywhere"} data-testid="env-secret-scope" />
 }
 
 function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows: readonly SecretRow[] }) {
@@ -316,7 +325,6 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
   const [target, setTarget] = useState<SecretTarget | null | undefined>(undefined)
   const [deleting, setDeleting] = useState<SecretRow | null>(null)
   const [moving, setMoving] = useState<SecretRow | null>(null)
-  const general = useApp(({ spaces }) => (spaces !== null && divided(spaces) && spaceOf(spaces, GENERAL)?.name) || null)
   const sharing = useApp(useShallow((state) => Object.fromEntries(rows.flatMap(({ session }) => (session ? [[session.id, sharingSpace(state, session.id)]] : [])))))
   const moveLabel = (session: string) => inSpace(MOVE, sharing[session] ?? null)
   const move = async (row: SecretRow, replace: boolean) => {
@@ -347,13 +355,13 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
       {rows.length === 0 ? <p className="text-sm text-muted-foreground">{NO_SECRETS}</p> : (
         <ul className="flex flex-col divide-y">
           {rows.map((row) => (
-            <li key={`${row.session?.id ?? ""}:${row.name}`} className={ROW} data-testid="env-secret" data-name={row.name} data-session={row.session?.id}>
+            <li key={`${(row.session ?? row.space)?.id ?? ""}:${row.name}`} className={ROW} data-testid="env-secret" data-name={row.name} data-session={row.session?.id}>
               <span className={NAME_TEXT}>{row.name}</span>
               {row.session
                 ? node === SELF_NODE
                   ? <Link to="/sessions/$sessionId" params={{ sessionId: row.session.id }} className="text-xs text-primary underline-offset-2 hover:underline" data-testid="env-secret-scope">{sessionScope(row.session.title, row.session.id)}</Link>
                   : <StatusPill size="sm" label={sessionScope(row.session.title, row.session.id)} data-testid="env-secret-scope" />
-                : <StatusPill size="sm" label={inSpace(ALL_SESSIONS, general)} data-testid="env-secret-scope" />}
+                : <SavedFor space={row.space} />}
               {row.session && <StatusPill size="sm" tone={row.session.expired ? "error" : "muted"} label={row.session.expired ? EXPIRED : timeLeft(row.session.expiresAtMs, now)} data-testid="env-secret-expiry" />}
               <HubUsePill hub={row.hub} />
               {env.canWrite && <span className="ml-auto"><RowMenu label={ACTIONS_FOR(row.name)} actions={actions(row)} testId="env-secret-menu" /></span>}
@@ -459,6 +467,7 @@ function ForwardedSection({ env, report }: { env: NodeEnv; report: Pick<EnvReply
 export function EnvSections({ env, node, report }: { env: NodeEnv; node: NodeId; report: EnvReply }) {
   const secrets: SecretRow[] = [
     ...report.remembered.map((row): SecretRow => ({ name: row.name, scope: "remembered", hub: row.hub })),
+    ...report.space_secrets.map((row): SecretRow => ({ name: row.name, scope: { space: row.space }, space: { id: row.space, path: row.path } })),
     ...report.session_secrets.map((row): SecretRow => ({
       name: row.name, scope: { session: row.session_id }, session: { id: row.session_id, title: row.title, expiresAtMs: row.expires_at_ms, expired: row.expired },
     })),

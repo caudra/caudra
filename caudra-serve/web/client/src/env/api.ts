@@ -3,6 +3,7 @@ import { z } from "zod"
 import { outcomeSchema, type NodeOutcome } from "@/hub-provider-accounts/api"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const JSON_TYPE = "application/json"
@@ -73,6 +74,8 @@ const hostRowSchema = z.object({ name: z.string(), source: envSourceSchema, forw
 export type HostRow = z.infer<typeof hostRowSchema>
 
 const rememberedSchema = z.object({ name: z.string(), hub: hubUseSchema.nullish() })
+/** A saved secret of a space other than General. `path` names that space where this browser does not know it. */
+const spaceSecretSchema = z.object({ name: z.string(), space: z.string(), path: z.string() })
 const sessionSecretSchema = z.object({ name: z.string(), session_id: z.string(), title: z.string().nullish(), expires_at_ms: z.number(), expired: z.boolean() })
 
 /** How a variable the hub lends fares on the node: in use, beaten by the node's own value, waiting for the link, or
@@ -95,6 +98,7 @@ const envReplySchema = z.object({
   pass: z.array(passRowSchema),
   host: z.array(hostRowSchema),
   remembered: z.array(rememberedSchema),
+  space_secrets: z.array(spaceSecretSchema).default([]),
   session_secrets: z.array(sessionSecretSchema),
   lent: z.array(lentRowSchema),
 })
@@ -109,8 +113,8 @@ export type EnvOp =
   | { op: "forward"; name: string }
   | { op: "unforward"; name: string }
 
-/** Where a secret lives: every session, or one session's tree. */
-export type SecretScope = "remembered" | { session: string }
+/** Where a secret lives: every session of General, every session of another space, or one session's tree. */
+export type SecretScope = "remembered" | { space: SpaceId } | { session: string }
 
 const revisionSchema = z.object({ revision: z.string() })
 const revealedSchema = z.object({ value: z.string() })

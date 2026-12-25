@@ -273,7 +273,7 @@ function refusalsIn(output: ToolOutput | DeferredOutput | null): { refusal: Refu
   return state.success ? [{ refusal: state.data.refusal, text: output.Plain.text }] : []
 }
 
-/** What the limits of spaces refused of `call` and of the calls it ran, each distinct refusal once. */
+/** What the limits of spaces refused of `call` and of the calls it ran, each distinct refusal once and with its last error. */
 export function refusalsOf({ structured }: Pick<ToolCallState, "structured">): CallRefusal[] {
   const distinct = new Map<string, CallRefusal>()
   for (const { refusal, text } of refusalsIn(structured?.output ?? null)) {

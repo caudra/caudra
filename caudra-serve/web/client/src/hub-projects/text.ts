@@ -51,7 +51,9 @@ export const looksAlike = (from: string, into: string) => `${from} and ${into} l
 export const belongsTo = (folder: string, project: string, home: string) => `Does "${folder}" belong to the project "${project}" in "${home}"?`
 export const CHOICE_REMEMBERED = "Caudra will remember your choice for this folder."
 export const yesUse = (home: string) => `Yes, use ${home}`
-export const USE_GENERAL = "No, use General"
+export const noUse = (space: string) => `No, use ${space}`
+export const USE_GENERAL = noUse("General")
+export const USE_PICKED = noUse("the space you picked")
 
 /** What a folder's badge says: how it is bound, or why it is not. */
 export function folderStateLabel(state: BindingState, decidedBy?: DecidedBy): string {

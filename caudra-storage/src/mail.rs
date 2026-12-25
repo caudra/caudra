@@ -494,10 +494,12 @@ impl MailQueue {
     }
 
     /// Records why the last delivery attempt of an unadmitted row failed,
-    /// which lists it in the inbox as a queue problem.
+    /// which lists it in the inbox as a queue problem. Answers whether that
+    /// is news.
     pub fn note_problem(&self, id: i64, reason: &str) -> Result<bool, SessionError> {
         Ok(self.database.connection().execute(
-            "UPDATE mail_queue SET problem = ?2 WHERE id = ?1 AND admission IS NULL",
+            "UPDATE mail_queue SET problem = ?2
+             WHERE id = ?1 AND admission IS NULL AND problem IS NOT ?2",
             params![id, reason],
         )? > 0)
     }
@@ -511,6 +513,8 @@ impl MailQueue {
         // the busy timeout instead of upgrading a read snapshot.
         let transaction = self.database.connection().unchecked_transaction()?;
         if admission.status == AdmissionStatus::Held {
+            // What kept the mail in the queue is not why the receiver holds it.
+            transaction.execute("UPDATE mail_queue SET problem = NULL WHERE id = ?1", [id])?;
             transaction.execute(
                 &format!("{ROW_EVENTS} id = ?5 AND admission IS NOT ?2"),
                 params![
@@ -1181,6 +1185,7 @@ mod tests {
             status,
             ..admission(TOKEN)
         };
+        assert!(queue.note_problem(row, REASON).unwrap());
 
         assert!(queue.mark_admitted(row, &admitted).unwrap());
         assert!(queue.mark_admitted(row, &admitted).unwrap());
@@ -1191,7 +1196,20 @@ mod tests {
             assert_eq!(*kind, EventKind::Held);
             assert_eq!(body["row"], row);
             assert_eq!(body["message_id"], MESSAGE);
+            assert_eq!(body["reason"], Value::Null, "the queue's reason is over");
         }
+    }
+
+    #[test]
+    fn a_problem_is_news_only_when_its_reason_changes() {
+        let (_temp, _state, mut queue) = fixture();
+        let agent = pin(&mut queue, ALIAS, false);
+        let row = enqueue(&mut queue, agent, MESSAGE);
+        assert!(queue.note_problem(row, REASON).unwrap());
+        assert!(!queue.note_problem(row, REASON).unwrap());
+        assert!(queue.note_problem(row, REFUSED).unwrap());
+        queue.mark_admitted(row, &admission(TOKEN)).unwrap();
+        assert!(!queue.note_problem(row, REASON).unwrap(), "it is admitted");
     }
 
     #[test_case(OutcomeKind::Expired; "expired")]

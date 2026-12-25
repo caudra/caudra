@@ -45,6 +45,7 @@ use crate::commissions::{CommissionView, view};
 use crate::link::{LinkHub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
+use crate::spaces::Owner;
 
 pub(crate) const INBOX_PATH: &str = "/api/inbox";
 pub(crate) const INBOX_SUMMARY_PATH: &str = "/api/inbox/summary";
@@ -803,6 +804,7 @@ async fn review_work(
 /// wait until its budget starts over, so the inbox asks no more until then.
 async fn put_off(
     State(state): State<Arc<AppState>>,
+    _: Owner,
     Path(space): Path<SpaceId>,
 ) -> Result<StatusCode, MailError> {
     let mail = service(&state)?;
@@ -841,21 +843,22 @@ fn linked(state: &AppState) -> Result<Arc<LinkHub>, MailError> {
 mod tests {
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::{BudgetPeriod, Limits};
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
+    use caudra_storage::spaces::{ALL_SPACES, NewSpace, SpaceSpend};
     use tempfile::TempDir;
 
     use super::*;
 
     const TESTER: &str = "tester";
     const SPACE: &str = "Release";
+    const DAILY_USD: f64 = 1.0;
 
     /// The date moved back a day stands in for a period that is over.
     #[test]
     fn later_hides_the_entry_until_the_next_period() {
         let directory = TempDir::new().unwrap();
         let state = StateDir::from_path(directory.path().to_path_buf());
-        let nothing_left = Budget {
-            usd: Some(0.0),
+        let budget = Budget {
+            usd: Some(DAILY_USD),
             tokens: None,
             per: BudgetPeriod::Day,
         };
@@ -863,13 +866,15 @@ mod tests {
             name: SPACE.to_owned(),
             parent: ALL_SPACES,
             limits: Limits {
-                budget: Some(nothing_left),
+                budget: Some(budget),
                 ..Limits::default()
             },
             default_mode: None,
         };
         let database = SessionDatabase::open_state(&state).unwrap();
         let space = database.spaces().create(space, TESTER).unwrap().id;
+        let spent = SpaceSpend::new(DAILY_USD, 0);
+        database.spaces().charge(space, spent).unwrap();
         let budgets = SpentBudgets::new(state, watch::Sender::new(0));
 
         assert!(budgets.put_off(space).unwrap());

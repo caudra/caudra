@@ -108,15 +108,16 @@ impl<S: MailStore> RouterState<S> {
                     .get(&subscriber.alias)
                     .is_some_and(|owner| owner.listed);
                 let reason = if agent.lifecycle == Lifecycle::Paused {
-                    Some(AGENT_PAUSED)
+                    Some(AGENT_PAUSED.to_owned())
                 } else if !revision.definition.enabled {
-                    Some(AGENT_DISABLED)
+                    Some(AGENT_DISABLED.to_owned())
                 } else if self.paused {
-                    Some(HUB_PAUSED)
+                    Some(HUB_PAUSED.to_owned())
                 } else if self.wakes.host().is_none() {
-                    Some(NO_WAKER)
+                    Some(NO_WAKER.to_owned())
                 } else {
-                    None
+                    let held = self.check_home(&agent.id).err();
+                    held.map(|refusal| refusal.reason().to_owned())
                 };
                 Some(Registered {
                     agent: RegisteredAgent {
@@ -126,7 +127,7 @@ impl<S: MailStore> RouterState<S> {
                         cwd: revision.definition.cwd,
                         live,
                         wakeable: reason.is_none(),
-                        reason: reason.map(str::to_owned),
+                        reason,
                     },
                     node: agent.node,
                 })
