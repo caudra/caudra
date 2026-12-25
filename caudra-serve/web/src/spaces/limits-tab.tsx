@@ -1,10 +1,11 @@
-import { useId, useState, type ReactNode } from "react"
+import { useId, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { cn } from "cn"
 import { ShieldAlertIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { Group } from "#web/spaces/parts"
 import { useSaveNow } from "#web/spaces/saved"
 import { nextSearch, SPACES_PAGE } from "#web/spaces/search"
 import { MODES, type SpacesView, type SpaceView } from "@/spaces/api"
@@ -33,16 +34,6 @@ import { remoteMachines, useApp } from "@/store"
 const UNSET = "unset"
 const LINK = "inline-flex items-center underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11"
 const ROW = "grid items-start gap-x-3 py-2"
-
-function Group({ title, children }: { title: string; children: ReactNode }) {
-  const id = useId()
-  return (
-    <section aria-labelledby={id} className="flex flex-col">
-      <h3 id={id} className="text-xs font-medium text-muted-foreground">{title}</h3>
-      {children}
-    </section>
-  )
-}
 
 /** The mode new sessions of the space start in, saved as it is chosen, and the machines that start them lower. */
 function StartingMode({ space, readOnly }: { space: SpaceView; readOnly: boolean }) {

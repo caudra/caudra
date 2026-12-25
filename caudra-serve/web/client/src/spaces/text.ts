@@ -1,6 +1,7 @@
 import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
-import { GENERAL, type AffectedSession, type ItemSet, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { UNTITLED } from "@/sessions/send-to"
+import { GENERAL, type Access, type AffectedSession, type ItemKind, type ItemSet, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { partOf, PARTS, pausedBy, spaceOf, type Part, type PartValues } from "@/spaces/model"
 import type { Budget, Period } from "@/spaces/refusal"
 
@@ -32,8 +33,20 @@ export const LIMIT_EVERYTHING = "Set limits for everything"
 export const HOLDS_EVERYWHERE = "These limits hold in every space."
 export const CHANGE_ON_HUB = "Change spaces on the hub that manages this machine."
 export const managedBy = (hub: string) => `Managed by ${hub}`
+export const TAB_NAMES = { limits: "Limits", contents: "Contents", activity: "Activity" }
+export const DETAILS = "Details"
+export const CHOOSE_SPACE = "Choose a space"
+export const moreFor = (name: string) => `More actions for ${name}`
 
+export const PAUSE = "Pause"
 export const PAUSED = "Paused"
+export const PAUSE_DETAIL = "This stops the work in it and in the spaces inside it. Nothing starts there until you resume it."
+export const RESUME = "Resume"
+export const pauseTitle = (space: string) => `Pause ${space}?`
+export const pausedSpace = (space: string) => `Paused ${space}.`
+export const pausedByText = (space: string) => `Paused by ${space}`
+export const resumeNamed = (space: string) => `${RESUME} ${space}`
+export const resumedSpace = (space: string) => `Resumed ${space}.`
 export const SHOW_SESSIONS = "Show the sessions on Home"
 export const runningText = (count: number) => `${count} running`
 export const waitingText = (count: number) => `${count} waiting`
@@ -79,6 +92,79 @@ export const OFFLINE_SPENDING = "An offline machine can spend what remained when
 export const NOT_DOLLARS = "Write the dollars as a number, such as 20 or 7.50."
 export const NOT_TOKENS = "Write the tokens as a whole number, such as 5,000,000."
 
+export const NEW_SPACE = "New space"
+export const NEW_SPACE_INSIDE = "New space inside"
+export const NAME = "Name"
+export const INSIDE = "Inside"
+export const INSIDE_HINT = "It follows the limits of the space it is in."
+export const THEIR_SESSIONS_COME = "Their sessions, boards and notes come along."
+export const COMPUTERS_ONLY = "Commands only in computers"
+export const COMPUTERS_ONLY_DETAIL =
+  "Blocks the shell, the file tools and local MCP servers on this machine. Agents can still run commands in computers and make documents here."
+export const PREFERENCES = "Include your general preferences"
+export const PREFERENCES_DETAIL = "Agents here can read the notes in your default memory. They cannot change them."
+export const STARTS_IN_YOLO = "New sessions here start in YOLO. You can change this in the limits."
+export const CREATE_SPACE = "Create space"
+export const createdSpace = (space: string) => `Created ${space}.`
+
+export const RENAME = "Rename"
+export const renameTitle = (space: string) => `${RENAME} ${space}`
+export const renamedSpace = (before: string, after: string) => `Renamed ${before} to ${after}.`
+export const MOVE = "Move"
+export const MOVE_SPACE = "Move into another space…"
+export const moveSpaceTitle = (space: string) => `${MOVE} ${space} into`
+export const movedSpace = (space: string, into: string) => `Moved ${space} into ${into}.`
+export const DELETE = "Delete…"
+export const DELETE_SPACE = "Delete space"
+export const DELETE_DETAIL = "Its projects, sessions, inner spaces and everything else in it move to the space you choose. Its limits and its budget go away. You cannot undo this."
+export const MOVE_EVERYTHING_TO = "Move everything to"
+export const deleteTitle = (space: string) => `Delete ${space}?`
+export const deletedSpace = (space: string) => `Deleted ${space}.`
+
+export const KIND_NAMES: Record<ItemKind, string> = {
+  project: "Projects",
+  memory: "Memory collections",
+  computer: "Computers",
+  browser_profile: "Browser profiles",
+  agent: "Agents",
+  topic: "Topics",
+  app: "Apps",
+  secret: "Saved secrets",
+}
+export const ON_THIS_MACHINE = "On this machine"
+export const BELONGS_HERE = "Belongs here"
+export const SHARED_HERE = "Shared with this space"
+export const belongsTo = (space: string) => `Belongs to ${space}`
+export const sharedWith = (spaces: string[]) => `Shared with ${listText(spaces)}`
+export const HOLDS_NOTHING = "This space holds nothing yet."
+export const READING_CONTENTS = "Reading the contents…"
+export const CONTENTS_FAILED = "The contents could not be loaded."
+export const ADD = "Add"
+export const ADD_ITEMS = "Add items"
+export const addTitle = (space: string) => `Add to ${space}`
+export const MOVE_OR_SHARE = "Move or share"
+export const ADD_WAYS = { move: "Move here", share: "Share here" }
+export const NOTHING_TO_ADD = { move: "There is nothing to move here.", share: "There is nothing to share here." }
+export const MOVE_ITEM = "Move to another space…"
+export const moveItemTitle = (item: string) => `${MOVE} ${item} to`
+export const movedItems = (items: string[], space: string) => `Moved ${listText(items)} to ${space}.`
+export const ITS_SESSIONS_COME = "Its sessions, boards and notes come along."
+export const SHARE = "Share"
+export const SHARE_ITEM = "Share with another space…"
+export const ACCESS = "Access"
+export const ACCESS_NAMES: Record<Access, string> = { use: "Can use", read: "Read only" }
+export const SHARES_BROWSER = "Sharing a project also shares its browser, with everything you are signed in to there."
+export const shareItemTitle = (item: string) => `${SHARE} ${item} with`
+export const sharedItems = (items: string[], space: string) => `Shared ${listText(items)} with ${space}.`
+export const STOP_SHARING = "Stop sharing"
+export const stopSharingTitle = (item: string, space: string) => `${STOP_SHARING} ${item} with ${space}?`
+export const stoppedSharing = (item: string, space: string) => `Stopped sharing ${item} with ${space}.`
+
+export const CHANGES = "Changes"
+export const NO_CHANGES = "Nothing was changed here yet."
+export const READING_CHANGES = "Reading the changes…"
+export const CHANGES_FAILED = "The changes could not be loaded."
+export const SHOW_OLDER = "Show older"
 export const UNDO = "Undo"
 export const UNDO_CHANGE = "Undo this change?"
 export const UNDID = "Undid the change."
@@ -170,7 +256,7 @@ export function spendText({ spent, limits: { budget } }: SpaceView): string {
 
 /** What a change takes from an open session in the space at `path`, which a space still to be made does not have. */
 export function affectedText({ name, loses, stops }: AffectedSession, path?: string): string {
-  const session = path === undefined ? name : `${name} in ${path}`
+  const session = `${name || UNTITLED}${path === undefined ? "" : ` in ${path}`}`
   return stops ? `${session} stops.` : `${session} loses ${listText(loses)}.`
 }
 

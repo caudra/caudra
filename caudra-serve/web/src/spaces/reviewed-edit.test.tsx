@@ -2,8 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act, useState } from "react"
 
 import { PREVIEW_DELAY_MS, problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
-import { click, flush, mount, pause, saveButton, testId, type, unmount } from "#web/test/spaces"
-import { toastsFromNow } from "#web/test/toasts"
+import { buttonNamed, click, flush, mount, pause, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
 import type { Limits, Written } from "@/spaces/api"
 import { partOf, spaceOf, withPart } from "@/spaces/model"
 import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, TRY_AGAIN } from "@/spaces/text"
@@ -101,7 +100,7 @@ test.each<[string, Limits, boolean]>([
   await pause()
   hub.view = withSpace(TEST_SPACES, RELEASE, { limits })
   await act(async () => store.getState().refreshSpaces())
-  expect(testId("space-changed") !== null).toBe(told)
+  expect(shows("space-changed")).toBe(told)
   expect(saveButton().disabled).toBe(true)
   await pause()
   expect(saveButton().disabled).toBe(false)
@@ -122,7 +121,7 @@ test("who a change affects shows below the editor, or that it affects nobody", a
   await draft("browser")
   await pause()
   expect(testId("space-review")?.textContent).toContain(NOTHING_USED)
-  expect(testId("space-review-affected")).toBeNull()
+  expect(shows("space-review-affected")).toBe(false)
 })
 
 test("a value the server does not take is told at its field, and nothing can be saved", async () => {
@@ -130,17 +129,17 @@ test("a value the server does not take is told at its field, and nothing can be 
   await draft(" ")
   await pause()
   expect(testId("problem")?.textContent).toBe(BAD_NAME)
-  expect([testId("space-edit-failed"), saveButton().disabled]).toEqual([null, true])
+  expect([shows("space-edit-failed"), saveButton().disabled]).toEqual([false, true])
 })
 
 test("a space that is gone is said, and the spaces are read again without it", async () => {
-  const shown = toastsFromNow()
+  const said = toastsSaid()
   const hub = spacesHub({ write: () => refused(NOT_FOUND, { error: GONE_TEXT, kind: "unknown_space" }) })
   await open(hub)
   const before = hub.read.length
   await draft("shell")
   await pause()
-  expect(shown().map((entry) => "title" in entry && entry.title)).toEqual([GONE_TEXT])
+  expect(said()).toEqual([[GONE_TEXT, false]])
   expect(hub.read.length).toBe(before + 1)
 })
 
@@ -153,7 +152,7 @@ test("a preview that no server answered can be asked for again", async () => {
   const failed = testId("space-edit-failed")!
   expect(failed.textContent).toBe("Network error")
   down = false
-  await click([...document.querySelectorAll("button")].find((button) => button.textContent === TRY_AGAIN) ?? null)
+  await click(buttonNamed(TRY_AGAIN))
   await pause()
-  expect([testId("space-edit-failed"), saveButton().disabled]).toEqual([null, false])
+  expect([shows("space-edit-failed"), saveButton().disabled]).toEqual([false, false])
 })
