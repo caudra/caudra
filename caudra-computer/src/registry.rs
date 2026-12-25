@@ -856,13 +856,9 @@ impl Computers {
         };
         let mut spec = create_spec(&request.name, &image.reference, &settings, &self.config)?;
         if let Some(policy) = request.firewall {
-            if request.created_by != USER_CREATOR
-                || !self.backend.supports_firewall()
-                || spec.firewall.is_none()
-            {
+            if !self.backend.supports_firewall() || spec.firewall.is_none() {
                 return Err(RegistryError::Invalid(
-                    "A starting firewall requires a user launch with a managed network device."
-                        .to_owned(),
+                    "A starting firewall requires a managed network device.".to_owned(),
                 ));
             }
             spec.firewall = Some(policy.normalize()?.policy);

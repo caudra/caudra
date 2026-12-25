@@ -664,7 +664,12 @@ impl Computers {
             Mode::Offline => mirrors.rules.clone(),
             Mode::Restricted => policy.rules.iter().chain(&mirrors.rules).cloned().collect(),
         };
-        let widened = Policy::restricted(rules).normalize()?.policy;
+        let widened = Policy {
+            denied_hosts: policy.denied_hosts,
+            ..Policy::restricted(rules)
+        }
+        .normalize()?
+        .policy;
         self.set_mirrors(id, boot, saved.revision, Some(widened.to_json()?), &widened)
             .await
             .map(Some)
@@ -742,7 +747,12 @@ impl Computers {
                 self.apply_to_one(target, policy, source).await
             }
             FirewallAction::Block { target } => {
-                let policy = Policy::offline();
+                let saved = self.stored_firewall(target.id).await?;
+                let denied = saved.and_then(|saved| Policy::parse(&saved.policy).ok());
+                let policy = Policy {
+                    denied_hosts: denied.map(|saved| saved.denied_hosts).unwrap_or_default(),
+                    ..Policy::offline()
+                };
                 let source = FirewallSource::Own(policy.to_json()?);
                 self.apply_to_one(target, policy, source).await
             }
