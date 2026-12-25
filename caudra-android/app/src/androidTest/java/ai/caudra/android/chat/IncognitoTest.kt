@@ -6,7 +6,9 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -16,6 +18,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -62,11 +66,18 @@ class IncognitoTest {
     private fun done(id: String, output: String) = session(
         """{"sessionUpdate":"tool_call_update","toolCallId":"$id","status":"completed","_meta":{"caudra":{"output":$output}}}""")
 
+    @Test fun anEmptyChatIsReadyForTyping() {
+        ui.setContent { CaudraTheme { Incognito(chat) {} } }
+        ui.waitForIdle()
+        ui.onNode(hasSetTextAction()).assertIsFocused()
+    }
+
     @Test fun toolCallsLookAsTheyDoInRegularChats() {
         ui.setContent { CaudraTheme { Incognito(chat) {} } }
         ui.runOnIdle {
             chat.draft("Where is **main**?")
             chat.send()
+            WindowCompat.getInsetsController(ui.activity.window, ui.activity.window.decorView).hide(WindowInsetsCompat.Type.ime())
         }
         ui.waitUntil(5_000) { connected.isCompleted }
         ui.runOnIdle {

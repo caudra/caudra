@@ -298,6 +298,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         if (foreground) {
             client.resumeNetwork()
             push.foreground(true)
+            mutable.update { it.copy(offline = false) }
             refresh()
         } else {
             push.foreground(false)

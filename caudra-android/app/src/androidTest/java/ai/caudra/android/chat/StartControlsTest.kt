@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -67,6 +69,25 @@ class StartControlsTest {
         ui.onNodeWithText("One · low · Permissions: Default").assertIsDisplayed()
         ui.onNodeWithContentDescription("Session controls").performClick()
         for (option in listOf("Model", "Effort", "Permissions")) ui.onNodeWithText(option).assertIsEnabled()
+    }
+
+    @Test fun typingStartsOnceTheProjectIsKnown() {
+        val state = mutableStateOf(ChatState(Phase.Connecting))
+        var started = 0
+        val typing = mutableStateOf<(() -> Unit)?>(null)
+        typing.value = {
+            started++
+            typing.value = null
+        }
+        ui.setContent { CaudraTheme {
+            Chat(state.value, Draft(), {}, emptyList(), {}, controller, project = null, onBack = {}, queue = {},
+                handoff = null, startPrivate = null, onReview = null, onNext = null, onSwitch = null, session = null, presented = null, typing = typing.value) {}
+        } }
+        ui.runOnIdle { assertEquals(0, started) }
+        state.value = ChatState(Phase.Connecting, places = listOf(project), place = project)
+        ui.waitForIdle()
+        ui.onNode(hasSetTextAction()).assertIsFocused()
+        assertEquals(1, started)
     }
 
     @Test fun incognitoRemembersModelEffortAndConfirmedPermissions() {

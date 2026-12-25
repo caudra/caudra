@@ -52,6 +52,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.PlatformTextInputInterceptor
 import androidx.compose.ui.text.font.FontFamily
@@ -95,6 +97,7 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
     var discard by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
+    val field = remember { FocusRequester() }
     val ask = state.permissions.firstOrNull()
     val back = { hide(state.turns.isEmpty() && state.draft.isEmpty()) }
     BackHandler(onBack = back)
@@ -119,7 +122,8 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
                 state.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
                 Row(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(state.draft, chat::draft, Modifier.weight(1f), maxLines = 5,
+                    if (state.turns.isEmpty()) TypeAtOnce(field)
+                    OutlinedTextField(state.draft, chat::draft, Modifier.weight(1f).focusRequester(field), maxLines = 5,
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                         label = { Text("Ask in incognito") }, shape = RoundedCornerShape(20.dp))
                     if (state.running) FilledIconButton(chat::stop) { Icon(Icons.Rounded.Stop, "Stop") }

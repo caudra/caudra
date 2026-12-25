@@ -1,0 +1,12 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+    <LinearLayout android:id="@android:id/background" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_gravity="center"
+        android:minHeight="56dp" android:gravity="center_vertical" android:paddingStart="8dp" android:paddingEnd="4dp" android:background="@drawable/widget_pill">
+        <ImageView android:layout_width="40dp" android:layout_height="40dp" android:padding="7dp"
+            android:background="@drawable/widget_mark" android:src="@drawable/ic_progress_caudra" android:importantForAccessibility="no" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="12dp"
+            android:maxLines="1" android:ellipsize="end" android:text="@string/widget_ask" android:textColor="@color/widget_ink" android:textSize="16sp" />
+        <ImageView android:id="@+id/incognito" android:layout_width="48dp" android:layout_height="48dp" android:padding="12dp"
+            android:background="@drawable/widget_button" android:src="@drawable/widget_incognito" android:contentDescription="@string/widget_incognito" />
+    </LinearLayout>
+</FrameLayout>

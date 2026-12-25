@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 
 internal const val NEW_SESSION = "new-session"
+internal const val INCOGNITO = "incognito"
 internal const val SHORTCUT_ID = "shortcutId"
 private const val SHARE_CATEGORY = "ai.caudra.android.category.SHARE_TO_CHAT"
 private const val RECENT_CHATS = 3
@@ -24,7 +25,23 @@ private val sessionId = Regex("[a-zA-Z0-9_-]{1,128}")
 
 internal val Context.shortcutAction get() = "$packageName.SHORTCUT"
 
+/** What a new session does as soon as it shows. */
+internal enum class Begin {
+    Typing, Incognito;
+
+    companion object {
+        fun of(shortcut: String): Begin? = when (shortcut) {
+            NEW_SESSION -> Typing
+            INCOGNITO -> Incognito
+            else -> null
+        }
+    }
+}
+
 internal data class ChatShortcut(val id: String, val label: String)
+
+internal fun Context.shortcutIntent(id: String): Intent =
+    Intent(this, MainActivity::class.java).setAction(shortcutAction).putExtra(SHORTCUT_ID, id)
 
 private fun Session.shortcutId(server: Server) = "${server.id}/$key"
 
@@ -58,9 +75,8 @@ internal suspend fun Context.publishShortcuts(state: Flow<HubState>) {
             val stale = manager.dynamicShortcuts.map { it.id } - entries.map { it.id }.toSet()
             if (stale.isNotEmpty()) manager.removeDynamicShortcuts(stale)
             manager.dynamicShortcuts = entries.mapIndexed { rank, entry ->
-                val intent = Intent(this, MainActivity::class.java).setAction(shortcutAction).putExtra(SHORTCUT_ID, entry.id)
                 val icon = if (entry == start) R.drawable.shortcut_new else R.drawable.shortcut_chat
-                val builder = ShortcutInfo.Builder(this, entry.id).setIntent(intent).setShortLabel(entry.label).setRank(rank)
+                val builder = ShortcutInfo.Builder(this, entry.id).setIntent(shortcutIntent(entry.id)).setShortLabel(entry.label).setRank(rank)
                     .setIcon(Icon.createWithResource(this, icon))
                 if (entry != start) builder.setCategories(setOf(SHARE_CATEGORY))
                 builder.build()

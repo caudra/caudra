@@ -19,9 +19,12 @@
             </intent-filter>
         </service>
         <receiver android:name="ai.caudra.push.LiveDismissReceiver" android:exported="false" />
-        <receiver android:name=".notifications.TrackerDismissReceiver" android:exported="false" />
-        <activity android:name=".notifications.ActiveSessionsActivity" android:exported="false"
-            android:excludeFromRecents="true" android:taskAffinity="" android:launchMode="singleTop" />
+        <receiver android:name=".AskWidget" android:exported="false" android:label="@string/widget_ask">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/ask_widget" />
+        </receiver>
         <activity android:name="ai.caudra.push.AnswerActivity" android:exported="false" android:excludeFromRecents="true"
             android:taskAffinity="" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity android:name="ai.caudra.push.PushOpenActivity" android:exported="false" android:excludeFromRecents="true"
