@@ -460,20 +460,10 @@ impl PluginRuleStore {
     }
 
     pub fn snapshot(&self) -> Vec<PermissionRule> {
-        self.snapshot_without(&[])
+        self.lock().values().flatten().cloned().collect()
     }
 
-    /// Every rule but those the owners in `withheld` registered.
-    pub(super) fn snapshot_without(&self, withheld: &[&str]) -> Vec<PermissionRule> {
-        self.lock()
-            .iter()
-            .filter(|(owner, _)| !withheld.contains(&owner.as_ref()))
-            .flat_map(|(_, rules)| rules)
-            .cloned()
-            .collect()
-    }
-
-    fn source_snapshot(&self, withheld: &[&str]) -> Vec<ActivePolicyRule> {
+    fn source_snapshot(&self) -> Vec<ActivePolicyRule> {
         let _revision = self
             .edit_revision
             .read()
@@ -485,7 +475,6 @@ impl PluginRuleStore {
             .unwrap_or_else(|error| error.into_inner());
         rules
             .iter()
-            .filter(|(plugin, _)| !withheld.contains(&plugin.as_ref()))
             .flat_map(|(plugin, rules)| {
                 let source = sources.get(plugin).cloned();
                 rules.iter().cloned().map(move |rule| ActivePolicyRule {
@@ -1288,7 +1277,8 @@ impl PermissionManager {
     }
 
     /// The policy the picker shows but cannot revoke: `permissions.toml`, the
-    /// builtin project allows, and rules registered by trusted plugins.
+    /// builtin project allows, rules registered by trusted plugins, and those
+    /// for the folders of the memory the session sees.
     pub fn active_policy(&self) -> Vec<ActivePolicyRule> {
         let _context = self
             .context_revision
@@ -1321,9 +1311,15 @@ impl PermissionManager {
             rule,
             verified_local_source_locator: None,
         }));
+        entries.extend(self.plugin_rules.source_snapshot());
         entries.extend(
-            self.plugin_rules
-                .source_snapshot(&self.withheld_plugin_rules),
+            self.memory_rules()
+                .into_iter()
+                .map(|rule| ActivePolicyRule {
+                    origin: RuleOrigin::Plugin,
+                    rule,
+                    verified_local_source_locator: None,
+                }),
         );
         entries
     }
@@ -1356,8 +1352,8 @@ impl PermissionManager {
         Ok(())
     }
 
-    /// The configured, builtin, and plugin policy compiled against this
-    /// request, so one evaluator weighs it alongside the stored rules.
+    /// The configured, builtin, plugin, and memory policy compiled against
+    /// this request, so one evaluator weighs it alongside the stored rules.
     pub(super) fn configured_structured_rules(
         &self,
         request: &PermissionRequest,
@@ -1366,9 +1362,8 @@ impl PermissionManager {
         let project = self.project_cwd();
         let config = self.active_config_rules();
         let builtin = self.project().builtin_rules.clone();
-        let plugin = self
-            .plugin_rules
-            .snapshot_without(&self.withheld_plugin_rules);
+        let plugin = self.plugin_rules.snapshot();
+        let memory = self.memory_rules();
         let tagged = |origin| move |rule| (origin, rule);
         config
             .iter()
@@ -1379,7 +1374,7 @@ impl PermissionManager {
                     .filter(|_| include_builtin_allows)
                     .map(tagged(RuleOrigin::Builtin)),
             )
-            .chain(plugin.iter().map(tagged(RuleOrigin::Plugin)))
+            .chain(plugin.iter().chain(&memory).map(tagged(RuleOrigin::Plugin)))
             .map(|(origin, rule)| {
                 compile_configured_rule(rule, request, &project)
                     .map(|rule| rule.map(|rule| PolicyRule { origin, rule }))
@@ -1500,7 +1495,7 @@ impl PermissionManager {
             .map(|rule| (RuleOrigin::Config, rule))
             .chain(
                 self.plugin_rules
-                    .snapshot_without(&self.withheld_plugin_rules)
+                    .snapshot()
                     .into_iter()
                     .map(|rule| (RuleOrigin::Plugin, rule)),
             );

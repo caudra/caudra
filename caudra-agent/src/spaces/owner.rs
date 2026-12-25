@@ -1,0 +1,1666 @@
+//! What the owner reads and changes of the spaces. The web, the command line
+//! and the terminal all change them through [`edit`], which needs no server.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
+use std::path::Path;
+use std::sync::Arc;
+
+use caudra_config::limits::{Allowance, Level, LevelError, LimitPart, ModelUse, allow};
+use caudra_config::shell_env::GlobalShellEnvFile;
+use caudra_config::spaces::{Price, SpaceView};
+use caudra_storage::agents::AgentRegistry;
+use caudra_storage::auth::now_millis;
+use caudra_storage::chains::day_of;
+use caudra_storage::computers::ComputerStore;
+use caudra_storage::endpoint_usage::UsageClass;
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::memory_collections::Collection;
+use caudra_storage::messages::MessageLog;
+use caudra_storage::project_identity::ProjectId;
+use caudra_storage::project_registry::ProjectRegistryError;
+use caudra_storage::secrets::list_remembered_secrets;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
+use caudra_storage::spaces::limits::{BudgetPeriod, Limits};
+use caudra_storage::spaces::{
+    ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Revision, SpaceError,
+    SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
+};
+use caudra_storage::{StateClass, StateDir};
+use color_eyre::eyre;
+use serde::{Deserialize, Deserializer, Serialize};
+use thiserror::Error;
+
+use super::{InstalledNames, open, tool_warnings, used_tool};
+use crate::memory::visibility::shared_rows;
+use crate::projects::operator::{SessionsByFolder, bring_along, by_folder, move_with};
+use crate::secrets::scope::{DroppedSecret, hand_over_remembered};
+
+/// How many changes [`history`] answers at once.
+const HISTORY_PAGE: usize = 50;
+const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
+
+#[derive(Debug, Error)]
+pub enum OwnerError {
+    #[error("this space changed. Review it again before saving")]
+    Stale,
+    #[error(transparent)]
+    Space(#[from] SpaceError),
+    #[error(transparent)]
+    Limits(#[from] LevelError),
+    #[error("there is no {} {item:?}", words(*.kind))]
+    Unknown { kind: ItemKind, item: String },
+    /// What the spaces hold, or what a change needs besides them, cannot be
+    /// read.
+    #[error("{0}")]
+    Unreadable(String),
+}
+
+impl From<SessionError> for OwnerError {
+    fn from(error: SessionError) -> Self {
+        Self::Space(error.into())
+    }
+}
+
+impl From<ProjectRegistryError> for OwnerError {
+    fn from(error: ProjectRegistryError) -> Self {
+        match error {
+            ProjectRegistryError::Space(error) => Self::Space(error),
+            ProjectRegistryError::NotFound(project) => Self::Unknown {
+                kind: ItemKind::Project,
+                item: project.to_string(),
+            },
+            error => unreadable(error),
+        }
+    }
+}
+
+fn unreadable(error: impl Display) -> OwnerError {
+    OwnerError::Unreadable(error.to_string())
+}
+
+/// `text` as a sentence, with an initial capital and a final period.
+pub fn sentence(text: &impl Display) -> String {
+    let mut sentence = text.to_string();
+    if let Some(initial) = sentence.get_mut(..1) {
+        initial.make_ascii_uppercase();
+    }
+    if !sentence.ends_with(SENTENCE_ENDS) {
+        sentence.push('.');
+    }
+    sentence
+}
+
+/// `kind` as people write it.
+fn words(kind: ItemKind) -> String {
+    kind.as_str().replace('_', " ")
+}
+
+#[derive(Debug, Clone)]
+pub enum Edit {
+    Create {
+        name: String,
+        parent: SpaceId,
+        limits: Limits,
+        default_mode: Option<PermissionMode>,
+        /// These move into the new space with their sessions.
+        projects: Vec<ProjectId>,
+        /// Whether its agents may read the collection every machine starts
+        /// with, which holds what Caudra knows about the user.
+        preferences: bool,
+    },
+    Change {
+        space: SpaceId,
+        change: SpaceChange,
+    },
+    /// Deletes `space` and hands what it holds to `into`.
+    Delete {
+        space: SpaceId,
+        into: SpaceId,
+    },
+    /// Gives `space` this `access` to `items`: [`Access::Home`] moves them
+    /// there, `None` stops sharing them with it.
+    Hold {
+        space: SpaceId,
+        items: Vec<(ItemKind, String)>,
+        access: Option<Access>,
+    },
+    /// Allows again what the limits of `space` itself block.
+    Allow {
+        space: SpaceId,
+        what: Allowance,
+    },
+    /// Takes back the change of this number in the history.
+    Undo {
+        change: u64,
+    },
+}
+
+/// What to change about a space. `None` keeps a field as it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpaceChange {
+    pub name: Option<String>,
+    pub parent: Option<SpaceId>,
+    pub limits: Option<Limits>,
+    /// `Some(None)` leaves the mode to the machine.
+    #[serde(deserialize_with = "sent_mode")]
+    pub default_mode: Option<Option<PermissionMode>>,
+    pub paused: Option<bool>,
+}
+
+fn sent_mode<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<PermissionMode>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+/// What an [`edit`] did, or would do.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Written {
+    /// The revision to make the next change from.
+    pub revision: u64,
+    /// The number of the change in the history, `None` when nothing was
+    /// written.
+    pub change: Option<u64>,
+    /// The space that was created, or the one the edit named.
+    pub space: Option<SpaceId>,
+    /// The entries that left the limits so that they allow something again.
+    pub removed: Vec<String>,
+    pub warnings: Vec<String>,
+    /// The open sessions of this machine that stop or lose something.
+    pub affected: Vec<Affected>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Affected {
+    pub session: SessionId,
+    pub name: String,
+    /// The space it works in afterwards.
+    pub space: SpaceId,
+    pub stops: bool,
+    /// What it used, or could reach, and no longer may.
+    pub loses: Vec<String>,
+}
+
+/// Makes one change of the spaces and answers what it did. The change was made
+/// from the tree at the revision `expected` and fails once that is no longer
+/// the current one. Without `save` it only says what would happen. `config` is
+/// the global configuration file. Blocks on storage, and on git when projects
+/// move.
+pub fn edit(
+    state: &StateDir,
+    config: &Path,
+    expected: u64,
+    edit: Edit,
+    actor: &str,
+    save: bool,
+) -> Result<Written, OwnerError> {
+    let database = open(state)?;
+    let spaces = database.spaces();
+    let editor = Editor::new(state, config, &database, &edit, actor, save)?;
+    let done = spaces.atomically(|spaces| {
+        let done = editor.run(spaces, expected, edit)?;
+        if save {
+            Ok(done)
+        } else {
+            Err(Halt::Preview(done))
+        }
+    });
+    let (mut written, before) = match done {
+        Ok(done) | Err(Halt::Preview(done)) => *done,
+        Err(Halt::Failed(error)) => return Err(error),
+    };
+    if let Some((space, into)) = editor.deleted {
+        written.warnings.extend(if save {
+            hand_over(state, config, &spaces, &before, space, into)
+        } else {
+            names_in_both(state, config, &before, space, into)?
+        });
+    }
+    Ok(written)
+}
+
+/// An edit that is done, and the tree before it.
+type Done = Box<(Written, Arc<SpaceTree>)>;
+
+/// Why the transaction of an edit is taken back.
+enum Halt {
+    Preview(Done),
+    Failed(OwnerError),
+}
+
+impl From<SpaceError> for Halt {
+    fn from(error: SpaceError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl From<OwnerError> for Halt {
+    fn from(error: OwnerError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Moves the saved secrets of the deleted `space` to `into` and says which of
+/// them are gone. The files move after the deletion is committed, because they
+/// cannot join its transaction. A later deletion finishes what fails here.
+fn hand_over(
+    state: &StateDir,
+    config: &Path,
+    spaces: &Spaces<'_>,
+    before: &SpaceTree,
+    space: SpaceId,
+    into: SpaceId,
+) -> Vec<String> {
+    match hand_over_remembered(state, config, spaces) {
+        Ok(dropped) => dropped
+            .iter()
+            .map(|secret| dropped_warning(before, secret))
+            .collect(),
+        Err(error) => vec![format!(
+            "Not all saved secrets of {} moved to {}: {error}. The next start of Caudra moves the rest.",
+            before.path(space),
+            before.path(into)
+        )],
+    }
+}
+
+/// What [`hand_over`] is going to say about the secrets of `space`.
+fn names_in_both(
+    state: &StateDir,
+    config: &Path,
+    before: &SpaceTree,
+    space: SpaceId,
+    into: SpaceId,
+) -> Result<Vec<String>, OwnerError> {
+    let names = |space| list_remembered_secrets(state, space).map_err(unreadable);
+    let (leaving, mut kept) = (names(space)?, names(into)?);
+    if into == GENERAL && !leaving.is_empty() {
+        let written = GlobalShellEnvFile::load(config).map_err(unreadable)?;
+        kept.extend(written.set().keys().cloned());
+    }
+    let dropped = leaving.into_iter().filter(|name| kept.contains(name));
+    Ok(dropped
+        .map(|name| {
+            let secret = DroppedSecret {
+                name,
+                space,
+                heir: into,
+            };
+            dropped_warning(before, &secret)
+        })
+        .collect())
+}
+
+fn dropped_warning(before: &SpaceTree, secret: &DroppedSecret) -> String {
+    format!(
+        "{} already has its own {}, so the one of {} is deleted.",
+        before.path(secret.heir),
+        secret.name,
+        before.path(secret.space)
+    )
+}
+
+/// What an edit needs besides the tree, read before its transaction so that
+/// nobody waits for it meanwhile.
+struct Editor<'a> {
+    database: &'a SessionDatabase,
+    actor: &'a str,
+    save: bool,
+    /// Left empty for an edit that changes nobody's access to an item.
+    items: Vec<Item>,
+    installed: InstalledNames,
+    open: BTreeSet<SessionId>,
+    /// The space that goes and the one that has its things afterwards.
+    deleted: Option<(SpaceId, SpaceId)>,
+    /// The projects of the change that is taken back.
+    returning: Vec<ProjectId>,
+    /// Left empty when no project moves.
+    sessions: SessionsByFolder,
+}
+
+/// What an open session may do as of one tree.
+struct Standing {
+    view: SpaceView,
+    stopped: bool,
+}
+
+impl<'a> Editor<'a> {
+    fn new(
+        state: &StateDir,
+        config: &Path,
+        database: &'a SessionDatabase,
+        edit: &Edit,
+        actor: &'a str,
+        save: bool,
+    ) -> Result<Self, OwnerError> {
+        let returning = match edit {
+            Edit::Undo { change } => projects_of(&database.spaces(), *change)?,
+            _ => Vec::new(),
+        };
+        let moves_projects = match edit {
+            Edit::Create { projects, .. } => !projects.is_empty(),
+            Edit::Hold {
+                items,
+                access: Some(Access::Home),
+                ..
+            } => items.iter().any(|(kind, _)| *kind == ItemKind::Project),
+            _ => !returning.is_empty(),
+        };
+        let open: BTreeSet<SessionId> = open_instances(state).into_iter().collect();
+        Ok(Self {
+            items: match edit {
+                Edit::Change { .. } | Edit::Allow { .. } => Vec::new(),
+                _ => items(state)?,
+            },
+            installed: InstalledNames::read(database, config).map_err(unreadable)?,
+            sessions: match moves_projects {
+                true => by_folder(database, |session| save || open.contains(&session))?,
+                false => SessionsByFolder::new(),
+            },
+            deleted: match edit {
+                Edit::Delete { space, into } => Some((*space, *into)),
+                _ => None,
+            },
+            database,
+            actor,
+            save,
+            open,
+            returning,
+        })
+    }
+
+    fn run(&self, spaces: &Spaces<'_>, expected: u64, edit: Edit) -> Result<Done, OwnerError> {
+        if spaces.revision()? != expected {
+            return Err(OwnerError::Stale);
+        }
+        let before = Arc::new(spaces.tree()?);
+        let standing = self.standing(spaces, &before)?;
+        let (space, removed) = self.apply(spaces, &before, edit)?;
+        let after = Arc::new(spaces.tree()?);
+        let revision = if self.save {
+            after.revision()
+        } else {
+            expected
+        };
+        let written = Written {
+            revision,
+            change: (revision > expected).then_some(expected + 1),
+            space,
+            removed,
+            warnings: new_warnings(space, &before, &after),
+            affected: self.affected(&standing, &self.standing(spaces, &after)?)?,
+        };
+        Ok(Box::new((written, before)))
+    }
+
+    /// Makes `edit` in the tree that is `before` now. Answers the space to name
+    /// in [`Written`] and the entries that left its limits.
+    fn apply(
+        &self,
+        spaces: &Spaces<'_>,
+        before: &SpaceTree,
+        edit: Edit,
+    ) -> Result<(Option<SpaceId>, Vec<String>), OwnerError> {
+        let mut removed = Vec::new();
+        let space = match edit {
+            Edit::Create {
+                name,
+                parent,
+                limits,
+                default_mode,
+                projects,
+                preferences,
+            } => {
+                Level::check(&limits)?;
+                let new = NewSpace {
+                    name,
+                    parent,
+                    limits,
+                    default_mode,
+                };
+                let space = spaces.create(new, self.actor)?.id;
+                for project in projects {
+                    move_with(self.database, &self.sessions, project, space, self.actor)?;
+                }
+                if preferences {
+                    let known = Collection::fallback();
+                    let read = Some(Access::Read);
+                    spaces.share(ItemKind::Memory, known.as_str(), space, read, self.actor)?;
+                }
+                space
+            }
+            Edit::Change { space, change } => {
+                if let Some(limits) = &change.limits {
+                    Level::check(limits)?;
+                }
+                spaces.update(space, None, self.actor, |space| {
+                    if let Some(name) = change.name {
+                        space.name = name;
+                    }
+                    if change.parent.is_some() {
+                        space.parent = change.parent;
+                    }
+                    if let Some(limits) = change.limits {
+                        space.limits = limits;
+                    }
+                    if let Some(mode) = change.default_mode {
+                        space.default_mode = mode;
+                    }
+                    if let Some(paused) = change.paused {
+                        space.paused = paused;
+                    }
+                })?;
+                space
+            }
+            Edit::Delete { space, into } => {
+                spaces.delete(space, into, self.actor)?;
+                space
+            }
+            Edit::Hold {
+                space,
+                items,
+                access,
+            } => {
+                for (kind, item) in items {
+                    let known = |held: &Item| held.kind == kind && held.item == item;
+                    if !self.items.iter().any(known) {
+                        return Err(unknown(before, kind, &item));
+                    }
+                    self.hold(spaces, space, kind, &item, access)?;
+                }
+                space
+            }
+            Edit::Allow { space, what } => {
+                let held = before.get(space).ok_or(SpaceError::NotFound(space))?;
+                let (limits, entries) = allow(&held.limits, &what)?;
+                Level::check(&limits)?;
+                spaces.update(space, None, self.actor, |space| space.limits = limits)?;
+                removed = entries;
+                space
+            }
+            Edit::Undo { change } => {
+                spaces.undo(change, self.actor)?;
+                self.bring_later_sessions(spaces, before)?;
+                return Ok((None, removed));
+            }
+        };
+        Ok((Some(space), removed))
+    }
+
+    fn hold(
+        &self,
+        spaces: &Spaces<'_>,
+        space: SpaceId,
+        kind: ItemKind,
+        item: &str,
+        access: Option<Access>,
+    ) -> Result<(), OwnerError> {
+        match access {
+            Some(Access::Home) if kind == ItemKind::Project => {
+                let project = item.parse().map_err(unreadable)?;
+                move_with(self.database, &self.sessions, project, space, self.actor)?;
+            }
+            Some(Access::Home) => spaces.set_home(kind, item, space, self.actor)?,
+            _ => spaces.share(kind, item, space, access, self.actor)?,
+        }
+        Ok(())
+    }
+
+    /// After an undo, moves the sessions that joined a project in the space it
+    /// left along with it, as every move does. They stay when that space may
+    /// still use the project, because they may hold what only it knows.
+    fn bring_later_sessions(
+        &self,
+        spaces: &Spaces<'_>,
+        before: &SpaceTree,
+    ) -> Result<(), OwnerError> {
+        let now = spaces.tree()?;
+        for project in &self.returning {
+            let item = project.to_string();
+            let left = before.home(ItemKind::Project, &item);
+            if now.access(left, ItemKind::Project, &item).is_none() {
+                let home = now.home(ItemKind::Project, &item);
+                bring_along(
+                    self.database,
+                    &self.sessions,
+                    *project,
+                    left,
+                    home,
+                    self.actor,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every open session whose space is decided. One whose limits cannot be
+    /// read is left out, so that it holds up no edit.
+    fn standing(
+        &self,
+        spaces: &Spaces<'_>,
+        tree: &Arc<SpaceTree>,
+    ) -> Result<BTreeMap<SessionId, Standing>, SpaceError> {
+        let mut standing = BTreeMap::new();
+        for session in &self.open {
+            let Some(space) = spaces.session_space(*session)? else {
+                continue;
+            };
+            let Ok(view) = SpaceView::of(space, Arc::clone(tree)) else {
+                continue;
+            };
+            let budgets = || view.check_budgets(spaces, "", Price::Known);
+            let stopped = view.check_running().and_then(|()| budgets()).is_err();
+            standing.insert(*session, Standing { view, stopped });
+        }
+        Ok(standing)
+    }
+
+    fn affected(
+        &self,
+        before: &BTreeMap<SessionId, Standing>,
+        after: &BTreeMap<SessionId, Standing>,
+    ) -> Result<Vec<Affected>, OwnerError> {
+        let mut affected = Vec::new();
+        for (session, now) in after {
+            let Some(was) = before.get(session) else {
+                continue;
+            };
+            let stops = now.stopped && !was.stopped;
+            let loses = self.lost(*session, &was.view, &now.view)?;
+            if stops || !loses.is_empty() {
+                let title = self.database.session_title(*session)?;
+                affected.push(Affected {
+                    session: *session,
+                    name: title.unwrap_or_default(),
+                    space: now.view.space(),
+                    stops,
+                    loses,
+                });
+            }
+        }
+        Ok(affected)
+    }
+
+    /// The tools and models `session` used that were allowed `before` and are
+    /// refused `after`, and the items its space no longer reaches.
+    fn lost(
+        &self,
+        session: SessionId,
+        before: &SpaceView,
+        after: &SpaceView,
+    ) -> Result<Vec<String>, OwnerError> {
+        let refused = |part, item: &str| {
+            before.limits().allows(part, item) && !after.limits().allows(part, item)
+        };
+        let uses = self.database.used_by_session(session)?;
+        let mut lost = BTreeSet::new();
+        for (tool, source) in &uses.tools {
+            let names = used_tool(tool, source, &self.installed);
+            let names = names.iter().filter(|name| refused(LimitPart::Tool, name));
+            lost.extend(names.map(|name| format!("the tool {name}")));
+        }
+        for key in &uses.models {
+            let (kind, model) = model_of(key);
+            if refused(LimitPart::Model(kind), model) {
+                lost.insert(format!("the model {model}"));
+            }
+        }
+        let gone = self.items.iter().filter(|held| {
+            before.sees(held.kind, &held.item) && !after.sees(held.kind, &self.key_after(held))
+        });
+        lost.extend(gone.map(|held| format!("the {} {}", words(held.kind), held.label())));
+        Ok(lost.into_iter().collect())
+    }
+
+    /// What the tree calls `held` after the edit. Only a deletion renames
+    /// things: the topics and secrets of the space take the name of its heir.
+    fn key_after<'i>(&self, held: &'i Item) -> Cow<'i, str> {
+        match self.deleted {
+            Some((space, into)) if held.kind.is_named_per_space() && held.home == space => {
+                scoped(into, &held.name).into()
+            }
+            _ => held.item.as_str().into(),
+        }
+    }
+}
+
+/// The error for an item that is not here. A topic or a secret of another space
+/// goes by the path of that space, as people name it.
+fn unknown(tree: &SpaceTree, kind: ItemKind, key: &str) -> OwnerError {
+    let (space, name) = split_scoped(key);
+    let item = if space == GENERAL {
+        name.to_owned()
+    } else {
+        format!("{}{PATH_SEPARATOR}{name}", tree.path(space))
+    };
+    OwnerError::Unknown { kind, item }
+}
+
+/// The kind and the name of the model whose spend a session files under `key`.
+fn model_of(key: &str) -> (ModelUse, &str) {
+    match UsageClass::of(key) {
+        Some((UsageClass::Decisions, model)) => (ModelUse::Decision, model),
+        Some((UsageClass::Embeddings, model)) => (ModelUse::Embedding, model),
+        Some((UsageClass::Images, model)) => (ModelUse::Image, model),
+        None => (ModelUse::Chat, key),
+    }
+}
+
+/// The warnings about the limits of `space` that did not hold `before`.
+fn new_warnings(space: Option<SpaceId>, before: &SpaceTree, after: &SpaceTree) -> Vec<String> {
+    let warnings = |tree: &SpaceTree| {
+        let space = space.and_then(|space| tree.get(space));
+        space.map_or_else(Vec::new, |space| tool_warnings(&space.limits))
+    };
+    let known = warnings(before);
+    let new = warnings(after).into_iter();
+    new.filter(|warning| !known.contains(warning))
+        .map(|warning| sentence(&warning))
+        .collect()
+}
+
+/// The projects whose home or shares the edit `change` changed.
+fn projects_of(spaces: &Spaces<'_>, change: u64) -> Result<Vec<ProjectId>, SpaceError> {
+    let revisions = spaces.history(None, Some(change.saturating_add(1)), 1)?;
+    let made = revisions
+        .into_iter()
+        .filter(|revision| revision.batch == change);
+    Ok(made
+        .filter_map(|revision| match revision.change {
+            Change::Item {
+                kind: ItemKind::Project,
+                item,
+                ..
+            } => item.parse().ok(),
+            _ => None,
+        })
+        .collect())
+}
+
+/// A thing on this machine that a space can hold.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Item {
+    pub kind: ItemKind,
+    /// What the tree calls it.
+    pub item: String,
+    /// Empty for a computer that only another machine knows.
+    pub name: String,
+    /// The folder of a project, the description of a collection or the alias
+    /// of an agent, else empty.
+    pub detail: String,
+    pub home: SpaceId,
+    pub shared: Vec<Share>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Share {
+    pub space: SpaceId,
+    pub access: Access,
+}
+
+impl Item {
+    fn label(&self) -> &str {
+        match self.name.as_str() {
+            "" => &self.item,
+            name => name,
+        }
+    }
+}
+
+/// Everything on this machine that a space can hold, by kind. What the tree
+/// has no row for lives in General.
+pub fn items(state: &StateDir) -> Result<Vec<Item>, OwnerError> {
+    let state = state.for_class(StateClass::Persistent);
+    let database = open(&state)?;
+    let tree = database.spaces().tree()?;
+    let named = named_items(&state, &database, &tree).map_err(unreadable)?;
+    let items = named.into_iter().map(|((kind, item), (name, detail))| {
+        let shares = tree.shares(kind, &item);
+        Item {
+            kind,
+            home: tree.home(kind, &item),
+            shared: shares
+                .map(|(space, access)| Share { space, access })
+                .collect(),
+            item,
+            name,
+            detail,
+        }
+    });
+    Ok(items.collect())
+}
+
+/// The name and the detail of every item, by its kind and key.
+fn named_items(
+    state: &StateDir,
+    database: &SessionDatabase,
+    tree: &SpaceTree,
+) -> eyre::Result<BTreeMap<(ItemKind, String), (String, String)>> {
+    let mut named = BTreeMap::new();
+    let mut add = |kind: ItemKind, item: String, name: String, detail: String| {
+        named.entry((kind, item)).or_insert((name, detail));
+    };
+    let registry = database.project_registry();
+    let folders = registry.bindings()?;
+    for project in registry.list()? {
+        let folder = folders
+            .iter()
+            .find(|folder| folder.decision.project == Some(project.id));
+        let root = folder.map_or_else(String::new, |folder| folder.root.clone());
+        add(
+            ItemKind::Project,
+            project.id.to_string(),
+            project.name,
+            root,
+        );
+    }
+    let (collections, _) = shared_rows(state)?;
+    for meta in collections {
+        if let Some(collection) = Collection::from_scope(&meta.scope) {
+            let name = collection.to_string();
+            add(ItemKind::Memory, name.clone(), name, meta.description);
+        }
+    }
+    for computer in ComputerStore::open(state)?.list()? {
+        let id = computer.id.to_string();
+        add(ItemKind::Computer, id, computer.name, String::new());
+    }
+    for profile in database.browser_profiles()? {
+        let name = profile.name;
+        add(ItemKind::BrowserProfile, name.clone(), name, String::new());
+    }
+    let agents = AgentRegistry::open(state)?;
+    for agent in agents.persistent_agents()? {
+        let id = agent.id.to_string();
+        let (name, detail) = match agents.alias_of(&agent.id)? {
+            Some(bound) => {
+                let alias = split_scoped(&bound.alias).1;
+                (alias.to_owned(), format!("@{alias}"))
+            }
+            None => (id.clone(), String::new()),
+        };
+        add(ItemKind::Agent, id, name, detail);
+    }
+    for app in database.app_installations()? {
+        add(ItemKind::App, app.name.clone(), app.name, String::new());
+    }
+    for space in tree.spaces() {
+        for name in list_remembered_secrets(state, space.id)? {
+            let key = scoped(space.id, &name);
+            add(ItemKind::Secret, key, name, String::new());
+        }
+    }
+    let posted = MessageLog::open_existing(state)?.topics()?;
+    let only_shared = tree
+        .items()
+        .filter(|held| held.kind == ItemKind::Topic)
+        .map(|held| held.item);
+    for key in posted
+        .into_iter()
+        .map(|topic| topic.name)
+        .chain(only_shared)
+    {
+        let name = split_scoped(&key).1.to_owned();
+        add(ItemKind::Topic, key, name, String::new());
+    }
+    for held in tree.items().filter(|held| held.kind == ItemKind::Computer) {
+        add(held.kind, held.item, String::new(), String::new());
+    }
+    Ok(named)
+}
+
+/// What a space spent, with everything inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spent {
+    pub amount: SpaceSpend,
+    /// The period it counts, up to now.
+    pub per: BudgetPeriod,
+}
+
+/// What `space` spent in the current period of its own budget, or this month
+/// when it has none.
+pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Spent, OwnerError> {
+    let budget = tree
+        .get(space)
+        .and_then(|space| space.limits.budget.as_ref());
+    let per = budget.map_or(BudgetPeriod::Month, |budget| budget.per);
+    let period = per.around(day_of(now_millis()));
+    let amount = spaces.spend(&tree.within(space), period.start)?;
+    Ok(Spent { amount, per })
+}
+
+/// A page of what changed, the newest first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct History {
+    pub changes: Vec<HistoryChange>,
+    /// Whether older changes exist.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryChange {
+    pub change: u64,
+    pub at_ms: u64,
+    pub actor: String,
+    pub lines: Vec<String>,
+    /// Whether [`Edit::Undo`] can take it back, unless something changed again
+    /// since.
+    pub undo: bool,
+}
+
+/// What changed about `space`, or about all of them, older than the change
+/// `before` when one is given.
+pub fn history(
+    state: &StateDir,
+    space: Option<SpaceId>,
+    before: Option<u64>,
+) -> Result<History, OwnerError> {
+    let database = open(state)?;
+    let names = Names {
+        tree: database.spaces().tree()?,
+        spaces: database.spaces(),
+        items: items(state)?,
+    };
+    let revisions = names.spaces.history(space, before, HISTORY_PAGE + 1)?;
+    let mut changes: Vec<HistoryChange> = revisions
+        .chunk_by(|revision, next| revision.batch == next.batch)
+        .map(|rows| HistoryChange {
+            change: rows[0].batch,
+            at_ms: rows[0].at_ms,
+            actor: rows[0].actor.clone(),
+            lines: names.lines(rows),
+            undo: can_undo(rows),
+        })
+        .collect();
+    let more = changes.len() > HISTORY_PAGE;
+    changes.truncate(HISTORY_PAGE);
+    Ok(History { changes, more })
+}
+
+/// What the lines of the history call things.
+struct Names<'a> {
+    spaces: Spaces<'a>,
+    tree: SpaceTree,
+    items: Vec<Item>,
+}
+
+impl Names<'_> {
+    /// What the edit that made `rows`, the newest first, did. A space that it
+    /// created or deleted comes before what that brought along.
+    fn lines(&self, rows: &[Revision]) -> Vec<String> {
+        let mut rows: Vec<&Revision> = rows.iter().rev().collect();
+        rows.sort_by_key(|row| match &row.change {
+            Change::Space { before, after, .. } => before.is_some() && after.is_some(),
+            _ => true,
+        });
+        rows.into_iter().map(|row| self.line(&row.change)).collect()
+    }
+
+    fn line(&self, change: &Change) -> String {
+        match change {
+            Change::Space {
+                before: Some(before),
+                after: Some(after),
+                ..
+            } => {
+                let changes = [
+                    (before.name != after.name).then(|| format!("renamed to {}", after.name)),
+                    (before.parent != after.parent).then(|| {
+                        let parent = after.parent.unwrap_or(ALL_SPACES);
+                        format!("moved into {}", self.space(parent))
+                    }),
+                    (before.default_mode != after.default_mode).then(|| "mode changed".to_owned()),
+                    (before.limits != after.limits).then(|| "limits changed".to_owned()),
+                    (before.paused != after.paused).then(|| {
+                        let now = if after.paused { "paused" } else { "resumed" };
+                        now.to_owned()
+                    }),
+                ];
+                let changes: Vec<String> = changes.into_iter().flatten().collect();
+                format!("{} {}", before.name, changes.join(", "))
+            }
+            Change::Space {
+                before: Some(before),
+                after: None,
+                ..
+            } => format!("{} deleted", before.name),
+            Change::Space { after, .. } => {
+                let name = after.as_ref().map_or("", |space| space.name.as_str());
+                format!("{name} created")
+            }
+            Change::Item {
+                kind, item, after, ..
+            } => {
+                let thing = format!("{} {}", words(*kind), self.item(*kind, item));
+                let mut home = None;
+                let mut shares = String::new();
+                for held in after {
+                    let space = self.space(held.space);
+                    if held.access == Access::Home {
+                        home = Some(space);
+                    } else {
+                        shares.push_str(&format!(", shared with {space} ({})", held.access));
+                    }
+                }
+                if kind.is_named_per_space() && shares.is_empty() {
+                    let home = self.space(split_scoped(item).0);
+                    return format!("{thing} of {home} is no longer shared");
+                }
+                match home {
+                    Some(home) => format!("{thing} belongs to {home}{shares}"),
+                    None => format!("{thing} deleted"),
+                }
+            }
+            Change::Sessions {
+                sessions, after, ..
+            } => {
+                let sessions = match sessions.len() {
+                    1 => "1 session".to_owned(),
+                    count => format!("{count} sessions"),
+                };
+                format!("{sessions} moved to {}", self.space(*after))
+            }
+            Change::AgentLimits { agent } => format!("agent {agent} limits changed"),
+            Change::Hub { hub, managing } => {
+                let manages = if *managing { "now" } else { "no longer" };
+                format!("the hub {hub} {manages} manages this machine")
+            }
+        }
+    }
+
+    /// The path of a space, the last name of one that was deleted, or the id of
+    /// one that nothing here knows.
+    fn space(&self, id: SpaceId) -> String {
+        if self.tree.get(id).is_some() {
+            return self.tree.path(id);
+        }
+        let last = self.spaces.history(Some(id), None, 1).unwrap_or_default();
+        last.into_iter()
+            .find_map(|revision| match revision.change {
+                Change::Space {
+                    before: Some(before),
+                    after: None,
+                    ..
+                } if before.id == id => Some(before.name),
+                _ => None,
+            })
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// The name of an item, or the key of one that is gone.
+    fn item<'a>(&'a self, kind: ItemKind, key: &'a str) -> &'a str {
+        if kind.is_named_per_space() {
+            return split_scoped(key).1;
+        }
+        self.items
+            .iter()
+            .find(|held| held.kind == kind && held.item == key)
+            .map_or(key, Item::label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
+    use caudra_storage::agents::{AgentDefinition, AgentSubscriptions, NewAgent, WakeLimits};
+    use caudra_storage::id::AgentId;
+    use caudra_storage::mail_journal::{MailJournal, WokenAgent};
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
+    use caudra_storage::sessions::{SessionLease, StoredTokenUsage};
+    use caudra_storage::spaces::Space;
+    use caudra_storage::tool_ledger::ToolOutcome;
+    use caudra_storage::usage_ledger::LedgerPurpose;
+    use serde_json::{Value, from_value, json};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::StoredSession;
+    use crate::code::output::CALL_SOURCE;
+    use crate::projects;
+    use crate::spaces::tests::{Fixture, OTHER, OUTER, PROJECT};
+
+    const ACTOR: &str = "test";
+    const HUB: &str = "hub";
+    const MACHINE: &str = "machine";
+    const NEW: &str = "Release";
+    const TITLE: &str = "Fix the build";
+    const NATIVE: &str = "native:workcell";
+    const CHAT_MODEL: &str = "openai/gpt-5";
+    const IMAGE_MODEL_KEY: &str = "images:openai/gpt-image-2";
+    const APP: &str = "builds";
+    const TOPIC: &str = "releases";
+    const COMPUTER: &str = "pc_elsewhere";
+    const ALIAS: &str = "reviewer";
+    const SECRET: &str = "GH_TOKEN";
+    const OTHER_SECRET: &str = "NPM_TOKEN";
+    const VALUE: &str = "secret-canary-4711";
+    const OTHER_VALUE: &str = "secret-canary-0815";
+    const DROPPED: &str = "Client already has its own GH_TOKEN, so the one of Caudra is deleted.";
+    const DROPPED_IN_GENERAL: &str =
+        "General already has its own GH_TOKEN, so the one of Caudra is deleted.";
+    const NO_BASH: &str =
+        "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it.";
+    /// A change of [`Fixture`], and one a machine made before a hub managed it.
+    const SECOND_CHANGE: u64 = 2;
+
+    fn config(state: &StateDir) -> PathBuf {
+        state.path().with_file_name(CONFIG_FILE)
+    }
+
+    fn made_from(
+        state: &StateDir,
+        expected: u64,
+        made: Edit,
+        save: bool,
+    ) -> Result<Written, OwnerError> {
+        edit(state, &config(state), expected, made, ACTOR, save)
+    }
+
+    /// Makes an edit from the tree as it is now.
+    fn made(state: &StateDir, edit: Edit, save: bool) -> Result<Written, OwnerError> {
+        let expected = open(state).unwrap().spaces().revision().unwrap();
+        made_from(state, expected, edit, save)
+    }
+
+    fn change(space: SpaceId, change: Value) -> Edit {
+        let change = from_value(change).unwrap();
+        Edit::Change { space, change }
+    }
+
+    /// Moves `item` to `space`.
+    fn take(space: SpaceId, kind: ItemKind, item: &str) -> Edit {
+        Edit::Hold {
+            space,
+            items: vec![(kind, item.to_owned())],
+            access: Some(Access::Home),
+        }
+    }
+
+    fn every_edit(fixture: &Fixture) -> [Edit; 6] {
+        let space = fixture.home;
+        [
+            Edit::Create {
+                name: NEW.to_owned(),
+                parent: ALL_SPACES,
+                limits: Limits::default(),
+                default_mode: None,
+                projects: Vec::new(),
+                preferences: false,
+            },
+            change(space, json!({"paused": true})),
+            Edit::Delete {
+                space,
+                into: fixture.other,
+            },
+            take(space, ItemKind::Memory, DEFAULT_COLLECTION),
+            Edit::Allow {
+                space,
+                what: Allowance::Item {
+                    part: LimitPart::Tool,
+                    item: "shell".to_owned(),
+                },
+            },
+            Edit::Undo {
+                change: SECOND_CHANGE,
+            },
+        ]
+    }
+
+    /// Stores a session of `space` that worked in the folder of the project and
+    /// used tools and models of every origin.
+    fn store_session(fixture: &Fixture, space: SpaceId) -> SessionId {
+        let mut session = StoredSession::new(CHAT_MODEL, fixture.cwd.to_str().unwrap());
+        session.set_space(Some(space));
+        session.set_title(TITLE.to_owned());
+        for (tool, source, outcome) in [
+            ("shell", NATIVE, ToolOutcome::Ok),
+            ("history.search", CALL_SOURCE, ToolOutcome::Ok),
+            ("github.list_issues", CALL_SOURCE, ToolOutcome::Ok),
+            ("file_write", NATIVE, ToolOutcome::Denied),
+        ] {
+            session.add_tool_usage(tool, source, outcome, 1, 1);
+        }
+        for (model, purpose) in [
+            (CHAT_MODEL, LedgerPurpose::Chat),
+            (IMAGE_MODEL_KEY, LedgerPurpose::Image),
+        ] {
+            let usage = StoredTokenUsage {
+                input: 1,
+                ..StoredTokenUsage::default()
+            };
+            session.add_model_usage(model, purpose, usage);
+        }
+        let mut database = open(&fixture.state).unwrap();
+        database.save(&session, None).unwrap();
+        session.id
+    }
+
+    /// A session as in [`store_session`], which is open while the lease lives.
+    fn open_session(fixture: &Fixture, space: SpaceId) -> (SessionId, SessionLease) {
+        let session = store_session(fixture, space);
+        let lease = SessionLease::acquire(&fixture.state, session).unwrap();
+        (session, lease)
+    }
+
+    fn remember(fixture: &Fixture, space: SpaceId, name: &str, value: &str) {
+        save_remembered_secret(&fixture.state, &scoped(space, name), value).unwrap();
+    }
+
+    fn remembered(fixture: &Fixture, space: SpaceId, name: &str) -> Option<String> {
+        load_remembered_secret(&fixture.state, &scoped(space, name)).unwrap()
+    }
+
+    /// Everything an edit may write.
+    fn stored(state: &StateDir) -> impl PartialEq + Debug {
+        let database = open(state).unwrap();
+        let spaces = database.spaces();
+        let tree = spaces.tree().unwrap();
+        let sessions = database.local_session_locations().unwrap();
+        let sessions: Vec<_> = sessions
+            .iter()
+            .map(|session| spaces.session_space(session.id).unwrap())
+            .collect();
+        let secrets: Vec<_> = tree
+            .spaces()
+            .map(|space| list_remembered_secrets(state, space.id).unwrap())
+            .collect();
+        let folders = database.project_registry().bindings().unwrap();
+        let history = spaces.history(None, None, HISTORY_PAGE).unwrap();
+        (tree, history, sessions, secrets, folders)
+    }
+
+    #[test_case(|fixture| Edit::Delete { space: fixture.home, into: fixture.other }; "a_deletion")]
+    #[test_case(|fixture| take(fixture.other, ItemKind::Project, &fixture.project.to_string()); "a_move_of_a_project")]
+    fn a_preview_writes_nothing(edit: fn(&Fixture) -> Edit) {
+        let fixture = Fixture::new(DecidedBy::Auto);
+        let (session, _lease) = open_session(&fixture, fixture.home);
+        open(&fixture.state).unwrap().install_app(APP).unwrap();
+        made(&fixture.state, take(fixture.home, ItemKind::App, APP), true).unwrap();
+        for (space, value) in [(fixture.home, VALUE), (fixture.other, OTHER_VALUE)] {
+            remember(&fixture, space, SECRET, value);
+        }
+        let edit = edit(&fixture);
+        let before = stored(&fixture.state);
+
+        let preview = made(&fixture.state, edit.clone(), false).unwrap();
+        assert_eq!(stored(&fixture.state), before);
+        assert_eq!(preview.change, None);
+
+        let saved = made_from(&fixture.state, preview.revision, edit, true).unwrap();
+        assert_ne!(stored(&fixture.state), before);
+        assert_eq!(saved.change, Some(preview.revision + 1));
+        assert_eq!(preview.warnings, saved.warnings);
+        assert_eq!(preview.affected, saved.affected);
+        assert!(
+            saved
+                .affected
+                .iter()
+                .all(|affected| { affected.session == session && affected.space == fixture.other })
+        );
+    }
+
+    #[test]
+    fn an_old_revision_is_refused() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let before = stored(&fixture.state);
+        let revision = open(&fixture.state).unwrap().spaces().revision().unwrap();
+        for edit in every_edit(&fixture) {
+            for save in [true, false] {
+                let refused = made_from(&fixture.state, revision - 1, edit.clone(), save);
+                assert!(matches!(refused, Err(OwnerError::Stale)), "{edit:?}");
+            }
+        }
+        assert_eq!(stored(&fixture.state), before);
+    }
+
+    #[test]
+    fn a_managed_machine_refuses_every_edit() {
+        let hub = Fixture::new(DecidedBy::Operator);
+        let machine = StateDir::from_path(hub.state.path().with_file_name(MACHINE));
+        let database = open(&machine).unwrap();
+        for mode in [Some(PermissionMode::Ask), None] {
+            let set = |space: &mut Space| space.default_mode = mode;
+            database.spaces().update(GENERAL, None, ACTOR, set).unwrap();
+        }
+        let tree = open(&hub.state)
+            .unwrap()
+            .spaces()
+            .tree_for(MACHINE)
+            .unwrap();
+        database.spaces().install(HUB, &tree).unwrap();
+        let before = stored(&machine);
+
+        for edit in every_edit(&hub) {
+            let refused = made(&machine, edit.clone(), true);
+            assert!(
+                matches!(refused, Err(OwnerError::Space(SpaceError::Managed))),
+                "{edit:?}"
+            );
+        }
+        assert_eq!(stored(&machine), before);
+    }
+
+    #[test]
+    fn a_new_space_takes_projects_sessions_and_preferences_in_one_change() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let session = store_session(&fixture, fixture.home);
+        let create = Edit::Create {
+            name: NEW.to_owned(),
+            parent: fixture.home,
+            limits: Limits::default(),
+            default_mode: Some(PermissionMode::Ask),
+            projects: vec![fixture.project],
+            preferences: true,
+        };
+        let written = made(&fixture.state, create, true).unwrap();
+
+        let database = open(&fixture.state).unwrap();
+        let space = database.spaces().session_space(session).unwrap();
+        assert_eq!(space, written.space);
+        let newest = &history(&fixture.state, None, None).unwrap().changes[0];
+        assert_eq!(Some(newest.change), written.change);
+        assert_eq!(
+            newest.lines,
+            [
+                "Release created",
+                "project api belongs to Caudra/Release",
+                "1 session moved to Caudra/Release",
+                "memory default belongs to General, shared with Caudra/Release (read)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deletion_moves_saved_secrets_and_names_the_ones_it_drops() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (space, into) = (fixture.home, fixture.other);
+        for name in [SECRET, OTHER_SECRET] {
+            remember(&fixture, space, name, VALUE);
+        }
+        remember(&fixture, into, SECRET, OTHER_VALUE);
+        for save in [false, true] {
+            let deleted = made(&fixture.state, Edit::Delete { space, into }, save).unwrap();
+            assert_eq!(deleted.warnings, [DROPPED]);
+        }
+        let kept = [SECRET, OTHER_SECRET].map(|name| remembered(&fixture, into, name).unwrap());
+        assert_eq!(kept, [OTHER_VALUE, VALUE]);
+        assert_eq!(remembered(&fixture, space, OTHER_SECRET), None);
+    }
+
+    #[test]
+    fn a_deletion_into_general_keeps_what_the_user_wrote_there() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        remember(&fixture, fixture.home, SECRET, VALUE);
+        let written = format!(
+            "version = {CONFIG_VERSION}\n[agent.shell_env]\nset = {{ {SECRET} = \"written\" }}\n"
+        );
+        fs::write(config(&fixture.state), written).unwrap();
+        for save in [false, true] {
+            let delete = Edit::Delete {
+                space: fixture.home,
+                into: GENERAL,
+            };
+            let deleted = made(&fixture.state, delete, save).unwrap();
+            assert_eq!(deleted.warnings, [DROPPED_IN_GENERAL]);
+        }
+    }
+
+    #[test]
+    fn open_sessions_keep_what_a_deletion_renames() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (space, into) = (fixture.home, fixture.other);
+        remember(&fixture, space, SECRET, VALUE);
+        let topic = scoped(space, TOPIC);
+        fixture.share(ItemKind::Topic, &topic, Some(Access::Use));
+        let _sessions = [space, into].map(|space| open_session(&fixture, space));
+
+        let deleted = made(&fixture.state, Edit::Delete { space, into }, true).unwrap();
+        assert_eq!(deleted.affected, []);
+    }
+
+    /// Moves the project to another space, which it was `shared` with before,
+    /// and back. Answers where a session from before the move works then, and
+    /// one that joined the project after it.
+    fn sessions_of_an_undone_move(shared: Option<Access>) -> [String; 2] {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, shared);
+        let first = store_session(&fixture, fixture.home);
+        let there = take(fixture.other, ItemKind::Project, &project);
+        let moved = made(&fixture.state, there, true).unwrap().change.unwrap();
+        let later = store_session(&fixture, fixture.other);
+
+        made(&fixture.state, Edit::Undo { change: moved }, true).unwrap();
+
+        let database = open(&fixture.state).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Project, &project), fixture.home);
+        [first, later].map(|session| {
+            let space = database.spaces().session_space(session).unwrap();
+            tree.path(space.unwrap())
+        })
+    }
+
+    #[test]
+    fn undoing_a_project_move_takes_later_sessions_along() {
+        assert_eq!(sessions_of_an_undone_move(None), [OUTER, OUTER]);
+    }
+
+    #[test]
+    fn later_sessions_stay_where_the_project_is_shared() {
+        let shared = Some(Access::Use);
+        assert_eq!(sessions_of_an_undone_move(shared), [OUTER, OTHER]);
+    }
+
+    #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["shell"]}}})), &["the tool shell"]; "a_tool")]
+    #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["history"]}}})), &["the tool history:search"]; "a_module_call")]
+    #[test_case(|space| change(space, json!({"limits": {"mcp_servers": {"only": []}}})), &["the tool mcp:github.list_issues"]; "an_mcp_tool")]
+    #[test_case(|space| change(space, json!({"limits": {"models": {"chat": {"only": []}}}})), &["the model openai/gpt-5"]; "a_model")]
+    #[test_case(|space| change(space, json!({"limits": {"models": {"images": {"only": []}}}})), &["the model openai/gpt-image-2"]; "an_image_model")]
+    #[test_case(|_| take(GENERAL, ItemKind::App, APP), &["the app builds"]; "an_item_out_of_reach")]
+    #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["file_write"]}}})), &[]; "a_tool_that_never_answered")]
+    fn affected_names_who_used_what_is_blocked(edit: fn(SpaceId) -> Edit, loses: &[&str]) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        open(&fixture.state).unwrap().install_app(APP).unwrap();
+        made(&fixture.state, take(fixture.home, ItemKind::App, APP), true).unwrap();
+        let (session, _lease) = open_session(&fixture, fixture.home);
+        let _elsewhere = open_session(&fixture, fixture.other);
+        store_session(&fixture, fixture.home);
+
+        let written = made(&fixture.state, edit(fixture.home), false).unwrap();
+
+        let affected = Affected {
+            session,
+            name: TITLE.to_owned(),
+            space: fixture.home,
+            stops: false,
+            loses: loses.iter().map(|&lost| lost.to_owned()).collect(),
+        };
+        let expected: Vec<_> = (!loses.is_empty())
+            .then_some(affected)
+            .into_iter()
+            .collect();
+        assert_eq!(written.affected, expected);
+    }
+
+    #[test_case(json!({"paused": true}), true; "a_pause")]
+    #[test_case(json!({"limits": {"budget": {"usd": 2.0, "per": "day"}}}), true; "a_spent_budget")]
+    #[test_case(json!({"limits": {"budget": {"usd": 3.0, "per": "day"}}}), false; "a_budget_with_something_left")]
+    fn a_pause_and_a_spent_budget_stop_open_sessions(edit: Value, stops: bool) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let _session = open_session(&fixture, fixture.home);
+        let database = open(&fixture.state).unwrap();
+        let spend = SpaceSpend::new(2.0, 1);
+        database.spaces().charge(fixture.home, spend).unwrap();
+        let edit = change(fixture.home, edit);
+        let stopped = |save| {
+            let written = made(&fixture.state, edit.clone(), save).unwrap();
+            written.affected.iter().any(|affected| affected.stops)
+        };
+        assert_eq!([stopped(false), stopped(true)], [stops; 2]);
+        assert!(!stopped(false));
+    }
+
+    #[test]
+    fn allowing_what_is_allowed_already_writes_nothing() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let blocks = json!({"limits": {"tools": {"except": ["browser:*"]}}});
+        made(&fixture.state, change(fixture.home, blocks), true).unwrap();
+        let allow = Edit::Allow {
+            space: fixture.home,
+            what: Allowance::Item {
+                part: LimitPart::Tool,
+                item: "browser:open".to_owned(),
+            },
+        };
+        let allowed = made(&fixture.state, allow.clone(), true).unwrap();
+        assert_eq!(allowed.removed, ["browser:*"]);
+        assert_eq!(allowed.change, Some(allowed.revision));
+
+        let again = made(&fixture.state, allow, true).unwrap();
+        assert!(again.removed.is_empty());
+        assert_eq!((again.change, again.revision), (None, allowed.revision));
+    }
+
+    #[test]
+    fn a_tool_named_in_vain_is_told_once() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let warnings = |limits| {
+            let edit = change(fixture.home, json!({ "limits": limits }));
+            made(&fixture.state, edit, true).unwrap().warnings
+        };
+        assert_eq!(warnings(json!({"tools": {"except": ["bash"]}})), [NO_BASH]);
+        let later = json!({"tools": {"except": ["bash"]}, "effort": "low"});
+        assert!(warnings(later).is_empty());
+    }
+
+    #[test_case(ItemKind::App, "beacons", "There is no app \"beacons\"."; "one_word")]
+    #[test_case(ItemKind::BrowserProfile, "work", "There is no browser profile \"work\"."; "two_words")]
+    fn an_unknown_item_is_refused(kind: ItemKind, item: &str, expected: &str) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let refused = made(&fixture.state, take(fixture.home, kind, item), true).unwrap_err();
+        assert_eq!(sentence(&refused), expected);
+    }
+
+    #[test_case("no space is named", "No space is named."; "a_start_and_an_end")]
+    #[test_case("Choose another name.", "Choose another name."; "a_sentence")]
+    #[test_case("Really?", "Really?"; "a_question")]
+    fn a_text_becomes_a_sentence(text: &str, expected: &str) {
+        assert_eq!(sentence(&text), expected);
+    }
+
+    #[test]
+    fn items_name_what_no_space_claimed_and_what_only_the_tree_knows() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let database = open(&fixture.state).unwrap();
+        database.install_app(APP).unwrap();
+        remember(&fixture, fixture.home, SECRET, VALUE);
+        let topic = scoped(fixture.home, TOPIC);
+        fixture.share(ItemKind::Topic, &topic, Some(Access::Read));
+        made_agent(&fixture.state, fixture.other);
+        let spaces = database.spaces();
+        let home = fixture.home;
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, home, ACTOR)
+            .unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let mut found = items(&fixture.state).unwrap();
+        found.retain(|item| item.kind != ItemKind::Memory);
+        let found: Vec<_> = found
+            .iter()
+            .map(|item| {
+                (
+                    item.kind,
+                    item.name.as_str(),
+                    item.detail.as_str(),
+                    tree.path(item.home),
+                )
+            })
+            .collect();
+        let folder = projects::Folder::of(&fixture.cwd).tree;
+        let expected = [
+            (ItemKind::Project, PROJECT, folder.to_str().unwrap(), OUTER),
+            (ItemKind::Computer, "", "", OUTER),
+            (ItemKind::Agent, ALIAS, "@reviewer", OTHER),
+            (ItemKind::Topic, TOPIC, "", OUTER),
+            (ItemKind::App, APP, "", "General"),
+            (ItemKind::Secret, SECRET, "", OUTER),
+        ];
+        let expected =
+            expected.map(|(kind, name, detail, home)| (kind, name, detail, home.to_owned()));
+        assert_eq!(found, expected);
+        let shared = items(&fixture.state)
+            .unwrap()
+            .into_iter()
+            .filter(|item| !item.shared.is_empty());
+        let share = Share {
+            space: fixture.other,
+            access: Access::Read,
+        };
+        assert_eq!(
+            shared
+                .map(|item| (item.item, item.shared))
+                .collect::<Vec<_>>(),
+            [(topic, vec![share])]
+        );
+    }
+
+    fn made_agent(state: &StateDir, space: SpaceId) {
+        let agent = NewAgent {
+            id: AgentId::generate(),
+            node: MACHINE.to_owned(),
+            origin_hub: HUB.to_owned(),
+            generated: false,
+            created_ms: 0,
+        };
+        let definition = AgentDefinition {
+            cwd: "/".to_owned(),
+            model: None,
+            profile: None,
+            mode: "build".to_owned(),
+            inbound_policy: "ask".to_owned(),
+            permission_ceiling: "ask".to_owned(),
+            enabled: true,
+            wake: WakeLimits {
+                max_concurrent: 1.try_into().unwrap(),
+                per_hour: 1.try_into().unwrap(),
+            },
+            budget: None,
+            limits: Limits::default(),
+            subscriptions: AgentSubscriptions::default(),
+        };
+        let mut agents = AgentRegistry::open(state).unwrap();
+        agents
+            .create_in(space, &agent, Some(ALIAS), &definition, 0)
+            .unwrap();
+    }
+
+    #[test]
+    fn history_tells_every_change_in_words() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let database = open(&fixture.state).unwrap();
+        database.install_app(APP).unwrap();
+        made(&fixture.state, take(fixture.home, ItemKind::App, APP), true).unwrap();
+        let topic = scoped(fixture.home, TOPIC);
+        fixture.share(ItemKind::Topic, &topic, Some(Access::Use));
+        fixture.share(ItemKind::Topic, &topic, None);
+        made(
+            &fixture.state,
+            change(
+                fixture.home,
+                json!({"paused": true, "limits": {"effort": "low"}}),
+            ),
+            true,
+        )
+        .unwrap();
+        let woken = WokenAgent {
+            id: &AgentId::generate(),
+            generation: 1,
+            name: ALIAS,
+            space: fixture.home,
+            limits: &from_value(json!({"effort": "low"})).unwrap(),
+        };
+        MailJournal::open(&fixture.state)
+            .unwrap()
+            .bind_session(&woken, &SessionId::generate(), 0)
+            .unwrap();
+        made(
+            &fixture.state,
+            Edit::Delete {
+                space: fixture.home,
+                into: fixture.other,
+            },
+            true,
+        )
+        .unwrap();
+
+        let told = history(&fixture.state, Some(fixture.home), None).unwrap();
+        let lines: Vec<_> = told
+            .changes
+            .iter()
+            .map(|change| change.lines.as_slice())
+            .collect();
+        let expected: [&[&str]; 8] = [
+            &[
+                "Caudra deleted",
+                "project api belongs to Client",
+                "app builds belongs to Client",
+            ],
+            &["agent reviewer limits changed"],
+            &["Caudra limits changed, paused"],
+            &["topic releases of Caudra is no longer shared"],
+            &["topic releases belongs to Caudra, shared with Client (use)"],
+            &["app builds belongs to Caudra"],
+            &["project api belongs to Caudra"],
+            &["Caudra created"],
+        ];
+        assert_eq!(lines, expected);
+        let undo = told.changes.iter().map(|change| change.undo);
+        assert_eq!(
+            undo.collect::<Vec<_>>(),
+            [false, false, true, false, false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn history_ends_with_the_page_that_has_the_first_change() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let database = open(&fixture.state).unwrap();
+        for number in 0..HISTORY_PAGE {
+            let paused = |space: &mut Space| space.paused = number % 2 == 0;
+            database
+                .spaces()
+                .update(fixture.home, None, ACTOR, paused)
+                .unwrap();
+        }
+        let first = history(&fixture.state, None, None).unwrap();
+        assert_eq!((first.changes.len(), first.more), (HISTORY_PAGE, true));
+        let last = first.changes.last().unwrap().change;
+        let second = history(&fixture.state, None, Some(last)).unwrap();
+        assert!(!second.more);
+        assert_eq!(second.changes.last().unwrap().change, 1);
+        assert_eq!(second.changes[0].change, last - 1);
+    }
+
+    #[test]
+    fn spending_counts_inner_spaces_in_the_period_of_the_budget() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let database = open(&fixture.state).unwrap();
+        let spaces = database.spaces();
+        spaces
+            .update(fixture.other, None, ACTOR, |space| {
+                space.parent = Some(fixture.home)
+            })
+            .unwrap();
+        for space in [fixture.home, fixture.other] {
+            spaces.charge(space, SpaceSpend::new(1.5, 10)).unwrap();
+        }
+        let budget = |space: &mut Space| {
+            space.limits = from_value(json!({"budget": {"tokens": 100, "per": "week"}})).unwrap()
+        };
+        spaces.update(fixture.home, None, ACTOR, budget).unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let spent = [fixture.home, fixture.other].map(|space| {
+            let Spent { amount, per } = spent(&spaces, &tree, space).unwrap();
+            (amount.usd(), amount.tokens, per)
+        });
+        assert_eq!(
+            spent,
+            [
+                (3.0, 20, BudgetPeriod::Week),
+                (1.5, 10, BudgetPeriod::Month)
+            ]
+        );
+    }
+}

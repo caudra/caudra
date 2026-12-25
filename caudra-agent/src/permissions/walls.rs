@@ -769,6 +769,49 @@ mod tests {
         read(&fixture.walls_in("plain", GENERAL), &notes.join(NOTE)).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_link_has_the_notes_of_the_one_it_leads_to() {
+        let fixture = Fixture::new();
+        let link = fixture.base.join("link");
+        std::os::unix::fs::symlink(fixture.base.join("plain"), &link).unwrap();
+        let manager = mgr_with(PermissionsConfig::default(), link);
+        let [_, notes] = project_document_dirs(&fixture.state, &manager.project_cwd());
+        let note = [resource(
+            PermissionResourceKind::File,
+            &notes.join(NOTE),
+            PermissionResourceAccess::Read,
+        )];
+        let open = |space| {
+            manager.enter(&SpaceContext::enter(&fixture.state, None, space).unwrap());
+            manager.check_walls(&note).is_ok()
+        };
+
+        assert_eq!([fixture.caudra, GENERAL].map(open), [false, true]);
+    }
+
+    #[test]
+    fn a_folder_below_a_marked_one_keeps_its_notes_with_the_project() {
+        const BELOW: &str = "plain/docs";
+        let fixture = Fixture::new();
+        let folder = fixture.base.join(BELOW);
+        fs::create_dir_all(&folder).unwrap();
+        projects::write_marker(&fixture.base.join("plain"), fixture.theirs, false).unwrap();
+        projects::bind(&fixture.state, &folder, fixture.theirs, DecidedBy::Operator).unwrap();
+        let documents = project_document_dirs(&fixture.state, &folder);
+        let open = |space| {
+            let walls = fixture.walls_in(BELOW, space);
+            documents
+                .each_ref()
+                .map(|directory| write(&walls, &directory.join(NOTE)).is_ok())
+        };
+
+        assert_eq!(
+            [fixture.client, fixture.caudra, GENERAL].map(open),
+            [[true; 2], [false; 2], [false; 2]]
+        );
+    }
+
     #[test_case(SKILLS_SUBDIR, "review/SKILL.md"; "skills")]
     #[test_case(TEMPLATES_SUBDIR, "letter/main.typ"; "document_templates")]
     fn a_space_may_read_what_the_user_set_up_and_only_general_changes_it(folder: &str, file: &str) {

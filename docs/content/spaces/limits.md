@@ -139,10 +139,12 @@ caudra space set Release --budget 20/day
 caudra space set Release --budget "5000000 tokens/week"
 ```
 
+When a budget is spent, running replies finish and the next request is refused. The turn goes on by itself when the budget starts over, or as soon as you raise it. Until then goals, messages and results of background work start no turn. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) asks you once whether to raise the budget or to wait.
+
 - Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, decision models and images.
 - Dollars are list prices, also when a subscription covers the request.
 - An image whose provider names no tokens counts with an estimate from its size.
-- Caudra checks the budget before each request. Replies that are already running finish, so spending can pass the amount by what they cost.
+- Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
 - Under a budget in dollars, a model without a known price is refused. For a chat model on your own hardware, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/). A decision model on your own network counts as free without that.
 - A reply that was stopped counts with an estimate once the provider started to answer.
 

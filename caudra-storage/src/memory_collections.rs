@@ -777,28 +777,7 @@ impl CollectionStore<'_> {
             }
             result => result.map_err(MemoryJournalError::Io)?,
         }
-        purge_scope(&tx, &scope)?;
-        spaces::forget(&tx, ItemKind::Memory, collection.as_str(), SPACE_ACTOR)?;
-        for table in [
-            "memory_sync_heads",
-            "memory_sync_notes",
-            "memory_sync_members",
-            "memory_sync_former",
-            "memory_sync_accepted",
-            "memory_sync_creates",
-            "memory_sync_mirror",
-            "memory_sync_history",
-            "memory_sync_outbox",
-            "memory_sync_detached",
-        ] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE collection = ?1"),
-                [collection.as_str()],
-            )?;
-        }
-        for table in ["memory_sync_deleted", "memory_sync_forgotten"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [&scope])?;
-        }
+        purge_collection(&tx, collection)?;
         tx.commit()?;
         changed();
         Ok(())
@@ -807,14 +786,17 @@ impl CollectionStore<'_> {
     /// Deletes the row of the shared collection `scope` while it is at
     /// `expected_revision`, holds no live note, is shared with no node and
     /// mirrored from no hub, so nothing is lost and nobody else drops it.
-    /// Returns the row it deleted. Its folder is the caller's to remove.
+    /// `remove` deletes its folder first, as one without a row is General's.
+    /// Returns the row it deleted.
     pub fn retire(
         &self,
         scope: &str,
         expected_revision: u64,
+        remove: impl FnOnce() -> io::Result<()>,
     ) -> Result<CollectionMeta, CollectionStoreError> {
         let transaction = self.journal.begin_write(DELETE_OPERATION)?;
         let retired = retire_row(&transaction, scope, expected_revision)?;
+        remove().map_err(MemoryJournalError::Io)?;
         transaction.commit()?;
         changed();
         Ok(retired)
@@ -827,12 +809,14 @@ impl CollectionStore<'_> {
         scope: &str,
         expected_revision: u64,
         run: &RunLedger<'_>,
+        remove: impl FnOnce() -> io::Result<()>,
     ) -> Result<Option<CollectionMeta>, CollectionStoreError> {
         let transaction = self.journal.begin_write(DELETE_OPERATION)?;
         if !run.record(&transaction, None)? {
             return Ok(None);
         }
         let retired = retire_row(&transaction, scope, expected_revision)?;
+        remove().map_err(MemoryJournalError::Io)?;
         transaction.commit()?;
         changed();
         Ok(Some(retired))
@@ -915,10 +899,43 @@ pub(crate) fn insert_shared(
     )? > 0)
 }
 
+/// Clears all that shared `collection` leaves behind once its row is gone:
+/// its journal, its home and shares, and what this machine synced of it. A
+/// Forget still owed to an earlier hub stays, or the note would live on there.
+fn purge_collection(
+    transaction: &Transaction<'_>,
+    collection: &Collection,
+) -> Result<(), CollectionStoreError> {
+    let scope = collection.scope();
+    let name = collection.as_str();
+    purge_scope(transaction, &scope)?;
+    spaces::forget(transaction, ItemKind::Memory, name, SPACE_ACTOR)?;
+    for table in [
+        "memory_sync_heads",
+        "memory_sync_notes",
+        "memory_sync_members",
+        "memory_sync_former",
+        "memory_sync_accepted",
+        "memory_sync_creates",
+        "memory_sync_mirror",
+        "memory_sync_history",
+        "memory_sync_outbox",
+    ] {
+        transaction.execute(
+            &format!("DELETE FROM {table} WHERE collection = ?1"),
+            [name],
+        )?;
+    }
+    for table in ["memory_sync_deleted", "memory_sync_forgotten"] {
+        transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [&scope])?;
+    }
+    Ok(())
+}
+
 /// Adds the row of shared `collection` as `draft` describes it, refused
 /// when the name is taken or [`MAX_SHARED_COLLECTIONS`] exist. A retired
 /// collection of the name comes back with its history and its shares, unless
-/// it belonged to another space than `space`.
+/// it belonged to another space than `space`, which gets nothing of it.
 fn insert_created(
     transaction: &Transaction<'_>,
     collection: &Collection,
@@ -943,8 +960,7 @@ fn insert_created(
     }
     let name = collection.as_str();
     if spaces::home(transaction, ItemKind::Memory, name)? != space {
-        purge_scope(transaction, &scope)?;
-        spaces::forget(transaction, ItemKind::Memory, name, SPACE_ACTOR)?;
+        purge_collection(transaction, collection)?;
         spaces::place(transaction, ItemKind::Memory, name, space, SPACE_ACTOR)?;
     }
     transaction.query_row_and_then(
@@ -1240,6 +1256,7 @@ mod tests {
     use super::*;
     use crate::StateDir;
     use crate::memory_journal::{EntryOrigin, JournalChange, Provenance};
+    use crate::memory_sync::SyncLedger;
     use crate::project_identity::ProjectId;
     use crate::sessions::COLLECTION_GENERATIONS_DOWNGRADE;
     use crate::spaces::limits::Limits;
@@ -1249,6 +1266,7 @@ mod tests {
     const WORK: &str = "work";
     const TEAM: &str = "team";
     const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const FIRST_EPOCH: u64 = 1;
     const DESCRIPTION: &str = "Release habits of the team";
     const SUBPATH: &str = "services/billing/";
     const NOTE: &str = "guide.md";
@@ -1360,8 +1378,8 @@ mod tests {
             .unwrap()
     }
 
-    /// Makes [`WORK`] in `owner`, shares it with General, writes and deletes
-    /// a note of it, and retires it.
+    /// Makes [`WORK`] in `owner`, shares it with General and for a while with
+    /// [`NODE`], writes, syncs and deletes a note of it, and retires it.
     fn retire_from(journal: &MemoryJournal, owner: SpaceId) -> CollectionMeta {
         let row = create_in(journal, owner);
         journal
@@ -1374,7 +1392,23 @@ mod tests {
                 SPACE_ACTOR,
             )
             .unwrap();
+        journal.add_sync_member(WORK, NODE).unwrap();
         write_note(journal, &row.scope);
+        let synced = SyncLedger::Note {
+            collection: WORK.to_owned(),
+            name: NOTE.to_owned(),
+            body: Some(DESCRIPTION.to_owned()),
+            hash: journal
+                .current_hashes(&row.scope)
+                .unwrap()
+                .get(NOTE)
+                .copied(),
+            seen: None,
+            op: None,
+            sibling: false,
+        };
+        assert!(journal.record_sync(&row.scope, &synced).unwrap());
+        journal.remove_sync_member(WORK, NODE).unwrap();
         let delete = JournalChange::Delete {
             name: NOTE.to_owned(),
             created_ms: 2,
@@ -1384,7 +1418,7 @@ mod tests {
             .unwrap();
         journal
             .collections()
-            .retire(&row.scope, row.revision)
+            .retire(&row.scope, row.revision, || Ok(()))
             .unwrap()
     }
 
@@ -1804,6 +1838,43 @@ mod tests {
     }
 
     #[test]
+    fn a_collection_that_is_gone_takes_no_note() {
+        let (_root, journal) = fixture();
+        let row = create_in(&journal, GENERAL);
+        let rows = journal.collections();
+        rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
+        let note = JournalChange::Note {
+            name: NOTE.to_owned(),
+            body: DESCRIPTION.to_owned(),
+            created_ms: 1,
+            provenance: Provenance::default(),
+        };
+        let mut written = false;
+
+        let refused = journal.append(&row.scope, note, &EntryOrigin::External, || {
+            written = true;
+            Ok(())
+        });
+
+        assert!(matches!(refused, Err(MemoryJournalError::Gone(scope)) if scope == row.scope));
+        assert!(!written);
+    }
+
+    #[test]
+    fn a_collection_whose_folder_stays_is_not_retired() {
+        let (_root, journal) = fixture();
+        let row = create_in(&journal, GENERAL);
+        let rows = journal.collections();
+
+        let kept = rows.retire(&row.scope, row.revision, || {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+
+        assert!(kept.is_err());
+        assert!(rows.get(&row.scope).unwrap().is_some());
+    }
+
+    #[test]
     fn reuse_by_another_space_starts_empty() {
         let (_root, journal) = fixture();
         let [owner, other] = [OWNER, OTHER].map(|name| space(&journal, name));
@@ -1812,6 +1883,9 @@ mod tests {
         create_in(&journal, other);
 
         assert_eq!(journal.len(&retired.scope).unwrap(), 0);
+        assert!(journal.synced_meta(WORK, 0).unwrap().is_empty());
+        assert_eq!(journal.sync_head(WORK).unwrap(), 0);
+        assert!(!journal.former_member(WORK, NODE, FIRST_EPOCH).unwrap());
         let tree = journal.spaces().tree().unwrap();
         assert_eq!(
             accesses(&tree, [other, owner, GENERAL]),
@@ -1830,6 +1904,8 @@ mod tests {
 
         assert!(entries > 0);
         assert_eq!(journal.len(&retired.scope).unwrap(), entries);
+        assert_eq!(journal.synced_meta(WORK, 0).unwrap().len(), 1);
+        assert!(journal.former_member(WORK, NODE, FIRST_EPOCH).unwrap());
         let tree = journal.spaces().tree().unwrap();
         assert_eq!(
             accesses(&tree, [owner, GENERAL, ALL_SPACES]),

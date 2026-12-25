@@ -171,11 +171,13 @@ pub enum Refusal {
 
 impl Refusal {
     /// Whether a change refused so is kept to send again later: a Forget
-    /// always is, unless it can never be taken.
-    pub fn kept(self, forget: bool) -> bool {
+    /// always is, unless it can never be taken. For a collection this node
+    /// has `left`, that is once the hub no longer knows it was a member.
+    pub fn kept(self, forget: bool, left: bool) -> bool {
         match self {
             Self::Unavailable => true,
             Self::Invalid => false,
+            Self::NotMember => forget && !left,
             _ => forget,
         }
     }
@@ -2147,12 +2149,14 @@ mod tests {
         write_frame,
     };
     use crate::memory::store::{MemoryStore, collection_dir};
+    use crate::spaces::tests::space;
 
     const COLLECTION: &str = "team";
     const NODE: &str = "node-a";
     const LABEL: &str = "Laptop";
     const HUB: &str = "hub-a";
     const OTHER_HUB: &str = "hub-b";
+    const OTHER_SPACE: &str = "Client";
     const NAME: &str = "release.md";
     const BODY: &str = "# Release\nTag from main.";
     const EDIT: &str = "# Release\nTag from a release branch.";
@@ -2210,6 +2214,39 @@ mod tests {
         assert_eq!(new.journal().sync_head(COLLECTION).unwrap(), 0);
         assert!(new.journal().synced_meta(COLLECTION, 0).unwrap().is_empty());
         assert_eq!(hub.written(EDIT), 1);
+    }
+
+    #[test]
+    fn a_name_another_space_reuses_sends_no_old_note_and_obeys_no_old_forget() {
+        let hub = Hub::new();
+        let old = hub.written(BODY);
+        hub.sync.unshare(&collection(), NODE).unwrap();
+        let store = hub.store();
+        store.delete(NAME, &EntryOrigin::External).unwrap();
+        let other = space(&hub.state, OTHER_SPACE);
+        {
+            let journal = store.journal();
+            let rows = journal.collections();
+            let row = rows.get(store.scope()).unwrap().unwrap();
+            rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
+            let draft = CollectionDraft::default();
+            rows.create(&collection(), &draft, CreatedBy::Operator, other)
+                .unwrap();
+        }
+
+        hub.sync.share(&collection(), NODE).unwrap();
+
+        assert!(hub.planned(&[]).is_empty());
+        assert!(hub.files().is_empty());
+        assert_eq!(hub.written(EDIT), 1);
+        assert_eq!(
+            hub.send(OP, Some(old), None, true),
+            [SyncFrame::Refused {
+                id: OP,
+                code: Refusal::NotMember,
+            }]
+        );
+        assert_eq!(hub.files()[NAME], EDIT);
     }
 
     #[test]
@@ -2576,8 +2613,8 @@ mod tests {
                 code: Refusal::Invalid
             }]
         );
-        assert!(!Refusal::Invalid.kept(false));
-        assert!(!Refusal::Invalid.kept(true));
+        assert!(!Refusal::Invalid.kept(false, false));
+        assert!(!Refusal::Invalid.kept(true, false));
         assert!(hub.files().is_empty());
     }
 

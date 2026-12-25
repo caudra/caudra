@@ -10,8 +10,8 @@ use std::thread;
 
 use caudra_agent::memory::store::{MemoryStore, collection_dir};
 use caudra_agent::memory::sync::{
-    Held, MEMORY_SYNC_VERSION, NodeSync, Refusal, SharedMeta, SyncFrame, create_collection,
-    read_frame, tell_changed, text_hash, write_frame,
+    Held, HubSync, MEMORY_SYNC_VERSION, NodeSync, Refusal, SharedMeta, SyncFrame,
+    create_collection, read_frame, tell_changed, text_hash, write_frame,
 };
 use caudra_agent::projects::sync as projects_sync;
 use caudra_config::LinkService;
@@ -271,18 +271,17 @@ impl Node {
         self.store(name).file(note).unwrap()
     }
 
+    /// The hub this node mirrors collection `name` from.
+    fn hub_of(&self, name: &str) -> String {
+        let accepted = self.journal().accepted_collections().unwrap();
+        let mirrored = accepted.into_iter().find(|(mirrored, _)| mirrored == name);
+        mirrored.unwrap().1
+    }
+
     /// Queues what changed in collection `name` while this node was not
     /// linked, as its next link does first, and answers its outbox.
     fn queued(&self, name: &str) -> Vec<Queued> {
-        let hub = self
-            .journal()
-            .accepted_collections()
-            .unwrap()
-            .into_iter()
-            .find(|(accepted, _)| accepted == name)
-            .unwrap()
-            .1;
-        let sync = NodeSync::open(self.state(), hub).unwrap();
+        let sync = NodeSync::open(self.state(), self.hub_of(name)).unwrap();
         sync.collect(&collection(name)).unwrap();
         sync.outbox(&collection(name)).unwrap()
     }
@@ -1591,6 +1590,36 @@ fn offline_membership_changes_keep_forgets_but_discard_edits(reshared: bool) {
         rig.hub_store(TEAM).file(OTHER).unwrap().as_deref(),
         Some(FIRST_EDIT)
     );
+}
+
+#[test]
+fn a_forget_goes_once_the_hub_deleted_its_collection() {
+    let rig = sharing_hub();
+    let mut node = Node::paired(&rig);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    joined(&rig, &node, &[TEAM]);
+    holds(&node, TEAM, NAME, Some(BODY));
+    let hub = node.hub_of(TEAM);
+    node.unlink(&rig);
+    node.store(TEAM).forget(NAME).unwrap();
+    assert!(!node.queued(TEAM).is_empty());
+    let scope = collection(TEAM).scope();
+    let revision = {
+        let journal = rig.hub_journal();
+        let row = journal.collections().get(&scope).unwrap().unwrap();
+        row.revision
+    };
+    let sync = HubSync::open(rig.hub_state()).unwrap();
+    sync.delete(&collection(TEAM), revision, true)
+        .unwrap()
+        .unwrap();
+
+    node.link(&rig);
+
+    eventually(NEVER_REMOVED, || !node.mirrors(TEAM));
+    eventually(NEVER_ANSWERED, || {
+        node.journal().detached_forgets(&hub).unwrap().is_empty()
+    });
 }
 
 #[test_case(true ; "while_linked")]

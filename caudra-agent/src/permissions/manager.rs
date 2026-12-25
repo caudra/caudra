@@ -255,8 +255,9 @@ pub struct PermissionManager {
     pub(super) project: Arc<Mutex<ProjectContext>>,
     pub(super) policy: Option<Arc<SharedPermissionState>>,
     pub(super) plugin_rules: Arc<PluginRuleStore>,
-    /// Owners in `plugin_rules` whose rules this manager leaves out.
-    pub(super) withheld_plugin_rules: Vec<&'static str>,
+    /// What lets the session's agents work in the folders of the memory it
+    /// sees without asking. No other session holds these rules.
+    memory_rules: Arc<RwLock<Vec<PermissionRule>>>,
     patterns: Arc<Mutex<BTreeMap<PathBuf, PatternDiscovery>>>,
     pattern_dismissals: Arc<Mutex<PatternDismissals>>,
     /// The session's autopilot, which every agent sharing this manager asks.
@@ -473,7 +474,7 @@ impl PermissionManager {
             project: Arc::new(Mutex::new(project)),
             policy,
             plugin_rules,
-            withheld_plugin_rules: Vec::new(),
+            memory_rules: Arc::default(),
             patterns: Arc::default(),
             pattern_dismissals: Arc::new(Mutex::new(pattern_dismissals)),
             autopilot: Arc::default(),
@@ -587,7 +588,7 @@ impl PermissionManager {
             project: Arc::new(Mutex::new(project)),
             policy: self.policy.clone(),
             plugin_rules: Arc::clone(&self.plugin_rules),
-            withheld_plugin_rules: self.withheld_plugin_rules.clone(),
+            memory_rules: Arc::new(RwLock::new(self.memory_rules())),
             patterns: Arc::clone(&self.patterns),
             pattern_dismissals: Arc::clone(&self.pattern_dismissals),
             autopilot: Arc::default(),
@@ -631,21 +632,36 @@ impl PermissionManager {
         manager
     }
 
-    /// This manager, and every fork of it, without the rules `owner`
-    /// registered in the plugin rule store.
-    pub fn withholding_plugin_rules(mut self, owner: &'static str) -> Self {
-        self.withheld_plugin_rules.push(owner);
+    /// This manager with `rules` for the folders of its memory.
+    pub fn with_memory_rules(mut self, rules: Vec<PermissionRule>) -> Self {
+        self.memory_rules = Arc::new(RwLock::new(rules));
         self
     }
 
-    /// Replaces the rules `owner` registered in the plugin rule store, which
-    /// every manager sharing that store sees. The rules it already holds
-    /// change nothing, so no pending request is looked at again.
-    pub fn replace_plugin_rules(&self, owner: &str, rules: Vec<PermissionRule>) {
-        let held = self.plugin_rules.lock().get(owner).cloned();
-        if held.unwrap_or_default() != rules {
-            self.plugin_rules.replace(owner, rules);
+    /// Replaces the rules for the folders of the memory the session sees.
+    /// The rules it already holds change nothing, so no pending request is
+    /// looked at again.
+    pub fn grant_memory(&self, rules: Vec<PermissionRule>) {
+        let _mutation = self
+            .broker
+            .mutation_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.memory_rules() == rules {
+            return;
         }
+        *self
+            .memory_rules
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = rules;
+        self.notify_policy_changed("");
+    }
+
+    pub(super) fn memory_rules(&self) -> Vec<PermissionRule> {
+        self.memory_rules
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Every decision a call site asks for names the canonical project, which
@@ -1456,6 +1472,7 @@ mod tests {
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionMode, PermissionRequest,
         PermissionRuleRecord, PluginRuleStore,
     };
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
@@ -1640,21 +1657,38 @@ mod tests {
     }
 
     #[test]
-    fn withheld_plugin_rules_stay_out_of_the_manager_and_its_forks() {
-        const WITHHELD: &str = "memory-shared";
-        let store = Arc::new(PluginRuleStore::default());
-        let mgr = PermissionManager::new_nonpersistent(
-            PermissionsConfig::default(),
-            PathBuf::from("/tmp"),
-            Arc::clone(&store),
-        )
-        .withholding_plugin_rules(WITHHELD);
-        let fork = mgr.fork();
-        store.replace(WITHHELD, vec![plugin_edit_rule("/x/**", Effect::Allow)]);
-        for manager in [&mgr, &fork] {
+    fn memory_rules_reach_a_subagent_but_no_other_session() {
+        let session = default_mgr();
+        let subagent = session.held_to(&SpaceContext::detached());
+        let other = session.fork();
+        let allows = |manager: &PermissionManager| {
             let request = legacy_request(manager, ToolKey::native("edit"), &[PLUGIN_EDIT_PATH]);
-            assert!(!allows_without_prompt(manager, &request));
-        }
+            allows_without_prompt(manager, &request)
+        };
+
+        session.grant_memory(vec![plugin_edit_rule("/x/**", Effect::Allow)]);
+        let later = session.fork();
+        assert_eq!(
+            [&session, &subagent, &later, &other].map(allows),
+            [true, true, true, false]
+        );
+
+        session.grant_memory(Vec::new());
+        assert_eq!([&session, &subagent].map(allows), [false, false]);
+    }
+
+    #[test]
+    fn granting_the_memory_rules_already_held_wakes_no_request() {
+        let manager = default_mgr();
+        let revision = || manager.broker.revision.load(Ordering::Acquire);
+        let rules = vec![plugin_edit_rule("/x/**", Effect::Allow)];
+        manager.grant_memory(rules.clone());
+        let granted = revision();
+
+        manager.grant_memory(rules);
+        assert_eq!(revision(), granted);
+        manager.grant_memory(Vec::new());
+        assert!(revision() > granted);
     }
 
     #[test]

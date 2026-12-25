@@ -1283,6 +1283,39 @@ mod tests {
         );
     }
 
+    #[test_case(true; "with_its_session")]
+    #[test_case(false; "alone")]
+    fn an_undone_move_returns_an_agent_with_its_alias(bound: bool) {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let mut session = Session::<Value, Value, Value>::new("test/model", CWD);
+        session.set_space(Some(GENERAL));
+        registry.database.save(&session, None).unwrap();
+        let agent = new_agent();
+        registry
+            .create(&agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        if bound {
+            registry
+                .bind_conversation(&agent.id, &session.id, None, NOW)
+                .unwrap();
+            registry
+                .spaces()
+                .move_sessions(&[session.id], space, HUB)
+                .unwrap();
+        } else {
+            registry
+                .spaces()
+                .set_home(ItemKind::Agent, &agent.id.to_string(), space, HUB)
+                .unwrap();
+        }
+        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        let move_batch = registry.spaces().history(None, None, 1).unwrap()[0].batch;
+        registry.spaces().undo(move_batch, HUB).unwrap();
+        assert_eq!(registry.home(&agent.id).unwrap(), GENERAL);
+        assert_eq!(registry.alias_of(&agent.id).unwrap().unwrap().alias, ALIAS);
+    }
+
     #[test]
     fn agent_home_before_first_wake() {
         let (_temp, _, mut registry) = fixture();

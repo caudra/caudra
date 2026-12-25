@@ -1,0 +1,76 @@
+{
+  "revision": 7,
+  "used": true,
+  "managed_by": null,
+  "spaces": [
+    {
+      "id": "spc_00000000000000000000000001",
+      "parent": null,
+      "name": "All spaces",
+      "path": "All spaces",
+      "depth": 0,
+      "limits": {},
+      "default_mode": null,
+      "paused": false,
+      "shell": true,
+      "spent": {
+        "usd": 1.5,
+        "tokens": 2000,
+        "per": "month"
+      }
+    },
+    {
+      "id": "spc_00000000000000000000000002",
+      "parent": "spc_00000000000000000000000001",
+      "name": "General",
+      "path": "General",
+      "depth": 1,
+      "limits": {},
+      "default_mode": null,
+      "paused": false,
+      "shell": true,
+      "spent": {
+        "usd": 0.0,
+        "tokens": 0,
+        "per": "month"
+      }
+    },
+    {
+      "id": "spc_01kd0000000000000000000001",
+      "parent": "spc_00000000000000000000000001",
+      "name": "Caudra",
+      "path": "Caudra",
+      "depth": 1,
+      "limits": {
+        "budget": {
+          "usd": 50.0,
+          "per": "day"
+        }
+      },
+      "default_mode": "yolo",
+      "paused": false,
+      "shell": true,
+      "spent": {
+        "usd": 1.5,
+        "tokens": 2000,
+        "per": "day"
+      }
+    },
+    {
+      "id": "spc_01kd0000000000000000000002",
+      "parent": "spc_01kd0000000000000000000001",
+      "name": "Release",
+      "path": "Caudra/Release",
+      "depth": 2,
+      "limits": {},
+      "default_mode": null,
+      "paused": true,
+      "shell": true,
+      "spent": {
+        "usd": 1.5,
+        "tokens": 2000,
+        "per": "month"
+      }
+    }
+  ]
+}

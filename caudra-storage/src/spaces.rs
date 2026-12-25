@@ -15,6 +15,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json};
 
 use crate::StorageError;
 use crate::agents::{AGENT_LIMITS_FIELD, ConversationBinding, conversation_row};
@@ -82,6 +83,8 @@ const CHANGE_FIELD: &str = "space_revisions.change";
 const DAY_FIELD: &str = "space_spend.day";
 const MICROS_FIELD: &str = "space_spend.micros";
 const TOKENS_FIELD: &str = "space_spend.tokens";
+/// The fields of a [`Space`] that an undo puts back part by part.
+const UNDONE_BY_PART: [&str; 2] = ["limits", "models"];
 
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE spaces (
@@ -106,6 +109,7 @@ CREATE TABLE space_items (
 CREATE UNIQUE INDEX space_items_home ON space_items(kind, item) WHERE access = 'home';
 CREATE TABLE space_revisions (
     revision INTEGER PRIMARY KEY,
+    batch    INTEGER NOT NULL,
     space    TEXT NOT NULL,
     at_ms    INTEGER NOT NULL,
     actor    TEXT NOT NULL,
@@ -145,6 +149,12 @@ macro_rules! space_columns {
     };
 }
 
+macro_rules! revision_columns {
+    () => {
+        "revision, batch, space, at_ms, actor, change"
+    };
+}
+
 const SELECT_SPACES: &str = concat!("SELECT ", space_columns!(), " FROM spaces");
 const SELECT_SPACE: &str = concat!("SELECT ", space_columns!(), " FROM spaces WHERE id = ?1");
 const UPSERT_SPACE: &str = concat!(
@@ -158,6 +168,7 @@ const UPSERT_SPACE: &str = concat!(
 const SELECT_ITEMS: &str = "SELECT kind, item, space, access FROM space_items";
 const SELECT_ITEM: &str =
     "SELECT kind, item, space, access FROM space_items WHERE kind = ?1 AND item = ?2";
+const DELETE_ITEM: &str = "DELETE FROM space_items WHERE kind = ?1 AND item = ?2";
 /// What the tree for a machine names: each computer, and each project the
 /// registry still has, whose home or shares ever changed, and each memory
 /// collection the machine has.
@@ -166,6 +177,24 @@ const SELECT_NAMED: &str = "
                             FROM space_revisions WHERE change ->> '$.on' = 'item')
     WHERE kind = 'computer' OR kind = 'project' AND item IN (SELECT id FROM projects)
     UNION SELECT 'memory', collection FROM memory_sync_members WHERE node = ?1";
+
+/// The newest `?3` edits before the edit `?2` that name the space `?1`, each
+/// one whole.
+const SELECT_HISTORY: &str = concat!(
+    "SELECT ",
+    revision_columns!(),
+    " FROM space_revisions WHERE batch IN (
+         SELECT DISTINCT batch FROM space_revisions
+         WHERE (?1 IS NULL OR space = ?1 OR instr(change, '\"space\":\"' || ?1 || '\"'))
+           AND (?2 IS NULL OR batch < ?2)
+         ORDER BY batch DESC LIMIT ?3)
+     ORDER BY revision DESC"
+);
+const SELECT_BATCH: &str = concat!(
+    "SELECT ",
+    revision_columns!(),
+    " FROM space_revisions WHERE batch = ?1 ORDER BY revision DESC"
+);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceError {
@@ -215,6 +244,10 @@ pub enum SpaceError {
     Managed,
     #[error("this machine has spaces or limits of its own")]
     OwnSpaces,
+    #[error("this changed again since, so it cannot be undone")]
+    Changed,
+    #[error("this change cannot be undone")]
+    NoUndo,
 }
 
 impl From<rusqlite::Error> for SpaceError {
@@ -305,6 +338,8 @@ pub enum Change {
         /// The space that took over what a removed one held.
         into: Option<SpaceId>,
     },
+    /// Both sides name the home, also one the table leaves out. `after` is
+    /// empty once the item is gone.
     Item {
         kind: ItemKind,
         item: String,
@@ -313,6 +348,8 @@ pub enum Change {
     },
     Sessions {
         sessions: Vec<SessionId>,
+        /// `None` when no space was decided for them before.
+        before: Option<SpaceId>,
         after: SpaceId,
     },
     /// The conversation of `agent` is held to other limits from then on.
@@ -321,13 +358,38 @@ pub enum Change {
     Hub { hub: String, managing: bool },
 }
 
+impl Change {
+    /// Whether [`Spaces::undo`] can put back what this changed.
+    fn can_undo(&self) -> bool {
+        match self {
+            Self::Space { before, after, .. } => before.is_some() && after.is_some(),
+            Self::Item {
+                kind,
+                before,
+                after,
+                ..
+            } => !kind.is_named_per_space() && !before.is_empty() && !after.is_empty(),
+            Self::Sessions { before, .. } => before.is_some(),
+            Self::AgentLimits { .. } | Self::Hub { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Revision {
     pub revision: u64,
+    /// The first revision of the edit that made this one, which all changes of
+    /// that edit share.
+    pub batch: u64,
     pub space: SpaceId,
     pub at_ms: u64,
     pub actor: String,
     pub change: Change,
+}
+
+/// Whether [`Spaces::undo`] can put back the edit that made `revisions`.
+pub fn can_undo(revisions: &[Revision]) -> bool {
+    !revisions.is_empty() && revisions.iter().all(|revision| revision.change.can_undo())
 }
 
 /// What a space spent, in millionths of a dollar at list price and in tokens.
@@ -345,12 +407,15 @@ impl SpaceSpend {
             tokens,
         }
     }
+
+    pub fn usd(&self) -> f64 {
+        self.micros as f64 / MICROS_PER_USD
+    }
 }
 
 impl fmt::Display for SpaceSpend {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let usd = self.micros as f64 / MICROS_PER_USD;
-        write!(formatter, "${usd:.2}, {} tokens", self.tokens)
+        write!(formatter, "${:.2}, {} tokens", self.usd(), self.tokens)
     }
 }
 
@@ -596,6 +661,13 @@ impl SpaceTree {
         self.accesses(kind, item)?.get(&space).copied()
     }
 
+    /// The spaces `item` is shared with, and what each may do with it.
+    pub fn shares(&self, kind: ItemKind, item: &str) -> impl Iterator<Item = (SpaceId, Access)> {
+        let held = self.accesses(kind, item).into_iter().flatten();
+        held.map(|(space, access)| (*space, *access))
+            .filter(|(_, access)| *access != Access::Home)
+    }
+
     /// The topic reached by a plain name. A share reserves the name in the receiving space.
     pub fn topic(&self, space: SpaceId, name: &str) -> String {
         self.items
@@ -720,14 +792,17 @@ impl Spaces<'_> {
     }
 
     /// Runs `work` in one transaction, which every edit in it joins. An error
-    /// from `work` takes all of them back.
+    /// from `work` takes all of them back. The history shows what the outermost
+    /// call changed as one edit.
     pub fn atomically<T, E: From<SpaceError>>(
         &self,
         work: impl FnOnce(&Self) -> Result<T, E>,
     ) -> Result<T, E> {
         let transaction = Scope::open(self.connection, TransactionBehavior::Immediate)
             .map_err(SpaceError::from)?;
+        let first = self.revision()? + 1;
         let value = work(self)?;
+        join_from(self.connection, first).map_err(SpaceError::from)?;
         transaction.commit().map_err(SpaceError::from)?;
         Ok(value)
     }
@@ -1056,8 +1131,9 @@ impl Spaces<'_> {
                 "SELECT agent_id, persistent FROM agents WHERE holder_session = ?1 OR agent_id IN
                  (SELECT agent_id FROM agent_conversations WHERE session_id = ?1)",
             )?;
-            let mut moved = Vec::new();
+            let mut moved = BTreeMap::<_, Vec<SessionId>>::new();
             for session in sessions {
+                let before = session_space(connection, *session)?;
                 if assign.execute(params![session.as_bytes().as_slice(), space.to_string()])? > 0 {
                     let agents = holders.query_map([session.to_string()], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
@@ -1069,13 +1145,14 @@ impl Spaces<'_> {
                             place(connection, ItemKind::Agent, &agent, space, actor)?;
                         }
                     }
-                    moved.push(*session);
+                    moved.entry(before).or_default().push(*session);
                 }
             }
-            let count = moved.len();
-            if count > 0 {
+            let count = moved.values().map(Vec::len).sum();
+            for (before, sessions) in moved {
                 let change = Change::Sessions {
-                    sessions: moved,
+                    sessions,
+                    before,
                     after: space,
                 };
                 record(connection, space, actor, &change)?;
@@ -1084,31 +1161,109 @@ impl Spaces<'_> {
         })
     }
 
-    /// The newest `limit` changes of `space`, or of the whole tree.
+    /// The newest `limit` edits, or those that came before the edit `before`,
+    /// each with every revision it made, the newest first. With a `space`, only
+    /// edits of it or of an item it has, had or shares.
     pub fn history(
         &self,
         space: Option<SpaceId>,
+        before: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Revision>, SpaceError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT revision, space, at_ms, actor, change FROM space_revisions
-             WHERE ?1 IS NULL OR space = ?1 ORDER BY revision DESC LIMIT ?2",
-        )?;
-        let mut rows = statement.query(params![
+        let mut statement = self.connection.prepare_cached(SELECT_HISTORY)?;
+        let rows = statement.query(params![
             space.map(|space| space.to_string()),
+            before.map(batch_number),
             to_i64(limit, REVISION_FIELD)?
         ])?;
-        let mut revisions = Vec::new();
-        while let Some(row) = rows.next()? {
-            revisions.push(Revision {
-                revision: from_i64(row.get(0)?, REVISION_FIELD)?,
-                space: space_id(row, 1)?,
-                at_ms: from_i64(row.get(2)?, CREATED_FIELD)?,
-                actor: row.get(3)?,
-                change: json(row, 4, CHANGE_FIELD)?,
-            });
+        Ok(revisions_from(rows)?)
+    }
+
+    /// Puts back what the edit `batch` changed, as an edit that can be undone
+    /// as well. What already is as it was before stays as it is.
+    pub fn undo(&self, batch: u64, actor: &str) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let mut statement = connection.prepare_cached(SELECT_BATCH)?;
+            let revisions = revisions_from(statement.query([batch_number(batch)])?)?;
+            if !can_undo(&revisions) {
+                return Err(SpaceError::NoUndo);
+            }
+            for revision in revisions {
+                self.put_back(revision.change, actor)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            SpaceError::NotFound(_) => SpaceError::Changed,
+            error => error,
+        })
+    }
+
+    fn put_back(&self, change: Change, actor: &str) -> Result<(), SpaceError> {
+        let connection = self.connection;
+        match change {
+            Change::Space {
+                before: Some(before),
+                after: Some(after),
+                ..
+            } => {
+                let tree = tree(connection)?;
+                let now = tree.get(after.id).ok_or(SpaceError::NotFound(after.id))?;
+                let back = reverted(&fields(&before)?, &fields(&after)?, &fields(now)?)?;
+                let back =
+                    serde_json::from_value(back).map_err(|error| corrupt(CHANGE_FIELD, error))?;
+                self.update(after.id, None, actor, |space| *space = back)?;
+            }
+            Change::Item {
+                kind,
+                item,
+                before,
+                after,
+            } => {
+                self.check_edit(Some(kind))?;
+                let now = with_home(kind, &item, item_rows(connection, kind, &item)?);
+                if now == before {
+                    return Ok(());
+                }
+                if now != after {
+                    return Err(SpaceError::Changed);
+                }
+                for held in &before {
+                    check_holder(connection, held.space)?;
+                }
+                let home = home_in(&before);
+                if kind == ItemKind::Agent {
+                    self.set_home(kind, &item, home, actor)?;
+                }
+                change_item(connection, kind, &item, home, actor, |rows| {
+                    *rows = before
+                        .iter()
+                        .map(|held| (held.space, held.access))
+                        .filter(|held| *held != (GENERAL, Access::Home))
+                        .collect();
+                })?;
+            }
+            Change::Sessions {
+                sessions,
+                before: Some(before),
+                after,
+            } => {
+                let mut still = Vec::new();
+                for session in sessions {
+                    if session_space(connection, session)? == Some(after) {
+                        still.push(session);
+                    }
+                }
+                self.move_sessions(&still, before, actor)?;
+            }
+            Change::Space { .. }
+            | Change::Sessions { .. }
+            | Change::AgentLimits { .. }
+            | Change::Hub { .. } => {
+                return Err(SpaceError::NoUndo);
+            }
         }
-        Ok(revisions)
+        Ok(())
     }
 
     /// What `spaces` spent together since the UTC day `from_day`, on every
@@ -1361,10 +1516,7 @@ impl Spaces<'_> {
         &self,
         work: impl FnOnce(&Connection) -> Result<T, SpaceError>,
     ) -> Result<T, SpaceError> {
-        let transaction = Scope::open(self.connection, TransactionBehavior::Immediate)?;
-        let value = work(&transaction)?;
-        transaction.commit()?;
-        Ok(value)
+        self.atomically(|spaces| work(spaces.connection))
     }
 }
 
@@ -1554,6 +1706,8 @@ fn put(
     Ok(after)
 }
 
+/// Writes down `change` as an edit of its own, which [`Spaces::atomically`]
+/// joins with the others made together with it.
 fn record(
     connection: &Connection,
     space: SpaceId,
@@ -1562,7 +1716,8 @@ fn record(
 ) -> Result<(), SessionError> {
     connection
         .prepare_cached(
-            "INSERT INTO space_revisions (space, at_ms, actor, change) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO space_revisions (batch, space, at_ms, actor, change)
+             SELECT coalesce(max(revision), 0) + 1, ?1, ?2, ?3, ?4 FROM space_revisions",
         )?
         .execute(params![
             space.to_string(),
@@ -1571,6 +1726,69 @@ fn record(
             encode(change)?,
         ])?;
     Ok(())
+}
+
+/// Makes every revision from `first` on one edit of the history.
+fn join_from(connection: &Connection, first: u64) -> Result<(), SessionError> {
+    connection
+        .prepare_cached("UPDATE space_revisions SET batch = ?1 WHERE revision > ?1")?
+        .execute([to_i64(first, REVISION_FIELD)?])?;
+    Ok(())
+}
+
+/// `batch` as the database counts. One too large becomes a number no edit has.
+fn batch_number(batch: u64) -> i64 {
+    i64::try_from(batch).unwrap_or(i64::MAX)
+}
+
+fn revisions_from(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Revision>, SessionError> {
+    let mut revisions = Vec::new();
+    while let Some(row) = rows.next()? {
+        revisions.push(Revision {
+            revision: from_i64(row.get(0)?, REVISION_FIELD)?,
+            batch: from_i64(row.get(1)?, REVISION_FIELD)?,
+            space: space_id(row, 2)?,
+            at_ms: from_i64(row.get(3)?, CREATED_FIELD)?,
+            actor: row.get(4)?,
+            change: json(row, 5, CHANGE_FIELD)?,
+        });
+    }
+    Ok(revisions)
+}
+
+/// The fields of `space` but for its revision, which every edit changes.
+fn fields(space: &Space) -> Result<Json, SessionError> {
+    let unversioned = Space {
+        revision: 0,
+        ..space.clone()
+    };
+    Ok(serde_json::to_value(unversioned).map_err(StorageError::from)?)
+}
+
+/// `now` with each field that differs between `before` and `after` as it was
+/// before. Fails when one of them changed again since.
+fn reverted(before: &Json, after: &Json, now: &Json) -> Result<Json, SpaceError> {
+    let mut back = now.as_object().cloned().unwrap_or_default();
+    let named = [before, after].into_iter().filter_map(Json::as_object);
+    for field in named.flat_map(Map::keys) {
+        let (was, became, is) = (&before[field], &after[field], &now[field]);
+        if was == became || is == was {
+            continue;
+        }
+        let value = if UNDONE_BY_PART.contains(&field.as_str()) {
+            reverted(was, became, is)?
+        } else if is == became {
+            was.clone()
+        } else {
+            return Err(SpaceError::Changed);
+        };
+        if value.is_null() {
+            back.remove(field);
+        } else {
+            back.insert(field.clone(), value);
+        }
+    }
+    Ok(Json::Object(back))
 }
 
 /// Applies `change` to the limits of every space, subagent and persistent
@@ -1671,6 +1889,41 @@ fn check_holder(connection: &Connection, space: SpaceId) -> Result<(), SpaceErro
         .ok_or(SpaceError::NotFound(space))
 }
 
+fn item_rows(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+) -> Result<Vec<SpaceItem>, SessionError> {
+    let mut statement = connection.prepare_cached(SELECT_ITEM)?;
+    items_from(statement.query(params![kind.as_str(), item])?)
+}
+
+/// The `rows` of `item` with its home, which they leave out when it is General
+/// or the space that named the item.
+fn with_home(kind: ItemKind, item: &str, mut rows: Vec<SpaceItem>) -> Vec<SpaceItem> {
+    if rows.iter().all(|held| held.access != Access::Home) {
+        let space = match kind.is_named_per_space() {
+            true => split_scoped(item).0,
+            false => GENERAL,
+        };
+        let home = SpaceItem {
+            kind,
+            item: item.to_owned(),
+            space,
+            access: Access::Home,
+        };
+        rows.insert(0, home);
+    }
+    rows
+}
+
+fn home_in(holders: &[SpaceItem]) -> SpaceId {
+    holders
+        .iter()
+        .find(|held| held.access == Access::Home)
+        .map_or(GENERAL, |held| held.space)
+}
+
 /// Rewrites whom `item` belongs to and is shared with, recording the change
 /// under `space` when there is one.
 fn change_item(
@@ -1681,8 +1934,7 @@ fn change_item(
     actor: &str,
     edit: impl FnOnce(&mut BTreeMap<SpaceId, Access>),
 ) -> Result<(), SpaceError> {
-    let mut statement = connection.prepare_cached(SELECT_ITEM)?;
-    let before = items_from(statement.query(params![kind.as_str(), item])?)?;
+    let before = item_rows(connection, kind, item)?;
     let mut rows = before.iter().map(|row| (row.space, row.access)).collect();
     edit(&mut rows);
     let after: Vec<SpaceItem> = rows
@@ -1697,10 +1949,7 @@ fn change_item(
     if before == after {
         return Ok(());
     }
-    connection.execute(
-        "DELETE FROM space_items WHERE kind = ?1 AND item = ?2",
-        params![kind.as_str(), item],
-    )?;
+    connection.execute(DELETE_ITEM, params![kind.as_str(), item])?;
     let mut insert = connection.prepare_cached(
         "INSERT INTO space_items (kind, item, space, access) VALUES (?1, ?2, ?3, ?4)",
     )?;
@@ -1719,8 +1968,8 @@ fn change_item(
         &Change::Item {
             kind,
             item: item.to_owned(),
-            before,
-            after,
+            before: with_home(kind, item, before),
+            after: with_home(kind, item, after),
         },
     )?;
     Ok(())
@@ -1754,8 +2003,20 @@ pub(crate) fn forget(
     item: &str,
     actor: &str,
 ) -> Result<(), SpaceError> {
-    let home = tree(connection)?.home(kind, item);
-    change_item(connection, kind, item, home, actor, BTreeMap::clear)
+    let rows = item_rows(connection, kind, item)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    connection.execute(DELETE_ITEM, params![kind.as_str(), item])?;
+    let before = with_home(kind, item, rows);
+    let home = home_in(&before);
+    let change = Change::Item {
+        kind,
+        item: item.to_owned(),
+        before,
+        after: Vec::new(),
+    };
+    Ok(record(connection, home, actor, &change)?)
 }
 
 /// Hands the home and the shares of `from`, which became `into`, to `into`,
@@ -1958,6 +2219,7 @@ mod tests {
     const MACHINE: &str = "node_machine";
     const OTHER_MACHINE: &str = "node_other_machine";
     const UNKNOWN: SpaceId = SpaceId::from_bytes([7; 16]);
+    const PAGE: usize = 50;
 
     fn database() -> (TempDir, SessionDatabase) {
         let directory = tempdir().unwrap();
@@ -1992,6 +2254,24 @@ mod tests {
 
     fn edit(database: &SessionDatabase, id: SpaceId, edit: impl FnOnce(&mut Space)) {
         database.spaces().update(id, None, ACTOR, edit).unwrap();
+    }
+
+    /// The number of the newest edit, or of the newest that shows for `space`.
+    fn newest(database: &SessionDatabase, space: Option<SpaceId>) -> u64 {
+        database.spaces().history(space, None, 1).unwrap()[0].batch
+    }
+
+    fn limits(text: &str) -> Limits {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// Shares the topic or saved secret `NAME` of `space` with General.
+    fn share_named(database: &SessionDatabase, kind: ItemKind, space: SpaceId) {
+        let key = scoped(space, NAME);
+        let spaces = database.spaces();
+        spaces
+            .share(kind, &key, GENERAL, Some(Access::Use), ACTOR)
+            .unwrap();
     }
 
     fn sync(hub: &SessionDatabase, machine: &SessionDatabase) -> Vec<(ProjectId, SpaceId)> {
@@ -2554,7 +2834,8 @@ mod tests {
         spaces.delete(doomed, heir, ACTOR).unwrap();
 
         assert_eq!(spaces.tree().unwrap().path(inner), "Client/caudra");
-        let Change::Space { before, .. } = &spaces.history(Some(doomed), 1).unwrap()[0].change
+        let Change::Space { before, .. } =
+            &spaces.history(Some(doomed), None, 1).unwrap()[0].change
         else {
             panic!("the last change of a deleted space is its deletion");
         };
@@ -2580,7 +2861,7 @@ mod tests {
             .spaces()
             .update(id, None, "phone", |space| space.paused = true)
             .unwrap();
-        let history = database.spaces().history(Some(id), 1).unwrap();
+        let history = database.spaces().history(Some(id), None, 1).unwrap();
         assert_eq!(history[0].actor, "phone");
         let Change::Space {
             before: Some(before),
@@ -2591,6 +2872,226 @@ mod tests {
             panic!("an edit keeps both sides");
         };
         assert!(!before.paused && after.paused);
+    }
+
+    #[test]
+    fn one_edit_is_one_batch() {
+        let (_directory, database) = database();
+        let caudra = space(&database, "Caudra", ALL_SPACES);
+        let release = space(&database, "Release", caudra);
+        let spaces = database.spaces();
+        spaces
+            .atomically(|spaces| {
+                spaces.set_home(ItemKind::App, NAME, release, ACTOR)?;
+                spaces.delete(release, caudra, ACTOR)
+            })
+            .unwrap();
+        let numbers: Vec<(u64, u64)> = spaces
+            .history(None, None, PAGE)
+            .unwrap()
+            .iter()
+            .map(|revision| (revision.revision, revision.batch))
+            .collect();
+        assert_eq!(numbers, [(5, 3), (4, 3), (3, 3), (2, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn history_pages_by_whole_batches() {
+        let (_directory, database) = database();
+        let [caudra, client, doomed] =
+            ["Caudra", "Client", "Old"].map(|name| space(&database, name, ALL_SPACES));
+        let spaces = database.spaces();
+        spaces.set_home(ItemKind::App, NAME, doomed, ACTOR).unwrap();
+        spaces.delete(doomed, client, ACTOR).unwrap();
+        edit(&database, caudra, |space| space.paused = true);
+
+        let page = |space, before| -> Vec<u64> {
+            let revisions = spaces.history(space, before, 2).unwrap();
+            revisions.iter().map(|revision| revision.batch).collect()
+        };
+        assert_eq!(page(None, None), [7, 5, 5]);
+        assert_eq!(page(None, Some(5)), [4, 3]);
+        assert_eq!(page(Some(client), None), [5, 5, 2]);
+        assert!(page(Some(client), Some(2)).is_empty());
+    }
+
+    #[test]
+    fn what_left_a_space_shows_in_its_history() {
+        let (_directory, database) = database();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&database, name, ALL_SPACES));
+        let spaces = database.spaces();
+        let shown_last = || [GENERAL, caudra, client].map(|space| newest(&database, Some(space)));
+
+        spaces.set_home(ItemKind::App, NAME, client, ACTOR).unwrap();
+        spaces.set_home(ItemKind::App, NAME, caudra, ACTOR).unwrap();
+        assert_eq!(shown_last(), [3, 4, 4]);
+        let topic = scoped(caudra, NAME);
+        spaces
+            .share(ItemKind::Topic, &topic, GENERAL, Some(Access::Read), ACTOR)
+            .unwrap();
+        assert_eq!(shown_last(), [5, 5, 4]);
+    }
+
+    #[test]
+    fn undo_returns_one_field_and_keeps_later_changes_to_others() {
+        let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
+        edit(&database, id, |space| {
+            space.limits = limits(r#"{"effort":"high","models":{"chat":{"only":["lab/*"]}}}"#);
+        });
+        edit(&database, id, |space| {
+            space.name = "Client".into();
+            space.limits = limits(r#"{"effort":"low","tools":{"except":["shell"]}}"#);
+        });
+        let changed = newest(&database, None);
+        edit(&database, id, |space| {
+            space.paused = true;
+            space.limits = limits(
+                r#"{"effort":"low","tools":{"except":["shell"]},"skills":{"only":[]},"models":{"images":{"only":[]}}}"#,
+            );
+        });
+
+        let spaces = database.spaces();
+        spaces.undo(changed, "phone").unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let undone = tree.get(id).unwrap();
+        assert_eq!((undone.name.as_str(), undone.paused), ("Caudra", true));
+        assert_eq!(
+            undone.limits,
+            limits(
+                r#"{"effort":"high","skills":{"only":[]},"models":{"chat":{"only":["lab/*"]},"images":{"only":[]}}}"#
+            )
+        );
+        assert_eq!(spaces.history(None, None, 1).unwrap()[0].actor, "phone");
+    }
+
+    #[test_case(
+        |database, id| edit(database, id, |space| space.name = "Client".into()),
+        |database, id| edit(database, id, |space| space.name = "Release".into());
+        "a_name"
+    )]
+    #[test_case(
+        |database, id| edit(database, id, |space| space.limits = limits(r#"{"effort":"high","tools":{"only":["read"]}}"#)),
+        |database, id| edit(database, id, |space| space.limits = limits(r#"{"effort":"high","tools":{"only":["grep"]}}"#));
+        "one_part_of_the_limits"
+    )]
+    #[test_case(
+        |database, id| edit(database, id, |space| space.limits = limits(r#"{"budget":{"usd":1.0,"per":"day"}}"#)),
+        |database, id| edit(database, id, |space| space.limits = limits(r#"{"budget":{"usd":1.0,"tokens":9,"per":"day"}}"#));
+        "a_budget"
+    )]
+    #[test_case(
+        |database, id| database.spaces().set_home(ItemKind::App, NAME, id, ACTOR).unwrap(),
+        |database, _| database.spaces().share(ItemKind::App, NAME, GENERAL, Some(Access::Use), ACTOR).unwrap();
+        "an_item"
+    )]
+    #[test_case(
+        |database, id| edit(database, id, |space| space.paused = true),
+        |database, id| database.spaces().delete(id, GENERAL, ACTOR).unwrap();
+        "a_space_that_is_gone"
+    )]
+    #[test_case(
+        |database, id| for home in [id, GENERAL] {
+            database.spaces().set_home(ItemKind::App, NAME, home, ACTOR).unwrap();
+        },
+        |database, id| database.spaces().delete(id, GENERAL, ACTOR).unwrap();
+        "an_item_whose_former_space_is_gone"
+    )]
+    fn undo_is_refused_after_a_newer_change(
+        change: fn(&SessionDatabase, SpaceId),
+        change_again: fn(&SessionDatabase, SpaceId),
+    ) {
+        let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
+        change(&database, id);
+        let changed = newest(&database, None);
+        change_again(&database, id);
+        let spaces = database.spaces();
+        let before = spaces.tree().unwrap();
+        assert!(matches!(
+            spaces.undo(changed, ACTOR),
+            Err(SpaceError::Changed)
+        ));
+        assert_eq!(spaces.tree().unwrap(), before);
+    }
+
+    #[test]
+    fn undoing_a_move_returns_only_its_own_sessions() {
+        let (_directory, mut database) = database();
+        let [caudra, client, release] =
+            ["Caudra", "Client", "Release"].map(|name| space(&database, name, ALL_SPACES));
+        let sessions = [caudra, client, caudra, release].map(|space| {
+            let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
+            session.set_space(Some(space));
+            database.save(&session, None).unwrap();
+            session.id
+        });
+        let spaces = database.spaces();
+        assert_eq!(spaces.move_sessions(&sessions, release, ACTOR).unwrap(), 3);
+        let moved = newest(&database, None);
+        spaces
+            .move_sessions(&sessions[2..3], client, ACTOR)
+            .unwrap();
+
+        spaces.undo(moved, ACTOR).unwrap();
+
+        assert_eq!(
+            sessions.map(|session| spaces.session_space(session).unwrap()),
+            [caudra, client, client, release].map(Some)
+        );
+    }
+
+    #[test_case(|database, _| { space(database, "Client", ALL_SPACES); }; "a_creation")]
+    #[test_case(|database, id| database.spaces().delete(id, GENERAL, ACTOR).unwrap(); "a_deletion")]
+    #[test_case(|database, id| share_named(database, ItemKind::Topic, id); "a_topic")]
+    #[test_case(|database, id| share_named(database, ItemKind::Secret, id); "a_saved_secret")]
+    #[test_case(
+        |database, id| {
+            database.spaces().set_home(ItemKind::App, NAME, id, ACTOR).unwrap();
+            database.spaces().forget_item(ItemKind::App, NAME, ACTOR).unwrap();
+        };
+        "an_item_that_is_gone"
+    )]
+    #[test_case(|database, _| manage(database); "a_hub")]
+    fn creations_deletions_and_topics_have_no_undo(change: fn(&SessionDatabase, SpaceId)) {
+        let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
+        change(&database, id);
+        let spaces = database.spaces();
+        let changed = newest(&database, None);
+        assert!(!can_undo(&spaces.history(None, None, 1).unwrap()));
+        for number in [changed, changed + 1, u64::MAX] {
+            assert!(matches!(
+                spaces.undo(number, ACTOR),
+                Err(SpaceError::NoUndo)
+            ));
+        }
+    }
+
+    #[test]
+    fn undoing_an_undo_brings_the_change_back() {
+        let (_directory, database) = database();
+        let id = space(&database, "Caudra", ALL_SPACES);
+        let spaces = database.spaces();
+        let state = || {
+            let tree = spaces.tree().unwrap();
+            let name = tree.get(id).unwrap().name.clone();
+            (name, tree.items().collect::<Vec<_>>())
+        };
+        let before = state();
+        spaces
+            .atomically(|spaces| {
+                spaces.update(id, None, ACTOR, |space| space.name = "Client".into())?;
+                spaces.set_home(ItemKind::App, NAME, id, ACTOR)
+            })
+            .unwrap();
+        let after = state();
+
+        for expected in [&before, &after, &before] {
+            spaces.undo(newest(&database, None), ACTOR).unwrap();
+            assert_eq!(state(), *expected);
+        }
     }
 
     #[test]
@@ -2681,7 +3182,7 @@ mod tests {
 
         assert_eq!(paths(&machine), paths(&hub));
         let Change::Space { before, .. } =
-            &machine.spaces().history(Some(old), 1).unwrap()[0].change
+            &machine.spaces().history(Some(old), None, 1).unwrap()[0].change
         else {
             panic!("the last change of a deleted space is its deletion");
         };

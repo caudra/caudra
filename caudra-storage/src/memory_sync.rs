@@ -26,7 +26,7 @@ use crate::memory_collections::{
     Collection, CollectionMeta, CollectionStoreError, CreateRefusal, CreatedBy, insert_shared,
     upsert_row,
 };
-use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64};
+use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64, stands};
 use crate::private_file::PrivateFile;
 
 pub const HUB_PINS_FILE: &str = "link/hubs.json";
@@ -1098,7 +1098,7 @@ impl MemoryJournal {
     ) -> Result<Membership, MemoryJournalError> {
         let transaction = self.begin_write(ADD_MEMBER_OPERATION)?;
         if let Ok(key) = Collection::new(collection) {
-            crate::memory_journal::writable(&transaction, &key.scope())?;
+            stands(&transaction, &key.scope())?;
         }
         let accepted = transaction
             .query_row(
@@ -1366,7 +1366,7 @@ impl MemoryJournal {
             return Ok(Membership::OtherRole);
         };
         let transaction = self.begin_write(ADOPT_OPERATION)?;
-        crate::memory_journal::writable(&transaction, &row.scope)?;
+        stands(&transaction, &row.scope)?;
         let accepted = acceptance_in(&transaction, collection.as_str())?;
         if accepted
             .as_ref()

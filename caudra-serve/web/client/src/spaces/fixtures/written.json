@@ -1,0 +1,11 @@
+{
+  "revision": 7,
+  "change": 7,
+  "space": "spc_01kd0000000000000000000001",
+  "removed": [
+    "browser"
+  ],
+  "warnings": [],
+  "affected": [],
+  "machines": []
+}

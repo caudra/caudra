@@ -1283,6 +1283,15 @@ pub struct SessionLocation {
     pub write_version: i64,
 }
 
+/// What a stored session used.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UsedBySession {
+    /// Every tool that answered a call, with its source.
+    pub tools: Vec<(String, String)>,
+    /// Every model, under the name its spend is filed by.
+    pub models: Vec<String>,
+}
+
 /// One row of a paged listing of local sessions: the pinned ones first in
 /// their order, then the rest newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -18,7 +18,7 @@ use caudra_storage::chains::day_of;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, Limits, date_of};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceSpend, SpaceTree, Spaces};
 use caudra_storage::{StateClass, StateDir};
 
 use crate::limits::{EffectiveLimits, Level, LevelOwner, LimitPart, ModelUse, Refusal};
@@ -32,6 +32,31 @@ pub enum Price {
     Free,
     Known,
     Unknown,
+}
+
+/// A budget that is used up until its next period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentBudget {
+    pub space: SpaceId,
+    pub name: String,
+    pub budget: Budget,
+    pub spent: SpaceSpend,
+    /// The UTC date the next period starts on.
+    pub next: Date,
+}
+
+impl SpentBudget {
+    /// What a request that costs money is refused with meanwhile.
+    pub fn refusal(&self) -> Refusal {
+        Refusal::Spent {
+            by: LevelOwner::Space {
+                id: self.space,
+                name: self.name.clone(),
+            },
+            budget: self.budget.clone(),
+            next: self.next,
+        }
+    }
 }
 
 /// The tree with what is stored for one session.
@@ -113,13 +138,6 @@ impl LiveTree {
             agent: agent.map(level).transpose().map_err(Refusal::unreadable)?,
         }))
     }
-
-    fn spent(&self, spaces: &BTreeSet<SpaceId>, from_day: u64) -> Result<SpaceSpend, Refusal> {
-        held(&self.database)
-            .spaces()
-            .spend(spaces, from_day)
-            .map_err(Refusal::unreadable)
-    }
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -136,6 +154,11 @@ pub struct SpaceView {
 }
 
 impl SpaceView {
+    /// What `tree` lets every agent of `space` do.
+    pub fn of(space: SpaceId, tree: Arc<SpaceTree>) -> Result<Self, Refusal> {
+        Self::new(space, tree, None, &[], &[])
+    }
+
     /// What holds in `space`, with the spaces the items in `through` belong to,
     /// with the level of the persistent `agent` that works there and with the
     /// `own` levels of a task.
@@ -207,6 +230,28 @@ impl SpaceView {
             Some(by) => Err(Refusal::Paused { by: by.clone() }),
             None => Ok(()),
         }
+    }
+
+    /// Refuses `model`, which costs `price`, once a budget of the space or of
+    /// one above it is spent.
+    pub fn check_budgets(
+        &self,
+        spaces: &Spaces<'_>,
+        model: &str,
+        price: Price,
+    ) -> Result<(), Refusal> {
+        let today = day_of(now_millis());
+        for (owner, budget) in self.limits.budgets() {
+            if let LevelOwner::Space { id, .. } = owner {
+                let period = budget.per.around(today);
+                let spent = spaces
+                    .spend(&self.tree.within(*id), period.start)
+                    .map_err(Refusal::unreadable)?;
+                let next = date_of(period.end);
+                check_budget(owner, budget, spent, model, price, next)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -286,7 +331,7 @@ impl SpaceContext {
     pub fn enter_home(state: &StateDir, kind: ItemKind, item: &str) -> Result<Self, Refusal> {
         let live = LiveTree::of(state)?;
         let tree = live.read(None, None)?.ok_or(Refusal::Gone)?.tree;
-        let view = SpaceView::new(tree.home(kind, item), tree, None, &[], &[])?;
+        let view = SpaceView::of(tree.home(kind, item), tree)?;
         Ok(Self::holding(Some(live), None, view))
     }
 
@@ -457,18 +502,42 @@ impl SpaceContext {
                 check_budget(own.level.owner(), budget, spent, model, price, next)?;
             }
         }
-        let Some(live) = &self.live else {
-            return Ok(view);
-        };
-        for (owner, budget) in view.limits.budgets() {
-            if let LevelOwner::Space { id, .. } = owner {
-                let period = budget.per.around(today);
-                let spent = live.spent(&view.tree.within(*id), period.start)?;
-                let next = date_of(period.end);
-                check_budget(owner, budget, spent, model, price, next)?;
-            }
+        if let Some(live) = &self.live {
+            view.check_budgets(&held(&live.database).spaces(), model, price)?;
         }
         Ok(view)
+    }
+
+    /// The budgets of the whole tree that are spent now, whichever space this
+    /// context is in. Only spaces with a budget are summed.
+    pub fn spent_budgets(&self) -> Result<Vec<SpentBudget>, Refusal> {
+        let view = self.current()?;
+        let Some(live) = &self.live else {
+            return Ok(Vec::new());
+        };
+        let today = day_of(now_millis());
+        let database = held(&live.database);
+        let spaces = database.spaces();
+        let mut spent_budgets = Vec::new();
+        for space in view.tree.spaces() {
+            let Some(budget) = &space.limits.budget else {
+                continue;
+            };
+            let period = budget.per.around(today);
+            let spent = spaces
+                .spend(&view.tree.within(space.id), period.start)
+                .map_err(Refusal::unreadable)?;
+            if is_spent(budget, spent, Price::Known) {
+                spent_budgets.push(SpentBudget {
+                    space: space.id,
+                    name: space.name.clone(),
+                    budget: budget.clone(),
+                    spent,
+                    next: date_of(period.end),
+                });
+            }
+        }
+        Ok(spent_budgets)
     }
 
     /// Charges what a request spent to the space and to every agent on the
@@ -506,17 +575,13 @@ fn check_budget(
     price: Price,
     next: Date,
 ) -> Result<(), Refusal> {
-    let dollars_spent = match (budget.micros(), price) {
-        (None, _) | (_, Price::Free) => false,
-        (Some(_), Price::Unknown) => {
-            return Err(Refusal::Unpriced {
-                by: by.clone(),
-                model: model.to_owned(),
-            });
-        }
-        (Some(most), Price::Known) => spent.micros >= most,
-    };
-    if dollars_spent || budget.tokens.is_some_and(|most| spent.tokens >= most) {
+    if price == Price::Unknown && budget.usd.is_some() {
+        return Err(Refusal::Unpriced {
+            by: by.clone(),
+            model: model.to_owned(),
+        });
+    }
+    if is_spent(budget, spent, price) {
         return Err(Refusal::Spent {
             by: by.clone(),
             budget: budget.clone(),
@@ -526,11 +591,19 @@ fn check_budget(
     Ok(())
 }
 
+/// Whether `spent` leaves nothing of `budget` for a request that costs `price`.
+fn is_spent(budget: &Budget, spent: SpaceSpend, price: Price) -> bool {
+    let reached = |spent, most: Option<u64>| most.is_some_and(|most| spent >= most);
+    (price != Price::Free && reached(spent.micros, budget.micros()))
+        || reached(spent.tokens, budget.tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use caudra_storage::id::{AgentId, MessageId};
     use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::sessions::{Session, TitleSource};
+    use caudra_storage::spaces::limits::BudgetPeriod;
     use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -545,6 +618,7 @@ mod tests {
     const NO_SHELL: &str = r#"{"tools":{"except":["shell"]}}"#;
     const ONE_DOLLAR: &str = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
     const TEN_TOKENS: &str = r#"{"budget":{"tokens":10,"per":"day"}}"#;
+    const TEN_TOKENS_A_MONTH: &str = r#"{"budget":{"tokens":10,"per":"month"}}"#;
     const HALF_DOLLAR: SpaceSpend = SpaceSpend {
         micros: 500_000,
         tokens: 10,
@@ -844,6 +918,55 @@ mod tests {
 
         edit(&state, outer, |space| space.limits = Limits::default());
         ask(&inside, price).unwrap();
+    }
+
+    #[test]
+    fn every_spent_budget_is_listed_with_its_period() {
+        let (_directory, state) = state();
+        let outer = create(&state, "Caudra", ALL_SPACES);
+        let inner = create(&state, "Release", outer);
+        let beside = create(&state, "Client", ALL_SPACES);
+        for (space, budget) in [
+            (ALL_SPACES, TEN_TOKENS_A_MONTH),
+            (outer, ONE_DOLLAR),
+            (beside, TEN_TOKENS),
+        ] {
+            edit(&state, space, |space| space.limits = limits(budget));
+        }
+        let inside = SpaceContext::enter(&state, None, inner).unwrap();
+        let elsewhere = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let next = |per: BudgetPeriod| date_of(per.around(day_of(now_millis())).end);
+        let listed = || {
+            let spent = elsewhere.spent_budgets().unwrap();
+            spent
+                .iter()
+                .map(|found| (found.space, found.spent, found.next))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(), []);
+
+        inside.charge(HALF_DOLLAR).unwrap();
+        assert_eq!(
+            listed(),
+            [(ALL_SPACES, HALF_DOLLAR, next(BudgetPeriod::Month))]
+        );
+        assert_eq!(
+            ask(&inside, Price::Known),
+            Err(elsewhere.spent_budgets().unwrap()[0].refusal())
+        );
+
+        inside.charge(HALF_DOLLAR).unwrap();
+        let both = SpaceSpend {
+            micros: 2 * HALF_DOLLAR.micros,
+            tokens: 2 * HALF_DOLLAR.tokens,
+        };
+        assert_eq!(
+            listed(),
+            [
+                (ALL_SPACES, both, next(BudgetPeriod::Month)),
+                (outer, both, next(BudgetPeriod::Day)),
+            ]
+        );
     }
 
     #[test]
