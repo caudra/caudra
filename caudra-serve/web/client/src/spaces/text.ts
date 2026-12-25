@@ -371,8 +371,13 @@ export function spaceLabel(view: SpacesView, id: SpaceId): string | undefined {
   return space && (view.spaces.some((other) => other.id !== id && other.name === space.name) ? space.path : space.name)
 }
 
-/** `place` after the name of the space `space`, unless that is General or not known. */
+/** What stands before a place in the space `space`: its label, or null for `unnamed` and for a space that is not known. */
+export function spaceBefore(view: SpacesView | null, space: SpaceId | null | undefined, unnamed: SpaceId = GENERAL): string | null {
+  return (view !== null && space && space !== unnamed && spaceLabel(view, space)) || null
+}
+
+/** `place` after the label of its space, as {@link spaceBefore} has it. */
 export function placeInSpace(view: SpacesView | null, space: SpaceId | null | undefined, place: string): string {
-  const name = view !== null && space && space !== GENERAL && spaceOf(view, space)?.name
-  return name ? `${name}${PLACE_SEPARATOR}${place}` : place
+  const label = spaceBefore(view, space)
+  return label === null ? place : `${label}${PLACE_SEPARATOR}${place}`
 }

@@ -250,15 +250,16 @@ test.each<[string, MapGraph]>([
   expect(readGraph(graph, onlyGeneral).nodes).toEqual(graph.nodes)
 })
 
-test("the map reads what is of another space after the name of that space", () => {
+test("the map reads what is of another space after the name of that space, and links no topic of General to it", () => {
   const there = (name: string) => `${CLIENT}/${name}`
   const data = snapshot({
     participants: [participant(BUILD, HUB, "Hub", { space: CLIENT, topics: [there(EVERY_CI)], groups: [there(JOBS)] })],
-    topics: [topic(there(FAILURES))], agents: [], groups: [{ ...snapshot().groups[0], name: there(JOBS) }],
+    topics: [topic(FAILURES)], agents: [], groups: [{ ...snapshot().groups[0], name: there(JOBS) }],
   })
   const { nodes, edges } = readGraph(routingGraph(data, view({ focus: memberId(BUILD), hidden: new Set<Layer>(["patterns"]) })), TEST_SPACES)
   const shown = [...nodes, ...edges].flatMap(({ label, details }) => [label, ...details])
 
-  expect(shown).toEqual(expect.arrayContaining([`Client · ${FAILURES}`, `Client · ${JOBS}`, `via Client · ${EVERY_CI}`, "On Client · Hub."]))
+  expect(nodes.filter(({ kind }) => kind === "topic").map(({ label }) => label)).toEqual([`Client · ${FAILURES}`])
+  expect(shown).toEqual(expect.arrayContaining([`Client · ${JOBS}`, `via Client · ${EVERY_CI}`, "On Client · Hub."]))
   expect(shown.join()).not.toContain(CLIENT)
 })

@@ -68,7 +68,7 @@ function Projects({ active, id }: { active: boolean; id: string }) {
   return (
     <nav id={id} ref={nav} hidden={!active} aria-label="Projects and worktrees" className="project-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto" data-testid="scope-projects">
       <PickedContext.Provider value={() => setOpenMobile(false)}>
-        <SpaceRows />
+        {active && <SpaceRows />}
         <ProjectTree />
       </PickedContext.Provider>
     </nav>

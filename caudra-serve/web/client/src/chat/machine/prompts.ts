@@ -116,13 +116,11 @@ function newSessionFailed(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionFailed"
   })
 }
 
-/** Sends again a start that waited. One whose folder the person decided asks for no space, as the session opens in the
- * space of that folder. */
-function newSessionRetry(ctx: Ctx, request: string) {
+/** Sends again a start that waited, for the space it asked for unless the person chose one. */
+function newSessionRetry(ctx: Ctx, { request, space }: Extract<Msg, { type: "NewSessionRetry" }>) {
   const start = ctx.m.starts[request]
   if (start === undefined || !start.waiting) return
-  const decided = start.question !== undefined && { question: undefined, space: undefined }
-  ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, ...decided, waiting: false, attempt: start.attempt + 1 } }
+  ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, space: space ?? start.space, question: undefined, waiting: false, attempt: start.attempt + 1 } }
   if (openChannel(ctx.m, start.key) !== null) sendStart(ctx, request)
   else kick(ctx, start.key, start.target)
 }
@@ -394,7 +392,7 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       newSessionFailed(ctx, msg)
       return true
     case "NewSessionRetry":
-      newSessionRetry(ctx, msg.request)
+      newSessionRetry(ctx, msg)
       return true
     case "CancelledStart":
       if (ctx.m.starts[msg.request]?.question === undefined) return true

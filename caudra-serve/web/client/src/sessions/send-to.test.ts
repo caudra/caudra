@@ -35,7 +35,7 @@ import {
 import type { Source, WorktreeFile } from "@/sessions/source"
 import { candidatePlace } from "@/spaces/place"
 import { TEST_PAGE } from "@/test/page"
-import { CLIENT, TEST_SPACES } from "@/test/spaces"
+import { CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 import { createAppStore, MAX_SEND_TARGETS, SEND_TARGETS_KEY, type AppState, type AppStore, type TokenStorage } from "@/store"
 import type { AppSessionUser } from "@/apps/api"
 
@@ -198,13 +198,20 @@ test("sessions that need the user or work list under their own groups, and archi
   expect(candidates.map((candidate) => candidate.group)).toEqual(["suggested", "suggested", "suggested", "suggested", "needs", "working"])
 })
 
-test("a candidate's project follows the name of its session's space, unless that is General", () => {
+test("a candidate names the space of its session, unless that is General, whichever list holds it", () => {
   const app = store()
-  app.setState({ spaces: TEST_SPACES, known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } } })
+  app.setState({
+    spaces: TEST_SPACES,
+    known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } },
+    projectTree: [{ ...APP, sessions: [CHOSEN, OLDER, { ...VISITED, space: RELEASE }] }],
+  })
+  const found = foundCandidates([{ id: "found", title: "", cwd: ROOT, time: "", snippet: [], space: CLIENT }], false, new Set())
 
-  const places = ranked(app.getState(), FILE, SIGNALS).map((candidate) => [candidate.id, candidatePlace(app.getState(), candidate).project])
+  const places = [...ranked(app.getState(), FILE, SIGNALS), ...found].map((candidate) => [candidate.id, candidatePlace(app.getState(), candidate)])
 
-  expect(Object.fromEntries(places)).toMatchObject({ [CHOSEN.id]: "Client · app", [OLDER.id]: APP.name })
+  expect(Object.fromEntries(places)).toMatchObject({
+    [CHOSEN.id]: { space: "Client", place: APP.name }, [VISITED.id]: { space: "Release" }, [OLDER.id]: { space: null }, found: { space: "Client" },
+  })
 })
 
 test("only the leading few suggest themselves, and only the latest that rest are listed", () => {

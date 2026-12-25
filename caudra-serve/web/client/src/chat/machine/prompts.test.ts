@@ -27,6 +27,7 @@ import {
   type ChatStep,
 } from "@/chat/machine/fixtures"
 import { itemsOf } from "@/chat/reducer"
+import { CLIENT } from "@/test/spaces"
 
 const OLD_RUN = 1
 const NEW_RUN = 2
@@ -165,15 +166,15 @@ test("a prompt during a turn steers it, showing nothing until the server echoes 
   )
 })
 
-test("a new session the instance cannot start yet is asked for again, then shows", () => {
+test("a new session the instance cannot start yet is asked for again in its space, then shows", () => {
   chatStory(
     given(),
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab" }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab", space: CLIENT }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     effects.resolve("NewSession", ({ channel }) => ({ type: "NewSessionFailed", request: START, channel, error: { code: TRY_AGAIN, message: "busy" } })),
     effects.resolve("StartTimer", ({ then }) => then, { id: `start:${START}`, ms: tryAgainDelay(1) }),
-    effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined }), { cwd: DIR }),
+    effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined }), { cwd: DIR, space: CLIENT }),
     effects.expectExact([
       { type: "ReceiveSessionMeta", sessionId: NEW_SESSION, meta: undefined },
       { type: "ShowSession", sessionId: NEW_SESSION, placement: "tab" },

@@ -8,6 +8,7 @@ import { needsUser, sessionAttention } from "@/sessions/organization"
 import { sourceKey, type Source, type WorktreeFile } from "@/sessions/source"
 import { changedAt, TRIAGE_LABELS } from "@/sessions/triage"
 import { visitScore, type Visits } from "@/sessions/visits"
+import type { SpaceId } from "@/spaces/api"
 import type { AppState } from "@/store"
 import { machineLabel, nodeOffline, projectNode, remoteMachines } from "@/store/nodes"
 import { projectsOf } from "@/store/projects"
@@ -51,6 +52,8 @@ export interface Candidate {
   cwd: string
   group: TargetGroup
   reasons: string[]
+  /** The space it works in, as its row names it. */
+  space?: SpaceId | null
 }
 
 /** A session the source names itself, such as the one that drives a browser tab, and why. */
@@ -153,6 +156,7 @@ function projectRow(session: ProjectSession, node: NodeId): ListedSession {
     title: session.title || null,
     name: session.title || UNTITLED,
     updatedAt: new Date(session.updated_at * 1000).toISOString(),
+    space: session.space,
     ...(node === SELF_NODE ? {} : { node }),
   }
 }
@@ -295,7 +299,7 @@ export function rankTargets(state: RankState, source: Source, signals: Signals):
     else if (pill === "working") group = "working"
     else if (finished++ < MAX_FINISHED) group = "finished"
     else return []
-    const candidate: Candidate = { id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), cwd: row.cwd, group, reasons }
+    const candidate: Candidate = { id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), cwd: row.cwd, space: row.space, group, reasons }
     const reachable = !nodeOffline(state, candidate.node) && takes(candidate)
     if (remembered === null && target === null && reachable && suited !== null) target = candidate
     if (row.id === remembered && reachable) target = candidate
@@ -328,6 +332,7 @@ export function foundCandidates(matches: readonly SessionMatch[], archived: bool
       title: match.title || UNTITLED,
       node: nodeOf(match),
       cwd: match.cwd,
+      space: match.space,
       group: archived ? "archived" : "older",
       reasons: [],
     }))

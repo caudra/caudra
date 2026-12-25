@@ -55,6 +55,8 @@ export interface ProjectSession {
   title: string
   cwd: string
   updated_at: number
+  /** The space it works in: absent for General, null while nobody decided it. */
+  space?: SpaceId | null
 }
 
 /** A checkout of a project's repository. */

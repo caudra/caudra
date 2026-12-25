@@ -1,8 +1,12 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import type { ItemKind } from "@/inbox/api"
+import { GENERAL, type SpaceId } from "@/spaces/api"
+import { scopedMemberships } from "@/spaces/names"
 import { readNames } from "@/spaces/place"
-import { useApp } from "@/store"
+import { sessionSpace } from "@/spaces/scope"
+import { useApp, type AppState } from "@/store"
 import { MESSAGING, type Snapshot, type Trace } from "@/store/messaging"
 
 const RECONNECT_MS = 5000
@@ -39,8 +43,30 @@ export function useReadNames(): (text: string) => string {
   return text => readNames(spaces, text)
 }
 
+/** The space each participant works in, as far as this page knows now: its agent's, else its session's. */
+function participantSpaces(state: AppState, { agents, participants }: Snapshot): SpaceId[] {
+  const ofAgents = new Map(agents.map(({ agent, space }) => [agent.id, space]))
+  return participants.map(({ agent, session }) => ofAgents.get(agent ?? "") ?? sessionSpace(state, state.known[session] ?? { id: session }) ?? GENERAL)
+}
+
+/** `data` with each participant in the space that `spaces` has for it, and with the topics that only a subscription names. */
+function inSpaces(data: Snapshot, spaces: SpaceId[]): Snapshot {
+  const participants = data.participants.map((peer, index) => {
+    const space = spaces[index]!
+    return space === GENERAL ? peer : { ...scopedMemberships(peer, space), space }
+  })
+  const topics = new Map(data.topics.map(topic => [topic.name, topic]))
+  for (const name of [...participants.map(peer => peer.topics), ...data.agents.map(agent => agent.revision?.definition.topics ?? [])].flat()) {
+    if (!name.includes("*") && !topics.has(name)) topics.set(name, { name, description: "", archived: false, revision: 0, count: 0, latest_ms: null })
+  }
+  return { ...data, participants, topics: [...topics.values()] }
+}
+
 export function useMessaging(_search: MessagingSearch) {
   const state = useApp(store => store.messaging)
+  const listed = state.data
+  const spaces = useApp(useShallow(store => listed ? participantSpaces(store, listed) : []))
+  const data = useMemo(() => listed && inSpaces(listed, spaces), [listed, spaces])
   const refresh = useApp(store => store.refreshMessaging)
   const watch = useApp(store => store.watchMessaging)
   useEffect(() => {
@@ -68,7 +94,7 @@ export function useMessaging(_search: MessagingSearch) {
       close()
     }
   }, [watch, refresh])
-  return { ...state, refresh }
+  return { ...state, data, refresh }
 }
 
 export function useTrace(seq?: number) {

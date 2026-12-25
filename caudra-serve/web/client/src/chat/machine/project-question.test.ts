@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import type { ProjectQuestion } from "@/acp/project-question"
 import { chatStory, DIR, drops, effects, given, message, model, opens, reconnects, SELF, type ChatStep } from "@/chat/machine/fixtures"
 import { askingStart } from "@/chat/machine/selectors"
-import { CLIENT } from "@/test/spaces"
+import { CLIENT, RELEASE } from "@/test/spaces"
 
 const START = "start-1"
 const SECOND = "start-2"
@@ -12,14 +12,14 @@ const QUESTION: ProjectQuestion = { kind: "confirmProject", folder: DIR, localId
 const starts = (request: string) => message({ type: "StartedNewSession", request, cwd: DIR, node: SELF, placement: "tab", space: CLIENT })
 const asks = (request: string) =>
   effects.resolve("NewSession", ({ channel }) => ({ type: "NewSessionFailed", request, channel, error: { message: "refused", confirmProject: QUESTION } }), { request, space: CLIENT })
-const answered = message({ type: "NewSessionRetry", request: START })
+const answered = message({ type: "NewSessionRetry", request: START, space: RELEASE })
 const cancelled = message({ type: "CancelledStart", request: START })
-const sentOver = (channel: number) => effects.expectExact([{ type: "NewSession", key: SELF, channel, request: START, cwd: DIR }])
+const sentOver = (channel: number) => effects.expectExact([{ type: "NewSession", key: SELF, channel, request: START, cwd: DIR, space: RELEASE }])
 
 /** A start in a picked space whose server asks about its folder. */
 const asked: ChatStep[] = [starts(START), opens(SELF), effects.ignore("SetServerFeatures"), asks(START), effects.none()]
 
-test("a start that waits for an answer stays while its link comes back, and goes out once however often it is answered, for no space", () => {
+test("a start that waits for an answer stays while its link comes back, and goes out once however often it is answered, for the space of the answer", () => {
   chatStory(
     given(),
     ...asked,

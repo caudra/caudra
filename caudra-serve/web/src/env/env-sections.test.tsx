@@ -1,0 +1,51 @@
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
+
+import { NodeEnvPage } from "#web/env/node-env-page"
+import { click, menuOf, mount, pickFromMenu, testId, testIds, type, unmount } from "#web/test/spaces"
+import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
+import { DELETE, REPLACE } from "@/env/text"
+import { SELF_NODE } from "@/lib/node"
+import { capabilitiesPath } from "@/settings/api"
+import { NEW_SPACE, RELEASE, spacesHub, TWO_RELEASES } from "@/test/spaces"
+
+const TOKEN = "DEPLOY_TOKEN"
+const NEW_VALUE = "rotated"
+const SECRETS_PATH = `${envPath(SELF_NODE)}/secrets`
+/** A space this browser does not know. */
+const AWAY = "spc_01kd0000000000000000000009"
+const ENV: EnvReply = {
+  revision: "7", set: [], pass: [], host: [], remembered: [{ name: TOKEN }], session_secrets: [], lent: [],
+  space_secrets: [{ name: TOKEN, space: AWAY, path: "Away" }, { name: TOKEN, space: RELEASE, path: "Old/Release" }, { name: TOKEN, space: NEW_SPACE, path: "Old/Release" }],
+}
+const ANSWERS: Record<string, unknown> = {
+  [capabilitiesPath(SELF_NODE)]: { version: 1, operations: [ENV_READ_OPERATION, ENV_WRITE_OPERATION] },
+  [envPath(SELF_NODE)]: ENV,
+}
+
+afterEach(() => {
+  unmount()
+  mock.restore()
+})
+
+test("a secret that several spaces saved under one name has a row for each, which replaces and deletes that one", async () => {
+  const spaces = spacesHub({ view: TWO_RELEASES, write: () => Response.json({ revision: "8" }) })
+  await mount({ ...spaces, fetch: async (path, init) => (path in ANSWERS ? Response.json(ANSWERS[path]) : spaces.fetch(path, init)) }, <NodeEnvPage node={SELF_NODE} />)
+  /** Where React reports rows that share a key. */
+  const errors = spyOn(console, "error")
+  const menu = (row: number) => testIds("env-secret-menu")[row]!
+
+  expect(testIds("env-secret-scope").map(({ textContent }) => textContent)).toEqual(["General", "Away", "Caudra/Release", "Client/Release"].map((space) => `All sessions in ${space}`))
+
+  await pickFromMenu(menu(3), REPLACE)
+  await type(testId("env-secret-value"), NEW_VALUE)
+  await click(testId("env-secret-save"))
+  await pickFromMenu(menu(2), DELETE)
+  await click(testId("env-secret-delete-confirm"))
+
+  expect(spaces.sent.map(({ method, path, body }) => [method, path, body])).toEqual([
+    ["POST", SECRETS_PATH, { name: TOKEN, value: NEW_VALUE, scope: { space: NEW_SPACE }, replace: false }],
+    ["DELETE", SECRETS_PATH, { name: TOKEN, scope: { space: RELEASE } }],
+  ])
+  expect(await menuOf(menu(2))).toEqual([REPLACE, DELETE])
+  expect(errors.mock.calls).toEqual([])
+})
