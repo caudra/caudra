@@ -403,7 +403,8 @@ mod tests {
         list_remembered_secrets, load_remembered_secret, save_remembered_secret,
     };
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
-    use caudra_storage::spaces::{GENERAL, HubTree, ItemKind, scoped};
+    use caudra_storage::spaces::{GENERAL, HubTree, ItemKind, SpaceError, scoped};
+    use caudra_storage::state::hold_alone;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -768,6 +769,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen(), (theirs.id, space));
+    }
+
+    #[test]
+    fn a_refused_tree_reads_no_sessions() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let hub = open(&hub_state).unwrap();
+        let project = hub
+            .project_registry()
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap();
+        let theirs = space(&hub_state, NAME);
+        operator::move_in(&hub, project.id, theirs, ACTOR).unwrap();
+        space(&fixture.state, NAME);
+        fixture.session_in(&fixture.folder(PLAIN));
+        let damage = hold_alone(&fixture.state).unwrap();
+        damage
+            .execute("UPDATE sessions SET space_id = ?1", [NAME])
+            .unwrap();
+        damage.execute_batch("COMMIT").unwrap();
+        drop(damage);
+
+        let machine = open(&fixture.state).unwrap();
+        let nothing = |_: &ProjectRegistry<'_>| Ok::<_, ProjectRegistryError>(());
+        let refused = operator::install_tree(&machine, None, HUB, &sent_by(&hub), nothing);
+        assert!(matches!(
+            refused,
+            Err(ProjectRegistryError::Space(SpaceError::OwnSpaces))
+        ));
     }
 
     #[test]

@@ -312,7 +312,7 @@ fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: &Space) -> Result<Option<
         return Ok(None);
     };
     let period = budget.per.around(day_of(now_millis()));
-    Ok(Some(spaces.spend(&tree.within(space.id), period.start)?))
+    Ok(Some(spaces.spend(&tree.within(space.id), period)?))
 }
 
 fn show(spaces: &Spaces<'_>, id: SpaceId, json: bool, out: &mut impl Write) -> Result<()> {

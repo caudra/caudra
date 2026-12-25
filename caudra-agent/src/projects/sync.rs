@@ -1675,7 +1675,10 @@ mod tests {
         node.install(Some(&tree), &spent, &after).unwrap();
 
         let machine = open(&fixture.state(NODE_A)).unwrap();
-        let counted = machine.spaces().spend(&[heir].into(), 0).unwrap();
+        let counted = machine
+            .spaces()
+            .spend(&[heir].into(), 0..u32::MAX.into())
+            .unwrap();
         assert_eq!(counted, spend);
     }
 

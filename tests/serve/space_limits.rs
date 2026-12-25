@@ -40,7 +40,11 @@ impl Hub {
         let database = self.database();
         let spaces = database.spaces();
         let space = spaces.tree().expect("spaces").find(space).expect(space);
-        spaces.spend(&[space].into(), 0).expect("spend").tokens
+        let every_day = 0..u32::MAX.into();
+        spaces
+            .spend(&[space].into(), every_day)
+            .expect("spend")
+            .tokens
     }
 
     /// What the requests of this machine were made for.

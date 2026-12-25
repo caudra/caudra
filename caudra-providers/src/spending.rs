@@ -231,7 +231,6 @@ mod tests {
 
     use caudra_config::limits::Refusal;
     use caudra_storage::StateDir;
-    use caudra_storage::chains::day_of;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
     use caudra_storage::spaces::limits::Limits;
@@ -358,7 +357,7 @@ mod tests {
             SessionDatabase::open_state(&self.state)
                 .unwrap()
                 .spaces()
-                .spend(&[GENERAL].into(), day_of(0))
+                .spend(&[GENERAL].into(), 0..u32::MAX.into())
                 .unwrap()
         }
     }

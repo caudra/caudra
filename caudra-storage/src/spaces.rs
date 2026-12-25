@@ -9,6 +9,7 @@ pub mod limits;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::iter::successors;
+use std::ops::Range;
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -927,21 +928,25 @@ impl Spaces<'_> {
         Ok(revisions)
     }
 
-    /// What `spaces` spent together since the UTC day `from_day`, on every
+    /// What `spaces` spent together on the UTC days in `days`, on every
     /// machine that reported.
     pub fn spend(
         &self,
         spaces: &BTreeSet<SpaceId>,
-        from_day: u64,
+        days: Range<u64>,
     ) -> Result<SpaceSpend, SpaceError> {
         let (micros, tokens) = self
             .connection
             .prepare_cached(
                 "SELECT coalesce(sum(micros), 0), coalesce(sum(tokens), 0) FROM space_spend
-                 WHERE space IN (SELECT value FROM json_each(?1)) AND day >= ?2",
+                 WHERE space IN (SELECT value FROM json_each(?1)) AND day >= ?2 AND day < ?3",
             )?
             .query_row(
-                params![encode(spaces)?, to_i64(from_day, DAY_FIELD)?],
+                params![
+                    encode(spaces)?,
+                    to_i64(days.start, DAY_FIELD)?,
+                    to_i64(days.end, DAY_FIELD)?
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
         Ok(SpaceSpend {
@@ -1015,26 +1020,40 @@ impl Spaces<'_> {
         Ok(gone(&connection, &tree)?.remove(&space))
     }
 
+    /// This machine's own tree, unless `hub` may not put the one it `sent` in
+    /// its place.
+    pub fn replaceable(
+        &self,
+        hub: &str,
+        HubTree { tree: sent, gone }: &HubTree,
+    ) -> Result<SpaceTree, SpaceError> {
+        let connection = Scope::open(self.connection, TransactionBehavior::Deferred)?;
+        let own = tree(&connection)?;
+        let unknown = |space: &Space| sent.get(space.id).is_none() && !gone.contains_key(&space.id);
+        let in_use = own.is_used() || own.spaces().any(|space| space.default_mode.is_some());
+        // A space the hub knows came from it, maybe under another key.
+        let managed_before =
+            own.is_divided() || hubs(&connection)?.iter().any(|(known, _)| known == hub);
+        if own.spaces().any(unknown) || in_use && !managed_before {
+            return Err(SpaceError::OwnSpaces);
+        }
+        for space in sent.spaces() {
+            sent.check(space)?;
+        }
+        Ok(own)
+    }
+
     /// Puts the tree `hub` sent in place of this machine's own, and returns
     /// each project that moved with the space it is in now. A tree that is
     /// refused changes nothing, and neither does the same one again.
     pub fn install(
         &self,
         hub: &str,
-        HubTree { tree: sent, gone }: &HubTree,
+        hub_tree: &HubTree,
     ) -> Result<Vec<(ProjectId, SpaceId)>, SpaceError> {
+        let HubTree { tree: sent, gone } = hub_tree;
         self.write(|connection| {
-            let own = tree(connection)?;
-            let unknown =
-                |space: &Space| sent.get(space.id).is_none() && !gone.contains_key(&space.id);
-            let in_use = own.is_used() || own.spaces().any(|space| space.default_mode.is_some());
-            let managed_before = hubs(connection)?.iter().any(|(known, _)| known == hub);
-            if own.spaces().any(unknown) || in_use && !managed_before {
-                return Err(SpaceError::OwnSpaces);
-            }
-            for space in sent.spaces() {
-                sent.check(space)?;
-            }
+            let own = self.replaceable(hub, hub_tree)?;
             if managed_by(connection)?.as_deref() != Some(hub) {
                 let change = Change::Hub {
                     hub: hub.to_owned(),
@@ -1080,11 +1099,11 @@ impl Spaces<'_> {
     /// this machine's own, all but General paused, and what it said others
     /// spent no longer counts.
     pub fn release(&self, managing: Option<&str>) -> Result<(), SpaceError> {
+        let managed_by = self.managed_by()?;
+        let Some(hub) = managed_by.filter(|hub| Some(hub.as_str()) != managing) else {
+            return Ok(());
+        };
         self.write(|connection| {
-            let Some(hub) = managed_by(connection)?.filter(|hub| Some(hub.as_str()) != managing)
-            else {
-                return Ok(());
-            };
             for space in tree(connection)?.spaces.into_values() {
                 let below_fixed = [ALL_SPACES, GENERAL].map(Some).contains(&space.parent);
                 if below_fixed && space.id != GENERAL && !space.paused {
@@ -1125,9 +1144,19 @@ impl Spaces<'_> {
                 )?
                 .query_map(params![kind.as_str()], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            for (item, space) in homes.iter().filter(|(item, _)| !decided.contains(*item)) {
-                if let Some(space) = self.resolve(*space)? {
-                    place(connection, kind, item, space, actor)?;
+            let mut undecided = homes
+                .iter()
+                .filter(|(item, _)| !decided.contains(*item))
+                .peekable();
+            if undecided.peek().is_none() {
+                return Ok(());
+            }
+            let tree = tree(connection)?;
+            let mut holders = gone(connection, &tree)?;
+            holders.extend(tree.spaces().map(|space| (space.id, space.id)));
+            for (item, space) in undecided {
+                if let Some(space) = holders.get(space) {
+                    place(connection, kind, item, *space, actor)?;
                 }
             }
             Ok(())
@@ -1587,6 +1616,7 @@ fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::StatementStatus;
     use serde_json::Value;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
@@ -1606,6 +1636,7 @@ mod tests {
     const MACHINE: &str = "node_machine";
     const OTHER_MACHINE: &str = "node_other_machine";
     const UNKNOWN: SpaceId = SpaceId::from_bytes([7; 16]);
+    const EVERY_DAY: Range<u64> = 0..1_000_000;
 
     fn database() -> (TempDir, SessionDatabase) {
         let directory = tempdir().unwrap();
@@ -1645,6 +1676,14 @@ mod tests {
     fn sync(hub: &SessionDatabase, machine: &SessionDatabase) -> Vec<(ProjectId, SpaceId)> {
         let tree = hub.spaces().tree_for(MACHINE).unwrap();
         machine.spaces().install(HUB, &tree).unwrap()
+    }
+
+    /// Has a hub whose tree is what `decide` makes of it manage `machine`.
+    fn managed_by_another(machine: &SessionDatabase, decide: impl FnOnce(&SessionDatabase)) {
+        let (_directory, hub) = database();
+        decide(&hub);
+        let tree = hub.spaces().tree_for(MACHINE).unwrap();
+        machine.spaces().install(OTHER_HUB, &tree).unwrap();
     }
 
     fn paths(database: &SessionDatabase) -> BTreeMap<SpaceId, String> {
@@ -2122,7 +2161,7 @@ mod tests {
         assert_eq!(tree.get(inner).unwrap().parent, Some(heir));
         assert_eq!(tree.home(ItemKind::Computer, COMPUTER), heir);
         assert_eq!(
-            spaces.spend(&tree.within(heir), 0).unwrap(),
+            spaces.spend(&tree.within(heir), EVERY_DAY).unwrap(),
             SpaceSpend {
                 micros: 10,
                 tokens: 14
@@ -2316,7 +2355,7 @@ mod tests {
         assert_eq!(paths(&machine), paths(&hub));
         assert_eq!(spaces.session_space(session.id).unwrap(), Some(last));
         assert_eq!(spaces.tree().unwrap().home(ItemKind::App, NAME), last);
-        assert_eq!(spaces.spend(&[last].into(), 0).unwrap(), spend(5));
+        assert_eq!(spaces.spend(&[last].into(), EVERY_DAY).unwrap(), spend(5));
     }
 
     #[test_case(|machine, _| { space(machine, NAME, ALL_SPACES); }; "a_space_of_its_own")]
@@ -2324,7 +2363,8 @@ mod tests {
     #[test_case(|machine, _| edit(machine, ALL_SPACES, |space| space.limits = low_effort()); "limits_on_all_spaces")]
     #[test_case(|machine, _| edit(machine, GENERAL, |space| space.paused = true); "a_pause")]
     #[test_case(|machine, _| edit(machine, GENERAL, |space| space.default_mode = Some(PermissionMode::Yolo)); "a_default_mode")]
-    #[test_case(|machine, hub| { machine.spaces().install(OTHER_HUB, &hub.spaces().tree_for(MACHINE).unwrap()).unwrap(); }; "the_spaces_of_another_hub")]
+    #[test_case(|machine, _| managed_by_another(machine, |hub| { space(hub, NAME, ALL_SPACES); }); "the_spaces_of_another_hub")]
+    #[test_case(|machine, _| managed_by_another(machine, |hub| edit(hub, GENERAL, |space| space.limits = low_effort())); "what_another_hub_set_on_general")]
     #[test_case(|machine, hub| { space(hub, NAME, ALL_SPACES); sync(hub, machine); }; "a_space_the_hub_lost")]
     fn a_refused_tree_changes_nothing(prepare: fn(&SessionDatabase, &SessionDatabase)) {
         let (_hub_directory, hub) = database();
@@ -2365,6 +2405,21 @@ mod tests {
         machine.spaces().install(HUB, &backup).unwrap();
         let tree = machine.spaces().tree().unwrap();
         assert!(!tree.get(caudra).unwrap().paused);
+    }
+
+    #[test]
+    fn a_hub_with_a_new_key_takes_its_spaces_back() {
+        let (_hub_directory, hub) = database();
+        let (_directory, machine) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        sync(&hub, &machine);
+        let spaces = machine.spaces();
+        spaces.release(None).unwrap();
+        assert!(spaces.tree().unwrap().get(caudra).unwrap().paused);
+
+        let tree = hub.spaces().tree_for(MACHINE).unwrap();
+        spaces.install(OTHER_HUB, &tree).unwrap();
+        assert!(!spaces.tree().unwrap().get(caudra).unwrap().paused);
     }
 
     #[test]
@@ -2477,6 +2532,28 @@ mod tests {
     }
 
     #[test]
+    fn homes_take_one_look_at_the_tree_until_all_are_decided() {
+        let (_directory, hub) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let looks = || {
+            let statement = hub.connection().prepare_cached(SELECT_SPACES).unwrap();
+            statement.get_status(StatementStatus::Run)
+        };
+        let looks_for = |homes: &[&str]| {
+            let before = looks();
+            let homes = homes.iter().map(|item| ((*item).to_owned(), caudra));
+            hub.spaces()
+                .take_homes(ItemKind::Computer, &homes.collect(), MACHINE)
+                .unwrap();
+            looks() - before
+        };
+        let for_one = looks_for(&[NAME]);
+        assert!(for_one > 0);
+        assert_eq!(looks_for(&[COMPUTER, OWN_COMPUTER]), for_one);
+        assert_eq!(looks_for(&[NAME, COMPUTER]), 0);
+    }
+
+    #[test]
     fn a_machine_places_no_computer_of_this_one() {
         let (_directory, hub) = database();
         let caudra = space(&hub, "Caudra", ALL_SPACES);
@@ -2542,7 +2619,7 @@ mod tests {
         }
         for database in [&hub, &machine, &other] {
             let spaces = database.spaces();
-            let spent = spaces.spend(&[caudra].into(), 0).unwrap();
+            let spent = spaces.spend(&[caudra].into(), EVERY_DAY).unwrap();
             assert_eq!(spent, spend(1111));
             let everywhere = spaces.spent_for(NAME, 0).unwrap();
             assert_eq!(everywhere.iter().map(|day| day.micros).sum::<u64>(), 1111);
@@ -2551,6 +2628,33 @@ mod tests {
             machine.spaces().spent_for(HUB, early[0].day + 2).unwrap(),
             []
         );
+    }
+
+    #[test]
+    fn a_period_counts_its_own_days() {
+        let (_directory, database) = database();
+        let spaces = database.spaces();
+        let period = 10..20;
+        for (day, amount) in [(9, 1), (10, 10), (19, 100), (20, 1000)] {
+            let day = DaySpend {
+                space: GENERAL,
+                day,
+                micros: amount,
+                tokens: amount,
+            };
+            spaces.take_spend(MACHINE, &[day]).unwrap();
+        }
+        let spent = spaces.spend(&[GENERAL].into(), period).unwrap();
+        assert_eq!(spent, spend(110));
+    }
+
+    #[test]
+    fn a_machine_without_a_hub_has_nothing_to_release() {
+        let (directory, machine) = database();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let writer = SessionDatabase::open_state(&state).unwrap();
+        let _writing = Scope::open(writer.connection(), TransactionBehavior::Immediate).unwrap();
+        machine.spaces().release(None).unwrap();
     }
 
     #[test]
@@ -2586,7 +2690,10 @@ mod tests {
         assert_eq!(paused, [caudra, held, in_general].into());
         assert_eq!(released.get(GENERAL).unwrap().limits, low_effort());
         assert_eq!(released.get(held), managed.get(held));
-        assert_eq!(spaces.spend(&[GENERAL].into(), 0).unwrap(), spend(101));
+        assert_eq!(
+            spaces.spend(&[GENERAL].into(), EVERY_DAY).unwrap(),
+            spend(101)
+        );
 
         spaces.release(None).unwrap();
         assert_eq!(spaces.tree().unwrap(), released);

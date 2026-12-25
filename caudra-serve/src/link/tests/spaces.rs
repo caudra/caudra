@@ -93,7 +93,7 @@ fn charge(database: &SessionDatabase, space: SpaceId, tokens: u64) {
 fn spent(database: &SessionDatabase, space: SpaceId) -> u64 {
     let spaces = database.spaces();
     let within = spaces.tree().unwrap().within(space);
-    spaces.spend(&within, 0).unwrap().tokens
+    spaces.spend(&within, 0..u32::MAX.into()).unwrap().tokens
 }
 
 fn knows_spaces(hello: &mut Hello) {

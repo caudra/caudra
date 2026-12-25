@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::iter;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
@@ -99,10 +100,10 @@ impl LiveTree {
         Ok(Some((tree, stored)))
     }
 
-    fn spent(&self, spaces: &BTreeSet<SpaceId>, from_day: u64) -> Result<SpaceSpend, Refusal> {
+    fn spent(&self, spaces: &BTreeSet<SpaceId>, days: Range<u64>) -> Result<SpaceSpend, Refusal> {
         held(&self.database)
             .spaces()
-            .spend(spaces, from_day)
+            .spend(spaces, days)
             .map_err(Refusal::unreadable)
     }
 }
@@ -419,8 +420,8 @@ impl SpaceContext {
         for (owner, budget) in view.limits.budgets() {
             if let LevelOwner::Space { id, .. } = owner {
                 let period = budget.per.around(today);
-                let spent = live.spent(&view.tree.within(*id), period.start)?;
                 let next = date_of(period.end);
+                let spent = live.spent(&view.tree.within(*id), period)?;
                 check_budget(owner, budget, spent, model, price, next)?;
             }
         }
@@ -486,7 +487,7 @@ fn check_budget(
 mod tests {
     use caudra_storage::id::MessageId;
     use caudra_storage::sessions::{Session, TitleSource};
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
+    use caudra_storage::spaces::{ALL_SPACES, DaySpend, NewSpace, Space};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use tempfile::{TempDir, tempdir};
@@ -506,6 +507,7 @@ mod tests {
     };
     const MODEL: &str = "lab/large";
     const APP: &str = "ship";
+    const MACHINE: &str = "node_machine";
 
     #[derive(Clone, Serialize, Deserialize)]
     struct Text;
@@ -677,7 +679,7 @@ mod tests {
             SessionDatabase::open_state(&state)
                 .unwrap()
                 .spaces()
-                .spend(&[space].into(), day_of(0))
+                .spend(&[space].into(), 0..u32::MAX.into())
                 .unwrap()
         };
         assert_eq!(spent(caller), HALF_DOLLAR);
@@ -691,6 +693,27 @@ mod tests {
             ask(&app, Price::Known),
             Err(Refusal::Spent { by: LevelOwner::Space { id, .. }, .. }) if id == home
         ));
+        ask(&session, Price::Known).unwrap();
+    }
+
+    /// A machine whose clock is ahead reports days that have not begun here.
+    #[test]
+    fn a_later_day_leaves_todays_budget() {
+        let (_directory, state) = state();
+        let space = create(&state, "Caudra", ALL_SPACES);
+        edit(&state, space, |space| space.limits = limits(TEN_TOKENS));
+        let session = SpaceContext::enter(&state, None, space).unwrap();
+        let later = DaySpend {
+            space,
+            day: day_of(now_millis()) + 2,
+            micros: 0,
+            tokens: 10,
+        };
+        SessionDatabase::open_state(&state)
+            .unwrap()
+            .spaces()
+            .take_spend(MACHINE, &[later])
+            .unwrap();
         ask(&session, Price::Known).unwrap();
     }
 

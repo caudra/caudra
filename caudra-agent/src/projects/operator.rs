@@ -188,7 +188,8 @@ pub fn move_in(
 /// `with` in the same transaction, so that a project it takes from the hub is
 /// in its space from the start. A project that changes its space takes its
 /// sessions along, as in [`move_to_space`]. The secrets of a space that is gone
-/// follow once all of that is committed. Blocks on storage and on git.
+/// follow once all of that is committed. A tree that is refused is refused
+/// before anything looks at the sessions. Blocks on storage and on git.
 pub fn install_tree<T, E>(
     database: &SessionDatabase,
     config: Option<&Path>,
@@ -200,7 +201,7 @@ where
     E: From<SpaceError> + From<ProjectRegistryError>,
 {
     let spaces = database.spaces();
-    let own = spaces.tree()?;
+    let own = spaces.replaceable(hub, sent)?;
     let moves = sent.tree.items().any(|held| {
         held.kind == ItemKind::Project
             && held.access == Access::Home
