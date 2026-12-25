@@ -15,7 +15,7 @@ pub mod operator;
 mod resolve;
 pub mod sync;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -254,6 +254,23 @@ pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsE
 /// Every folder of this machine that Caudra knows, without deciding anything.
 pub(crate) fn bound_folders(state: &StateDir) -> Result<BoundFolders, ProjectsError> {
     kept(state).with_registry(|registry| Ok(BoundFolders::read(registry)?))
+}
+
+/// Where the sessions of this machine work, by the id their notes are kept
+/// under and by the one they were kept under before a repository was made around
+/// the folder.
+pub(crate) fn session_folders(state: &StateDir) -> Result<HashMap<String, PathBuf>, ProjectsError> {
+    let sessions = open(state)?.local_session_locations()?;
+    let folders: BTreeSet<_> = sessions.into_iter().map(|session| session.cwd).collect();
+    let places = |folder: String| {
+        let folder = Path::new(&folder);
+        let place = canonicalize_clean(folder);
+        [
+            (local_project_id(folder), state_root(&place)),
+            (project_id(folder), place),
+        ]
+    };
+    Ok(folders.into_iter().flat_map(places).collect())
 }
 
 /// Imports the notes and plans the linked checkout at `cwd` kept before it

@@ -91,6 +91,11 @@ impl BoundFolders {
         self.bound.values()
     }
 
+    /// Whether the folder `local_id` is among them.
+    pub(crate) fn knows(&self, local_id: &str) -> bool {
+        self.bound.contains_key(local_id) || self.unbound.contains_key(local_id)
+    }
+
     /// The project the folder `local_id` is bound to.
     pub(crate) fn project_of(&self, local_id: &str) -> Option<ProjectId> {
         Some(self.bound.get(local_id)?.project)

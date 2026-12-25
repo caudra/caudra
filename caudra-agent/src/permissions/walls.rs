@@ -5,6 +5,8 @@
 //! else is open to every space. A shell runs as the user, so it passes these
 //! walls.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use caudra_storage::project_identity::ProjectId;
 use caudra_storage::projects::{PROJECTS_DIR, local_project_id, project_document_dirs, state_root};
 use caudra_storage::secrets::REMEMBERED_SECRETS_DIR;
 use caudra_storage::spaces::{Access, GENERAL, ItemKind};
-use caudra_storage::{SKILL_REFERENCES_DIR, ephemeral_root_of, ephemeral_roots_below};
+use caudra_storage::{SKILL_REFERENCES_DIR, StateDir, ephemeral_root_of, ephemeral_roots_below};
 use caudra_typst::templates::TEMPLATES_SUBDIR;
 use thiserror::Error;
 
@@ -34,7 +36,7 @@ use super::{
 };
 use crate::projects::{
     BoundFolder, BoundFolders, Folder, GIT_MARKER, MARKER_PATH, ProjectsError, bound_folders,
-    holding, kept_access,
+    holding, kept_access, session_folders,
 };
 use crate::tools::native::skill::SKILLS_SUBDIR;
 use crate::tools::resolve_path;
@@ -113,7 +115,11 @@ pub(crate) fn check_new_folder(
 /// The walls around one agent, as they stand now.
 struct Walls {
     view: Arc<SpaceView>,
+    state: StateDir,
     folders: BoundFolders,
+    /// Where this machine's sessions work, read once a folder is asked for that
+    /// `folders` does not know. `None` when that failed.
+    worked_in: OnceCell<Option<HashMap<String, PathBuf>>>,
     /// The id of the folder the agent works in, which its notes and plans are
     /// kept under, and the project that has them.
     own: (String, Option<ProjectId>),
@@ -144,12 +150,15 @@ impl Walls {
         let own = local_project_id(cwd);
         let keeper = folders.keeper(&own, Some(&state_root(cwd)));
         let [plans, _] = project_document_dirs(state, cwd);
+        let state_dir = state.clone();
         let state = resolved(state.persistent_path());
         let config = resolved(&config_dir_path()?);
         let scratch = resolved(&scratch_root_path()?);
         Ok(Some(Self {
             view,
+            state: state_dir,
             folders,
+            worked_in: OnceCell::new(),
             own: (own, keeper),
             plans: keeper.is_none().then(|| resolved(&plans)),
             notes: state.join(PROJECTS_DIR),
@@ -262,12 +271,21 @@ impl Walls {
         self.view.access(ItemKind::Project, &project.to_string())
     }
 
-    /// What the agent may do with what is kept for the folder `local_id`.
+    /// What the agent may do with what is kept for the folder `local_id`. A
+    /// folder below a marked one has no binding, so only the sessions that work
+    /// there tell where it is.
     fn notes_access(&self, local_id: &str) -> Option<Access> {
         let (own, keeper) = &self.own;
-        let keeper = match local_id == own {
-            true => *keeper,
-            false => self.folders.keeper(local_id, None),
+        let keeper = if local_id == own {
+            *keeper
+        } else if self.folders.knows(local_id) {
+            self.folders.keeper(local_id, None)
+        } else {
+            let worked_in = self
+                .worked_in
+                .get_or_init(|| session_folders(&self.state).ok());
+            let place = worked_in.as_ref()?.get(local_id);
+            self.folders.keeper(local_id, place.map(PathBuf::as_path))
         };
         kept_access(&self.view, keeper)
     }
@@ -354,7 +372,6 @@ mod tests {
     use std::process::Command;
 
     use caudra_config::PermissionsConfig;
-    use caudra_storage::StateDir;
     use caudra_storage::paths::home;
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
@@ -366,6 +383,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::StoredSession;
     use crate::permissions::enforce::EvaluationContext;
     use crate::permissions::filesystem_permission_resource;
     use crate::permissions::tests::{mgr_with, project_read_request};
@@ -377,6 +395,7 @@ mod tests {
     const NOTE: &str = "notes.md";
     const COLLECTION: &str = "recipes";
     const REMOTE: &str = "https://example.test/ours.git";
+    const MODEL: &str = "test/model";
 
     /// Three spaces that look at the same files: `caudra` holds the project
     /// in `ours`, and `client` the one in `theirs`, which has a linked
@@ -499,6 +518,31 @@ mod tests {
                 )
                 .unwrap();
         }
+
+        /// The notes of a session that `client` runs in a folder below its plain
+        /// one, which has a marker.
+        fn work_below_a_marker(&self) -> PathBuf {
+            let api = self.base.join("work/client/api");
+            let project = projects::status(&self.state, &api).unwrap().unwrap();
+            let project = project.decision.project.unwrap();
+            projects::write_marker(&api, project, false).unwrap();
+            let docs = api.join("docs");
+            fs::create_dir(&docs).unwrap();
+            let mut session = StoredSession::new(MODEL, docs.to_str().unwrap());
+            session.set_space(Some(self.client));
+            SessionDatabase::open_state(&self.state)
+                .unwrap()
+                .save(&session, None)
+                .unwrap();
+            notes_of(&docs)
+        }
+
+        /// The same notes after the folder with the marker became a repository.
+        fn work_before_a_repository(&self) -> PathBuf {
+            let notes = self.work_below_a_marker();
+            git(&self.base.join("work/client/api"), &["init", "-q"]);
+            notes
+        }
     }
 
     fn git(directory: &Path, args: &[&str]) {
@@ -565,6 +609,8 @@ mod tests {
     #[test_case(|all: &Fixture| all.base.join("plain") => [true, true, true]; "a_folder_without_a_project")]
     #[test_case(|all: &Fixture| all.state.path().join(notes_of(&all.base.join("ours"))) => [true, false, false]; "its_notes")]
     #[test_case(|all: &Fixture| all.state.path().join(notes_of(&all.base.join("plain"))) => [false, false, true]; "notes_without_a_project")]
+    #[test_case(|all: &Fixture| all.state.path().join(all.work_below_a_marker()) => [false, true, false]; "notes_of_a_folder_below_a_marked_one")]
+    #[test_case(|all: &Fixture| all.state.path().join(all.work_before_a_repository()) => [false, true, false]; "notes_from_before_a_repository_was_made_around_it")]
     #[test_case(|all: &Fixture| all.state.path().join(GLOBAL_DIR).join(COLLECTION) => [false, true, false]; "a_collection")]
     #[test_case(|all: &Fixture| all.state.path().join(REMEMBERED_SECRETS_DIR) => [false, false, true]; "generals_secrets")]
     #[test_case(|all: &Fixture| all.state.path().join(REMEMBERED_SECRETS_DIR).join(all.client.to_string()) => [false, true, false]; "a_spaces_secrets")]
