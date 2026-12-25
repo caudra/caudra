@@ -7135,7 +7135,7 @@ mod tests {
             }
             within(DROPPED_TURN, person.act(&handle)).await;
             within(DROPPED_TURN, loop_rested(&handle)).await;
-            handle.event_rx.drain();
+            errors(&handle);
             let stored = stored_open_run(&session);
             pause(&session.state_dir, space, false);
             handle.queue.prompt(prompt(THIRD_PROMPT)).unwrap();
