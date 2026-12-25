@@ -339,6 +339,24 @@ impl<S> RouterState<S> {
         delivery.sender.redact(name.as_deref().map(handle_address));
     }
 
+    /// Leaves out of `answer`, for the agent `reader` in `space`, where an
+    /// agent of another space works.
+    fn redact_places(&mut self, answer: &mut CommissionAnswer, reader: &AgentId, space: SpaceId)
+    where
+        S: MailStore,
+    {
+        for commission in answer.commissions_mut() {
+            if commission.live.is_some()
+                && commission.assignee != *reader
+                && !self
+                    .address_of(&commission.assignee)
+                    .is_ok_and(|(home, _)| home == space)
+            {
+                commission.live = None;
+            }
+        }
+    }
+
     /// Refuses a report on a commission whose chain `stamp` was stopped or
     /// spent its budget, as a send to its `requester` would be refused.
     fn chain_admits(
@@ -831,7 +849,7 @@ impl<S: MailStore> Router<S> {
                 .is_some_and(|owner| owner.listed);
             (route, acting, unlisted)
         };
-        let agent = acting.agent;
+        let (agent, space) = (acting.agent, acting.space);
         let commission = |commission: Commission| CommissionAnswer::Commission {
             commission: Box::new(commission),
         };
@@ -845,7 +863,7 @@ impl<S: MailStore> Router<S> {
                 | CommissionOp::Progress { .. }
                 | CommissionOp::Guide { .. }
         );
-        let answer = match op {
+        let mut answer = match op {
             CommissionOp::Request {
                 target,
                 key,
@@ -1012,7 +1030,7 @@ impl<S: MailStore> Router<S> {
                     .map(|linked| linked.node.clone())
                     .ok_or_else(|| LedgerFailure::unavailable(HELLO_FIRST))?;
                 let guide = Guide {
-                    author: Some((agent, acting.space)),
+                    author: Some((agent, space)),
                     name: handle_address(&acting.handle),
                     node,
                 };
@@ -1049,6 +1067,7 @@ impl<S: MailStore> Router<S> {
         if changes {
             self.inbox_changed();
         }
+        lock(&self.state).redact_places(&mut answer, &agent, space);
         Ok(answer)
     }
 

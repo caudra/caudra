@@ -5391,6 +5391,47 @@ mod tests {
         );
     }
 
+    #[test_case(false; "from_another_space")]
+    #[test_case(true; "from_the_same_space")]
+    fn a_requester_reads_where_its_commission_runs_only_from_the_same_space(same: bool) {
+        let fixture = Divided::new();
+        let target = if same {
+            fixture.admit_caller(Some(WAKEABLE_ALIAS));
+            handle_address(ALIAS)
+        } else {
+            fixture.share(ItemKind::Agent, Some(Access::Use));
+            fixture.address()
+        };
+        let (requester, assignee) = (&fixture.caller, &fixture.owner);
+        let (commission, _) = requester.request_of(assignee, &target);
+        assignee.lease(commission);
+        let placed = |reader: &Node<SqliteMailStore>| {
+            let mut answer = reader.commissioned().unwrap();
+            answer.commissions_mut()[0].live.is_some()
+        };
+
+        for op in [
+            CommissionOp::Show { commission },
+            CommissionOp::List { limit: 1 },
+            CommissionOp::Page {
+                before: None,
+                limit: 1,
+            },
+        ] {
+            requester.commission(op);
+            assert_eq!(placed(requester), same);
+        }
+        requester.commission(CommissionOp::Guide {
+            commission,
+            text: OTHER_TEXT.into(),
+            interrupt: false,
+        });
+        assignee.take();
+        assert_eq!(placed(requester), same);
+        assignee.commission(CommissionOp::Show { commission });
+        assert!(placed(assignee));
+    }
+
     #[test]
     fn mail_reaches_an_agent_that_moves_while_it_is_woken() {
         let mut fixture = Divided::new();

@@ -3,6 +3,7 @@
 //! on one. The hub names the agent acting from the session's attested route,
 //! never from anything an operation carries.
 
+use std::slice;
 use std::sync::{Arc, Weak};
 
 use caudra_hooks::event::CommissionOutcome;
@@ -311,6 +312,18 @@ pub enum CommissionAnswer {
 }
 
 impl CommissionAnswer {
+    pub(super) fn commissions_mut(&mut self) -> &mut [Commission] {
+        match self {
+            Self::Requested { commission, .. }
+            | Self::Commission { commission }
+            | Self::Shown { commission, .. }
+            | Self::Claimed { commission, .. }
+            | Self::Guided { commission, .. } => slice::from_mut(commission.as_mut()),
+            Self::Commissions { commissions, .. } | Self::Paged { commissions, .. } => commissions,
+            Self::Renewed { .. } => &mut [],
+        }
+    }
+
     /// Leaves the oldest commissions out until the answer to call `id` fits one frame.
     pub(super) fn fit(&mut self, id: u64) {
         let frame = |answer| MailFrame::Commissioned {
