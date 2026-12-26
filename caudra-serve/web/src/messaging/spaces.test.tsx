@@ -5,14 +5,17 @@ import { MessagingPage } from "#web/messaging/page"
 import { AGENT_SPACE, BROADCAST_SPACE, GROUP_SPACE, TOPIC_SPACE } from "#web/messaging/space-field"
 import { choose, click, cutAfter, flush, htmlWith, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
-import type { SpaceId, SpacesView } from "@/spaces/api"
+import type { SpaceId, SpaceItems, SpacesView } from "@/spaces/api"
 import type { AppStore } from "@/store"
 import type { Activity, AgentView, Participant, Snapshot, WorkGroup } from "@/store/messaging"
-import { CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testStatus, TWO_RELEASES, type SentEdit } from "@/test/spaces"
+import { CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testStatus, TWO_RELEASES, type SentEdit } from "@/test/spaces"
 
 const TOPIC = "ci.failures"
 /** A topic that only the session of the other space takes. */
 const BUILDS = "builds"
+/** A topic of General that is shared with Client. */
+const RELEASES = "releases"
+const SHARES: SpaceItems = { revision: TEST_SPACES.revision, items: [testItem("topic", RELEASES, RELEASES, { shared: [{ space: CLIENT, access: "read" }] })] }
 const JOBS = "jobs"
 const MESSAGE = "The build fails."
 const LAPTOP = "node_laptop"
@@ -76,7 +79,7 @@ async function open(search: Record<string, string>, ...spaces: SpaceId[]) {
     sent.push({ path, body })
     return Response.json(SAVED[path] ?? agent("agt_qa", "qa", space))
   }
-  const { store } = await mount(spacesHub({ answers, write }), <MessagingPage />, { at: `/hub/messaging?${new URLSearchParams(search)}` })
+  const { store } = await mount(spacesHub({ answers, items: SHARES, write }), <MessagingPage />, { at: `/hub/messaging?${new URLSearchParams(search)}` })
   await act(async () => {
     if (space) store.setState({ statuses: { "s-writer": status("s-writer"), "s-builder": status("s-builder", space) } })
     await store.getState().refreshMessaging()
@@ -148,6 +151,18 @@ test("a topic counts the subscribers and groups of its own space alone, and remo
   await click(button("Detach (1)"))
   await click(button("Apply to 1"))
   expect(sent).toEqual([{ path: MEMBERSHIP_PATH, body: { instance: "i-s-builder", revision: "1", action: "unsubscribe", value: TOPIC } }])
+})
+
+test.each([RELEASES, "**"])("a topic counts who subscribes to %p in a space it is shared with, which has no topic of that name", async (pattern) => {
+  const { sent, store } = await open({ view: "topics", topic: RELEASES }, CLIENT)
+  await lists(store, { topics: [topic(RELEASES)], agents: [], participants: [{ ...live("s-builder", "Builder"), topics: [pattern] }] })
+  expect(topicNames()).toEqual([RELEASES])
+
+  await click(field("Select Builder on Laptop"))
+  await click(button("Detach (1)"))
+  expect(text()).toContain(`Loses coverage: ${RELEASES}`)
+  await click(button("Apply to 1"))
+  expect(sent).toEqual([{ path: MEMBERSHIP_PATH, body: { instance: "i-s-builder", revision: "1", action: "unsubscribe", value: pattern } }])
 })
 
 test("a session moves to its space as soon as its status tells it", async () => {

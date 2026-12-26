@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import type { ItemKind } from "@/inbox/api"
-import { GENERAL, type SpaceId } from "@/spaces/api"
+import { GENERAL, type SpaceId, type SpaceItem } from "@/spaces/api"
 import { divided } from "@/spaces/model"
-import { scopedMemberships } from "@/spaces/names"
+import { scopedMemberships, scopedName, splitName } from "@/spaces/names"
 import { readNames } from "@/spaces/place"
 import { sessionSpace } from "@/spaces/scope"
 import { useApp, type AppState } from "@/store"
@@ -52,16 +52,21 @@ function participantSpaces(state: AppState, { agents, participants }: Snapshot):
   return participants.map(({ agent, session }) => ofAgents.get(agent ?? "") ?? sessionSpace(state, state.known[session] ?? { id: session, space: untold }) ?? untold)
 }
 
-/** `data` with each participant in the space that `spaces` has for it, and with the topics that only a subscription
- * names. It leaves out a participant whose space is not known, as its topics would read as those of General. */
-function inSpaces(data: Snapshot, spaces: (SpaceId | null)[]): Snapshot {
+/** `data` with each participant in the space that `spaces` has for it, with the names that the shares in `items` give a
+ * topic, and with the topics that only a subscription names. It leaves out a participant whose space is not known, as its
+ * topics would read as those of General. */
+function inSpaces(data: Snapshot, spaces: (SpaceId | null)[], items: SpaceItem[]): Snapshot {
   const participants = data.participants.flatMap((peer, index) => {
     const space = spaces[index]!
     return space === null ? [] : space === GENERAL ? [peer] : [{ ...scopedMemberships(peer, space), space }]
   })
-  const topics = new Map(data.topics.map(topic => [topic.name, topic]))
-  for (const name of [...participants.map(peer => peer.topics), ...data.agents.map(agent => agent.revision?.definition.topics ?? [])].flat()) {
-    if (!name.includes("*") && !topics.has(name)) topics.set(name, { name, description: "", archived: false, revision: 0, count: 0, latest_ms: null })
+  const shares = items.filter(({ kind, shared }) => kind === "topic" && shared.length > 0)
+  const also = new Map(shares.map(({ item, shared }) => [item, shared.map(({ space }) => scopedName(space, splitName(item).name))]))
+  const meant = new Map([...also].flatMap(([topic, names]) => names.map(name => [name, topic])))
+  const topics = new Map(data.topics.map(topic => [topic.name, { ...topic, also: also.get(topic.name) }]))
+  for (const subscribed of [...participants.map(peer => peer.topics), ...data.agents.map(agent => agent.revision?.definition.topics ?? [])].flat()) {
+    const name = meant.get(subscribed) ?? subscribed
+    if (!name.includes("*") && !topics.has(name)) topics.set(name, { name, description: "", archived: false, revision: 0, count: 0, latest_ms: null, also: also.get(name) })
   }
   return { ...data, participants, topics: [...topics.values()] }
 }
@@ -70,7 +75,11 @@ export function useMessaging(_search: MessagingSearch) {
   const state = useApp(store => store.messaging)
   const listed = state.data
   const spaces = useApp(useShallow(store => listed ? participantSpaces(store, listed) : []))
-  const data = useMemo(() => listed && inSpaces(listed, spaces), [listed, spaces])
+  const items = useApp(store => store.spaceItems)
+  const data = useMemo(() => listed && inSpaces(listed, spaces, items?.items ?? []), [listed, spaces, items])
+  const revision = useApp(store => store.spaces && divided(store.spaces) ? store.spaces.revision : null)
+  const refreshItems = useApp(store => store.refreshSpaceItems)
+  useEffect(() => { if (revision !== null) void refreshItems() }, [revision, refreshItems])
   const refresh = useApp(store => store.refreshMessaging)
   const watch = useApp(store => store.watchMessaging)
   useEffect(() => {
