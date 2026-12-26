@@ -2427,7 +2427,7 @@ impl PeerHost {
         space: SpaceContext,
     ) -> PeerSession {
         let session_id = SessionId::generate();
-        self.reserve_in(session_id, handle, space.held().space())
+        self.reserve_handle(session_id, handle, space.held().space())
             .await
             .unwrap();
         let session = self
@@ -2479,92 +2479,40 @@ impl PeerHost {
         })
     }
 
+    /// [`Self::register_with_controls`] with nothing stored.
+    #[cfg(debug_assertions)]
     pub fn register(&self, descriptor: PeerDescriptor) -> Result<PeerSession, String> {
         self.register_with_controls(descriptor, &MessagingConfig::default(), None)
     }
 
+    /// [`Self::register_in`] for a session without an agent or a screener.
+    #[cfg(debug_assertions)]
     pub fn register_with_controls(
         &self,
         descriptor: PeerDescriptor,
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
     ) -> Result<PeerSession, String> {
-        self.register_as(
-            descriptor,
-            messaging,
-            controls,
-            None,
-            None,
-            SpaceContext::detached(),
-        )
-    }
-
-    /// [`Self::register_with_controls`], or [`Self::register_agent`] for
-    /// `agent`, for a session that screens what it receives through
-    /// `screener` from the moment it registers.
-    #[cfg(all(test, unix))]
-    pub(crate) fn register_screened(
-        &self,
-        descriptor: PeerDescriptor,
-        messaging: &MessagingConfig,
-        controls: Option<StoredPeerControls>,
-        agent: Option<&PeerAgent>,
-        screener: ScreenerSource,
-    ) -> Result<PeerSession, String> {
         self.register_in(
             descriptor,
             messaging,
             controls,
-            agent,
-            Some(screener),
+            None,
+            None,
             SpaceContext::detached(),
         )
     }
 
-    pub(crate) fn register_in(
-        &self,
-        descriptor: PeerDescriptor,
-        messaging: &MessagingConfig,
-        controls: Option<StoredPeerControls>,
-        agent: Option<&PeerAgent>,
-        screener: Option<ScreenerSource>,
-        space: SpaceContext,
-    ) -> Result<PeerSession, String> {
-        let Some(agent) = agent else {
-            return self.register_as(descriptor, messaging, controls, None, screener, space);
-        };
-        let controls = agent_controls(controls, agent);
-        self.register_as(
-            descriptor,
-            messaging,
-            Some(controls),
-            Some(agent.id),
-            screener,
-            space,
-        )
-    }
-
-    /// [`Self::register_with_controls`] for a session that runs as the
-    /// persistent `agent` in `space`, which the hub matches its wakes and
-    /// queued mail to. The inbound policy the agent's revision sets replaces
-    /// the stored one, and the agent's alias the stored name.
-    pub fn register_agent(
-        &self,
-        descriptor: PeerDescriptor,
-        messaging: &MessagingConfig,
-        controls: Option<StoredPeerControls>,
-        agent: &PeerAgent,
-        space: SpaceContext,
-    ) -> Result<PeerSession, String> {
-        self.register_in(descriptor, messaging, controls, Some(agent), None, space)
-    }
-
-    fn register_as(
+    /// Registers a session in `space`, which screens what it receives through
+    /// `screener` from the start. The hub matches wakes and queued mail to the
+    /// persistent `agent` it runs as. The inbound policy the agent's revision
+    /// sets replaces the stored one, and the agent's alias the stored name.
+    pub fn register_in(
         &self,
         mut descriptor: PeerDescriptor,
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
-        agent: Option<AgentId>,
+        agent: Option<&PeerAgent>,
         screener: Option<ScreenerSource>,
         space: SpaceContext,
     ) -> Result<PeerSession, String> {
@@ -2577,7 +2525,11 @@ impl PeerHost {
             .project_inbound
             .clone()
             .unwrap_or(InboundPolicy::Accept);
-        let controls = controls.unwrap_or_default();
+        let controls = match agent {
+            Some(agent) => agent_controls(controls, agent),
+            None => controls.unwrap_or_default(),
+        };
+        let agent = agent.map(|agent| agent.id);
         validate_patterns(&controls.topics)?;
         check_memberships(&controls.groups)?;
         let inbound_override = controls
@@ -2700,11 +2652,7 @@ impl PeerHost {
 
     /// Claims `handle` for `session` before it registers, so a conflict can stop
     /// startup. The session's [`PeerSession::claim_handle`] takes the claim over.
-    pub async fn reserve_handle(&self, session: SessionId, handle: &str) -> Result<(), String> {
-        self.reserve_in(session, handle, GENERAL).await
-    }
-
-    pub async fn reserve_in(
+    pub async fn reserve_handle(
         &self,
         session: SessionId,
         handle: &str,
@@ -6054,6 +6002,7 @@ mod tests {
     use caudra_storage::sessions::{
         DEFAULT_TITLE, PermissionMode, StoredInboundPolicy, StoredPeerControls,
     };
+    use caudra_storage::spaces::GENERAL;
     use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
     use tempfile::{Builder, TempDir};
@@ -8891,12 +8840,12 @@ mod tests {
             let second = host(directory.path());
             let descriptor = descriptor(directory.path(), InboundPolicy::Auto);
             first
-                .reserve_handle(descriptor.session_id, HANDLE)
+                .reserve_handle(descriptor.session_id, HANDLE, GENERAL)
                 .await
                 .unwrap();
             assert_eq!(
                 second
-                    .reserve_handle(SessionId::generate(), HANDLE)
+                    .reserve_handle(SessionId::generate(), HANDLE, GENERAL)
                     .await
                     .unwrap_err(),
                 format!("{}; {ALIAS_HELD} {LOOPBACK_LABEL}", handle_in_use(HANDLE))
@@ -8905,7 +8854,7 @@ mod tests {
             holder.claim_handle().unwrap();
             assert!(lock(&first.0.reserved).is_empty());
             let conflict = second
-                .reserve_handle(SessionId::generate(), HANDLE)
+                .reserve_handle(SessionId::generate(), HANDLE, GENERAL)
                 .await
                 .unwrap_err();
             assert!(conflict.contains(&descriptor.name), "{conflict}");

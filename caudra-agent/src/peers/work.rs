@@ -1225,6 +1225,7 @@ pub(crate) mod unix_tests {
     use std::time::Duration;
 
     use caudra_config::decisions::FeatureMode;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_hooks::event::WorkOutcome as ReportedOutcome;
     use caudra_providers::{PeerAssignment, PeerAudience, PeerScreeningKind};
@@ -1698,7 +1699,7 @@ pub(crate) mod unix_tests {
         decisions: &Decisions,
         topics: &[&str],
     ) -> PeerSession {
-        host.register_screened(
+        host.register_in(
             descriptor(cwd, InboundPolicy::Auto),
             &MessagingConfig::default(),
             Some(StoredPeerControls {
@@ -1707,7 +1708,8 @@ pub(crate) mod unix_tests {
                 ..StoredPeerControls::default()
             }),
             None,
-            source(decisions),
+            Some(source(decisions)),
+            SpaceContext::detached(),
         )
         .unwrap()
     }

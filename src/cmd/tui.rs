@@ -1124,7 +1124,7 @@ fn linked_messaging(
 /// startup instead of leaving scripts to address an unnamed session.
 fn reserve_launch_name(host: &PeerHost, session: &mut AppSession, name: &str) -> Result<()> {
     let handle = parse_handle(name).map_err(|error| eyre!(error))?;
-    smol::block_on(host.reserve_in(session.id, &handle, session.space().unwrap_or(GENERAL)))
+    smol::block_on(host.reserve_handle(session.id, &handle, session.space().unwrap_or(GENERAL)))
         .map_err(|error| eyre!(error))?;
     session.meta.peer_controls.get_or_insert_default().handle = Some(handle);
     if setup::session_history_head(session).is_none() {

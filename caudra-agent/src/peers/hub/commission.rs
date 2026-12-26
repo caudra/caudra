@@ -2408,7 +2408,7 @@ mod tests {
     /// A session the hub granted `handle`, its roster sent to the hub.
     async fn registered(host: &PeerHost, cwd: &Path, handle: &str) -> PeerSession {
         let descriptor = descriptor(cwd, InboundPolicy::Auto);
-        host.reserve_handle(descriptor.session_id, handle)
+        host.reserve_handle(descriptor.session_id, handle, GENERAL)
             .await
             .unwrap();
         let session = host

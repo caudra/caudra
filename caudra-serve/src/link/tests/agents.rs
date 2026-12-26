@@ -361,7 +361,7 @@ fn open(
     let session = (!resumed).then(|| {
         let config = MessagingConfig::default();
         let session = peers
-            .register_agent(descriptor, &config, None, &peer, space)
+            .register_in(descriptor, &config, None, Some(&peer), None, space)
             .unwrap();
         session.claim_handle().unwrap();
         session
