@@ -132,6 +132,8 @@ const AUTOPILOT_ENGAGED: &str = "engaged";
 const AUTOPILOT_ENDED: &str = "ended";
 const NO_AUTOPILOT: &str = "none";
 const SESSION_CLOSED: &str = "the session is closed";
+const ID_OF_ANOTHER_SPACE: &str =
+    "a session of another space already has this session ID, so pass another one";
 const HOOK_FIRED_SUBTYPE: &str = "hook_fired";
 const HOOK_NOTICE_SUBTYPE: &str = "hook_notice";
 const HOOK_LIST: &str = "hook_list";
@@ -1566,7 +1568,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         system_prompt_override.is_some(),
     )?;
     let storage = StateDir::resolve().context("resolve state dir")?;
-    let space = SpaceContext::enter(&storage, Some(session_id.id()), space)?;
+    let space = enter_space(&storage, session_id.id(), space)?;
     let model_policy = Arc::new(model_policy.within(&space));
     let seed_permission_mode = space.default_mode().or(seed_permission_mode);
     let session_permission_mode =
@@ -1939,6 +1941,16 @@ fn session_permissions(
             session.meta.permission_mode.clone(),
         )
     }
+}
+
+/// Enters `space` for the session `id`. A saved session works in its own space,
+/// so an ID that one of another space has is refused.
+fn enter_space(storage: &StateDir, id: SessionId, space: SpaceId) -> Result<SpaceContext> {
+    let entered = SpaceContext::enter(storage, Some(id), space)?;
+    if entered.held().space() != space {
+        return Err(eyre!(ID_OF_ANOTHER_SPACE));
+    }
+    Ok(entered)
 }
 
 fn resolve_session(
@@ -3578,6 +3590,7 @@ mod tests {
     use caudra_storage::sessions::{
         StoredDeliveryBackoff, StoredHookControls, StoredUnattendedTurns,
     };
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::tool_outputs::{ToolOutputRef, ToolOutputStore};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use clap::Parser;
@@ -3826,6 +3839,29 @@ mod tests {
         .unwrap();
         assert!(out.is_empty());
         smol::block_on(tasks.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn a_new_session_takes_no_id_of_another_space() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let mut database = SessionDatabase::open_state(&storage).unwrap();
+        let client = database.spaces().made("Client");
+        let mut theirs = StoredSession::new("provider/model", "/repo");
+        theirs.set_space(Some(client));
+        database.save(&theirs, None).unwrap();
+        let entered = |id, space| {
+            enter_space(&storage, id, space)
+                .map(|entered| entered.held().space())
+                .map_err(|refused| refused.to_string())
+        };
+
+        assert_eq!(entered(theirs.id, client), Ok(client));
+        assert_eq!(entered(SessionId::generate(), GENERAL), Ok(GENERAL));
+        assert_eq!(
+            entered(theirs.id, GENERAL),
+            Err(ID_OF_ANOTHER_SPACE.to_owned())
+        );
     }
 
     #[test_case(false; "foreground")]

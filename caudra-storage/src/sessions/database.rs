@@ -2919,6 +2919,9 @@ pub struct SessionRecreation {
     removed_existing: bool,
     permissions: Option<String>,
     permission_generation: u64,
+    /// The space it was in, which somebody may have moved it to since its writer
+    /// read it.
+    space: Option<SpaceId>,
 }
 
 impl SessionRecreation {
@@ -5302,7 +5305,8 @@ impl SessionDatabase {
                 reason: "write version overflow".into(),
             }
         })?;
-        insert_root(&transaction, &self.state_dir, session, &serialized)?;
+        let space = recreation.space.or(session.space);
+        insert_root(&transaction, &self.state_dir, session, space, &serialized)?;
         transaction.execute(
             "UPDATE sessions SET write_version = ?2, permission_generation = ?3 WHERE id = ?1",
             params![
@@ -6117,6 +6121,7 @@ impl SessionDatabase {
             });
         }
         let removed_existing = actual.is_some();
+        let space = session_space(&transaction, id)?;
         let deleted_write_version = match (actual, deleted_version(&transaction, id)?) {
             (Some(version), _) => version,
             (None, None) if expected_write_version.is_none() => -1,
@@ -6143,6 +6148,7 @@ impl SessionDatabase {
             removed_existing,
             permissions,
             permission_generation,
+            space,
         })
     }
 
@@ -6456,7 +6462,8 @@ impl SessionDatabase {
                 if is_tombstoned(&transaction, session.id)? {
                     return Err(StorageError::NotFound(session.id.to_string()).into());
                 }
-                match insert_root(&transaction, &self.state_dir, session, &serialized) {
+                let space = session.space;
+                match insert_root(&transaction, &self.state_dir, session, space, &serialized) {
                     Ok(()) => {}
                     Err(SessionError::Sqlite(error))
                         if error.sqlite_error_code()
@@ -9684,14 +9691,14 @@ fn validate_len(kind: &'static str, actual: usize, maximum: usize) -> Result<(),
     Ok(())
 }
 
-/// The space to store `session` in: the one that took over, when its own was
-/// deleted meanwhile. An ephemeral database has no spaces to look that up in.
-fn stored_space<M, U, T>(
+/// The space to store a session of `space` in: the one that took over, when that
+/// was deleted meanwhile. An ephemeral database has no spaces to look that up in.
+fn stored_space(
     transaction: &Transaction<'_>,
     state_dir: &StateDir,
-    session: &Session<M, U, T>,
+    space: Option<SpaceId>,
 ) -> Result<Option<String>, SessionError> {
-    let space = match session.space {
+    let space = match space {
         Some(space) if !state_dir.is_ephemeral() => spaces::resolve(transaction, space)?,
         space => space,
     };
@@ -9702,6 +9709,7 @@ fn insert_root<M, U, T>(
     transaction: &Transaction<'_>,
     state_dir: &StateDir,
     session: &Session<M, U, T>,
+    space: Option<SpaceId>,
     serialized: &SerializedSession,
 ) -> Result<(), SessionError> {
     transaction.execute(
@@ -9725,7 +9733,7 @@ fn insert_root<M, U, T>(
             serialized.root.token_usage,
             serialized.root.metadata,
             serialized.root.workspace_binding,
-            stored_space(transaction, state_dir, session)?,
+            stored_space(transaction, state_dir, space)?,
         ],
     )?;
     Ok(())
@@ -9796,7 +9804,7 @@ fn update_root_values<M, U, T>(
             return Err(SessionError::WorkspaceIdentityImmutable);
         }
         if undecided {
-            space = stored_space(transaction, state_dir, session)?;
+            space = stored_space(transaction, state_dir, session.space)?;
         }
     }
     let changed = transaction.execute(
@@ -16408,6 +16416,27 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    /// The user moved the session after its writer had read it.
+    #[test]
+    fn a_session_created_anew_stays_in_the_space_it_was_moved_to() {
+        let (_temp, state_dir) = state_dir();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.space = Some(spaces::GENERAL);
+        session.save(&state_dir).unwrap();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let space = database.spaces().made("Client");
+        database
+            .spaces()
+            .move_sessions(&[session.id], space, "test")
+            .unwrap();
+
+        let recreation = database.delete(session.id, None).unwrap();
+        database.recreate(&session, &recreation).unwrap();
+
+        let stored = database.spaces().session_space(session.id).unwrap();
+        assert_eq!(stored, Some(space));
+    }
+
     #[cfg(unix)]
     #[test]
     fn cleanup_never_follows_symlinked_artifact_roots() {
@@ -17388,7 +17417,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let state_dir = StateDir::from_path(PathBuf::new());
         let serialized = SerializedSession::new(session).unwrap();
         write_below_spaces(connection, |transaction| {
-            insert_root(transaction, &state_dir, session, &serialized).unwrap();
+            insert_root(transaction, &state_dir, session, None, &serialized).unwrap();
         });
     }
 
