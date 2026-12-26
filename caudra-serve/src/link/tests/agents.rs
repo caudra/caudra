@@ -41,9 +41,7 @@ use caudra_storage::messages::{
 };
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::DecidedBy;
-use caudra_storage::sessions::{
-    OpenSession, PermissionMode, SESSIONS_DB_FILE, Session, SessionDatabase,
-};
+use caudra_storage::sessions::{OpenSession, PermissionMode, Session, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
     ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, SpaceError,
@@ -54,7 +52,6 @@ use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::{test_case, test_matrix};
@@ -63,7 +60,7 @@ use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::hub_provider_accounts::manage;
 use super::mail::{Machine, REQUEST, TEXT, listed, listing, messaging, routing_mail};
 use super::spaces::{
-    BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, project, space,
+    BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, hide_spaces, project, space,
 };
 use super::{
     HUB_LABEL, INSTANCES_FIELD, Linked, MODEL, PAUSED_FIELD, POLICY_FIELD, Rig, Showing,
@@ -160,8 +157,6 @@ const SPACE_PAUSED: &str = "The space \"Release\" is paused";
 const NEVER_FAILED: &str = "the commission never failed though its request is lost";
 const TESTER: &str = "tester";
 const APPS_DIR: &str = "apps";
-const REVISIONS_TABLE: &str = "space_revisions";
-const HIDDEN_TABLE: &str = "hidden_space_revisions";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -1374,19 +1369,6 @@ fn a_pass_offers_held_mail_again_after_a_resume(broken: bool) {
     pass(&rig, now_ms());
 
     noted(&rig, &agent, NO_AGENT_HOST);
-}
-
-/// Keeps the spaces in `state` from being read, or lets them be read again at
-/// the revision they had.
-pub(super) fn hide_spaces(state: &StateDir, hidden: bool) {
-    let (from, to) = if hidden {
-        (REVISIONS_TABLE, HIDDEN_TABLE)
-    } else {
-        (HIDDEN_TABLE, REVISIONS_TABLE)
-    };
-    let database = Connection::open(state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
-    let rename = format!("ALTER TABLE {from} RENAME TO {to}");
-    database.execute(&rename, []).unwrap();
 }
 
 #[test]

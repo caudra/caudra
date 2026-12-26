@@ -28,7 +28,7 @@ use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
 use caudra_storage::secrets::{list_remembered_secrets, save_remembered_secret};
-use caudra_storage::sessions::{Session, SessionDatabase};
+use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
     ALL_SPACES, GENERAL, HubTree, ItemKind, NewSpace, SpaceError, SpaceSpend, SpaceTree, scoped,
@@ -36,6 +36,7 @@ use caudra_storage::spaces::{
 use futures_lite::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader, empty, sink};
 use http::header::IF_MATCH;
 use http::{Method, StatusCode};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::{test_case, test_matrix};
@@ -43,7 +44,6 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::time;
 use tracing::subscriber;
 
-use super::agents::hide_spaces;
 use super::hub_provider_accounts::{manage, managed, tell_management};
 use super::memory::bare_link;
 use super::native::Echo;
@@ -98,6 +98,8 @@ const RENAMED: &str = "attic";
 const REVISION: u64 = 3;
 const PIPE_BYTES: usize = 1024;
 const LOG: &str = "log";
+const REVISIONS_TABLE: &str = "space_revisions";
+const HIDDEN_TABLE: &str = "hidden_space_revisions";
 const SAID: &[u8] = b"a prompt";
 const WAITING: &str = "studio has not applied your spaces and limits yet. Try again in a moment.";
 const TOO_OLD: Unfit = Unfit {
@@ -131,6 +133,19 @@ pub(super) fn database(state: &Path) -> SessionDatabase {
 
 fn hub_database(rig: &Rig) -> SessionDatabase {
     database(rig.hub.state_dir.persistent_path())
+}
+
+/// Keeps the spaces in `state` from being read, or lets them be read again at
+/// the revision they had.
+pub(super) fn hide_spaces(state: &StateDir, hidden: bool) {
+    let (from, to) = if hidden {
+        (REVISIONS_TABLE, HIDDEN_TABLE)
+    } else {
+        (HIDDEN_TABLE, REVISIONS_TABLE)
+    };
+    let database = Connection::open(state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
+    let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+    database.execute(&rename, []).unwrap();
 }
 
 fn tree(node: &TestNode) -> SpaceTree {
