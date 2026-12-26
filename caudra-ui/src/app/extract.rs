@@ -4,10 +4,12 @@ use std::sync::Arc;
 use caudra_agent::agent::requirements::{self, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput};
 use caudra_agent::agent::side_model::{self, SideModel};
 use caudra_agent::session::control::ClientSpend;
+use caudra_agent::spaces;
 use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, DoneReason};
 use caudra_config::spaces::SpaceContext;
 use caudra_providers::{AgentError, ModelPurpose, ProviderEvent, Timeouts};
-use caudra_storage::id::MessageId;
+use caudra_storage::StateDir;
+use caudra_storage::id::{MessageId, SessionId, SpaceId};
 use caudra_storage::spaces::GENERAL;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use crossterm::event::{KeyEvent, MouseEvent};
@@ -32,6 +34,26 @@ const EVENT_CAPACITY: usize = 64;
 const EXTRACT_TURNS: u32 = 1;
 pub(crate) const NOTHING_TO_EXTRACT: &str = "Nothing to extract: the session has no user turns yet";
 pub(crate) const EMPTY_LIST: &str = "_The model found no requirements in this session._";
+const SPACE_UNKNOWN: &str =
+    "This machine does not know the space of that session. Do this on the machine that runs it.";
+
+/// Enters the space of `session` for a request this process itself makes about
+/// the transcript, `held` being the space of a session that runs here. A copy
+/// of another machine's session names no space, so once spaces are in use here
+/// its transcript goes to no model of this machine. Blocks on storage.
+pub(crate) fn enter_for_transcript(
+    storage: &StateDir,
+    session: SessionId,
+    held: Option<SpaceId>,
+) -> Result<SpaceContext, String> {
+    let known = spaces::of_session(storage, session, held).map_err(|error| error.to_string())?;
+    let entered = SpaceContext::enter(storage, Some(session), known.unwrap_or(GENERAL))
+        .map_err(|refused| refused.to_string())?;
+    match known {
+        None if entered.held().tree().is_used() => Err(SPACE_UNKNOWN.to_owned()),
+        _ => Ok(entered),
+    }
+}
 
 fn header(turns: usize, answers: usize, model: Option<&str>) -> String {
     let with = model.map_or(String::new(), |model| format!(" with {model}"));
@@ -163,14 +185,13 @@ impl App {
         let model_policy = Arc::clone(&self.model_policy);
         let storage = self.storage.clone();
         let session = self.state.session.id;
-        let space = self.state.session.space().unwrap_or(GENERAL);
+        let held = self.state.session.space();
         smol::spawn(async move {
             let entered =
-                smol::unblock(move || SpaceContext::enter(&storage, Some(session), space)).await;
+                smol::unblock(move || enter_for_transcript(&storage, session, held)).await;
             let space = match entered {
                 Ok(space) => space,
-                Err(refused) => {
-                    let message = refused.to_string();
+                Err(message) => {
                     let _ = tx.send_async(AgentEvent::Error { message }).await;
                     return;
                 }
@@ -417,6 +438,8 @@ async fn run_extract(
 mod tests {
     use caudra_providers::provider::Provider;
     use caudra_providers::{Message, TokenUsage};
+    use caudra_storage::sessions::SessionDatabase;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -425,6 +448,7 @@ mod tests {
 
     const TURN: &str = "Keep the cache key stable across restarts of the server";
     const LIST: &str = "- the cache key survives a restart";
+    const SPACE: &str = "Client";
 
     fn input() -> RequirementsInput {
         RequirementsInput::from_items(&crate::history_items(&[Message::user(TURN.into())]))
@@ -510,6 +534,23 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::ModelUsage { .. }))
         );
+    }
+
+    #[test]
+    fn a_copy_of_another_machines_session_goes_to_no_model_once_spaces_are_in_use() {
+        let directory = TempDir::new().unwrap();
+        let state = StateDir::from_path(directory.path().into());
+        let entered = |held| {
+            enter_for_transcript(&state, SessionId::generate(), held)
+                .map(|entered| entered.held().space())
+        };
+        assert_eq!(entered(None), Ok(GENERAL));
+
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let client = database.spaces().made(SPACE);
+
+        assert_eq!(entered(None), Err(SPACE_UNKNOWN.to_owned()));
+        assert_eq!(entered(Some(client)), Ok(client));
     }
 
     #[test]

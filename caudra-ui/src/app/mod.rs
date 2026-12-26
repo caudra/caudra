@@ -17,7 +17,7 @@ pub(crate) mod decisions;
 mod delegation;
 mod embeddings;
 mod env;
-mod extract;
+pub(crate) mod extract;
 pub(crate) mod file_revert;
 mod goal;
 #[cfg(debug_assertions)]
@@ -4814,7 +4814,8 @@ impl App {
     /// Lists the spaces of this machine, at the one the session works in.
     fn open_spaces(&mut self) {
         let current = self.space.get().map(SpaceView::space);
-        self.spaces_modal.open(&self.storage, current);
+        self.spaces_modal
+            .open(&self.storage, self.state.session.id, current);
     }
 
     fn handle_spaces_action(&mut self, action: SpacesAction) -> Vec<Action> {

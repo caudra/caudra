@@ -9,8 +9,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
-use caudra_agent::decisions::memory_placement::{self, PlacedNote, Placement, PlacementAdvice};
-use caudra_agent::memory::collections::Collections;
+use caudra_agent::decisions::memory_placement::{
+    self, Choice, PlacedNote, Placement, PlacementAdvice,
+};
+use caudra_agent::memory::collections::{Collections, LOCAL};
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::MemorySnapshot;
 use caudra_agent::memory::store::{MemoryStore, collection_dir, note_name};
@@ -74,6 +76,23 @@ impl MemoryPlace {
             Self::Project(..) => Placement::Local,
             Self::Collection(_, collection) => Placement::Collection(collection.clone()),
         }
+    }
+
+    /// What the engine may read about a move of the note `name`: its live text,
+    /// and the collections a session at `cwd` in `space` may move it to. `None`
+    /// where only the user sees the note.
+    fn judged(
+        &self,
+        name: &str,
+        state: &StateDir,
+        cwd: &Path,
+        space: &SpaceContext,
+    ) -> Option<(String, Vec<Choice>)> {
+        let local = MemoryStore::for_cwd(state, cwd).ok();
+        let seen = Collections::open(state, cwd, local, space);
+        let (store, _) = seen.named(self.collection().map_or(LOCAL, Collection::as_str))?;
+        let entry = store.journal().live(store.scope(), name).ok()??;
+        Some((entry.body, seen.choices()))
     }
 }
 
@@ -304,8 +323,11 @@ impl App {
     /// Asks the decision engine where the note belongs. Only advice: the
     /// inspector shows it beside a move and never moves anything itself.
     fn advise_placement(&mut self, name: String) {
-        let (Some(decisions), Some(place)) = (self.permissions.decisions(), self.memory_place())
-        else {
+        let (Some(decisions), Some(place), Some(space)) = (
+            self.permissions.decisions(),
+            self.memory_place(),
+            self.permissions.space(),
+        ) else {
             return;
         };
         let current = place.placement();
@@ -322,15 +344,9 @@ impl App {
         let replies = self.memory_reads.tx.clone();
         smol::spawn(async move {
             let read = name.clone();
-            let (text, choices) = smol::unblock(move || {
-                let local = MemoryStore::for_cwd(&state, &cwd).ok();
-                let every_space = SpaceContext::detached();
-                let choices = Collections::open(&state, &cwd, local, &every_space).choices();
-                (live_body(&place, &read), choices)
-            })
-            .await;
-            let advice = match text {
-                Some(text) => {
+            let judged = smol::unblock(move || place.judged(&read, &state, &cwd, &space)).await;
+            let advice = match judged {
+                Some((text, choices)) => {
                     let note = PlacedNote {
                         project: &project,
                         current: &current,
@@ -394,13 +410,6 @@ fn note_file(notes: &Path, name: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| NOTE_GONE.to_owned())
 }
 
-/// The note's live text, for the engine to judge.
-fn live_body(place: &MemoryPlace, name: &str) -> Option<String> {
-    let store = place.open().ok()?;
-    let entry = store.journal().live(store.scope(), name).ok()??;
-    Some(entry.body)
-}
-
 /// Moved as an edit made outside Caudra: the user, not a session, did it.
 fn move_note(store: &MemoryStore, name: &str, target: &MemoryStore) -> String {
     match store.move_to(name, target, &EntryOrigin::External) {
@@ -451,13 +460,18 @@ mod tests {
     use std::fs;
 
     use caudra_storage::StateDir;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{GENERAL, ItemKind};
 
     use super::{
-        Collection, EntryOrigin, MOVED, MemoryAction, MemoryStore, NOTE_GONE, collection_dir,
+        Collection, EntryOrigin, MOVED, MemoryAction, MemoryPlace, MemoryStore, NOTE_GONE,
+        Placement, SpaceContext, collection_dir,
     };
     use crate::app::tests::test_app;
 
     const NOTE: &str = "note.md";
+    const SPACE: &str = "Client";
+    const ACTOR: &str = "tester";
     /// The fallback collection every project sees without a rule.
     const COLLECTION_SCOPE: usize = 1;
     const MOVED_CONTENT: &str = "moved note";
@@ -492,5 +506,47 @@ mod tests {
         let moved = collection_dir(&state, &Collection::fallback()).join(NOTE);
         assert_eq!(app.locate_note(NOTE), Ok(moved.clone()));
         assert_eq!(fs::read_to_string(moved).expect("moved"), MOVED_CONTENT);
+    }
+
+    #[test]
+    fn the_engine_reads_no_note_and_no_rule_of_another_space() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::from_path(root.path().join("state"));
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).expect("project dir");
+        let fallback = Collection::fallback();
+        let places = [
+            MemoryPlace::Project(state.clone(), project.clone()),
+            MemoryPlace::Collection(state.clone(), fallback.clone()),
+        ];
+        for place in &places {
+            let store = place.open().expect("store");
+            store
+                .write(NOTE, MOVED_CONTENT, &EntryOrigin::External)
+                .expect("note");
+        }
+        let general = SpaceContext::enter(&state, None, GENERAL).expect("General");
+        let judged = || {
+            places.each_ref().map(|place| {
+                let choices = place.judged(NOTE, &state, &project, &general)?.1;
+                Some(
+                    choices
+                        .into_iter()
+                        .map(|choice| choice.placement)
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        let everywhere = vec![Placement::Local, Placement::Collection(fallback.clone())];
+        assert_eq!(judged(), [Some(everywhere.clone()), Some(everywhere)]);
+
+        let database = SessionDatabase::open_state(&state).expect("database");
+        let client = database.spaces().made(SPACE);
+        database
+            .spaces()
+            .set_home(ItemKind::Memory, fallback.as_str(), client, ACTOR)
+            .expect("move the collection");
+
+        assert_eq!(judged(), [Some(vec![Placement::Local]), None]);
     }
 }

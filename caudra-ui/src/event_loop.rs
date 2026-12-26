@@ -153,7 +153,6 @@ use caudra_storage::sessions::{
     PermissionMode, SessionArrangement, SessionDatabase, SessionError, SessionLease,
     SessionLocation, SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
-use caudra_storage::spaces::GENERAL;
 use caudra_storage::state::WorkspaceTabs;
 use caudra_storage::worktrees;
 use caudra_workcell::WebsearchControl;
@@ -170,6 +169,7 @@ use tracing::{info, warn};
 pub(crate) use crate::agent::SessionTransition;
 use crate::agent::{AgentHandles, ModelSlot, TransitionSource};
 use crate::app::decisions::feature_saved;
+use crate::app::extract::enter_for_transcript;
 use crate::app::permission_editor::{
     ConversationPermissions, GrantRow, attach_session_permissions,
 };
@@ -4170,6 +4170,9 @@ impl<'t> EventLoop<'t> {
     /// Detached, because a title takes a network round trip and the picker
     /// stays usable while it runs. The result comes back as [`Wake::Title`].
     fn spawn_title(&self, id: SessionId, prompt: String) {
+        let held = self
+            .position(id)
+            .and_then(|index| self.sessions[index].app.state.session.space());
         let slot = self.ctx.model_slot.load_full();
         let timeouts = self.ctx.timeouts;
         let model_policy = Arc::clone(&self.ctx.model_policy);
@@ -4180,9 +4183,7 @@ impl<'t> EventLoop<'t> {
         let cancel = CancelToken::none();
         let storage = self.ctx.storage.clone();
         let titled = async move {
-            let space = smol::unblock(move || SpaceContext::enter(&storage, Some(id), GENERAL))
-                .await
-                .map_err(|refused| refused.to_string())?;
+            let space = smol::unblock(move || enter_for_transcript(&storage, id, held)).await?;
             let (_, outcome) = caudra_agent::agent::title::for_prompt(
                 &slot.provider,
                 &slot.model,
@@ -5268,8 +5269,10 @@ impl<'t> EventLoop<'t> {
             self.sessions[idx].app.flash(error.to_string());
             return;
         }
-        let tab_spaces: Vec<_> = moving
-            .iter()
+        // The asking tab first: a folder new to Caudra belongs to the space that looks first.
+        let others = moving.iter().filter(|&&index| index != idx);
+        let tab_spaces: Vec<_> = iter::once(&idx)
+            .chain(others)
             .map(|&index| &self.sessions[index])
             .filter(|runtime| runtime.remote.is_none())
             .filter_map(|runtime| runtime.app.permissions.space())
@@ -6524,7 +6527,7 @@ mod tests {
 
     use caudra_agent::McpConfigErrors;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
-    use caudra_agent::projects::{CLIENT_SPACE, client_space};
+    use caudra_agent::projects::{CLIENT_SPACE, client_space, write_marker};
     use caudra_agent::session::control::{ControlReply, Leave, SessionCommand};
     use caudra_agent::session::{BacklogLimits, SessionEvents};
     use caudra_agent::tools::native::plan::PlanTarget;
@@ -6542,9 +6545,10 @@ mod tests {
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
 
     use caudra_storage::id::{ControllerId, MessageId};
+    use caudra_storage::project_identity::ProjectId;
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
-    use caudra_storage::spaces::Space;
     use caudra_storage::spaces::limits::ItemSet;
+    use caudra_storage::spaces::{GENERAL, ItemKind, Space};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
@@ -7063,6 +7067,35 @@ mod tests {
         assert!(refusal.contains(CLIENT_SPACE), "{refusal}");
         assert_eq!(app.state.session.cwd, tab);
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// `/cd` moves both tabs, because they share a root, and the first may not go there then.
+    #[test]
+    fn a_folder_new_to_caudra_belongs_to_the_tab_that_asked_for_it() {
+        let (first, ctx) = idle_runtime_with_context();
+        let asking = ctx
+            .spawn_fresh_runtime(&first.app.state.session, None)
+            .unwrap();
+        let [theirs, destination] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let client = client_space(&ctx.storage, theirs.path());
+        let space = SpaceContext::enter(&ctx.storage, None, client).unwrap();
+        asking.app.permissions.enter(&space);
+        let folder = canonical_cwd(destination.path()).unwrap();
+        let project = ProjectId::generate();
+        write_marker(&folder, project, false).unwrap();
+        let storage = ctx.storage.clone();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&first.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![first, asking], ctx, reload);
+
+        assert!(!event_loop.change_working_directory_now(1, folder));
+
+        let database = SessionDatabase::open_state(&storage).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Project, &project.to_string()), client);
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
     }
 
     #[test]

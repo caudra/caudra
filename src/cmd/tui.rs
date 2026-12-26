@@ -1502,8 +1502,14 @@ fn restore_workspace_tabs(
     }
 }
 
-/// The tabs of `stored` whose sessions belong to `space`.
-fn tabs_in(space: SpaceId, stored: WorkspaceTabs, storage: &StateDir) -> Result<WorkspaceTabs> {
+/// The tabs of `stored`, those of `cwd`, whose sessions belong to `space`. The
+/// newest of them has the focus where the one that had it does not.
+fn tabs_in(
+    space: SpaceId,
+    stored: WorkspaceTabs,
+    cwd: &str,
+    storage: &StateDir,
+) -> Result<WorkspaceTabs> {
     let database = SessionDatabase::open_state(storage)?;
     let mut open = Vec::new();
     for id in stored.open {
@@ -1511,8 +1517,14 @@ fn tabs_in(space: SpaceId, stored: WorkspaceTabs, storage: &StateDir) -> Result<
             open.push(id);
         }
     }
-    let focused = stored.focused.filter(|id| open.contains(id));
-    Ok(WorkspaceTabs { open, focused })
+    let focused = match stored.focused.filter(|id| open.contains(id)) {
+        None => database.latest_id(cwd, Some(space))?,
+        kept => kept,
+    };
+    Ok(WorkspaceTabs {
+        focused: focused.filter(|id| open.contains(id)),
+        open,
+    })
 }
 
 /// The sessions a start opens. Those `--continue` finds belong to `space`, if
@@ -1532,7 +1544,7 @@ fn resolve_sessions(
             match read_workspace_tabs(storage, cwd) {
                 Ok(Some(stored)) => {
                     let stored = match space {
-                        Some(space) => tabs_in(space, stored, storage)?,
+                        Some(space) => tabs_in(space, stored, &cwd_str, storage)?,
                         None => stored,
                     };
                     let restored = restore_workspace_tabs(stored, cwd, storage);
@@ -3181,11 +3193,11 @@ mod tests {
     #[test]
     fn continue_opens_no_tab_of_another_space() {
         let spaces = Divided::new(DecidedBy::Operator);
-        let [ours, theirs] = [(spaces.outer, 1), (spaces.other, 2)]
+        let [older, newer, theirs] = [(spaces.outer, 1), (spaces.outer, 2), (spaces.other, 3)]
             .map(|(space, at)| spaces.save_session(space, at));
         let (folder, storage) = (&spaces.folder, &spaces.storage);
         let tabs = WorkspaceTabs {
-            open: vec![theirs, ours],
+            open: vec![theirs, older, newer],
             focused: Some(theirs),
         };
         write_workspace_tabs(storage, folder, &tabs).unwrap();
@@ -3194,7 +3206,8 @@ mod tests {
         let resolved = resolve_sessions(true, None, TEST_MODEL, folder, asked, storage).unwrap();
 
         let open: Vec<_> = resolved.tabs.iter().map(|tab| tab.session.id).collect();
-        assert_eq!(open, [ours]);
+        assert_eq!(open, [older, newer]);
+        assert_eq!(open[resolved.focused], newer);
         assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
     }
 

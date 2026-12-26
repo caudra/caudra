@@ -6,7 +6,7 @@ use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange};
 use caudra_config::global_config_path;
 use caudra_grab::grab_scope;
 use caudra_storage::StateDir;
-use caudra_storage::id::SpaceId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, SpaceError};
 use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::Frame;
@@ -56,7 +56,8 @@ pub struct SpacesModal {
 
 struct Shown {
     state: StateDir,
-    /// The space of the session the modal was opened over.
+    session: SessionId,
+    /// The space of `session` when the modal opened, if this machine knows it.
     current: Option<SpaceId>,
     list: ReadList<SpaceRow>,
     /// The space about to be paused or resumed, until that is confirmed and
@@ -112,7 +113,8 @@ impl PickerItem for SpaceRow {
 
 impl Shown {
     fn read(&mut self) {
-        self.list.read(read_rows(&self.state, self.current));
+        self.list
+            .read(read_rows(&self.state, self.session, self.current));
     }
 
     /// Whether what the list shows is about to change.
@@ -230,18 +232,20 @@ impl SpacesModal {
         Self::default()
     }
 
-    /// Opens on the spaces in `state`, at the one the session works in.
-    pub fn open(&mut self, state: &StateDir, current: Option<SpaceId>) {
+    /// Opens on the spaces in `state`, at the one `session` works in, if that
+    /// is known: `current` when it opens.
+    pub fn open(&mut self, state: &StateDir, session: SessionId, current: Option<SpaceId>) {
         self.close();
         self.shown = Some(Shown {
             state: state.clone(),
+            session,
             current,
             list: ReadList::new(
                 TITLE.to_owned(),
                 NO_MATCHES,
                 footer,
                 SpaceRow::same,
-                read_rows(state, current),
+                read_rows(state, session, current),
             ),
             asked: None,
             writing: None,
@@ -379,15 +383,27 @@ impl Overlay for SpacesModal {
     }
 }
 
-fn read_rows(state: &StateDir, current: Option<SpaceId>) -> Read<Vec<SpaceRow>> {
+fn read_rows(
+    state: &StateDir,
+    session: SessionId,
+    current: Option<SpaceId>,
+) -> Read<Vec<SpaceRow>> {
     let state = state.clone();
-    smol::unblock(move || rows(&state, current).map_err(|error| owner::sentence(&error)))
+    smol::unblock(move || rows(&state, session, current).map_err(|error| owner::sentence(&error)))
 }
 
-fn rows(state: &StateDir, current: Option<SpaceId>) -> Result<Vec<SpaceRow>, OwnerError> {
+fn rows(
+    state: &StateDir,
+    session: SessionId,
+    current: Option<SpaceId>,
+) -> Result<Vec<SpaceRow>, OwnerError> {
     let database = spaces::open(state)?;
     let spaces = database.spaces();
     let tree = spaces.tree()?;
+    let current = match current {
+        Some(_) => spaces.session_space(session)?.or(current),
+        None => None,
+    };
     tree.outline()
         .into_iter()
         .map(|(depth, space)| {
@@ -467,11 +483,14 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::AppSession;
     use crate::app::tests::private_tempdir;
     use crate::components::{buffer_text, key as key_event};
 
     const WIDTH: u16 = 120;
     const HEIGHT: u16 = 40;
+    const MODEL: &str = "test/model";
+    const CWD: &str = "/project";
     const HUB: &str = "hub";
     const ALL: &str = "All spaces";
     const OUTER: &str = "Caudra";
@@ -536,7 +555,7 @@ mod tests {
     /// The modal over `state`, and what it shows once the spaces are read.
     fn opened(state: &StateDir, current: SpaceId) -> (SpacesModal, String) {
         let mut modal = SpacesModal::new();
-        modal.open(state, Some(current));
+        modal.open(state, SessionId::generate(), Some(current));
         let drawn = settle(&mut modal);
         (modal, drawn)
     }
@@ -599,6 +618,27 @@ mod tests {
             let row = row_of(&drawn, name);
             assert!(row.contains(detail), "{row}");
         }
+    }
+
+    #[test]
+    fn a_refresh_finds_the_session_where_it_is_now() {
+        let mut nested = Nested::new();
+        let mut session = AppSession::new(MODEL, CWD);
+        session.set_space(Some(nested.outer));
+        nested.database.save(&session, None).unwrap();
+        let mut modal = SpacesModal::new();
+        modal.open(&nested.state, session.id, Some(nested.outer));
+        assert!(row_of(&settle(&mut modal), OUTER).contains(CURRENT));
+
+        let moved = nested
+            .spaces()
+            .move_sessions(&[session.id], nested.inner, ACTOR);
+        assert_eq!(moved.unwrap(), 1);
+        let _ = modal.handle_key(key::REFRESH.to_key_event());
+        let drawn = settle(&mut modal);
+
+        assert!(!row_of(&drawn, OUTER).contains(CURRENT), "{drawn}");
+        assert!(row_of(&drawn, INNER).contains(CURRENT), "{drawn}");
     }
 
     #[test_case(false, &asks_about(OUTER) ; "pause")]
