@@ -2971,12 +2971,7 @@ impl PeerSession {
             )
         };
         let session = self.session_id();
-        let space = self
-            .0
-            .space
-            .current()
-            .map_err(|error| error.to_string())?
-            .space();
+        let space = self.0.current_space()?;
         let stored = [(chosen, None), (derived, Some(NameSource::Title))];
         let mut passed_over = None;
         let mut claimed = None;
@@ -3044,12 +3039,7 @@ impl PeerSession {
             return Ok(());
         };
         let session = self.session_id();
-        let space = self
-            .0
-            .space
-            .current()
-            .map_err(|error| error.to_string())?
-            .space();
+        let space = self.0.current_space()?;
         let conflicted = lock(&self.0.state).conflicted.clone();
         let candidates = candidates.filter(|(handle, _)| !conflicted.contains(handle));
         for (handle, source) in candidates {
@@ -3091,12 +3081,7 @@ impl PeerSession {
             )
         };
         let session = self.session_id();
-        let space = self
-            .0
-            .space
-            .current()
-            .map_err(|error| error.to_string())?
-            .space();
+        let space = self.0.current_space()?;
         let claim = derived_handles(Some(&label), &project_label(&cwd), session)
             .filter(|(candidate, _)| candidate != handle && !conflicted.contains(candidate))
             .find_map(|(candidate, source)| {
@@ -3255,11 +3240,9 @@ impl PeerSession {
 
     /// Where this session's mail goes, as the setup check reads it.
     pub async fn hub_reach(&self) -> HubReach {
-        match self.0.space.current() {
-            Ok(view) => self.0.host.hub_reach(self.session_id(), view.space()).await,
-            Err(error) => HubReach::Failed {
-                reason: error.to_string(),
-            },
+        match self.0.current_space() {
+            Ok(space) => self.0.host.hub_reach(self.session_id(), space).await,
+            Err(reason) => HubReach::Failed { reason },
         }
     }
 
@@ -3269,10 +3252,7 @@ impl PeerSession {
         let mut directory = self
             .0
             .host
-            .discover(
-                self.session_id(),
-                self.0.space.current().map_err(|e| e.to_string())?.space(),
-            )
+            .discover(self.session_id(), self.0.current_space()?)
             .await?;
         lock(&self.0.state).ensure_open()?;
         directory
@@ -3545,11 +3525,7 @@ impl PeerSession {
             let issued = if let Some(previous) = previous {
                 if let Some(receipt) = &previous.receipt
                     && settles(&receipt.status)
-                    && self
-                        .0
-                        .space
-                        .current()
-                        .is_ok_and(|view| !view.tree().is_divided())
+                    && self.0.undivided()
                 {
                     return Ok(receipt.clone());
                 }
@@ -3789,15 +3765,7 @@ impl PeerSession {
             && previous.issued.reusable(request, &fingerprint, epoch)?
         {
             return Ok(match previous.settled() {
-                Some(settled)
-                    if self
-                        .0
-                        .space
-                        .current()
-                        .is_ok_and(|view| !view.tree().is_divided()) =>
-                {
-                    Err(settled.clone())
-                }
+                Some(settled) if self.0.undivided() => Err(settled.clone()),
                 _ => Ok(Prepared {
                     delivery: previous.delivery(text),
                     epoch,
@@ -5110,6 +5078,19 @@ impl SessionState {
 }
 
 impl SessionInner {
+    /// The space the session works in now.
+    fn current_space(&self) -> Result<SpaceId, String> {
+        let view = self.space.current().map_err(|error| error.to_string())?;
+        Ok(view.space())
+    }
+
+    /// Whether General is known to be the only space.
+    fn undivided(&self) -> bool {
+        self.space
+            .current()
+            .is_ok_and(|view| !view.tree().is_divided())
+    }
+
     fn close(&self) {
         let released = self.close_locked(&mut lock(&self.state));
         self.mark_released(released);
@@ -5722,10 +5703,7 @@ impl HostInner {
                 .values()
                 .filter_map(Weak::upgrade)
                 .any(|session| {
-                    session
-                        .space
-                        .current()
-                        .is_ok_and(|view| view.space() == space)
+                    session.current_space() == Ok(space)
                         && lock(&session.state).claimed_handle().as_deref() == Some(handle)
                 })
     }
@@ -5820,7 +5798,7 @@ impl HostInner {
         sessions
             .iter()
             .filter_map(|session| {
-                let space = session.space.current().ok()?.space();
+                let space = session.current_space().ok()?;
                 let state = lock(&session.state);
                 state.open.then(|| PeerInfo {
                     space: (space != GENERAL).then_some(space),

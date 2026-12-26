@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use caudra_config::interpolation::FILE_OPEN;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvConfig, ShellEnvEdit};
 use caudra_config::spaces::SpaceContext;
+use caudra_storage::StateDir;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::secrets::{
     delete_remembered_secret, delete_space_secrets, is_remembered_secret, list_remembered_secrets,
@@ -20,7 +21,6 @@ use caudra_storage::secrets::{
 };
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, SpaceError, scoped, split_scoped};
-use caudra_storage::{StateClass, StateDir};
 use tracing::warn;
 
 use super::{SecretError, SecretScope, SecretValue, SessionSecrets, check_name};
@@ -355,18 +355,10 @@ pub fn delete_remembered_against(
     file: &GlobalShellEnvFile,
     key: &str,
 ) -> Result<(), SecretError> {
-    SessionDatabase::open_state(&state_dir.for_class(StateClass::Persistent))
+    spaces::open(state_dir)
         .map_err(SpaceError::from)?
         .spaces()
         .forget_item(ItemKind::Secret, key, SPACE_ACTOR)?;
-    delete_unshared(state_dir, file, key)
-}
-
-fn delete_unshared(
-    state_dir: &StateDir,
-    file: &GlobalShellEnvFile,
-    key: &str,
-) -> Result<(), SecretError> {
     let referenced = is_remembered(state_dir, file.set(), key);
     if referenced {
         file.apply(ShellEnvEdit::RemoveValue(key.to_owned()))?;
