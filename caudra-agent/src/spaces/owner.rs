@@ -28,8 +28,8 @@ use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
 use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
-    ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Revision, SpaceError,
-    SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
+    ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Revision, Space,
+    SpaceError, SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
 };
 use caudra_storage::{StateClass, StateDir};
 use color_eyre::eyre;
@@ -1154,16 +1154,16 @@ impl Names<'_> {
                     }),
                 ];
                 let changes: Vec<String> = changes.into_iter().flatten().collect();
-                format!("{} {}", before.name, changes.join(", "))
+                format!("{} {}", self.placed(before), changes.join(", "))
             }
             Change::Space {
                 before: Some(before),
                 after: None,
                 ..
-            } => format!("{} deleted", before.name),
+            } => format!("{} deleted", self.placed(before)),
             Change::Space { after, .. } => {
-                let name = after.as_ref().map_or("", |space| space.name.as_str());
-                format!("{name} created")
+                let space = after.as_ref().map(|space| self.placed(space));
+                format!("{} created", space.unwrap_or_default())
             }
             Change::Item {
                 kind, item, after, ..
@@ -1221,6 +1221,16 @@ impl Names<'_> {
         }
     }
 
+    /// The name a change gives a space, after the path of the space it was in.
+    fn placed(&self, space: &Space) -> String {
+        match space.parent {
+            Some(parent) if parent != ALL_SPACES => {
+                format!("{}{PATH_SEPARATOR}{}", self.space(parent), space.name)
+            }
+            _ => space.name.clone(),
+        }
+    }
+
     /// The path of a space, the last name of one that was deleted, or the id of
     /// one that nothing here knows.
     fn space(&self, id: SpaceId) -> String {
@@ -1269,7 +1279,7 @@ mod tests {
         load_remembered_secret, remembered_path, save_remembered_secret,
     };
     use caudra_storage::sessions::{SessionLease, StoredTokenUsage};
-    use caudra_storage::spaces::{DaySpend, Space};
+    use caudra_storage::spaces::DaySpend;
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, from_value, json};
@@ -1665,7 +1675,7 @@ mod tests {
         assert_eq!(
             newest.lines,
             [
-                "Release created",
+                "Caudra/Release created",
                 "project api belongs to Caudra/Release",
                 "1 session moved to Caudra/Release",
                 "memory default belongs to General, shared with Caudra/Release (read)",
@@ -2205,7 +2215,7 @@ mod tests {
             made(&fixture.state, change(fixture.home, edit), true).unwrap();
         }
         let changes = history(&fixture.state, None, None).unwrap().changes;
-        assert_eq!(changes[0].lines, ["Release resumed"]);
+        assert_eq!(changes[0].lines, ["Client/Release resumed"]);
         assert_eq!(
             changes[1].lines,
             ["Caudra renamed to Release, moved into Client, mode changed, paused"]

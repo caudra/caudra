@@ -23,7 +23,7 @@
       "at_ms": 1793000000000,
       "actor": "web:Browser",
       "lines": [
-        "Release mode changed, paused"
+        "Caudra/Release mode changed, paused"
       ],
       "undo": true
     },
@@ -32,7 +32,7 @@
       "at_ms": 1793000000000,
       "actor": "web:Browser",
       "lines": [
-        "Release created"
+        "Caudra/Release created"
       ],
       "undo": false
     },
