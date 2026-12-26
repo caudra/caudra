@@ -697,8 +697,9 @@ pub struct Access {
     /// the defaults.
     #[cfg(test)]
     pub(crate) node_deadlines: Option<NodeDeadlines>,
-    /// Starts no mail routing, apps scheduler or apps health watch, so
-    /// nothing opens the sessions database until a request does.
+    /// Starts no mail routing, apps scheduler, apps health watch or
+    /// supervision of computers, so nothing opens the sessions database until
+    /// a request does.
     #[cfg(test)]
     pub(crate) idle: bool,
 }
@@ -968,7 +969,9 @@ impl Server {
         {
             if let Ok(links) = &links {
                 runtime.spawn(Arc::clone(links).reconcile_local_revocations());
-                runtime.spawn(Arc::clone(links).supervise_computers(Arc::clone(&computers)));
+                if !idle {
+                    runtime.spawn(Arc::clone(links).supervise_computers(Arc::clone(&computers)));
+                }
             }
             runtime.spawn(Arc::clone(&computers).reconcile());
             runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));

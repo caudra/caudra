@@ -284,11 +284,11 @@ jobs:
               python3 scripts/time-command.py syntax-guest-fetch cargo fetch --locked --manifest-path workcell/crates/syntax-guest/Cargo.toml
               export CARGO_PROFILE_RELEASE_STRIP=none
               export "CARGO_TARGET_$(echo ${{ matrix.target }} | tr a-z- A-Z_)_RUSTFLAGS=-C link-self-contained=no"
-              python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
               python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
                 --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} --features web-ui \
                 --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
               test -s licenses/manifest.json
+              python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
               mkdir -p target/release-symbols
               cp target/${{ matrix.target }}/release/caudra target/release-symbols/caudra
               strip target/${{ matrix.target }}/release/caudra
@@ -449,11 +449,11 @@ jobs:
           python3 scripts/time-command.py guest-fetch cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml
           python3 scripts/time-command.py syntax-guest-fetch cargo fetch --locked --manifest-path workcell/crates/syntax-guest/Cargo.toml
           export CARGO_PROFILE_RELEASE_STRIP=none
-          python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
           python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
             --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} --features web-ui \
             --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
           test -s licenses/manifest.json
+          python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
           mkdir -p target/release-symbols
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             binary="target/${{ matrix.target }}/release/caudra.exe"

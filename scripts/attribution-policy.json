@@ -2807,6 +2807,9 @@
         "msb_krun_devices@0.1.47": [
           "fcc14e6831e2b161c05703023b187ce740f9a1dbd214286f2baacb21f0b9c96f"
         ],
+        "msb_krun_hvf@0.1.47": [
+          "3745de76e8e772d6ac82042170cb0a597ba04730d731b99a1a797184ef6273bf"
+        ],
         "msb_krun_kernel@0.1.47": [
           "b9fd41d9bca364cd9e6fa0fffb8333a06692446d943d7a824eb8daee59a91594"
         ],

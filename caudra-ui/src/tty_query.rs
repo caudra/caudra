@@ -96,11 +96,14 @@ mod tests {
     #[cfg(unix)]
     mod startup_input {
         use std::env;
-        use std::io::{BufRead, BufReader, Read, Write, stdout};
+        use std::io::{BufRead, BufReader, Read, Write, stdin, stdout};
         use std::time::Duration;
 
         use crossterm::{event, terminal};
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        use rustix::event::{PollFd, PollFlags};
+        use rustix::io::retry_on_intr;
+        use rustix::process::{Signal, getpid, kill_process};
 
         use crate::app::{Msg, tests::test_app};
 
@@ -114,6 +117,12 @@ mod tests {
         const INPUT: &[u8] = "a\x1b]11;rgb:0000/0000/0000\x07界\x1b[?65;1c\x1b[DZ".as_bytes();
         const EXPECTED: &str = "aZ界";
         const LOST: &str = "keys read during startup probes must reach the composer in order";
+        const RESIZE_TEST: &str =
+            "tty_query::tests::startup_input::a_key_typed_as_the_terminal_resizes_is_read";
+        const READ_TIMEOUT: Duration = Duration::from_secs(10);
+        const TYPED: char = 'k';
+        const KEY_LOST: &str = "a key typed as the terminal resizes must be read";
+        const RESIZE_LOST: &str = "a resize as a key is typed must be read";
         const TIMEOUT: Duration = Duration::from_secs(1);
 
         #[test]
@@ -132,12 +141,47 @@ mod tests {
                 assert_eq!(app.input_box.buffer.value(), EXPECTED, "{LOST}");
                 return;
             }
+            type_into_child(TEST, INPUT);
+        }
 
+        #[test]
+        fn a_key_typed_as_the_terminal_resizes_is_read() {
+            if env::var_os(CHILD).is_some() {
+                terminal::enable_raw_mode().unwrap();
+                assert!(!event::poll(Duration::ZERO).unwrap());
+                kill_process(getpid(), Signal::WINCH).unwrap();
+                println!("{READY}");
+                stdout().flush().unwrap();
+                retry_on_intr(|| {
+                    rustix::event::poll(&mut [PollFd::new(&stdin(), PollFlags::IN)], None)
+                })
+                .unwrap();
+                let mut events = Vec::new();
+                while events.len() < 2 && event::poll(READ_TIMEOUT).unwrap() {
+                    events.push(event::read().unwrap());
+                }
+                assert!(
+                    events.contains(&event::Event::Key(event::KeyCode::Char(TYPED).into())),
+                    "{KEY_LOST}: {events:?}"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, event::Event::Resize(..))),
+                    "{RESIZE_LOST}: {events:?}"
+                );
+                return;
+            }
+            type_into_child(RESIZE_TEST, TYPED.to_string().as_bytes());
+        }
+
+        /// Runs `test` as a child on a terminal of its own and types `input` once it is ready.
+        fn type_into_child(test: &str, input: &[u8]) {
             let pty = native_pty_system().openpty(PtySize::default()).unwrap();
             let mut reader = BufReader::new(pty.master.try_clone_reader().unwrap());
             let mut writer = pty.master.take_writer().unwrap();
             let mut command = CommandBuilder::new(env::current_exe().unwrap());
-            command.args(["--exact", TEST, "--nocapture"]);
+            command.args(["--exact", test, "--nocapture"]);
             command.env(CHILD, "1");
             let mut child = pty.slave.spawn_command(command).unwrap();
             drop(pty.slave);
@@ -150,7 +194,7 @@ mod tests {
                     break;
                 }
             }
-            writer.write_all(INPUT).unwrap();
+            writer.write_all(input).unwrap();
             let _ = reader.read_to_string(&mut transcript);
             assert!(child.wait().unwrap().success(), "{transcript}");
         }

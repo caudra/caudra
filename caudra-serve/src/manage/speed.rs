@@ -326,7 +326,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{INVALID, MAX_POINTS, MISSING, SPEED_PATH, SPEED_VERSION, now_ms};
+    use super::{FIT_REUSE_MS, INVALID, MAX_POINTS, MISSING, SPEED_PATH, SPEED_VERSION, now_ms};
     use crate::Access;
     use crate::test_server::{Reply, TestServer, self_path};
 
@@ -394,6 +394,19 @@ mod tests {
         let Reply { status, body, .. } = request(server, method, path);
         assert_eq!(status, StatusCode::OK, "{body}");
         Ok(serde_json::from_str(&body)?)
+    }
+
+    /// What `read` answers when every request it makes reuses the same fits.
+    fn within_one_fit<T>(
+        read: impl Fn() -> Result<T, Box<dyn Error>>,
+    ) -> Result<T, Box<dyn Error>> {
+        loop {
+            let period = now_ms() / FIT_REUSE_MS;
+            let answer = read()?;
+            if now_ms() / FIT_REUSE_MS == period {
+                return Ok(answer);
+            }
+        }
     }
 
     fn endpoint_path(id: impl Display) -> String {
@@ -605,11 +618,14 @@ mod tests {
             store.append(&streamed(endpoint(PROVIDER, LOCAL_ORIGIN), newest))?;
         }
         store.append(&decided(newest))?;
-        let report = send(&server, Method::GET, SPEED_PATH)?;
+        let (report, detail) = within_one_fit(|| {
+            let report = send(&server, Method::GET, SPEED_PATH)?;
+            let id = &find(&report, PROVIDER, "chat")?["id"];
+            let detail = send(&server, Method::GET, &endpoint_path(id))?;
+            Ok((report, detail))
+        })?;
+
         let summary = find(&report, PROVIDER, "chat")?;
-
-        let detail = send(&server, Method::GET, &endpoint_path(&summary["id"]))?;
-
         assert_eq!(keys(&detail), ["endpoint", "points", "version"]);
         assert_eq!(detail["version"], SPEED_VERSION);
         assert_eq!(&detail["endpoint"], summary);
@@ -635,8 +651,11 @@ mod tests {
         let store = SpeedSamples::open(&server.state_dir)?;
         let now = now_ms();
         store.append(&streamed(endpoint(PROVIDER, ""), now))?;
-        let before = send(&server, Method::GET, SPEED_PATH)?;
-        assert_eq!(send(&server, Method::GET, SPEED_PATH)?, before);
+        let (before, again) = within_one_fit(|| {
+            let before = send(&server, Method::GET, SPEED_PATH)?;
+            Ok((before, send(&server, Method::GET, SPEED_PATH)?))
+        })?;
+        assert_eq!(again, before);
 
         store.append(&streamed(endpoint(PROVIDER, ""), now))?;
         let after = send(&server, Method::GET, SPEED_PATH)?;

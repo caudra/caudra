@@ -561,7 +561,7 @@ fn the_node_refuses_a_link_of_any_key_but_its_states(paired: bool) {
         removed_at: None,
         management: Management::Operational,
     };
-    HubTrust::open(pins.path()).unwrap().save(&pin).unwrap();
+    HubTrust::open(pins.path()).unwrap().pair(&pin).unwrap();
     let other = LinkStore::open(pins.path()).unwrap();
     let runtime = runtime();
 

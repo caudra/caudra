@@ -110,7 +110,7 @@ impl Hold {
         Body::from_stream(body.into_data_stream().inspect(move |chunk| {
             let _held = &self;
             if chunk.is_err() {
-                tracing::debug!("media stream failed after headers");
+                tracing::debug!("a reply failed after its headers");
             }
         }))
     }

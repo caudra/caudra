@@ -64,7 +64,7 @@ open = { workspace = true }
 workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true, features = ["event", "termios"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

@@ -1095,7 +1095,7 @@ fn a_pin_of_another_key_under_the_hub_id_is_not_already_paired() {
     };
     HubTrust::open(&state.path().canonicalize().unwrap())
         .unwrap()
-        .save(&impostor)
+        .pair(&impostor)
         .unwrap();
 
     let paired = pair_unless_paired(&store, &url);
@@ -2069,7 +2069,7 @@ fn dialing(state: &TempDir, restarts: Option<Restarts>) -> HeadlessNode {
     let hub = NodeIdentity::generate().unwrap();
     HubTrust::open(&state.path().canonicalize().unwrap())
         .unwrap()
-        .save(&HubPin {
+        .pair(&HubPin {
             id: hub.public().node_id().to_string(),
             url: SILENT_HUB.to_owned(),
             url_kind: AddressKind::Direct,

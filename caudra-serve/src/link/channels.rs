@@ -1697,7 +1697,12 @@ mod tests {
         }
 
         fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
-            self.save_pin(pin)
+            async move {
+                self.trust.pair_pin(pin).await?;
+                self.saved.send_replace(Some(pin.clone()));
+                Ok(())
+            }
+            .boxed()
         }
     }
 
