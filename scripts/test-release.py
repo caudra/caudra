@@ -1308,7 +1308,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     textwrap.dedent(provision_run).strip(), provisioning.strip()
                 )
                 self.assertNotIn("if:", suite_header)
-                self.assertNotIn("continue-on-error:", body)
+                self.assertEqual(
+                    [
+                        step.partition("\n")[0]
+                        for step in steps
+                        if "continue-on-error:" in step
+                    ],
+                    ["name: Upload build timings"] if workflow == "release" else [],
+                )
                 if workflow == "release":
                     self.assertIn("if: runner.os == 'macOS'\n", provision_header)
                     selection = textwrap.dedent("""\
