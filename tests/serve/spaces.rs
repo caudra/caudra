@@ -19,6 +19,9 @@ use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::peers::hub::OWNER_ONLY;
 use caudra_agent::projects::MARKER_PATH;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
+use caudra_serve::PROFILES_NEED_SERVE;
+use caudra_serve::agents::NO_AGENT_HUB;
+use caudra_serve::commissions::NO_COMMISSION_HUB;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent, WakeLimits};
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope};
@@ -105,6 +108,9 @@ const CALLS_A_TURN: usize = 15;
 const TESTED_SOURCES: [&str; 2] = ["caudra-agent/src", "caudra-serve/src"];
 /// How far rustfmt indents what a module holds.
 const INDENT: usize = 4;
+const TEST_ATTRIBUTE: &str = "#[test";
+const NO_SUCH_SESSION: &str = "unknown session";
+const NO_KERNEL: &str = "computers need their Linux kernel first";
 const CODE_FIELD: &str = "code";
 /// Comes before what a snippet returned.
 const RESULT: &str = "Result:";
@@ -1009,11 +1015,12 @@ fn exists(test: &str) -> bool {
     })
 }
 
-/// Whether `source` has the function `name` in the inline module that `modules` leads to. How far
+/// Whether `source` has the test `name` in the inline module that `modules` leads to. How far
 /// a line is indented says how many modules it is in.
 fn holds(source: &str, modules: &[&str], name: &str) -> bool {
     let function = format!("fn {name}(");
     let mut inside = Vec::new();
+    let mut is_test = false;
     source.lines().any(|line| {
         let item = line.trim_start();
         let depth = (line.len() - item.len()) / INDENT;
@@ -1023,7 +1030,8 @@ fn holds(source: &str, modules: &[&str], name: &str) -> bool {
             inside.truncate(depth);
             inside.push(module);
         }
-        item.starts_with(&function) && inside.get(..depth) == Some(modules)
+        is_test = !item.is_empty() && (is_test || item.starts_with(TEST_ATTRIBUTE));
+        is_test && item.starts_with(&function) && inside.get(..depth) == Some(modules)
     })
 }
 
@@ -1033,6 +1041,7 @@ fn holds(source: &str, modules: &[&str], name: &str) -> bool {
 #[test_case("peers::hub::commission::tests::foreign_work_is_unknown", false; "a_module_beside_it")]
 #[test_case("code::apps::tests::hidden_and_missing_apps_answer_alike", false; "a_module_around_it")]
 #[test_case("peers::hub::foreign_work_is_unknown", false; "only_its_file")]
+#[test_case("peers::hub::tests::receipt_of", false; "a_function_that_is_no_test")]
 fn a_test_exists_only_in_its_module(test: &str, expected: bool) {
     assert_eq!(exists(test), expected);
 }
@@ -1067,39 +1076,44 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
     assert_eq!(told, exist);
 }
 
-/// Whether `command` in the shell of a session tells its agent to leave it to the owner, and
-/// nothing else.
-fn refused_in_a_session(home: &Home, command: &[&str]) -> bool {
+/// Asserts that `command` in the shell of a session succeeds, or prints only the `error`.
+fn answers_a_session(home: &Home, command: &[&str], error: Option<&str>) {
     let mut command = home.caudra(command);
     let session = SessionId::generate().to_string();
     let output = command.env(SESSION_VARIABLE, session).output();
     let output = output.expect("caudra runs");
-    let refused = String::from_utf8_lossy(&output.stderr).contains(OWNER_ONLY);
-    assert!(!refused || output.stdout.is_empty(), "{output:?}");
-    refused
+    assert_eq!(output.status.success(), error.is_none(), "{output:?}");
+    if let Some(error) = error {
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains(error), "{told}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
 }
 
-#[test_case(&["message", "log"]; "message_log")]
-#[test_case(&["message", "check"]; "message_check")]
-#[test_case(&["agents", "list"]; "agents_list")]
-#[test_case(&["commissions", "list"]; "commissions_list")]
-#[test_case(&["project", "list"]; "project_list")]
-#[test_case(&["memory", "collections"]; "memory_collections")]
-#[test_case(&["browser", "profile", "list"]; "browser_profile_list")]
-#[test_case(&["computer", "list"]; "computer_list")]
-#[test_case(&["decisions", "export"]; "decisions_export")]
-#[test_case(&["serve", "sessions", "list"]; "serve_sessions_list")]
-#[test_case(&["skills"]; "skills")]
-#[test_case(&["storage", "sessions"]; "storage_sessions")]
-#[test_case(&["permissions", "inventory"]; "permissions_inventory")]
-#[test_case(&["acp"]; "acp")]
-fn a_session_sees_what_every_space_has_only_while_general_is_the_only_one(command: &[&str]) {
+#[test_case(&["message", "log"], Some(NO_SUCH_SESSION); "message_log")]
+#[test_case(&["message", "check"], Some(NO_SUCH_SESSION); "message_check")]
+#[test_case(&["agents", "list"], Some(NO_AGENT_HUB); "agents_list")]
+#[test_case(&["commissions", "list"], Some(NO_COMMISSION_HUB); "commissions_list")]
+#[test_case(&["project", "list"], None; "project_list")]
+#[test_case(&["memory", "collections"], None; "memory_collections")]
+#[test_case(&["browser", "profile", "list"], Some(PROFILES_NEED_SERVE); "browser_profile_list")]
+#[test_case(&["computer", "list"], Some(NO_KERNEL); "computer_list")]
+#[test_case(&["decisions", "export"], None; "decisions_export")]
+#[test_case(&["serve", "sessions", "list"], None; "serve_sessions_list")]
+#[test_case(&["skills"], None; "skills")]
+#[test_case(&["storage", "sessions"], None; "storage_sessions")]
+#[test_case(&["permissions", "inventory"], None; "permissions_inventory")]
+#[test_case(&["acp"], None; "acp")]
+fn a_session_sees_what_every_space_has_only_while_general_is_the_only_one(
+    command: &[&str],
+    alone: Option<&str>,
+) {
     let home = Home::new();
 
-    let alone = refused_in_a_session(&home, command);
+    answers_a_session(&home, command, alone);
     run(&mut home.caudra(&["space", "new", OWNER]));
 
-    assert_eq!((alone, refused_in_a_session(&home, command)), (false, true));
+    answers_a_session(&home, command, Some(OWNER_ONLY));
 }
 
 #[test_case(&["agents", "create", "--cwd", "/", "--limits", "limits.toml"]; "create")]
@@ -1113,7 +1127,7 @@ fn a_session_sees_what_every_space_has_only_while_general_is_the_only_one(comman
 #[test_case(&["space", "pause", GENERAL]; "space_pause")]
 #[test_case(&["space", "block", GENERAL, "tools", "shell"]; "space_block")]
 fn a_session_never_manages_spaces_or_sets_the_limits_of_an_agent(command: &[&str]) {
-    assert!(refused_in_a_session(&Home::new(), command));
+    answers_a_session(&Home::new(), command, Some(OWNER_ONLY));
 }
 
 #[test]
