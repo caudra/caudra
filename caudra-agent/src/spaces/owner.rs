@@ -1221,6 +1221,7 @@ mod tests {
     use crate::code::output::CALL_SOURCE;
     use crate::memory::collections::tests::everywhere_in;
     use crate::projects;
+    use crate::secrets::scope::delete_remembered;
     use crate::spaces::tests::{self, Fixture, OTHER, OUTER, PROJECT, settle};
     use crate::tools::SHELL_TOOL_NAME;
 
@@ -1631,7 +1632,9 @@ mod tests {
     #[test]
     fn secrets_that_could_not_move_go_with_a_later_deletion() {
         let fixture = Fixture::new(DecidedBy::Operator);
-        remember(&fixture, fixture.home, SECRET, VALUE);
+        for name in [SECRET, SAME_SECRET] {
+            remember(&fixture, fixture.home, name, VALUE);
+        }
         remember(&fixture, fixture.other, OTHER_SECRET, OTHER_VALUE);
         let in_the_way = remembered_path(&fixture.state, SECRET).unwrap();
         fs::create_dir_all(&in_the_way).unwrap();
@@ -1648,6 +1651,9 @@ mod tests {
             matches!(&told[..], [told] if told.starts_with(NOT_MOVED)),
             "{told:?}"
         );
+        let moved = remembered(&fixture, GENERAL, SAME_SECRET);
+        assert_eq!(moved.as_deref(), Some(VALUE));
+        delete_remembered(&fixture.state, &config(&fixture.state), SAME_SECRET).unwrap();
         assert!(delete(fixture.other).is_empty());
         let moved = remembered(&fixture, GENERAL, OTHER_SECRET);
         assert_eq!(moved.as_deref(), Some(OTHER_VALUE));
@@ -1659,6 +1665,7 @@ mod tests {
         let moved = remembered(&fixture, GENERAL, SECRET);
         assert_eq!(moved.as_deref(), Some(VALUE));
         assert_eq!(remembered(&fixture, fixture.home, SECRET), None);
+        assert_eq!(remembered(&fixture, GENERAL, SAME_SECRET), None);
     }
 
     #[test]
