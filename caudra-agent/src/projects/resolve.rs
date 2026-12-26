@@ -465,8 +465,8 @@ fn by_evidence(
 /// repository, so it binds only what `auto_bind` and ownership allow and
 /// never against the project's root commits, and only a checkout of this
 /// machine's user adopts an id no registry knows. Such a project belongs to
-/// `space`, unless a hub manages this machine. Then only the hub says where it
-/// belongs, because it may know the project.
+/// `space`. While a hub manages this machine it belongs to General until the
+/// hub says otherwise, because that may know the project.
 fn by_marker(
     database: &SessionDatabase,
     project: ProjectId,
@@ -500,9 +500,7 @@ fn by_marker(
             .spaces()
             .managed_by()
             .map_err(ProjectRegistryError::from)?;
-        if hub.is_none() {
-            registry.place(project, space)?;
-        }
+        registry.place(project, hub.map_or(space, |_| GENERAL))?;
     }
     let project = registry.canonical(project)?;
     let binds = auto_bind && fingerprint.trusted && !contradicted(registry, project, fingerprint)?;

@@ -16,7 +16,7 @@ use caudra_storage::project_registry::{
     ProjectKind, ProjectRecord, ProjectRegistry, ProjectRegistryError,
 };
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, SpaceError};
+use caudra_storage::spaces::{GENERAL, HUB_ACTOR, HubTree, ItemKind, SpaceError, SpaceTree};
 
 use super::matching::evidence;
 use super::sync::merge_candidates;
@@ -182,12 +182,11 @@ pub(crate) fn move_to_space(
         let mut moved = Vec::new();
         for project in projects {
             let project = existing(&registry, *project)?.id;
-            let item = project.to_string();
-            spaces.set_home(ItemKind::Project, &item, space, actor)?;
-            moved.push((project, before.home(ItemKind::Project, &item)));
+            spaces.set_home(ItemKind::Project, &project.to_string(), space, actor)?;
+            moved.push(project);
         }
-        for (project, former) in moved {
-            bring_along(database, sessions, project, former, space, actor)?;
+        for project in moved {
+            bring_along(database, sessions, project, &before, actor)?;
         }
         Ok(())
     })
@@ -195,12 +194,9 @@ pub(crate) fn move_to_space(
 
 /// Puts the tree that `hub` sent in place of this machine's own, and then runs
 /// `with` in the same transaction, so that a project it takes from the hub is
-/// in its space from the start. A project that changes its space takes its
-/// sessions and memory collections along, as in [`move_to_space`]. One that is
-/// not `synced` moves alone: `hub` has not answered for it yet, and may have its
-/// id from a marker that an agent there opened. A move that the user made there
-/// before the answer leaves the sessions here behind too. The secrets of a
-/// space that is gone follow once all of that is committed. A tree that is
+/// in its space from the start. A project that the user moved on `hub` takes its
+/// sessions and memory collections along, as in [`move_to_space`]. The secrets
+/// of a space that is gone follow once all of that is committed. A tree that is
 /// refused is refused before anything looks at the sessions. Blocks on storage
 /// and on git.
 pub fn install_tree<T, E>(
@@ -216,26 +212,16 @@ where
     let spaces = database.spaces();
     let own = spaces.replaceable(hub, sent)?;
     let registry = database.project_registry();
-    let aliases = registry.aliases()?.into_iter();
-    let merged: BTreeSet<_> = aliases.map(|(alias, _)| alias.to_string()).collect();
-    let moves = sent.tree.items().any(|held| {
-        held.kind == ItemKind::Project
-            && held.access == Access::Home
-            && own.home(held.kind, &held.item) != held.space
-            && !merged.contains(&held.item)
-    });
-    let sessions = if moves {
+    let merged: BTreeMap<_, _> = registry.aliases()?.into_iter().collect();
+    let moves = |project: &ProjectId| !merged.contains_key(project) && sent.moves(*project, &own);
+    let sessions = if sent.moved.keys().any(moves) {
         by_folder(database, |_| true)?
     } else {
         SessionsByFolder::new()
     };
     let value = spaces.atomically(|spaces| {
-        for (project, space) in spaces.install(hub, sent)? {
-            if registry.get(project)?.is_some_and(|known| !known.synced) {
-                continue;
-            }
-            let former = own.home(ItemKind::Project, &project.to_string());
-            bring_along(database, &sessions, project, former, space, HUB_ACTOR)?;
+        for project in spaces.install(hub, sent)? {
+            bring_along(database, &sessions, project, &own, HUB_ACTOR)?;
         }
         with(&registry)
     })?;
@@ -245,19 +231,20 @@ where
     Ok(value)
 }
 
-/// Moves what worked on `project` in its `former` space to its new `space`,
-/// `sessions` being those of every folder.
+/// Moves what worked on `project` in the space it had `before` to the one where
+/// it is by now, `sessions` being those of every folder.
 fn bring_along(
     database: &SessionDatabase,
     sessions: &SessionsByFolder,
     project: ProjectId,
-    former: SpaceId,
-    space: SpaceId,
+    before: &SpaceTree,
     actor: &str,
 ) -> Result<(), ProjectRegistryError> {
     let registry = database.project_registry();
     let spaces = database.spaces();
     let tree = spaces.tree()?;
+    let item = project.to_string();
+    let [former, space] = [before, &tree].map(|tree| tree.home(ItemKind::Project, &item));
     let folders = BoundFolders::read(&registry)?;
     let of_another = |folder: &BoundFolder| {
         let home = keeper_home(&tree, Some(folder.project));
@@ -283,7 +270,7 @@ fn bring_along(
     }
     let folders = BoundFolders::read(&registry)?;
     let along = working_on(&folders, sessions, project, Some(former));
-    spaces.follow_project(project, former, space, along, actor)?;
+    spaces.follow_project(project, along, before, actor)?;
     Ok(())
 }
 

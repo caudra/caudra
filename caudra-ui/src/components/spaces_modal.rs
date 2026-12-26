@@ -455,7 +455,6 @@ fn question_footer() -> Vec<Hint> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::thread;
 
     use caudra_storage::sessions::SessionDatabase;
@@ -677,7 +676,7 @@ mod tests {
         let database = SessionDatabase::open_state(&state).unwrap();
         let hub = HubTree {
             tree: database.spaces().tree().unwrap(),
-            gone: BTreeMap::new(),
+            ..HubTree::default()
         };
         database.spaces().install(HUB, &hub).unwrap();
         let (mut modal, _) = opened(&state, GENERAL);

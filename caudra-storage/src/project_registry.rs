@@ -194,6 +194,7 @@ const MARK_SYNCED: &str = "UPDATE projects SET synced = 1 WHERE id = ?1";
 const PROJECT_EXISTS: &str = "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)";
 const DELETE_PROJECT: &str = "DELETE FROM projects WHERE id = ?1";
 const DELETE_ALIASES_TO: &str = "DELETE FROM project_aliases WHERE project_id = ?1";
+const DELETE_ALIAS: &str = "DELETE FROM project_aliases WHERE alias = ?1 AND project_id = ?2";
 const REFUSE_BINDINGS: &str = "UPDATE project_bindings SET project_id = NULL, state = 'refused', \
      decided_by = 'operator', absent_ms = NULL WHERE project_id = ?1";
 const REFUSE_NODE_BINDINGS: &str = "UPDATE project_node_bindings SET project_id = NULL, \
@@ -479,14 +480,23 @@ impl ProjectRegistry<'_> {
     /// it was here before, to the space it had then. Else whoever brings its id
     /// back would move what is left of it to their own space.
     pub fn place(&self, project: ProjectId, space: SpaceId) -> Result<(), ProjectRegistryError> {
-        let project = project.to_string();
-        let held = spaces::last_home(self.connection, ItemKind::Project, &project)?;
+        let space = self.last_home(project)?.unwrap_or(space);
         Ok(spaces::place(
             self.connection,
             ItemKind::Project,
-            &project,
-            held.unwrap_or(space),
+            &project.to_string(),
+            space,
             SPACE_ACTOR,
+        )?)
+    }
+
+    /// The space `project` was in last, also when it is no longer here, or the
+    /// one that took over from that. `None` if nobody ever placed it.
+    pub fn last_home(&self, project: ProjectId) -> Result<Option<SpaceId>, ProjectRegistryError> {
+        Ok(spaces::last_home(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
         )?)
     }
 
@@ -685,6 +695,26 @@ impl ProjectRegistry<'_> {
             )?;
         }
         fold(&transaction, alias, project)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Turns round a merge made here of the project of `record` into `alias`:
+    /// `record` is stored as in [`Self::take`] and gets all that `alias` has,
+    /// which becomes an alias of it. Changes nothing without such a merge.
+    pub fn turn_merge(
+        &self,
+        alias: ProjectId,
+        record: &ProjectRecord,
+    ) -> Result<(), ProjectRegistryError> {
+        let transaction = self.transaction()?;
+        let turned = transaction
+            .prepare_cached(DELETE_ALIAS)?
+            .execute([record.id.to_string(), alias.to_string()])?;
+        if turned > 0 {
+            self.take(record)?;
+            fold(&transaction, alias, record.id)?;
+        }
         transaction.commit()?;
         Ok(())
     }

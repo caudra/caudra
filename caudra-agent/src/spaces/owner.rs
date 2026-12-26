@@ -603,18 +603,15 @@ impl<'a> Editor<'a> {
         before: &SpaceTree,
         folders: &BoundFolders,
     ) -> Result<(), OwnerError> {
-        let now = spaces.tree()?;
         for made in &self.undone {
             let Some(project) = project_in(made) else {
                 continue;
             };
-            let item = project.to_string();
-            let left = before.home(ItemKind::Project, &item);
+            let left = before.home(ItemKind::Project, &project.to_string());
             let mut later = working_on(folders, &self.sessions, project, Some(left));
             let started_there = |started| started > made.at_ms;
             later.retain(|session| session.created_ms().is_some_and(started_there));
-            let home = now.home(ItemKind::Project, &item);
-            spaces.follow_project(project, left, home, later, self.actor)?;
+            spaces.follow_project(project, later, before, self.actor)?;
         }
         Ok(())
     }
@@ -2359,7 +2356,7 @@ mod tests {
         let undo = told.changes.iter().map(|change| change.undo);
         assert_eq!(
             undo.collect::<Vec<_>>(),
-            [false, false, true, false, false, true, true, false]
+            [false, false, true, false, false, true, false, false]
         );
     }
 

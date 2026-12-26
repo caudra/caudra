@@ -113,4 +113,4 @@ Caudra makes no offer in these cases:
 
 `Changes` on the `Activity` tab lists each change with its time and who made it: a browser by the name of its [device](/docs/serve/sign-in/#devices), `Command line` or `Terminal`. `All spaces` lists the changes of every space. The message that confirms a change also offers `Undo`.
 
-`Undo` shows what the change did and asks you before it puts that back. It is refused when somebody has changed the same thing again since. Creating or deleting a space and changes to topics and saved secrets cannot be undone.
+`Undo` shows what the change did and asks you before it puts that back. It is refused when somebody has changed the same thing again since. Creating or deleting a space or something in it cannot be undone, and neither can changes to topics and saved secrets.

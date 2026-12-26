@@ -834,10 +834,7 @@ impl NodeChannel {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::SpaceTree;
 
     use super::*;
     use crate::test_server::private_dir;
@@ -851,13 +848,9 @@ mod tests {
         let state = StateDir::from_path(root.clone());
         let store = Arc::new(LinkStore::open(&root).unwrap());
         let sync = Arc::new(NodeProjects::open(&state, HUB.to_owned(), None).unwrap());
-        let tree = HubTree {
-            tree: SpaceTree::default(),
-            gone: BTreeMap::new(),
-        };
 
         let received = NodeChannel::new(sync, store, true)
-            .receive(ProjectsFrame::Spaces(tree), &mut Vec::new())
+            .receive(ProjectsFrame::Spaces(HubTree::default()), &mut Vec::new())
             .await;
 
         assert!(received.is_err());
