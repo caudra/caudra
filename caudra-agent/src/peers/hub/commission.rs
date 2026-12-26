@@ -1559,6 +1559,15 @@ impl<S: MailStore> Router<S> {
             let (space, address) = state
                 .address_of(&current.assignee)
                 .map_err(OwnerRefusal::Unavailable)?;
+            if let Some((_, from)) = guide.author
+                && from != space
+            {
+                let tree = state.tree().map_err(OwnerRefusal::Unavailable)?;
+                let assignee = current.assignee.to_string();
+                if tree.access(from, ItemKind::Agent, &assignee) != Some(Access::Use) {
+                    return Err(refused(UNKNOWN_HANDLE).into());
+                }
+            }
             let address = address.ok_or_else(|| OwnerRefusal::WrongState(ALIAS_RETIRED.into()))?;
             if let Some(stamp) = &current.chain {
                 state.chain_admits(&current.assignee, stamp, now)?;
