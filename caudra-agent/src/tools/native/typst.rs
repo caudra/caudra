@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use caudra_config::ToolKey;
+use caudra_config::limits::LimitPart;
 use caudra_files::fs::confined;
 use caudra_files::fs::read::save;
 use caudra_storage::media::{MediaStore, StoredMedia};
@@ -713,8 +714,9 @@ fn standing(
 }
 
 /// Asks for `intent` of the tool `tool` while the call runs, as dispatch asks before it runs,
-/// refusing the call when the rules or the user do. With [`WhenUnsettled::Allow`], the user is
-/// asked only when a rule asks about `intent`.
+/// refusing the call when the space, the rules or the user do. With [`WhenUnsettled::Allow`], the
+/// user is asked only when a rule asks about `intent`. The space may change while the question is
+/// open, so it holds the call again after a yes.
 pub(crate) async fn ask(
     ctx: &ToolContext,
     tool: &str,
@@ -724,6 +726,11 @@ pub(crate) async fn ask(
     unsettled: WhenUnsettled,
 ) -> Result<(), ToolError> {
     let denied = |why: &str| ToolError::new(ToolFailure::Denied, format!("{refused}: {why}"));
+    let within_space = || {
+        let allowed = ctx.space.check(LimitPart::Tool, ctx.limited_as(tool));
+        allowed.map_err(|refusal| denied(&refusal.to_string()))
+    };
+    within_space()?;
     if let Some(refusal) = ctx.outside_read_roots(&intent) {
         return Err(denied(refusal));
     }
@@ -756,7 +763,8 @@ pub(crate) async fn ask(
             builtin_allows,
         )
         .await
-        .map_err(|error| denied(&error.to_string()))
+        .map_err(|error| denied(&error.to_string()))?;
+    within_space()
 }
 
 fn engine_error(error: TypstError) -> ToolError {
