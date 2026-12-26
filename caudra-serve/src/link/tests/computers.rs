@@ -429,18 +429,24 @@ fn lent(linked: &Linked, hub: &SessionDatabase, space: SpaceId) -> Value {
     made
 }
 
-/// The machine counts the call in the space of the hub's agent, once it has that space as well.
+/// The machine counts the call in the space of the hub's agent, once it has that space as well. A
+/// session of its own with the same ID, as a copied state directory brings along, says nothing
+/// about that agent.
 #[test]
 fn linked_call_keeps_space() {
     let (linked, _service) = computing();
+    let state = node_state(&linked);
     let space = space(&linked);
+    let mut same_id = StoredSession::new(MODEL, env!("CARGO_MANIFEST_DIR"));
+    same_id.id = SESSION.parse().unwrap();
+    same_id.save(&state).unwrap();
 
     assert_eq!(
         create_in(&linked, SpaceId::generate()),
         Err(UNKNOWN_SPACE.to_owned())
     );
     let made = create_in(&linked, space).unwrap();
-    let store = ComputerStore::open(&node_state(&linked)).unwrap();
+    let store = ComputerStore::open(&state).unwrap();
     assert_eq!(store.space(id_of(&made)).unwrap(), space);
 }
 

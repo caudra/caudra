@@ -83,7 +83,7 @@ impl ComputerReach for InProcess {
         let node = self.node.upgrade();
         self.spawned(async move {
             match node {
-                Some(node) => reply(&node, call).await,
+                Some(node) => reply(&node, call, false).await,
                 None => AgentReply::Error(STOPPING.to_owned()),
             }
         })

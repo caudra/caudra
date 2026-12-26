@@ -147,12 +147,17 @@ async fn agent(
             .into_response();
         }
     };
+    let from_hub = matches!(
+        &caller,
+        Some(Extension(node::Caller {
+            principal: Some(Principal::Hub(_)),
+            ..
+        }))
+    );
+    if from_hub && call.request.hub_only() {
+        return Json(AgentReply::Error(transfers::HUB_ONLY.to_owned())).into_response();
+    }
     let session = match caller {
-        Some(Extension(caller))
-            if call.request.hub_only() && matches!(caller.principal, Some(Principal::Hub(_))) =>
-        {
-            return Json(AgentReply::Error(transfers::HUB_ONLY.to_owned())).into_response();
-        }
         Some(Extension(caller)) => caller.session,
         None => proven_session(
             &state.state_dir,
@@ -161,11 +166,12 @@ async fn agent(
         ),
     };
     call.session = session.map(|session| session.to_string());
-    Json(reply(&state, call).await).into_response()
+    Json(reply(&state, call, from_hub).await).into_response()
 }
 
-pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply {
-    match answer(state, call).await {
+/// The answer to `call`, whose session is one of the hub's when it came `from_hub`.
+pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall, from_hub: bool) -> AgentReply {
+    match answer(state, call, from_hub).await {
         Ok(value) => AgentReply::Ok(value),
         Err(refusal) => {
             tracing::debug!(error = %refusal, "computer agent call refused");
@@ -353,11 +359,16 @@ async fn view(
     Ok(view)
 }
 
-async fn answer(state: &Arc<NodeState>, mut call: AgentCall) -> Result<Value, ComputerRefusal> {
+async fn answer(
+    state: &Arc<NodeState>,
+    mut call: AgentCall,
+    from_hub: bool,
+) -> Result<Value, ComputerRefusal> {
     let service = service(state)?;
     let session = call.session.take();
     let caller = mem::take(&mut call.space);
-    let space = calling_space(&state.state_dir, session.as_deref(), caller)
+    let stored = session.as_deref().filter(|_| !from_hub);
+    let space = calling_space(&state.state_dir, stored, caller)
         .await
         .map_err(|message| ComputerRefusal::Request {
             status: StatusCode::FORBIDDEN,
