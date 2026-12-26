@@ -32,6 +32,23 @@ const BELOW_A_TOOL: [char; 2] = [':', '.'];
 /// Starts the name of an MCP server's tool, `mcp:github.list_issues`.
 pub const MCP_TOOL_PREFIX: &str = "mcp:";
 
+/// The tool that runs commands on this machine.
+const SHELL: &str = "shell";
+/// The modules of `code` that start programs on this machine, which an agent
+/// that writes files can replace.
+const STARTS_PROGRAMS: [&str; 2] = ["host", "pstack"];
+
+/// What may follow a model's name and still run that model: a release, Caudra's
+/// long context window and a gateway's variant, in this order.
+const ANY_RELEASE: &str = "{,-latest,-[0-9][0-9][0-9][0-9],-20[0-9][0-9][0-9][0-9][0-9][0-9],-20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]}";
+const ANY_CONTEXT: &str = "{,-1m}";
+const ANY_VARIANT: &str = "{,:*}";
+/// The release a provider moves on by itself.
+const LATEST: &str = "-latest";
+const LONG_CONTEXT: &str = "-1m";
+/// How many digits a release without its year or its day has.
+const SHORT_STAMP: usize = 4;
+
 /// What an edit of a space calls the document of its limits.
 const LIMITS: &str = "limits";
 
@@ -271,14 +288,14 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
             match set {
                 None => {}
                 Some(ItemSet::Only(items)) => {
-                    if !Matcher::new(*part, items)?.matches(item) {
+                    if !Matcher::new(*part, true, items)?.matches(item) {
                         items.insert(literal(*part, item));
                     }
                 }
                 Some(ItemSet::Except(items)) => {
                     for entry in mem::take(items) {
                         let alone = [entry.clone()].into();
-                        if Matcher::new(*part, &alone)?.matches(item) {
+                        if Matcher::new(*part, false, &alone)?.matches(item) {
                             removed.push(entry);
                         } else {
                             items.insert(entry);
@@ -318,14 +335,15 @@ pub fn tool_entries(tools: &BTreeSet<&str>) -> BTreeSet<String> {
 
 #[derive(Debug)]
 enum Matcher {
-    /// Names or patterns of them. A tool's name also covers those below it.
+    /// Names or patterns of them. A tool's name also covers those below it, and
+    /// a blocked model's every other name that runs the same model.
     Names(GlobSet),
     /// Hosts, each with everything below it.
     Hosts(BTreeSet<String>),
 }
 
 impl Matcher {
-    fn new(part: LimitPart, items: &BTreeSet<String>) -> Result<Self, LevelError> {
+    fn new(part: LimitPart, only: bool, items: &BTreeSet<String>) -> Result<Self, LevelError> {
         if part == LimitPart::Website {
             let hosts = items.iter().map(|item| {
                 host(item)
@@ -334,10 +352,12 @@ impl Matcher {
             });
             return Ok(Self::Hosts(hosts.collect::<Result<_, _>>()?));
         }
+        let is_model = matches!(part, LimitPart::Model(_));
         let invalid = |error| LevelError::Pattern { part, error };
         let glob = |name: &str| {
             GlobBuilder::new(name)
-                .case_insensitive(part == LimitPart::Repository)
+                .case_insensitive(is_model || part == LimitPart::Repository)
+                .empty_alternates(true)
                 .build()
                 .map_err(invalid)
         };
@@ -348,6 +368,9 @@ impl Matcher {
                 for below in BELOW_A_TOOL {
                     names.add(glob(&format!("{item}{below}*"))?);
                 }
+            }
+            if is_model && !only {
+                names.add(glob(&names_of_model(&item.to_lowercase()))?);
             }
         }
         Ok(Self::Names(names.build().map_err(invalid)?))
@@ -364,6 +387,38 @@ impl Matcher {
             }),
         }
     }
+}
+
+/// The pattern of every name that may run the model `entry` names. An entry with
+/// a date leaves out the other dates, but not the names without one, because
+/// the provider may run that release for them.
+fn names_of_model(entry: &str) -> String {
+    let alternates = entry.rfind(['}', ']']).map_or(0, |last| last + 1);
+    let variant = entry[alternates..].find(':');
+    let (model, variant) = match variant.map(|start| entry.split_at(alternates + start)) {
+        Some(named) => named,
+        None => (entry, ANY_VARIANT),
+    };
+    let (model, context) = match model.strip_suffix(LONG_CONTEXT) {
+        Some(model) => (model, LONG_CONTEXT),
+        None => (model, ANY_CONTEXT),
+    };
+    let mut ends = model.match_indices('-').map(|(end, _)| end);
+    let release = ends.find(|&end| end >= alternates && is_release(&model[end..]));
+    let (model, release) = model.split_at(release.unwrap_or(model.len()));
+    let releases = match release {
+        "" | LATEST => ANY_RELEASE.to_owned(),
+        dated => format!("{{,{LATEST},{dated}}}"),
+    };
+    format!("{model}{releases}{context}{variant}")
+}
+
+/// Whether `end`, the end of a model's name from a dash on, says which release
+/// it is.
+fn is_release(end: &str) -> bool {
+    let stamp = &end[1..];
+    let is_short = stamp.len() == SHORT_STAMP && stamp.bytes().all(|byte| byte.is_ascii_digit());
+    end == LATEST || is_short || stamp.parse::<Date>().is_ok()
 }
 
 /// `name` as hosts are compared: the way a URL spells it, without the root's dot.
@@ -396,10 +451,11 @@ impl Level {
             .into_iter()
             .filter_map(|part| part.set(&limits).map(|set| (part, set)))
             .map(|(part, set)| {
+                let only = matches!(set, ItemSet::Only(_));
                 Ok(PartSet {
                     part,
-                    only: matches!(set, ItemSet::Only(_)),
-                    items: Matcher::new(part, set.items())?,
+                    only,
+                    items: Matcher::new(part, only, set.items())?,
                 })
             })
             .collect::<Result<_, LevelError>>()?;
@@ -445,6 +501,11 @@ impl Level {
             (named(item) || alias.is_some_and(named)) == set.only
         })
     }
+
+    fn blocks_by_name(&self, part: LimitPart, item: &str) -> bool {
+        self.set(part)
+            .is_some_and(|set| !set.only && set.items.matches(item))
+    }
 }
 
 /// The levels that hold for one agent, the outermost first.
@@ -462,6 +523,11 @@ impl EffectiveLimits {
         &self.levels
     }
 
+    /// Whether no level limits anything.
+    pub fn is_empty(&self) -> bool {
+        self.levels.iter().all(|level| level.limits.is_empty())
+    }
+
     /// Whether any level limits `part`, so a caller with nothing to filter
     /// can skip the work.
     pub fn limits_part(&self, part: LimitPart) -> bool {
@@ -469,7 +535,8 @@ impl EffectiveLimits {
     }
 
     /// Whether every level allows `item`. An MCP server's tool also needs its
-    /// server.
+    /// server. A module that starts programs is blocked where the shell is, and
+    /// a level that lists what it allows has to list the module itself.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Blocked> {
         if part == LimitPart::Tool {
             if CARRIER_TOOLS.contains(&item) {
@@ -480,7 +547,19 @@ impl EffectiveLimits {
                 self.check(LimitPart::McpServer, server)?;
             }
         }
-        self.check_either(part, item, None)
+        self.check_either(part, item, None)?;
+        let module = item.split(BELOW_A_TOOL).next().unwrap_or(item);
+        let blocks_shell = |level: &&Arc<Level>| level.blocks_by_name(LimitPart::Tool, SHELL);
+        match self.levels.iter().find(blocks_shell) {
+            Some(level) if part == LimitPart::Tool && STARTS_PROGRAMS.contains(&module) => {
+                Err(Blocked {
+                    part,
+                    item: SHELL.to_owned(),
+                    by: level.owner.clone(),
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether every level allows `item`, which a level may also know as
@@ -612,12 +691,23 @@ mod tests {
     #[test_case(r#"{"tools":{"except":["computer"]}}"#, "{}", "computer:exec", Some(OUTER); "a_module_covers_its_calls")]
     #[test_case(r#"{"tools":{"except":["mcp:github"]}}"#, "{}", "mcp:github.list_issues", Some(OUTER); "a_server_covers_its_tools")]
     #[test_case(r#"{"tools":{"except":["mcp:git"]}}"#, "{}", "mcp:github.list_issues", None; "a_name_is_no_prefix")]
+    #[test_case("{}", r#"{"tools":{"except":["shell"]}}"#, "host:environment", Some(INNER); "a_module_that_starts_programs_goes_with_the_shell")]
+    #[test_case("{}", r#"{"tools":{"except":["shell"]}}"#, "docs:convert", None; "any_other_module_stays")]
+    #[test_case(r#"{"tools":{"only":["host"]}}"#, "{}", "host:environment", None; "a_listed_module_needs_no_shell")]
+    #[test_case(r#"{"tools":{"only":["shell"]}}"#, "{}", "host:environment", Some(OUTER); "a_listed_shell_brings_no_module")]
     fn a_tool_needs_every_level(outer: &str, inner: &str, tool: &str, refused_by: Option<&str>) {
         let refused = chain(outer, inner).check(LimitPart::Tool, tool).err();
         assert_eq!(
             refused.map(|blocked| blocked.by),
             refused_by.map(|name| LevelOwner::Task(name.into()))
         );
+    }
+
+    #[test_case(r#"{"tools":{"except":["shell"]}}"#, SHELL; "with_the_shell")]
+    #[test_case(r#"{"tools":{"except":["pstack","shell"]}}"#, "pstack:orch"; "by_its_own_name")]
+    fn a_refusal_names_what_to_allow_first(limits: &str, item: &str) {
+        let refused = chain(limits, "{}").check(LimitPart::Tool, "pstack:orch");
+        assert_eq!(refused.unwrap_err().item, item);
     }
 
     #[test_case("github.com", true; "itself")]
@@ -834,6 +924,47 @@ mod tests {
         let spec = "openai/gpt-6.1-sol";
         assert!(!limits.allows(LimitPart::Model(ModelUse::Chat), spec));
         assert!(limits.allows(LimitPart::Model(ModelUse::Image), spec));
+    }
+
+    #[test_case("lab/large", "lab/large-1m", true; "with_a_long_context")]
+    #[test_case("lab/large", "lab/large-20251101", true; "one_release")]
+    #[test_case("lab/large", "lab/large-2025-11-01-1m", true; "one_release_with_a_long_context")]
+    #[test_case("lab/large", "lab/large-2511", true; "one_release_by_its_month")]
+    #[test_case("lab/large", "lab/large-latest", true; "the_newest_release")]
+    #[test_case("lab/large", "lab/large:nitro", true; "a_gateways_variant")]
+    #[test_case("lab/large", "Lab/Large", true; "in_another_case")]
+    #[test_case("lab/large-20251101", "lab/large", true; "a_release_without_its_date")]
+    #[test_case("lab/large-2025-11-01", "lab/large-1m", true; "a_release_without_its_date_and_with_a_long_context")]
+    #[test_case("lab/large-2511", "lab/large-latest", true; "a_release_that_may_be_the_newest")]
+    #[test_case("lab/large-20251101-1m", "lab/large-1m", true; "a_long_context_without_its_date")]
+    #[test_case("lab/large-1m", "lab/large-20251101-1m", true; "a_long_context_with_a_date")]
+    #[test_case("Lab/Large-Latest", "lab/large-2511", true; "a_release_the_newest_may_be")]
+    #[test_case("lab/{large:free,small}", "lab/small-2511", true; "one_of_several")]
+    #[test_case("lab/large", "lab/large-mini", false; "another_model")]
+    #[test_case("lab/large-test", "lab/large", false; "a_model_whose_name_ends_like_latest")]
+    #[test_case("lab/large-", "lab/large", false; "a_model_whose_name_ends_in_a_dash")]
+    #[test_case("lab/large-1m", "lab/large", false; "with_the_usual_context")]
+    #[test_case("lab/large-20251101", "lab/large-20260101", false; "another_release")]
+    #[test_case("lab/large:free", "lab/large:nitro", false; "another_variant")]
+    fn a_blocked_model_stays_blocked_by_any_name(entry: &str, spec: &str, blocked: bool) {
+        let limits = json!({"models": {"chat": {"except": [entry]}}});
+        let limits = chain(&limits.to_string(), "{}");
+        assert_eq!(
+            limits.allows(LimitPart::Model(ModelUse::Chat), spec),
+            !blocked
+        );
+    }
+
+    #[test_case("Lab/Large", true; "in_another_case")]
+    #[test_case("lab/large-20251101", false; "one_release")]
+    #[test_case("lab/large-1m", false; "with_a_long_context")]
+    #[test_case("lab/large:online", false; "a_gateways_variant")]
+    fn an_allowed_model_allows_no_other_name(spec: &str, allowed: bool) {
+        let limits = chain(r#"{"models":{"chat":{"only":["lab/large"]}}}"#, "{}");
+        assert_eq!(
+            limits.allows(LimitPart::Model(ModelUse::Chat), spec),
+            allowed
+        );
     }
 
     #[test]
