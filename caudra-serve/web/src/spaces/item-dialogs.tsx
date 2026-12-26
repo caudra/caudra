@@ -6,7 +6,7 @@ import { Choice, Group, ItemChecks, SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
 import { ALL_SPACES, ITEM_KINDS, type Access, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import { isMovable, isReadable, itemKey, proposedAccess } from "@/spaces/model"
+import { isMovable, isReadable, proposedAccess, tickOf } from "@/spaces/model"
 import {
   ACCESS,
   ACCESS_NAMES,
@@ -69,7 +69,7 @@ export function ShareItemDialog({ view, item, close }: ItemDialogProps) {
     into === undefined ? null : { kind: "hold", id: into.id, items: [refOf(item)], access },
     ({ change }) => said(sharedItems([item.name], into?.name ?? ""), change),
     close,
-    item.shared,
+    [item.home, item.shared],
   )
   const title = shareItemTitle(item.name)
   return (
@@ -94,7 +94,7 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
   const [checked, setChecked] = useState<string[]>([])
   const [asked, setAsked] = useState<Access | null>(null)
   const offered = items.filter(({ kind, shared }) => (way === "move" ? isMovable(kind) : !shared.some((share) => share.space === space.id)))
-  const ticked = offered.filter((item) => checked.includes(itemKey(item)))
+  const ticked = offered.filter((item) => checked.includes(tickOf(item)))
   const access = asked ?? (ticked.every(({ kind }) => isReadable(kind)) ? proposedAccess(ticked) : "use")
   const isOff = (kind: ItemKind) => way === "share" && access === "read" && !isReadable(kind)
   const chosen = ticked.filter(({ kind }) => !isOff(kind))

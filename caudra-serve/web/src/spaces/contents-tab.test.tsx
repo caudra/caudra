@@ -129,7 +129,8 @@ test("an item that is added elsewhere joins the contents", async () => {
 test.each<[string, Partial<SpaceItem>]>([
   [MOVE_ITEM, { home: CAUDRA }],
   [SHARE_ITEM, { shared: [] }],
-])("the dialog behind %j says when what it changes was changed elsewhere", async (action, same) => {
+  [SHARE_ITEM, { home: CAUDRA }],
+])("the dialog behind %j says when what it changes was changed elsewhere to %j", async (action, same) => {
   const hub = holding([CAUDRA_PROJECT])
   const { store } = await openContents(hub)
   await pick(CAUDRA_PROJECT, action)
@@ -199,6 +200,19 @@ test("several items are added in one change, and one that is read only leaves ou
   await click(saveButton())
   expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/items`, preview: false, body: { items: [{ kind: "project", item: "prj_2" }], access: "read" } })
   expect(said()).toEqual([[sharedItems(["website"], "Release"), true]])
+})
+
+test("an item that is moved elsewhere has to be ticked again", async () => {
+  const hub = holding([WEBSITE, BUILDER])
+  const { store } = await openContents(hub)
+  await click(testId("space-add-start"))
+  await click(itemBox(WEBSITE))
+  await click(itemBox(BUILDER))
+  hub.items = { revision: 13, items: [{ ...WEBSITE, home: CAUDRA }, BUILDER] }
+  await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
+  await pause()
+  expect([WEBSITE, BUILDER].map((item) => itemBox(item)?.getAttribute("aria-checked"))).toEqual(["false", "true"])
+  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "computer", item: "cmp_1" }], access: "home" })
 })
 
 test("what can be added stands by name, and two projects of one name in one space with their folders", async () => {

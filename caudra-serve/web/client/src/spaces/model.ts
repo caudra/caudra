@@ -157,6 +157,9 @@ const READABLE_KINDS: ReadonlySet<ItemKind> = new Set(["project", "memory", "top
 const MACHINE_KINDS: ReadonlySet<ItemKind> = new Set(["browser_profile", "app", "secret"])
 
 export const itemKey = ({ kind, item }: ItemRef) => `${kind}/${item}`
+/** What a dialog remembers of a ticked `item`. It holds the space the item is in, so an item that is moved elsewhere loses
+ * its tick. */
+export const tickOf = (item: SpaceItem) => `${itemKey(item)} in ${item.home}`
 /** `items` by name, which the server lists by id. */
 export const byName = (items: SpaceItem[]) => items.toSorted((left, right) => left.name.localeCompare(right.name))
 export const isMovable = (kind: ItemKind) => !NAMED_KINDS.has(kind)
