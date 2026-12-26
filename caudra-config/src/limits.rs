@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
+use caudra_storage::hub_managed::strip_hub_prefix;
 use caudra_storage::id::SpaceId;
 use caudra_storage::spaces::ALL_SPACES;
 use caudra_storage::spaces::limits::{BLOCKED, BlockedCall, Budget, ItemSet, Limits, LimitsError};
@@ -630,7 +631,8 @@ impl EffectiveLimits {
 
     /// Whether every level allows `item`. An MCP server's tool also needs its
     /// server. A module that starts programs is blocked where the shell is, and
-    /// a level that lists what it allows has to list the module itself.
+    /// a level that lists what it allows has to list the module itself. A skill
+    /// or a profile of the hub's library also goes by the name it has there.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Blocked> {
         if part == LimitPart::Tool {
             if CARRIER_TOOLS.contains(&item) {
@@ -641,7 +643,9 @@ impl EffectiveLimits {
                 self.check(LimitPart::McpServer, server)?;
             }
         }
-        self.check_either(part, item, None)?;
+        let in_library = matches!(part, LimitPart::Skill | LimitPart::Profile);
+        let alias = strip_hub_prefix(item).filter(|_| in_library);
+        self.check_either(part, item, alias)?;
         let module = item.split(BELOW_A_TOOL).next().unwrap_or(item);
         let blocks_shell = |level: &&Arc<Level>| level.blocks_by_name(LimitPart::Tool, SHELL);
         match self.levels.iter().find(blocks_shell) {
@@ -1104,6 +1108,17 @@ mod tests {
                 Some("anthropic:work-hub"),
             )
             .unwrap();
+    }
+
+    #[test_case("skills", LimitPart::Skill; "skill")]
+    #[test_case("profiles", LimitPart::Profile; "profile")]
+    fn a_name_covers_the_copy_of_the_hubs_library(field: &str, part: LimitPart) {
+        let named = |kind: &str| chain(&json!({field: {kind: ["review"]}}).to_string(), "{}");
+        let allowed = |limits: &EffectiveLimits| {
+            ["review", "hub:review", "hub:deploy"].map(|item| limits.allows(part, item))
+        };
+        assert_eq!(allowed(&named("only")), [true, true, false]);
+        assert_eq!(allowed(&named("except")), [false, false, true]);
     }
 
     #[test_case("work", "work"; "its_first_name")]
