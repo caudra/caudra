@@ -1510,6 +1510,7 @@ mod tests {
     use caudra_storage::computers::ComputerStore;
     use caudra_storage::id::{ComputerId, SessionId};
     use caudra_storage::sessions::{PermissionMode, SessionLease};
+    use caudra_storage::spaces::GENERAL;
     use futures_util::{SinkExt, StreamExt};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
@@ -1532,6 +1533,7 @@ mod tests {
         FOCUS_MISSED, NOT_EDITABLE, NOT_FOCUSED, TYPE_NEEDS_TEXT, helper_command,
     };
     use super::super::service::FAKE_NODE_DIGEST;
+    use super::super::space_tests::from_space;
     use super::super::updates::{self, UNKNOWN_JOB};
     use super::super::viewer::view;
     use super::{
@@ -2031,18 +2033,8 @@ mod tests {
     /// `request` as `session`'s agent sends it.
     fn from_session(session: &str, request: AgentRequest) -> AgentCall {
         AgentCall {
-            version: PROTOCOL_VERSION,
             session: Some(session.to_owned()),
-            space: CallerSpace::default(),
-            user: false,
-            computer: None,
-            boot: None,
-            review: None,
-            control: None,
-            lease: None,
-            node: None,
-            apps: None,
-            request,
+            ..from_space(GENERAL, request)
         }
     }
 

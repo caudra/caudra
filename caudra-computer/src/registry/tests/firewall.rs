@@ -1,19 +1,16 @@
-use std::io::{self, Read};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::computers::{ComputerStore, FirewallSource, Intent, LifecycleError};
 use caudra_storage::id::HubFirewallProfileId;
-use futures_util::stream;
 use serde_json::{Value, from_value};
 use test_case::test_case;
 
-use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, claimed, request};
+use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, request, sent};
 use crate::fake::{FakeBackend, PolicyFailure};
 use crate::firewall::Policy;
 use crate::registry::network::{UNKNOWN_PRESET, WRONG_DIGEST};
-use crate::registry::transfer::{ExportSource, FirewallBinding};
+use crate::registry::transfer::FirewallBinding;
 use crate::registry::{
     Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome,
     MirrorReport, RegistryError, UnreadHubProfile,
@@ -493,34 +490,7 @@ fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
 
 /// Copies the only computer of `computers`, stopped, to `receiver` and answers the copy there.
 async fn copied(computers: &Computers, receiver: &Computers) -> Computer {
-    let claim = claimed(computers).await;
-    let job = Some(claim.job);
-    let computer = claim.source.id;
-    let export = computers
-        .export_for_job(
-            ExportSource::Computer { computer },
-            Default::default(),
-            job,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = receiver
-        .prepare_import(export.manifest.clone(), job, None)
-        .await
-        .unwrap()
-        .import;
-    for part in &export.manifest.parts {
-        let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
-        receiver
-            .receive_part(id, &part.name, 0..part.size, part.size, body)
-            .await
-            .unwrap();
-    }
-    receiver.finish_import(id).await.unwrap();
+    let (id, job) = sent(computers, receiver, true).await;
     receiver.adopt_import(id, NAME, job).await.unwrap();
     receiver.activate_import(id, false, job).await.unwrap();
     receiver.commit_import(id, false, job).await.unwrap();

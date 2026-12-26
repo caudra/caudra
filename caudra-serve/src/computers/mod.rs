@@ -17,7 +17,7 @@ mod parity;
 mod relay;
 mod service;
 #[cfg(test)]
-mod space_tests;
+pub(crate) mod space_tests;
 mod streams;
 mod templates;
 mod transfer;

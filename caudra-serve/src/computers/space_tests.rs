@@ -179,7 +179,7 @@ impl Rig {
 }
 
 /// `request` as an agent outside any session sends it from `space`.
-fn from_space(space: SpaceId, request: AgentRequest) -> AgentCall {
+pub(crate) fn from_space(space: SpaceId, request: AgentRequest) -> AgentCall {
     AgentCall {
         version: PROTOCOL_VERSION,
         session: None,

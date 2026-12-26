@@ -3458,8 +3458,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.to_string(), INJECTED_CONFIG_FAILURE);
         drop(resolved);
-        let restored =
-            resolve_sessions(true, None, TEST_MODEL, &destination, None, &storage).unwrap();
+        let restored = continued(&destination, &storage).unwrap();
         assert_eq!(
             restored
                 .tabs
@@ -4010,32 +4009,20 @@ mod tests {
         );
     }
 
+    /// What `--continue` opens in `folder`.
+    fn continued(folder: &Path, storage: &StateDir) -> Result<ResolvedSessions> {
+        resolve_sessions(true, None, TEST_MODEL, folder, None, storage)
+    }
+
     #[test]
     fn continue_does_not_fall_back_when_latest_session_is_active() {
         let temp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let mut session = AppSession::new(TEST_MODEL, "/project");
         session.save(&storage).unwrap();
-        let first = resolve_sessions(
-            true,
-            None,
-            TEST_MODEL,
-            Path::new("/project"),
-            None,
-            &storage,
-        )
-        .unwrap();
+        let first = continued(Path::new("/project"), &storage).unwrap();
 
-        let error = resolve_sessions(
-            true,
-            None,
-            TEST_MODEL,
-            Path::new("/project"),
-            None,
-            &storage,
-        )
-        .err()
-        .unwrap();
+        let error = continued(Path::new("/project"), &storage).err().unwrap();
 
         assert!(error.to_string().contains("already open"), "{error}");
         drop(first);
@@ -4063,8 +4050,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved =
-            resolve_sessions(true, None, TEST_MODEL, &workspace, None, &storage).unwrap();
+        let resolved = continued(&workspace, &storage).unwrap();
 
         assert_eq!(
             resolved
@@ -4200,8 +4186,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved =
-            resolve_sessions(true, None, TEST_MODEL, &workspace, None, &storage).unwrap();
+        let resolved = continued(&workspace, &storage).unwrap();
 
         assert_eq!(resolved.tabs.len(), 1);
         assert_eq!(resolved.tabs[0].session.id, newest);

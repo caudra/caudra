@@ -1956,25 +1956,12 @@ mod tests {
             ..CollectionDraft::default()
         };
 
-        let created = store
-            .create_for(
-                &collection(WORK),
-                draft.clone(),
-                CreatedBy::Learner,
-                GENERAL,
-                NODE,
-            )
-            .unwrap();
-        let again = store
-            .create_for(
-                &collection(WORK),
-                draft.clone(),
-                CreatedBy::Learner,
-                GENERAL,
-                NODE,
-            )
-            .unwrap();
-        let other = store.create_for(&collection(WORK), draft, CreatedBy::Learner, GENERAL, TEAM);
+        let (work, by) = (collection(WORK), CreatedBy::Learner);
+        let create = |node| store.create_for(&work, draft.clone(), by, GENERAL, node);
+
+        let created = create(NODE).unwrap();
+        let again = create(NODE).unwrap();
+        let other = create(TEAM);
 
         let row = store.get(&collection(WORK).scope()).unwrap().unwrap();
         assert_eq!(row.origin_node.as_deref(), Some(NODE));

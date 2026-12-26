@@ -3734,7 +3734,7 @@ mod tests {
     }
 
     /// Sends a copy of computer [`NAME`], which is in `space` on `source`, to `target`: the
-    /// target's registry, the copy and the job. An older Caudra has not `told` it the space.
+    /// target's registry, the copy and the job. See [`sent`] for `told`.
     async fn received(
         source: &Fixture,
         target: &Fixture,
@@ -3747,7 +3747,19 @@ mod tests {
             ..request(NAME, IMAGE)
         };
         computers.create(placed).await.unwrap();
-        let claim = claimed(&computers).await;
+        let receiver = target.open().await;
+        let (id, job) = sent(&computers, &receiver, told).await;
+        (receiver, id, job)
+    }
+
+    /// Sends a copy of the only computer of `computers` to `receiver`, up to its adoption: the
+    /// copy and the job. An older Caudra has not `told` it the space.
+    async fn sent(
+        computers: &Computers,
+        receiver: &Computers,
+        told: bool,
+    ) -> (ComputerId, Option<ComputerId>) {
+        let claim = claimed(computers).await;
         let job = Some(claim.job);
         let computer = claim.source.id;
         let mut export = computers
@@ -3763,7 +3775,6 @@ mod tests {
             let record = export.manifest.record.as_object_mut().unwrap();
             assert!(record.remove("space").is_some());
         }
-        let receiver = target.open().await;
         let id = receiver
             .prepare_import(export.manifest.clone(), job, None)
             .await
@@ -3780,7 +3791,7 @@ mod tests {
                 .unwrap();
         }
         receiver.finish_import(id).await.unwrap();
-        (receiver, id, job)
+        (id, job)
     }
 
     /// Copies computer [`NAME`] of `source` to `target`, up to the commit: the target's registry,

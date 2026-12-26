@@ -22,6 +22,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use clap::Parser;
+use color_eyre::Result;
 use http::Method;
 use serde_json::Value;
 
@@ -111,6 +112,14 @@ pub(super) fn message(
     link: &LinkConfig,
     args: &[&str],
 ) -> (ExitCode, String, String) {
+    try_message(state, link, args).unwrap()
+}
+
+fn try_message(
+    state: &StateDir,
+    link: &LinkConfig,
+    args: &[&str],
+) -> Result<(ExitCode, String, String)> {
     let cli = Cli::try_parse_from(["caudra", "message"].iter().chain(args)).unwrap();
     let Some(Command::Message { action }) = cli.command else {
         panic!("{NOT_A_MESSAGE_COMMAND}");
@@ -123,13 +132,12 @@ pub(super) fn message(
         action,
         &mut out,
         &mut warnings,
-    )
-    .unwrap();
-    (
+    )?;
+    Ok((
         code,
         String::from_utf8(out).unwrap(),
         String::from_utf8(warnings).unwrap(),
-    )
+    ))
 }
 
 fn json_lines(text: &str) -> Vec<Value> {
@@ -332,19 +340,7 @@ fn caudra_message_subscriptions_belong_to_a_subscribe_token() {
             ],
         );
         let (_, listed, _) = message(&state, &link, &["subscriptions", "list", &subscriber]);
-        let cli =
-            Cli::try_parse_from(["caudra", "message", "subscriptions", "create", &sender]).unwrap();
-        let Some(Command::Message { action }) = cli.command else {
-            panic!("{NOT_A_MESSAGE_COMMAND}");
-        };
-        let refused = on_machine(
-            &state,
-            &link,
-            MailActor::Owner,
-            action,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
+        let refused = try_message(&state, &link, &["subscriptions", "create", &sender]);
 
         let created = &json_lines(&created)[0];
         assert_eq!(created[FILTER_FIELD][KINDS_FIELD][0], KIND);
@@ -361,20 +357,8 @@ fn caudra_message_subscriptions_belong_to_a_subscribe_token() {
 fn caudra_message_tokens_need_the_server_of_this_machine() {
     let state_root = private_dir();
     let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
-    let cli = Cli::try_parse_from(["caudra", "message", "tokens", "list"]).unwrap();
-    let Some(Command::Message { action }) = cli.command else {
-        panic!("{NOT_A_MESSAGE_COMMAND}");
-    };
 
-    let refused = on_machine(
-        &state,
-        &LinkConfig::default(),
-        MailActor::Owner,
-        action,
-        &mut Vec::new(),
-        &mut Vec::new(),
-    )
-    .unwrap_err();
+    let refused = try_message(&state, &LinkConfig::default(), &["tokens", "list"]).unwrap_err();
 
     assert_eq!(refused.to_string(), NOT_THE_HUB);
 }
