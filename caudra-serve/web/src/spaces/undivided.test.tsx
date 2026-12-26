@@ -11,21 +11,20 @@ import { RailCard } from "#web/sessions/rail-card"
 import { SessionPickerBody } from "#web/sessions/send-to-session"
 import SessionStarter from "#web/sessions/session-starter"
 import { useSendTo } from "#web/sessions/use-send-to"
-import { cutAfter, flush, mount, pickFromMenu, testId, testIds, unmount } from "#web/test/spaces"
+import { cutAfter, flush, htmlWith, mount, pickFromMenu, testId, testIds, unmount } from "#web/test/spaces"
 import { CreateWebhook } from "#web/webhooks/webhooks-panel"
 import { HOME_TAB } from "@/center/model"
 import { emptySession, reduce } from "@/chat/reducer"
 import { deriveRows } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
-import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { capabilitiesPath } from "@/settings/api"
 import type { SpaceId, SpacesView } from "@/spaces/api"
 import type { AppStore } from "@/store"
-import { CLIENT, spacesHub, TEST_SPACES } from "@/test/spaces"
+import { CLIENT, ONLY_GENERAL, spacesHub, TEST_SPACES, testStatus } from "@/test/spaces"
 
 const APP = "/work/app"
 const WAITING = "s-waiting"
@@ -33,7 +32,6 @@ const WORKING = "s-working"
 const DONE = "s-done"
 const REVISION = "7"
 const EXPIRES_AT = Date.UTC(2100, 0, 1)
-const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
 
 /** Without `space_secrets`, as the server answers while no other space has a secret. */
 const ENV: Omit<EnvReply, "space_secrets"> = {
@@ -43,12 +41,10 @@ const ENV: Omit<EnvReply, "space_secrets"> = {
 const ANSWERS: Record<string, unknown> = {
   [capabilitiesPath(SELF_NODE)]: { version: 1, operations: [ENV_READ_OPERATION, ENV_WRITE_OPERATION] },
   [envPath(SELF_NODE)]: ENV,
-  [`${envPath(SELF_NODE)}/secrets/move`]: { revision: REVISION },
 }
 
 const row = (id: string, name: string) => ({ id, cwd: APP, title: name, name }) satisfies ListedSession
 const ROWS = [row(WAITING, "Pick a region"), row(WORKING, "Ship it"), row(DONE, "Fix the build")]
-const status = (session: string, state: SessionStatus["state"], space?: SpaceId): SessionStatus => ({ session, state, holder: "server", subagents: [], more: 0, ...(space && { space }) })
 const PROJECT: Project = {
   id: "app", root: APP, name: "App", sessions: [],
   worktrees: [{ id: "app", root: APP, branch: "main", main: true, sessions: ROWS.map(({ id, title, cwd }, index) => ({ id, title, cwd, updated_at: index })) }],
@@ -66,7 +62,7 @@ const listed = (space?: SpaceId): Partial<ReturnType<AppStore["getState"]>> => (
   chatConnection: "open",
   listed: ROWS.map((session) => ({ ...session, ...(space && { space }) })),
   known: Object.fromEntries(ROWS.map((session) => [session.id, { ...session, ...(space && { space }) }])),
-  statuses: { [WAITING]: status(WAITING, { blocked: "question" }, space), [WORKING]: status(WORKING, "working", space) },
+  statuses: { [WAITING]: testStatus(WAITING, { blocked: "question" }, space), [WORKING]: testStatus(WORKING, "working", space) },
   workingOrder: [WORKING],
   projectTree: [{ ...PROJECT, ...(space && { spaces: [space] }) }],
   recentFiles: [{ node: SELF_NODE, worktree: "app", path: "docs/plan.md", at: 1 }],
@@ -86,18 +82,10 @@ const press = (id: string) => act(async () => testId(id)!.click())
 
 async function open(screen: ReactNode, space?: SpaceId) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise(() => undefined)) as unknown as typeof globalThis.fetch)
-  const spaces = spacesHub()
-  const hub = { ...spaces, fetch: async (path: string, init?: RequestInit) => (path in ANSWERS ? Response.json(ANSWERS[path]) : spaces.fetch(path, init)) }
-  const { store } = await mount(hub, screen)
+  const { store } = await mount(spacesHub({ answers: ANSWERS, write: () => Response.json({ revision: REVISION }) }), screen)
   await act(async () => store.setState(listed(space)))
   await flush()
   return store
-}
-
-async function htmlWith(store: AppStore, spaces: SpacesView | null) {
-  await act(async () => store.setState({ spaces }))
-  await flush()
-  return document.body.innerHTML
 }
 
 test.each<[string, ReactNode, string, (() => Promise<unknown>) | null]>([

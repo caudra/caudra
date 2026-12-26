@@ -21,9 +21,8 @@ import {
   resumeNamed,
   WHO_THIS_AFFECTS,
 } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, UNPROCESSABLE, withSpace, written } from "@/test/spaces"
 
-const UNPROCESSABLE = 422
 const NAME_TAKEN = "Caudra already holds a space named Canary."
 const BUILD = { session: "s1", name: "Fix the build", space: RELEASE, stops: true, loses: [] }
 

@@ -1,7 +1,7 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { buttonNamed, changeElsewhere, click, flush, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, flush, nameBox, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceActivity, type SpaceChoices, type SpacesView } from "@/spaces/api"
 import { CANCEL, INSIDE_COMPUTERS, LIMITS_ONLY_TOOLS, limitsSaved, SHELL_GETS_AROUND, SPACE_CHANGED, suggestedTools } from "@/spaces/text"
 import { activityPath, CLIENT, NOTHING_DONE, RELEASE, saves, spacesHub, TEST_SPACES, testItem, withSpace, type SpacesHub } from "@/test/spaces"
@@ -14,7 +14,6 @@ const TOOLS_CHANGED = withSpace(TEST_SPACES, CLIENT, { limits: { tools: { except
 const CHOICES: SpaceChoices = { tools: [{ group: "", names: ["code", "file_read", "memory"] }, { group: "browser", names: ["browser:open"] }, { group: "Shell", names: ["shell"] }], efforts: [], computers_only: null }
 
 const listed = () => testIds("set-name").map(({ dataset }) => dataset.name)
-const nameBox = (name: string) => document.querySelector<HTMLElement>(`[data-testid="set-name"][data-name="${name}"]`)
 const chosen = () => testIds("set-name").filter((box) => box.getAttribute("aria-checked") === "true").map(({ dataset }) => dataset.name)
 const notes = () => [...testId("space-offer-notes")!.children].map(({ textContent }) => textContent)
 

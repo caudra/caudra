@@ -3,9 +3,8 @@ import { afterEach, expect, test } from "bun:test"
 import { buttonNamed, choose, click, openSpaces, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, type, unmount } from "#web/test/spaces"
 import { ALL_SPACES, SPACE_CHOICES_PATH, SPACE_ITEMS_PATH, SPACES_PATH } from "@/spaces/api"
 import { COMPUTERS_ONLY_FAILED, createdSpace, LIST_FAILED, MACHINES_STOP, NEW_SPACE_INSIDE, TRY_AGAIN } from "@/spaces/text"
-import { CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testSpace, written } from "@/test/spaces"
+import { CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, refused, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testSpace, UNPROCESSABLE, written } from "@/test/spaces"
 
-const UNPROCESSABLE = 422
 const NAME_TAKEN = "There is already a space named Website."
 const GPU_STOPS = "Update Caudra on gpu to open sessions there. Its version does not know spaces and limits."
 const IN_COMPUTERS = { tools: { except: ["shell"] }, mcp_servers: { only: ["github"] } }
@@ -63,7 +62,7 @@ test("projects and a switch that do not load say so, and are read again when ask
 })
 
 test("the first space names the machines that open no more sessions", async () => {
-  const hub = spacesHub({ view: { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }, write: () => written({ machines: [{ node: "gpu", blocked: GPU_STOPS }] }) })
+  const hub = spacesHub({ view: ONLY_GENERAL, write: () => written({ machines: [{ node: "gpu", blocked: GPU_STOPS }] }) })
   await openSpaces(hub)
   expect(shows("space-new-start")).toBe(false)
   await click(testId("spaces-empty")!.querySelector("button"))

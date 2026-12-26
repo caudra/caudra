@@ -8,12 +8,12 @@ import { promisify } from "node:util"
 import { SEND_AGAIN } from "../client/src/hub-provider-accounts/text"
 import { belongsTo, noUse } from "../client/src/hub-projects/text"
 import { PLACE_SEPARATOR } from "../client/src/projects/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, type ItemSet, type NewSpace, type SpaceId, type SpacePatch, type SpacesView } from "../client/src/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, type ItemSet, type NewSpace, type SpaceId, type SpacesView } from "../client/src/spaces/api"
 import { SHELL, type Part } from "../client/src/spaces/model"
 import * as words from "../client/src/spaces/text"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { askBeforeCalls, choosePlace, expectSessionList, sessionAfter, showProjectList, startSession } from "./actions"
-import { runtime, signIn } from "./linked-machine"
+import { asOwner, runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
 import { ASK_REGION, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, NODE_NOTE, NODE_PROMPT, NODE_REPLY, SMOKE_PROMPT, SMOKE_REPLY, WEB_ASK_NOTE_PROMPT, WEB_ASK_REPLY } from "./model"
 import { hideSidebarSheet, openServerPage } from "./settings"
@@ -22,7 +22,6 @@ import { releaseModel } from "./timeline"
 type Hub = Awaited<ReturnType<typeof runtime>>
 
 const exec = promisify(execFile)
-const DEVICE_TOKEN = "caudra-device-token"
 const TOAST = "[data-sonner-toast]"
 const NEW_SESSION = "New session"
 const ALL_PROJECTS = "All projects"
@@ -59,19 +58,6 @@ async function repositories(hub: Hub, info: TestInfo, ...names: string[]): Promi
     await git("commit", "-m", "test: space fixture")
   }
   return roots
-}
-
-/** Asks the spaces API as the signed-in browser does. A write names the revision the spaces are at. */
-async function asOwner<Answer>(page: Page, method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: NewSpace | SpacePatch): Promise<Answer> {
-  const { ok, answer } = await page.evaluate(async ({ token, spaces, method, path, body }) => {
-    const headers: Record<string, string> = { Authorization: `Bearer ${localStorage.getItem(token)}` }
-    if (method !== "GET") headers["If-Match"] = `"${(await (await fetch(spaces, { headers })).json()).revision}"`
-    if (body) headers["Content-Type"] = "application/json"
-    const response = await fetch(path, { method, headers, body: body && JSON.stringify(body) })
-    return { ok: response.ok, answer: await response.text() }
-  }, { token: DEVICE_TOKEN, spaces: SPACES_PATH, method, path, body })
-  expect(ok, `${method} ${path}: ${answer}`).toBe(true)
-  return JSON.parse(answer || "null")
 }
 
 const newSpace = async (page: Page, space: NewSpace) => (await asOwner<{ space: SpaceId }>(page, "POST", SPACES_PATH, space)).space

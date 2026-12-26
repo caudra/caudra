@@ -33,8 +33,8 @@ afterEach(() => {
 })
 
 test("a secret that several spaces saved under one name has a row for each, which replaces and deletes that one", async () => {
-  const spaces = spacesHub({ view: TWO_RELEASES, write: () => Response.json({ revision: "8" }) })
-  await mount({ ...spaces, fetch: async (path, init) => (path in ANSWERS ? Response.json(ANSWERS[path]) : spaces.fetch(path, init)) }, <NodeEnvPage node={SELF_NODE} />)
+  const hub = spacesHub({ view: TWO_RELEASES, answers: ANSWERS, write: () => Response.json({ revision: "8" }) })
+  await mount(hub, <NodeEnvPage node={SELF_NODE} />)
   /** Where React reports rows that share a key. */
   const errors = spyOn(console, "error")
   const menu = (row: number) => testIds("env-secret-menu")[row]!
@@ -50,7 +50,7 @@ test("a secret that several spaces saved under one name has a row for each, whic
   expect(dialogTitle()).toBe(`Delete secret ${TOKEN} in Caudra/Release?`)
   await click(testId("env-secret-delete-confirm"))
 
-  expect(spaces.sent.map(({ method, path, body }) => [method, path, body])).toEqual([
+  expect(hub.sent.map(({ method, path, body }) => [method, path, body])).toEqual([
     ["POST", SECRETS_PATH, { name: TOKEN, value: NEW_VALUE, scope: { space: NEW_SPACE }, replace: false }],
     ["DELETE", SECRETS_PATH, { name: TOKEN, scope: { space: RELEASE } }],
   ])
