@@ -1660,28 +1660,33 @@ impl NodeSync {
 
     /// Retires the `default` of this machine, which is in `folder`, so that the
     /// one a hub has in `space` can take its name. It stays while it is in that
-    /// space too, or holds a file, also one that the journal leaves out.
+    /// space too, while this machine waits for that space, or while anything is
+    /// in its folder, also a file that the journal leaves out.
     fn make_way(&self, folder: &AnchoredDir, space: SpaceId) -> Result<(), SyncError> {
         let fallback = Collection::fallback();
         let journal = self.journal();
         let rows = journal.collections();
-        let tree = journal
-            .spaces()
-            .tree()
-            .map_err(CollectionStoreError::from)?;
+        let spaces = journal.spaces();
+        let tree = spaces.tree().map_err(CollectionStoreError::from)?;
+        let hub = spaces.managed_by().map_err(CollectionStoreError::from)?;
+        let waits = hub.as_ref() == Some(&self.hub) && tree.get(space).is_none();
         let joins = tree.home(ItemKind::Memory, fallback.as_str()) == space;
-        let holds_files = folder.list()?.is_some_and(|files| !files.is_empty());
         let own = rows.get(&fallback.scope())?;
-        let Some(own) = own.filter(|_| !joins && !holds_files) else {
+        let Some(own) = own.filter(|_| !waits && !joins) else {
             return Ok(());
         };
-        match rows.retire(&own.scope, own.revision, || Ok(())) {
+        match rows.retire(&own.scope, own.revision, || folder.remove_empty_tree()) {
             Ok(_)
             | Err(
                 CollectionStoreError::HoldsNotes(_)
                 | CollectionStoreError::SharedWithNodes(_)
                 | CollectionStoreError::Mirrored(_),
             ) => Ok(()),
+            Err(CollectionStoreError::Journal(MemoryJournalError::Io(error)))
+                if error.kind() == ErrorKind::DirectoryNotEmpty =>
+            {
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -3108,17 +3113,18 @@ mod tests {
     }
 
     /// The user can put a file into the folder by hand. The journal leaves out
-    /// one that is too large or no text.
-    #[test_case(BODY.into() ; "a_note")]
-    #[test_case(vec![b'x'; MAX_ENTRY_BODY_BYTES + 1] ; "one_over_the_limit")]
-    #[test_case(vec![u8::MAX] ; "one_that_is_no_text")]
-    fn a_default_with_a_file_nobody_read_yet_stays_out_of_another_space(file: Vec<u8>) {
+    /// one that is hidden, too large or no text.
+    #[test_case(NAME, BODY.into() ; "a_note")]
+    #[test_case(".env", BODY.into() ; "a_hidden_one")]
+    #[test_case(NAME, vec![b'x'; MAX_ENTRY_BODY_BYTES + 1] ; "one_over_the_limit")]
+    #[test_case(NAME, vec![u8::MAX] ; "one_that_is_no_text")]
+    fn a_default_with_a_file_nobody_read_yet_stays_out_of_another_space(name: &str, file: Vec<u8>) {
         let (hub, node) = (Hub::new(), Node::new());
         let (shared, _) = fallback_in_a_space(&hub);
         let fallback = Collection::fallback();
         let notes = collection_dir(&node.state, &fallback);
         fs::create_dir_all(&notes).unwrap();
-        fs::write(notes.join(NAME), file).unwrap();
+        fs::write(notes.join(name), file).unwrap();
 
         assert_eq!(node.sync.adopt(&shared).unwrap(), None);
         let journal = MemoryJournal::open(&node.state).unwrap();
@@ -3126,6 +3132,31 @@ mod tests {
             journal.refused_creates().unwrap(),
             [(fallback.to_string(), CreateRefusal::NameTaken.to_string())]
         );
+    }
+
+    /// It would lose its description for nothing if the hub took the one it has
+    /// back before the space arrived.
+    #[test]
+    fn a_default_makes_way_once_the_space_of_the_one_of_a_hub_is_here() {
+        let (hub, node) = (Hub::new(), Node::new());
+        let [hub_journal, journal] =
+            [&hub.state, &node.state].map(|state| MemoryJournal::open(state).unwrap());
+        let install = || {
+            let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+            journal.spaces().install(HUB, &sent).unwrap();
+        };
+        install();
+        let (shared, _) = fallback_in_a_space(&hub);
+        let fallback = Collection::fallback();
+        let rows = journal.collections();
+        rows.ensure_shared(&fallback, CreatedBy::System, None)
+            .unwrap();
+        let own = rows.get(&fallback.scope()).unwrap();
+
+        assert_eq!(node.sync.adopt(&shared).unwrap(), None);
+        assert_eq!(rows.get(&fallback.scope()).unwrap(), own);
+        install();
+        assert_eq!(node.sync.adopt_waiting().unwrap(), [fallback].into());
     }
 
     /// Nobody could move the one of a managed machine out of the way.
