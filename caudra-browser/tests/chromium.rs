@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::future::Future;
@@ -589,6 +589,21 @@ try { new WebSocket('{other}/socket'.replace('http', 'ws')) } catch {}
 fetch('{other}/fetch', { mode: 'no-cors' }).then(() => document.title = 'reached', () => document.title = 'blocked')
 </script>"#;
 const REACHED: &str = "reached";
+const PARTING: &str = "/parting";
+/// Asks [`OTHER_SITE`] for something as it leaves, at once and through a redirect of its own site.
+const PARTING_PAGE: &str = r#"<!doctype html><title>Parting</title><script>
+addEventListener('pagehide', () => {
+  navigator.sendBeacon('{other}/beacon');
+  new Image().src = '{other}/image';
+  navigator.sendBeacon('/redirect');
+});
+window.listening = true;
+</script>"#;
+const PARTING_PATHS: [&str; 3] = ["/beacon", "/image", "/redirected"];
+const PARTING_POPUP: &str = "(async () => { const popup = open('/parting'); while (!popup.listening) await new Promise(tick => setTimeout(tick, 20)); popup.close(); return true; })()";
+/// Shows [`PARTING`] in a frame of another site than the page's, and then does `{then}`.
+const PARTING_FRAME: &str = "(async () => { const frame = document.createElement('iframe'); const loaded = new Promise(done => frame.onload = done); frame.src = location.origin.replace('127.0.0.1', 'localhost') + '/parting'; document.body.append(frame); await loaded; {then}; return true; })()";
+const THEN: &str = "{then}";
 const FETCH_PATH: &str = "/fetch";
 const SOCKET_PATH: &str = "/socket";
 const ESCAPING: &str = "/escaping";
@@ -5247,6 +5262,58 @@ async fn the_first_requests_of_a_popups_page_are_held_to_its_openers_policy(url:
 
     site.asked_for(ASKED, 1).await;
     assert!(site.heads_for(SECOND).is_empty());
+}
+
+/// Chromium lets a page's paused requests go as the session that paused them ends with the page.
+#[test_case(None ; "a_tab_that_closes")]
+#[test_case(Some(PARTING_POPUP.to_owned()) ; "a_popup_its_opener_closes")]
+#[test_case(Some(PARTING_FRAME.replace(THEN, "frame.remove()")) ; "a_frame_of_another_site_that_goes")]
+#[test_case(Some(PARTING_FRAME.replace(THEN, "frame.src = 'about:blank'")) ; "a_frame_of_another_site_sent_elsewhere")]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_page_asks_for_as_it_leaves_is_held_to_the_policy(leaving: Option<String>) {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let site = Recorder::new(vec![
+        (LAB, html(LAB_PAGE)),
+        (
+            PARTING,
+            html(&PARTING_PAGE.replace(OTHER_SITE, &other.site)),
+        ),
+        (REDIRECT, moved(&format!("{}/redirected", other.site))),
+    ]);
+    let refused = Arc::new(Mutex::new(BTreeSet::new()));
+    let (refusing, blocked) = (Arc::clone(&refused), other.site.clone());
+    lab.hold_to(Some(Arc::new(move |request: &Paused<'_>| {
+        match request.url.strip_prefix(&blocked) {
+            Some(path) => {
+                refusing.lock().unwrap().insert(path.to_owned());
+                Verdict::Block(AGENT_POLICY.into())
+            }
+            None => Verdict::Allow,
+        }
+    })));
+
+    match leaving {
+        Some(leaving) => {
+            let tab = open_url(&lab, format!("{}{LAB}", site.site)).await;
+            evaluate(&lab, &tab, &leaving).await;
+        }
+        None => {
+            let tab = open_url(&lab, format!("{}{PARTING}", site.site)).await;
+            let browser = lab.supervisor.current().unwrap();
+            browser.close_tab(&tab).await.unwrap();
+        }
+    }
+
+    let paths = BTreeSet::from(PARTING_PATHS.map(str::to_owned));
+    eventually(|| async { (*refused.lock().unwrap() == paths).then_some(()) }).await;
+    let reached = other.paths();
+    assert!(
+        PARTING_PATHS
+            .iter()
+            .all(|path| !reached.iter().any(|asked| asked == path)),
+        "{reached:?}"
+    );
 }
 
 /// Chromium loads a page without an opener whatever holds it. The popup opened after it asks last.
