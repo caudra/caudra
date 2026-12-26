@@ -164,6 +164,7 @@ When a budget is spent, running replies finish and the next request is refused. 
 
 - Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, decision models and images.
 - Dollars are list prices, also when a subscription covers the request.
+- What you spent before you updated to a version with spaces does not count. The [usage page](/docs/serve/usage/) still shows it.
 - An image whose provider names no tokens counts with an estimate from its size.
 - Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
 - Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers and decision models on your own network count as free. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
