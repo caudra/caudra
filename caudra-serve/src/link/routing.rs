@@ -373,9 +373,10 @@ impl Linked {
     }
 }
 
-// The root belongs to another machine. The selected node resolves symlinks
-// and enforces roots again before serving the request.
-fn below(path: &str, root: &str) -> bool {
+/// Whether `path` is `root` or a folder in it. Both belong to another machine,
+/// which may run another OS. The selected node resolves symlinks and enforces
+/// roots again before serving the request.
+pub(crate) fn below(path: &str, root: &str) -> bool {
     let windows = root.starts_with("\\\\") || root.as_bytes().get(1) == Some(&b':');
     match (components(path, windows), components(root, windows)) {
         (Some(path), Some(root)) => path.starts_with(&root),

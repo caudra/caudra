@@ -214,7 +214,7 @@ pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
 use registry::{Grant, NodeRecord, NodeRegistry};
-pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT};
+pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT, below};
 pub(crate) use spaces::{HubSpaces, SpacesView, Unfit};
 use spaces::{MachineGate, MachineSpaces};
 #[cfg(unix)]
