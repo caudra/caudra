@@ -960,6 +960,10 @@ impl AgentHandles {
         app.forget_merged_history();
         let in_process = self.copied.is_none();
         app.runtime_in_process = in_process;
+        // The runtime entered the space anew, and only that context is read again.
+        if in_process && let Some(space) = app.permissions.space() {
+            app.model_policy = Arc::new(app.model_policy.within(&space));
+        }
         app.answers = in_process.then(|| Arc::clone(&self.answers));
         app.btw_prompt = in_process.then(|| Arc::clone(&self.btw_prompt));
         app.task_guidance = self.task_guidance.clone();

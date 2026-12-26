@@ -4336,6 +4336,7 @@ impl Resumer for TaskRestarter {
                 }
                 Err(error) => {
                     warn!(task_id = %job.task_id, %error, "interrupted task did not resume");
+                    background.report_unresumed(&job, error).await;
                 }
             }
         })

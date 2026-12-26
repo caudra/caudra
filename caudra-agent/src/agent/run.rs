@@ -53,6 +53,7 @@ use super::mention_preamble;
 use super::provider_projection;
 use super::refresh::{ActiveContext, ContextRefresh, StandingState, favorite_models};
 use super::relative_paths::PathBase;
+use super::space_notice;
 use super::speculative::SpeculativeRuns;
 use super::steering::{
     self, NO_PROGRESS_RULE, Observed, Recovery, RecoveryAction, SharedSteering, Steering,
@@ -383,7 +384,7 @@ const ESCAPED_CLOSE_ANGLE: &str = "\\u003e";
 
 /// Reads the limits of the space again, which may have changed since an idle
 /// session last sent a request.
-fn reread_limits(model_policy: &ModelPolicy) {
+pub fn reread_limits(model_policy: &ModelPolicy) {
     if let Some(space) = model_policy.space() {
         space.shown();
     }
@@ -2116,6 +2117,7 @@ impl<'h> Agent<'h> {
                 self.inject_peer_messages();
             }
             self.inject_hook_guidance().await;
+            self.restate_space();
             if initial {
                 self.inject_advisory();
                 initial = false;
@@ -2246,6 +2248,15 @@ impl<'h> Agent<'h> {
     /// which [`Self::push_user_inputs`] never sees.
     fn restate_autopilot(&mut self) {
         if let Some(notice) = self.autopilot_notice() {
+            self.push_injected(notice);
+        }
+    }
+
+    /// Restates the `# Space` block ahead of every request, because the user can
+    /// change the limits while a run goes on.
+    fn restate_space(&mut self) {
+        let space = self.space.shown();
+        if let Some(notice) = space_notice::notice(self.history.as_slice(), &space) {
             self.push_injected(notice);
         }
     }
@@ -15142,12 +15153,13 @@ mod tests {
         });
     }
 
-    /// Ends the turn of `space` whose one tool call is `shell`.
+    /// Ends the turn of `space` whose one tool call is `shell`, and gives its
+    /// history.
     async fn run_with_shell(
         space: SpaceContext,
         cancel: CancelToken,
         shell: impl Fn(Value, ToolContext) -> LocalToolResult + Send + Sync + 'static,
-    ) -> Result<DoneReason, AgentError> {
+    ) -> (Result<DoneReason, AgentError>, History) {
         let provider = MockProvider::new(vec![
             tool_use_response(SHELL_TOOL_NAME, json!({})),
             text_response(StopReason::EndTurn),
@@ -15156,11 +15168,34 @@ mod tests {
         let (agent, _events) =
             make_agent_configured(provider, &mut history, |params| params.space = space);
         let shell = HashMap::from([(SHELL_TOOL_NAME.to_owned(), local_tool(shell))]);
-        agent
+        let ended = agent
             .with_cancel(cancel)
             .with_local_tools(Arc::new(shell))
             .run(default_input())
-            .await
+            .await;
+        (ended, history)
+    }
+
+    #[test]
+    fn a_limit_set_during_a_turn_is_told_before_its_next_request() {
+        const ONLY_SITE: &str = "docs.rs";
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, home) = (fixture.state.clone(), fixture.home);
+        let run = run_with_shell(fixture.context(home), CancelToken::none(), move |_, _| {
+            limit(&state, home, json!({"websites": {"only": [ONLY_SITE]}}));
+            Box::pin(async { Ok(TEST_TOOL_RESULT.into()) })
+        });
+
+        let (ended, history) = smol::block_on(run);
+
+        assert_eq!(ended.unwrap(), DoneReason::EndTurn);
+        let before_reply = &history.as_slice()[history.len() - 2];
+        assert!(
+            before_reply
+                .user_text()
+                .is_some_and(|text| text.contains(ONLY_SITE)),
+            "{before_reply:?}"
+        );
     }
 
     #[test]
@@ -15176,7 +15211,7 @@ mod tests {
             })
         });
 
-        assert_paused(smol::block_on(run));
+        assert_paused(smol::block_on(run).0);
     }
 
     #[test]
@@ -15194,7 +15229,7 @@ mod tests {
             })
         });
 
-        assert_eq!(smol::block_on(run).unwrap(), DoneReason::EndTurn);
+        assert_eq!(smol::block_on(run).0.unwrap(), DoneReason::EndTurn);
     }
 
     #[test]
@@ -15214,7 +15249,7 @@ mod tests {
             })
         });
 
-        assert_eq!(smol::block_on(run).unwrap(), DoneReason::Cancelled);
+        assert_eq!(smol::block_on(run).0.unwrap(), DoneReason::Cancelled);
     }
 
     #[test]
