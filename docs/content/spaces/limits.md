@@ -75,11 +75,11 @@ Three parts are not lists: [`blocked`](#block-single-commands-and-files), [`effo
 The name of a tool covers everything below it. `computer` covers `computer:exec`, and `mcp:github` covers every tool of that MCP server. Agents are not told about tools that are blocked for them.
 
 - A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module.
-- `batch`, `code` and `tool_output` only carry other calls. They are always available, and the calls inside them are checked one by one.
+- `batch`, `code` and `tool_output` only carry other calls. They are always available, even if a list under `except` names them, and the calls inside them are checked one by one.
 - Blocking `shell` also blocks `host` and `pstack`, because they start programs on this machine. A list under `only` has to name each of them.
 - With a list under `only`, an MCP tool needs its server in the list too, such as `mcp:github`. Reading the resources of a server also needs `mcp:read_resource`.
 - A tool that a plugin adds later is blocked under `only` and allowed under `except`.
-- `caudra space set` warns about a name that no tool has.
+- Caudra warns about a name that has no effect, such as one that no tool has.
 
 ## Block single commands and files
 

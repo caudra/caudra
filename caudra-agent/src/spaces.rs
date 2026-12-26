@@ -419,16 +419,22 @@ pub fn tool_warnings(limits: &Limits) -> Vec<String> {
         Some(module) => {
             format!("naming the tool {tool:?} does nothing; name the module {module:?} instead")
         }
+        None if CARRIER_TOOLS.contains(&tool) => {
+            format!("naming the tool {tool:?} does nothing, because limits always allow it")
+        }
         None => format!(
             "Caudra has no tool named {tool:?}; naming it does nothing unless a plugin adds it"
         ),
     };
-    unknown_tools(limits).into_iter().map(warning).collect()
+    named_in_vain(limits).into_iter().map(warning).collect()
 }
 
-fn unknown_tools(limits: &Limits) -> BTreeSet<&str> {
+fn named_in_vain(limits: &Limits) -> BTreeSet<&str> {
     let named = limits.tools.iter().flat_map(ItemSet::items);
-    let unmatched = named.map(String::as_str).filter(|name| !names_a_tool(name));
+    let is_exception = matches!(limits.tools, Some(ItemSet::Except(_)));
+    let unmatched = named
+        .map(String::as_str)
+        .filter(|name| !names_a_tool(name) || is_exception && CARRIER_TOOLS.contains(name));
     let blocked = limits.blocked.iter().map(|call| call.tool.as_str());
     let unasked = blocked.filter(
         |tool| matches!(ToolKey::parse(tool), Ok(ToolKey::Native(name)) if !is_builtin_tool(&name)),
@@ -515,6 +521,8 @@ pub(crate) mod tests {
         "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it";
     const NO_SEND_MESSAGE: &str =
         "naming the tool \"send_message\" does nothing; name the module \"messaging\" instead";
+    const ALWAYS_CODE: &str =
+        "naming the tool \"code\" does nothing, because limits always allow it";
     const TEAM_RULE: &str = "tag the release first";
     const OWN_RULE: &str = "answer in English";
     const FED_NAME: &str = "release";
@@ -985,6 +993,7 @@ pub(crate) mod tests {
     #[test_case(json!({"tools": {"except": ["mcp:github", "apps:builds"]}}), &[]; "what_only_this_machine_has")]
     #[test_case(json!({"tools": {"except": ["shell", "bash"]}}), &[NO_BASH]; "a_wrong_name")]
     #[test_case(json!({"tools": {"except": ["send_message"]}}), &[NO_SEND_MESSAGE]; "the_tool_behind_a_module")]
+    #[test_case(json!({"tools": {"except": ["code"]}}), &[ALWAYS_CODE]; "a_tool_that_carries_others")]
     #[test_case(json!({"blocked": [{"tool": "bash", "scope": "git push *"}, {"tool": "github.*", "scope": "*"}, {"tool": "send_message", "scope": "*"}]}), &[NO_BASH]; "a_blocked_call_of_no_tool")]
     fn limits_that_name_a_tool_in_vain_are_told(limits: Value, warnings: &[&str]) {
         assert_eq!(tool_warnings(&from_value(limits).unwrap()), warnings);
