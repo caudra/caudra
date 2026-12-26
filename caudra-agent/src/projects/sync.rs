@@ -2282,6 +2282,44 @@ mod tests {
         assert_eq!(space_of(&state, session), Some(ours));
     }
 
+    /// The hub moved the project before it let go of the machine, and the user
+    /// took it back there. That move says nothing about what came later.
+    #[test_case(|spaces, project, former, _| {
+        spaces.set_home(ItemKind::Project, project, former, ACTOR)
+    } ; "by_a_move")]
+    #[test_case(|spaces, _, _, moved| spaces.undo(moved, &BTreeSet::new(), ACTOR) ; "by_undo")]
+    fn a_project_taken_back_on_the_machine_alone_goes_to_the_hubs_space_alone(
+        take_back: fn(&Spaces<'_>, &str, SpaceId, u64) -> Result<(), SpaceError>,
+    ) {
+        run_in_process();
+        let fixture = Fixture::new();
+        let [ours, theirs] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let project = fixture.hub_clone(ours, true);
+        let item = project.to_string();
+        fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let node = fixture.node(NODE_A);
+        link(&fixture.hub, NODE_A, &node);
+        open(&fixture.hub_state)
+            .unwrap()
+            .spaces()
+            .set_home(ItemKind::Project, &item, theirs, ACTOR)
+            .unwrap();
+        link(&fixture.hub, NODE_A, &node);
+        let state = fixture.state(NODE_A);
+        assert_eq!(home(&state, project), theirs);
+
+        let machine = open(&state).unwrap();
+        let spaces = machine.spaces();
+        let moved = spaces.history(None, None, 1).unwrap()[0].batch;
+        spaces.release(None).unwrap();
+        take_back(&spaces, &item, ours, moved).unwrap();
+        let session = session_in(&state, &fixture.folder(NODE_A, FIRST), ours);
+        link(&fixture.hub, NODE_A, &node);
+
+        assert_eq!(home(&state, project), theirs);
+        assert_eq!(space_of(&state, session), Some(ours));
+    }
+
     #[test_case(false ; "moved_first")]
     #[test_case(true ; "merged_first")]
     fn a_project_that_moved_and_merged_while_its_node_was_away_takes_its_sessions_along(

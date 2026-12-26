@@ -2646,6 +2646,10 @@ fn change_item(
     if before == after {
         return Ok(());
     }
+    // No hub answered yet for what somebody decides about a project here.
+    if kind == ItemKind::Project && cause == Cause::Edit && actor != HUB_ACTOR {
+        connection.execute("UPDATE projects SET synced = 0 WHERE id = ?1", [item])?;
+    }
     let before = match cause {
         Cause::Edit => with_home(kind, item, before),
         Cause::Placement => Vec::new(),
