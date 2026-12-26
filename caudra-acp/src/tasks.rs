@@ -707,7 +707,6 @@ mod tests {
     use caudra_agent::background::BackgroundTasks;
     use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::restart::{StopCause, nudge};
-    use caudra_agent::session::SessionReadResources;
     use caudra_agent::session::control::{ContinuationOutcome, TaskGuideReceipt};
     use caudra_agent::tools::ToolEffect;
     use caudra_agent::{
@@ -784,7 +783,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let sid = test.sid.clone();
         let temp = TempDir::new().unwrap();
-        let background = running_tasks(&test, &sid, &temp);
+        let background = test.background_tasks(&sid, &temp);
         sessions_client(&mut test);
         background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, dropped));
         test.server.handle_message(request(
@@ -811,7 +810,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let sid = test.sid.clone();
         let temp = TempDir::new().unwrap();
-        let background = running_tasks(&test, &sid, &temp);
+        let background = test.background_tasks(&sid, &temp);
         sessions_client(&mut test);
         let mut older = settled_run(&background, TASK, INVOCATION, 0, false);
         older.outcome = Some(json!({ UNDELIVERED_GUIDANCE_FIELD: [GUIDANCE] }));
@@ -844,7 +843,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let sid = test.sid.clone();
         let temp = TempDir::new().unwrap();
-        let background = running_tasks(&test, &sid, &temp);
+        let background = test.background_tasks(&sid, &temp);
         sessions_client(&mut test);
         background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, true));
         background.insert_record_for_test(settled_run(
@@ -875,8 +874,8 @@ mod tests {
         let sid = test.sid.clone();
         let foreign = test.add_session();
         let temp = TempDir::new().unwrap();
-        let background = running_tasks(&test, &sid, &temp);
-        let foreign_background = running_tasks(&test, &foreign, &temp);
+        let background = test.background_tasks(&sid, &temp);
+        let foreign_background = test.background_tasks(&foreign, &temp);
         background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, false));
         background.insert_record_for_test(settled_run(
             &background,
@@ -911,7 +910,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let sid = test.sid.clone();
         let temp = TempDir::new().unwrap();
-        let background = running_tasks(&test, &sid, &temp);
+        let background = test.background_tasks(&sid, &temp);
         background.insert_record_for_test(settled_run(&background, TASK, INVOCATION, 0, false));
         let (stranger, frames) = test.connect();
 
@@ -936,22 +935,6 @@ mod tests {
             .as_mut()
             .expect(INITIALIZED_CLIENT)
             .child_view = ChildView::Sessions;
-    }
-
-    /// Gives session `sid` a task runtime, as a session that ran tasks has.
-    fn running_tasks(test: &TestServer, sid: &SessionId, temp: &TempDir) -> BackgroundTasks {
-        let storage = StateDir::from_path(temp.path().into());
-        let owner = &test.active(sid).owner;
-        let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
-        stored.id = owner.session().id();
-        stored.save(&storage).unwrap();
-        let background = smol::block_on(BackgroundTasks::spawn(storage, stored.id)).unwrap();
-        let resources = owner.handle().resources.clone();
-        resources.replace(Arc::new(SessionReadResources {
-            background: Some(background.clone()),
-            ..(*resources.load()).clone()
-        }));
-        background
     }
 
     fn settled_run(

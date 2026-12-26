@@ -11,6 +11,7 @@ use std::time::Duration;
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
 use arc_swap::ArcSwap;
 use caudra_agent::answers::PendingAnswer;
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::command::{CommandScope, CommandSource, CustomCommand};
 use caudra_agent::headless::{HeldRewinds, InteractiveHandle, Live};
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
@@ -22,12 +23,12 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::queue::{QueueReceiver, queue};
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session::{EnvelopeSender, ModelSlot, SessionEvents};
+use caudra_agent::session::{EnvelopeSender, ModelSlot, SessionEvents, SessionReadResources};
 use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::types::HOST_EVENT_RUN_ID;
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, AnswerBroker, Envelope, EventSender, PromptAdmission,
-    QueueItemId, SteeringQueue, SteeringQueueReceiver, SubagentInfo, steering_queue,
+    QueueItemId, SteeringQueue, SteeringQueueReceiver, StoredSession, SubagentInfo, steering_queue,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -939,6 +940,22 @@ impl TestServer {
             Some(SessionSlot::Active(state)) => state,
             _ => panic!("session {sid} is not active"),
         }
+    }
+
+    /// Gives `sid` a background task runtime of its own, stored under `temp`.
+    pub(crate) fn background_tasks(&self, sid: &SessionId, temp: &TempDir) -> BackgroundTasks {
+        let storage = StateDir::from_path(temp.path().into());
+        let owner = &self.active(sid).owner;
+        let mut stored = StoredSession::new(FAST_SPEC, PROJECT);
+        stored.id = owner.session().id();
+        stored.save(&storage).unwrap();
+        let background = smol::block_on(BackgroundTasks::spawn(storage, stored.id)).unwrap();
+        let resources = &owner.handle().resources;
+        resources.replace(Arc::new(SessionReadResources {
+            background: Some(background.clone()),
+            ..(*resources.load()).clone()
+        }));
+        background
     }
 
     pub(crate) fn session(&self) -> &SessionState {
