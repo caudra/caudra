@@ -444,28 +444,29 @@ impl<'a> Booking<'a> {
     }
 
     /// What the generation cost the user, and the charge to the space, which
-    /// pays list prices for a subscription too, and counts the pixels of a
-    /// backend that names no tokens.
+    /// pays list prices for a subscription too. The pixels of a backend that
+    /// names no tokens are counted and priced as tokens.
     fn book(&mut self, answered: &str, usage: &ImageUsage) -> (ImageCost, Charge) {
         self.booked = true;
         let ended = Timestamp::now();
-        let cost = |billing| {
-            let models = [answered, self.model];
-            let backend = list_price_backend(&self.endpoint.backend);
-            image_cost(backend, &models, self.quality, usage, billing, ended)
-        };
         let tokens = TokenUsage {
             input: u64::from(usage.text_input_tokens) + u64::from(usage.image_input_tokens),
             output: u64::from(usage.output_tokens),
             ..TokenUsage::default()
         };
-        let counted = match tokens.context_tokens() {
-            0 => tokens_of_pixels(usage.output_pixels).into(),
-            tokens => tokens,
+        let mut counted = usage.clone();
+        if tokens.context_tokens() == 0 {
+            counted.output_tokens = tokens_of_pixels(usage.output_pixels);
+        }
+        let cost = |billing| {
+            let models = [answered, self.model];
+            let backend = list_price_backend(&self.endpoint.backend);
+            image_cost(backend, &models, self.quality, &counted, billing, ended)
         };
         let image = cost(Billing::Api).usd().unwrap_or_default();
         let chat = chat_cost(&usage.chat).unwrap_or_default();
-        let spend = SpaceSpend::new(image + chat, counted + usage.chat.context_tokens());
+        let drawn = tokens.input + u64::from(counted.output_tokens);
+        let spend = SpaceSpend::new(image + chat, drawn + usage.chat.context_tokens());
         let cost = cost(self.endpoint.billing);
         self.ctx.json_repair.record_spend(ToolSpend {
             usage: tokens,
@@ -913,6 +914,7 @@ mod tests {
     }
 
     #[test_case("chatgpt", "gpt-image-2.5-flare", "openai", 1_056; "a_plan_without_prices")]
+    #[test_case("chatgpt", "gpt-image-2.5-flare", "openai", 0; "a_price_per_token_without_tokens")]
     #[test_case("bfl", "flux-2-pro", "bfl", 0; "a_backend_that_names_no_tokens")]
     fn a_space_pays_the_list_prices_of_an_image_a_plan_covers(
         backend: &str,
@@ -952,14 +954,18 @@ mod tests {
             .unwrap();
         assert_eq!(cost, ImageCost::Subscription);
         let now = Timestamp::now();
-        let image = image_cost(listed_by, &[model], None, &usage, Billing::Api, now);
-        let (image, chat) = (image.usd().unwrap(), chat_cost(&usage.chat).unwrap());
-        assert!(image > 0.0 && chat > 0.0);
         let drawn = match output_tokens {
             0 => tokens_of_pixels(USUAL_PIXELS),
             tokens => tokens,
         };
-        let tokens = u64::from(drawn) + usage.chat.context_tokens();
+        let counted = ImageUsage {
+            output_tokens: drawn,
+            ..usage
+        };
+        let image = image_cost(listed_by, &[model], None, &counted, Billing::Api, now);
+        let (image, chat) = (image.usd().unwrap(), chat_cost(&counted.chat).unwrap());
+        assert!(image > 0.0 && chat > 0.0);
+        let tokens = u64::from(drawn) + counted.chat.context_tokens();
         assert_eq!(spent, SpaceSpend::new(image + chat, tokens));
     }
 
