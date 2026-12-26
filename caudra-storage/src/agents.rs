@@ -1269,6 +1269,31 @@ mod tests {
         assert_eq!(placed(&registry, &agent), (GENERAL, format!("{ALIAS}-2")));
     }
 
+    #[test_case(NODE, false, true; "of_its_own_session")]
+    #[test_case(HUB, false, false; "of_a_session_elsewhere")]
+    #[test_case(NODE, true, false; "of_a_session_the_hub_stores")]
+    fn a_machine_moves_only_the_name(node: &str, stored: bool, moves: bool) {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let session = match stored {
+            true => saved_session(&mut registry),
+            false => SessionId::generate(),
+        };
+        let pin = new_agent();
+        registry.register(&pin).unwrap();
+        registry.bind_alias(ALIAS, &pin.id, NOW).unwrap();
+        hold(&registry, &pin.id, session);
+
+        registry
+            .spaces()
+            .follow_session(node, session, space)
+            .unwrap();
+
+        let holder = if moves { space } else { GENERAL };
+        let alias = registry.alias_of(&pin.id).unwrap().unwrap().alias;
+        assert_eq!(alias, scoped(holder, ALIAS));
+    }
+
     #[test]
     fn a_generated_alias_steps_aside_without_losing_its_pin() {
         let (_temp, _, mut registry) = fixture();

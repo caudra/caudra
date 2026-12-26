@@ -1624,6 +1624,34 @@ impl Spaces<'_> {
         })
     }
 
+    /// Moves the names that `session` holds on the machine `node` to `space`,
+    /// where that machine has it now. A session the hub stores takes them along
+    /// in [`Self::move_sessions`], and the name of a persistent agent follows in
+    /// [`Self::follow_sessions`].
+    pub fn follow_session(
+        &self,
+        node: &str,
+        session: SessionId,
+        space: SpaceId,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            check_holder(connection, space)?;
+            if self.reported(session, space)? != Some(space) {
+                return Ok(());
+            }
+            let mut held = connection.prepare_cached(
+                "SELECT agent_id FROM agents
+                 WHERE node = ?1 AND holder_session = ?2 AND NOT persistent",
+            )?;
+            let mut rows = held.query([node, &session.to_string()])?;
+            while let Some(row) = rows.next()? {
+                let agent: String = row.get(0)?;
+                move_alias(connection, &agent, space, NameClash::Number)?;
+            }
+            Ok(())
+        })
+    }
+
     /// The newest `limit` edits, or those that came before the edit `before`,
     /// each with every revision it made, the newest first. With a `space`, only
     /// edits of it or of an item it has, had or shares.
