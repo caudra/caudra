@@ -22,8 +22,10 @@ use caudra_agent::peers::{
     HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
     STATUS_HELD, handle_address, history_retention,
 };
+use caudra_agent::projects;
 use caudra_agent::projects::sync::SpacesReport;
-use caudra_agent::projects::{self, operator};
+use caudra_agent::spaces::owner::{self, Edit};
+use caudra_config::config_file::CONFIG_FILE;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_link::Management;
@@ -37,6 +39,7 @@ use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
     MessageSender, NewMessage, REQUEST_EXPIRED, WorkState, Worker,
 };
+use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{
     OpenSession, PermissionMode, SESSIONS_DB_FILE, Session, SessionDatabase,
@@ -500,6 +503,22 @@ fn new_space(rig: &Rig, name: &str) -> SpaceId {
     database.spaces().create(space, TESTER).unwrap().id
 }
 
+/// Moves `project` to `space` as the owner of the hub does.
+fn move_project(rig: &Rig, project: ProjectId, space: SpaceId) {
+    let state = &rig.hub.state_dir;
+    let expected = database(state.persistent_path())
+        .spaces()
+        .revision()
+        .unwrap();
+    let edit = Edit::Hold {
+        space,
+        items: vec![(SpaceItem::Project, project.to_string())],
+        access: Some(ItemAccess::Home),
+    };
+    let config = state.persistent_path().join(CONFIG_FILE);
+    owner::edit(state, &config, expected, edit, TESTER, true).unwrap();
+}
+
 /// An agent of the space `SPACE` that sessions in General may write to, with
 /// the name they reach it by. The host of its node, the hub's own, opens none.
 fn shared_agent(rig: &Rig) -> (AgentId, String) {
@@ -742,7 +761,7 @@ fn an_agent_on_a_linked_machine_moves_with_its_project(running: bool) {
     }
 
     let space = new_space(rig, SPACE);
-    operator::move_to_space(&rig.hub.state_dir, project, space, TESTER).unwrap();
+    move_project(rig, project, space);
 
     eventually(NEVER_FOLLOWED, || {
         hub.spaces().tree().unwrap().home(SpaceItem::Agent, &agent) == space

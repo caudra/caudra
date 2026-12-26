@@ -4046,16 +4046,15 @@ fn a_prompt_sent_right_after_a_stop_at_rest_runs() {
 /// Opens a boundary in the tab's session as a profile switch does: in process at once, on a
 /// joined tab's host as it answers.
 fn switch_profile(app: &mut App, handles: &mut AgentHandles) -> TransitionReceipt {
-    handles
-        .transition_or_ask_host(
-            Swap::Profile(None),
-            Transition::Profile {
-                name: BUILTIN_PROFILE_NAME.into(),
-                profile: None,
-            },
-            app,
-        )
-        .unwrap()
+    let on_host = Transition::Profile {
+        name: BUILTIN_PROFILE_NAME.into(),
+        profile: None,
+    };
+    let Some(receipt) = handles.ask_host(on_host, app).unwrap() else {
+        return handles.transition(Swap::Profile(None), app).unwrap();
+    };
+    handles.follow_boundary(&receipt, app);
+    receipt
 }
 
 /// The tab opens a boundary while its session holds a run it picked, `automatic` a mailbox

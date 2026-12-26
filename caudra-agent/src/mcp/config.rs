@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::mem;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -20,13 +20,16 @@ use super::revocation::Revocation;
 use crate::permissions::{canonical_json_sha256, readable};
 use crate::tools::is_builtin_tool;
 use caudra_config::atomic_file::{self, AtomicFileError, Locking};
+use caudra_config::files::ENV;
 use caudra_config::interpolation::{self, Lookup};
 use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MCP_FILE, MCP_FORMAT};
 use caudra_config::migration::{self, ConfigFormat, ReadError};
 use caudra_config::spaces::SpaceContext;
 use caudra_config::toml_document::set_value;
-use caudra_config::{global_config_dir, is_valid_server_name};
+use caudra_config::{PROJECT_DIR, env_file_vars, global_config_dir, is_valid_server_name};
 use caudra_providers::provider_accounts::hub::{LentMcp, lent_mcp};
+use caudra_storage::mcp_trust::{is_project_trusted, trust_project};
+use caudra_storage::{StateDir, StorageError};
 
 const SERVERS_KEY: &str = "mcp";
 const ENABLED_KEY: &str = "enabled";
@@ -200,6 +203,8 @@ pub struct McpReviewSummary {
     pub url: Option<String>,
     pub config_source: McpConfigSource,
     pub environment_names: Vec<String>,
+    /// The names of the variables that the project's `.env` gives it.
+    pub project_env_names: Vec<String>,
     pub header_names: Vec<String>,
 }
 
@@ -261,6 +266,13 @@ impl RawServerConfig {
             transport,
         }
     }
+
+    /// Gives a project's server the variables of the project's `.env`, if it runs a command.
+    pub fn set_project_env(&mut self, env: &HashMap<String, String>) {
+        if let RawTransport::Stdio(stdio) = &mut self.transport {
+            stdio.project_env.clone_from(env);
+        }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -271,12 +283,28 @@ pub enum RawTransport {
     Http(RawHttpFields),
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct RawStdioFields {
     pub command: Vec<String>,
     #[serde(default)]
     pub environment: HashMap<String, String>,
+    /// The variables of the project's `.env`, which nothing but the project's stdio servers
+    /// gets. Those in `environment` win.
+    #[serde(skip)]
+    pub project_env: HashMap<String, String>,
+}
+
+impl RawStdioFields {
+    /// The names of every variable the server gets, sorted.
+    pub fn environment_names(&self) -> Vec<String> {
+        let names: BTreeSet<&String> = self
+            .project_env
+            .keys()
+            .chain(self.environment.keys())
+            .collect();
+        names.into_iter().cloned().collect()
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -418,7 +446,7 @@ pub fn parse_server(name: String, server: RawServerConfig) -> Result<ServerConfi
             Transport::Stdio {
                 program,
                 args: cmd.collect(),
-                environment: cfg.environment,
+                environment: cfg.project_env.into_iter().chain(cfg.environment).collect(),
             }
         }
         RawTransport::Http(cfg) => {
@@ -538,6 +566,51 @@ pub fn security_digest(server: &RawServerConfig) -> String {
     digest
 }
 
+/// What a user trusts one of a project's servers with: its definition, and the names of the
+/// variables that the project's `.env` gives it. The values of those are left out, so a renewed
+/// token needs no new trust.
+#[derive(Clone)]
+pub struct Reviewed {
+    digest: String,
+    variables: BTreeSet<String>,
+}
+
+impl Reviewed {
+    pub fn of(server: &RawServerConfig) -> Self {
+        let variables = match &server.transport {
+            RawTransport::Stdio(stdio) => stdio.project_env.keys().cloned().collect(),
+            RawTransport::Http(_) => BTreeSet::new(),
+        };
+        Self {
+            digest: security_digest(server),
+            variables,
+        }
+    }
+
+    /// Whether trust in this is trust in `fresh`, which may have fewer variables.
+    pub(super) fn covers(&self, fresh: &Self) -> bool {
+        self.digest == fresh.digest && self.variables.is_superset(&fresh.variables)
+    }
+
+    pub fn is_trusted(
+        &self,
+        state_dir: &StateDir,
+        project: &Path,
+        server: &str,
+    ) -> Result<bool, StorageError> {
+        is_project_trusted(state_dir, project, server, &self.variables, &self.digest)
+    }
+
+    pub fn trust(
+        &self,
+        state_dir: &StateDir,
+        project: &Path,
+        server: &str,
+    ) -> Result<(), StorageError> {
+        trust_project(state_dir, project, server, &self.variables, &self.digest)
+    }
+}
+
 pub fn requires_project_trust(transport: &RawTransport) -> bool {
     match transport {
         RawTransport::Stdio(_) => true,
@@ -585,6 +658,7 @@ pub fn review_summary(
             url: None,
             config_source,
             environment_names: sorted_names(&config.environment),
+            project_env_names: sorted_names(&config.project_env),
             header_names: Vec::new(),
         },
         RawTransport::Http(config) => McpReviewSummary {
@@ -592,6 +666,7 @@ pub fn review_summary(
             url: Some(safe_review_url(&config.url)),
             config_source,
             environment_names: Vec::new(),
+            project_env_names: Vec::new(),
             header_names: sorted_names(&config.headers),
         },
     }
@@ -828,14 +903,24 @@ pub(super) fn load_config_from(
             McpConfigSource::Global,
         );
     }
-    let project_path = cwd.join(".caudra").join(MCP_FILE);
-    if readable(space, cwd)(&project_path).is_ok() {
+    let project = cwd.join(PROJECT_DIR);
+    let project_path = project.join(MCP_FILE);
+    let readable = readable(space, cwd);
+    if readable(&project_path).is_ok() {
         merge_config(
             &mut merged,
             &mut errors,
             &project_path,
             McpConfigSource::Project,
         );
+        if readable(&project.join(ENV.name)).is_ok() {
+            let env = env_file_vars(&project);
+            for (name, server) in &mut merged.mcp {
+                if merged.sources.get(name) == Some(&McpConfigSource::Project) {
+                    server.set_project_env(&env);
+                }
+            }
+        }
     }
     merge_lent(&mut merged, &mut errors, lent_mcp());
     (merged, errors)
@@ -1097,7 +1182,6 @@ fn parse(content: &str, lookup: Lookup<'_>) -> Result<McpConfig, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::fs;
 
     use super::*;
@@ -1167,7 +1251,7 @@ timeout = 5000
             timeout: DEFAULT_TIMEOUT_MS,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
-                environment: HashMap::new(),
+                ..RawStdioFields::default()
             }),
         }
     }
@@ -1229,6 +1313,67 @@ timeout = 5000
 
         assert!(partial.mcp.contains_key(PROJECT_CANARY));
         assert!(errors.to_string().contains(MCP_FILE));
+    }
+
+    #[test]
+    fn a_projects_env_reaches_its_own_stdio_servers_alone() {
+        const HTTP_SERVER: &str = "remote";
+        const OWN: &str = "OWN";
+        const FROM_MCP: &str = "mcp.toml";
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        let project = root.path().join("project");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(project.join(PROJECT_DIR)).unwrap();
+        fs::write(
+            global.join(MCP_FILE),
+            format!("[mcp.{GLOBAL_SERVER}]\ncommand = ['true']\n"),
+        )
+        .unwrap();
+        fs::write(
+            project.join(PROJECT_DIR).join(MCP_FILE),
+            format!(
+                "[mcp.{PROJECT_CANARY}]\ncommand = ['true']\nenvironment = {{ {OWN} = '{FROM_MCP}' }}\n[mcp.{HTTP_SERVER}]\nurl = '{LENT_URL}'\n"
+            ),
+        )
+        .unwrap();
+        let load = |token: &str| {
+            fs::write(
+                project.join(PROJECT_DIR).join(ENV.name),
+                format!("{OWN}={token}\n{TOKEN_VARIABLE}={token}\n"),
+            )
+            .unwrap();
+            let (config, errors) =
+                load_config_from(&project, Some(&global), &SpaceContext::detached());
+            assert!(errors.is_empty(), "{errors}");
+            config
+        };
+
+        let config = load(TOKEN_VALUE);
+
+        let environment = |server: &str| {
+            let raw = config.mcp[server].clone();
+            match parse_server(server.to_owned(), raw).unwrap().transport {
+                Transport::Stdio { environment, .. } => environment,
+                Transport::Http { headers, .. } => headers,
+            }
+        };
+        let given = [(OWN, FROM_MCP), (TOKEN_VARIABLE, TOKEN_VALUE)]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(environment(PROJECT_CANARY), HashMap::from(given));
+        for other in [GLOBAL_SERVER, HTTP_SERVER] {
+            assert_eq!(environment(other), HashMap::new());
+        }
+        let review = review_summary(
+            &config.mcp[PROJECT_CANARY].transport,
+            McpConfigSource::Project,
+        );
+        assert_eq!(review.environment_names, [OWN]);
+        assert_eq!(review.project_env_names, [TOKEN_VARIABLE, OWN]);
+        assert_eq!(
+            load("rotated").authority(PROJECT_CANARY),
+            config.authority(PROJECT_CANARY)
+        );
     }
 
     fn lent_server(name: &str) -> LentMcpServer {
@@ -1611,6 +1756,7 @@ command = ["project"]
                 ("TOKEN".into(), "environment-secret".into()),
                 ("MODE".into(), "readonly".into()),
             ]),
+            ..RawStdioFields::default()
         });
         let summary = review_summary(&stdio, McpConfigSource::Project);
         assert_eq!(summary.command, Some(vec!["runner".into(), "serve".into()]));

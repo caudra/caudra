@@ -10,7 +10,8 @@
 //! when it explicitly calls `view_image`.
 
 use std::borrow::Cow;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,8 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{Price, SpaceContext};
 use caudra_providers::images::{
     GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImagePricing, ImageRequest, ImageSize,
-    ImageUsage, generate, image_cost, image_entry, image_pricing, resolve_backend, select,
+    ImageUsage, chat_cost, generate, image_cost, image_entry, image_pricing, resolve_backend,
+    select,
 };
 use caudra_providers::spending::{self, Charge};
 use caudra_providers::{AgentError, Billing, ImageMediaType, ImageSource, TokenUsage};
@@ -463,7 +465,9 @@ impl<'a> Booking<'a> {
             0 => tokens_of_pixels(usage.output_pixels).into(),
             tokens => tokens,
         };
-        let spend = SpaceSpend::new(cost(Billing::Api).usd().unwrap_or_default(), counted);
+        let image = cost(Billing::Api).usd().unwrap_or_default();
+        let chat = chat_cost(&usage.chat).unwrap_or_default();
+        let spend = SpaceSpend::new(image + chat, counted + usage.chat.context_tokens());
         let cost = cost(self.endpoint.billing);
         self.ctx.json_repair.record_spend(ToolSpend {
             usage: tokens,
@@ -529,11 +533,13 @@ fn save(
     store: Option<&MediaStore>,
 ) -> Result<ToolOutput, String> {
     if let Some(parent) = Path::new(requested).parent() {
-        std::fs::create_dir_all(parent)
+        fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let saved = non_overwriting_path(requested)?;
-    std::fs::write(&saved, bytes).map_err(|e| format!("cannot write {saved}: {e}"))?;
+    File::create_new(&saved)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| format!("cannot write {saved}: {e}"))?;
 
     let mut message = format!("{SAVED} {}. {note} {VIEW_HINT}", relative_path(&saved, cwd));
     if saved != requested {
@@ -558,9 +564,11 @@ fn save(
 }
 
 /// Generations are expensive and unreproducible, so an existing file is never
-/// clobbered: `art.png` becomes `art-v2.png`, then `art-v3.png`.
+/// clobbered: `art.png` becomes `art-v2.png`, then `art-v3.png`. A link takes
+/// its name even when it leads nowhere.
 fn non_overwriting_path(requested: &str) -> Result<String, String> {
-    if !Path::new(requested).exists() {
+    let is_taken = |path: &Path| fs::symlink_metadata(path).is_ok();
+    if !is_taken(Path::new(requested)) {
         return Ok(requested.to_owned());
     }
     let path = Path::new(requested);
@@ -576,7 +584,7 @@ fn non_overwriting_path(requested: &str) -> Result<String, String> {
 
     for version in 2..=MAX_VERSION {
         let candidate = dir.join(format!("{stem}-v{version}.{ext}"));
-        if !candidate.exists() {
+        if !is_taken(&candidate) {
             return Ok(candidate.to_string_lossy().into_owned());
         }
     }
@@ -656,6 +664,21 @@ mod tests {
         let picked = non_overwriting_path(&requested).unwrap();
 
         assert_eq!(picked, dir.path().join("art-v4.png").to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_file_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let requested = dir.path().join("art.png");
+        let elsewhere = dir.path().join("elsewhere.png");
+        std::os::unix::fs::symlink(&elsewhere, &requested).unwrap();
+        let requested = requested.to_string_lossy();
+
+        let output = save(&requested, dir.path(), &png(1, 1), provenance(), NOTE, None).unwrap();
+
+        assert!(saved_image(&output).0.ends_with("art-v2.png"), "{output:?}");
+        assert!(!elsewhere.exists());
     }
 
     #[test]
@@ -893,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_space_pays_the_list_price_of_an_image_a_plan_covers() {
+    fn a_space_pays_the_list_prices_of_an_image_a_plan_covers() {
         let directory = tempfile::tempdir().unwrap();
         let state = StateDir::from_path(directory.path().to_path_buf());
         let mut ctx = stub_ctx(&AgentMode::Build);
@@ -904,6 +927,11 @@ mod tests {
         let usage = ImageUsage {
             images: 1,
             output_pixels: USUAL_PIXELS,
+            chat: TokenUsage {
+                input: 1_000,
+                output: 200,
+                ..TokenUsage::default()
+            },
             ..ImageUsage::default()
         };
         let (cost, charge) = booking.book(request.model, &usage);
@@ -915,8 +943,19 @@ mod tests {
             .spend(&[GENERAL].into(), 0..u32::MAX.into())
             .unwrap();
         assert_eq!(cost, ImageCost::Subscription);
-        assert!(spent.micros > 0);
-        assert_eq!(spent.tokens, u64::from(tokens_of_pixels(USUAL_PIXELS)));
+        let models = [request.model];
+        let image = image_cost(
+            &endpoint.backend,
+            &models,
+            None,
+            &usage,
+            Billing::Api,
+            Timestamp::now(),
+        );
+        let (image, chat) = (image.usd().unwrap(), chat_cost(&usage.chat).unwrap());
+        assert!(image > 0.0 && chat > 0.0);
+        let tokens = u64::from(tokens_of_pixels(USUAL_PIXELS)) + usage.chat.context_tokens();
+        assert_eq!(spent, SpaceSpend::new(image + chat, tokens));
     }
 
     #[test_case(serde_json::json!({"models": {"images": {"only": ["openai/*"]}}}), false; "a_model_the_space_blocks")]

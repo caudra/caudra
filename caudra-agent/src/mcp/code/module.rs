@@ -403,7 +403,7 @@ impl McpModule {
         let identity = Some((binding.subject().clone(), PermissionExecutorKind::Mcp));
         let read_only = binding.read_only();
         let row = CodeCall {
-            server,
+            server: server.clone(),
             tool: tool.name.clone(),
             called_as: format!("{namespace}{SEPARATOR}{method}"),
             title: tool.title.clone(),
@@ -418,7 +418,11 @@ impl McpModule {
                     child.live_sink.clone(),
                     child.cancel.clone(),
                 );
-                match binding.call(&input, &scope).await {
+                let called = async {
+                    session.check_open(&server)?;
+                    binding.call(&input, &scope).await
+                };
+                match called.await {
                     Ok(output) if output.is_error => {
                         Err(CallFailure::from(binding.reported_error(&output)).with_output(output))
                     }

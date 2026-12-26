@@ -815,6 +815,11 @@ impl Server {
         let idle = false;
         #[cfg(test)]
         let idle = access.idle;
+        if let Some(config) = &config_path
+            && !idle
+        {
+            spaces::hand_over_leftovers(&state_dir, config);
+        }
         if let Ok(links) = &links
             && !idle
         {

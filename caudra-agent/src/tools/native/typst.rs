@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use caudra_config::ToolKey;
@@ -893,6 +893,24 @@ impl ToolInvocation for TypstCall {
     }
 }
 
+/// Refuses `access` to `files` where the agent's space does not open them.
+async fn check_open(
+    ctx: &ToolContext,
+    files: &[PathBuf],
+    access: PermissionResourceAccess,
+) -> Result<(), ToolError> {
+    let accesses: Vec<(&Path, PermissionResourceAccess)> = files
+        .iter()
+        .map(|file| (file.as_path(), access.clone()))
+        .collect();
+    let cwd = ctx.permissions.project_cwd();
+    let intent = filesystem_intent(PermissionResourceKind::File, &accesses, &cwd);
+    let permissions = Arc::clone(&ctx.permissions);
+    smol::unblock(move || permissions.check_walls(&intent.resources))
+        .await
+        .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))
+}
+
 impl TypstCall {
     async fn run(
         &self,
@@ -1101,7 +1119,7 @@ impl TypstCall {
 
     /// Asks to read the files `compiled` opened that no earlier compilation of this call did, each
     /// by the path it was opened at once its links resolved, so a rule on the file holds whatever
-    /// name the document uses.
+    /// name the document uses. Whether a file closed to the agent's space is there stays untold.
     async fn ask_reads(
         &self,
         ctx: &ToolContext,
@@ -1109,6 +1127,12 @@ impl TypstCall {
         compiled: &Compiled,
         read: &mut Vec<PathBuf>,
     ) -> Result<(), ToolError> {
+        let named: Vec<PathBuf> = compiled
+            .files
+            .iter()
+            .map(|file| target.root.join(file))
+            .collect();
+        check_open(ctx, &named, PermissionResourceAccess::Read).await?;
         let unasked: Vec<PathBuf> = compiled
             .opened
             .iter()
@@ -1176,14 +1200,18 @@ impl TypstCall {
 
     /// Asks to write `outputs` and holds them from other calls while they are written, when the
     /// output path named pages, so dispatch knew no file before the call ran. A path that named
-    /// one file was asked and held before.
+    /// one file was asked and held before, and may have closed to the agent's space since.
     async fn claim_outputs(
         &self,
         ctx: &ToolContext,
         target: &Target,
         outputs: &[PathBuf],
     ) -> Result<Option<PathGuards>, ToolError> {
-        if outputs.is_empty() || target.known_out().is_some() {
+        if outputs.is_empty() {
+            return Ok(None);
+        }
+        if target.known_out().is_some() {
+            check_open(ctx, outputs, PermissionResourceAccess::Write).await?;
             return Ok(None);
         }
         if let Some(reason) = outputs
@@ -1634,10 +1662,12 @@ pub(super) fn keep(store: &MediaStore, bytes: &[u8]) -> Result<StoredMedia, Tool
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
 
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_storage::StateDir;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, ItemKind};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_typst::templates::{EXISTS, OUTSIDE as NOT_IN_PROJECT};
     use flume::Receiver;
@@ -1649,6 +1679,7 @@ mod tests {
     use crate::code::hosted::HostedCall;
     use crate::code::typst::skill::package_block;
     use crate::permissions::{PermissionAnswer, PermissionManager};
+    use crate::spaces::tests::Fixture;
     use crate::tools::test_support::{stub_ctx_asking, stub_ctx_in};
     use crate::types::ToolDoneEvent;
     use crate::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -1751,6 +1782,12 @@ mod tests {
                 root,
                 ctx,
             }
+        }
+
+        /// Puts the agent into `space`.
+        fn enter(&mut self, space: SpaceContext) {
+            self.ctx.permissions.enter(&space);
+            self.ctx.space = space;
         }
 
         fn call(&self, input: Value) -> Result<(TypstOutput, Value), ToolError> {
@@ -1894,6 +1931,24 @@ mod tests {
             .unwrap();
         assert_eq!(output.errors, 1, "{}", output.text);
         assert_eq!(project.files(), [MAIN]);
+    }
+
+    #[test]
+    fn a_document_is_told_nothing_of_a_file_closed_to_its_space() {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let closed = spaces.others_inside().join(DATA);
+        let main = spaces.cwd.join(MAIN);
+        let named = closed.strip_prefix(&spaces.cwd).unwrap().display();
+        fs::write(&main, format!("#read(\"{named}\")")).unwrap();
+        let mut project = Project::new(ONE_PAGE);
+        project.enter(spaces.context(spaces.home));
+        let check = || {
+            let error = project.call(json!({"action": "check", "path": main}));
+            error.unwrap_err().message
+        };
+        let missing = check();
+        fs::write(&closed, CHAPTER_TEXT).unwrap();
+        assert_eq!(check(), missing);
     }
 
     #[test]
@@ -2275,6 +2330,32 @@ mod tests {
                 assert!(!cached(&packages[1]));
             }
         }
+    }
+
+    /// The user stops sharing a project with the agent's space while the call asks for a package.
+    #[test_case("caudra-test-closed-main", |shared| json!({"action": "check", "path": shared.join(MAIN)}) ; "the_document")]
+    #[test_case("caudra-test-closed-out", |shared| json!({"action": "compile", "path": MAIN, "out": shared.join(PDF)}) ; "the_output")]
+    fn a_file_that_closes_during_the_call_is_left_alone(prefix: &str, input: fn(&Path) -> Value) {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let item = spaces.project.to_string();
+        spaces.share(ItemKind::Project, &item, Some(Access::Use));
+        let (mut project, events) = using_outer(&fake_packages(prefix), Vec::new());
+        project.enter(spaces.context(spaces.other));
+        fs::copy(project.root.join(MAIN), spaces.cwd.join(MAIN)).unwrap();
+        let call = TypstCall::parse(&input(&spaces.cwd)).unwrap();
+        let ctx = project.ctx.clone();
+        let running = smol::spawn(async move { call.run(&ctx, fake_download).await });
+        let request = loop {
+            if let AgentEvent::PermissionRequest(request) = events.recv().unwrap().event {
+                break request;
+            }
+        };
+        spaces.share(ItemKind::Project, &item, None);
+        let permissions = &project.ctx.permissions;
+        assert!(permissions.answer(&request.id, PermissionAnswer::AllowOnce));
+        let error = smol::block_on(running).unwrap_err();
+        assert_eq!(error.failure, ToolFailure::Denied, "{}", error.message);
+        assert!(!spaces.cwd.join(PDF).exists());
     }
 
     /// A document that imports two missing packages itself asks for each, though the user

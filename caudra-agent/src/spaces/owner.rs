@@ -38,7 +38,8 @@ use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
 use crate::memory::visibility::shared_rows;
-use crate::projects::operator::{SessionsByFolder, by_folder, move_with, working_on};
+use crate::projects::BoundFolders;
+use crate::projects::operator::{SessionsByFolder, by_folder, move_to_space, working_on};
 use crate::secrets::scope::{
     DroppedSecret, hand_over_leftovers, hand_over_remembered, stays_behind,
 };
@@ -518,12 +519,13 @@ impl<'a> Editor<'a> {
                 if !self.undone.iter().all(|made| self.remains(made)) {
                     return Err(SpaceError::Changed.into());
                 }
+                let folders = self.folders_of_undone()?;
                 let mut returning = BTreeSet::new();
                 for project in self.undone.iter().filter_map(project_in) {
-                    returning.extend(working_on(self.database, &self.sessions, project, None)?);
+                    returning.extend(working_on(&folders, &self.sessions, project, None));
                 }
                 spaces.undo(change, &returning, self.actor)?;
-                self.bring_later_sessions(spaces, before)?;
+                self.bring_later_sessions(spaces, before, &folders)?;
                 return Ok((None, removed));
             }
         };
@@ -553,8 +555,24 @@ impl<'a> Editor<'a> {
     }
 
     fn move_projects(&self, projects: &[ProjectId], space: SpaceId) -> Result<(), OwnerError> {
-        move_with(self.database, &self.sessions, projects, space, self.actor)?;
+        move_to_space(self.database, &self.sessions, projects, space, self.actor)?;
         Ok(())
+    }
+
+    /// The folders of this machine. One that counted as confirmed before or
+    /// after the change that is taken back does so here, because what is inside
+    /// it went along with its project.
+    fn folders_of_undone(&self) -> Result<BoundFolders, OwnerError> {
+        let mut folders = BoundFolders::read(&self.database.project_registry())?;
+        for made in &self.undone {
+            if let Change::Folder {
+                folder, project, ..
+            } = &made.change
+            {
+                folders.confirm(folder, *project);
+            }
+        }
+        Ok(folders)
     }
 
     /// After an undo, moves the sessions that started on a project in the space
@@ -564,6 +582,7 @@ impl<'a> Editor<'a> {
         &self,
         spaces: &Spaces<'_>,
         before: &SpaceTree,
+        folders: &BoundFolders,
     ) -> Result<(), OwnerError> {
         let now = spaces.tree()?;
         for made in &self.undone {
@@ -575,7 +594,7 @@ impl<'a> Editor<'a> {
             if now.access(left, ItemKind::Project, &item).is_some() {
                 continue;
             }
-            let mut later = working_on(self.database, &self.sessions, project, Some(left))?;
+            let mut later = working_on(folders, &self.sessions, project, Some(left));
             let started_there = |started| started > made.at_ms;
             later.retain(|session| session.created_ms().is_some_and(started_there));
             let home = now.home(ItemKind::Project, &item);
@@ -1221,6 +1240,7 @@ mod tests {
     use crate::code::output::CALL_SOURCE;
     use crate::memory::collections::tests::everywhere_in;
     use crate::projects;
+    use crate::secrets::scope::delete_remembered;
     use crate::spaces::tests::{self, Fixture, OTHER, OUTER, PROJECT, settle};
     use crate::tools::SHELL_TOOL_NAME;
 
@@ -1631,7 +1651,9 @@ mod tests {
     #[test]
     fn secrets_that_could_not_move_go_with_a_later_deletion() {
         let fixture = Fixture::new(DecidedBy::Operator);
-        remember(&fixture, fixture.home, SECRET, VALUE);
+        for name in [SECRET, SAME_SECRET] {
+            remember(&fixture, fixture.home, name, VALUE);
+        }
         remember(&fixture, fixture.other, OTHER_SECRET, OTHER_VALUE);
         let in_the_way = remembered_path(&fixture.state, SECRET).unwrap();
         fs::create_dir_all(&in_the_way).unwrap();
@@ -1648,6 +1670,9 @@ mod tests {
             matches!(&told[..], [told] if told.starts_with(NOT_MOVED)),
             "{told:?}"
         );
+        let moved = remembered(&fixture, GENERAL, SAME_SECRET);
+        assert_eq!(moved.as_deref(), Some(VALUE));
+        delete_remembered(&fixture.state, &config(&fixture.state), SAME_SECRET).unwrap();
         assert!(delete(fixture.other).is_empty());
         let moved = remembered(&fixture, GENERAL, OTHER_SECRET);
         assert_eq!(moved.as_deref(), Some(OTHER_VALUE));
@@ -1659,6 +1684,7 @@ mod tests {
         let moved = remembered(&fixture, GENERAL, SECRET);
         assert_eq!(moved.as_deref(), Some(VALUE));
         assert_eq!(remembered(&fixture, fixture.home, SECRET), None);
+        assert_eq!(remembered(&fixture, GENERAL, SAME_SECRET), None);
     }
 
     #[test]
@@ -1757,6 +1783,35 @@ mod tests {
         assert_eq!(sessions, [OUTER, OUTER, OTHER, OTHER, OTHER]);
     }
 
+    /// Nothing binds the folder `src` in the matched one.
+    #[test]
+    fn a_session_inside_a_matched_folder_follows_a_move_and_every_undo() {
+        let fixture = Fixture::new(DecidedBy::Auto);
+        let inside = fixture.cwd.join("src");
+        fs::create_dir(&inside).unwrap();
+        let database = open(&fixture.state).unwrap();
+        let project = fixture.project.to_string();
+        let mut edit = take(fixture.other, ItemKind::Project, &project);
+        let mut sessions = Vec::new();
+        let (home, other) = (fixture.home, fixture.other);
+        for (from, to) in [(home, other), (other, home), (home, other)] {
+            let session = store_session(&fixture, from);
+            change_session(&fixture.state, session, |session| {
+                session.cwd = inside.to_str().unwrap().to_owned();
+            });
+            sessions.push(session);
+
+            let change = made(&fixture.state, edit, true).unwrap().change.unwrap();
+
+            for session in &sessions {
+                let space = database.spaces().session_space(*session).unwrap();
+                assert_eq!(space, Some(to));
+            }
+            outwait_newest_change(&fixture.state);
+            edit = Edit::Undo { change };
+        }
+    }
+
     #[test]
     fn undoing_a_move_gives_a_folder_back_to_who_matched_it() {
         let fixture = Fixture::new(DecidedBy::Auto);
@@ -1791,7 +1846,7 @@ mod tests {
     #[test_case(false, true; "the_outer_one_first_to_a_new_space")]
     #[test_case(true, true; "the_inner_one_first_to_a_new_space")]
     fn a_folder_that_moves_with_the_one_around_it_is_confirmed(reversed: bool, created: bool) {
-        let fixture = Fixture::new(DecidedBy::Operator);
+        let fixture = Fixture::new(DecidedBy::Auto);
         let inner = fixture.cwd.join("src");
         fs::create_dir(&inner).unwrap();
         let inside = settle(&fixture.state, &inner, fixture.home, DecidedBy::Auto);
@@ -1819,8 +1874,10 @@ mod tests {
         };
         made(&fixture.state, edit, true).unwrap();
 
-        let folder = projects::status(&fixture.state, &inner).unwrap().unwrap();
-        assert_eq!(folder.decision.decided_by, Some(DecidedBy::Operator));
+        for folder in [&fixture.cwd, &inner] {
+            let folder = projects::status(&fixture.state, folder).unwrap().unwrap();
+            assert_eq!(folder.decision.decided_by, Some(DecidedBy::Operator));
+        }
     }
 
     fn create_item(state: &StateDir, kind: ItemKind) {

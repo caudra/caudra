@@ -159,45 +159,22 @@ pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(),
     })
 }
 
-/// Moves `project` to `space`, with the sessions of its former space that
-/// worked in its folders on this machine, and returns how many moved. Those of
-/// a space it was only shared with stay there. A folder that was matched to the
-/// project counts as confirmed from then on, so nothing asks about it again.
-/// One that holds a folder of a third space, which that would open, is
-/// confirmed only where a folder around it that the user bound would keep it
-/// open to another space. `General` is no such space, because every project
-/// folder is open to it. Blocks on storage and on git.
-pub fn move_to_space(
-    state: &StateDir,
-    project: ProjectId,
-    space: SpaceId,
-    actor: &str,
-) -> Result<usize, ProjectsError> {
-    move_in(&open(state)?, project, space, actor)
-}
-
-/// [`move_to_space`] in a database that is open already.
-pub fn move_in(
-    database: &SessionDatabase,
-    project: ProjectId,
-    space: SpaceId,
-    actor: &str,
-) -> Result<usize, ProjectsError> {
-    let sessions = sessions_by_folder(database)?;
-    Ok(move_with(database, &sessions, &[project], space, actor)?)
-}
-
-/// [`move_to_space`] for several projects, and for a caller that asked git for
-/// the `sessions` of every folder before its own transaction. All of them are
-/// in `space` before anything looks at a folder, so their order does not
-/// matter.
-pub(crate) fn move_with(
+/// Moves `projects` to `space`, each with those of the `sessions` of its former
+/// space that worked in its folders. Those of a space it was only shared with
+/// stay there. A folder that was matched to one of them counts as confirmed
+/// from then on, so nothing asks about it again. One that holds a folder of
+/// another space, which that would open, is confirmed only where a folder
+/// around it that the user bound would keep it open to another space. `General`
+/// is no such space, because every project folder is open to it. All `projects`
+/// are in `space` before anything looks at a folder, so none of them counts as
+/// another space's.
+pub(crate) fn move_to_space(
     database: &SessionDatabase,
     sessions: &SessionsByFolder,
     projects: &[ProjectId],
     space: SpaceId,
     actor: &str,
-) -> Result<usize, ProjectRegistryError> {
+) -> Result<(), ProjectRegistryError> {
     let registry = database.project_registry();
     database.spaces().atomically(|spaces| {
         let before = spaces.tree()?;
@@ -208,11 +185,10 @@ pub(crate) fn move_with(
             spaces.set_home(ItemKind::Project, &item, space, actor)?;
             moved.push((project, before.home(ItemKind::Project, &item)));
         }
-        let mut along = 0;
         for (project, former) in moved {
-            along += bring_along(database, sessions, project, former, space, actor)?;
+            bring_along(database, sessions, project, former, space, actor)?;
         }
-        Ok(along)
+        Ok(())
     })
 }
 
@@ -240,7 +216,7 @@ where
             && own.home(held.kind, &held.item) != held.space
     });
     let sessions = if moves {
-        sessions_by_folder(database)?
+        by_folder(database, |_| true)?
     } else {
         SessionsByFolder::new()
     };
@@ -266,7 +242,7 @@ fn bring_along(
     former: SpaceId,
     space: SpaceId,
     actor: &str,
-) -> Result<usize, ProjectRegistryError> {
+) -> Result<(), ProjectRegistryError> {
     let registry = database.project_registry();
     let spaces = database.spaces();
     let tree = spaces.tree()?;
@@ -293,20 +269,21 @@ fn bring_along(
             spaces.decide_folder(folder.local_id, project, decided, confirmed, actor)?;
         }
     }
-    let along = working_on(database, sessions, project, Some(former))?;
-    Ok(spaces.move_sessions(&along, space, actor)?)
+    let folders = BoundFolders::read(&registry)?;
+    let along = working_on(&folders, sessions, project, Some(former));
+    spaces.move_sessions(&along, space, actor)?;
+    Ok(())
 }
 
 /// Those of `sessions` whose folder belongs to `project`, in `space` where one
 /// is given.
 pub(crate) fn working_on(
-    database: &SessionDatabase,
+    folders: &BoundFolders,
     sessions: &SessionsByFolder,
     project: ProjectId,
     space: Option<SpaceId>,
-) -> Result<Vec<SessionId>, ProjectRegistryError> {
-    let folders = BoundFolders::read(&database.project_registry())?;
-    Ok(sessions
+) -> Vec<SessionId> {
+    sessions
         .iter()
         .filter(|((local_id, place, held_by), _)| {
             space.is_none_or(|space| space == *held_by)
@@ -314,13 +291,7 @@ pub(crate) fn working_on(
         })
         .flat_map(|(_, sessions)| sessions)
         .copied()
-        .collect())
-}
-
-fn sessions_by_folder(
-    database: &SessionDatabase,
-) -> Result<SessionsByFolder, ProjectRegistryError> {
-    by_folder(database, |_| true)
+        .collect()
 }
 
 /// The sessions of this machine that are `wanted`. Blocks on storage and on

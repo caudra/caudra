@@ -23,10 +23,11 @@ pub use backend::{
 };
 pub use caudra_models::{ImageModel, ImagePricing};
 pub use pricing::{ImageCost, image_cost, image_entry, image_pricing, price_summary};
+pub use responses::chat_cost;
 pub use size::{ImageSize, SizeTier};
 
 use crate::AgentError;
-use crate::model::Billing;
+use crate::model::{Billing, TokenUsage};
 use crate::types::{ImageMediaType, ImageSource};
 
 /// One image to generate, in backend-neutral terms. Adapters map what their
@@ -68,6 +69,8 @@ pub struct ImageUsage {
     /// The units the backend billed, in its model's price unit, when it
     /// states them.
     pub billable_units: Option<f64>,
+    /// What the chat model used that ran the request, on a backend with one.
+    pub chat: TokenUsage,
 }
 
 /// A backend with its credential resolved, ready to send.

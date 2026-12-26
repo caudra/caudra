@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 #[cfg(test)]
 use async_lock::{MutexGuard as AsyncMutexGuard, Semaphore};
+use caudra_config::limits::LimitPart;
 use caudra_providers::{
     ContentBlock, HistoryItem, Message, Role, TaskEventOrigin, project_messages,
 };
@@ -49,6 +50,7 @@ use self::transcript::{
 
 #[cfg(debug_assertions)]
 use crate::AgentMode;
+use crate::tools::TASK_TOOL_NAME;
 #[cfg(debug_assertions)]
 use crate::tools::native::plan::PlanTarget;
 use crate::{
@@ -3296,7 +3298,7 @@ impl BackgroundTasks {
     /// Picks a task the previous process left interrupted back up in the
     /// background, from the transcript it saved, with `prompt` as its next
     /// turn. A foreground task resumes in the background too: whoever waited
-    /// on it is gone.
+    /// on it is gone. A space that blocks tasks by now gets none back.
     pub async fn resume_interrupted(
         &self,
         ctx: &ToolContext,
@@ -3304,16 +3306,21 @@ impl BackgroundTasks {
         request_id: String,
         prompt: String,
     ) -> Result<TaskCard, String> {
-        let restarted = self
-            .continue_task(
-                ctx,
-                Continuation::Restart(job),
-                &job.task_id,
-                &job.label,
-                request_id,
-                prompt,
-            )
-            .await;
+        let allowed = ctx.space.check_listed(LimitPart::Tool, TASK_TOOL_NAME);
+        let restarted = match allowed {
+            Ok(()) => {
+                self.continue_task(
+                    ctx,
+                    Continuation::Restart(job),
+                    &job.task_id,
+                    &job.label,
+                    request_id,
+                    prompt,
+                )
+                .await
+            }
+            Err(refusal) => Err(refusal.to_string()),
+        };
         #[cfg(debug_assertions)]
         self.0
             .restarts

@@ -22,17 +22,19 @@ Download [`caudra.example.toml`](/docs/caudra.example.toml).
 # brackets, such as <string>, marks a setting that has no default. The global
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
-# [experimental], [hooks], [agent.shell_env], [images], [web], [websearch],
-# [browser], [link], [memory], [projects], and the ones marked global-only.
+# [experimental], [hooks], [agent.shell_env], [storage.retention], [images],
+# [web], [websearch], [browser], [link], [memory], [projects], and the ones
+# marked global-only. Its [telemetry] may only hold enabled = false.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
 # rules for tools and MCP servers), mcp.toml (MCP servers), providers.toml
 # (model providers, their models, and their accounts), init.lua (Lua code that
-# sets up plugins), .env (environment variables, such as API keys, for any the
-# environment does not set), commands/ (custom slash commands, one Markdown
-# file each). `caudra config files` shows where each one lives, and
-# `caudra config example FILE` prints the reference of a TOML file.
+# sets up plugins), .env (environment variables, such as API keys, which in a
+# project reach only the stdio servers of its mcp.toml), commands/ (custom
+# slash commands, one Markdown file each). `caudra config files` shows where
+# each one lives, and `caudra config example FILE` prints the reference of a
+# TOML file.
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
@@ -834,11 +836,11 @@ version = 14
 
 [storage]
 
-# Max total log size (MB).
+# Max total log size (MB). Global config only.
 # Type: u64, at least 1.
 # max_log_bytes_mb = 200
 
-# Max number of log files to keep.
+# Max number of log files to keep. Global config only.
 # Type: u32, at least 1.
 # max_log_files = 10
 
@@ -853,7 +855,7 @@ version = 14
 # Type: string.
 # log_level = "info"
 
-# Number of input history entries to retain.
+# Number of input history entries to retain. Global config only.
 # Type: usize, at least 10.
 # input_history_size = 100
 

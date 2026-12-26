@@ -35,44 +35,27 @@ pub struct HostVariable {
     pub source: EnvSource,
 }
 
-/// Every variable this process sees. [`EnvSource::ProjectEnvFile`] marks a name only the
-/// project's `.env` set, which no shell command receives.
+/// Every variable this process sees.
 pub fn host_environment() -> BTreeMap<String, HostVariable> {
-    let mut variables: BTreeMap<String, HostVariable> = std::env::vars_os()
-        .filter_map(|(name, value)| {
-            Some((
-                name.into_string().ok()?,
-                HostVariable {
-                    value: value.to_string_lossy().into_owned(),
-                    source: EnvSource::ProjectEnvFile,
-                },
-            ))
+    shell_visible_environment()
+        .into_iter()
+        .map(|(name, value)| {
+            let source = env_source(&name);
+            let value = value.to_string_lossy().into_owned();
+            (name, HostVariable { value, source })
         })
-        .collect();
-    for (name, value) in shell_visible_environment() {
-        let source = match env_source(&name) {
-            EnvSource::GlobalEnvFile => EnvSource::GlobalEnvFile,
-            EnvSource::Process | EnvSource::ProjectEnvFile => EnvSource::Process,
-        };
-        let value = value.to_string_lossy().into_owned();
-        variables.insert(name, HostVariable { value, source });
-    }
-    variables
+        .collect()
 }
 
-/// Whether the host variable `name`, from `source` or absent, would reach a shell command if a
-/// pattern matched it.
-pub fn is_forwardable(name: &str, source: Option<EnvSource>) -> bool {
-    !is_shell_startup_variable(name)
-        && source.is_some_and(|source| source != EnvSource::ProjectEnvFile)
+/// Whether a shell command would get the variable `name` of `host` if a pattern matched it.
+pub fn is_forwardable(name: &str, host: &BTreeMap<String, HostVariable>) -> bool {
+    !is_shell_startup_variable(name) && host.contains_key(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unforwardable {
     InvalidName,
-    /// Only the project's `.env` sets it, and a repository cannot choose forwarded values.
-    ProjectEnvFile,
     /// It decides how Bash starts.
     BashStartup,
 }
@@ -93,13 +76,10 @@ pub enum Forwarding {
     Unforwardable(Unforwardable),
 }
 
-/// How `patterns` treat the host variable `name` from `source`.
-pub fn forwarding(name: &str, source: EnvSource, patterns: &[EnvPattern]) -> Forwarding {
+/// How `patterns` treat the host variable `name`.
+pub fn forwarding(name: &str, patterns: &[EnvPattern]) -> Forwarding {
     if !is_valid_variable_name(name) {
         return Forwarding::Unforwardable(Unforwardable::InvalidName);
-    }
-    if source == EnvSource::ProjectEnvFile {
-        return Forwarding::Unforwardable(Unforwardable::ProjectEnvFile);
     }
     if is_shell_startup_variable(name) {
         return Forwarding::Unforwardable(Unforwardable::BashStartup);
@@ -136,16 +116,14 @@ pub enum PassMatches {
 }
 
 pub fn pass_matches(raw: &str, host: &BTreeMap<String, HostVariable>) -> PassMatches {
-    let forwardable =
-        |name: &str| is_forwardable(name, host.get(name).map(|variable| variable.source));
     match EnvPattern::parse(raw) {
-        Ok(EnvPattern::Exact(name)) => match forwardable(&name) {
+        Ok(EnvPattern::Exact(name)) => match is_forwardable(&name, host) {
             true => PassMatches::Present,
             false => PassMatches::Absent,
         },
         Ok(pattern) => PassMatches::Names(
             host.keys()
-                .filter(|name| pattern.matches(name) && forwardable(name))
+                .filter(|name| pattern.matches(name) && is_forwardable(name, host))
                 .count(),
         ),
         Err(_) => PassMatches::Invalid,
@@ -305,7 +283,7 @@ impl EnvReport {
             .map(|(name, variable)| HostRow {
                 name: name.clone(),
                 source: variable.source,
-                forwarding: forwarding(name, variable.source, &patterns),
+                forwarding: forwarding(name, &patterns),
             })
             .collect();
         let lent = hub_rows(file, state_dir, secrets, host, hub);
@@ -354,7 +332,7 @@ pub fn hub_rows(
         .iter()
         .filter_map(|raw| EnvPattern::parse(raw).ok())
         .collect();
-    let visible = |name: &str| is_forwardable(name, host.get(name).map(|variable| variable.source));
+    let visible = |name: &str| is_forwardable(name, host);
     hub.rows(&OwnValues {
         patterns: &patterns,
         set: file.set(),
@@ -444,7 +422,7 @@ mod tests {
     const SESSION: &str = "session-canary";
     const HOST_NAME: &str = "MY_TOOL_FLAG";
     const HOST_VALUE: &str = "host-canary";
-    const PROJECT_NAME: &str = "PROJECT_ONLY";
+    const UNSEEN_NAME: &str = "UNSEEN_ONLY";
     const PREFIXED_NAME: &str = "KUBE_CONTEXT";
     const PREFIX: &str = "KUBE_*";
     const LENT_NAME: &str = "LENT_ONLY";
@@ -489,7 +467,6 @@ mod tests {
             let host = BTreeMap::from([
                 host(HOST_NAME, EnvSource::Process),
                 host(PREFIXED_NAME, EnvSource::GlobalEnvFile),
-                host(PROJECT_NAME, EnvSource::ProjectEnvFile),
                 host(LITERAL_NAME, EnvSource::Process),
             ]);
             let listed = list_session_secrets(&self.state).unwrap();
@@ -585,10 +562,6 @@ mod tests {
                     Forwarding::Prefix(EnvPattern::parse(PREFIX).unwrap())
                 ),
                 (HOST_NAME, Forwarding::Listed),
-                (
-                    PROJECT_NAME,
-                    Forwarding::Unforwardable(Unforwardable::ProjectEnvFile)
-                ),
             ]
         );
         assert_eq!(
@@ -606,7 +579,7 @@ mod tests {
     #[test_case(LITERAL_NAME, LentStatus::Overridden(OwnSource::Set); "set")]
     #[test_case(REMEMBERED_NAME, LentStatus::Overridden(OwnSource::Secret); "remembered")]
     #[test_case(HOST_NAME, LentStatus::Overridden(OwnSource::Forwarded); "forwarded")]
-    #[test_case(PROJECT_NAME, LentStatus::Active; "project_env_is_not_forwarded")]
+    #[test_case(UNSEEN_NAME, LentStatus::Active; "not_forwarded")]
     fn a_lent_name_the_node_sets_itself_is_overridden(name: &str, expected: LentStatus) {
         let fixture = Fixture::new();
         let hub = HubLayer::new(
@@ -648,12 +621,12 @@ mod tests {
         assert_eq!(report.remembered[0].hub, Some(HubUse::Skipped));
     }
 
-    #[test_case("PATH", EnvSource::Process, Forwarding::BuiltIn; "built_in")]
-    #[test_case(PANE_ENVIRONMENT[0], EnvSource::Process, Forwarding::HostPane; "host_pane")]
-    #[test_case("BASH_ENV", EnvSource::Process, Forwarding::Unforwardable(Unforwardable::BashStartup); "bash_startup")]
-    #[test_case("A-B", EnvSource::Process, Forwarding::Unforwardable(Unforwardable::InvalidName); "invalid_name")]
-    #[test_case(HOST_NAME, EnvSource::Process, Forwarding::NotForwarded; "not_forwarded")]
-    fn forwarding_says_why(name: &str, source: EnvSource, expected: Forwarding) {
-        assert_eq!(forwarding(name, source, &[]), expected);
+    #[test_case("PATH", Forwarding::BuiltIn; "built_in")]
+    #[test_case(PANE_ENVIRONMENT[0], Forwarding::HostPane; "host_pane")]
+    #[test_case("BASH_ENV", Forwarding::Unforwardable(Unforwardable::BashStartup); "bash_startup")]
+    #[test_case("A-B", Forwarding::Unforwardable(Unforwardable::InvalidName); "invalid_name")]
+    #[test_case(HOST_NAME, Forwarding::NotForwarded; "not_forwarded")]
+    fn forwarding_says_why(name: &str, expected: Forwarding) {
+        assert_eq!(forwarding(name, &[]), expected);
     }
 }

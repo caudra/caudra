@@ -43,7 +43,7 @@ use crate::permissions::{
     PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     PermissionSubject, SESSION_HISTORY_RESOURCE,
 };
-use crate::tools::registry::{BoxFuture, PermissionIntent, PermissionScopes};
+use crate::tools::registry::{BoxFuture, PermissionIntent, PermissionScopes, ToolError};
 use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolFailure, expand_tilde, native};
 
 const SEARCH_METHOD: &str = "search";
@@ -173,7 +173,7 @@ Example: `const { hits } = await history.search(\"flaky snapshot test\", { kinds
                     SORT_PARAM,
                     Type::OneOf(&[RELEVANCE_SORT, NEWEST_SORT]),
                     Fallback::Str(RELEVANCE_SORT),
-                    "`relevance` ranks by score, `newest` keeps time order.",
+                    "`relevance` puts the best matches first, `newest` keeps time order.",
                 ),
                 Param::optional(
                     RERANK_PARAM,
@@ -200,7 +200,7 @@ Example: `const { hits } = await history.search(\"flaky snapshot test\", { kinds
             page: "Returns `{ hits: [{ ref, session, title, project, when, kind, tool, agent, snippet, score }], ranking, judged_unrelated, more, unindexed_sessions, note }`. Matched words in `snippet` are marked «like this».\n\
 - `kinds` keeps only those items, and `tools` only calls of, and results from, the named tools.\n\
 - `since` and `until` take ISO dates or times.\n\
-- `sort: \"relevance\"` ranks by keyword score, reranked when the session's decision engine is set to rerank history (`rerank: false` opts out). `sort: \"newest\"` takes the newest matches and keeps time order.\n\
+- `sort: \"relevance\"` ranks by keyword, reranked when the session's decision engine is set to rerank history (`rerank: false` opts out). `score` is the probability of relevance then, else `null`. `sort: \"newest\"` takes the newest matches and keeps time order.\n\
 - `limit` defaults to 10 reranked or 20 by keyword, at most 50. Page on with `offset` while `more` is true.\n\
 - `note` says why ranking fell back to keyword order, and `unindexed_sessions` counts sessions not indexed yet.",
         },
@@ -350,17 +350,18 @@ impl Caller {
     }
 
     /// Which history `requested` names, and whether it is the session's own project. A run
-    /// held to its project reaches no other, and none reaches past its space.
+    /// held to its project reaches no other.
     fn reach(&self, requested: &Requested) -> Result<Reach, ScriptError> {
-        let mut reach = self.reach_any(requested)?;
+        let reach = self.reach_any(requested)?;
         if self.project_only && !reach.current {
             return Err(value_error(PROJECT_ONLY));
         }
-        reach.scope = self.in_space(reach.scope)?;
         Ok(reach)
     }
 
-    fn in_space(&self, scope: HistoryScope) -> Result<HistoryScope, ScriptError> {
+    /// What the session's space holds of `scope` now. The session may have moved to another
+    /// space while the call waited for an answer.
+    fn in_space(&self, scope: HistoryScope) -> Result<HistoryScope, ToolError> {
         Ok(scope.within(self.space.current()?.space()))
     }
 
@@ -552,9 +553,9 @@ impl SearchCall {
                 arguments,
             );
             let permission = reach.permission(SEARCHES);
-            query.scope = reach.scope;
             let run: CallRun = Box::new(move |_| {
                 Box::pin(async move {
+                    query.scope = caller.in_space(reach.scope)?;
                     let search = HistorySearch {
                         query,
                         rerank,
@@ -618,8 +619,7 @@ impl ReadCall {
             let session = reference.session;
             let here = caller.here.clone();
             let own = caller.session == Some(session);
-            let open = caller.in_space(HistoryScope::All)?;
-            let planned = open.clone();
+            let planned = caller.in_space(HistoryScope::All)?;
             let (reach, title) = store
                 .read(move |database| {
                     let Some(found) = database.history_session(&planned, session)? else {
@@ -661,6 +661,7 @@ impl ReadCall {
                         tracing::warn!(%error, "history read could not catch the index up");
                     }
                     let lookup = reference.clone();
+                    let open = caller.in_space(HistoryScope::All)?;
                     let entry = store
                         .read(
                             move |database| match database.history_session(&open, session)? {
@@ -728,7 +729,7 @@ impl SessionsCall {
                 .and_then(Value::as_str)
                 .unwrap_or(PROJECT_SCOPE)
                 .to_owned();
-            let (reach, _) = resolve(caller, requested).await?;
+            let (reach, caller) = resolve(caller, requested).await?;
             let row = row(
                 SESSIONS_METHOD,
                 HistoryHelper::Sessions,
@@ -736,9 +737,9 @@ impl SessionsCall {
                 arguments,
             );
             let permission = reach.permission(LISTS_SESSIONS);
-            let scope = reach.scope;
             let run: CallRun = Box::new(move |_| {
                 Box::pin(async move {
+                    let scope = caller.in_space(reach.scope)?;
                     let sessions = store
                         .read(move |database| {
                             database.history_sessions(&scope, title.as_deref(), limit, offset)
@@ -818,12 +819,11 @@ fn session_project(session: &SessionHit) -> String {
 }
 
 fn results_value(results: &HistoryResults) -> Value {
+    let reranked = matches!(results.ranking, Ranking::Reranked { .. });
+    let hits = results.hits.iter().map(|hit| hit_value(hit, reranked));
     json!({
-        "hits": results.hits.iter().map(hit_value).collect::<Vec<_>>(),
-        "ranking": match results.ranking {
-            Ranking::Reranked { .. } => RERANKED,
-            Ranking::Keyword { .. } => KEYWORD,
-        },
+        "hits": hits.collect::<Vec<_>>(),
+        "ranking": if reranked { RERANKED } else { KEYWORD },
         "judged_unrelated": results.judged_unrelated(),
         "more": results.more,
         "unindexed_sessions": results.unindexed_sessions,
@@ -831,7 +831,9 @@ fn results_value(results: &HistoryResults) -> Value {
     })
 }
 
-fn hit_value(hit: &HistoryHit) -> Value {
+/// A keyword score stays out: it weighs a word by how rare it is in the
+/// sessions of every space.
+fn hit_value(hit: &HistoryHit, reranked: bool) -> Value {
     json!({
         "ref": hit.reference.to_string(),
         "session": hit.reference.session.to_string(),
@@ -842,7 +844,7 @@ fn hit_value(hit: &HistoryHit) -> Value {
         "tool": hit.tool,
         "agent": agent(&hit.reference),
         "snippet": highlighted(&hit.snippet),
-        "score": hit.score,
+        "score": reranked.then_some(hit.score),
     })
 }
 
@@ -998,7 +1000,7 @@ mod tests {
     use caudra_storage::paths::canonicalize_clean;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1287,21 +1289,76 @@ mod tests {
         let planning = read.unwrap().plan(store, Caller::of(&fixture.ctx));
         let plan = smol::block_on(planning).unwrap();
         if left {
-            let database = SessionDatabase::open_state(&state).unwrap();
-            let space = NewSpace {
-                name: "Release".into(),
-                parent: ALL_SPACES,
-                limits: Limits::default(),
-                default_mode: None,
-            };
-            let spaces = database.spaces();
-            let elsewhere = spaces.create(space, "test").unwrap().id;
-            spaces.move_sessions(&[session], elsewhere, "test").unwrap();
+            leave_general(&state, session);
         }
 
         let read = smol::block_on((plan.run)(fixture.ctx.clone()));
 
         assert_eq!(read.is_err(), left);
+    }
+
+    fn leave_general(state: &StateDir, session: SessionId) {
+        let database = SessionDatabase::open_state(state).unwrap();
+        let space = NewSpace {
+            name: "Release".into(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let spaces = database.spaces();
+        let elsewhere = spaces.create(space, "test").unwrap().id;
+        spaces.move_sessions(&[session], elsewhere, "test").unwrap();
+    }
+
+    /// How much a call planned before its session left the space shows, run before and after.
+    #[test_case(SEARCH_METHOD => [2, 1] ; "a_search")]
+    #[test_case(SESSIONS_METHOD => [2, 1] ; "a_list")]
+    #[test_case(READ_METHOD => [1, 0] ; "a_read_of_a_session_that_stayed")]
+    fn a_planned_call_shows_what_the_space_of_its_session_holds_by_then(
+        method: &str,
+    ) -> [usize; 2] {
+        let mut fixture = fixture(AgentMode::Build);
+        let state = StateDir::from_path(fixture.state.path().into());
+        let caller = fixture.ctx.session_id.as_ref().unwrap().id();
+        fixture.ctx.space = SpaceContext::enter(&state, Some(caller), GENERAL).unwrap();
+        let module = HistoryModule::new(Some(HistoryStore::new(state.clone())));
+        let plan = |method: &str, args: Vec<Value>| {
+            let mut call = search(method, Value::from(ALL_SCOPE));
+            call.args = args;
+            call.kwargs.retain(|_, _| method != READ_METHOD);
+            match module.prepare(&fixture.ctx, call) {
+                Prepared::Later(planning) => smol::block_on(planning).unwrap(),
+                _ => panic!("a call of `{method}` was not planned"),
+            }
+        };
+        let shown = |plan: Box<HostCallPlan>| {
+            let ran = smol::block_on((plan.run)(fixture.ctx.clone()));
+            let shown = ran.map(|(_, value)| match value {
+                Value::Array(sessions) => sessions,
+                Value::Object(mut found) => match found.remove("hits") {
+                    Some(Value::Array(hits)) => hits,
+                    _ => vec![Value::Object(found)],
+                },
+                other => panic!("{other}"),
+            });
+            shown.unwrap_or_default()
+        };
+        let stayed = shown(plan(SEARCH_METHOD, vec![Value::from(QUERY)]))
+            .into_iter()
+            .map(|hit| hit[REF_PARAM].as_str().unwrap().to_owned())
+            .find(|hit| hit.parse::<HistoryRef>().unwrap().session != caller)
+            .unwrap();
+        let args = match method {
+            SEARCH_METHOD => vec![Value::from(QUERY)],
+            READ_METHOD => vec![Value::from(stayed)],
+            _ => Vec::new(),
+        };
+        let [before, after] = [args.clone(), args].map(|args| plan(method, args));
+
+        let before = shown(before).len();
+        leave_general(&state, caller);
+
+        [before, shown(after).len()]
     }
 
     #[test]
@@ -1418,6 +1475,7 @@ mod tests {
         assert_eq!(output.display_text(), KEYWORD_SUMMARY);
         assert_eq!(output.structured.as_ref(), Some(&value));
         assert_eq!(value["ranking"], KEYWORD);
+        assert_eq!(value["hits"][0]["score"], Value::Null);
         assert_eq!(value["hits"][0]["snippet"], format!("«{QUERY}» 0"));
         assert_eq!(value["hits"][0]["project"], path_text(&fixture.project));
     }

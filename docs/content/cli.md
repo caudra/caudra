@@ -106,7 +106,7 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `--account <PROVIDER:NAME>` | Pin a provider [account](/docs/accounts/#choose-the-account) for this run, or use `PROVIDER:auto` to let Caudra choose. Repeat for other providers. Nothing is saved. `CAUDRA_ACCOUNT` takes the same values separated by commas, and the flag wins for a provider that both name |
 | `--space <SPACE>` | Work in this [space](/docs/spaces/#which-space-a-session-works-in), given by its name, path, or ID. Without it, a session works in the space of its folder's project. A resumed session keeps its space, and naming another one fails |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
-| `-c`, `--continue` | Resume the most recent session in this directory |
+| `-c`, `--continue` | Resume the most recent session in this directory, from any space. With `--space`, resume the most recent one of that space |
 | `-s`, `--session` / `--resume <ID>` | Resume a specific session. The TUI opens a local session in its own directory, wherever you run the command, so project config, plugins, and MCP servers come from there. A session left in a removed worktree moves back to a remaining checkout first |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | Defaults to `text`. Use `--print --input-format stream-json` for SDK mode |
@@ -125,8 +125,8 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `--disallowed-tools <LIST>` | Comma-separated deny list. Alias: `--disallowedTools` |
 | `--system-prompt-profile <NAME>` | Select a profile from the user `system-prompts` config directory. Cannot be combined with `--system-prompt`. See [System Prompt Profiles](/docs/system-prompts/) |
 | `--max-turns <N>` | Cap agent turns |
-| `--session-id <ID>` | Session id for SDK mode |
-| `--fork-session` | Load a session's history under a new id (SDK) |
+| `--session-id <ID>` | ID of the new session (SDK). With `--continue` or `--session`, it names the copy that `--fork-session` makes, and another ID is refused without that flag |
+| `--fork-session` | With `--continue` or `--session`, copy that session into a new one and go on there (SDK) |
 | `--system-prompt <TEXT>` | Replace the system prompt (SDK only) |
 | `--append-system-prompt <TEXT>` | Append to the built-in system prompt (SDK only) |
 | `--permission-mode <MODE>` | SDK: `default`, `auto`, `acceptEdits`, `plan`, or `bypassPermissions`. See [Permission modes (SDK)](#permission-modes-sdk) |

@@ -16,6 +16,8 @@ Add each server under `[mcp.NAME]` in `mcp.toml`.
 | Global | `~/.config/caudra/mcp.toml` | `{env:NAME}` reads your [environment or global `.env`](/docs/configuration/#environment-variables). `{file:PATH}` reads a [file](/docs/configuration/#values-from-files). Both keep tokens out of `mcp.toml`. |
 | Project | `.caudra/mcp.toml` | A single environment or file reference prevents the whole file from loading. A project server replaces a global server of the same name. |
 
+Keep the tokens of a project's stdio servers in `.caudra/.env`, which Git should ignore. Each of these servers gets all variables in it, and no other server gets any. A value under `environment` in `mcp.toml` wins.
+
 The TUI [applies edits](/docs/configuration/#add-an-mcp-server) while it runs. The model sees new tools in its next [server list](#the-server-list).
 
 - Caudra starts new servers, even the first one, and stops removed or disabled servers. It restarts servers with changed definitions and keeps other connections open.
@@ -344,7 +346,7 @@ flowchart TD
 
 Global and ACP-provided runtime servers have startup trust. For a project server, any private or reserved address requires review, including `localhost` and names ending in `.localhost`. Until DNS succeeds, Caudra cannot connect or save trust.
 
-Open `/mcp` to check the command or URL, config source, and environment or header names. Values stay hidden.
+Open `/mcp` to check the command or URL, config source, and environment or header names. Values stay hidden. Variables from `.caudra/.env` have a line of their own.
 
 | Key | Action |
 | --- | --- |
@@ -355,6 +357,8 @@ Open `/mcp` to check the command or URL, config source, and environment or heade
 For `p` and `r`, confirm with `Enter` or `y`, or cancel with `Esc`.
 
 - Changes to the command, arguments, environment, URL, headers, or OAuth client require fresh review for servers that need trust.
+- A new variable in `.caudra/.env` requires fresh review too. A new value for a variable that you reviewed does not, so a renewed token never asks again.
+- Some variables, such as `PATH` and `NODE_OPTIONS`, decide what a server runs. Their new values need no review either, so trust such a server only in a repository whose later changes you trust too.
 - The reviewed addresses stay fixed for this process. Later DNS changes cannot redirect the connection to a private network.
 - MCP and OAuth HTTP requests reject redirects. Private OAuth endpoints must share the reviewed MCP origin.
 - Print, SDK, and ACP sessions fail when startup review is pending. Review the configuration in the TUI with `/mcp`, then retry.
