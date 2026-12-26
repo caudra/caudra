@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { shared } from "@/lib/share"
 import { spacesClient, type LimitEdit, type SpaceId, type SpaceItems, type SpacesClient, type SpacesView, type Written } from "@/spaces/api"
 import { divided, spaceOf } from "@/spaces/model"
 import type { ItemWords } from "@/spaces/text"
@@ -70,7 +71,7 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
     const refreshSpaces = inOrder(
       client.spaces,
       (spaces) => {
-        set({ spaces, spacesError: null })
+        set({ spaces: shared(get().spaces, spaces), spacesError: null })
         const { space, pickProject } = get()
         if (space !== null && !(divided(spaces) && spaceOf(spaces, space))) pickProject(null)
       },

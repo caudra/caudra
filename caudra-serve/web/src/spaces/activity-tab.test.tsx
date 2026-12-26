@@ -84,14 +84,18 @@ test.each<[string, Partial<SpacesHub>]>([
   expect(testId("space-computers")?.textContent).toBe(INSIDE_COMPUTERS)
 })
 
-test("the activity is read when the tab opens, and again only at another revision of the spaces", async () => {
+test("the activity is read when the tab opens, and again only when the spaces changed or spent something", async () => {
   const hub = spacesHub({ activity: { ...NOTHING_DONE, used: [used("tools", "shell")] } })
   const { store } = await openSpaces(hub, { space: RELEASE, tab: "activity" })
   hub.activity = { ...NOTHING_DONE, used: [used("tools", "memory")] }
-  await changeElsewhere(hub, store, TEST_SPACES)
+  await changeElsewhere(hub, store, structuredClone(TEST_SPACES))
   expect([activityReads(hub), usedItems()]).toEqual([[activityPath(RELEASE)], ["shell"]])
-  await changeElsewhere(hub, store, withSpace(TEST_SPACES, CLIENT, { paused: true }))
-  expect([activityReads(hub), usedItems()]).toEqual([[activityPath(RELEASE), activityPath(RELEASE)], ["memory"]])
+  const spent = { ...withSpace(TEST_SPACES, RELEASE, { spent: { usd: 0, tokens: 900, per: "month" } }), revision: TEST_SPACES.revision }
+  await changeElsewhere(hub, store, spent)
+  expect([activityReads(hub).length, usedItems()]).toEqual([2, ["memory"]])
+  hub.activity = NOTHING_DONE
+  await changeElsewhere(hub, store, withSpace(spent, CLIENT, { paused: true }))
+  expect([activityReads(hub).length, usedItems()]).toEqual([3, []])
 })
 
 test.each<[string, () => Response]>([
