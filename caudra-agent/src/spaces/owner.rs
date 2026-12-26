@@ -23,7 +23,7 @@ use caudra_storage::id::{ComputerId, SessionId, SpaceId};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::messages::MessageLog;
 use caudra_storage::project_identity::ProjectId;
-use caudra_storage::project_registry::{DecidedBy, ProjectRegistryError};
+use caudra_storage::project_registry::{Binding, DecidedBy, ProjectRegistryError};
 use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
 use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits};
@@ -1091,6 +1091,7 @@ pub fn history(
         tree: database.spaces().tree()?,
         spaces: database.spaces(),
         items: items(state)?,
+        folders: database.project_registry().bindings()?,
     };
     let managed = names.spaces.managed_by()?.is_some();
     let revisions = names.spaces.history(space, before, HISTORY_PAGE + 1)?;
@@ -1114,6 +1115,7 @@ struct Names<'a> {
     spaces: Spaces<'a>,
     tree: SpaceTree,
     items: Vec<Item>,
+    folders: Vec<Binding>,
 }
 
 impl Names<'_> {
@@ -1204,6 +1206,8 @@ impl Names<'_> {
                 };
                 let project = project.to_string();
                 let project = self.item(ItemKind::Project, &project);
+                let bound = self.folders.iter().find(|held| held.local_id == *folder);
+                let folder = bound.map_or(folder, |held| &held.root);
                 format!("folder {folder} {confirmed} for project {project}")
             }
             Change::AgentLimits { agent } => format!("agent {agent} limits changed"),
@@ -1872,7 +1876,7 @@ mod tests {
             let folder = folder();
             assert_eq!(folder.decision.decided_by, Some(decided_by));
             let newest = history(&fixture.state, None, None).unwrap().changes;
-            let line = format!("folder {} {told} for project {PROJECT}", folder.local_id);
+            let line = format!("folder {} {told} for project {PROJECT}", folder.root);
             assert!(newest[0].lines.contains(&line), "{:?}", newest[0].lines);
             let undo = Edit::Undo { change };
             change = made(&fixture.state, undo, true).unwrap().change.unwrap();
