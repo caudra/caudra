@@ -932,7 +932,8 @@ impl NodeProjects {
     ) -> Result<Option<ProjectId>, ProjectsSyncError> {
         let database = self.database();
         if let ProjectsFrame::Alias { from, project } = frame {
-            let record = project.record(&self.hub, true);
+            // The hub answers for it only with this frame.
+            let record = project.record(&self.hub, false);
             database.project_registry().turn_merge(*from, &record)?;
         }
         if let Some(sent) = sent {
@@ -1771,6 +1772,46 @@ mod tests {
         assert_eq!(home(&state, project), home(&fixture.hub_state, project));
     }
 
+    /// The hub answers for what the machine has, which refuses its spaces.
+    fn link_refused(fixture: &Fixture) {
+        let report = link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+        assert_eq!(report.refused, Some(TreeRefusal::OwnSpaces));
+    }
+
+    fn link_with_a_space_of_its_own(fixture: &Fixture) {
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        let own = space(&fixture.state(NODE_A), SECOND);
+        link_refused(fixture);
+        machine.spaces().delete(own, GENERAL, ACTOR).unwrap();
+    }
+
+    fn link_with_general_paused(fixture: &Fixture) {
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        let pause = |paused| {
+            machine
+                .spaces()
+                .changed(GENERAL, |general| general.paused = paused);
+        };
+        pause(true);
+        link_refused(fixture);
+        pause(false);
+    }
+
+    fn managed_once(fixture: &Fixture) {
+        link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        machine.spaces().release(None).unwrap();
+    }
+
+    /// The machine refuses the spaces of that hub too, because it keeps those of
+    /// the one before.
+    fn link_to_another_hub(fixture: &Fixture) {
+        let other = HubProjects::open(&fixture.state(NODE_B)).unwrap();
+        let node = NodeProjects::open(&fixture.state(NODE_A), NODE_B.to_owned(), None).unwrap();
+        let report = link(&other, NODE_A, &node);
+        assert_eq!(report.refused, Some(TreeRefusal::OwnSpaces));
+    }
+
     /// Somebody opened a checkout with its marker on the hub before.
     #[test_case(|_| () ; "for_the_first_time")]
     #[test_case(|fixture| {
@@ -1780,13 +1821,7 @@ mod tests {
         link(&other, NODE_A, &node);
         open(&state).unwrap().spaces().release(None).unwrap();
     } ; "after_another_hub_let_go")]
-    #[test_case(|fixture| {
-        let state = fixture.state(NODE_A);
-        let own = space(&state, SECOND);
-        let report = link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
-        assert_eq!(report.refused, Some(TreeRefusal::OwnSpaces));
-        open(&state).unwrap().spaces().delete(own, GENERAL, ACTOR).unwrap();
-    } ; "after_it_had_spaces_of_its_own")]
+    #[test_case(link_with_a_space_of_its_own ; "after_it_had_spaces_of_its_own")]
     fn linking_moves_no_session_with_a_project_the_hub_has_already(before: fn(&Fixture)) {
         run_in_process();
         let fixture = Fixture::new();
@@ -2055,28 +2090,44 @@ mod tests {
         }
     }
 
-    /// The hub answered for the project before, so only the user can have moved
-    /// it there.
-    #[test_case(|fixture| {
+    /// The user moved the project on the hub before a clone brought it to the
+    /// machine by its marker. A hub answered for it while none managed the
+    /// machine.
+    #[test_case(|_| (), link_with_a_space_of_its_own ; "with_a_space_of_its_own")]
+    #[test_case(|_| (), link_with_general_paused ; "with_general_paused")]
+    #[test_case(managed_once, link_to_another_hub ; "by_another_hub")]
+    fn an_answer_without_its_spaces_moves_no_session(before: fn(&Fixture), answered: fn(&Fixture)) {
+        run_in_process();
+        let fixture = Fixture::new();
+        let theirs = space(&fixture.hub_state, FIRST);
+        let project = fixture.hub_project(REMOTE);
+        before(&fixture);
+        open(&fixture.hub_state)
+            .unwrap()
+            .spaces()
+            .set_home(ItemKind::Project, &project.to_string(), theirs, ACTOR)
+            .unwrap();
+        let (state, clone) = (fixture.state(NODE_A), fixture.folder(NODE_A, FIRST));
+        write_marker(&clone, project, false).unwrap();
+        Resolver::new(state.clone(), true).project_at(&clone, GENERAL, NOW);
+        let session = session_in(&state, &clone, GENERAL);
+        answered(&fixture);
+
         link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
-        open(&fixture.state(NODE_A)).unwrap().spaces().release(None).unwrap();
-    } ; "after_the_hub_let_go")]
-    #[test_case(|fixture| {
-        answered_without_spaces(&fixture.hub, NODE_A, &fixture.node(NODE_A));
-        let machine = open(&fixture.state(NODE_A)).unwrap();
-        for paused in [true, false] {
-            machine.spaces().changed(GENERAL, |general| general.paused = paused);
-        }
-    } ; "after_general_was_paused_once")]
-    fn a_project_the_user_moved_before_the_hub_manages_takes_its_sessions_along(
-        before: fn(&Fixture),
-    ) {
+
+        assert_eq!(home(&state, project), theirs);
+        assert_eq!(space_of(&state, session), Some(GENERAL));
+    }
+
+    /// The machine cannot know that it had the project before that move.
+    #[test]
+    fn a_project_that_moved_while_no_hub_managed_its_node_comes_alone() {
         run_in_process();
         let fixture = Fixture::new();
         let project = fixture.node_project(NODE_A, FIRST, REMOTE, true);
         let state = fixture.state(NODE_A);
         let session = session_in(&state, &fixture.folder(NODE_A, FIRST), GENERAL);
-        before(&fixture);
+        managed_once(&fixture);
         let theirs = space(&fixture.hub_state, FIRST);
         open(&fixture.hub_state)
             .unwrap()
@@ -2087,7 +2138,39 @@ mod tests {
         link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
 
         assert_eq!(home(&state, project), theirs);
-        assert_eq!(space_of(&state, session), Some(theirs));
+        assert_eq!(space_of(&state, session), Some(GENERAL));
+    }
+
+    #[test]
+    fn a_project_that_only_another_hub_answered_for_is_offered_again() {
+        let fixture = Fixture::new();
+        space(&fixture.hub_state, FIRST);
+        managed_once(&fixture);
+        let project = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        link_to_another_hub(&fixture);
+
+        link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+
+        let hub = open(&fixture.hub_state).unwrap();
+        assert!(hub.project_registry().get(project).unwrap().is_some());
+    }
+
+    /// Without that evidence a clone on another machine finds no project to join.
+    /// A node offers what it has once the spaces of the hub apply.
+    #[test]
+    fn a_node_that_was_removed_and_linked_again_tells_its_evidence_again() {
+        let fixture = Fixture::new();
+        let project = fixture.adopted(NODE_A, REMOTE);
+        forget_node(&fixture.hub_state, NODE_A).unwrap();
+        let machine = open(&fixture.state(NODE_A)).unwrap();
+        machine.spaces().release(None).unwrap();
+        let (tree, _) = fixture.sent_to(NODE_A);
+        machine.spaces().install(HUB, &tree).unwrap();
+        link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+
+        let clone = fixture.adopted(NODE_B, REMOTE);
+
+        assert_eq!(canonical(&fixture.state(NODE_B), clone), project);
     }
 
     /// The hub always had the project in that space. The machine joined it by
@@ -2154,6 +2237,37 @@ mod tests {
         link(&fixture.hub, NODE_A, &node);
 
         assert_eq!(space_of(&state, session), Some(theirs));
+    }
+
+    /// While the machine was away, the user moved the project on the hub. A clone
+    /// brought it to the machine by its marker, and the user merged it there into
+    /// the one of another clone, which the hub turns round.
+    #[test]
+    fn a_project_of_a_marker_that_was_merged_the_other_way_round_comes_alone() {
+        run_in_process();
+        let fixture = Fixture::new();
+        let theirs = space(&fixture.hub_state, FIRST);
+        let project = fixture.hub_project(REMOTE);
+        let (state, node) = (fixture.state(NODE_A), fixture.node(NODE_A));
+        link(&fixture.hub, NODE_A, &node);
+        open(&fixture.hub_state)
+            .unwrap()
+            .spaces()
+            .set_home(ItemKind::Project, &project.to_string(), theirs, ACTOR)
+            .unwrap();
+        let clone = fixture.folder(NODE_A, FIRST);
+        write_marker(&clone, project, false).unwrap();
+        Resolver::new(state.clone(), true).project_at(&clone, GENERAL, NOW);
+        let session = session_in(&state, &clone, GENERAL);
+        let own = fixture.node_project(NODE_A, SECOND, REMOTE, true);
+        let machine = open(&state).unwrap();
+        machine.project_registry().merge(project, own).unwrap();
+
+        link(&fixture.hub, NODE_A, &node);
+
+        assert_eq!(canonical(&state, own), project);
+        assert_eq!(home(&state, project), theirs);
+        assert_eq!(space_of(&state, session), Some(GENERAL));
     }
 
     /// While the machine was away, the user moved the project on the hub and

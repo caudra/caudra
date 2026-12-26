@@ -202,6 +202,11 @@ const SELECT_PROJECT_CHANGES: &str = "
     FROM space_revisions LEFT JOIN project_aliases ON alias = change ->> '$.item'
     WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = 'project'
     ORDER BY revision";
+/// Makes every project wait for the answer of a hub again, unless no space,
+/// limit or hub ever changed here.
+const DROP_ANSWERS: &str = "
+    UPDATE projects SET synced = 0 WHERE EXISTS (
+        SELECT 1 FROM space_revisions WHERE change ->> '$.on' IN ('space', 'hub'))";
 /// Each memory collection with targets, once for every project it shows in that
 /// is still here.
 const SELECT_SHOWN: &str = "
@@ -1440,10 +1445,11 @@ impl Spaces<'_> {
     /// Moves `sessions`, which worked on `project` in the space it had `before`,
     /// along with it to the one where it is by now, and so the memory
     /// collections of the former space that show in it. A collection stays while
-    /// it also shows in a project of another space, or while the hub that
-    /// manages this machine shares it, because that decides where it is. While
-    /// the former space may still use the project, only what came there along
-    /// with it goes back, because the rest may hold what only that space knows.
+    /// it also shows in a project of another space, if the same edit took it out
+    /// of the former space already, as an undo may, or while the hub that manages
+    /// this machine shares it, because that decides where it is. While the former
+    /// space may still use the project, only what came there along with it goes
+    /// back, because the rest may hold what only that space knows.
     pub fn follow_project(
         &self,
         project: ProjectId,
@@ -1471,6 +1477,7 @@ impl Spaces<'_> {
                 shown.entry(row.get(0)?).or_default().insert(row.get(1)?);
             }
             let hub = managed_by(connection)?;
+            let left = resolve(connection, former)?;
             let mut accepted = connection.prepare_cached(SELECT_ACCEPTED)?;
             for (scope, projects) in shown {
                 let Some(collection) = Collection::from_scope(&scope) else {
@@ -1481,6 +1488,7 @@ impl Spaces<'_> {
                 let goes = came.as_ref().is_none_or(|(_, came)| came.contains(name));
                 if goes
                     && before.home(ItemKind::Memory, name) == former
+                    && Some(tree.home(ItemKind::Memory, name)) == left
                     && projects.contains(&project)
                     && projects.iter().all(there)
                     && !accepted.exists(params![name, hub])?
@@ -1882,8 +1890,10 @@ impl Spaces<'_> {
     /// Puts the tree `hub` sent in place of this machine's own, and returns
     /// each project that takes what worked on it here along, as [`take_items`]
     /// decides. A tree that is refused changes nothing, and neither does the
-    /// same one again. After another hub no project stays `synced`, because
-    /// `hub` did not answer for it.
+    /// same one again. Once `hub` begins to manage this machine, no earlier
+    /// answer for a project counts: another hub may have given it, or this one
+    /// while its spaces were refused, and the user may have moved the project
+    /// here since.
     pub fn install(&self, hub: &str, hub_tree: &HubTree) -> Result<Vec<ProjectId>, SpaceError> {
         let HubTree {
             tree: sent, gone, ..
@@ -1893,11 +1903,8 @@ impl Spaces<'_> {
             fault::reached(Fault::SpacesRead)
                 .map_err(StorageError::from)
                 .map_err(SessionError::from)?;
-            let last = hubs(connection)?.into_iter().next();
-            if last.as_ref().is_some_and(|(last, _)| last != hub) {
-                connection.execute("UPDATE projects SET synced = 0", [])?;
-            }
-            if last.is_none_or(|last| last != (hub.to_owned(), true)) {
+            if managed_by(connection)?.as_deref() != Some(hub) {
+                connection.execute(DROP_ANSWERS, [])?;
                 let change = Change::Hub {
                     hub: hub.to_owned(),
                     managing: true,
@@ -2645,10 +2652,6 @@ fn change_item(
         .collect();
     if before == after {
         return Ok(());
-    }
-    // No hub answered yet for what somebody decides about a project here.
-    if kind == ItemKind::Project && cause == Cause::Edit && actor != HUB_ACTOR {
-        connection.execute("UPDATE projects SET synced = 0 WHERE id = ?1", [item])?;
     }
     let before = match cause {
         Cause::Edit => with_home(kind, item, before),

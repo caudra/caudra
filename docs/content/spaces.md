@@ -172,6 +172,7 @@ When you delete `Release` into `Acme`:
 The hub that [manages](/docs/serve/nodes/#manage-a-node) a linked machine also decides about its spaces. The machine keeps a copy and enforces it, also while it is offline.
 
 - Change spaces on the hub. Changes on the web page reach linked machines at once, changes from a terminal within about a second.
+- When you move a project on the hub, its sessions move along on every machine that the hub manages. An offline machine follows once it is connected again. On a machine that the hub did not manage when you moved the project, or that had spaces or limits of its own, the earlier sessions stay where they are.
 - Apps, browser profiles and saved secrets belong to each machine, so you move and share those there.
 - Once you have a second space, a limit or a pause, the hub opens sessions only on machines that it manages, that run a version with spaces, and that have no spaces of their own. Agents on the hub cannot use the computers of the other machines. You can still open the files, terminals and computers there.
 - A machine that the hub manages keeps the accounts and MCP servers that the hub [lends](/docs/serve/hub/) it, also when it runs an older version or has spaces of its own. Sessions that you start on such a machine use them outside the limits and budgets of the hub.

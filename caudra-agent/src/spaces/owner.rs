@@ -1909,6 +1909,32 @@ mod tests {
         assert_eq!(places, [OUTER, OUTER, OTHER, OTHER, OTHER, OTHER]);
     }
 
+    /// One edit took them out of General and the project out of its own space.
+    #[test]
+    fn undoing_a_move_gives_back_notes_that_came_from_another_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let project = fixture.project.to_string();
+        shown_in(&fixture.state, NOTES, GENERAL, &[fixture.project]);
+        let together = Edit::Hold {
+            space: fixture.other,
+            items: vec![
+                (ItemKind::Project, project.clone()),
+                (ItemKind::Memory, NOTES.to_owned()),
+            ],
+            access: Some(Access::Home),
+        };
+        let moved = made(&fixture.state, together, true).unwrap();
+        let undo = Edit::Undo {
+            change: moved.change.unwrap(),
+        };
+
+        made(&fixture.state, undo, true).unwrap();
+
+        let tree = open(&fixture.state).unwrap().spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Project, &project), fixture.home);
+        assert_eq!(tree.home(ItemKind::Memory, NOTES), GENERAL);
+    }
+
     /// Nothing binds the folder `src` in the matched one.
     #[test]
     fn a_session_inside_a_matched_folder_follows_a_move_and_every_undo() {
