@@ -55,7 +55,7 @@ use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::node_controls::{NodeControls, follow_hubs, hub_rows};
 use super::policy::LiveNodePolicy;
-use super::registry::NodeRegistry;
+use super::registry::{NodeRecord, NodeRegistry};
 #[cfg(unix)]
 use super::tui_links::TuiLinks;
 use super::{hello, now_ms};
@@ -320,16 +320,27 @@ pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
 
 /// What this machine calls each machine that paired with its server, by node id.
 pub fn linked_labels(state_dir: &StateDir) -> Result<BTreeMap<String, String>, NodeError> {
-    let root = match state_dir.persistent_path().canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(error.into()),
-    };
-    Ok(NodeRegistry::open(&root.join(SERVE_DIRECTORY))?
-        .list()?
+    Ok(paired_nodes(state_dir)?
         .into_iter()
         .filter_map(|node| Some((node.id, node.label?)))
         .collect())
+}
+
+/// Whether a machine is linked to this machine's server.
+pub fn has_linked_machine(state_dir: &StateDir) -> Result<bool, NodeError> {
+    Ok(paired_nodes(state_dir)?
+        .iter()
+        .any(|node| node.revoked_at.is_none()))
+}
+
+/// Every machine that paired with this machine's server, also one it revoked.
+fn paired_nodes(state_dir: &StateDir) -> Result<Vec<NodeRecord>, NodeError> {
+    let root = match state_dir.persistent_path().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(NodeRegistry::open(&root.join(SERVE_DIRECTORY))?.list()?)
 }
 
 /// Hands management of this machine to hub `name`, or with `None` stops

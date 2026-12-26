@@ -351,14 +351,10 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(hub_name::routes())
         .merge(apps::api_routes())
         .merge(crate::session_hosts::routes())
+        .merge(spaces::routes())
         .merge(command_line);
     #[cfg(caudra_computers)]
     let api = api.merge(transfers::routes(&state));
-    let api = if cfg!(debug_assertions) {
-        api.merge(spaces::routes())
-    } else {
-        api
-    };
     let api = api.route_layer(middleware::from_fn_with_state(
         Arc::clone(&state),
         require_credential,

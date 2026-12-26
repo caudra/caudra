@@ -180,8 +180,8 @@ pub struct Cli {
     #[arg(long)]
     pub verbose: bool,
 
-    /// Work in this space, given by its name, path, or id. Without it, a session works in the space its folder's project belongs to
-    #[arg(long, value_name = "SPACE", hide = true)]
+    /// Work in this space, given by its name, its path such as Acme/Release, or its id. Without it, the project of the folder decides. A resumed session keeps its space
+    #[arg(long, value_name = "SPACE")]
     pub space: Option<String>,
 
     /// Resume the most recent session in this directory
@@ -815,7 +815,6 @@ pub enum Command {
         action: Option<ProjectAction>,
     },
     /// Group projects into spaces, and limit what the agents in each may use and spend
-    #[cfg(debug_assertions)]
     Space {
         /// Print the result as JSON
         #[arg(long, global = true)]
@@ -2636,7 +2635,7 @@ pub enum SpaceAction {
     List,
     /// Show a space: every limit on it and where the limit comes from, what the space holds, and what it spent
     Show {
-        /// The space's name, its path such as Caudra/Release, or its id
+        /// The space's name, its path such as Acme/Release, or its id
         space: String,
     },
     /// Create a space. Its agents start in YOLO unless --mode says otherwise
@@ -2729,7 +2728,7 @@ pub struct SpaceItemArgs {
     /// What to move or share: project, memory, computer, browser_profile, agent, topic, app, or secret
     #[arg(value_name = "KIND")]
     pub kind: ItemKind,
-    /// Its name or id. A secret saved in a space other than General is SPACE/NAME, such as Caudra/Release/GH_TOKEN
+    /// Its name or id. A secret saved in a space other than General is SPACE/NAME, such as Acme/Release/GH_TOKEN
     #[arg(value_name = "ITEM")]
     pub item: String,
 }

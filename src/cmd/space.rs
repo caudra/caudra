@@ -1,6 +1,6 @@
 //! `caudra space`: the tree of spaces from the command line.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::global_config_path;
 use caudra_config::limits::{Allowance, LimitPart};
 use caudra_config::spaces::SpaceView;
+use caudra_serve::has_linked_machine;
 use caudra_storage::StateDir;
 use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
@@ -35,6 +36,8 @@ const NO_GLOBAL_CONFIG: &str = "no global config directory";
 const GONE: &str = "this space no longer exists";
 const SHELL_GETS_AROUND: &str =
     "An agent with shell on this machine runs as you and can get around a space.";
+const FEWER_MACHINES: &str = "Once you have a second space, a limit or a pause, this hub opens sessions only on linked machines that it manages and that run a Caudra with spaces. The sessions it has open on other linked machines end, and its agents can no longer use the computers there.";
+const CONTINUE: &str = "Continue?";
 /// Starts the alias of an agent where people write it.
 const ALIAS_SIGN: char = '@';
 const INDENT: &str = "  ";
@@ -68,6 +71,30 @@ pub(super) fn run(action: Option<SpaceAction>, json: bool) -> Result<()> {
     perform(&state, &config, action, json, &mut io::stdout().lock())
 }
 
+/// Whether `action` is the first to add a space, a limit or a pause.
+fn starts_spaces(tree: &SpaceTree, action: &SpaceAction) -> bool {
+    let starts = match action {
+        SpaceAction::New { .. }
+        | SpaceAction::Block { .. }
+        | SpaceAction::Pause { .. }
+        | SpaceAction::Import { .. } => true,
+        SpaceAction::Set { edit, .. } => {
+            matches!(edit.limits, Some(OrNone(Some(_))))
+                || matches!(edit.budget, Some(OrNone(Some(_))))
+        }
+        SpaceAction::List
+        | SpaceAction::Show { .. }
+        | SpaceAction::Move { .. }
+        | SpaceAction::Allow { .. }
+        | SpaceAction::Share { .. }
+        | SpaceAction::Resume { .. }
+        | SpaceAction::Delete { .. }
+        | SpaceAction::History { .. }
+        | SpaceAction::Export => false,
+    };
+    starts && !tree.is_used()
+}
+
 fn perform(
     state: &StateDir,
     config: &Path,
@@ -78,6 +105,12 @@ fn perform(
     let database = SessionDatabase::open_state(state)?;
     let spaces = database.spaces();
     let tree = spaces.tree()?;
+    if starts_spaces(&tree, &action) && has_linked_machine(state)? {
+        eprintln!("{FEWER_MACHINES}");
+        if !confirm(!io::stdin().is_terminal(), CONTINUE)? {
+            return Ok(());
+        }
+    }
     let make = |edit| -> Result<Written> {
         let written = owner::edit(state, config, tree.revision(), edit, ACTOR, true)?;
         for warning in &written.warnings {
@@ -661,6 +694,30 @@ mod tests {
         let limits = "tools: all except shell\neffort: at most high\nspent: $0.00 this month\n";
         assert!(cleared.ends_with(limits), "{cleared}");
         assert!(!cleared.contains("mode"));
+    }
+
+    #[test_case(&["new", OUTER], true ; "a_space")]
+    #[test_case(&["import", "-"], true ; "a_file")]
+    #[test_case(&["block", GENERAL_NAME, "tools", SHELL_TOOL_NAME], true ; "a_blocked_tool")]
+    #[test_case(&["set", GENERAL_NAME, "--budget", "20/day"], true ; "a_budget")]
+    #[test_case(&["set", GENERAL_NAME, "--limits", "-"], true ; "limits")]
+    #[test_case(&["set", GENERAL_NAME, "--limits", "none", "--budget", "none"], false ; "no_limits")]
+    #[test_case(&["set", GENERAL_NAME, "--mode", "ask"], false ; "a_mode")]
+    #[test_case(&["pause", GENERAL_NAME], true ; "a_pause")]
+    #[test_case(&["resume", GENERAL_NAME], false ; "a_resume")]
+    fn only_the_first_space_limit_or_pause_starts_spaces(args: &[&str], starts: bool) {
+        let cli = Cli::try_parse_from(["caudra", "space"].iter().chain(args)).unwrap();
+        let Some(Command::Space { action, .. }) = cli.command else {
+            panic!("another command")
+        };
+        let action = action.unwrap();
+        let directory = tempdir().unwrap();
+        let unused = StateDir::from_path(directory.path().to_path_buf());
+        let (_directory, used) = nested();
+        let tree = |state| SessionDatabase::open_state(state).unwrap().spaces().tree();
+
+        assert_eq!(starts_spaces(&tree(&unused).unwrap(), &action), starts);
+        assert!(!starts_spaces(&tree(&used).unwrap(), &action));
     }
 
     #[test]
