@@ -700,6 +700,20 @@ impl EffectiveLimits {
         self.check(part, item).is_ok()
     }
 
+    /// The items of `part` that a list of the only ones names in full, so not
+    /// by a pattern.
+    pub fn named(&self, part: LimitPart) -> impl Iterator<Item = &str> {
+        self.levels
+            .iter()
+            .filter_map(move |level| match part.set(&level.limits) {
+                Some(ItemSet::Only(items)) => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .filter(|item| globset::escape(item) == *item)
+    }
+
     /// The websites the levels allow alone, `None` when no level names any,
     /// and the ones they block. Each stands for everything below it too.
     pub fn websites(&self) -> (Option<BTreeSet<&str>>, BTreeSet<&str>) {

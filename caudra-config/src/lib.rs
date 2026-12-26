@@ -4086,6 +4086,22 @@ impl ModelPolicy {
         })
     }
 
+    /// Whether the settings allow `spec` and the limits of the space do not,
+    /// for a setting that holds in every space. Notes no refusal.
+    pub fn space_blocks(&self, spec: &str) -> bool {
+        matches!(self.judge(spec), Err(ModelRefusal::Space(_)))
+    }
+
+    /// The allowed models that the limits of the space name in full.
+    pub fn named_models(&self) -> Vec<String> {
+        let view = self.space.as_ref().map(SpaceContext::held);
+        view.iter()
+            .flat_map(|view| view.limits().named(CHAT_MODEL))
+            .filter(|spec| self.allows(spec))
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn judge(&self, spec: &str) -> Result<(), ModelRefusal> {
         let listed = !self.has_allowed_models || self.allowed.is_match(spec);
         if !listed || self.excluded.is_match(spec) {

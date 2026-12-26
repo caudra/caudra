@@ -358,7 +358,7 @@ impl App {
         let stored = self.state.autopilot.stored();
         let limits = self.state.autopilot.limits();
         let goal = self.state.goal.active_condition();
-        let model = model_registry::binding(ModelPurpose::Autopilot);
+        let model = model_registry::usable_binding(ModelPurpose::Autopilot, &self.model_policy);
         let escalations: Vec<String> = self
             .autopilot_escalations()
             .map(|(kind, reason)| format!("{}: {reason}", kind.name()))

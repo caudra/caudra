@@ -295,8 +295,8 @@ impl Delegate<'_> {
     /// Asks the delegate to decide `request` under the purpose's binding as it
     /// stands now. `None` when the session's cancel token fired first.
     pub async fn decide(&self, request: &DecisionRequest<'_>) -> Option<DelegateOutcome> {
-        self.decide_bound(model_registry::binding(ModelPurpose::Autopilot), request)
-            .await
+        let binding = model_registry::usable_binding(ModelPurpose::Autopilot, self.model_policy);
+        self.decide_bound(binding, request).await
     }
 
     async fn decide_bound(

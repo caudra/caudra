@@ -773,12 +773,19 @@ pub fn signed_in_defaults(
 }
 
 /// The model a run opens on when nobody named one `policy` allows: the first
-/// of [`signed_in_defaults`], else a custom provider's.
+/// of [`signed_in_defaults`], else a custom provider's, else one that the
+/// limits of the space name.
 pub fn available_default(policy: &ModelPolicy) -> Option<Model> {
     [ModelPurpose::Best, ModelPurpose::Fast]
         .into_iter()
         .find_map(|purpose| signed_in_defaults(purpose, policy).next())
         .or_else(|| custom_default(policy))
+        .or_else(|| {
+            let named = policy.named_models().into_iter();
+            named
+                .filter_map(|spec| Model::from_spec(&spec).ok())
+                .find(|model| provider_available(&model.provider))
+        })
 }
 
 /// The first allowed model of the `providers.toml` custom providers with a
@@ -1183,6 +1190,7 @@ mod tests {
     use caudra_config::providers::{ModelPurpose, Protocol, ProviderDef};
     use caudra_storage::StateClass;
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
+    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1192,6 +1200,8 @@ mod tests {
 
     const LISTED_ONCE: &str =
         "a model both declared and discovered must reach the picker once, not twice";
+    const NAMED_SPEC: &str = "openai/gpt-5.6-terra";
+    const SIGNED_OUT_SPEC: &str = "deepseek/deepseek-v4-pro";
     const FALLBACK_ENV: &str = "FALLBACK_KEY";
     const OWN_ENV: &str = "OWN_KEY";
     const LAST_DAY_OF_OPUS_5: &str = "2026-11-15T23:59:59Z";
@@ -1488,6 +1498,27 @@ mod tests {
         assert!(!specs.is_empty());
         assert!(specs.iter().all(|spec| spec.starts_with("openai/")));
         assert!(!specs.iter().any(|spec| spec == "openai/gpt-5.6-terra"));
+    }
+
+    /// The space blocks the default and the small model of the only provider
+    /// that is signed in.
+    #[test_case(&[SIGNED_OUT_SPEC, NAMED_SPEC], Some(NAMED_SPEC) ; "a_name")]
+    #[test_case(&["openai/gpt-5.6-terr?"], None ; "a_pattern")]
+    fn a_run_opens_on_a_model_that_the_space_names(only: &[&str], expected: Option<&str>) {
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY", "sk-test-model-policy");
+            std::env::remove_var("DEEPSEEK_API_KEY");
+        }
+        let limits = json!({"models": {"chat": {"only": only}}});
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached()
+            .with_limits("scout", limits)
+            .unwrap();
+
+        let model = available_default(&policy(&[], &[]).within(&space));
+        unsafe { std::env::remove_var("OPENAI_API_KEY") };
+
+        assert_eq!(model.map(|model| model.spec()).as_deref(), expected);
     }
 
     #[test]

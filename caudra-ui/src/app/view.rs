@@ -20,7 +20,7 @@ use crate::theme;
 use crate::update;
 use caudra_grab::grab_scope;
 use caudra_lua::Split;
-use caudra_providers::RequestOptions;
+use caudra_providers::{ModelPurpose, RequestOptions, model_registry};
 use caudra_workbench::PointerShape;
 #[cfg(test)]
 use caudra_workbench::{Focus, SidebarView};
@@ -829,8 +829,7 @@ impl App {
         }
         if self.goal_panel.is_open() {
             let status = self.state.goal.status();
-            let evaluator =
-                caudra_providers::model_registry::binding(caudra_providers::ModelPurpose::Goal);
+            let evaluator = model_registry::usable_binding(ModelPurpose::Goal, &self.model_policy);
             let content = StatusContent {
                 status: status.as_ref(),
                 evaluator: evaluator.as_ref(),

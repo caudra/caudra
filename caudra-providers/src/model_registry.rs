@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use caudra_config::ModelPolicy;
 use caudra_config::providers::ModelPurpose;
 use caudra_storage::model::PURPOSES;
 use caudra_storage::state::{self, SCOPE_GLOBAL};
@@ -116,6 +117,14 @@ fn registry() -> &'static RwLock<ModelRegistry> {
 
 pub fn binding(purpose: ModelPurpose) -> Option<Binding> {
     read().bindings.get(&purpose).cloned()
+}
+
+/// The binding of `purpose` that `policy` lets a session use. One to a model
+/// that the limits of the space block counts as none, because the user made it
+/// for every space.
+pub fn usable_binding(purpose: ModelPurpose, policy: &ModelPolicy) -> Option<Binding> {
+    binding(purpose)
+        .filter(|binding| !matches!(binding, Binding::Exact(spec) if policy.space_blocks(spec)))
 }
 
 /// Purposes bound directly to `spec`, so a picker can show which slots claim a

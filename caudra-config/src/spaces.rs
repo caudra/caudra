@@ -1280,6 +1280,23 @@ mod tests {
     }
 
     #[test]
+    fn a_model_policy_tells_a_block_of_the_space_from_one_of_the_settings() {
+        let (_directory, state) = state();
+        edit(&state, GENERAL, |space| {
+            let listed = r#"{"models":{"chat":{"only":["lab/*","lab/small","other/small"]}}}"#;
+            space.limits = limits(listed);
+        });
+        let session = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let policy = ModelPolicy::new(&[], &["other/*".to_owned()]).unwrap();
+        assert!(!policy.space_blocks("third/small") && policy.named_models().is_empty());
+        let within = policy.within(&session);
+        assert!(within.space_blocks("third/small"));
+        assert!(!within.space_blocks("lab/small") && !within.space_blocks("other/small"));
+        assert_eq!(within.named_models(), ["lab/small"]);
+        assert!(held(&session.refusals).is_empty());
+    }
+
+    #[test]
     fn a_dollar_budget_refuses_a_model_nobody_can_price() {
         let (_directory, state) = state();
         let space = create(&state, "Caudra", ALL_SPACES);

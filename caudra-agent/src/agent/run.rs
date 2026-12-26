@@ -390,7 +390,7 @@ pub fn resolve_purpose_model(
     chat_model: &Model,
     model_policy: &ModelPolicy,
 ) -> Result<Model, ModelError> {
-    let binding = model_registry::binding(purpose);
+    let binding = model_registry::usable_binding(purpose, model_policy);
     resolve_captured_purpose_model(
         purpose,
         binding_override,
@@ -3712,7 +3712,7 @@ impl<'h> Agent<'h> {
         let started_at_ms = self.goal.now_ms();
         self.event_tx
             .send(AgentEvent::GoalEvaluating { evaluation })?;
-        let binding = caudra_providers::model_registry::binding(ModelPurpose::Goal);
+        let binding = model_registry::usable_binding(ModelPurpose::Goal, &self.model_policy);
         let binding_label = binding
             .as_ref()
             .map_or_else(|| UNBOUND_EVALUATOR.to_string(), Binding::to_string);

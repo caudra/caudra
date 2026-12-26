@@ -378,7 +378,7 @@ impl App {
     /// selection here would only make the status bar name a model the run
     /// ignores.
     fn remembered_model(&self) -> Option<String> {
-        if model_registry::binding(ModelPurpose::Plan).is_some() {
+        if model_registry::usable_binding(ModelPurpose::Plan, &self.model_policy).is_some() {
             return None;
         }
         self.prefs

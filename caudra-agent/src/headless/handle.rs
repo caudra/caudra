@@ -14,10 +14,10 @@ use async_lock::Mutex;
 use caudra_config::limits::LimitPart;
 use caudra_hooks::request::{HookError, HookRequest, SessionSignal};
 use caudra_hooks::snapshot::PauseSource;
+use caudra_providers::ModelPurpose;
 #[cfg(debug_assertions)]
 use caudra_providers::RequestOptions;
 use caudra_providers::model::Model;
-use caudra_providers::{ModelPurpose, model_registry};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
@@ -1520,7 +1520,7 @@ impl InteractiveHandle {
     /// Plan job binding decides what a plan run uses, nor one the session is on already or
     /// its policy refuses.
     fn remembered_model(&self, mode: StoredMode) -> Option<Model> {
-        if model_registry::binding(ModelPurpose::Plan).is_some() {
+        if self.choices.models.binds(ModelPurpose::Plan) {
             return None;
         }
         let current = self.choices.selected().model.spec();

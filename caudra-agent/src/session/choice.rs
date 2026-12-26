@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
-use caudra_providers::provider;
-use caudra_providers::{ThinkingConfig, Timeouts};
+use caudra_providers::{ModelPurpose, ThinkingConfig, Timeouts, model_registry, provider};
 use caudra_storage::StateDir;
 use caudra_storage::plans::new_plan_path;
 use caudra_storage::sessions::StoredMode;
@@ -36,6 +35,11 @@ impl ModelChoice {
             .check(spec)
             .map_err(|refusal| refusal.to_string())?;
         Model::from_spec(spec).map_err(|error| format!("{INVALID_MODEL}: {error}"))
+    }
+
+    /// Whether a binding decides which model serves `purpose`.
+    pub fn binds(&self, purpose: ModelPurpose) -> bool {
+        model_registry::usable_binding(purpose, &self.policy).is_some()
     }
 
     /// The switch a running conversation takes: the model with its provider
