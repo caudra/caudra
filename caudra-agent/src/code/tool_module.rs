@@ -470,7 +470,7 @@ Before publishing a custom illustration or mockup, use render.screenshot on the 
             returns: Type::Dict,
             replay_safe: false,
             read_first: true,
-            page: "Use HTML for interaction, including embedded SVG with sliders, controls or simulations. Example: `await render.html('<input type=range oninput=nextElementSibling.value=value><output>50</output>', { title: 'Gain', display: 'inline' })`. The sandbox allows scripts and HTTPS scripts, styles and images, but no same-origin access, fetch, WebSocket or forms. Inline pages get theme variables and automatic sizing.",
+            page: "Use HTML for interaction, including embedded SVG with sliders, controls or simulations. Example: `await render.html('<input type=range oninput=nextElementSibling.value=value><output>50</output>', { title: 'Gain', display: 'inline' })`. The sandbox allows scripts and HTTPS scripts, styles and images, but no same-origin access, fetch, WebSocket or forms. Where your space limits websites, a page loads nothing from the web, so inline what it needs. Inline pages get theme variables and automatic sizing.",
         },
         MemberDoc {
             name: "svg",

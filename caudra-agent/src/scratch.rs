@@ -7,6 +7,7 @@
 //! the file tools of all the others may not enter.
 
 use std::env;
+use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -17,6 +18,8 @@ use caudra_storage::spaces::GENERAL;
 /// The three names Workcell's shell forwards from this process into every
 /// command it runs. Windows reads the last two, Unix the first.
 pub const TEMP_DIR_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+
+pub(crate) const PREVIEWS_DIRECTORY: &str = "previews";
 
 static SETTLED: OnceLock<PathBuf> = OnceLock::new();
 
@@ -43,6 +46,13 @@ pub fn local_dir(space: SpaceId) -> Option<PathBuf> {
         return Some(env::temp_dir());
     }
     ensure_private_dir(&root.join(space.to_string())).ok()
+}
+
+/// Holds the pages that the terminal links to. Where agents are held to their
+/// space or a limit, their file tools may not enter it, so none can swap a page
+/// before the user's browser opens it.
+pub fn previews() -> io::Result<PathBuf> {
+    ensure_private_dir(&scratch_root()?.join(PREVIEWS_DIRECTORY))
 }
 
 /// The root that file-write and read tools are pre-allowed inside.
