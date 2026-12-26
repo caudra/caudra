@@ -4,7 +4,7 @@
 //! acknowledgement stored for it, never after a `Last-Event-ID`, and
 //! `POST /mail/subscriptions/{id}/ack` moves that acknowledgement under
 //! the stream's generation. A new stream raises the generation, which ends
-//! the one before it.
+//! the one before it. So does the deletion of the space its token reads.
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
@@ -327,9 +327,9 @@ async fn ack(
 /// `GET /mail/stream?subscription=<id>`: a `subscribed` event, then the
 /// subscription's events after its stored acknowledgement, each under its
 /// sequence number as the event id. It ends with `superseded` once another
-/// stream takes the subscription, with `cursor_expired` once retention
-/// dropped events it had not sent, and silently once the token or the
-/// subscription is gone.
+/// stream takes the subscription or the token's space is deleted, with
+/// `cursor_expired` once retention dropped events it had not sent, and
+/// silently once the token or the subscription is gone.
 async fn stream(
     State(state): State<Arc<AppState>>,
     Extension(token): Extension<IngressToken>,
@@ -579,6 +579,7 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::time::Duration;
 
     use caudra_storage::mail_events::{EventKind, MailEvents, NewMailEvent};
@@ -611,6 +612,7 @@ mod tests {
     const TOPIC: &str = "ci.completed";
     const PATTERN: &str = "ci.*";
     const LABEL: &str = "watcher";
+    const HEIR: &str = "heir";
     const NEVER_TOLD: &str = "the stream never told the event";
     const MAX_SUBSCRIPTIONS: usize = 4;
     const BACKLOG: usize = MAX_UNACKED + 44;
@@ -900,6 +902,26 @@ mod tests {
         let checkpoint = general_stream.next(&server).expect(NEVER_TOLD);
         assert_eq!(checkpoint.name, CHECKPOINT_EVENT);
         assert_eq!(checkpoint.id, Some(private_seq));
+    }
+
+    #[test]
+    fn deleting_the_space_of_a_token_sends_its_stream_to_the_one_that_takes_over() {
+        let server = TestServer::start();
+        let db = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let spaces = db.spaces();
+        let [doomed, heir] = [LABEL, HEIR].map(|name| spaces.made(name));
+        let token = scoped_token(&server, json!({"kind": "subscribe", "space": doomed}));
+        let subscription = subscribe(&server, &token, json!({}));
+        let mut before = Stream::open(&server, &token, &subscription, None);
+
+        spaces.delete(doomed, heir, LABEL).unwrap();
+        let seq = publish_on(&server, &scoped(heir, TOPIC), 1)[0];
+
+        let ended = iter::from_fn(|| before.next(&server)).last();
+        assert_eq!(ended.expect(NEVER_TOLD).name, SUPERSEDED_EVENT);
+        let mut after = Stream::open(&server, &token, &subscription, None);
+        let told = after.next(&server).expect(NEVER_TOLD);
+        assert_eq!((told.id, &told.data["topic"]), (Some(seq), &json!(TOPIC)));
     }
 
     #[test]

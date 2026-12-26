@@ -1211,6 +1211,13 @@ impl Spaces<'_> {
                 let sql = format!("UPDATE {table} SET space_id = ?2 WHERE space_id = ?1");
                 connection.execute(&sql, ids)?;
             }
+            // An open stream keeps reading the space it began in, so the
+            // next generation ends it and its program opens another.
+            connection.execute(
+                "UPDATE mail_subscriptions SET generation = generation + 1 WHERE token_id IN
+                 (SELECT token_id FROM mail_tokens WHERE scopes ->> '$.space' = ?1)",
+                params![id.to_string()],
+            )?;
             connection.execute(
                 "UPDATE mail_tokens SET scopes = json_set(scopes, '$.space', ?2)
                  WHERE scopes ->> '$.space' = ?1",
