@@ -22,6 +22,7 @@ use caudra_agent::worktree::Backend;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
 };
+#[cfg(unix)]
 use caudra_config::spaces::CallerSpace;
 use caudra_config::{ComputersConfig, LinkService};
 use caudra_link::{

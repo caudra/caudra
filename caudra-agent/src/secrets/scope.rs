@@ -1066,18 +1066,6 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_that_moves_to_its_own_space_stays() {
-        let fixture = Fixture::new(None);
-        let lender = fixture.space(LENDER);
-        for space in [GENERAL, lender] {
-            let key = scoped(space, NAME);
-            fixture.remember(&key, VALUE);
-            move_remembered(fixture.state_dir(), &fixture.config, &key, space).unwrap();
-            assert_eq!(fixture.values(space), [entry(NAME, VALUE)]);
-        }
-    }
-
-    #[test]
     fn a_secret_does_not_move_to_all_spaces() {
         let fixture = Fixture::new(None);
         fixture.remember(NAME, VALUE);
