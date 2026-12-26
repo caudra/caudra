@@ -58,7 +58,7 @@ use caudra_agent::apps::host::AgentAppHost;
 use caudra_agent::apps::{home_host, refused, shared, trigger_policy};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
-use caudra_agent::spaces::check_folder;
+use caudra_agent::spaces::{check_folder, of_session};
 use caudra_apps::health::preflight;
 use caudra_apps::host::StopHandle;
 use caudra_apps::meta::AppMeta;
@@ -78,6 +78,7 @@ use caudra_storage::StateDir;
 use caudra_storage::apps::AppBinding;
 use caudra_storage::chains::day_of;
 use caudra_storage::id::SessionId;
+use caudra_storage::spaces::ItemKind;
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use http::header::RETRY_AFTER;
@@ -322,6 +323,7 @@ impl Commissioner {
                 tracing::info!(%app, %trigger, %session, %cwd, ?model, "an app commissioned a session");
                 self.watch_first_turn(
                     client,
+                    app.to_owned(),
                     session.clone(),
                     slot,
                     space.clone(),
@@ -366,13 +368,14 @@ impl Commissioner {
 
     /// Holds `slot` while the session's first turn runs: until its prompt is answered or the
     /// host asks the session's clients something. Once the prompt is answered, records in `apps`
-    /// how the turn ended, with its last reply, as skipped while the app's `space` is paused.
-    /// Once the connection is lost, holds `slot` until the status feed sees the session do
-    /// anything but work, and records nothing: the commission stays open until the next server
-    /// starts.
+    /// how the turn ended, as skipped while the space of `app` is paused, with its last reply if
+    /// `app` and the session, which started in `space`, are in one space by then. Once the
+    /// connection is lost, holds `slot` until the status feed sees the session do anything but
+    /// work, and records nothing: the commission stays open until the next server starts.
     fn watch_first_turn(
         &self,
         mut client: Client,
+        app: String,
         session: String,
         slot: Working,
         space: SpaceContext,
@@ -390,8 +393,10 @@ impl Commissioner {
                         drop(slot);
                         let outcome = turn_outcome(&answer);
                         let recorded = task::spawn_blocking(move || {
-                            let paused = space.current().ok().and_then(|view| space_pause(&view));
-                            apps.commission_finished(&session, outcome, Some(&reply), paused, now_ms())
+                            let home = home_now(&space, &app, session_id);
+                            let paused = home.as_ref().and_then(|(home, _)| space_pause(home));
+                            let reply = home.is_some_and(|(_, together)| together).then_some(&reply);
+                            apps.commission_finished(&session, outcome, reply, paused, now_ms())
                                 .inspect_err(|error| tracing::warn!(%session, %error, "could not record the end of a commissioned session's first turn"))
                         })
                         .await;
@@ -412,6 +417,21 @@ impl Commissioner {
             }
         });
     }
+}
+
+/// The space `app` belongs to by now, and whether `session`, which it commissioned from `space`,
+/// works there as well. The user may have moved either of them.
+fn home_now(
+    space: &SpaceContext,
+    app: &str,
+    session: Option<SessionId>,
+) -> Option<(Arc<SpaceView>, bool)> {
+    let state = space.state_dir()?;
+    let home = SpaceContext::enter_home(state, ItemKind::App, app).ok()?;
+    let home = home.held();
+    let works_in = of_session(state, session?, Some(space.held().space())).ok()?;
+    let together = works_in == Some(home.space());
+    Some((home, together))
 }
 
 /// How a turn ended, by the host's answer to its prompt.
@@ -1255,7 +1275,6 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use axum::response::IntoResponse;
-    use caudra_agent::AgentMode;
     use caudra_agent::apps::mcp::{DISCOVERY_TIMEOUT, install, stub_pool};
     use caudra_agent::apps::{home_host, shared};
     use caudra_agent::cancel::CancelToken;
@@ -1263,6 +1282,7 @@ mod tests {
     use caudra_agent::engine::run_in_process;
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
     use caudra_agent::projects;
+    use caudra_agent::{AgentMode, StoredSession};
     use caudra_apps::bindings::{Holder, mcp_binding, session_binding};
     use caudra_apps::meta::McpRole;
     use caudra_apps::sessions::framed_prompt;
@@ -2360,8 +2380,11 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             .collect()
     }
 
-    #[test]
-    fn the_end_of_a_commissioned_sessions_first_turn_runs_the_apps_handler_with_its_reply() {
+    #[test_case(true ; "in_the_space_of_the_app")]
+    #[test_case(false ; "but_not_from_another_space")]
+    fn the_end_of_a_commissioned_sessions_first_turn_runs_the_apps_handler_with_its_reply(
+        together: bool,
+    ) {
         let runtime = Runtime::new().unwrap();
         let (root, _) = rooted();
         let fake = fake(
@@ -2374,6 +2397,14 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
         fake.apps.publish(&bundle(&source), None, &[]).unwrap();
         let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
+        if !together {
+            run_in_process();
+            let database = SessionDatabase::open_state(&state_dir).unwrap();
+            let mut moved = StoredSession::new(MODEL, WORK_DIR);
+            moved.id = fake.session;
+            moved.set_space(Some(database.spaces().made(HOME)));
+            moved.save(&state_dir).unwrap();
+        }
         let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
         let at = mid_hour();
 
@@ -2384,10 +2415,10 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let [logs] = &logs[..] else {
             panic!("{RAN_ONCE}: {logs:?}");
         };
-        assert!(
-            logs.contains(&format!("{HOURLY} completed {REPLY_HEAD}{REPLY_TAIL}")),
-            "{logs}"
-        );
+        assert!(logs.contains(&format!("{HOURLY} completed")), "{logs}");
+        let reply = format!("{HOURLY} completed {REPLY_HEAD}{REPLY_TAIL}");
+        assert_eq!(logs.contains(&reply), together, "{logs}");
+        assert_eq!(logs.contains(REPLY_HEAD), together, "{logs}");
         assert!(!logs.contains(EARLIER_TEXT), "{logs}");
         assert_eq!(finished_logs(&triggers, &apps, at).len(), 1, "{RAN_ONCE}");
     }
