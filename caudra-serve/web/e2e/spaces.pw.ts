@@ -375,6 +375,7 @@ test("spaces keep their chats apart, share a project, and pause with what runs i
 
   await test.step("the tree counts a running chat, a pause stops it, and a resume lets it go on", async () => {
     await page.goto(chats[0]!)
+    await pickSpace(page, RELEASE)
     const held = await chat(page, app, HOLD_PROMPT)
     await expect(reply(page, HOLD_STATUS)).toBeVisible({ timeout: REPLY_MS })
     await openSpaces(page)
