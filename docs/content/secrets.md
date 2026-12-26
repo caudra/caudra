@@ -61,7 +61,7 @@ A remembered secret belongs to the [space](/docs/spaces/) of the session it was 
 
 - Two spaces can each remember a secret of the same name. A session uses the one of its own space first, then a value under `set`, then one that is shared with its space.
 - Secrets of spaces other than `General` are files in `secrets/<space ID>/`. They add nothing to `caudra.toml`.
-- `caudra space move secret <name> <space>` moves a secret, and `caudra space share secret <name> <space>` shares it. Write `<space>/<name>` for a secret that belongs to a space other than `General`.
+- `caudra space move secret <name> <space>` moves a secret and stops sharing it with other spaces. `caudra space share secret <name> <space>` shares it. Write `<space>/<name>` for a secret that belongs to a space other than `General`.
 - Values you wrote under `[agent.shell_env]` yourself reach every space.
 
 ## Manage secrets
@@ -78,7 +78,7 @@ A remembered secret belongs to the [space](/docs/spaces/) of the session it was 
 
 Moves and replacements apply to the next shell command. When you replace a remembered secret, all sessions in this Caudra process see the new value immediately. Other running processes pick it up when they reload their config.
 
-With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each machine's `Env & secrets` tab lists the remembered secrets of every [space](#secrets-and-spaces) and all session secrets with their sessions and time left. You can replace, renew, move, or delete them. `Add secret` saves a new secret for all sessions. The machine never sends the value back to the browser.
+With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each machine's `Env & secrets` tab lists the remembered secrets of every [space](#secrets-and-spaces) and all session secrets with their sessions and time left. You can replace, renew, move, or delete them. `Add secret` saves a new secret for all sessions in `General`. The machine never sends the value back to the browser.
 
 ## Secrets from the hub
 

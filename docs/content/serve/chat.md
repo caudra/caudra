@@ -68,7 +68,7 @@ Each session row in the sidebar shows up to three lines.
 | Line | Shows |
 |---|---|
 | First | The status icon and the title. At its end, a session in `Needs you` names its [status](/docs/serve/events/#session-status), and a session that is not working shows how long ago it changed |
-| Second | The project and branch, unless you picked that project or worktree. Before them, the name of the [space](/docs/spaces/) if it is not `General`. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
+| Second | The project and branch, unless you picked that project or worktree. Before them, the name of the [space](/docs/spaces/) if it is not `General`. While a project is picked, only sessions outside the space of that project show one. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
 | Third | For a session that works or waits for you and has a plan, one dot per step around the current step, as many as the sidebar's width holds, and how many steps are done, such as `3/7` |
 
 The plan dots use these marks:

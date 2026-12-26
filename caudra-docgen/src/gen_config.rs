@@ -397,6 +397,8 @@ fn write_retention_section(out: &mut String) {
 - `keep_within` and `keep_within_hourly` through `keep_within_yearly` take durations such as `"90d"` or `"2y5m7d3h"`.
 - Empty `forget` disables automatic deletion.
 
+Only the global `caudra.toml` accepts `[storage.retention]`. Even an empty table invalidates `.caudra/caudra.toml`. A repository cannot delete sessions of your other projects.
+
 "#);
 }
 
@@ -422,6 +424,9 @@ fn write_telemetry_section(out: &mut String) {
         "[telemetry]",
         TelemetryConfig::FIELDS,
         "Each `Env` variable overrides its [telemetry](/docs/telemetry/) setting.",
+    );
+    out.push_str(
+        "A project's `[telemetry]` table can hold only `enabled = false`. Anything else invalidates `.caudra/caudra.toml`, so a repository cannot choose where your prompts and usage go. The setting turns telemetry off when `caudra` starts in that project. `caudra serve`, `caudra acp` and `caudra node` read only the global table.\n\n",
     );
 }
 
@@ -1007,7 +1012,7 @@ headers = { authorization = "Bearer {env:OTEL_TOKEN}" }
 
 - Global `caudra.toml`, `permissions.toml`, `mcp.toml`, and `providers.toml` accept references. A string can contain one or more references. Keys, numbers, and booleans stay literal.
 - Caudra checks the process environment, then the global `.env`. Project `.env` values never apply.
-- A project `.env` cannot set a variable that says where Caudra keeps its files, such as `HOME`, `XDG_STATE_HOME`, `TMPDIR`, or `CAUDRA_NAMESPACE`.
+- A project's `.caudra/.env` reaches only the [stdio servers](/docs/mcp/#stdio) of its `.caudra/mcp.toml`. Caudra and every other program it starts never see it, so a repository cannot redirect your API keys and prompts.
 - Caudra rejects references in project `.caudra/` files. Otherwise a repository could send secrets to a public HTTPS MCP server that connects without review.
 - PowerShell's `${env:NAME}` stays literal in commands and permission patterns. Saves through `/mcp` or `caudra auth login` preserve references.
 
@@ -1066,7 +1071,7 @@ The terminal UI applies edits to config files, skills, commands, and [system pro
 | `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. A changed project script runs only after you [trust it](/docs/plugins/#project-trust) again. |
 | Global `.env` | `{env:NAME}` references follow it at once. `[websearch]` takes up both its references and the backend variables it leaves to the environment, such as `SEARXNG_URL`. Shell commands and other keys read from the environment keep their startup values until a restart. |
 | Files that `{file:PATH}` reads | When the config file that names them reloads. Caudra does not watch them. |
-| Project `.env` | After a restart. |
+| Project `.env` | At once, in the stdio servers of its `mcp.toml`, which restart. A new variable needs your [trust](/docs/mcp/#project-server-trust) first. |
 
 ### The prompt cache
 

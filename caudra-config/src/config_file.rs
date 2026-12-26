@@ -870,7 +870,7 @@ lua_plugins = true
         .unwrap();
         let settings = load_global_config(&path).unwrap().settings;
         assert_eq!(
-            settings.telemetry.endpoint.as_deref(),
+            settings.telemetry.unwrap().endpoint.as_deref(),
             Some("https://otel.test/v1")
         );
     }

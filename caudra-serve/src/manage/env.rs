@@ -91,7 +91,7 @@ const UNKNOWN_VARIABLE: &str = "This node sees no variable of this name";
 const UNKNOWN_VARIABLE_KIND: &str = "unknown_variable";
 const NOT_LISTED: &str = "pass does not list this entry";
 const NOT_LISTED_KIND: &str = "not_listed";
-const NOT_FORWARDABLE: &str = "This variable cannot reach shell commands: only the project's .env sets it, it decides how Bash starts, or its name is not a variable name";
+const NOT_FORWARDABLE: &str = "This variable cannot reach shell commands: it decides how Bash starts, or its name is not a variable name";
 const NOT_FORWARDABLE_KIND: &str = "not_forwardable";
 const CONFIG_REFUSED: &str = "The node's caudra.toml would not load with these changes, so none was saved. A reference must name a variable Caudra sees or a file it can read";
 const CONFIG_REFUSED_KIND: &str = "config_refused";
@@ -528,11 +528,10 @@ fn edit_of(
         Op::PassRemove { pattern } => listed(file, pattern),
         Op::Forward { name } => {
             set_name(&name)?;
-            let source = host
-                .get(&name)
-                .map(|variable| variable.source)
-                .ok_or((UNKNOWN_VARIABLE_KIND, UNKNOWN_VARIABLE))?;
-            if let Forwarding::Unforwardable(_) = forwarding(&name, source, &[]) {
+            if !host.contains_key(&name) {
+                return Err((UNKNOWN_VARIABLE_KIND, UNKNOWN_VARIABLE));
+            }
+            if let Forwarding::Unforwardable(_) = forwarding(&name, &[]) {
                 return Err((NOT_FORWARDABLE_KIND, NOT_FORWARDABLE));
             }
             Ok(ShellEnvEdit::AddPass(EnvPattern::Exact(name)))

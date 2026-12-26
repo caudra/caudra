@@ -312,6 +312,7 @@ pub fn hold_alone(dir: &StateDir) -> Result<Connection, StorageError> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
     use std::fs;
 
     use tempfile::TempDir;
@@ -428,6 +429,7 @@ mod tests {
     ];
     const IGNORED: &str = "a file from before consolidation must not be read";
     const UNTOUCHED: &str = "a file from before consolidation must not be rewritten";
+    const NO_VARIABLES: BTreeSet<String> = BTreeSet::new();
     const LEGACY_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
@@ -470,8 +472,14 @@ mod tests {
             "{IGNORED}"
         );
         assert!(
-            !crate::mcp_trust::is_project_trusted(&dir, &project, "legacy-server", LEGACY_DIGEST)
-                .unwrap(),
+            !crate::mcp_trust::is_project_trusted(
+                &dir,
+                &project,
+                "legacy-server",
+                &NO_VARIABLES,
+                LEGACY_DIGEST
+            )
+            .unwrap(),
             "{IGNORED}"
         );
         assert!(
@@ -482,7 +490,14 @@ mod tests {
 
         crate::model::persist_model(&dir, crate::sessions::StoredMode::Build, "current/model");
         crate::theme::persist_theme_name(&dir, "current-theme");
-        crate::mcp_trust::trust_project(&dir, &project, "legacy-server", LEGACY_DIGEST).unwrap();
+        crate::mcp_trust::trust_project(
+            &dir,
+            &project,
+            "legacy-server",
+            &NO_VARIABLES,
+            LEGACY_DIGEST,
+        )
+        .unwrap();
         assert_eq!(
             crate::model::read_model(&dir, crate::sessions::StoredMode::Build).as_deref(),
             Some("current/model")

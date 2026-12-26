@@ -5,7 +5,7 @@ use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner as script_runner;
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::tools::{RegistryError, ToolRegistry};
-use caudra_config::load_env_files;
+use caudra_config::load_global_env_file;
 use caudra_storage::StateDir;
 use caudra_workcell::{HostError, WorkcellHost};
 use thiserror::Error;
@@ -24,12 +24,12 @@ pub struct WorkcellRuntime {
 }
 
 impl WorkcellRuntime {
-    /// Loads the project's env files, then registers the host's tools.
+    /// Loads the global env file, then registers the host's tools.
     pub fn initialize(
         client_cwd: &Path,
         registry: &ToolRegistry,
     ) -> Result<Self, WorkcellRuntimeError> {
-        load_env_files(client_cwd);
+        load_global_env_file();
         Self::initialize_session(client_cwd, registry)
     }
 

@@ -127,7 +127,7 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                         label = { Text("Ask in incognito") }, shape = RoundedCornerShape(20.dp))
                     if (state.running) FilledIconButton(chat::stop) { Icon(Icons.Rounded.Stop, "Stop") }
-                    else FilledIconButton(chat::send, enabled = state.draft.isNotBlank()) { Icon(Icons.Rounded.ArrowUpward, "Send") }
+                    else FilledIconButton({ chat.send(); list.requestScrollToItem(0) }, enabled = state.draft.isNotBlank()) { Icon(Icons.Rounded.ArrowUpward, "Send") }
                 }
             }
         }

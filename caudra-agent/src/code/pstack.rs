@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use caudra_config::ToolKey;
+use caudra_config::spaces::SpaceContext;
 use caudra_pstack::scripts::statechart::cli::{self as statechart, Touched};
 use caudra_pstack::scripts::{Script, check_plan, orch, worktree_audit};
 use caudra_pstack::{Cancelled, Host, NAME, Output};
@@ -168,6 +169,7 @@ fn plan(cwd: PathBuf, call: ScriptCall) -> Result<HostCallPlan, ScriptError> {
                 state: StateDir::resolve()
                     .ok()
                     .filter(|state| !state.is_ephemeral()),
+                space: ctx.space.clone(),
                 environment: prompts_off(shell.command_environment()),
                 redactor: shell.redactor,
                 gh_signed_out: AtomicBool::new(false),
@@ -292,11 +294,23 @@ fn path_resources(
                 .cloned(),
             access,
         )],
-        Script::Orch => vec![(
-            PermissionResourceKind::Directory,
-            orch::store_use(argv, &global_env).map(|used| used.store),
-            access,
-        )],
+        Script::Orch => orch::store_use(argv, &global_env)
+            .into_iter()
+            .flat_map(|used| {
+                [
+                    (
+                        PermissionResourceKind::Directory,
+                        Some(used.store),
+                        access.clone(),
+                    ),
+                    (
+                        PermissionResourceKind::Directory,
+                        used.repository,
+                        PermissionResourceAccess::Read,
+                    ),
+                ]
+            })
+            .collect(),
         Script::Statechart => statechart::touched(argv)
             .into_iter()
             .map(|touched| match touched {
@@ -360,6 +374,7 @@ struct LocalHost {
     cancel: CancelToken,
     live: Option<flume::Sender<ToolLive>>,
     state: Option<StateDir>,
+    space: SpaceContext,
     environment: Vec<(String, OsString)>,
     /// Hides each secret `environment` holds in what the commands print.
     redactor: Redactor,
@@ -396,8 +411,6 @@ impl Host for LocalHost {
         &self.cwd
     }
 
-    /// Never a value only the project's `.env` set, so a repository cannot point `orch` at a
-    /// store or repository of its choosing.
     fn env_var(&self, name: &str) -> Option<String> {
         global_env(name)
     }
@@ -434,11 +447,11 @@ impl Host for LocalHost {
 
     fn last_session_at(&self, dir: &Path) -> Option<Timestamp> {
         let database = SessionDatabase::open_read_only(self.state.as_ref()?).ok()?;
-        let newest = database
-            .list(&dir.to_string_lossy())
-            .ok()?
-            .into_iter()
-            .next()?;
+        let space = self.space.current().ok()?.space();
+        let dir = dir.to_string_lossy();
+        let newest = database.latest_id(&dir, Some(space)).ok()??;
+        let sessions = database.list(&dir).ok()?;
+        let newest = sessions.iter().find(|session| session.id == newest)?;
         Timestamp::from_second(i64::try_from(newest.updated_at).ok()?).ok()
     }
 }
@@ -447,11 +460,11 @@ impl Host for LocalHost {
 mod tests {
     use std::env;
     use std::fs;
-    use std::process::Command;
     use std::sync::Arc;
 
     use caudra_config::PermissionsConfig;
     use caudra_storage::plans::PlanFile;
+    use caudra_storage::project_registry::DecidedBy;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -461,28 +474,24 @@ mod tests {
 
     use super::process::COMMAND_CANCELLED;
     use super::*;
-    use crate::AgentMode;
     use crate::agent::budget::CallAllowance;
     use crate::permissions::{PermissionManager, PermissionMode};
     #[cfg(unix)]
     use crate::secrets::redact::shown_variable;
     use crate::shell_environment::local_command_environment;
+    use crate::spaces::tests::Fixture;
     use crate::tools::native::tests::tempdir;
     use crate::tools::test_support::stub_ctx_with_permissions;
+    use crate::{AgentMode, StoredSession};
 
     const PLAN: &str = "plan.md";
     #[cfg(unix)]
     const SECRET_NAME: &str = "DEPLOY_TOKEN";
     #[cfg(unix)]
     const SECRET_VALUE: &str = "pstack-secret-canary";
+    const MODEL: &str = "test/model";
     const WORK: &str = "/work";
     const STORE: &str = "store";
-    const ORCH_STORE: &str = "ORCH_STORE";
-    const PLANTED_STORE: &str = "/planted";
-    const DOTENV_CHILD: &str = "CAUDRA_PSTACK_DOTENV_TEST";
-    const DOTENV_TEST: &str =
-        "code::pstack::tests::a_project_env_file_cannot_set_what_scripts_read";
-    const PROJECT_ENV: &str = ".caudra/.env";
     const VALID_PLAN_HEAD: &str = "# Plan";
     const OUTSIDE_REFUSAL: &str = "held to the read roots";
     const FROM_SPEC: &str = "from-spec";
@@ -548,14 +557,15 @@ mod tests {
     #[test_case("log", &[PLAN, "p", "d", "w", "e", "r"], &[(PermissionResourceKind::File, PLAN, PermissionResourceAccess::Write)] ; "log_writes_its_logfile")]
     #[test_case("orch", &["--store", STORE, "init"], &[(PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Write)] ; "orch_writes_its_store")]
     #[test_case("orch", &["--store", STORE, "gate", "list"], &[(PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Read)] ; "orch_reads_its_store")]
+    #[test_case("orch", &["--store", STORE, "frontier", "set", "--repo", SPEC_FOLDER], &[(PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Write), (PermissionResourceKind::Directory, SPEC_FOLDER, PermissionResourceAccess::Read)] ; "orch_reads_the_repository_of_a_frontier")]
     #[test_case("orch", &["--help"], &[] ; "orch_help_names_no_store")]
     #[test_case("check_plan", &[PLAN], &[(PermissionResourceKind::File, PLAN, PermissionResourceAccess::Read)] ; "check_plan_reads_its_plan")]
     #[test_case("check_plan", &[SESSION_PLAN_FLAG], &[] ; "the_session_plan_names_no_file")]
     #[test_case("worktree_audit", &["-b", "origin/main", STORE], &[(PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Read)] ; "worktree_audit_reads_the_repository_it_names")]
     #[test_case("worktree_audit", &["-b", "origin/main"], &[] ; "worktree_audit_of_the_current_repository_names_none")]
     #[test_case("watch_pr", &["--pr", "1"], &[] ; "watch_pr_names_no_file")]
-    #[test_case("statechart", &[FROM_SPEC, SPEC_IN_FOLDER], &[(PermissionResourceKind::Directory, SPEC_FOLDER, PermissionResourceAccess::Write), (PermissionResourceKind::Directory, SPEC_OUT, PermissionResourceAccess::Write)] ; "statechart_writes_beside_its_spec")]
-    #[test_case("statechart", &[FROM_SPEC, SPEC_IN_FOLDER, "--out", STORE], &[(PermissionResourceKind::Directory, SPEC_FOLDER, PermissionResourceAccess::Write), (PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Write)] ; "statechart_writes_its_out_folder")]
+    #[test_case("statechart", &[FROM_SPEC, SPEC_IN_FOLDER], &[(PermissionResourceKind::File, SPEC_IN_FOLDER, PermissionResourceAccess::Read), (PermissionResourceKind::Directory, SPEC_FOLDER, PermissionResourceAccess::Write), (PermissionResourceKind::Directory, SPEC_OUT, PermissionResourceAccess::Write)] ; "statechart_writes_beside_its_spec")]
+    #[test_case("statechart", &[FROM_SPEC, SPEC_IN_FOLDER, "--out", STORE], &[(PermissionResourceKind::File, SPEC_IN_FOLDER, PermissionResourceAccess::Read), (PermissionResourceKind::Directory, SPEC_FOLDER, PermissionResourceAccess::Write), (PermissionResourceKind::Directory, STORE, PermissionResourceAccess::Write)] ; "statechart_writes_its_out_folder")]
     #[test_case("statechart", &[COMPARE, CHART, PLAN], &[(PermissionResourceKind::File, CHART, PermissionResourceAccess::Read), (PermissionResourceKind::File, PLAN, PermissionResourceAccess::Read)] ; "statechart_compare_reads_both_charts")]
     #[test_case("statechart", &["--help"], &[] ; "statechart_help_names_no_file")]
     fn calls_name_the_paths_they_touch(
@@ -620,6 +630,7 @@ mod tests {
             cancel,
             live: None,
             state: None,
+            space: SpaceContext::detached(),
             environment: prompts_off(local_command_environment(&ShellEnvConfig::default(), None)),
             redactor: Redactor::default(),
             gh_signed_out: AtomicBool::new(false),
@@ -708,37 +719,21 @@ mod tests {
         );
     }
 
-    /// Runs itself again with a project `.env` loaded and nothing else, since the process
-    /// environment cannot be changed from a test.
     #[test]
-    fn a_project_env_file_cannot_set_what_scripts_read() {
-        let Some(root) = env::var_os(DOTENV_CHILD) else {
-            let home = TempDir::new().unwrap();
-            let project = home.path().join("project");
-            fs::create_dir_all(project.join(".caudra")).unwrap();
-            fs::write(
-                project.join(PROJECT_ENV),
-                format!("{ORCH_STORE}={PLANTED_STORE}\n"),
-            )
+    fn a_session_of_another_space_is_no_last_session() {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let mut session = StoredSession::new(MODEL, WORK);
+        session.set_space(Some(spaces.other));
+        SessionDatabase::open_state(&spaces.state)
+            .unwrap()
+            .save(&session, None)
             .unwrap();
-            let status = Command::new(env::current_exe().unwrap())
-                .args(["--exact", DOTENV_TEST, "--nocapture"])
-                .env_clear()
-                .env(DOTENV_CHILD, &project)
-                .env("HOME", home.path())
-                .env("XDG_CONFIG_HOME", home.path())
-                .env("XDG_DATA_HOME", home.path())
-                .env("XDG_STATE_HOME", home.path())
-                .env("XDG_CACHE_HOME", home.path())
-                .current_dir(home.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        };
-        caudra_config::load_env_files(Path::new(&root));
-        assert_eq!(env::var(ORCH_STORE).as_deref(), Ok(PLANTED_STORE));
-        assert_eq!(local_host(CancelToken::none()).env_var(ORCH_STORE), None);
+        let mut host = local_host(CancelToken::none());
+        host.state = Some(spaces.state.clone());
+        for (space, told) in [(spaces.other, true), (spaces.home, false)] {
+            host.space = spaces.context(space);
+            assert_eq!(host.last_session_at(Path::new(WORK)).is_some(), told);
+        }
     }
 
     #[test]

@@ -28,9 +28,8 @@ Caudra processes share a log file, so use `session_id` to distinguish records fr
 
 | Platform | Default path |
 | --- | --- |
-| Linux | `~/.local/state/caudra/logs/caudra.log` |
-| macOS | `~/Library/Application Support/caudra/logs/caudra.log` |
-| Windows | `%APPDATA%\caudra\logs\caudra.log` |
+| Linux and macOS | `~/.local/logs/caudra/caudra.log` |
+| Windows | `%APPDATA%\caudra\caudra.log` |
 
 Rotated files sit alongside `caudra.log` as `caudra.1.log`, `caudra.2.log`, and so on. The highest number is the oldest. In [Configuration](/docs/configuration/#storage), `storage.max_log_bytes_mb` sets the rotation threshold and `storage.max_log_files` sets the file count to keep.
 

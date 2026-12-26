@@ -32,8 +32,9 @@ const USAGE: &str = "To change a setting, copy its line into your caudra.toml un
      [table] header, remove the \"#\", and set your value. A value in angle brackets, such as \
      <string>, marks a setting that has no default.";
 const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settings, except \
-     [experimental], [hooks], [agent.shell_env], [images], [web], [websearch], [browser], \
-     [link], [memory], [projects], and the ones marked global-only.";
+     [experimental], [hooks], [agent.shell_env], [storage.retention], [images], [web], \
+     [websearch], [browser], [link], [memory], [projects], and the ones marked global-only. Its \
+     [telemetry] may only hold enabled = false.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
 const EXPERIMENTAL_ABOUT: &str = "Lua plugins are off by default. Only the global caudra.toml \

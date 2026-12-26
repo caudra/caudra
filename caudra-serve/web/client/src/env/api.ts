@@ -55,7 +55,7 @@ const passRowSchema = z.object({
 })
 export type PassRow = z.infer<typeof passRowSchema>
 
-const envSourceSchema = z.enum(["process", "global_env_file", "project_env_file"])
+const envSourceSchema = z.enum(["process", "global_env_file"])
 export type EnvSource = z.infer<typeof envSourceSchema>
 
 /** Whether a host variable reaches shell commands, and why. `prefix` names the `pass` pattern that forwards it. */

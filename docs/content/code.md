@@ -326,10 +326,10 @@ Before each query, Caudra indexes what changed in the query's scope for up to 1.
 
 `history.search()` returns keyword matches unless an active [decision endpoint](/docs/providers/#decision-endpoints) reranks them.
 
-| `ranking` | Order and `score` |
-| --- | --- |
-| `"keyword"` | All words first, then partial matches. Scores favour user messages and summaries, then assistant text, reasoning, tool calls, and results |
-| `"reranked"` | Probability of relevance, highest first. `sort: "newest"` keeps time order |
+| `ranking` | Order | `score` |
+| --- | --- | --- |
+| `"keyword"` | All words first, then partial matches. Your messages and summaries come first, then assistant text, reasoning, tool calls, and results | `null` |
+| `"reranked"` | Most relevant first. `sort: "newest"` keeps time order | Probability of relevance |
 
 Set `history_search` to `"enforce"` for reranking:
 

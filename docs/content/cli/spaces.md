@@ -32,6 +32,7 @@ caudra space show Release
 - Name a space by its ID, by its path such as `Acme/Release`, or by its name. If a top-level space has the name, Caudra takes that one. If several spaces inside others have it, Caudra prints their paths and changes nothing.
 - The baseline of all spaces is called `All spaces`.
 - `<KIND>` is `project`, `memory`, `computer`, `browser_profile`, `agent`, `topic`, `app` or `secret`. `<ITEM>` is its name or ID as `caudra space show` prints it. Outside `General`, the name of a topic or a secret starts with its space, such as `Acme/GH_TOKEN`.
+- The name of a space has 1 to 64 characters and no `/`.
 - Only you can run these commands. They are refused in the shell of an agent.
 
 | Flag | Description |
@@ -39,7 +40,7 @@ caudra space show Release
 | `--in <SPACE>` | With `new` and `set`, put the space inside this one. `--in "All spaces"` takes it back out |
 | `--mode <ask\|auto\|yolo\|none>` | With `new` and `set`, the [permission mode](/docs/spaces/#permission-mode-of-a-space) its sessions start in. `new` picks `yolo` by default. `none` leaves your own setting in place |
 | `--limits <FILE>` | With `new` and `set`, replace the limits with those in a [TOML file](/docs/spaces/limits/#write-limits-in-a-file), or in standard input for `-`. `none` removes them all, the budget included |
-| `--budget <BUDGET>` | With `new` and `set`, the [most its agents may spend](/docs/spaces/limits/#set-a-budget), such as `20/day` in US dollars or `"5000000 tokens/week"`. The other limits stay as they are. `none` removes the budget |
+| `--budget <BUDGET>` | With `new` and `set`, the [most its agents may spend](/docs/spaces/limits/#set-a-budget), such as `20/day` in US dollars or `"5000000 tokens/week"`. For a budget in dollars and in tokens at once, use `--limits` or the Spaces page. The other limits stay as they are. `none` removes the budget |
 | `--read`, `--use` | With `share`, let the other space read only, or use it. Memory is read only by default, and everything else is shared for use |
 | `--stop` | With `share`, stop sharing |
 | `--json` | Print JSON |
@@ -60,7 +61,7 @@ caudra space allow Release blocked "shell git push *"
 
 ### Copy spaces with a file
 
-`caudra space export` prints the name, mode and limits of every space as TOML. `caudra space import` creates the spaces of such a file, and gives the ones that already exist the mode and limits it holds:
+`caudra space export` prints the name, mode and limits of every space as TOML. `caudra space import` creates the spaces of such a file, and gives the ones that already exist the mode and limits it holds. An entry without `mode` removes the mode of that space:
 
 ```bash
 caudra space export > spaces.toml

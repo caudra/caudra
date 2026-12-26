@@ -2,7 +2,9 @@ package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
 import ai.caudra.android.workspace.Place
+import android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
@@ -94,6 +96,10 @@ class StartControlsTest {
         val scale = mutableStateOf(1f)
         val chat = PrivateChat(PrivateStart(project, PrivateAccess(2, yolo = true), models), choices, scope,
             { method, _ -> error(method) }, { path, _, _ -> error(path) })
+        ui.runOnUiThread {
+            ui.activity.enableEdgeToEdge()
+            ui.activity.window.setSoftInputMode(SOFT_INPUT_ADJUST_RESIZE)
+        }
         ui.setContent { CaudraTheme {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale.value)) { Incognito(chat) {} }
         } }

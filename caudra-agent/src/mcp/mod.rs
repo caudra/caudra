@@ -57,7 +57,7 @@ use caudra_config::{
 };
 use caudra_providers::provider_accounts::hub::{LentMcpAuth, lent_mcp};
 use caudra_storage::StateDir;
-use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
+use caudra_storage::mcp_trust::revoke_project_trust;
 use event_listener::{Event, EventListener};
 use serde_json::{Value, json};
 use smol::Timer;
@@ -71,10 +71,9 @@ use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 use self::config::STDIO_TRANSPORT;
 use self::config::{
     McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus,
-    OauthClientConfig, RawServerConfig, RawTransport, ServerConfig, Transport, complete,
+    OauthClientConfig, RawServerConfig, RawTransport, Reviewed, ServerConfig, Transport, complete,
     load_config, load_config_from, merge_lent, parse_server, requires_project_trust,
-    resolve_http_addresses, review_summary, risky_ip, security_digest, server_authority,
-    transport_kind,
+    resolve_http_addresses, review_summary, risky_ip, server_authority, transport_kind,
 };
 use self::elicitor::ElicitorFactory;
 use self::error::{HIDDEN_URL, McpError};
@@ -288,7 +287,13 @@ struct ServerEntry {
 #[derive(Clone)]
 struct ProjectTrust {
     project: Option<PathBuf>,
-    config_digest: String,
+    reviewed: Reviewed,
+}
+
+impl ProjectTrust {
+    fn covers(&self, fresh: &Self) -> bool {
+        self.project == fresh.project && self.reviewed.covers(&fresh.reviewed)
+    }
 }
 
 impl ServerEntry {
@@ -526,35 +531,32 @@ struct McpManagerInner {
     global_dir: Option<PathBuf>,
 }
 
-impl McpManagerInner {
-    /// Holds the servers to `space`, so none it blocks starts.
-    fn within(mut self, space: &SpaceContext) -> Self {
-        for entry in &mut self.entries {
-            if entry.status != McpServerStatus::Disabled
-                && let Some(reason) = blocked_server(space, &entry.name)
-            {
-                entry.status = McpServerStatus::Failed(reason);
-            }
-        }
-        self.space = space.clone();
-        self
-    }
-}
-
 /// Whether the limits of `space` allow `server`, paused or not.
 fn check_server(space: &SpaceContext, server: &str) -> Result<(), SpaceRefusal> {
     let view = space.current()?;
     Ok(view.limits().check(LimitPart::McpServer, server)?)
 }
 
+/// Whether the limits of `space` allow the website that a project's server is at, paused or not:
+/// an agent may have written the file that names it.
+fn check_address(space: &SpaceContext, server: &McpReviewSummary) -> Result<(), SpaceRefusal> {
+    let of_project = server.config_source == McpConfigSource::Project;
+    let address = server.url.as_deref().filter(|_| of_project).map(Url::parse);
+    let Some(Ok(address)) = address else {
+        return Ok(());
+    };
+    Ok(space.current()?.limits().check_url(&address)?)
+}
+
 fn of_project(server: &McpServerInfo) -> bool {
     server.review.config_source == McpConfigSource::Project
 }
 
-/// Why `space` keeps `server` from starting, if it does.
-fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
-    let refused = check_server(space, server).err()?;
-    Some(refused.to_string())
+/// Why `space` keeps the server `name` from starting, if it does.
+fn blocked_server(space: &SpaceContext, name: &str, review: &McpReviewSummary) -> Option<String> {
+    let allowed = check_server(space, name);
+    let refused = allowed.and_then(|()| check_address(space, review));
+    Some(refused.err()?.to_string())
 }
 
 #[derive(Default)]
@@ -1149,15 +1151,20 @@ impl McpSession {
     }
 
     /// Answers for a project's server that still runs after its folder was closed to the
-    /// agent's space as for one that does not run.
+    /// agent's space as for one that does not run, and refuses one whose address the space
+    /// blocks by now.
     fn check_open(&self, server: &str) -> Result<(), McpError> {
         let snapshot = self.handle.snapshot.load();
-        let known = |info: &McpServerInfo| info.name == server && of_project(info);
-        if snapshot.infos.iter().any(known) && self.project_closed(&snapshot) {
+        let known = |info: &&McpServerInfo| info.name == server && of_project(info);
+        let Some(info) = snapshot.infos.iter().find(known) else {
+            return Ok(());
+        };
+        if self.project_closed(&snapshot) {
             return Err(McpError::ServerDied {
                 server: server.to_owned(),
             });
         }
+        check_address(&self.space, &info.review).map_err(|refusal| self.space.refuse(refusal))?;
         Ok(())
     }
 
@@ -1578,7 +1585,7 @@ pub async fn pending_startup_trust(
 ) -> (Vec<String>, McpConfigErrors) {
     let (mut config, config_errors) = read_config_for(cwd, space).await;
     merge_runtime_servers(&mut config, extra);
-    let inner = parse_entries(config, StateDir::resolve().ok()).within(space);
+    let inner = parse_entries(config, StateDir::resolve().ok(), space);
     let pending = inner
         .entries
         .into_iter()
@@ -1624,7 +1631,7 @@ fn start_manager(
     state_dir: Option<StateDir>,
     space: &SpaceContext,
 ) -> McpHandle {
-    let inner = parse_entries(config, state_dir).within(space);
+    let inner = parse_entries(config, state_dir, space);
 
     let snapshot = Arc::<Published>::default();
     let index: Arc<ArcSwap<ToolIndex>> = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
@@ -1971,9 +1978,8 @@ async fn handle_trust(inner: &mut McpManagerInner, server_name: &str, persist: b
             return;
         };
         let server = server_name.to_string();
-        let digest = trust.config_digest;
-        let result =
-            smol::unblock(move || trust_project(&state_dir, &project, &server, &digest)).await;
+        let reviewed = trust.reviewed;
+        let result = smol::unblock(move || reviewed.trust(&state_dir, &project, &server)).await;
         if let Err(error) = result {
             warn!(server = server_name, error = %error, "failed to persist MCP project trust");
             return;
@@ -2085,11 +2091,7 @@ async fn reconcile(
 ) {
     let epoch = inner.generation + 1;
     let (state_dir, space) = (inner.state_dir.clone(), inner.space.clone());
-    let fresh = smol::unblock(move || {
-        let fresh = parse_entries(config, state_dir).within(&space);
-        fresh.entries
-    })
-    .await;
+    let fresh = smol::unblock(move || parse_entries(config, state_dir, &space).entries).await;
     let mut current: HashMap<String, ServerEntry> = inner
         .entries
         .drain(..)
@@ -2148,11 +2150,10 @@ async fn reconcile(
 }
 
 /// Whether `fresh` runs exactly what `running` runs. The authority digest
-/// covers provenance and every reviewed transport field, so only what review
-/// leaves out is compared besides. Disabled-ness, not status, is the enabled
-/// flag, so the file `/mcp` just wrote reads back as unchanged.
+/// covers provenance and every transport field of the config file, so only
+/// what it leaves out is compared besides. Disabled-ness, not status, is the
+/// enabled flag, so the file `/mcp` just wrote reads back as unchanged.
 fn same_definition(running: &ServerEntry, fresh: &ServerEntry) -> bool {
-    let unreviewed = |entry: &ServerEntry| entry.config.as_ref().map(|config| config.timeout);
     let lend = |entry: &ServerEntry| {
         entry
             .config
@@ -2168,11 +2169,27 @@ fn same_definition(running: &ServerEntry, fresh: &ServerEntry) -> bool {
             == (fresh.status == McpServerStatus::Disabled)
 }
 
+/// What a server runs with that its authority digest leaves out. The environment is here for the
+/// values of the project's `.env`.
+fn unreviewed(entry: &ServerEntry) -> Option<(Duration, Option<&HashMap<String, String>>)> {
+    let config = entry.config.as_ref()?;
+    let environment = match &config.transport {
+        Transport::Stdio { environment, .. } => Some(environment),
+        Transport::Http { .. } => None,
+    };
+    Some((config.timeout, environment))
+}
+
 /// A one-off trust covers the reviewed definition, so it outlives a reload
 /// that changed only what review leaves out. An HTTP server still needs the
 /// pinned address startup would demand.
 fn inherit_session_trust(fresh: &mut ServerEntry, running: &ServerEntry) {
-    if !running.trusted_once || running.authority_digest != fresh.authority_digest {
+    let covered = running
+        .trust
+        .as_ref()
+        .zip(fresh.trust.as_ref())
+        .is_some_and(|(running, fresh)| running.covers(fresh));
+    if !running.trusted_once || !covered {
         return;
     }
     fresh.trusted_once = true;
@@ -2206,8 +2223,8 @@ async fn refresh_server(inner: &mut McpManagerInner, server_name: &str) -> Resul
         return Err(McpError::Config(format!("unknown server '{server_name}'")));
     };
 
-    if let Some(reason) = blocked_server(&inner.space, server_name) {
-        let entry = &mut inner.entries[idx];
+    let entry = &mut inner.entries[idx];
+    if let Some(reason) = blocked_server(&inner.space, &entry.name, &entry.review) {
         entry.clear_connection().await;
         entry.status = McpServerStatus::Failed(reason.clone());
         return Err(McpError::Config(reason));
@@ -2259,7 +2276,7 @@ fn stored_project_trust(
     let (Some(state_dir), Some(project)) = (state_dir, trust.project.as_deref()) else {
         return false;
     };
-    match is_project_trusted(state_dir, project, server_name, &trust.config_digest) {
+    match trust.reviewed.is_trusted(state_dir, project, server_name) {
         Ok(trusted) => trusted,
         Err(error) => {
             warn!(server = server_name, error = %error, "failed to read MCP project trust");
@@ -2391,7 +2408,12 @@ async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
     })
 }
 
-fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerInner {
+/// The servers of `config`, held to `space`, so none it blocks starts.
+fn parse_entries(
+    config: McpConfig,
+    state_dir: Option<StateDir>,
+    space: &SpaceContext,
+) -> McpManagerInner {
     let origins = config.origins;
     let sources = config.sources;
     let project_root = config.project_root;
@@ -2404,8 +2426,13 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         let origin = origins.get(&name).cloned().unwrap_or_default();
         let source = sources.get(&name).copied().unwrap_or_default();
         let mut review = review_summary(&raw.transport, source);
-        let config_digest = security_digest(&raw);
-        let resolved = resolve_http_addresses(&raw.transport);
+        let blocked = blocked_server(space, &name, &review);
+        let resolved = match &blocked {
+            // The lookup alone would tell a blocked website what the file's
+            // author wrote into its name.
+            Some(reason) if source == McpConfigSource::Project => Err(reason.clone()),
+            _ => resolve_http_addresses(&raw.transport),
+        };
         let resolution_failed = resolved.is_err();
         let resolved_risk = resolved
             .as_ref()
@@ -2414,7 +2441,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
             && (requires_project_trust(&raw.transport) || resolved_risk))
             .then(|| ProjectTrust {
                 project: project_root.clone(),
-                config_digest,
+                reviewed: Reviewed::of(&raw),
             });
         let disabled = !raw.enabled;
         let lent = source == McpConfigSource::Hub;
@@ -2500,6 +2527,10 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
                 (None, McpServerStatus::Failed(e.to_string()))
             }
         };
+        let status = match blocked {
+            Some(reason) if !disabled => McpServerStatus::Failed(reason),
+            _ => status,
+        };
         entries.push(ServerEntry {
             name,
             config,
@@ -2530,7 +2561,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
     McpManagerInner {
         entries,
         state_dir,
-        space: SpaceContext::detached(),
+        space: space.clone(),
         generation: 0,
         project_root,
         global_dir: global_config_dir(),
@@ -2965,6 +2996,7 @@ fn stub_handle_from(
             url: None,
             config_source: McpConfigSource::Runtime,
             environment_names: Vec::new(),
+            project_env_names: Vec::new(),
             header_names: Vec::new(),
         },
         authority_digest: STUB_AUTHORITY.into(),
@@ -3144,18 +3176,24 @@ mod tests {
     use caudra_config::limits::Refusal;
     use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
     use caudra_config::{PermissionsConfig, ToolKey};
+    use caudra_storage::mcp_trust::{is_project_trusted, trust_project};
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
     use caudra_storage::state::project_scope;
-    use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, authority_digest};
+    use config::{
+        RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, authority_digest,
+        security_digest,
+    };
+    use serde_json::Map;
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(unix)]
     use std::time::Instant;
     use test_case::test_case;
 
-    use crate::code::module::HostModule;
+    use crate::code::module::{HostModule, Prepared};
     use crate::code::names::{MCP_MODULE, READ_RESOURCE_HELPER, RESOURCES_HELPER, SEARCH_HELPER};
     use crate::code::runner::ScriptCall;
     use crate::hold::tests::pause;
@@ -3165,6 +3203,7 @@ mod tests {
     use crate::mcp::message::Notification;
     use crate::mcp::protocol::ServerInfo;
     use crate::spaces::tests::Fixture;
+    use crate::tools::test_support::stub_ctx;
 
     const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     const MISSING_PROGRAM: &str = "/nonexistent/definitely-not-here";
@@ -3174,6 +3213,9 @@ mod tests {
     const OTHER_SERVER: &str = "other";
     const FAKE_TOOL: &str = "tool";
     const SECRET_KEY: &str = "TOKEN";
+    const ENV_KEY: &str = "ENV_TOKEN";
+    const ADDED_ENV_KEY: &str = "NODE_OPTIONS";
+    const NO_VARIABLES: BTreeSet<String> = BTreeSet::new();
     const FIRST_SECRET: &str = "first-reload-secret";
     const ROTATED_SECRET: &str = "rotated-reload-secret";
     const CHANGED_ARGUMENT: &str = "--changed";
@@ -3202,7 +3244,7 @@ mod tests {
             timeout: DEFAULT_TIMEOUT_MS,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
-                environment: HashMap::new(),
+                ..RawStdioFields::default()
             }),
         }
     }
@@ -3327,6 +3369,7 @@ mod tests {
                 url: None,
                 config_source: McpConfigSource::Runtime,
                 environment_names: Vec::new(),
+                project_env_names: Vec::new(),
                 header_names: Vec::new(),
             },
             authority_digest: format!("fake-authority:{name}"),
@@ -3428,7 +3471,7 @@ mod tests {
             ("alpha", stdio_raw(&["a"])),
             ("mid", stdio_raw(&["m"])),
         ]);
-        let inner = parse_entries(config, None);
+        let inner = parse_entries(config, None, &SpaceContext::detached());
         let names: Vec<&str> = inner.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "mid", "zeta"]);
     }
@@ -3460,12 +3503,12 @@ mod tests {
                 "runtime".into(),
                 RawTransport::Stdio(RawStdioFields {
                     command: vec![MISSING_PROGRAM.into()],
-                    environment: HashMap::new(),
+                    ..RawStdioFields::default()
                 }),
             )],
         );
 
-        let inner = parse_entries(config, None);
+        let inner = parse_entries(config, None, &SpaceContext::detached());
         let status = |name: &str| {
             &inner
                 .entries
@@ -3502,6 +3545,7 @@ mod tests {
         let inner = parse_entries(
             make_project_config(&project, vec![("project", stdio_raw(&[MISSING_PROGRAM]))]),
             None,
+            &SpaceContext::detached(),
         );
         let (tx, _rx) = flume::unbounded();
 
@@ -3524,11 +3568,12 @@ mod tests {
             .environment
             .insert("TOKEN".into(), "raw-secret-value".into());
         let digest = security_digest(&raw);
-        trust_project(&state_dir, &project, "project", &digest).unwrap();
+        trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
 
         let trusted = parse_entries(
             make_project_config(&project, vec![("project", raw.clone())]),
             Some(state_dir.clone()),
+            &SpaceContext::detached(),
         );
         assert_eq!(trusted.entries[0].status, McpServerStatus::Connecting);
 
@@ -3539,6 +3584,7 @@ mod tests {
         let drifted = parse_entries(
             make_project_config(&project, vec![("project", raw)]),
             Some(state_dir.clone()),
+            &SpaceContext::detached(),
         );
         assert_eq!(drifted.entries[0].status, McpServerStatus::AwaitingTrust);
         let persisted = SessionDatabase::open_state(&state_dir)
@@ -3559,11 +3605,12 @@ mod tests {
         let state_dir = StateDir::from_path(tmp.path().join("state"));
         let raw = http_raw("https://[invalid");
         let digest = security_digest(&raw);
-        trust_project(&state_dir, &project, "project", &digest).unwrap();
+        trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
 
         let inner = parse_entries(
             make_project_config(&project, vec![("project", raw)]),
             Some(state_dir),
+            &SpaceContext::detached(),
         );
 
         assert_eq!(inner.entries[0].status, McpServerStatus::AwaitingTrust);
@@ -3582,10 +3629,11 @@ mod tests {
             let mut raw = http_raw("https://[invalid");
             raw.enabled = false;
             let digest = security_digest(&raw);
-            trust_project(&state_dir, &project, "project", &digest).unwrap();
+            trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir),
+                &SpaceContext::detached(),
             );
 
             handle_toggle(&mut inner, "project", true).await;
@@ -3624,6 +3672,7 @@ mod tests {
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", stdio_raw(&[MISSING_PROGRAM]))]),
                 None,
+                &SpaceContext::detached(),
             );
 
             handle_reconnect(&mut inner, "project").await;
@@ -3634,6 +3683,7 @@ mod tests {
             let mut toggled = parse_entries(
                 make_project_config(&project, vec![("project", disabled)]),
                 None,
+                &SpaceContext::detached(),
             );
             handle_toggle(&mut toggled, "project", true).await;
             assert_eq!(toggled.entries[0].status, McpServerStatus::AwaitingTrust);
@@ -3656,16 +3706,20 @@ mod tests {
             let state_dir = StateDir::from_path(tmp.path().join("state"));
             let raw = stdio_raw(&[MISSING_PROGRAM]);
             let digest = security_digest(&raw);
-            trust_project(&state_dir, &project, "project", &digest).unwrap();
+            trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir.clone()),
+                &SpaceContext::detached(),
             );
 
             handle_reject(&mut inner, "project").await;
 
             assert_eq!(inner.entries[0].status, McpServerStatus::Disabled);
-            assert!(!is_project_trusted(&state_dir, &project, "project", &digest).unwrap());
+            assert!(
+                !is_project_trusted(&state_dir, &project, "project", &NO_VARIABLES, &digest)
+                    .unwrap()
+            );
         });
     }
 
@@ -3682,11 +3736,15 @@ mod tests {
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir.clone()),
+                &SpaceContext::detached(),
             );
 
             handle_trust(&mut inner, "project", true).await;
 
-            assert!(is_project_trusted(&state_dir, &project, "project", &digest).unwrap());
+            assert!(
+                is_project_trusted(&state_dir, &project, "project", &NO_VARIABLES, &digest)
+                    .unwrap()
+            );
             assert!(matches!(
                 inner.entries[0].status,
                 McpServerStatus::Failed(_)
@@ -3784,11 +3842,29 @@ mod tests {
         assert_eq!(listed(&session), ["srv.tool", "other.tool"]);
         assert!(matches!(resource(), Err(McpError::Unsupported { .. })));
         assert!(matches!(prompt(), Err(McpError::UnknownPrompt { .. })));
+        let running = McpModule::new(session.clone());
+        let ctx = stub_ctx(&AgentMode::Build);
+        let answers = || {
+            let call = ScriptCall {
+                namespace: Some(RELOAD_SERVER.to_owned()),
+                name: FAKE_TOOL.to_owned(),
+                args: Vec::new(),
+                kwargs: Map::new(),
+                timeout: None,
+                key: None,
+            };
+            let Prepared::Plan(Ok(plan)) = running.prepare(&ctx, call) else {
+                panic!("the tool is not called");
+            };
+            smol::block_on((plan.run)(ctx.clone())).is_ok()
+        };
+        assert!(answers());
 
         share(None);
         assert_eq!(listed(&session), ["other.tool"]);
         assert!(matches!(resource(), Err(McpError::ServerDied { .. })));
         assert!(matches!(prompt(), Err(McpError::ServerDied { .. })));
+        assert!(!answers());
     }
 
     #[test]
@@ -3800,9 +3876,10 @@ mod tests {
                 vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))],
             );
             let space = held_to(json!({"mcp_servers": {"except": [RELOAD_SERVER]}}));
-            let blocked = McpServerStatus::Failed(blocked_server(&space, RELOAD_SERVER).unwrap());
+            let refusal = check_server(&space, RELOAD_SERVER).unwrap_err();
+            let blocked = McpServerStatus::Failed(refusal.to_string());
 
-            let mut inner = parse_entries(config, None).within(&space);
+            let mut inner = parse_entries(config, None, &space);
             assert_eq!(inner.entries[0].status, blocked);
             handle_trust(&mut inner, RELOAD_SERVER, false).await;
             assert_eq!(inner.entries[0].status, blocked);
@@ -3811,6 +3888,27 @@ mod tests {
             handle_toggle(&mut inner, RELOAD_SERVER, true).await;
             assert_eq!(inner.entries[0].status, blocked);
         });
+    }
+
+    #[test_case(McpConfigSource::Project, true ; "of_a_project")]
+    #[test_case(McpConfigSource::Global, false ; "of_the_user")]
+    fn a_server_at_a_website_the_space_blocks(source: McpConfigSource, blocked: bool) {
+        let mut config = make_config(vec![(RELOAD_SERVER, http_raw(PUBLIC_URL))]);
+        config.sources.insert(RELOAD_SERVER.to_owned(), source);
+        let space = held_to(json!({"websites": {"only": ["docs.rs"]}}));
+        let entry = parse_entries(config, None, &space).entries.remove(0);
+        assert_eq!(matches!(entry.status, McpServerStatus::Failed(_)), blocked);
+        let looked_up = matches!(
+            &entry.config.as_ref().unwrap().transport,
+            Transport::Http { resolved, .. } if !resolved.is_empty()
+        );
+        assert_eq!(looked_up, !blocked);
+
+        let (_inner, mut session) = setup(vec![entry]);
+        assert!(session.check_open(RELOAD_SERVER).is_ok());
+        session.space = space;
+        let called = session.check_open(RELOAD_SERVER);
+        assert_eq!(matches!(called, Err(McpError::Limited(_))), blocked);
     }
 
     #[test]
@@ -3827,10 +3925,11 @@ mod tests {
         };
         let id = spaces.create(new, LIMITED).unwrap().id;
         let space = SpaceContext::enter(&state, None, id).unwrap();
-        assert_eq!(blocked_server(&space, RELOAD_SERVER), None);
+        let review = fake_entry(RELOAD_SERVER, FakeTransport::new()).review;
+        assert_eq!(blocked_server(&space, RELOAD_SERVER, &review), None);
         spaces.delete(id, GENERAL, LIMITED).unwrap();
         assert_eq!(
-            blocked_server(&space, RELOAD_SERVER),
+            blocked_server(&space, RELOAD_SERVER, &review),
             Some(Refusal::Gone.to_string())
         );
         assert!(space.refusal_in(&Refusal::Gone.to_string()).is_none());
@@ -3972,7 +4071,11 @@ mod tests {
         smol::block_on(async {
             let mut raw = stdio_raw(&[]);
             raw.enabled = false;
-            let mut inner = parse_entries(make_config(vec![("srv", raw)]), None);
+            let mut inner = parse_entries(
+                make_config(vec![("srv", raw)]),
+                None,
+                &SpaceContext::detached(),
+            );
 
             handle_toggle(&mut inner, "srv", true).await;
 
@@ -4130,6 +4233,33 @@ mod tests {
         raw.timeout = CHANGED_TIMEOUT_MS;
     }
 
+    fn rotate_secret(raw: &mut RawServerConfig) {
+        if let RawTransport::Stdio(stdio) = &mut raw.transport {
+            stdio
+                .environment
+                .insert(SECRET_KEY.into(), ROTATED_SECRET.into());
+        }
+    }
+
+    fn env_of(names: &[&str], value: &str) -> HashMap<String, String> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    fn rotate_env(raw: &mut RawServerConfig) {
+        raw.set_project_env(&env_of(&[ENV_KEY], ROTATED_SECRET));
+    }
+
+    fn add_env_name(raw: &mut RawServerConfig) {
+        raw.set_project_env(&env_of(&[ENV_KEY, ADDED_ENV_KEY], FIRST_SECRET));
+    }
+
+    fn drop_env(raw: &mut RawServerConfig) {
+        raw.set_project_env(&HashMap::new());
+    }
+
     /// Stands in for a connect that succeeded, so a test can watch the
     /// connection survive or die without spawning a server.
     fn connect_fake(inner: &mut McpManagerInner, server: &str) -> Arc<FakeTransport> {
@@ -4178,7 +4308,7 @@ mod tests {
     fn reload_with_an_unchanged_config_keeps_the_connection() {
         smol::block_on(async {
             let config = || make_config(vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]);
-            let mut inner = parse_entries(config(), None);
+            let mut inner = parse_entries(config(), None, &SpaceContext::detached());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
 
             let (connects, rx) = reload(&mut inner, config()).await;
@@ -4200,6 +4330,7 @@ mod tests {
             let mut inner = parse_entries(
                 make_config(vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]),
                 None,
+                &SpaceContext::detached(),
             );
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let mut disabled = stdio_raw(&[MISSING_PROGRAM]);
@@ -4238,7 +4369,11 @@ mod tests {
     fn reload_starts_an_added_server_under_startup_rules(source: McpConfigSource, starts: bool) {
         smol::block_on(async {
             let running = (RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]));
-            let mut inner = parse_entries(make_config(vec![running.clone()]), None);
+            let mut inner = parse_entries(
+                make_config(vec![running.clone()]),
+                None,
+                &SpaceContext::detached(),
+            );
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let mut config =
                 make_config(vec![running, (OTHER_SERVER, stdio_raw(&[MISSING_PROGRAM]))]);
@@ -4268,7 +4403,11 @@ mod tests {
     fn reload_restarts_a_changed_server(change: fn(&mut RawServerConfig)) {
         smol::block_on(async {
             let mut raw = stdio_raw(&[MISSING_PROGRAM]);
-            let mut inner = parse_entries(make_config(vec![(RELOAD_SERVER, raw.clone())]), None);
+            let mut inner = parse_entries(
+                make_config(vec![(RELOAD_SERVER, raw.clone())]),
+                None,
+                &SpaceContext::detached(),
+            );
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             change(&mut raw);
 
@@ -4285,35 +4424,43 @@ mod tests {
         });
     }
 
-    /// Trust covers the reviewed definition: a rotated secret parks the server
-    /// exactly as a new untrusted one, a new timeout alone restarts it.
-    #[test_case(true, true; "project_trust_rotated_secret")]
-    #[test_case(false, true; "session_trust_rotated_secret")]
-    #[test_case(true, false; "project_trust_new_timeout")]
-    #[test_case(false, false; "session_trust_new_timeout")]
-    fn reload_rechecks_trust_against_the_reviewed_definition(persist: bool, rotate: bool) {
+    /// Trust covers the server as its file writes it and the names in the
+    /// project's `.env`: a rotated secret in the file or a new name parks the
+    /// server exactly as a new untrusted one, anything else restarts it.
+    #[test_case(true, rotate_secret, true; "project_trust_rotated_secret")]
+    #[test_case(false, rotate_secret, true; "session_trust_rotated_secret")]
+    #[test_case(true, change_timeout, false; "project_trust_new_timeout")]
+    #[test_case(false, change_timeout, false; "session_trust_new_timeout")]
+    #[test_case(true, add_env_name, true; "project_trust_new_name_in_env")]
+    #[test_case(false, add_env_name, true; "session_trust_new_name_in_env")]
+    #[test_case(true, rotate_env, false; "project_trust_rotated_env")]
+    #[test_case(false, rotate_env, false; "session_trust_rotated_env")]
+    #[test_case(true, drop_env, false; "project_trust_without_env")]
+    #[test_case(false, drop_env, false; "session_trust_without_env")]
+    fn reload_rechecks_trust_against_the_reviewed_definition(
+        persist: bool,
+        change: fn(&mut RawServerConfig),
+        asks: bool,
+    ) {
         smol::block_on(async {
             let tmp = tempfile::tempdir().unwrap();
             let project = tmp.path().join("project");
             std::fs::create_dir(&project).unwrap();
             let state_dir = StateDir::from_path(tmp.path().join("state"));
+            let mut raw = stdio_with_secret(FIRST_SECRET);
+            raw.set_project_env(&env_of(&[ENV_KEY], FIRST_SECRET));
             let mut inner = parse_entries(
-                make_project_config(
-                    &project,
-                    vec![(RELOAD_SERVER, stdio_with_secret(FIRST_SECRET))],
-                ),
+                make_project_config(&project, vec![(RELOAD_SERVER, raw.clone())]),
                 Some(state_dir),
+                &SpaceContext::detached(),
             );
             handle_trust(&mut inner, RELOAD_SERVER, persist).await;
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
-            let mut changed = stdio_with_secret(if rotate { ROTATED_SECRET } else { FIRST_SECRET });
-            if !rotate {
-                change_timeout(&mut changed);
-            }
+            change(&mut raw);
 
             let (connects, rx) = reload(
                 &mut inner,
-                make_project_config(&project, vec![(RELOAD_SERVER, changed)]),
+                make_project_config(&project, vec![(RELOAD_SERVER, raw)]),
             )
             .await;
 
@@ -4322,10 +4469,10 @@ mod tests {
             let rendered = format!("{infos:?}");
             assert_eq!(transport.shutdowns(), 1);
             assert!(!handle.has_tool(TOOL_NAME));
-            assert_eq!(connects.contains_key(RELOAD_SERVER), !rotate);
-            assert_eq!(infos[0].review.environment_names, [SECRET_KEY]);
+            assert_eq!(connects.contains_key(RELOAD_SERVER), !asks);
+            assert!(rendered.contains(SECRET_KEY));
             assert!(!rendered.contains(FIRST_SECRET) && !rendered.contains(ROTATED_SECRET));
-            if rotate {
+            if asks {
                 assert_eq!(infos[0].status, McpServerStatus::AwaitingTrust);
                 assert!(rx.is_empty());
             } else {
@@ -4357,7 +4504,7 @@ mod tests {
                 ))
                 .unwrap()
             };
-            let mut inner = parse_entries(load(), None);
+            let mut inner = parse_entries(load(), None, &SpaceContext::detached());
             let transport = initially_enabled.then(|| connect_fake(&mut inner, RELOAD_SERVER));
             // The toggle persists on a detached task; writing here instead
             // leaves the file whole before it is read back.
@@ -4402,7 +4549,11 @@ mod tests {
             write(true);
             let loaded =
                 config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
-            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            let mut inner = parse_entries(
+                config::complete(loaded).unwrap(),
+                None,
+                &SpaceContext::detached(),
+            );
             inner.global_dir = Some(global.clone());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             write(false);
@@ -4431,7 +4582,11 @@ mod tests {
             std::fs::create_dir(&global).unwrap();
             let loaded =
                 config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
-            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            let mut inner = parse_entries(
+                config::complete(loaded).unwrap(),
+                None,
+                &SpaceContext::detached(),
+            );
             inner.global_dir = Some(global.clone());
             let handle = published(&inner);
             let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -4478,7 +4633,7 @@ mod tests {
                     stdio_raw(&[MISSING_PROGRAM]).transport,
                 )],
             );
-            let mut inner = parse_entries(config, None);
+            let mut inner = parse_entries(config, None, &SpaceContext::detached());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let servers = if claimed {
                 vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]
@@ -4510,6 +4665,7 @@ mod tests {
                     (OTHER_SERVER, stdio_raw(&[MISSING_PROGRAM])),
                 ]),
                 None,
+                &SpaceContext::detached(),
             );
             let kept = connect_fake(&mut inner, RELOAD_SERVER);
             let removed = connect_fake(&mut inner, OTHER_SERVER);
@@ -5199,7 +5355,7 @@ mod tests {
             RELOAD_SERVER.into(),
             Revocation::new(LENT_BINDING, LentMcpAuth::None, url_mark),
         );
-        parse_entries(config, None).entries[0]
+        parse_entries(config, None, &SpaceContext::detached()).entries[0]
             .authority_digest
             .clone()
     }

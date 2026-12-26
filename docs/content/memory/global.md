@@ -92,7 +92,7 @@ Every shared collection belongs to one [space](/docs/spaces/), and other spaces 
 - A project's `local` notes are seen in the space that holds the project and in the spaces you shared the project with. The notes of a folder without a project are seen in `General`.
 - To an agent, a collection of another space looks the same as one that does not exist. Names are unique across all spaces, so an agent cannot create a collection under a name that another space uses.
 - When you move a collection or stop sharing it, a running session loses it at its next call.
-- When you share a collection, sessions that start or compact after that see it.
+- When you share a collection, running sessions can use it with the `memory` tool from their next call on. Their memory view lists it once they start again or compact.
 - A collection that an agent creates belongs to the space of its session.
 
 ## Where a note belongs

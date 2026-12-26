@@ -20,16 +20,16 @@ Every space can start computers from your [templates](/docs/computers/#publish-a
 
 ## Websites a computer can reach
 
-If a space [limits websites](/docs/spaces/limits/#limit-websites), a computer that one of its agents creates gets the list as its [firewall](/docs/computers/#change-a-firewall).
+If a space [limits websites](/docs/spaces/limits/#limit-websites), a computer that one of its agents creates from an image gets the list as its [firewall](/docs/computers/#change-a-firewall). A linked or disposable computer that an agent creates starts offline.
 
 - With a list of allowed websites, the computer reaches only those hosts and their subdomains, on ports 80 and 443. The list can hold up to 64 hosts.
-- With a list of blocked websites, the computer reaches the rest of the internet.
+- With a list of blocked websites, the computer reaches the rest of the internet. The list can hold up to 256 hosts, and neither a top-level domain such as `com` nor a public IP address.
 
 If a firewall cannot hold the list, the agent can only create computers without a network.
 
 Computers you create yourself and computers that exist already keep the firewall they have. Change it after you move such a computer to the space or change the list:
 
-- On the **Computers** page you set the websites a computer may reach. The page also lists the websites its firewall blocks, but you cannot change them there. If you choose a firewall profile, the blocked websites are dropped. The page shows this before you save.
+- On the **Computers** page you set the websites a computer may reach. The page also lists the websites its firewall blocks, but you cannot change them there. If you choose a firewall profile, the blocked websites are dropped, unless the profile blocks them too. The page shows this before you save.
 - A policy you set with [`caudra computer firewall`](/docs/cli/subcommands/#computer-firewalls) replaces the whole list. To keep websites blocked, name them under `denied_hosts` in the JSON policy.
 
 ## Sessions in a computer of a space
@@ -46,6 +46,8 @@ A [session in a computer](/docs/computers/sessions/) follows the limits and the 
 
 The profile of a project belongs to the space of the project. If you share the project, agents of the other space use the same cookies and logins. If you share it for reading, they can read open pages but cannot open or click anything.
 
-A named profile belongs to the space of the agent that created it, or to `General` if you created it.
+A named profile belongs to `General` until you move it, as in `caudra space move browser_profile work Acme`.
 
-If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared or service workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Signing in with a passkey or with FedCM, the browser's own sign-in through another website, does not work there while an agent uses the page. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.
+If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections, start shared or service workers, or send requests with `fetchLater`, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Signing in with a passkey or with FedCM, the browser's own sign-in through another website, does not work there while an agent uses the page. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.
+
+The agents of such a space cannot use the headless shell, because it loads pages ahead of a visit and Caudra cannot check them. Use the full Chrome for Testing, or set [`[browser] executable`](/docs/serve/browser/#find-or-download-a-browser) to your own Chrome or Chromium.

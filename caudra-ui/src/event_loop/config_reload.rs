@@ -62,17 +62,15 @@ const DECISIONS_TURNED_OFF: &str =
 const KEY_PATH_SEPARATOR: char = '.';
 const INIT_LUA_CHANGED: &str = "init.lua changed; /reload runs it again";
 const GLOBAL_ENV_CHANGED: &str = "the global .env changed: {env:NAME} references in config files and websearch backend variables follow it, but shell commands and other keys read from the environment keep their startup values until Caudra restarts";
-const PROJECT_ENV_CHANGED: &str = "the project .env changed; restart Caudra to apply it";
 /// Sources read from files, as opposed to directories, so their bytes tell
 /// an edit from a save that changed nothing.
-const FILE_SOURCES: [ConfigSource; 7] = [
+const FILE_SOURCES: [ConfigSource; 6] = [
     ConfigSource::Settings,
     ConfigSource::Permissions,
     ConfigSource::Mcp,
     ConfigSource::Providers,
     ConfigSource::DecisionQuestions,
     ConfigSource::GlobalEnv,
-    ConfigSource::ProjectEnv,
 ];
 /// What a directory only tabs work in reads of its own, merged over the
 /// global files of the same source.
@@ -646,7 +644,6 @@ impl EventLoop<'_> {
                     report,
                 );
             }
-            ConfigSource::ProjectEnv => report.note(PROJECT_ENV_CHANGED),
         }
         false
     }
@@ -1108,7 +1105,6 @@ impl EventLoop<'_> {
                     part.reloaded.push(COMMANDS_LABEL);
                 }
                 ConfigSource::Mcp => publish |= self.reload_root_mcp(root, &mut part),
-                ConfigSource::ProjectEnv => part.note(PROJECT_ENV_CHANGED),
                 _ => {}
             }
             report.merge(part, change);

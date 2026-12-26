@@ -25,10 +25,11 @@ use super::openai::GPT_IMAGE_MULTIPLE;
 use super::{GeneratedImage, ImageEndpoint, ImageRequest, ImageUsage};
 use crate::AgentError;
 use crate::manifest::ManifestRegistry;
-use crate::model::ModelPurpose;
+use crate::model::{Model, ModelPurpose, TokenUsage};
 use crate::provider_accounts::{no_account, oauth_provider_account};
 use crate::providers::oauth::{ProviderAccountStore, RefreshReason};
 use crate::providers::openai::auth::{PROVIDER, build_coding_plan_resolved, refresh_tokens};
+use crate::providers::openai::responses::parse_usage;
 use crate::providers::{
     SseErrorDetail, SseErrorPayload, Timeouts, http_client, next_sse_line, proxy_route,
 };
@@ -83,6 +84,11 @@ fn mainline_model() -> Result<&'static str, AgentError> {
         .ok_or_else(|| AgentError::Config {
             message: NO_MAINLINE.into(),
         })
+}
+
+/// The list price of `usage` on the chat model that runs the requests.
+pub fn chat_cost(usage: &TokenUsage) -> Option<f64> {
+    Model::curated_default(PROVIDER, MAINLINE_PURPOSE)?.billed_cost(usage, false)
 }
 
 pub(super) async fn generate(
@@ -225,14 +231,14 @@ fn completed_usage(event: &Value) -> Option<ImageUsage> {
     if event.get("type")?.as_str()? != RESPONSE_COMPLETED {
         return None;
     }
-    let image_gen = event.get("response")?.get("tool_usage")?.get("image_gen")?;
-    let details = image_gen
-        .get("input_tokens_details")
-        .unwrap_or(&Value::Null);
+    let response = event.get("response")?;
+    let image_gen = &response["tool_usage"]["image_gen"];
+    let details = &image_gen["input_tokens_details"];
     Some(ImageUsage {
         text_input_tokens: count(details, "text_tokens"),
         image_input_tokens: count(details, "image_tokens"),
         output_tokens: count(image_gen, "output_tokens"),
+        chat: parse_usage(&response["usage"]),
         ..ImageUsage::default()
     })
 }
@@ -365,14 +371,17 @@ mod tests {
     }
 
     #[test]
-    fn the_image_and_the_tool_usage_after_it_are_both_read() {
+    fn the_image_and_the_usage_after_it_are_both_read() {
         let completed = json!({
             "type": RESPONSE_COMPLETED,
-            "response": {"tool_usage": {"image_gen": {
-                "input_tokens": 50,
-                "input_tokens_details": {"text_tokens": 20, "image_tokens": 30},
-                "output_tokens": 1056,
-            }}},
+            "response": {
+                "usage": {"input_tokens": 400, "output_tokens": 70},
+                "tool_usage": {"image_gen": {
+                    "input_tokens": 50,
+                    "input_tokens_details": {"text_tokens": 20, "image_tokens": 30},
+                    "output_tokens": 1056,
+                }},
+            },
         });
         let sse = format!(
             "data: {}\n\ndata: {}\n\ndata: {completed}\n\ndata: [DONE]\n\n",
@@ -385,6 +394,7 @@ mod tests {
         assert_eq!(streamed.usage.text_input_tokens, 20);
         assert_eq!(streamed.usage.image_input_tokens, 30);
         assert_eq!(streamed.usage.output_tokens, 1056);
+        assert_eq!(streamed.usage.chat.context_tokens(), 470);
     }
 
     #[test_case(json!({"type": OUTPUT_ITEM_DONE, "item": {"type": "message", "result": PIXEL}}); "not_an_image_item")]

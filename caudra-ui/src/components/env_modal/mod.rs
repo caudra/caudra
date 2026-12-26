@@ -1031,7 +1031,7 @@ mod tests {
         ACTIVE_STATE, LEND_ONLY_BADGE, OVERRIDDEN_STATE, REFUSED_STATE, UNAVAILABLE_STATE,
         VARIABLE_BADGE, lend_only_note,
     };
-    use super::local::{NOT_FORWARDABLE_SECTION, PROJECT_NOTE, SET_SECTION};
+    use super::local::{NOT_FORWARDABLE_SECTION, SET_SECTION, STARTUP_NOTE};
     use super::rows::{BUILT_IN_STATE, MASK};
     use super::secrets::{ALL_SESSIONS_STATE, EXPIRED_STATE, REMEMBERED_BADGE, SESSION_BADGE};
     use super::*;
@@ -1331,14 +1331,15 @@ mod tests {
     }
 
     #[test]
-    fn a_project_env_variable_is_not_forwardable() {
-        let mut fixture = local_fixture("", &[(PLAIN_NAME, "repo", EnvSource::ProjectEnvFile)]);
+    fn a_variable_that_starts_bash_is_not_forwardable() {
+        const STARTS_BASH: &str = "BASH_ENV";
+        let mut fixture = local_fixture("", &[(STARTS_BASH, "/startup", EnvSource::Process)]);
         let modal = &mut fixture.modal;
-        let project = row(modal, PLAIN_NAME);
-        assert_eq!(project.section, NOT_FORWARDABLE_SECTION);
-        assert!(project.is_disabled());
-        assert_eq!(project.note.as_deref(), Some(PROJECT_NOTE));
-        select(modal, PLAIN_NAME);
+        let startup = row(modal, STARTS_BASH);
+        assert_eq!(startup.section, NOT_FORWARDABLE_SECTION);
+        assert!(startup.is_disabled());
+        assert_eq!(startup.note.as_deref(), Some(STARTUP_NOTE));
+        select(modal, STARTS_BASH);
         assert!(matches!(
             press(modal, KeyCode::Char(TOGGLE_KEY)),
             EnvAction::Consumed

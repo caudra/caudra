@@ -413,13 +413,17 @@ fn provider(runtime: &Runtime) -> TcpListener {
 /// Accept exactly one completion. Closing the listener means only the original
 /// HTTP stream can deliver the second half of the answer after replacement.
 fn begin_answer(runtime: &Runtime, provider: TcpListener) -> TcpStream {
-    let (stream, _) = runtime
-        .block_on(async { time::timeout(WAIT, provider.accept()).await })
-        .expect("no completion request")
-        .expect("accept");
-    let mut stream = stream.into_std().expect("mock stream");
-    stream.set_nonblocking(false).expect("blocking");
-    let request = completion(&mut stream).expect("a request body");
+    let (mut stream, request) = loop {
+        let (stream, _) = runtime
+            .block_on(async { time::timeout(WAIT, provider.accept()).await })
+            .expect("no completion request")
+            .expect("accept");
+        let mut stream = stream.into_std().expect("mock stream");
+        stream.set_nonblocking(false).expect("blocking");
+        if let Some(request) = completion(&mut stream) {
+            break (stream, request);
+        }
+    };
     assert!(request.contains(PROMPT));
     chunk(
         &mut stream,

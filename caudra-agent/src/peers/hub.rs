@@ -5472,6 +5472,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_requester_only_cancels_a_commission_whose_agent_is_no_longer_shared() {
+        let fixture = Divided::new();
+        fixture.share(ItemKind::Agent, Some(Access::Use));
+        let (requester, assignee) = (&fixture.caller, &fixture.owner);
+        let (commission, _) = requester.request_of(assignee, &fixture.address());
+        assignee.lease(commission);
+        fixture.share(ItemKind::Agent, None);
+
+        requester.commission(CommissionOp::Guide {
+            commission,
+            text: OTHER_TEXT.into(),
+            interrupt: false,
+        });
+
+        assert_eq!(
+            requester.commissioned().unwrap_err(),
+            LedgerFailure::Refused {
+                reason: UNKNOWN_HANDLE.into()
+            }
+        );
+        assert!(assignee.frames.is_empty());
+        requester.commission(CommissionOp::Cancel {
+            commission,
+            reason: TEXT.into(),
+        });
+        requester.commissioned().unwrap();
+    }
+
     #[test_case(false; "from_another_space")]
     #[test_case(true; "from_the_same_space")]
     fn a_requester_reads_where_its_commission_runs_only_from_the_same_space(same: bool) {
