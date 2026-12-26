@@ -107,6 +107,22 @@ test("what cannot be read alone is shared for use, without a choice or a warning
   expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "secret", item: TOKEN.item }], access: "use" })
 })
 
+test("no undo is offered for a topic or a saved secret, also not in a change with others", async () => {
+  const said = toastsSaid()
+  await openContents(holding([WEBSITE, IDEAS, TOKEN]))
+  await pick(TOKEN, SHARE_ITEM)
+  await choose(testId("space-item-into"), "Client")
+  await pause()
+  await click(saveButton())
+  await click(testId("space-add-start"))
+  await click(testId("space-add-way-share"))
+  await click(itemBox(IDEAS))
+  await click(itemBox(WEBSITE))
+  await pause()
+  await click(saveButton())
+  expect(said()).toEqual([[sharedItems(["NPM_TOKEN"], "Client"), false], [sharedItems(["ideas", "website"], "Release"), false]])
+})
+
 test("a space stops using what another shares with it", async () => {
   const said = toastsSaid()
   const hub = holding(ITEMS)
