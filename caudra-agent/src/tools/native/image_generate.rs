@@ -22,7 +22,8 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{Price, SpaceContext};
 use caudra_providers::images::{
     GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImagePricing, ImageRequest, ImageSize,
-    ImageUsage, generate, image_cost, image_entry, image_pricing, resolve_backend, select,
+    ImageUsage, chat_cost, generate, image_cost, image_entry, image_pricing, resolve_backend,
+    select,
 };
 use caudra_providers::spending::{self, Charge};
 use caudra_providers::{AgentError, Billing, ImageMediaType, ImageSource, TokenUsage};
@@ -464,7 +465,9 @@ impl<'a> Booking<'a> {
             0 => tokens_of_pixels(usage.output_pixels).into(),
             tokens => tokens,
         };
-        let spend = SpaceSpend::new(cost(Billing::Api).usd().unwrap_or_default(), counted);
+        let image = cost(Billing::Api).usd().unwrap_or_default();
+        let chat = chat_cost(&usage.chat).unwrap_or_default();
+        let spend = SpaceSpend::new(image + chat, counted + usage.chat.context_tokens());
         let cost = cost(self.endpoint.billing);
         self.ctx.json_repair.record_spend(ToolSpend {
             usage: tokens,
@@ -913,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_space_pays_the_list_price_of_an_image_a_plan_covers() {
+    fn a_space_pays_the_list_prices_of_an_image_a_plan_covers() {
         let directory = tempfile::tempdir().unwrap();
         let state = StateDir::from_path(directory.path().to_path_buf());
         let mut ctx = stub_ctx(&AgentMode::Build);
@@ -924,6 +927,11 @@ mod tests {
         let usage = ImageUsage {
             images: 1,
             output_pixels: USUAL_PIXELS,
+            chat: TokenUsage {
+                input: 1_000,
+                output: 200,
+                ..TokenUsage::default()
+            },
             ..ImageUsage::default()
         };
         let (cost, charge) = booking.book(request.model, &usage);
@@ -935,8 +943,19 @@ mod tests {
             .spend(&[GENERAL].into(), 0..u32::MAX.into())
             .unwrap();
         assert_eq!(cost, ImageCost::Subscription);
-        assert!(spent.micros > 0);
-        assert_eq!(spent.tokens, u64::from(tokens_of_pixels(USUAL_PIXELS)));
+        let models = [request.model];
+        let image = image_cost(
+            &endpoint.backend,
+            &models,
+            None,
+            &usage,
+            Billing::Api,
+            Timestamp::now(),
+        );
+        let (image, chat) = (image.usd().unwrap(), chat_cost(&usage.chat).unwrap());
+        assert!(image > 0.0 && chat > 0.0);
+        let tokens = u64::from(tokens_of_pixels(USUAL_PIXELS)) + usage.chat.context_tokens();
+        assert_eq!(spent, SpaceSpend::new(image + chat, tokens));
     }
 
     #[test_case(serde_json::json!({"models": {"images": {"only": ["openai/*"]}}}), false; "a_model_the_space_blocks")]
