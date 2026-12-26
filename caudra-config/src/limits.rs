@@ -18,7 +18,9 @@ use caudra_storage::spaces::ALL_SPACES;
 use caudra_storage::spaces::limits::{BLOCKED, BlockedCall, Budget, ItemSet, Limits, LimitsError};
 use caudra_storage::thinking::effort_rank;
 
-use crate::{Effect, PermissionRule, ToolKey, ToolKeyParseError};
+use crate::{
+    CODE_HOSTED_TOOLS, Effect, PermissionRule, ToolKey, ToolKeyParseError, is_builtin_tool,
+};
 
 /// Tools that only carry other calls or show what a call already returned.
 /// Each carried call is checked on its own, so blocking the carrier would
@@ -31,6 +33,8 @@ const BELOW_A_TOOL: [char; 2] = [':', '.'];
 
 /// Starts the name of an MCP server's tool, `mcp:github.list_issues`.
 pub const MCP_TOOL_PREFIX: &str = "mcp:";
+/// The modules of `code` whose tools carry the name of their server or app.
+const NAME_THEIR_SERVER: [&str; 2] = ["apps", "mcp"];
 
 /// The tool that runs commands on this machine.
 const SHELL: &str = "shell";
@@ -335,14 +339,13 @@ pub fn block(limits: &Limits, part: LimitPart, item: &str) -> Result<Limits, Lev
     let set = part.set_mut(&mut limits);
     match set.get_or_insert_with(|| ItemSet::Except(BTreeSet::new())) {
         ItemSet::Only(items) => {
+            let has_tools = part == LimitPart::Tool && has_tools_below(item);
             let mut entries = Vec::new();
             for known in mem::take(items) {
                 if known == entry || covers(part, false, &entry, &known)? {
                     continue;
                 }
-                if covers(part, true, &known, item)?
-                    || part == LimitPart::Tool && reaches_below(&known, item)
-                {
+                if covers(part, true, &known, item)? || has_tools && reaches_below(&known, item) {
                     entries.push(known.clone());
                 }
                 items.insert(known);
@@ -368,6 +371,15 @@ pub fn block(limits: &Limits, part: LimitPart, item: &str) -> Result<Limits, Lev
 /// the exceptions.
 fn covers(part: LimitPart, only: bool, entry: &str, item: &str) -> Result<bool, LevelError> {
     Ok(Matcher::new(part, only, &[entry.to_owned()].into())?.matches(item))
+}
+
+/// Whether `item` is a module of `code`, an MCP server or an app. No other tool
+/// has tools below it.
+fn has_tools_below(item: &str) -> bool {
+    match item.split_once(':') {
+        Some((module, name)) => NAME_THEIR_SERVER.contains(&module) && !name.contains('.'),
+        None => !is_builtin_tool(item) || CODE_HOSTED_TOOLS.contains(&item),
+    }
 }
 
 /// Whether the pattern `entry` matches some tool below `item`. It does if some
@@ -1016,6 +1028,10 @@ mod tests {
     #[test_case("{shell,browser}:exec", "computer", false; "a_call_of_other_modules")]
     #[test_case("mcp:jira.*", "mcp:github", false; "the_tools_of_another_server")]
     #[test_case("[ab]*", "computer", false; "names_that_start_otherwise")]
+    #[test_case("apps:*.run", "apps:builds", true; "a_tool_of_any_app")]
+    #[test_case("mcp:*.get_*", "mcp:jira.create_issue", false; "nothing_is_below_a_tool_of_a_server")]
+    #[test_case("*:get", "history:search", false; "nor_below_a_call_of_a_module")]
+    #[test_case("*_read", "shell", false; "nor_below_a_tool_that_is_no_module")]
     fn a_pattern_that_reaches_below_the_item_is_named(pattern: &str, item: &str, reaches: bool) {
         let limits = from_value(json!({"tools": {"only": [pattern]}})).unwrap();
         match block(&limits, LimitPart::Tool, item) {
