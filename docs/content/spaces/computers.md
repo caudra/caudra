@@ -23,7 +23,7 @@ Every space can start computers from your [templates](/docs/computers/#publish-a
 
 If a space [limits websites](/docs/spaces/limits/#limit-websites), a computer that one of its agents creates from an image gets the list as its [firewall](/docs/computers/#change-a-firewall). A linked or disposable computer that an agent creates starts offline.
 
-- With a list of allowed websites, the computer reaches only those hosts and their subdomains, on ports 80 and 443. The list can hold up to 64 hosts.
+- With a list of allowed websites, the computer reaches only those hosts and their subdomains, on ports 80 and 443. The list can hold up to 64 hosts, but no top-level domain such as `org`.
 - With a list of blocked websites, the computer reaches the rest of the internet. The list can hold up to 256 hosts, and neither a top-level domain such as `com` nor a public IP address.
 
 If a firewall cannot hold the list, the agent can only create computers without a network.
