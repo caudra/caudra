@@ -2046,17 +2046,11 @@ mod tests {
         assert_eq!(space_of(&state, session), Some(GENERAL));
     }
 
-    /// The hub answers for what the machine made, as one on a version without
-    /// spaces does.
-    fn answered_without_spaces(fixture: &Fixture) {
-        let node = fixture.node(NODE_A);
+    /// The hub answers for what the machine `id` made, as one on a version
+    /// without spaces does.
+    fn answered_without_spaces(hub: &HubProjects, id: &str, node: &NodeProjects) {
         let offered = node.offer(&BTreeSet::new(), false).unwrap();
-        let undecided = BTreeMap::new();
-        for answer in fixture
-            .hub
-            .offer(NODE_A, &offered, &undecided, NOW)
-            .unwrap()
-        {
+        for answer in hub.offer(id, &offered, &BTreeMap::new(), NOW).unwrap() {
             node.take(&answer, None, NOW).unwrap();
         }
     }
@@ -2068,7 +2062,7 @@ mod tests {
         open(&fixture.state(NODE_A)).unwrap().spaces().release(None).unwrap();
     } ; "after_the_hub_let_go")]
     #[test_case(|fixture| {
-        answered_without_spaces(fixture);
+        answered_without_spaces(&fixture.hub, NODE_A, &fixture.node(NODE_A));
         let machine = open(&fixture.state(NODE_A)).unwrap();
         for paused in [true, false] {
             machine.spaces().changed(GENERAL, |general| general.paused = paused);
@@ -2107,7 +2101,7 @@ mod tests {
         let local = fixture.node_project(NODE_A, FIRST, REMOTE, true);
         let state = fixture.state(NODE_A);
         let session = session_in(&state, &fixture.folder(NODE_A, FIRST), GENERAL);
-        answered_without_spaces(&fixture);
+        answered_without_spaces(&fixture.hub, NODE_A, &fixture.node(NODE_A));
         assert_eq!(canonical(&state, local), project);
 
         link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
@@ -2187,6 +2181,38 @@ mod tests {
         assert_eq!(space_of(&state, session), Some(theirs));
         let tree = open(&state).unwrap().spaces().tree().unwrap();
         assert_eq!(tree.home(ItemKind::Memory, FIRST), theirs);
+    }
+
+    /// The hub of the machine learned at once that the project moved and that the
+    /// space it was in is gone. It was never in General there, where the machine
+    /// has it because it does not know the spaces yet.
+    #[test]
+    fn a_space_that_ended_after_a_move_takes_no_session_out_of_general() {
+        run_in_process();
+        let fixture = Fixture::new();
+        let [ours, theirs] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let project = fixture.hub_clone(ours, true);
+        let [between, state] = [NODE_A, NODE_B].map(|id| fixture.state(id));
+        fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let above = fixture.node(NODE_A);
+        link(&fixture.hub, NODE_A, &above);
+        let local = fixture.node_project(NODE_B, FIRST, REMOTE, true);
+        let below = HubProjects::open(&between).unwrap();
+        let node = NodeProjects::open(&state, NODE_A.to_owned(), None).unwrap();
+        answered_without_spaces(&below, NODE_B, &node);
+        assert_eq!(canonical(&state, local), project);
+        let session = session_in(&state, &fixture.folder(NODE_B, FIRST), GENERAL);
+
+        let hub = open(&fixture.hub_state).unwrap();
+        hub.spaces()
+            .set_home(ItemKind::Project, &project.to_string(), theirs, ACTOR)
+            .unwrap();
+        hub.spaces().delete(ours, GENERAL, ACTOR).unwrap();
+        link(&fixture.hub, NODE_A, &above);
+        link(&below, NODE_B, &node);
+
+        assert_eq!(home(&state, project), theirs);
+        assert_eq!(space_of(&state, session), Some(GENERAL));
     }
 
     /// The user ended the share of a project and then deleted it on the hub

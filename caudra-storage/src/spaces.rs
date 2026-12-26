@@ -1931,10 +1931,12 @@ impl Spaces<'_> {
             for (before, after) in changed {
                 put(connection, before.cloned(), after.clone(), HUB_ACTOR)?;
             }
+            // First, because a removal records a move to the heir of the space.
+            let along = take_items(connection, hub, hub_tree, &own)?;
             for (space, into) in removed {
                 self.remove(space.clone(), into, HUB_ACTOR, NameClash::Number)?;
             }
-            take_items(connection, hub, hub_tree, &own)
+            Ok(along)
         })
     }
 
@@ -2900,23 +2902,23 @@ fn resolve_all(
     Ok(holders)
 }
 
-/// Gives each thing `sent` names the home and the shares it has on `hub`. A
-/// project that is no longer named there is shared with nobody here, where
-/// nobody could end that. One that became another project here is left out.
+/// Gives each thing `sent` names the home and the shares it has on `hub`, in
+/// place of those in `own`. A project that is no longer named there is shared
+/// with nobody here, where nobody could end that. One that became another
+/// project here is left out.
 ///
 /// Returns the projects that take along what worked on them here: those that
-/// `hub` answered for and that somebody moved there out of the space they had
-/// here `before`. Any other project comes to its space alone, because it may
-/// have been put there without the user, as by an agent that opened a clone
-/// with its marker.
+/// `hub` answered for and that somebody moved there out of the space they have
+/// in `own`. Any other project comes to its space alone, because it may have
+/// been put there without the user, as by an agent that opened a clone with its
+/// marker.
 fn take_items(
     connection: &Connection,
     hub: &str,
     hub_tree: &HubTree,
-    before: &SpaceTree,
+    own: &SpaceTree,
 ) -> Result<Vec<ProjectId>, SpaceError> {
     let sent = &hub_tree.tree;
-    let own = tree(connection)?;
     let mut accepted = connection.prepare_cached(SELECT_ACCEPTED)?;
     let mut merged = connection.prepare_cached("SELECT 1 FROM project_aliases WHERE alias = ?1")?;
     let mut answered =
@@ -2936,9 +2938,9 @@ fn take_items(
         }
         let home = sent.home(*kind, item);
         let mut cause = Cause::Edit;
-        if *kind == ItemKind::Project && own.home(*kind, item) != home {
+        if *kind == ItemKind::Project && hub_tree.resolve(own.home(*kind, item)) != Some(home) {
             let project = project_of(item)?;
-            if answered.exists([item])? && hub_tree.moves(project, before) {
+            if answered.exists([item])? && hub_tree.moves(project, own) {
                 along.push(project);
             } else {
                 cause = Cause::Placement;
