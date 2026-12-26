@@ -342,6 +342,7 @@ async fn serve_hub(
         sync,
         syncing,
         takes_spaces,
+        answered: false,
         reported: None,
         spaces: Arc::default(),
         sent: Latest::default(),
@@ -362,6 +363,9 @@ struct HubChannel {
     sync: Arc<HubProjects>,
     syncing: Syncing,
     takes_spaces: bool,
+    /// Whether the hub answered an offer of the node, so that the spaces it
+    /// sends have the homes of the node's own projects.
+    answered: bool,
     /// What the node last reported, which what it is sent follows.
     reported: Option<Arc<Reported>>,
     /// What the node last said of its spaces.
@@ -428,6 +432,7 @@ impl HubChannel {
                 for answer in &answers {
                     write_frame(writer, answer).await?;
                 }
+                self.answered = true;
                 Ok(())
             }
             ProjectsFrame::Report { held, folders } => {
@@ -458,14 +463,19 @@ impl HubChannel {
         off(&self.sync, move |sync| sync.take_homes(&node, &spaces)).await
     }
 
-    /// Sends the node the registry and the spaces again, once it reported and
-    /// when they changed since they were last sent.
+    /// Sends the node the registry and the spaces again when they changed since
+    /// they were last sent, once it reported. A node that refuses the spaces
+    /// ignores the answer to its offer and reports nothing until they apply, so
+    /// it gets those from that answer on.
     async fn push(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
         let Some(reported) = self.reported.clone() else {
-            return Ok(());
+            return match self.answered {
+                true => self.send_spaces(writer).await,
+                false => Ok(()),
+            };
         };
         let registry = off(&self.sync, move |sync| {
             sync.registry(&reported.held, &reported.folders)

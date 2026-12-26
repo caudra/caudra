@@ -363,39 +363,46 @@ fn space_of_hub(id: &str, machine: &SessionDatabase) -> (SpaceId, HubTree) {
     (space, tree)
 }
 
-/// Otherwise the machine would hold a project in another space than the hub
-/// does until the spaces reach it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
-    let directory = private_dir();
-    let hub = Arc::new(link_hub(&directory.path().canonicalize().unwrap()));
-    let machine = Process::link_saying(&hub, machine_says(true, true)).await;
+/// A machine with a project that `hub` does not hold yet, its offer of the
+/// project, and the channel it opens to offer it on, once the hub sent its
+/// spaces there.
+async fn offering(hub: &Arc<LinkHub>) -> (Process, ProjectsFrame, Channel) {
+    let machine = Process::link_saying(hub, machine_says(true, true)).await;
     let state = StateDir::from_path(machine.state.as_ref().unwrap().path().to_owned());
     project(&database(state.persistent_path()));
     let node = NodeProjects::open(&state, machine.key.clone(), None).unwrap();
     let projects = node.offer(&BTreeSet::new(), false).unwrap();
-    let database = SessionDatabase::open_state(&hub.store).unwrap();
-    let change = |name| {
-        let space = space(&database, name, ALL_SPACES, Limits::default());
-        charge(&database, space, 1);
-    };
-    let decide = || assert!(hub.unbind_node_folder(&machine.key, PROJECT));
     let header = OpenHeader::new(
         ChannelKind::Projects,
         random_id().unwrap().to_string(),
         machine.key.clone(),
     );
     let mut channel = machine.link.open(header).await.unwrap();
-    let report = ProjectsFrame::Report {
-        held: Vec::new(),
-        folders: Vec::new(),
-    };
-
     let hello = ProjectsFrame::Hello {
         v: PROJECTS_SYNC_VERSION,
     };
     write_frame(&mut channel, &hello).await.unwrap();
     assert_eq!(told(&mut channel, 2).await, ["welcome", "spaces"]);
+    (machine, ProjectsFrame::Offer { projects }, channel)
+}
+
+/// Otherwise the machine would hold a project in another space than the hub
+/// does until the spaces reach it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
+    let directory = private_dir();
+    let hub = Arc::new(link_hub(&directory.path().canonicalize().unwrap()));
+    let (machine, offer, mut channel) = offering(&hub).await;
+    let database = SessionDatabase::open_state(&hub.store).unwrap();
+    let change = |name| {
+        let space = space(&database, name, ALL_SPACES, Limits::default());
+        charge(&database, space, 1);
+    };
+    let decide = || assert!(hub.unbind_node_folder(&machine.key, PROJECT));
+    let report = ProjectsFrame::Report {
+        held: Vec::new(),
+        folders: Vec::new(),
+    };
 
     change(NAME);
     write_frame(&mut channel, &report).await.unwrap();
@@ -406,13 +413,34 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
     assert_eq!(told(&mut channel, 3).await, ["spaces", "spent", "unbind"]);
 
     change(PROJECT);
-    let offer = ProjectsFrame::Offer { projects };
     write_frame(&mut channel, &offer).await.unwrap();
     assert_eq!(told(&mut channel, 3).await, ["spaces", "spent", "adopted"]);
 
     write_frame(&mut channel, &report).await.unwrap();
     decide();
     assert_eq!(told(&mut channel, 1).await, ["unbind"]);
+}
+
+/// It ignores the answer to its offer meanwhile, so it reports nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_refuses_the_spaces_gets_the_ones_after_them() {
+    let directory = private_dir();
+    let hub = Arc::new(link_hub(&directory.path().canonicalize().unwrap()));
+    let (_machine, offer, mut channel) = offering(&hub).await;
+    let refusal = SpacesReport {
+        refused: Some(TreeRefusal::Failed),
+        ..SpacesReport::default()
+    };
+    for frame in [ProjectsFrame::SpacesReport(refusal), offer] {
+        write_frame(&mut channel, &frame).await.unwrap();
+    }
+    assert_eq!(told(&mut channel, 1).await, ["adopted"]);
+
+    let database = SessionDatabase::open_state(&hub.store).unwrap();
+    space(&database, NAME, ALL_SPACES, Limits::default());
+    tell_changed();
+
+    assert_eq!(told(&mut channel, 1).await, ["spaces"]);
 }
 
 /// Otherwise the hub would hold what a machine made in a space in General
