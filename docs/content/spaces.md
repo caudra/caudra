@@ -169,6 +169,7 @@ The hub that [manages](/docs/serve/nodes/#manage-a-node) a linked machine also d
 - Change spaces on the hub. Changes on the web page reach linked machines at once, changes from a terminal within about a second.
 - Apps, browser profiles and saved secrets belong to each machine, so you move and share those there.
 - Once you have a second space, a limit or a pause, the hub opens sessions only on machines that it manages, that run a version with spaces, and that have no spaces of their own. Agents on the hub cannot use the computers of the other machines. You can still open the files, terminals and computers there.
+- A machine that the hub manages keeps the accounts and MCP servers that the hub [lends](/docs/serve/hub/) it, also when it runs an older version or has spaces of its own. Sessions that you start on such a machine use them outside the limits and budgets of the hub.
 - A budget counts what all machines spend. An offline machine can spend what remained when it last synced, and other machines can spend that amount too.
 - When you stop managing a machine, its spaces stay there. All but `General` are paused: you can read their sessions, and they run again once you resume the space. `General` keeps its limits.
 - Values that the hub lends to a machine reach only `General` there. For another space, save the secret in that space on the machine.
