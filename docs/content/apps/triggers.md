@@ -229,7 +229,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 - `commission_finished` is a reserved name that no trigger may take.
 - The handler runs with the app's grants, under `caudra serve` only.
 - Each run counts against the commissioning trigger's [hourly limit](#runs-per-hour). Caudra drops excess events as `limited` and [skips events while paused](/docs/apps/page/#pause-triggers).
-- A first turn that a [spent budget](/docs/spaces/limits/#set-a-budget) stops counts as `failed`, although the session goes on with it later. If a [paused space](/docs/spaces/#pause-a-space) stops it, Caudra skips the event.
+- A first turn that a [spent budget](/docs/spaces/limits/#set-a-budget) stops counts as `failed`, even if the session goes on with it later. If a [paused space](/docs/spaces/#pause-a-space) stops it, Caudra skips the event.
 - The handler cannot commission another session. Open sessions from a schedule or webhook trigger.
 - Publishing a revision that adds the handler asks you.
 

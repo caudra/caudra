@@ -22,7 +22,7 @@ export const WHO_THIS_AFFECTS = "Who this affects"
 export const NOTHING_USED = "No open session has used anything this blocks."
 export const HOLDS_FOR_OPEN = "This also holds for the sessions that are open now."
 export const LINKED_SESSIONS = "Sessions on linked machines follow the same limits and are not listed here."
-export const MACHINES_STOP = "Once you use spaces, these machines open no more sessions, and agents on this hub cannot use their computers:"
+export const MACHINES_STOP = "Once you use spaces, this hub ends its sessions on these machines and opens no new ones, and its agents cannot use their computers:"
 export const andMore = (count: number) => `and ${count} more`
 
 export const SPACES = "Spaces"
@@ -173,7 +173,7 @@ export const SHARE_ITEM = "Share with another space…"
 export const ACCESS = "Access"
 export const ACCESS_NAMES: Record<Access, string> = { use: "Can use", read: "Read only" }
 export const notReadOnly = (kind: ItemKind) => `${KIND_NAMES[kind]} cannot be shared read only.`
-export const SHARES_BROWSER = "Sharing a project also shares its browser, with everything you are signed in to there."
+export const SHARES_BROWSER = "Sharing a project also shares its own browser profile, with everything you are signed in to there."
 export const shareItemTitle = (item: string) => `${SHARE} ${item} with`
 export const sharedItems = (items: string[], space: string) => `Shared ${listText(items)} with ${space}.`
 export const STOP_SHARING = "Stop sharing"
@@ -202,7 +202,7 @@ export const NOT_NOW = "Not now"
 export const limitToUsed = (space: string) => `Limit ${space} to the tools it used?`
 export const noNewTool = (space: string) => `The last five sessions in ${space} needed no new tool.`
 /** `count` is never one, as Caudra's own tools are among them. */
-export const suggestedTools = (count: number) => `The ${countText(count)} tools that Caudra suggests are at the top of the list. They include the tools Caudra needs to find other tools and to learn from your sessions.`
+export const suggestedTools = (count: number) => `The ${countText(count)} tools that Caudra suggests are at the top of the list. They include the tools that the apps of the space may call, and those Caudra needs to find other tools and to learn from your sessions.`
 export const LIMITS_ONLY_TOOLS = "The list limits only tools. Other limits stay as they are. You can change them in Limits."
 export const STOP_ASKING = "Stop asking (YOLO)"
 export const stopAskingDetail = (space: string) => `New sessions in ${space} start in YOLO and use these tools without asking. Open sessions keep their mode.`

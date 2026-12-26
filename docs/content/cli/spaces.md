@@ -23,7 +23,7 @@ caudra space show Release
 | `set <SPACE>` | Change a space. `--name` renames it |
 | `allow <SPACE> <PART> <ITEM>` | [Allow something the space blocks](#allow-what-a-space-blocks) |
 | `block <SPACE> <PART> <ITEM>` | [Block something in the space](#block-something-in-a-space) |
-| `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes along its sessions and the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it. Spaces it is shared with keep their access, except to a secret |
+| `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes along its sessions and the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it. An agent that has had a conversation moves only with its project. Spaces that an item is shared with keep their access, except to a secret |
 | `share <KIND> <ITEM> <SPACE>` | [Let another space use something](/docs/spaces/#share-something-with-another-space), or only read it |
 | `pause <SPACE>`, `resume <SPACE>` | Stop the work in a space and in every space inside it, then let agents work there again |
 | `delete <SPACE> --into <SPACE>` | Delete a space and give everything it held to another one. Asks first unless you add `--yes` |

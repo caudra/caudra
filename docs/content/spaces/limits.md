@@ -19,6 +19,7 @@ flowchart TD
 - An inner space can tighten what the space around it allows. It cannot loosen it.
 - The baseline holds for every space, `General` included.
 - A change applies at once. A turn that is already running follows it from its next tool call and its next model request. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) may stop instead.
+- In the web UI and the Android app, an open chat keeps the list of models it was opened with. Reload the page or open the chat again to pick a model that you have allowed since.
 
 Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). When a chat says that a space blocks something, you can [allow it from there](#allow-something-from-a-chat).
 
@@ -68,13 +69,15 @@ A part you leave out adds no limit at this level. Caudra refuses a file with a p
 | `connections` | [Integrations](/docs/integrations/) you connected | `github:alice on github.com` |
 | `repositories` | Repositories and Jira projects | `caudra/*`, `PROJ` |
 
+On a machine that a hub manages, the name of a profile or a skill also covers the copy from the [hub library](/docs/skills/#hub-library), so `review` covers `hub:review`.
+
 Three parts are not lists: [`blocked`](#block-single-commands-and-files), [`effort`](#limit-models-and-effort) and [`budget`](#set-a-budget).
 
 ## Limit tools
 
 The name of a tool covers everything below it. `computer` covers `computer:exec`, and `mcp:github` covers every tool of that MCP server. A blocked tool is not offered to agents. Modules of `code` stay listed, and a call of a blocked one is refused.
 
-- A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module.
+- A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module. A tool of an [app](/docs/apps/) also has the name of the app, so write `apps:standup.add_note` for `standup.add_note(...)`.
 - `batch`, `code` and `tool_output` only carry other calls. They are always available, even if a list under `except` names them, and the calls inside them are checked one by one.
 - Blocking `shell` also blocks `host` and `pstack`, because they start programs on this machine. A list under `only` has to name each of them.
 - With a list under `only`, name each MCP tool, such as `mcp:github.list_issues`, or every tool of a server with `mcp:github`. `mcp:search`, `mcp:servers`, `mcp:resources` and `mcp:read_resource` need entries of their own. If you also limit `mcp_servers`, the server has to be allowed there.
@@ -121,7 +124,7 @@ The limit does not hold for:
 - ChatGPT draws an image with the help of a chat model. `models.images` decides about that request, and the tokens of the chat model count towards the [budget](#set-a-budget).
 - A session that has no model of its own starts on your default model. If the space blocks that one, Caudra picks the recommended model of a signed-in provider that the space allows, or else one that the space names in full. If there is none, the first message is refused until you choose an allowed model.
 - A model that you assigned to a [job](/docs/providers/#model-jobs) in `/model` never stops a session. When the space blocks the model or all its accounts, or has a [budget](#set-a-budget) in dollars and the price of the model is unknown, Caudra uses the model that does the job without your assignment, or turns the feature off. A blocked model that a task or a prompt profile names is refused.
-- A blocked decision model turns off the features that need it, such as [Auto mode](/docs/permissions/auto-mode/).
+- A blocked decision model turns off the features that need it. [Auto mode](/docs/permissions/auto-mode/) then asks about the calls that the model would have checked. [Content screening](/docs/permissions/auto-mode/#content-screening) is off in the space. If only the limits of a subagent or a persistent agent block the model, enforced content screening stays on and withholds what it cannot check.
 - `models.embeddings` limits [embedding endpoints](/docs/providers/#embedding-endpoints). It has no effect yet, because no session uses them.
 
 ## Limit provider accounts
@@ -168,7 +171,7 @@ When a budget is spent, running replies finish and the next request is refused. 
 - What you spent before you updated to a version with spaces does not count. The [usage page](/docs/serve/usage/) still shows it.
 - An image whose provider names no tokens counts with an estimate from its size.
 - Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
-- Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers and decision models on your own network count as free, so they go on after the amount is spent. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
+- Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers count as free, and so does a decision model on your own network that has no known price. They go on after the amount is spent. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
 - A reply that was stopped counts with an estimate once the provider started to answer.
 - A budget of $0 allows only models that cost nothing, and a budget of 0 tokens allows none. The inbox does not ask about either.
 

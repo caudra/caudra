@@ -70,7 +70,7 @@ The `Contents` tab lists what belongs to the space and what other spaces share w
 - `Add items` moves several things into this space at once, or shares them with it.
 - The menu of a row moves that thing to another space, shares it, or stops sharing it.
 - `Can use` lets agents of the other space work with it. `Read only` is offered for projects, memory collections and topics.
-- Sharing a project also shares its browser profile, with every website you are signed in to there.
+- Sharing a project also shares its own browser profile, with every website you are signed in to there. A [named profile](/docs/serve/browser/#browser-profiles) that the project uses needs a share of its own.
 - The page cannot move topics and saved secrets. Use `caudra space move` for them.
 
 ## Pause, move or delete a space on the page
@@ -87,7 +87,7 @@ The `Activity` tab sums up what the sessions of a space, and of the spaces insid
 | --- | --- |
 | `Used so far` | The tools, websites, models, provider accounts and connections that sessions used, how many sessions used each one, and a link to the first of them |
 | `Latest shell commands` | Up to ten commands that succeeded in the last five sessions that used a tool |
-| `Blocked lately` | Up to 20 refusals that would happen again now, the latest first, each with its session. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). |
+| `Blocked lately` | Up to 20 refusals that would happen again now, each with its session. Those of the session that was active last come first. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). |
 
 - `Websites` lists the pages that agents opened or fetched. It leaves out what a page loads by itself.
 - [Linked machines](/docs/serve/nodes/) and [sessions in a computer](/docs/computers/sessions/) follow the same limits, but the tab does not show what they used.
@@ -96,7 +96,7 @@ The `Activity` tab sums up what the sessions of a space, and of the spaces insid
 
 The `Activity` tab can turn the tools that a space used into a limit, which blocks every other tool. It offers this with `Limit Release to the tools it used?` once the last five sessions that used a tool needed no new one. Caudra changes nothing before you save, and the other limits stay as they are.
 
-1. Select `Review limits`. The `Tools` limit opens with `Only these` chosen and the suggested tools at the top of the list. They include the tools that Caudra needs to find other tools and to learn from your sessions.
+1. Select `Review limits`. The `Tools` limit opens with `Only these` chosen and the suggested tools at the top of the list. They are all tools that the space has used so far, the tools that its apps may call, and those that Caudra needs to find other tools and to learn from your sessions.
 2. Uncheck the tools that the space must not use, and check any that are missing.
 3. Turn on `Stop asking (YOLO)` if new sessions should use these tools without asking you. Open sessions keep their mode.
 4. Select `Save`.

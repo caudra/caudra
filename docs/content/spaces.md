@@ -38,7 +38,7 @@ Everything in this table has one home space. Without a choice of yours, that is 
 | Thing | Notes |
 | --- | --- |
 | [Projects](/docs/projects/) | Their sessions, [boards](/docs/board/), notes and browser profile come along when you move a project. |
-| [Memory collections](/docs/memory/global/#collections-and-spaces) | A collection shown everywhere is shown in every project of its space. One that shows only in certain projects moves with them. |
+| [Memory collections](/docs/memory/global/#collections-and-spaces) | A collection shown everywhere is shown in every project of its space. One that shows only in certain projects moves once all of them are in the same other space. |
 | [Computers](/docs/computers/) | An agent that creates a computer creates it in its own space. |
 | [Agents](/docs/messaging/#messaging-and-spaces) and their topics | Two spaces can each have an agent or a topic called `builds`. |
 | [Apps](/docs/apps/) | An app runs under the limits of its own space and of the agent that calls it. The space of the caller pays. |
@@ -162,7 +162,8 @@ When you delete `Release` into `Acme`:
 
 - What `Release` spent counts in the [budget](/docs/spaces/limits/#set-a-budget) of `Acme`.
 - `Acme` gets nothing that other spaces shared with `Release`.
-- If `Acme` already has a saved secret of the same name, it keeps its own and the other one is deleted. Caudra also stops sharing the saved secrets of `Release` with other spaces.
+- The [webhook tokens](/docs/messaging/programs/#webhooks-and-machine-senders) of `Release` reach `Acme`. Revoke those you no longer want before you delete the space.
+- If `Acme` already has a saved secret of the same name, it keeps its own and the other one is deleted. When you delete a space into `General`, a variable of the same name in [`[agent.shell_env] set`](/docs/secrets/#session-and-remembered-secrets) counts as such a secret. Caudra also stops sharing the saved secrets of `Release` with other spaces.
 - If `Acme` already has an inner space, a persistent agent, a topic or a [consumer group](/docs/messaging/topics/#consumer-groups) of the same name, Caudra names it and deletes nothing.
 
 `General` and the baseline of all spaces cannot be moved, renamed or deleted. The baseline cannot be paused.
@@ -171,10 +172,11 @@ When you delete `Release` into `Acme`:
 
 The hub that [manages](/docs/serve/nodes/#manage-a-node) a linked machine also decides about its spaces. The machine keeps a copy and enforces it, also while it is offline.
 
+- A machine that already has spaces, limits, a paused space or a permission mode for `General` does not take the spaces of a new hub. Delete or reset them there before the hub manages it. `caudra space set General --limits none --mode none` resets `General`.
 - Change spaces on the hub. Changes on the web page reach linked machines at once, changes from a terminal within about a second.
 - When you move a project on the hub, its sessions move along on every machine that the hub manages. An offline machine follows once it is connected again. On a machine that the hub did not manage when you moved the project, or that had spaces or limits of its own, the earlier sessions stay where they are.
 - Apps, browser profiles and saved secrets belong to each machine, so you move and share those there.
-- Once you have a second space, a limit or a pause, the hub opens sessions only on machines that it manages, that run a version with spaces, and that have no spaces of their own. Agents on the hub cannot use the computers of the other machines. You can still open the files, terminals and computers there.
+- Once you have a second space, a limit or a pause, the hub opens sessions only on machines that it manages, that run a version with spaces, and that have no spaces or limits of their own. The hub ends its sessions on the other machines, and its agents cannot use the computers there. You can still open the files, terminals and computers of those machines.
 - A machine that the hub manages keeps the accounts and MCP servers that the hub [lends](/docs/serve/hub/) it, also when it runs an older version or has spaces of its own. Sessions that you start on such a machine use them outside the limits and budgets of the hub.
 - A budget counts what all machines spend. An offline machine can spend what remained when it last synced, and other machines can spend that amount too.
 - When you stop managing a machine, its spaces stay there. All but `General` are paused: you can read their sessions, and they run again once you resume the space. `General` keeps its limits.

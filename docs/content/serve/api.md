@@ -17,7 +17,7 @@ For `/api` requests other than sockets, send the server secret or a device token
 | The [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) and [event stream](/docs/messaging/programs/#stream-events-to-a-program) routes under `/mail/` | An ingress token only, never the secret or a device token. A request may come without an `Origin` header |
 | `POST /api/login-code` and `POST /api/shutdown` | The secret only. A signed-in browser gets `403 Forbidden` |
 | `POST /api/restart` | The secret or a device token, so a signed-in browser can restart the server |
-| Routes under `/api/spaces` | A device token only. The secret gets `403 Forbidden`, because only you may see and change every [space](/docs/spaces/) |
+| Routes under `/api/spaces` | A device token only. The secret gets `403 Forbidden`, because only you may see and change every [space](/docs/spaces/). A change sends the `ETag` of the last read as `If-Match`. It gets `428` without one, and `412` once something else has changed the spaces |
 
 The server checks the origin of browser requests that change data or open a socket:
 

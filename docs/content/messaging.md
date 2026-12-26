@@ -111,7 +111,7 @@ Once you have a second [space](/docs/spaces/), sessions and agents reach only wh
 | Names | A name is unique within its space. Two spaces can each have an agent `@release` and a topic `builds`. |
 | Persistent agents | An agent belongs to the space of the project it works in. Once it has had a conversation, it [moves along](#agents-of-a-moved-project) with that project. |
 | Topics | A shared topic keeps its name. When `Acme` shares `builds` with `Client`, agents in `Client` that publish to `builds` reach the topic of `Acme`. |
-| Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space its token was created for. That is `General` unless you add `--space`. |
+| Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space of its token. That is `General` unless you create the token with `--space`. |
 
 You see the messages of every space. To name an agent, a topic or a consumer group outside `General`, put its space first, as in `Acme/release`. For an agent, the name alone is enough while no other space uses it.
 
