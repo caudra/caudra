@@ -715,11 +715,15 @@ impl ToolContext {
         intent
     }
 
-    /// What the prompt of a `tool` call offers to block in the space, a module call by the name
-    /// limits know it by.
-    pub(crate) fn space_block(&self, tool: &str) -> Option<SpaceBlock> {
+    /// The name limits know a `tool` call by, a module call by its module's.
+    pub(crate) fn limited_as<'a>(&'a self, tool: &'a str) -> &'a str {
         let hosted = self.hosted.as_ref().filter(|hosted| hosted.is_for(tool));
-        space_block(&self.space, hosted.map_or(tool, HostedCall::guarded))
+        hosted.map_or(tool, HostedCall::guarded)
+    }
+
+    /// What the prompt of a `tool` call offers to block in the space.
+    pub(crate) fn space_block(&self, tool: &str) -> Option<SpaceBlock> {
+        space_block(&self.space, self.limited_as(tool))
     }
 
     /// The `[agent.shell_env]` this agent's local shell commands receive.

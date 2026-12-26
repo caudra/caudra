@@ -1203,8 +1203,8 @@ async fn run_inner(
             return done_error(refusal.failure, refusal.message);
         }
         // The space may have changed while the permission question was open.
-        if !runs_for_module(ctx, name)
-            && let Err(refusal) = ctx.space.check(LimitPart::Tool, name)
+        if !ends_a_wait(ctx, name, call_effect)
+            && let Err(refusal) = ctx.space.check(LimitPart::Tool, ctx.limited_as(name))
         {
             invocation.abandon(ctx).await;
             return refused_by_space(id, tool_id, &refusal);
@@ -2035,6 +2035,14 @@ fn runs_for_module(ctx: &ToolContext, tool: &str) -> bool {
         .is_some_and(|hosted| hosted.is_for(tool))
 }
 
+/// Whether this call of `tool` is the read that ends a durable wait. It was let through with its
+/// start, so it asks nothing, though the rules that deny it still do.
+fn ends_a_wait(ctx: &ToolContext, tool: &str, effect: ToolEffect) -> bool {
+    let hosted = ctx.hosted.as_ref();
+    effect == ToolEffect::ReadOnly
+        && hosted.is_some_and(|hosted| hosted.is_covered() && hosted.is_for(tool))
+}
+
 /// How a call ends that the session's space refuses. The words are the space's, so no plugin is
 /// named as their author.
 fn refused_by_space(id: String, tool: Arc<str>, refusal: &Refusal) -> DispatchResult {
@@ -2150,19 +2158,12 @@ async fn enforce_permission(
     let intent = intent.map(|intent| ctx.in_prompt(name, intent));
     let intent = intent.as_ref();
     let hosted_action = ctx.hosted.as_ref().map(|hosted| hosted.called_as.clone());
-    // The read that ends a durable wait was let through with its start, so it
-    // asks nothing, though the rules that deny it still do.
-    let covered_read = entry.effect_for(inv) == ToolEffect::ReadOnly
-        && ctx
-            .hosted
-            .as_ref()
-            .is_some_and(|hosted| hosted.is_covered() && hosted.is_for(name));
     if let Some(intent) = intent
         && let Some(refusal) = ctx.outside_read_roots(intent)
     {
         return Err(ToolError::new(ToolFailure::Denied, refusal));
     }
-    if covered_read {
+    if ends_a_wait(ctx, name, entry.effect_for(inv)) {
         let scopes = match intent {
             Some(intent) => intent.scopes.clone(),
             None => legacy_scopes(inv, input, ctx).await,

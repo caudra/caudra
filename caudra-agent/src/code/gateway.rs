@@ -2143,15 +2143,14 @@ mod tests {
         ToolError, ToolExecResult, ToolInvocation, ToolRegistry,
     };
     use crate::tools::test_support::{
-        NamedMock, guarded_permissions, stub_ctx, stub_ctx_asking, stub_ctx_with,
-        stub_ctx_with_permissions,
+        NamedMock, guarded_permissions, stub_ctx, stub_ctx_with, stub_ctx_with_permissions,
     };
     use crate::tools::{
         BATCH_TOOL_NAME, CODE_TOOL_NAME, DescriptionContext, FILE_WRITE_TOOL_NAME, SHELL_TOOL_NAME,
         TODOWRITE_TOOL_NAME, ToolAudience, ToolSource, VIEW_IMAGE_TOOL_NAME,
     };
     use crate::types::ToolOutput;
-    use crate::{EventSender, ToolDoneEvent};
+    use crate::{Envelope, EventSender, ToolDoneEvent};
 
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
@@ -3355,17 +3354,7 @@ mod tests {
         let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
         permissions.enter(&space);
         let (event_tx, events) = flume::unbounded();
-        let mut ctx = hosted_ctx_with(
-            &AgentMode::Build,
-            ToolEffect::ReadOnly,
-            Some(&EventSender::new(event_tx, 0)),
-            FakeEnvironment {
-                asks: true,
-                ..FakeEnvironment::default()
-            },
-        );
-        ctx.permissions = Arc::clone(&permissions);
-        ctx.answers = Some(Arc::default());
+        let mut ctx = asking_ctx(&permissions, event_tx);
         ctx.space = space;
         native::register(&ctx.registry).unwrap();
         let session = SessionId::generate();
@@ -3458,6 +3447,8 @@ mod tests {
     /// about a resource does not tell which server it is on, so its module asks the space itself.
     #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), |space| space.limits.tools = all_but(PLANNED_CALL), LimitPart::Tool, PLANNED_CALL ; "a_blocked_call")]
     #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), |space| space.paused = true, LimitPart::Tool, PLANNED_CALL ; "a_paused_space")]
+    #[test_case(plain_call(HOST_MODULE, ENVIRONMENT_METHOD), |space| space.limits.tools = all_but(HOSTED_CALL), LimitPart::Tool, HOSTED_CALL ; "a_blocked_call_of_a_hosted_tool")]
+    #[test_case(plain_call(HOST_MODULE, ENVIRONMENT_METHOD), |space| space.paused = true, LimitPart::Tool, HOSTED_CALL ; "a_hosted_tool_in_a_paused_space")]
     #[test_case(read_resource(), |space| space.limits.mcp_servers = all_but(NAMESPACE), LimitPart::McpServer, NAMESPACE ; "a_resource_of_a_blocked_server")]
     fn a_yes_runs_nothing_the_space_refuses_by_then(
         call: ScriptCall,
@@ -3469,19 +3460,20 @@ mod tests {
         let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
         permissions.enter(&space);
         let (event_tx, events) = flume::unbounded();
-        let mut ctx = stub_ctx_asking(
-            &AgentMode::Build,
-            Arc::clone(&permissions),
-            &EventSender::new(event_tx, 0),
-        );
+        let mut ctx = asking_ctx(&permissions, event_tx);
         ctx.space = space.clone();
         let read = json!({"contents": []});
         let server = resource_stub_session(ResourceLists::default(), read).within(&space);
         let module = FakeModule::default();
         let runs = Arc::clone(&module.runs);
+        let host = ToolModule::host(&ctx);
         let gateway = Gateway::new(
             ctx,
-            vec![Arc::new(McpModule::new(server)), Arc::new(module)],
+            vec![
+                Arc::new(McpModule::new(server)),
+                Arc::new(module),
+                Arc::new(host),
+            ],
         );
 
         let yes = async {
@@ -4034,6 +4026,23 @@ mod tests {
             .unwrap();
         let mut ctx = stub_ctx_with(mode, events, Some(RUN_ID));
         ctx.registry = registry;
+        ctx
+    }
+
+    /// A context whose tool behind `host.environment()` asks the user, whom `events` reaches.
+    fn asking_ctx(
+        permissions: &Arc<PermissionManager>,
+        events: flume::Sender<Envelope>,
+    ) -> ToolContext {
+        let events = EventSender::new(events, 0);
+        let tool = FakeEnvironment {
+            asks: true,
+            ..FakeEnvironment::default()
+        };
+        let effect = ToolEffect::ReadOnly;
+        let mut ctx = hosted_ctx_with(&AgentMode::Build, effect, Some(&events), tool);
+        ctx.permissions = Arc::clone(permissions);
+        ctx.answers = Some(Arc::default());
         ctx
     }
 
