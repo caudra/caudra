@@ -27,7 +27,7 @@ pub const GENERATED_BRANCH_PREFIX: &str = "caudra/";
 /// leave: the time of one git question, which a hub removal does not ask
 /// instead, so it still fits the time git may take.
 pub const CLOSING_WITHIN: Duration = QUERY_TIMEOUT;
-const WORKTREES_DIR: &str = "worktrees";
+pub(crate) const WORKTREES_DIR: &str = "worktrees";
 const HOME_PREFIX: &str = "~/";
 const SLUG_SEPARATOR: char = '-';
 const SLUG_KEPT: [char; 3] = ['-', '_', '.'];
