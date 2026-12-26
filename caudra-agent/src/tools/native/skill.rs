@@ -286,8 +286,8 @@ struct Scanned {
 }
 
 impl Scanned {
-    fn of(dirs: Vec<SkillDirCandidate>) -> Arc<Self> {
-        let skills = discover(&dirs, &installed_builtins())
+    fn of(dirs: Vec<SkillDirCandidate>, may_read: impl Fn(&Path) -> bool) -> Arc<Self> {
+        let skills = discover(&dirs, &installed_builtins(), may_read)
             .into_values()
             .collect();
         Arc::new(Self { dirs, skills })
@@ -334,7 +334,7 @@ impl SkillTool {
         if let Some(scanned) = self.scanned.load_full() {
             return scanned;
         }
-        let scanned = Scanned::of((self.locate)());
+        let scanned = Scanned::of((self.locate)(), |_| true);
         let previous = self
             .scanned
             .compare_and_swap(&None::<Arc<Scanned>>, Some(Arc::clone(&scanned)));
@@ -349,13 +349,18 @@ impl SkillTool {
         self.scanned().skills.clone()
     }
 
-    /// What the agents of `space` in `cwd` find.
+    /// What the agents of `space` in `cwd` find. A project skill they may not read hides none of
+    /// its name that they may.
     fn open_to(&self, space: &SpaceContext, cwd: &Path) -> Arc<Scanned> {
         let scanned = self.scanned();
-        let open = open_dirs(&scanned.dirs, space, cwd);
-        match open.len() == scanned.dirs.len() {
+        let may_read = readable(space, cwd);
+        let may_read = |path: &Path| may_read(path).is_ok();
+        let open = scanned.skills.iter().all(|skill| {
+            skill.scope != SkillScope::Project || may_read(Path::new(&skill.location))
+        });
+        match open {
             true => scanned,
-            false => Scanned::of(open),
+            false => Scanned::of(scanned.dirs.clone(), may_read),
         }
     }
 
@@ -524,11 +529,16 @@ fn load_from(
     builtins: &[Arc<BuiltinSkill>],
     serve: &SkillServe,
 ) -> Result<SkillOutput, ToolError> {
-    let open = serve
+    let readable = serve
         .space
         .as_ref()
-        .map(|space| open_dirs(dirs, space, &serve.root));
-    let mut discovered = discover(open.as_deref().unwrap_or(dirs), builtins);
+        .map(|space| readable(space, &serve.root));
+    let may_read = |path: &Path| {
+        readable
+            .as_ref()
+            .is_none_or(|readable| readable(path).is_ok())
+    };
+    let mut discovered = discover(dirs, builtins, may_read);
     if let Some(space) = &serve.space {
         let asked = match split_address(name) {
             Some((parent, _)) if !discovered.contains_key(name) => parent,
@@ -563,22 +573,6 @@ fn load_from(
     ))
 }
 
-/// `dirs` without the project directories that the agents of `space` in `cwd`
-/// may not read.
-fn open_dirs(
-    dirs: &[SkillDirCandidate],
-    space: &SpaceContext,
-    cwd: &Path,
-) -> Vec<SkillDirCandidate> {
-    let may_read = readable(space, cwd);
-    dirs.iter()
-        .filter(|dir| {
-            dir.scope != SkillScope::Project || !dir.is_selected() || may_read(&dir.path).is_ok()
-        })
-        .cloned()
-        .collect()
-}
-
 /// The model reads this to decide whether to load anything at all, so it
 /// carries names and descriptions only.
 fn skill_list<'a>(skills: impl IntoIterator<Item = &'a SkillInventoryEntry>) -> String {
@@ -595,9 +589,11 @@ fn skill_list<'a>(skills: impl IntoIterator<Item = &'a SkillInventoryEntry>) -> 
     )
 }
 
+/// `may_read` tells which skills of the project the reader may see.
 fn discover(
     dirs: &[SkillDirCandidate],
     builtins: &[Arc<BuiltinSkill>],
+    may_read: impl Fn(&Path) -> bool,
 ) -> BTreeMap<String, SkillInventoryEntry> {
     let mut skills = BTreeMap::new();
     for builtin in builtins {
@@ -612,7 +608,7 @@ fn discover(
         );
     }
     for dir in dirs.iter().filter(|dir| dir.is_selected()) {
-        scan(&dir.path, dir.scope, &mut skills);
+        scan(&dir.path, dir.scope, &may_read, &mut skills);
     }
     skills
 }
@@ -621,7 +617,12 @@ fn builtin_location(name: &str) -> String {
     format!("builtin:{name}")
 }
 
-fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, SkillInventoryEntry>) {
+fn scan(
+    dir: &Path,
+    scope: SkillScope,
+    may_read: impl Fn(&Path) -> bool,
+    skills: &mut BTreeMap<String, SkillInventoryEntry>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -635,6 +636,9 @@ fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, SkillInvent
             continue;
         }
         let path = entry.path().join(SKILL_FILE);
+        if scope == SkillScope::Project && !may_read(&path) {
+            continue;
+        }
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -826,12 +830,13 @@ mod tests {
     use std::fs;
     use std::slice::from_ref;
 
+    use caudra_storage::id::SpaceId;
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::spaces::limits::{ItemSet, Limits};
     use caudra_storage::spaces::{Access, ItemKind};
 
     use super::*;
-    use crate::spaces::tests::Fixture;
+    use crate::spaces::tests::{Fixture, settle};
     use crate::tools::test_support::stub_ctx_in;
     use crate::tools::{ToolAudience, ToolFilter};
     use test_case::test_case;
@@ -849,6 +854,13 @@ mod tests {
     const LATE_SKILLS_DIR: &str = ".caudra/skills";
     const LATE_SKILL: &str = "release";
     const LATE_SKILL_FILE: &str = "---\ndescription: cut a release\n---\nbody\n";
+
+    fn discover(
+        dirs: &[SkillDirCandidate],
+        builtins: &[Arc<BuiltinSkill>],
+    ) -> BTreeMap<String, SkillInventoryEntry> {
+        super::discover(dirs, builtins, |_| true)
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1373,6 +1385,32 @@ mod tests {
         fs::write(dir.join(SKILL_FILE), content).unwrap();
     }
 
+    /// Which of the two skills `tool` offers to the agent of `ctx`, and lets it load.
+    fn found(tool: &SkillTool, ctx: &ToolContext) -> [bool; 2] {
+        let offered = tool.description(&DescriptionContext {
+            filter: &ToolFilter::All,
+            audience: ToolAudience::MAIN,
+            permissions: Some(&ctx.permissions),
+            space: None,
+        });
+        [SHARED_SKILL, LATE_SKILL].map(|skill| {
+            let loaded = load_from(skill, &tool.dirs(), &[], &SkillServe::of(ctx)).is_ok();
+            assert_eq!(
+                offered.contains(&format!("- {skill}: ")),
+                loaded,
+                "{offered}"
+            );
+            loaded
+        })
+    }
+
+    fn agent_of(fixture: &Fixture, space: SpaceId, cwd: &Path) -> ToolContext {
+        let mut ctx = stub_ctx_in(cwd, Vec::new());
+        ctx.space = fixture.context(space);
+        ctx.permissions.enter(&ctx.space);
+        ctx
+    }
+
     /// No repository ends the search for skills here, so it goes on through a
     /// folder of another space.
     #[test]
@@ -1382,31 +1420,30 @@ mod tests {
         for (folder, skill) in [(&cwd, SHARED_SKILL), (&fixture.cwd, LATE_SKILL)] {
             write_skill(&folder.join(LATE_SKILLS_DIR), skill, LATE_SKILL_FILE);
         }
-        let mut ctx = stub_ctx_in(&cwd, Vec::new());
-        ctx.space = fixture.context(fixture.other);
-        ctx.permissions.enter(&ctx.space);
+        let ctx = agent_of(&fixture, fixture.other, &cwd);
         let tool = SkillTool::in_project_within(&cwd, LibraryRoots::default());
         let found = |access| {
             fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
-            let offered = tool.description(&DescriptionContext {
-                filter: &ToolFilter::All,
-                audience: ToolAudience::MAIN,
-                permissions: Some(&ctx.permissions),
-                space: None,
-            });
-            [SHARED_SKILL, LATE_SKILL].map(|skill| {
-                let loaded = load_from(skill, &tool.dirs(), &[], &SkillServe::of(&ctx)).is_ok();
-                assert_eq!(
-                    offered.contains(&format!("- {skill}: ")),
-                    loaded,
-                    "{offered}"
-                );
-                loaded
-            })
+            found(&tool, &ctx)
         };
 
         assert_eq!(found(Some(Access::Read)), [true, true]);
         assert_eq!(found(None), [true, false]);
+    }
+
+    #[test]
+    fn a_skill_another_space_owns_is_closed_in_an_open_folder() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let skills = fixture.cwd.join(LATE_SKILLS_DIR);
+        for skill in [SHARED_SKILL, LATE_SKILL] {
+            write_skill(&skills, skill, LATE_SKILL_FILE);
+        }
+        let theirs = skills.join(LATE_SKILL);
+        settle(&fixture.state, &theirs, fixture.other, DecidedBy::Operator);
+        let ctx = agent_of(&fixture, fixture.home, &fixture.cwd);
+        let tool = SkillTool::in_project_within(&fixture.cwd, LibraryRoots::default());
+
+        assert_eq!(found(&tool, &ctx), [true, false]);
     }
 
     fn own_and_hub_skill() -> (tempfile::TempDir, tempfile::TempDir) {

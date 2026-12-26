@@ -36,7 +36,7 @@ use image::ImageFormat;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use crate::permissions::PermissionResourceAccess;
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
 use crate::tools::image_bytes::{prepare, tokens_of_pixels};
 use crate::tools::json_repair::ToolSpend;
 use crate::tools::registry::{
@@ -253,10 +253,7 @@ impl ToolInvocation for ImageGenerateCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            for reference in &self.local(ctx)?.references {
-                ctx.check_unasked(reference, PermissionResourceAccess::Read)
-                    .await?;
-            }
+            self.check_references(ctx).await?;
             Ok(None)
         })
     }
@@ -300,6 +297,20 @@ impl ImageGenerateCall {
         self.local(ctx).map(targets).unwrap_or_default()
     }
 
+    /// Refuses reference images the file tools would be refused, because
+    /// nothing asks before they are read.
+    async fn check_references(&self, ctx: &ToolContext) -> Result<(), ToolError> {
+        for reference in &self.local(ctx)?.references {
+            ctx.check_unasked(
+                reference,
+                PermissionResourceKind::File,
+                PermissionResourceAccess::Read,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn run(self, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let configured = ctx.config.images.model.clone();
         let space = ctx.space.clone();
@@ -329,6 +340,7 @@ impl ImageGenerateCall {
             .map_err(|message| ToolError::new(ToolFailure::InvalidInput, message))?;
         }
 
+        self.check_references(ctx).await?;
         let paths = self.local(ctx)?.references.clone();
         let references = smol::unblock(move || read_references(&paths)).await?;
 

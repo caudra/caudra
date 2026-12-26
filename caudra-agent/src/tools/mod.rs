@@ -749,26 +749,30 @@ impl ToolContext {
     pub async fn check_open(&self, named: &str) -> Result<(), ToolError> {
         self.check_file(
             named,
+            PermissionResourceKind::File,
             PermissionResourceAccess::Read,
             |permissions, file| permissions.check_walls(slice::from_ref(&file)),
         )
         .await
     }
 
-    /// Refuses `access` to the file a call names as `named` where the file
-    /// tools would be refused it, for calls that never ask for that file.
+    /// Refuses `access` to the file, or to the directory with all that is in
+    /// it, that a call names as `named` where the file tools would be refused
+    /// it, for calls that never ask for it.
     pub(crate) async fn check_unasked(
         &self,
         named: &str,
+        kind: PermissionResourceKind,
         access: PermissionResourceAccess,
     ) -> Result<(), ToolError> {
-        self.check_file(named, access, PermissionManager::check_file)
+        self.check_file(named, kind, access, PermissionManager::check_file)
             .await
     }
 
     async fn check_file(
         &self,
         named: &str,
+        kind: PermissionResourceKind,
         access: PermissionResourceAccess,
         check: fn(&PermissionManager, PermissionResource) -> Result<(), PermissionPolicyError>,
     ) -> Result<(), ToolError> {
@@ -776,12 +780,7 @@ impl ToolContext {
         let Ok(path) = resolve_path(named, &cwd) else {
             return Ok(());
         };
-        let file = filesystem_permission_resource(
-            PermissionResourceKind::File,
-            Path::new(&path),
-            access,
-            &cwd,
-        );
+        let file = filesystem_permission_resource(kind, Path::new(&path), access, &cwd);
         let permissions = Arc::clone(&self.permissions);
         smol::unblock(move || check(&permissions, file))
             .await

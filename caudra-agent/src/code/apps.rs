@@ -625,7 +625,13 @@ impl AppsModule {
             .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                check_directory(&child, &scratch, PermissionResourceAccess::Write).await?;
+                child
+                    .check_unasked(
+                        &scratch.to_string_lossy(),
+                        PermissionResourceKind::File,
+                        PermissionResourceAccess::Write,
+                    )
+                    .await?;
                 let session = session_of(&child);
                 let value = smol::unblock(move || {
                     let root = checkouts_root(&scratch)?;
@@ -656,7 +662,7 @@ impl AppsModule {
         let (arguments, dir) = draft_arguments(ctx, VALIDATE, DIR_PARAMS, call)?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                check_directory(&child, &dir, PermissionResourceAccess::Read).await?;
+                check_draft(&child, &dir).await?;
                 let report = smol::unblock(move || validate_dir(&dir))
                     .await
                     .map_err(|error| other(error.to_string()))?;
@@ -675,7 +681,7 @@ impl AppsModule {
         let (arguments, dir) = draft_arguments(ctx, TEST, DIR_PARAMS, call)?;
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                check_directory(&child, &dir, PermissionResourceAccess::Read).await?;
+                check_draft(&child, &dir).await?;
                 let results = smol::unblock(move || {
                     let bundle = Bundle::read(&dir).map_err(|error| error.to_string())?;
                     run_tests(&bundle).map_err(|error| error.to_string())
@@ -710,7 +716,7 @@ impl AppsModule {
         let state_dir = self.state_dir.clone();
         let ctx = ctx.clone();
         Prepared::Later(Box::pin(async move {
-            check_directory(&ctx, &dir, PermissionResourceAccess::Read).await?;
+            check_draft(&ctx, &dir).await?;
             let (bundle, meta, state, apps) = smol::unblock(move || {
                 let (bundle, meta) = draft(&dir)?;
                 let space = ctx.space.current().map_err(|refusal| refusal.to_string())?;
@@ -811,7 +817,7 @@ impl AppsModule {
         let mcp = self.mcp.clone();
         let ctx = ctx.clone();
         Prepared::Later(Box::pin(async move {
-            check_directory(&ctx, &dir, PermissionResourceAccess::Read).await?;
+            check_draft(&ctx, &dir).await?;
             let holders = holders(peers::session(&ctx).ok()).await;
             let staged = smol::unblock(move || {
                 let bindable = Bindable {
@@ -2034,14 +2040,15 @@ fn check_publish(apps: &Apps, space: &SpaceContext, name: &str) -> Result<SpaceI
     }
 }
 
-/// Refuses a directory the file tools would be refused `access` to, before anything in it is
-/// looked at.
-async fn check_directory(
-    ctx: &ToolContext,
-    dir: &Path,
-    access: PermissionResourceAccess,
-) -> Result<(), ToolError> {
-    ctx.check_unasked(&dir.to_string_lossy(), access).await
+/// Refuses the draft in `dir` where the file tools would be refused to read all of it, before
+/// anything in it is looked at.
+async fn check_draft(ctx: &ToolContext, dir: &Path) -> Result<(), ToolError> {
+    ctx.check_unasked(
+        &dir.to_string_lossy(),
+        PermissionResourceKind::Directory,
+        PermissionResourceAccess::Read,
+    )
+    .await
 }
 
 /// The draft directory a call names, refused when it lies outside what this agent may read.
@@ -3113,6 +3120,7 @@ mod tests {
         use std::sync::Mutex;
 
         use caudra_apps::bindings::{Available, INTEGRATIONS_DOCS, mcp_binding};
+        use caudra_apps::bundle::SKILLS_DIR;
         use caudra_apps::health::Health;
         use caudra_apps::{AppLimits, Bundle, ConnectionAnswer, ConnectionCall, ConnectionReply};
         use caudra_config::limits::LimitPart;
@@ -3120,6 +3128,7 @@ mod tests {
         use caudra_integrations::cutoff::Cutoff;
         use caudra_storage::apps::SessionUse;
         use caudra_storage::id::SessionId;
+        use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
         use caudra_storage::secrets::save_remembered_secret;
         use caudra_storage::sessions::SessionDatabase;
         use caudra_storage::spaces::limits::ItemSet;
@@ -3143,6 +3152,7 @@ mod tests {
         use crate::hold::tests::pause;
         use crate::peers::NO_HUB;
         use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
+        use crate::projects;
         use crate::secrets::SecretVaults;
         use crate::spaces::activity::tests::offered;
         use crate::spaces::tests::offered_block;
@@ -3240,6 +3250,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         const NAME_MARK: &str = "NAME";
         const DRAFT_MARK: &str = "DRAFT";
         const CLOSED: &str = "is not open to the agents of this space";
+        const HOLDS_CLOSED: &str = "holds a folder that is not open to the agents of this space";
         const ACTIVE_FILE: &str = "apps/standup/active";
 
         /// Lists the connections it was given and answers every call with an empty page.
@@ -3924,6 +3935,32 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 let refused = fixture.attempt(fixture.module(), &call).await;
                 assert!(refused.to_string().contains(CLOSED), "{refused}");
                 assert_eq!(refused, missing);
+            });
+        }
+
+        #[test]
+        fn a_draft_that_holds_a_closed_directory_is_not_read() {
+            smol::block_on(async {
+                let (mut fixture, [owner, guest]) = Fixture::apart().await;
+                fixture.enter(owner);
+                let theirs = fixture.draft().join(SKILLS_DIR);
+                fs::create_dir(&theirs).unwrap();
+                let (state, database) = (fixture.state(), fixture.database());
+                let registry = database.project_registry();
+                let project = registry.create(GUEST, ProjectKind::Folder, LOCAL_NODE, false);
+                let project = project.unwrap().id;
+                registry.place(project, owner).unwrap();
+                projects::bind(&state, &theirs, project, DecidedBy::Operator).unwrap();
+                let validate = r#"apps.validate("DRAFT")"#;
+                let open = fixture.attempt(fixture.module(), validate).await;
+                assert_eq!(open["ok"], true, "{open}");
+
+                let item = project.to_string();
+                (database.spaces())
+                    .set_home(ItemKind::Project, &item, guest, ACTOR)
+                    .unwrap();
+                let refused = fixture.attempt(fixture.module(), validate).await;
+                assert!(refused.to_string().contains(HOLDS_CLOSED), "{refused}");
             });
         }
 

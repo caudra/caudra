@@ -29,7 +29,7 @@ use url::Url;
 use super::tool_dispatch::mcp_call_scope;
 use crate::mcp::resources::ResourceContents;
 use crate::mentions::{Mention, MentionTarget, ResourceMention};
-use crate::permissions::PermissionResourceAccess;
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
 use crate::tools::image_bytes;
 use crate::tools::{ToolContext, ToolRegistry};
 
@@ -89,7 +89,7 @@ pub(crate) async fn build_beside(
             continue;
         }
         seen.push(mention);
-        if let Some(note) = refused(mention, resolution.whole_file).await {
+        if let Some(note) = refused(mention, &resolution).await {
             messages.push(note);
             continue;
         }
@@ -103,11 +103,23 @@ pub(crate) async fn build_beside(
 }
 
 /// The note for a file that the agent's space closes to it, because nothing
-/// asks for permission before a mention is read.
-async fn refused(mention: &Mention, context: &ToolContext) -> Option<Message> {
-    let path = mention.local_path()?.to_string_lossy();
-    let read = context.check_unasked(&path, PermissionResourceAccess::Read);
-    Some(note(mention, &read.await.err()?.message))
+/// asks for permission before a mention is read. An image is not read by
+/// `file_read`, which knows `~`.
+async fn refused(mention: &Mention, resolution: &Resolution<'_>) -> Option<Message> {
+    let path = mention.local_path()?;
+    let path = match is_image(path) {
+        true => resolution.root.join(path),
+        false => path.to_path_buf(),
+    };
+    let read = resolution
+        .whole_file
+        .check_unasked(
+            &path.to_string_lossy(),
+            PermissionResourceKind::File,
+            PermissionResourceAccess::Read,
+        )
+        .await;
+    Some(note(mention, &read.err()?.message))
 }
 
 /// What a prompt's PDFs have spent of its allowance, and which files they
