@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
 
 import type { SessionStatus } from "@/events/stream"
+import { projectGroup, type Project } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { bareMemberships, scopedMemberships, scopedName, splitName } from "@/spaces/names"
-import { pickedName, readNames, sharingSpace } from "@/spaces/place"
+import { pickedHome, pickedName, readNames, sharingSpace } from "@/spaces/place"
 import { PICKED_SPACE } from "@/spaces/text"
 import { CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, TEST_SPACES, testStatus, TWO_RELEASES } from "@/test/spaces"
 
@@ -28,6 +29,12 @@ test.each<[string, SpacesView | null, SessionStatus | null, ListedSession | null
   ["no space before the spaces are read", null, working(RELEASE), null, null],
 ])("what a session keeps for others is said to be shared in %s", (_, spaces, status, known, expected) => {
   expect(sharingSpace({ spaces, statuses: status ? { [ID]: status } : {}, known: known ? { [ID]: known } : {} }, ID)).toBe(expected)
+})
+
+test("the picked project is at home in its first space, and in General while there is no other", () => {
+  const project: Project = { id: "app", root: "/work/app", name: "app", worktrees: null, sessions: [], spaces: [CLIENT, RELEASE] }
+  const homes = [TEST_SPACES, ONLY_GENERAL, null].map((spaces) => pickedHome({ group: projectGroup(project), spaces, projectTree: [project], nodeProjects: {} }))
+  expect(homes).toEqual([CLIENT, GENERAL, GENERAL])
 })
 
 test("the picked space goes by its name, by its path where another has that name, and by none of its own while the page does not hold it", () => {
