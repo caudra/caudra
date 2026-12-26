@@ -242,7 +242,7 @@ pub const SPACE_PROMPT: &str = include_str!("prompts/space.md");
 pub const SPACE_LIMITS_PROMPT: &str = include_str!("prompts/space_limits.md");
 /// Withdraws them where there is neither a space to name nor a limit.
 pub const SPACE_UNLIMITED_PROMPT: &str = "\nNo space limits you any more.\n";
-pub const SPACE_MARKER: &str = "# Space\n";
+pub const SPACE_MARKER: &str = "# Your space\n";
 pub const SPACE_SLOT: &str = "{space}";
 pub const LIMITS_SLOT: &str = "{limits}";
 pub const FAVORITES_SLOT: &str = "{favorites}";

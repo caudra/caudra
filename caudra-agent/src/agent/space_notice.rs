@@ -1,13 +1,12 @@
 //! What an agent is told of the space it works in and of the limits there.
-//! General without limits is what a user who has no spaces works in, so
-//! nothing is said about it. The space is named only where there are several.
+//! The space is named only where there are several, so a user who has only
+//! General, without limits, hears nothing of spaces.
 //! A session inside a computer works in the computer's own tree, which has
 //! only General, so it hears of the limits alone, each with the space they
 //! come from.
 
 use caudra_config::spaces::SpaceView;
 use caudra_providers::Message;
-use caudra_storage::spaces::GENERAL;
 
 use super::{last_announced, standing_notice};
 use crate::prompt::{
@@ -26,11 +25,11 @@ const MORE: &str = " and more";
 /// The block for `view`, unless the transcript already states it.
 pub(super) fn notice(history: &[Message], view: &SpaceView) -> Option<Message> {
     let lines = limits(view);
-    let unlimited = view.space() == GENERAL && lines.is_empty();
-    if unlimited && last_announced(history, &[SPACE_MARKER]).is_none() {
+    let tree = view.tree();
+    let silent = !tree.is_divided() && lines.is_empty();
+    if silent && last_announced(history, &[SPACE_MARKER]).is_none() {
         return None;
     }
-    let tree = view.tree();
     let mut says = String::new();
     if tree.is_divided() {
         says += &SPACE_PROMPT.replace(SPACE_SLOT, &tree.path(view.space()));
@@ -75,7 +74,9 @@ mod tests {
     use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::id::SpaceId;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::spaces::limits::Limits;
+    use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
@@ -140,9 +141,23 @@ mod tests {
         assert!(text(&history[1]).contains("websites only docs.rs"));
 
         let general = SpaceContext::enter(&state, None, GENERAL).unwrap();
-        let general = notice(&history, &general.held()).unwrap();
-        assert!(text(&general).contains(GENERAL_NAME));
-        assert!(!text(&general).contains("docs.rs"));
+        for history in [&history[..], &[]] {
+            let general = notice(history, &general.held()).unwrap();
+            assert!(text(&general).contains(GENERAL_NAME));
+            assert!(!text(&general).contains("docs.rs"));
+        }
+    }
+
+    #[test]
+    fn many_blocked_calls_are_cut_like_one_list() {
+        let call = |index| json!({"tool": "shell", "scope": format!("deploy-{index} *")});
+        let blocked: Vec<_> = (0..MAX_PART_BYTES).map(call).collect();
+        let blocked = serde_json::from_value(json!({"blocked": blocked})).unwrap();
+        let limited = SpaceContext::detached().with_limits("scout", blocked);
+        let lines = limits(&limited.unwrap().held());
+        assert!(lines[0].contains("blocked shell deploy-0 *, shell deploy-"));
+        assert!(lines[0].ends_with(MORE), "{}", lines[0]);
+        assert!(lines[0].len() < 2 * MAX_PART_BYTES);
     }
 
     #[test]

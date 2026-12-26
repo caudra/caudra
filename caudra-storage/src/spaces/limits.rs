@@ -356,7 +356,10 @@ impl Limits {
             .sets()
             .map(|(part, set)| (part, set.to_string()))
             .collect();
-        parts.extend(self.blocked.iter().map(|call| (BLOCKED, call.to_string())));
+        if !self.blocked.is_empty() {
+            let calls: Vec<_> = self.blocked.iter().map(ToString::to_string).collect();
+            parts.push((BLOCKED, calls.join(", ")));
+        }
         if let Some(effort) = &self.effort {
             parts.push((EFFORT, format!("at most {effort}")));
         }
