@@ -3424,6 +3424,9 @@ impl BackgroundTasks {
         if let Some(thinking) = &request.model.thinking {
             contract["task_thinking"] = json!(thinking.to_string());
         }
+        if let Some(limits) = &request.limits {
+            contract["limits"] = json!(limits);
+        }
         match continuation {
             Some(Continuation::Human(expected)) => {
                 if expected.kind != JobKind::Agent
@@ -7605,13 +7608,12 @@ mod tests {
             assert_eq!(retry.invocation_id, first.invocation_id);
             let mut changed = request(TASK);
             changed.prompt = Some(NEXT_CALL.into());
-            assert!(
-                fixture
-                    .tasks
-                    .execute(&fixture.ctx, changed, true)
-                    .await
-                    .is_err()
-            );
+            let mut limited = request(TASK);
+            limited.limits = Some(Default::default());
+            for other in [changed, limited] {
+                let retried = fixture.tasks.execute(&fixture.ctx, other, true).await;
+                assert!(matches!(retried, Err(error) if error == RETRY_MISMATCH));
+            }
             assert_eq!(fixture.ctx.subagent_history.active_count(), 1);
             fixture.tasks.shutdown().await.unwrap();
         });
