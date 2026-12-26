@@ -1822,9 +1822,11 @@ impl Spaces<'_> {
 
     /// Puts the tree `hub` sent in place of this machine's own, and returns
     /// each project that moved with the space it is in now. A tree that is
-    /// refused changes nothing, and neither does the same one again. From a hub
-    /// that did not manage this machine until now, it leaves no project
-    /// `synced`, because that hub has not answered for any.
+    /// refused changes nothing, and neither does the same one again. When `hub`
+    /// starts to manage a machine that used spaces before, no project stays
+    /// `synced`: another hub answered for it, or this one while its tree was
+    /// refused. On any other machine the answers stand, so that a project the
+    /// user moved before the machine was updated takes its sessions along.
     pub fn install(
         &self,
         hub: &str,
@@ -1837,12 +1839,16 @@ impl Spaces<'_> {
                 .map_err(StorageError::from)
                 .map_err(SessionError::from)?;
             if managed_by(connection)?.as_deref() != Some(hub) {
+                connection.execute(
+                    "UPDATE projects SET synced = 0 WHERE EXISTS (
+                         SELECT 1 FROM space_revisions WHERE change ->> '$.on' IN ('space', 'hub'))",
+                    [],
+                )?;
                 let change = Change::Hub {
                     hub: hub.to_owned(),
                     managing: true,
                 };
                 record(connection, ALL_SPACES, HUB_ACTOR, &change)?;
-                connection.execute("UPDATE projects SET synced = 0", [])?;
             }
 
             let unversioned = |space: &Space| Space {

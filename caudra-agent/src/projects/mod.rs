@@ -1056,6 +1056,9 @@ mod tests {
         BoundFolders::with_spaces(&database.spaces(), || unreachable!()).unwrap();
     }
 
+    /// The hub answered for the project before it sent any spaces, as it does
+    /// for a machine on a version without them. A project deleted there before
+    /// is in the history of the spaces, which nobody used yet.
     #[test]
     fn the_work_on_a_project_follows_it_on_a_linked_machine() {
         let fixture = Fixture::new();
@@ -1063,6 +1066,9 @@ mod tests {
         let worktree = fixture.worktree_of(&main, WORKTREE);
         let resolver = shared(&fixture.state);
         let project = resolver.project_for(&main, GENERAL).unwrap().project;
+        let deleted = fixture.create_project();
+        let machine = open(&fixture.state).unwrap();
+        assert!(machine.project_registry().delete(deleted).unwrap());
         let moving = [&main, &worktree].map(|cwd| fixture.session_in(cwd));
         shown_in(&fixture.state, NOTES, GENERAL, &[project]);
         let home_of_notes = || {
