@@ -486,7 +486,6 @@ impl ProjectRegistry<'_> {
         )?)
     }
 
-    /// The space `project` belongs to.
     pub fn home(&self, project: ProjectId) -> Result<SpaceId, ProjectRegistryError> {
         Ok(spaces::home(
             self.connection,

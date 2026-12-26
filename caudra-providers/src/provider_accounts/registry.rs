@@ -134,7 +134,6 @@ impl ProviderAccountSlot {
             .map_or(Billing::Api, ResolvedProviderAccount::billing)
     }
 
-    /// Refuses this account of `provider` when `limits` block it.
     pub(crate) fn check(&self, limits: &EffectiveLimits, provider: &str) -> Result<(), Blocked> {
         check_account(limits, provider, &self.name, self.lent_as())
     }

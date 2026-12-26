@@ -604,7 +604,6 @@ impl EnvModal {
         EnvAction::Consumed
     }
 
-    /// The space whose secrets are listed.
     pub(crate) fn listed_space(&self) -> Option<SpaceId> {
         self.local.as_ref().map(|local| local.space)
     }

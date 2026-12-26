@@ -335,7 +335,6 @@ impl ComputerStore {
         Ok(deleted)
     }
 
-    /// The space computer `computer` belongs to.
     pub fn space(&self, computer: ComputerId) -> Result<SpaceId, ComputerStoreError> {
         Ok(spaces::home(
             self.database.connection(),

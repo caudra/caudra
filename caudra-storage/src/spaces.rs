@@ -839,7 +839,6 @@ impl HubTree {
     }
 }
 
-/// A space to create.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSpace {
     pub name: String,

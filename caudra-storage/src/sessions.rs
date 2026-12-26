@@ -1296,7 +1296,6 @@ pub struct SessionLocation {
     pub write_version: i64,
 }
 
-/// What a stored session used.
 #[derive(Debug, PartialEq, Eq)]
 pub struct UsedBySession {
     /// Every tool that answered a call, with its source.

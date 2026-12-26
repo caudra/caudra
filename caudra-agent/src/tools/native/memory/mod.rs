@@ -102,7 +102,6 @@ fn folder_rules(folders: impl IntoIterator<Item = (PathBuf, Access)>) -> Vec<Per
         .collect()
 }
 
-/// The collections an agent of `space` sees at `cwd`.
 fn visible(cwd: &Path, space: &SpaceContext) -> Result<Collections, MemoryError> {
     let state = state_of(space)?;
     let local = MemoryStore::for_cwd(&state, cwd)?;
