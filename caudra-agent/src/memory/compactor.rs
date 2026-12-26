@@ -21,9 +21,11 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::OwnerId;
+use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
     Entry, EntryMeta, EntryOrigin, MemoryJournal, MemoryJournalError, StoredNode,
 };
+use caudra_storage::spaces::{Access, ItemKind};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::Sender;
 use futures_lite::future::{self, Boxed};
@@ -446,7 +448,8 @@ impl Shared {
             }
             if let Some(summarizer) = &choice.summarizer {
                 match self.load().await {
-                    Ok(state) => {
+                    Ok(None) => {}
+                    Ok(Some(state)) => {
                         let state = match building.is_empty() {
                             true => self.unbuild_stale(state, &mut rebuilt).await,
                             false => state,
@@ -734,9 +737,19 @@ impl Shared {
         clean(&response_text(&response.message)).ok_or(BuildError::Empty)
     }
 
-    async fn load(&self) -> Result<MemoryState, MemoryError> {
-        let store = Arc::clone(&self.store);
-        smol::unblock(move || store.load()).await
+    /// `None` once the memory is a collection of another space, which
+    /// summarizes it from then on.
+    async fn load(&self) -> Result<Option<MemoryState>, MemoryError> {
+        let (store, space) = (Arc::clone(&self.store), self.space.clone());
+        smol::unblock(move || {
+            let own = Collection::from_scope(store.scope()).is_none_or(|collection| {
+                space.current().is_ok_and(|view| {
+                    view.access(ItemKind::Memory, collection.as_str()) == Some(Access::Home)
+                })
+            });
+            own.then(|| store.load()).transpose()
+        })
+        .await
     }
 
     async fn journal<T: Send + 'static>(
@@ -976,6 +989,7 @@ mod tests {
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{ModelInfo, ProviderEvent, StopReason, StreamResponse, TokenUsage};
     use caudra_storage::memory_journal::EntryOrigin;
+    use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::UsageLedger;
     use flume::Receiver;
@@ -991,6 +1005,9 @@ mod tests {
 
     const SCOPE: &str = "projects/compactor";
     const SESSION: &str = "session-a";
+    const COLLECTION: &str = "shared";
+    const SPACE: &str = "Company";
+    const ACTOR: &str = "test";
     const NOTES_DIR: &str = "memories";
     const NOTE_SUFFIX: &str = ".md";
     const CWD: &str = "/work/project";
@@ -1211,6 +1228,23 @@ mod tests {
         events: Sender<Envelope>,
         ledger: Option<Ledger>,
     ) -> (Nudge, Task<()>) {
+        let spend = SpendFiler {
+            events: EventSender::new(events, MEMORY_EVENT_RUN_ID),
+            ledger,
+        };
+        let shared = following(store, chat, timer, spend, SpaceContext::detached());
+        let nudge = Nudge::default();
+        (nudge.clone(), smol::spawn(Arc::new(shared).run(nudge)))
+    }
+
+    /// What the pump of [`spawn_following`] shares, for a session in `space`.
+    fn following(
+        store: Arc<MemoryStore>,
+        chat: &Arc<Mutex<Arc<ScriptedProvider>>>,
+        timer: &Arc<ManualTimer>,
+        spend: SpendFiler,
+        space: SpaceContext,
+    ) -> Shared {
         let chat: ModelResolver = Arc::new({
             let chat = Arc::clone(chat);
             move || {
@@ -1226,20 +1260,7 @@ mod tests {
                 })
             })
         });
-        let spend = SpendFiler {
-            events: EventSender::new(events, MEMORY_EVENT_RUN_ID),
-            ledger,
-        };
-        let shared = Shared::new(
-            store,
-            chat,
-            resolve,
-            SpaceContext::detached(),
-            spend,
-            timer.clone(),
-        );
-        let nudge = Nudge::default();
-        (nudge.clone(), smol::spawn(Arc::new(shared).run(nudge)))
+        Shared::new(store, chat, resolve, space, spend, timer.clone())
     }
 
     /// The events up to the `count`th stored line, nudging `pumps` after each
@@ -1682,6 +1703,33 @@ mod tests {
 
             let calls = (before.calls().len(), after.calls().len());
             assert_eq!(calls, (1, 1), "{SWITCH_MISSED}");
+        });
+    }
+
+    #[test]
+    fn a_collection_another_space_took_over_is_left_to_it() {
+        smol::block_on(async {
+            let directory = TempDir::new().unwrap();
+            let state = StateDir::from_path(directory.path().to_path_buf());
+            let store = MemoryStore::global(&state, &COLLECTION.parse().unwrap()).unwrap();
+            let chat = Arc::new(Mutex::new(ScriptedProvider::new([])));
+            let spend = SpendFiler {
+                events: EventSender::new(flume::unbounded().0, MEMORY_EVENT_RUN_ID),
+                ledger: None,
+            };
+            let general = SpaceContext::enter(&state, None, GENERAL).unwrap();
+            let shared = following(store, &chat, &ManualTimer::new().0, spend, general);
+            let loaded = async || shared.load().await.unwrap().is_some();
+            assert!(loaded().await);
+
+            let database = SessionDatabase::open_state(&state).unwrap();
+            let spaces = database.spaces();
+            let other = spaces.made(SPACE);
+            spaces
+                .set_home(ItemKind::Memory, COLLECTION, other, ACTOR)
+                .unwrap();
+
+            assert!(!loaded().await);
         });
     }
 
