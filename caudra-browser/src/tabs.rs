@@ -21,7 +21,7 @@ use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::{
     Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock, broadcast, mpsc, oneshot, watch,
 };
-use tokio::time;
+use tokio::time::{self, Instant};
 
 use crate::BrowserError;
 use crate::approval::{APPROVAL_ASKED, Approval, Decision, MAX_ENDED_APPROVALS, NOT_ASKING};
@@ -45,8 +45,7 @@ use crate::network::{self, Loaded, Mark, NetworkLog, Seen};
 use crate::origin::sources::{MAX_SCRIPTS_CACHE, RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{
-    self, BLOCKED_BY_CLIENT, DOCUMENT, NO_SOCKETS, PATTERN, Paused, REQUEST_STAGE, RequestPolicy,
-    Verdict,
+    self, BLOCKED_BY_CLIENT, NO_SOCKETS, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict,
 };
 use crate::profile::ProfileLock;
 use crate::routes::{
@@ -80,6 +79,9 @@ const BLOCKED_TELL_AFTER: Duration = Duration::from_millis(250);
 /// How many blocked requests a tab keeps to show, the latest.
 const MAX_BLOCKED_KEPT: usize = 100;
 const MAX_BLOCKED_URL_CHARS: usize = 2048;
+/// How long a page or frame that left is still held to its policy. Chromium drops what it was
+/// asking for after 30 seconds.
+const LEFT_KEPT: Duration = Duration::from_secs(60);
 /// How long a capture may take. Chromium never answers one that a main-frame navigation overtakes,
 /// and a navigation that started just before it can hide that from the tab's events.
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(3);
@@ -330,8 +332,19 @@ impl Tab {
     }
 
     /// The policy its requests are held to now: none while the user controls the tab.
-    fn policy(&self) -> Option<&dyn RequestPolicy> {
-        self.policy.as_deref().filter(|_| self.owner != Owner::User)
+    fn policy(&self) -> Option<&Arc<dyn RequestPolicy>> {
+        self.policy.as_ref().filter(|_| self.owner != Owner::User)
+    }
+
+    /// Its page and the workers and frames of other sites it runs, by their targets.
+    fn targets(&self) -> impl Iterator<Item = &str> {
+        let children = self.children.values().map(|child| child.target.as_str());
+        iter::once(self.target.as_str()).chain(children)
+    }
+
+    /// Whether its page is or has frame `frame`.
+    fn shows(&self, frame: &str) -> bool {
+        self.frames.contains(frame) || self.targets().any(|target| target == frame)
     }
 
     /// The user's hold of the tab while its waiter still waits.
@@ -660,9 +673,18 @@ struct Enforced {
 /// A worker or frame of a tab's page.
 struct TabChild {
     kind: ChildKind,
+    target: String,
     /// The session that Chromium attached it to: the tab's own, or another child's.
     parent: String,
     enforced: Enforced,
+}
+
+/// A page or frame that left while a policy held it.
+struct Left {
+    /// The target it was, which its requests name as their frame, as do those of its workers.
+    target: String,
+    policy: Arc<dyn RequestPolicy>,
+    at: Instant,
 }
 
 /// A request a delay route holds back.
@@ -696,8 +718,10 @@ struct Registry {
     /// The pages that may become tabs, each with the session that keeps it paused until then,
     /// once Chromium attached it.
     held: HashMap<String, Option<String>>,
-    /// The pages that close instead. None of their documents loads.
+    /// The pages that close instead. Nothing they ask for loads.
     closing: HashSet<String>,
+    /// The pages and frames that left in the last [`LEFT_KEPT`], oldest first.
+    left: VecDeque<Left>,
 }
 
 impl Registry {
@@ -794,6 +818,39 @@ impl Registry {
         })
     }
 
+    /// Holds what `targets`, which leave now, still ask for to `policy`.
+    fn leave(
+        &mut self,
+        targets: impl IntoIterator<Item = String>,
+        policy: &Arc<dyn RequestPolicy>,
+    ) {
+        let at = Instant::now();
+        let gone = self.left.partition_point(|left| at - left.at > LEFT_KEPT);
+        self.left.drain(..gone);
+        self.left.extend(targets.into_iter().map(|target| Left {
+            target,
+            policy: Arc::clone(policy),
+            at,
+        }));
+    }
+
+    /// The policy that holds the requests of frame `frame`: its tab's, or the one it left with.
+    fn policy_of(&self, frame: &str) -> Option<&dyn RequestPolicy> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| tab.targets().any(|target| target == frame));
+        let policy = match tab {
+            Some(tab) => tab.policy(),
+            None => self
+                .left
+                .iter()
+                .rfind(|left| left.target == frame)
+                .map(|left| &left.policy),
+        };
+        policy.map(Arc::as_ref)
+    }
+
     /// The tabs to open again after a restart: incognito ones kept nothing worth reopening.
     fn reopen_list(&self) -> Vec<Reopen> {
         self.tabs
@@ -875,10 +932,12 @@ pub struct Browser {
     /// Held while a tab's interception changes, so Chromium hears the changes in the order the
     /// registry made them.
     interception: AsyncMutex<()>,
-    /// Set once every new page starts paused, from the first policy of a tab on: a popup's opener
-    /// reaches into it before a session of ours could hold it. Chromium loads a page without an
-    /// opener all the same, such as a ctrl+clicked link's, so documents pause for the browser too.
-    pausing_pages: OnceCell<()>,
+    /// Set once every new page starts paused, from the first policy on: a popup's opener reaches
+    /// into it before a session of ours could hold it. Every request pauses for the browser too,
+    /// after the session of its frame let it go on. Chromium loads a page without an opener
+    /// whatever holds it, such as a ctrl+clicked link's, and a page or frame that leaves takes its
+    /// session with it, but not what it still asks for.
+    pausing: OnceCell<()>,
     /// Bumped whenever a hold ends or a tab goes, which wakes the sessions awaiting a hand-back.
     holds: watch::Sender<u64>,
     names: TabNames,
@@ -926,7 +985,7 @@ impl Browser {
             filters,
             blocked_due: AtomicBool::new(false),
             interception: AsyncMutex::new(()),
-            pausing_pages: OnceCell::new(),
+            pausing: OnceCell::new(),
             holds: watch::Sender::new(0),
             names,
             user_agent,
@@ -1783,8 +1842,16 @@ impl Browser {
             }
             REQUEST_PAUSED => {
                 let mut answer = json!({ "requestId": params["requestId"] });
-                let page = params["frameId"].as_str().unwrap_or_default();
-                let method = match locked(&self.registry).closing.contains(page) {
+                let frame = params["frameId"].as_str().unwrap_or_default();
+                let url = params["request"]["url"].as_str().unwrap_or_default();
+                let blocked = {
+                    let registry = locked(&self.registry);
+                    registry.closing.contains(frame)
+                        || registry
+                            .policy_of(frame)
+                            .is_some_and(|policy| policy::refusal(policy, url).is_some())
+                };
+                let method = match blocked {
                     true => {
                         answer["errorReason"] = json!(BLOCKED_BY_CLIENT);
                         FAIL_REQUEST
@@ -1841,7 +1908,7 @@ impl Browser {
                     let (project, context, agents) = registry
                         .tabs
                         .iter()
-                        .find(|tab| tab.target == frame || tab.frames.contains(frame))
+                        .find(|tab| tab.shows(frame))
                         .map(|tab| {
                             let agents = tab.owner != Owner::User;
                             (tab.project.clone(), tab.context.clone(), agents)
@@ -1990,9 +2057,12 @@ impl Browser {
             if hide {
                 registry.hidden.insert(id.to_owned());
             }
-            let removed = registry
-                .remove(id)
-                .map(|tab| (tab.id, tab.session, tab.children));
+            let removed = registry.remove(id).map(|tab| {
+                if let Some(policy) = tab.policy() {
+                    registry.leave(tab.targets().map(str::to_owned), policy);
+                }
+                (tab.id, tab.session, tab.children)
+            });
             (removed, registry.leave_context(id))
         };
         let removed = removed.map(|(tab, session, children)| {
@@ -2559,6 +2629,7 @@ impl Browser {
                 child.to_owned(),
                 TabChild {
                     kind: *kind,
+                    target: target_id(&params["targetInfo"]).to_owned(),
                     parent,
                     enforced: Enforced::default(),
                 },
@@ -2614,7 +2685,8 @@ impl Browser {
             return;
         };
         let mut gone = vec![child.to_owned()];
-        self.with_tab(id, |tab| {
+        let mut registry = locked(&self.registry);
+        if let Some(tab) = registry.tab_mut(id) {
             let mut at = 0;
             while let Some(parent) = gone.get(at).cloned() {
                 let started: Vec<String> = tab
@@ -2626,8 +2698,16 @@ impl Browser {
                 gone.extend(started);
                 at += 1;
             }
-            tab.children.retain(|session, _| !gone.contains(session));
-        });
+            let left: Vec<String> = tab
+                .children
+                .extract_if(|session, _| gone.contains(session))
+                .map(|(_, child)| child.target)
+                .collect();
+            if let Some(policy) = tab.policy().cloned() {
+                registry.leave(left, &policy);
+            }
+        }
+        drop(registry);
         for session in &gone {
             self.cdp.unsubscribe(session);
         }
@@ -2637,7 +2717,7 @@ impl Browser {
     /// it, the tab's own, then the profile's filters: whether one does.
     fn blocks(self: &Arc<Self>, tab: &mut Tab, from: &str, params: &Value) -> bool {
         let filters = self.filters.borrow().clone();
-        let policies = tab.policy().into_iter().chain(
+        let policies = tab.policy().map(Arc::as_ref).into_iter().chain(
             filters
                 .as_deref()
                 .map(|engine| engine as &dyn RequestPolicy),
@@ -2700,8 +2780,8 @@ impl Browser {
 
     /// Answers request `params` that tab `id` paused on its session or a frame's, `from`, exactly
     /// once: fails it when a policy blocks it; else does what the agent's newest route that
-    /// matches it does; else lets it go on. A tab gone meanwhile went with its sessions, and its
-    /// requests with them.
+    /// matches it does; else lets it go on. What a tab gone meanwhile still asks for pauses for the
+    /// browser next.
     fn on_paused(self: &Arc<Self>, id: &str, from: &str, params: &Value) {
         let mut registry = locked(&self.registry);
         let Some(tab) = registry.tab_mut(id) else {
@@ -2975,12 +3055,12 @@ impl Browser {
         policy: Option<Arc<dyn RequestPolicy>>,
     ) -> Result<(), BrowserError> {
         if policy.is_some() {
-            self.pausing_pages
+            // What a page from before asks for pauses for the browser too, but only once the
+            // page's own session enables this after it, which `sync_interception` does.
+            self.pausing
                 .get_or_try_init(|| async {
-                    let documents = json!({ "urlPattern": PATTERN, "resourceType": DOCUMENT, "requestStage": REQUEST_STAGE });
-                    self.cdp
-                        .call("Fetch.enable", json!({ "patterns": [documents] }), None)
-                        .await?;
+                    let (method, every_request) = interception_call(&[PATTERN.to_owned()]);
+                    self.cdp.call(method, every_request, None).await?;
                     let mut pages = child::auto_attach(true);
                     pages["filter"] = json!([{ "type": PAGE_TYPE }, { "exclude": true }]);
                     self.cdp.call(AUTO_ATTACH, pages, None).await.map(drop)
@@ -2996,7 +3076,7 @@ impl Browser {
 
     /// Why the policy tab `id` is held to now blocks `url`, `None` when it does not.
     pub(crate) fn refusal(&self, id: &str, url: &str) -> Option<String> {
-        self.with_tab(id, |tab| policy::refusal(tab.policy()?, url))
+        self.with_tab(id, |tab| policy::refusal(tab.policy()?.as_ref(), url))
             .flatten()
     }
 
@@ -3849,7 +3929,7 @@ mod tests {
     use tokio::time;
 
     use super::{
-        APPROVAL_ASKED, Approval, BLANK, Browser, Claim, ContextUse, Enforced, Files,
+        APPROVAL_ASKED, Approval, BLANK, Browser, Claim, ContextUse, Enforced, Files, LEFT_KEPT,
         MAX_ENDED_HOLDS, NETWORK_ENABLE, Owner, REQUEST_PAUSED, Registry, Reopen, Tab, TabChild,
         TabContext, locked, normalize_url, upload_name,
     };
@@ -3942,7 +4022,7 @@ mod tests {
             filters: watch::channel(None).1,
             blocked_due: AtomicBool::new(false),
             interception: AsyncMutex::default(),
-            pausing_pages: OnceCell::new(),
+            pausing: OnceCell::new(),
             holds: watch::Sender::new(0),
             names: TabNames::default(),
             user_agent: Value::Null,
@@ -4142,6 +4222,21 @@ mod tests {
         assert!(claim.policy.is_some());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_left_is_forgotten_after_a_while() {
+        let mut later = policed();
+        later.target = target(POPUP);
+        let (browser, _sent) = browser(vec![policed(), later]);
+
+        browser.forget(&target(TAB), false);
+        time::advance(LEFT_KEPT + A_WHILE).await;
+        browser.forget(&target(POPUP), false);
+
+        let registry = locked(&browser.registry);
+        let left: Vec<&str> = registry.left.iter().map(|left| &*left.target).collect();
+        assert_eq!(left, [target(POPUP)]);
+    }
+
     /// A popup that never runs keeps its opener waiting, and one that runs first loads its page.
     #[tokio::test]
     async fn a_popup_nothing_could_hold_to_its_policy_closes_before_it_runs() {
@@ -4171,6 +4266,7 @@ mod tests {
         let mut held = policed();
         let frame = TabChild {
             kind: ChildKind::Frame,
+            target: target(FRAME),
             parent: String::new(),
             enforced: Enforced::default(),
         };
