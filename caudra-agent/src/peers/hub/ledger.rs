@@ -801,15 +801,7 @@ impl<S: MailStore> MailConnection<S> {
                 WorkOp::Check { space, .. } => Some(space.unwrap_or(GENERAL)),
                 _ => None,
             };
-            // The token of a lease proves that the hub gave the session the
-            // work, so a closed session can still return or pause it.
-            let leased = matches!(
-                op,
-                WorkOp::Release { .. }
-                    | WorkOp::Renew { .. }
-                    | WorkOp::Pause { .. }
-                    | WorkOp::Finish { token: Some(_), .. }
-            );
+            let leased = op.leased();
             let route = state
                 .attested_route(self.endpoint, route)
                 .and_then(|route| {

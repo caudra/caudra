@@ -1571,6 +1571,19 @@ pub(crate) mod unix_tests {
     }
 
     #[test]
+    fn a_pause_on_another_machine_is_queued_before_it_is_awaited() {
+        smol::block_on(async {
+            let shared = SharedHub::new().await;
+            let worker = shared.member(WORKING);
+            let work = publish(&shared.publisher).await;
+            start(&worker).await;
+            let pause = worker.request_pause();
+            assert_eq!(item(&worker, &work).await.state, WorkState::Pausing);
+            pause.await.unwrap();
+        });
+    }
+
+    #[test]
     fn a_pause_for_a_cancel_never_waits_on_the_history() {
         smol::block_on(async {
             let held = held_work().await;
