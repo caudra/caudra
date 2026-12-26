@@ -30,6 +30,8 @@ use caudra_link::Management;
 use caudra_link::control::ProcessKind;
 use caudra_link::todos::TodoSummary;
 use caudra_storage::id::{SessionId, SpaceId};
+#[cfg(test)]
+use caudra_storage::present;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
 use caudra_storage::spaces::{HubTree, SpaceTree, told_space};
 use caudra_storage::{StateDir, StorageError};
@@ -52,8 +54,6 @@ use crate::browser::BrowserState;
 use crate::device_routes::OpenRoute;
 use crate::lifetime::{Hold, Lifetime};
 use crate::link::{InstanceView, LinkHub, SpacesView};
-#[cfg(test)]
-use crate::manage::mcp::present;
 use crate::node::{ChangeCounts, SELF_NODE, SessionsClock};
 use crate::projects::{Project, Projects};
 use crate::route::Route;

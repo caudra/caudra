@@ -31,9 +31,9 @@ use caudra_storage::spaces::{
     ALL_SPACES, Access, Change, ItemKind, NewSpace, Revision, SpaceError, SpaceSpend, SpaceTree,
     Spaces, can_undo, scoped, split_scoped,
 };
-use caudra_storage::{StateClass, StateDir};
+use caudra_storage::{StateClass, StateDir, present};
 use color_eyre::eyre;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
@@ -165,15 +165,9 @@ pub struct SpaceChange {
     pub parent: Option<SpaceId>,
     pub limits: Option<Limits>,
     /// `Some(None)` leaves the mode to the machine.
-    #[serde(deserialize_with = "sent_mode")]
+    #[serde(deserialize_with = "present")]
     pub default_mode: Option<Option<PermissionMode>>,
     pub paused: Option<bool>,
-}
-
-fn sent_mode<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<PermissionMode>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 /// What an [`edit`] did, or would do.

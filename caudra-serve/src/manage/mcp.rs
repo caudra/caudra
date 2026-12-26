@@ -45,10 +45,10 @@ use caudra_config::{PROJECT_DIR, env_file_vars};
 use caudra_link::identity::random_id;
 use caudra_providers::provider_accounts::hub::{LentMcp, lent_mcp};
 use caudra_storage::auth::{McpServerName, delete_mcp_auth, load_mcp_auth};
-use caudra_storage::{StateDir, StorageError};
+use caudra_storage::{StateDir, StorageError, present};
 use futures_lite::future;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::task;
 use tokio::time;
@@ -397,13 +397,6 @@ struct OauthDraft {
     callback_path: Option<String>,
     #[serde(default)]
     callback_hostname: Option<String>,
-}
-
-/// A field that was sent, as `null` when it is `None`.
-pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<T>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
