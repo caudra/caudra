@@ -1391,6 +1391,7 @@ impl<S: MailStore> MailConnection<S> {
                         }
                         if receipt.status == STATUS_REFUSED {
                             state.offered.remove(&token.row);
+                            state.deadlines.notify(usize::MAX);
                         }
                     }
                     let _ = pending.answer.try_send(receipt);
@@ -2110,6 +2111,7 @@ impl<S: MailStore> RouterState<S> {
                             .is_some_and(|admission| admission.token == token.nonce) =>
                     {
                         self.store.reject(token.row, reason, now)?;
+                        self.deadlines.notify(usize::MAX);
                     }
                     None if self.store.outcome(token.row)?.is_some_and(|outcome| {
                         outcome.agent == token.agent && outcome.kind == OutcomeKind::Rejected
