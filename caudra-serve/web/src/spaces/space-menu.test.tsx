@@ -9,6 +9,7 @@ import {
   DELETE,
   DELETE_DETAIL,
   deletedSpace,
+  deleteTitle,
   LINKED_SESSIONS,
   MOVE_SPACE,
   movedSpace,
@@ -21,7 +22,7 @@ import {
   resumeNamed,
   WHO_THIS_AFFECTS,
 } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, UNPROCESSABLE, withSpace, written } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, testSpace, UNPROCESSABLE, withSpace, written } from "@/test/spaces"
 
 const NAME_TAKEN = "Caudra already holds a space named Canary."
 const BUILD = { session: "s1", name: "Fix the build", space: RELEASE, stops: true, loses: [] }
@@ -160,6 +161,15 @@ test.each([
   await pick(DELETE)
   expect(testId("space-delete-into")?.textContent).toBe(into)
   expect(await offeredBy(testId("space-delete-into"))).toEqual(heirs)
+})
+
+test("the dialog that deletes a space goes by the name that has now, and says that it changed", async () => {
+  const hub = spacesHub()
+  const { store } = await openSpaces(hub, { space: RELEASE })
+  await pick(DELETE)
+  const renamed = withSpace(TEST_SPACES, RELEASE, { name: "Launch", path: "Caudra/Launch" })
+  await changeElsewhere(hub, store, { ...renamed, spaces: [...renamed.spaces, testSpace(NEW_SPACE, "Release", { parent: CAUDRA, path: "Caudra/Release", depth: 2 })] })
+  expect([testId("space-delete")?.querySelector("h2")?.textContent, shows("space-changed")]).toEqual([deleteTitle("Launch"), true])
 })
 
 test("a deleted space says first that nothing brings it back, and the page shows where everything went", async () => {
