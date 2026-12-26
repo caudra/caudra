@@ -17,7 +17,6 @@ use caudra_link::Channel;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
-use caudra_storage::spaces::GENERAL;
 use serde_json::json;
 use smol::{Task, Timer, future};
 use test_case::test_case;
@@ -32,7 +31,7 @@ use crate::owner::{AttachedSession, NativeAttachment};
 use crate::server::{Open, SharedMcp, SharedMcpStart, TabMcp, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::MemoryLink;
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, in_general};
 
 const MCP_SERVER: &str = "host";
 const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";
@@ -114,10 +113,7 @@ struct Joined {
 /// session's snapshot.
 fn joined(host: &Host, serving: Serving, cwd: &Path, tab: TabParams) -> Joined {
     let open = match serving {
-        Serving::Spawned => Open::New {
-            cwd: cwd.into(),
-            space: GENERAL,
-        },
+        Serving::Spawned => in_general(cwd),
         Serving::PublishedTab => {
             let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
             let lease =

@@ -11,7 +11,9 @@
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
@@ -272,12 +274,17 @@ impl MailQueue {
 
     /// The agents whose live alias `session` last held.
     pub fn held_by(&self, session: SessionId) -> Result<Vec<AgentPin>, SessionError> {
-        let mut statement = self.database.connection().prepare_cached(
+        self.pins("a.holder_session = ?1", [session.to_string()])
+    }
+
+    /// The agents with a live alias that `condition` holds for.
+    fn pins(&self, condition: &str, values: impl Params) -> Result<Vec<AgentPin>, SessionError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
             "SELECT a.agent_id, b.alias, a.node, a.origin_hub, a.generated, a.created_ms, a.seen_ms
-             FROM agent_aliases b JOIN agents a ON a.agent_id = b.agent_id
-             WHERE a.holder_session = ?1 AND b.retired_ms IS NULL",
-        )?;
-        let mut rows = statement.query([session.to_string()])?;
+             FROM agents a JOIN agent_aliases b ON b.agent_id = a.agent_id
+             WHERE b.retired_ms IS NULL AND {condition}"
+        ))?;
+        let mut rows = statement.query(values)?;
         let mut pins = Vec::new();
         while let Some(row) = rows.next()? {
             pins.push(pin_row(row)?);
@@ -820,18 +827,10 @@ impl MailQueue {
 
     /// The agents with mail no receiver admitted yet, under their live alias.
     pub fn waiting(&self) -> Result<Vec<AgentPin>, SessionError> {
-        let mut statement = self.database.connection().prepare_cached(
-            "SELECT a.agent_id, b.alias, a.node, a.origin_hub, a.generated, a.created_ms, a.seen_ms
-             FROM agents a JOIN agent_aliases b ON b.agent_id = a.agent_id
-             WHERE b.retired_ms IS NULL AND EXISTS (
-                 SELECT 1 FROM mail_queue q WHERE q.agent_id = a.agent_id AND q.admission IS NULL)",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut pins = Vec::new();
-        while let Some(row) = rows.next()? {
-            pins.push(pin_row(row)?);
-        }
-        Ok(pins)
+        self.pins(
+            "EXISTS (SELECT 1 FROM mail_queue q WHERE q.agent_id = a.agent_id AND q.admission IS NULL)",
+            [],
+        )
     }
 
     fn finish_one(

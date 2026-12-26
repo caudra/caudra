@@ -24,12 +24,8 @@ pub(super) fn firewall(limits: &EffectiveLimits) -> Result<Option<Policy>, Compu
         Some(rules) if rules.is_empty() => Policy::offline(),
         Some(rules) => Policy::restricted(rules),
     };
-    let blocked = blocked.into_iter().filter(|host| reachable(host));
-    let policy = Policy {
-        denied_hosts: blocked.map(str::to_owned).collect(),
-        ..allowing
-    };
-    let review = policy
+    let review = allowing
+        .denying(blocked.into_iter().filter(|host| reachable(host)))
         .normalize()
         .map_err(|error| ComputerRefusal::Request {
             status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -93,13 +89,6 @@ mod tests {
         firewall(agent.held().limits())
     }
 
-    fn denying(hosts: &[&str], policy: Policy) -> Policy {
-        Policy {
-            denied_hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
-            ..policy
-        }
-    }
-
     fn hosts(count: usize) -> Vec<String> {
         (0..count).map(|index| format!("{index}.test")).collect()
     }
@@ -119,16 +108,13 @@ mod tests {
             end_port: None,
             subdomains: true,
         });
-        let expected = denying(
-            &["private.docs.example.com"],
-            Policy::restricted(rules.to_vec()),
-        );
+        let expected = Policy::restricted(rules.to_vec()).denying(["private.docs.example.com"]);
         assert_eq!(policy.unwrap(), Some(expected));
     }
 
     #[test_case(&[], None ; "no_list")]
     #[test_case(&[json!({"except": ["example.com", "localhost", "10.0.0.1", "[::1]"]})],
-        Some(denying(&["example.com"], Policy::internet())) ; "hosts_no_computer_reaches")]
+        Some(Policy::internet().denying(["example.com"])) ; "hosts_no_computer_reaches")]
     fn a_list_of_blocked_websites_leaves_the_rest(lists: &[Value], expected: Option<Policy>) {
         assert_eq!(held_to(lists).unwrap(), expected);
     }

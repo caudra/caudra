@@ -599,8 +599,7 @@ mod tests {
 
     use caudra_config::images::ImageWire;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::GENERAL;
     use test_case::test_case;
 
     use super::*;
@@ -975,13 +974,7 @@ mod tests {
         let state = StateDir::from_path(directory.path().to_path_buf());
         let database = SessionDatabase::open_state(&state).unwrap();
         let spaces = database.spaces();
-        let new = NewSpace {
-            name: PROMPT.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let deleted = spaces.create(new, PROMPT).unwrap().id;
+        let deleted = spaces.made(PROMPT);
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.space = SpaceContext::enter(&state, None, deleted).unwrap();
         spaces.delete(deleted, GENERAL, PROMPT).unwrap();

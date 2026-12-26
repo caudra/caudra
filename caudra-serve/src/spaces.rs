@@ -595,7 +595,6 @@ async fn create(write: Write, asked: Result<Query<Asked>, QueryRejection>, body:
     write.make(edit, preview).await
 }
 
-/// The space that a path names.
 fn named(id: String) -> Result<SpaceId, Refusal> {
     id.parse().map_err(|_| {
         let unknown = SpaceError::Unknown(id);

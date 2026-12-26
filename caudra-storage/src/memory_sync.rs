@@ -2107,8 +2107,7 @@ mod tests {
         Collection, CollectionDraft, CollectionMeta, CollectionStoreError, CreateRefusal, CreatedBy,
     };
     use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, Provenance, body_hash};
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace, SpaceError};
+    use crate::spaces::{GENERAL, ItemKind, SpaceError};
 
     const COLLECTION: &str = "team";
     const OTHER_COLLECTION: &str = "work";
@@ -2433,13 +2432,7 @@ mod tests {
     /// A machine that [`HUB`] manages, and a space of that hub.
     fn managed() -> (TempDir, MemoryJournal, SpaceId) {
         let (_hub_root, hub) = journal();
-        let new = NewSpace {
-            name: COLLECTION.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let space = hub.spaces().create(new, HUB).unwrap().id;
+        let space = hub.spaces().made(COLLECTION);
         let (root, journal) = journal();
         let sent = hub.spaces().tree_for(NODE).unwrap();
         journal.spaces().install(HUB, &sent).unwrap();

@@ -3,12 +3,12 @@ import { act } from "react"
 
 import { MessagingPage } from "#web/messaging/page"
 import { AGENT_SPACE, BROADCAST_SPACE, GROUP_SPACE, TOPIC_SPACE } from "#web/messaging/space-field"
-import { choose, click, cutAfter, flush, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
+import { choose, click, cutAfter, flush, htmlWith, mount, offeredBy, testId, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
 import type { SpaceId, SpacesView } from "@/spaces/api"
 import type { AppStore } from "@/store"
 import type { Activity, AgentView, Participant, Snapshot, WorkGroup } from "@/store/messaging"
-import { CLIENT, NEW_SPACE, RELEASE, spacesHub, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
+import { CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testStatus, TWO_RELEASES, type SentEdit } from "@/test/spaces"
 
 const TOPIC = "ci.failures"
 /** A topic that only the session of the other space takes. */
@@ -22,7 +22,6 @@ const GROUPS_PATH = "/api/messaging/groups"
 const MEMBERSHIP_PATH = "/api/messaging/membership"
 const PREVIEW_PATH = "/api/messaging/preview"
 const ACTIVITY_PATH = "/api/messaging/activity"
-const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
 
 const live = (session: string, name: string): Participant => ({
   node: LAPTOP, machine: "Laptop", instance: `i-${session}`, session, name, handle: null, topics: [TOPIC], groups: [], broadcasts: false, agent: null, inbound: "hold", revision: "1", control: true,
@@ -40,7 +39,7 @@ const topic = (name: string) => ({ name, count: 0, latest_ms: null, revision: 1,
 const post = (seq: number, on: string): Activity => ({
   seq, created_ms: 0, kind: "post", topic: on, sender: "Writer", sender_session: "s-writer", sender_handle: null, statuses: [], unread: false, node: null, node_label: null, replies: 0, skipped: 0, root_seq: null, parent_seq: null,
 })
-const status = (session: string, space?: SpaceId | null): SessionStatus => ({ session, state: "idle", holder: "server", subagents: [], more: 0, space })
+const status = (session: string, space?: SpaceId | null) => testStatus(session, "idle", space)
 
 /** What the hub answers to a change, but for one of an agent. */
 const SAVED: Record<string, unknown> = {
@@ -73,18 +72,11 @@ async function open(search: Record<string, string>, ...spaces: SpaceId[]) {
     [ACTIVITY_PATH]: activity,
     "/api/messaging/status": { facts: { hub: {} } },
   }
-  const hub = spacesHub()
-  const { store } = await mount({
-    ...hub,
-    fetch: async (path, init) => {
-      if (init?.body) {
-        sent.push({ path, body: JSON.parse(String(init.body)) })
-        return Response.json(SAVED[path] ?? agent("agt_qa", "qa", space))
-      }
-      const answer = answers[path.split("?")[0]!]
-      return answer === undefined ? hub.fetch(path, init) : Response.json(answer)
-    },
-  }, <MessagingPage />, { at: `/hub/messaging?${new URLSearchParams(search)}` })
+  const write = ({ path, body }: SentEdit) => {
+    sent.push({ path, body })
+    return Response.json(SAVED[path] ?? agent("agt_qa", "qa", space))
+  }
+  const { store } = await mount(spacesHub({ answers, write }), <MessagingPage />, { at: `/hub/messaging?${new URLSearchParams(search)}` })
   await act(async () => {
     if (space) store.setState({ statuses: { "s-writer": status("s-writer"), "s-builder": status("s-builder", space) } })
     await store.getState().refreshMessaging()
@@ -101,12 +93,6 @@ const submit = () => act(async () => document.querySelector<HTMLFormElement>('[r
 
 const lists = (store: AppStore, change: Partial<Snapshot>) =>
   act(async () => store.setState(({ messaging }) => ({ messaging: { ...messaging, data: { ...messaging.data!, ...change } } })))
-
-async function htmlWith(store: AppStore, spaces: SpacesView | null) {
-  await act(async () => store.setState({ spaces }))
-  await flush()
-  return document.body.innerHTML
-}
 
 test.each<[string, Record<string, string>, string, string | null]>([
   ["The overview", { view: "overview" }, "Recent traffic", null],

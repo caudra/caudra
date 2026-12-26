@@ -709,7 +709,6 @@ mod tests {
 #[cfg(all(test, caudra_computers))]
 mod session_tests {
     use caudra_storage::sessions::{SessionDatabase, SessionLease};
-    use caudra_storage::spaces::{GENERAL, NewSpace};
     use http::StatusCode;
 
     use super::*;
@@ -718,7 +717,6 @@ mod session_tests {
     use crate::test_server::TestServer;
 
     const SPACE: &str = "Release";
-    const TESTER: &str = "tester";
     const REPLY_WITHIN: Duration = Duration::from_secs(20);
 
     #[test]
@@ -740,17 +738,8 @@ mod session_tests {
         };
         assert!(status().is_ok());
 
-        let space = NewSpace {
-            name: SPACE.into(),
-            parent: GENERAL,
-            limits: Default::default(),
-            default_mode: None,
-        };
-        SessionDatabase::open_state(&server.state_dir)
-            .unwrap()
-            .spaces()
-            .create(space, TESTER)
-            .unwrap();
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        database.spaces().made(SPACE);
 
         assert!(matches!(
             status(),

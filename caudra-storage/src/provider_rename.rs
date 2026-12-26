@@ -609,12 +609,9 @@ mod tests {
                 .unwrap();
         }
         let specs: Vec<String> = providers.iter().map(|provider| spec(provider)).collect();
-        database
-            .spaces()
-            .update(GENERAL, None, RENAME_ACTOR, |general| {
-                general.limits.models.chat = Some(ItemSet::Except(specs.iter().cloned().collect()));
-            })
-            .unwrap();
+        database.spaces().changed(GENERAL, |general| {
+            general.limits.models.chat = Some(ItemSet::Except(specs.iter().cloned().collect()));
+        });
         state::set(dir, SCOPE_GLOBAL, FAVORITES, &specs).unwrap();
         state::set(
             dir,

@@ -6,15 +6,14 @@ import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { bareMemberships, scopedMemberships, scopedName, splitName } from "@/spaces/names"
 import { pickedName, readNames, sharingSpace } from "@/spaces/place"
 import { PICKED_SPACE } from "@/spaces/text"
-import { CLIENT, NEW_SPACE, RELEASE, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
+import { CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, TEST_SPACES, testStatus, TWO_RELEASES } from "@/test/spaces"
 
 const ID = "s1"
 const TOPIC = "ci.failures"
 const GONE = "spc_01kd0000000000000000000009"
 const ITS_SPACE = "its space"
-const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, spaces: TEST_SPACES.spaces.slice(0, 2) }
 
-const working = (space?: SpaceId | null): SessionStatus => ({ session: ID, state: "working", holder: "server", subagents: [], more: 0, ...(space !== undefined && { space }) })
+const working = (space?: SpaceId | null) => testStatus(ID, "working", space)
 const row = (space: SpaceId): ListedSession => ({ id: ID, cwd: "/work", title: null, name: ID, space })
 
 test.each<[string, SpacesView | null, SessionStatus | null, ListedSession | null, string | null]>([

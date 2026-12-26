@@ -1,7 +1,10 @@
+import type { SessionStatus } from "../events/stream"
 import type { LinkedNode } from "../nodes/api"
-import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceActivity, type SpaceChoices, type SpaceHistory, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceActivity, type SpaceChoices, type SpaceHistory, type SpaceId, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
 import { CHANGE_ON_HUB, SPACE_GONE } from "../spaces/text"
+import { createAppStore, type StoreDeps } from "../store"
 import { testNodeId } from "./ids"
+import { TEST_PAGE } from "./page"
 
 export const CAUDRA = "spc_01kd0000000000000000000001"
 export const RELEASE = "spc_01kd0000000000000000000002"
@@ -13,6 +16,7 @@ export const SAVED_CHANGE = 41
 const OK = 200
 const NOT_FOUND = 404
 const CONFLICT = 409
+export const UNPROCESSABLE = 422
 const SERVER_ERROR = 500
 const JSON_TYPE = "application/json"
 
@@ -40,6 +44,9 @@ export const TEST_SPACES: SpacesView = {
   ],
 }
 
+/** The spaces of a machine whose user made none. */
+export const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
+
 /** {@link TEST_SPACES} with a second Release, {@link NEW_SPACE}, in Client. */
 export const TWO_RELEASES: SpacesView = { ...TEST_SPACES, spaces: [...TEST_SPACES.spaces, testSpace(NEW_SPACE, "Release", { parent: CLIENT, path: "Client/Release", depth: 2 })] }
 
@@ -55,6 +62,11 @@ export const WITHOUT_CLIENT: SpacesView = { ...TEST_SPACES, revision: REVISION +
 
 /** An item that belongs to General and is shared with no space, but for `extra`. */
 export const testItem = (kind: ItemKind, item: string, name: string, extra: Partial<SpaceItem> = {}): SpaceItem => ({ kind, item, name, detail: "", home: GENERAL, shared: [], ...extra })
+
+/** The status of a chat of the server, which tells of no space unless `space` is given. */
+export const testStatus = (session: string, state: SessionStatus["state"], space?: SpaceId | null): SessionStatus => ({
+  session, state, holder: "server", subagents: [], more: 0, ...(space !== undefined && { space }),
+})
 
 /** The linked machine "gpu", whose processes start sessions in `modes` at most. */
 export const testMachine = (modes: string[], extra: Partial<LinkedNode> = {}): LinkedNode => ({
@@ -97,6 +109,8 @@ export interface SpacesHub {
   choices: SpaceChoices
   /** What was used and blocked in every space. */
   activity: SpaceActivity
+  /** What a GET of any other path answers, by the path before the question mark. */
+  answers: Record<string, unknown>
   /** The paths where a GET finds that the server fails. */
   down: string[]
   write: (sent: SentEdit) => Written | Response | Promise<Written | Response>
@@ -114,6 +128,7 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
     history: { changes: [], more: false },
     choices: { tools: [], efforts: [], computers_only: null },
     activity: NOTHING_DONE,
+    answers: {},
     down: [],
     write: () => written(),
     read: [],
@@ -126,6 +141,7 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
         const answers: Record<string, unknown> = {
           [SPACES_PATH]: hub.view, [SPACE_ITEMS_PATH]: hub.items, [SPACE_HISTORY_PATH]: hub.history, [SPACE_CHOICES_PATH]: hub.choices,
           ...Object.fromEntries(hub.view.spaces.map(({ id }) => [activityPath(id), hub.activity])),
+          ...hub.answers,
         }
         if (hub.down.includes(path)) return new Response("down", { status: SERVER_ERROR })
         return path in answers ? Response.json(answers[path]) : new Promise(() => undefined)
@@ -146,3 +162,16 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
   }
   return hub
 }
+
+/** The store of a signed-in page whose hub answers as `hub`, but for `extra`. */
+export const storeOn = (hub: Pick<SpacesHub, "fetch">, extra: Partial<StoreDeps> = {}) => createAppStore({
+  page: TEST_PAGE,
+  fetch: hub.fetch,
+  storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
+  openSocket: () => new Promise(() => undefined),
+  route: { read: () => null, write: () => undefined },
+  schedule: (flush) => queueMicrotask(flush),
+  newPromptId: () => crypto.randomUUID(),
+  setTimeout: () => () => undefined,
+  ...extra,
+})

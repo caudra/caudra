@@ -75,14 +75,13 @@ mod tests {
     use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::id::SpaceId;
-    use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace, Space};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::hold::tests::change;
+    use crate::spaces::tests::space;
 
-    const ACTOR: &str = "test";
     const RELEASE: &str = "Release";
     const GENERAL_NAME: &str = "\"General\"";
     const ONE_SITE: &str = r#"{"websites":{"only":["docs.rs"]},"budget":{"usd":20.0,"per":"day"}}"#;
@@ -129,23 +128,14 @@ mod tests {
     fn a_space_is_stated_again_only_when_it_changed() {
         let temp = TempDir::new().unwrap();
         let state = StateDir::from_path(temp.path().to_path_buf());
-        let database = SessionDatabase::open_state(&state).unwrap();
-        let new = NewSpace {
-            name: RELEASE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let release = database.spaces().create(new, ACTOR).unwrap().id;
+        let release = space(&state, RELEASE);
         let space = SpaceContext::enter(&state, None, release).unwrap();
 
         let mut history = vec![notice(&[], &space.held()).unwrap()];
         assert!(!text(&history[0]).contains("limits"));
         assert!(notice(&history, &space.shown()).is_none());
 
-        let limit = |space: &mut Space| space.limits = parsed(ONE_SITE);
-        let spaces = database.spaces();
-        spaces.update(release, None, ACTOR, limit).unwrap();
+        change(&state, release, |space| space.limits = parsed(ONE_SITE));
         history.push(notice(&history, &space.shown()).unwrap());
         assert!(text(&history[1]).contains("websites only docs.rs"));
 

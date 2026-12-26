@@ -4368,6 +4368,12 @@ mod tests {
         await_control(response)
     }
 
+    /// The servers of a session: [`MCP_SERVER`] alone, disabled and without a program.
+    fn disabled_server() -> McpHandle {
+        let config = server_config(Path::new(MCP_SERVER));
+        start_with_config(config, &SpaceContext::detached()).unwrap()
+    }
+
     /// A controller's MCP command reaches the servers the session runs, as
     /// the TUI's does. One for a session without servers changes nothing.
     #[test]
@@ -4376,11 +4382,7 @@ mod tests {
         let control: &dyn SessionControl = &handle;
         assert!(control.capabilities().supports(&UnsupportedControl::Mcp));
         assert!(mcp_command(control, enable(MCP_SERVER)).is_ok());
-        let mcp = start_with_config(
-            server_config(Path::new(MCP_SERVER)),
-            &SpaceContext::detached(),
-        )
-        .unwrap();
+        let mcp = disabled_server();
         handle.mcp.replace(Some(mcp.clone()));
 
         assert!(mcp_command(control, enable(MCP_SERVER)).is_ok());
@@ -4397,11 +4399,7 @@ mod tests {
     #[test]
     fn two_controllers_toggling_one_mcp_server_both_reach_it() {
         let (_temp, handle, _cancel) = control_handle();
-        let mcp = start_with_config(
-            server_config(Path::new(MCP_SERVER)),
-            &SpaceContext::detached(),
-        )
-        .unwrap();
+        let mcp = disabled_server();
         handle.mcp.replace(Some(mcp.clone()));
         let before = mcp.reader().load().generation;
         let start = ThreadBarrier::new(2);
@@ -4442,16 +4440,8 @@ mod tests {
             prompt_profiles: Arc::default(),
             mcp: Some(mcp.clone()),
         };
-        let first = start_with_config(
-            server_config(Path::new(MCP_SERVER)),
-            &SpaceContext::detached(),
-        )
-        .unwrap();
-        let later = start_with_config(
-            server_config(Path::new(MCP_SERVER)),
-            &SpaceContext::detached(),
-        )
-        .unwrap();
+        let first = disabled_server();
+        let later = disabled_server();
         hand_settings(&handle, SettingsPath::Request, settings(&first));
         hand_settings(&handle, SettingsPath::Request, settings(&later));
 
@@ -4479,11 +4469,7 @@ mod tests {
             let other = session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();
             let handle = session.spawn().await;
-            let mcp = start_with_config(
-                server_config(Path::new(MCP_SERVER)),
-                &SpaceContext::detached(),
-            )
-            .unwrap();
+            let mcp = disabled_server();
 
             hand_over(
                 &handle,

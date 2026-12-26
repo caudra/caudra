@@ -480,7 +480,7 @@ pub(crate) mod tests {
     use caudra_config::limits::block;
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
-    use caudra_storage::spaces::{Access, NewSpace};
+    use caudra_storage::spaces::Access;
     use flume::Receiver;
     use futures_lite::future;
     use serde_json::{Value, from_value, json};
@@ -609,14 +609,8 @@ pub(crate) mod tests {
 
     /// Creates the space `name`.
     pub(crate) fn space(state: &StateDir, name: &str) -> SpaceId {
-        let space = NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = open(state).unwrap();
-        database.spaces().create(space, ACTOR).unwrap().id
+        database.spaces().made(name)
     }
 
     /// The tool that the prompt of `call` offers to block in General. There is

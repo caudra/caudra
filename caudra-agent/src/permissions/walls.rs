@@ -547,11 +547,11 @@ mod tests {
     };
     use caudra_storage::serve_record::serve_record_path;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::PermissionResourceAccess::{List, Read, Search, Write};
+    use super::PermissionResourceKind::{Directory, File};
     use super::*;
     use crate::StoredSession;
     use crate::permissions::enforce::EvaluationContext;
@@ -591,15 +591,7 @@ mod tests {
             let base = directory.path().canonicalize().unwrap();
             let state = StateDir::from_path(base.join("state"));
             let database = SessionDatabase::open_state(&state).unwrap();
-            let [caudra, client] = ["Caudra", "Client"].map(|name| {
-                let space = NewSpace {
-                    name: name.into(),
-                    parent: ALL_SPACES,
-                    limits: Limits::default(),
-                    default_mode: None,
-                };
-                database.spaces().create(space, ACTOR).unwrap().id
-            });
+            let [caudra, client] = ["Caudra", "Client"].map(|name| database.spaces().made(name));
             let project = |name: &str, space: SpaceId, folders: &[&str]| {
                 let id = database
                     .project_registry()
@@ -743,29 +735,17 @@ mod tests {
     }
 
     fn read(walls: &Walls, path: &Path) -> Result<(), WallError> {
-        let file = resource(
-            PermissionResourceKind::File,
-            path,
-            PermissionResourceAccess::Read,
-        );
+        let file = resource(File, path, Read);
         walls.check(&file, Path::new("/"))
     }
 
     fn write(walls: &Walls, path: &Path) -> Result<(), WallError> {
-        let file = resource(
-            PermissionResourceKind::File,
-            path,
-            PermissionResourceAccess::Write,
-        );
+        let file = resource(File, path, Write);
         walls.check(&file, Path::new("/"))
     }
 
     fn search(walls: &Walls, path: &Path) -> Result<(), WallError> {
-        let folder = resource(
-            PermissionResourceKind::Directory,
-            path,
-            PermissionResourceAccess::Search,
-        );
+        let folder = resource(Directory, path, Search);
         walls.check(&folder, Path::new("/"))
     }
 
@@ -956,11 +936,7 @@ mod tests {
         std::os::unix::fs::symlink(fixture.base.join("plain"), &link).unwrap();
         let manager = mgr_with(PermissionsConfig::default(), link);
         let [_, notes] = project_document_dirs(&fixture.state, &manager.project_cwd());
-        let note = [resource(
-            PermissionResourceKind::File,
-            &notes.join(NOTE),
-            PermissionResourceAccess::Read,
-        )];
+        let note = [resource(File, &notes.join(NOTE), Read)];
         let open = |space| {
             manager.enter(&SpaceContext::enter(&fixture.state, None, space).unwrap());
             manager.check_walls(&note).is_ok()
@@ -1095,11 +1071,7 @@ mod tests {
         let caudra = fixture.walls(fixture.caudra);
         let folder = fixture.base.join(folder);
         assert_eq!(search(&caudra, &folder).is_ok(), open);
-        let mut listing = resource(
-            PermissionResourceKind::Directory,
-            &folder,
-            PermissionResourceAccess::List,
-        );
+        let mut listing = resource(Directory, &folder, List);
         listing
             .attributes
             .insert(BROWSE_RECURSION_ATTRIBUTE.into(), BROWSE_DIRECT.into());

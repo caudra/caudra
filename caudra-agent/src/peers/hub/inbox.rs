@@ -140,7 +140,7 @@ impl<S: MailStore> MailRouter<S> {
         history
             .history
             .query(move |log| {
-                let mut items = log.work(&paused, None, limit)?;
+                let mut items = log.work(None, &paused, None, limit)?;
                 for item in &mut items {
                     show_item(&tree, item);
                 }

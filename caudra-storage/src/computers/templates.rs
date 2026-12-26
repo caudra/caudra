@@ -693,7 +693,7 @@ pub(super) fn version_number(version: i64, field: &'static str) -> Result<u32, S
 #[cfg(test)]
 mod tests {
     use super::{Sealed, SystemId, SystemState};
-    use crate::computers::tests::{claim, fixture, record};
+    use crate::computers::tests::{claim, fixture, inserted, record};
     use crate::computers::{
         BootPurpose, ComputerStore, Intent, Launch, Lease, LifecycleError, Mirror, MirrorStatus,
         Origin, Reference, TemplateSource,
@@ -807,14 +807,7 @@ mod tests {
     }
 
     fn linked(store: &mut ComputerStore, template: ComputerId, pinned: Option<u32>) -> Lease {
-        store
-            .insert_as(
-                &record(LINKED),
-                &Origin::Linked { template, pinned },
-                GENERAL,
-                &claim(),
-            )
-            .unwrap()
+        inserted(store, LINKED, &Origin::Linked { template, pinned })
     }
 
     #[test]
@@ -1018,14 +1011,8 @@ mod tests {
         let system = seal(&mut store, template, ARTIFACT, None);
         publish(&mut store, template, system);
 
-        let created = store
-            .insert_as(
-                &record(LINKED),
-                &Origin::Independent { from: Some(system) },
-                GENERAL,
-                &claim(),
-            )
-            .unwrap();
+        let origin = Origin::Independent { from: Some(system) };
+        let created = inserted(&mut store, LINKED, &origin);
         assert!(
             store
                 .references(system)
@@ -1065,9 +1052,7 @@ mod tests {
                 ..
             })
         ));
-        let created = store
-            .insert_as(&record(LINKED), &preview, GENERAL, &claim())
-            .unwrap();
+        let created = inserted(&mut store, LINKED, &preview);
         for id in [template, created.computer] {
             assert_eq!(
                 store.lifecycle(id).unwrap().unwrap().boot_purpose,

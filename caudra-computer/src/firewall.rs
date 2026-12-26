@@ -181,6 +181,14 @@ impl Policy {
         }
     }
 
+    /// This policy with `hosts` as the ones nothing reaches.
+    pub fn denying(self, hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            denied_hosts: hosts.into_iter().map(Into::into).collect(),
+            ..self
+        }
+    }
+
     pub fn parse(json: &str) -> Result<Self, FirewallError> {
         if json.len() > MAX_POLICY_BYTES {
             return Err(FirewallError::TooLarge);

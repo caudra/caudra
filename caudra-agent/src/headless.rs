@@ -2040,6 +2040,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             &params.thinking,
             &params.model_policy,
             params.timeouts,
+            params.space.shown().limits(),
         );
         let surface = ToolSurface {
             registry,

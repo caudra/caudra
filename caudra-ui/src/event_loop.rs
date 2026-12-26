@@ -6523,9 +6523,8 @@ mod tests {
     use crate::test_host;
 
     use caudra_agent::McpConfigErrors;
-    use caudra_agent::engine::run_in_process;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
-    use caudra_agent::projects;
+    use caudra_agent::projects::{CLIENT_SPACE, client_space};
     use caudra_agent::session::control::{ControlReply, Leave, SessionCommand};
     use caudra_agent::session::{BacklogLimits, SessionEvents};
     use caudra_agent::tools::native::plan::PlanTarget;
@@ -6542,11 +6541,10 @@ mod tests {
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
 
-    use caudra_storage::id::{ControllerId, MessageId, SpaceId};
-    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::id::{ControllerId, MessageId};
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
-    use caudra_storage::spaces::limits::{ItemSet, Limits};
-    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace, Space};
+    use caudra_storage::spaces::Space;
+    use caudra_storage::spaces::limits::ItemSet;
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
@@ -6559,8 +6557,6 @@ mod tests {
     use test_case::test_case;
 
     pub(super) const NO_BACKGROUND: &str = "the tab runs no background tasks";
-    const ACTOR: &str = "test";
-    const CLIENT: &str = "Client";
     const MADE_UP_KEY: &str = "made-up-key";
     pub(super) const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
     const SPACE_MODEL_TEST: &str =
@@ -7048,30 +7044,6 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    /// A space that is home to the project kept in `folder`.
-    pub(super) fn client_space(storage: &StateDir, folder: &Path) -> SpaceId {
-        run_in_process();
-        let database = SessionDatabase::open_state(storage).unwrap();
-        let project = database
-            .project_registry()
-            .create(CLIENT, ProjectKind::Folder, LOCAL_NODE, false)
-            .unwrap()
-            .id;
-        projects::bind(storage, folder, project, DecidedBy::Operator).unwrap();
-        let client = NewSpace {
-            name: CLIENT.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let client = database.spaces().create(client, ACTOR).unwrap().id;
-        database
-            .spaces()
-            .set_home(ItemKind::Project, &project.to_string(), client, ACTOR)
-            .unwrap();
-        client
-    }
-
     #[test]
     fn a_local_cd_into_a_project_of_another_space_is_refused() {
         let (runtime, ctx) = idle_runtime_with_context();
@@ -7088,7 +7060,7 @@ mod tests {
         let app = &event_loop.sessions[0].app;
         assert!(!moved);
         let refusal = app.status_bar.flash_text().unwrap();
-        assert!(refusal.contains(CLIENT), "{refusal}");
+        assert!(refusal.contains(CLIENT_SPACE), "{refusal}");
         assert_eq!(app.state.session.cwd, tab);
         event_loop.sessions.remove(0).handles.cancel();
     }
@@ -8163,11 +8135,8 @@ mod tests {
     }
 
     pub(super) fn change_general(storage: &StateDir, change: impl FnOnce(&mut Space)) {
-        SessionDatabase::open_state(storage)
-            .unwrap()
-            .spaces()
-            .update(GENERAL, None, ACTOR, change)
-            .unwrap();
+        let database = SessionDatabase::open_state(storage).unwrap();
+        database.spaces().changed(GENERAL, change);
     }
 
     #[test_case(0, &[0, 2] ; "from_a_tab_in_the_process_root")]

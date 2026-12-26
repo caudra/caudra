@@ -189,12 +189,12 @@ fn audit(host: &dyn Host, argv: &[String]) -> Result<Output, Output> {
     })
 }
 
-/// The base given by `-b` and the repo path, either absent when empty as the script reads them.
 /// The repository `argv` names in place of the current one.
 pub fn repository(argv: &[String]) -> Option<&str> {
     parse_args(argv).ok()?.1
 }
 
+/// The base given by `-b` and the repo path, either absent when empty as the script reads them.
 fn parse_args(argv: &[String]) -> Result<(Option<&str>, Option<&str>), Output> {
     let mut base = None;
     let mut rest = argv;

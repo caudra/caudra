@@ -1519,15 +1519,14 @@ fn inspection_vars(
         .clone()
         .map(ThinkingConfig::from)
         .unwrap_or_default();
-    let bindings = profiles
-        .bind_for_tasks(
-            model,
-            model,
-            &thinking,
-            &config.provider.model_policy,
-            Timeouts::default(),
-        )
-        .within(limits);
+    let bindings = profiles.bind_for_tasks(
+        model,
+        model,
+        &thinking,
+        &config.provider.model_policy,
+        Timeouts::default(),
+        limits,
+    );
     vars.set(
         "{task_system_prompt_profiles}",
         bindings.task_tool_summary("Caudra's built-in task prompt"),

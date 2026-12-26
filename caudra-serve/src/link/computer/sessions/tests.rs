@@ -32,7 +32,7 @@ use caudra_storage::computer_history::{self, Retention};
 use caudra_storage::computers::{ComputerNode, ComputerStore};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace, Space};
+use caudra_storage::spaces::{ItemKind, Space};
 use caudra_storage::usage_ledger::inference::{Amounts, ComputerUsage, Quota};
 use flume::{Receiver, Sender};
 use futures_lite::io::AsyncWriteExt;
@@ -398,17 +398,13 @@ impl Rig {
 
     /// Moves the computer to a new space `name` with `limits`.
     fn move_to(&self, name: &str, limits: Value) {
-        let space = NewSpace {
-            name: name.into(),
-            parent: ALL_SPACES,
-            limits: from_value(limits).unwrap(),
-            default_mode: None,
-        };
+        let limits = from_value(limits).unwrap();
         let database = SessionDatabase::open_state(&self.state).unwrap();
-        let space = database.spaces().create(space, USER_CREATOR).unwrap().id;
+        let spaces = database.spaces();
+        let space = spaces.made(name);
+        spaces.changed(space, |space| space.limits = limits);
         let computer = self.binding.computer.to_string();
-        database
-            .spaces()
+        spaces
             .set_home(ItemKind::Computer, &computer, space, USER_CREATOR)
             .unwrap();
     }
@@ -416,11 +412,8 @@ impl Rig {
     fn edit_space(&self, edit: impl FnOnce(&mut Space)) {
         let store = ComputerStore::open(&self.state).unwrap();
         let space = store.space(self.binding.computer).unwrap();
-        SessionDatabase::open_state(&self.state)
-            .unwrap()
-            .spaces()
-            .update(space, None, USER_CREATOR, edit)
-            .unwrap();
+        let database = SessionDatabase::open_state(&self.state).unwrap();
+        database.spaces().changed(space, edit);
     }
 
     /// Gives the computer's space `limits` in place of its own.

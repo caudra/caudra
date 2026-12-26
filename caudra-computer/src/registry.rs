@@ -2842,8 +2842,7 @@ mod tests {
     };
     use caudra_storage::id::{ComputerId, NodeId, SpaceId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
     use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
@@ -3013,15 +3012,8 @@ mod tests {
     }
 
     pub(super) fn space(state: &StateDir, name: &str) -> SpaceId {
-        let space = NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(state).unwrap();
-        let made = database.spaces().create(space, USER_CREATOR).unwrap();
-        made.id
+        database.spaces().made(name)
     }
 
     pub(super) fn access(state: &StateDir, space: SpaceId, computer: ComputerId) -> Option<Access> {
@@ -3742,7 +3734,7 @@ mod tests {
     }
 
     /// Sends a copy of computer [`NAME`], which is in `space` on `source`, to `target`: the
-    /// target's registry, the copy and the job. An older Caudra has not `told` it the space.
+    /// target's registry, the copy and the job. See [`sent`] for `told`.
     async fn received(
         source: &Fixture,
         target: &Fixture,
@@ -3755,7 +3747,19 @@ mod tests {
             ..request(NAME, IMAGE)
         };
         computers.create(placed).await.unwrap();
-        let claim = claimed(&computers).await;
+        let receiver = target.open().await;
+        let (id, job) = sent(&computers, &receiver, told).await;
+        (receiver, id, job)
+    }
+
+    /// Sends a copy of the only computer of `computers` to `receiver`, up to its adoption: the
+    /// copy and the job. An older Caudra has not `told` it the space.
+    async fn sent(
+        computers: &Computers,
+        receiver: &Computers,
+        told: bool,
+    ) -> (ComputerId, Option<ComputerId>) {
+        let claim = claimed(computers).await;
         let job = Some(claim.job);
         let computer = claim.source.id;
         let mut export = computers
@@ -3771,7 +3775,6 @@ mod tests {
             let record = export.manifest.record.as_object_mut().unwrap();
             assert!(record.remove("space").is_some());
         }
-        let receiver = target.open().await;
         let id = receiver
             .prepare_import(export.manifest.clone(), job, None)
             .await
@@ -3788,7 +3791,7 @@ mod tests {
                 .unwrap();
         }
         receiver.finish_import(id).await.unwrap();
-        (receiver, id, job)
+        (id, job)
     }
 
     /// Copies computer [`NAME`] of `source` to `target`, up to the commit: the target's registry,

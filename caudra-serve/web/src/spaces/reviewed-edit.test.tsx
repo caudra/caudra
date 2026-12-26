@@ -7,11 +7,10 @@ import { SPACES_PATH, type Limits, type Written } from "@/spaces/api"
 import { partOf, spaceOf, withPart } from "@/spaces/model"
 import { affectedText, andMore, NOTHING_USED, quietText, SAVE, SPACE_CHANGED, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
 import { INFO_PATH, SIGNED_OUT, UNAUTHORIZED, useApp } from "@/store"
-import { refused, RELEASE, spacesHub, TEST_SPACES, unknownSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { refused, RELEASE, spacesHub, TEST_SPACES, unknownSpace, UNPROCESSABLE, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
 const PRECONDITION_FAILED = 412
-const UNPROCESSABLE = 422
 const SERVER_ERROR = 500
 const BAD_NAME = "The entry has an empty name."
 const NOT_NOW = "The spaces are being written by another process."

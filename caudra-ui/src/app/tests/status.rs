@@ -1,8 +1,7 @@
 use super::*;
 use caudra_config::spaces::SpaceContext;
 use caudra_storage::id::{SessionId, SpaceId};
-use caudra_storage::spaces::limits::Limits;
-use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, Space, Spaces};
+use caudra_storage::spaces::{GENERAL, Spaces};
 use test_case::test_case;
 
 const COMMIT_LOADING_CAPTURES: &str = "a popup with no rows must not capture keys or clicks";
@@ -394,21 +393,11 @@ const RENAMED_SPACE: &str = "Canary";
 
 const SPACE_READ_EARLY: &str = "the space is read once in an interval";
 
-fn change_space(spaces: &Spaces<'_>, space: SpaceId, change: fn(&mut Space)) {
-    spaces.update(space, None, SPACE_ACTOR, change).unwrap();
-}
-
 /// An app whose session works in a space of its own.
 fn app_in_a_space() -> (TempDir, StateDir, App, SpaceId) {
     let (tmp, storage, _, mut app) = tempdir_app();
-    let space = NewSpace {
-        name: SPACE.to_owned(),
-        parent: ALL_SPACES,
-        limits: Limits::default(),
-        default_mode: None,
-    };
     let database = SessionDatabase::open_state(&storage).unwrap();
-    let space = database.spaces().create(space, SPACE_ACTOR).unwrap().id;
+    let space = database.spaces().made(SPACE);
     let session = app.state.session.id;
     app.state.session_mut().set_space(Some(space));
     app.state.session_mut().save(&storage).unwrap();
@@ -428,8 +417,8 @@ fn clicking_the_space_lists_the_spaces() {
 }
 
 /// The CLI, the web and other sessions change spaces behind the tab's back.
-#[test_case(|spaces, _, space| change_space(spaces, space, |space| space.paused = true), "[Release: paused]" ; "pause")]
-#[test_case(|spaces, _, space| change_space(spaces, space, |space| space.name = RENAMED_SPACE.into()), "[Canary]" ; "rename")]
+#[test_case(|spaces, _, space| spaces.changed(space, |space| space.paused = true), "[Release: paused]" ; "pause")]
+#[test_case(|spaces, _, space| spaces.changed(space, |space| space.name = RENAMED_SPACE.into()), "[Canary]" ; "rename")]
 #[test_case(|spaces, session, _| { spaces.move_sessions(&[session], GENERAL, SPACE_ACTOR).unwrap(); }, "[General]" ; "moved_session")]
 fn a_space_change_reaches_the_chip(change: fn(&Spaces<'_>, SessionId, SpaceId), shown: &str) {
     let (_tmp, storage, mut app, space) = app_in_a_space();

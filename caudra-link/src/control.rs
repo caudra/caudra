@@ -3,6 +3,7 @@ use bytes::Bytes;
 use caudra_storage::auth::{McpServerName, validate_name};
 use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::log::HIDDEN_URL;
+use caudra_storage::present;
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
 use caudra_terminal_host::status::{PaneMode, RequestDelay};
 use futures::{
@@ -477,14 +478,6 @@ pub struct InventorySession {
         skip_serializing_if = "Option::is_none"
     )]
     pub space: Option<Option<String>>,
-}
-
-/// Reads a field that is there, where `null` tells something else than the
-/// field left out.
-fn present<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<Option<String>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 /// A subagent a session runs, as a status tells it.

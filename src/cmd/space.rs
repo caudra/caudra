@@ -26,6 +26,7 @@ use serde_json::json;
 use super::limits;
 use super::message::local_time;
 use super::mobile::confirm;
+use super::project::print_json;
 use crate::cli::{OrNone, SpaceAction, SpaceEdit, SpaceItemArgs};
 
 const ACTOR: &str = "cli";
@@ -288,11 +289,6 @@ fn read_limits(edit: &SpaceEdit) -> Result<Option<Limits>> {
         Some(file) => limits::parse(&limits::read_text(file)?)?,
         None => Limits::default(),
     }))
-}
-
-fn print_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(&mut *out, value)?;
-    Ok(writeln!(out)?)
 }
 
 fn list(tree: &SpaceTree, json: bool, out: &mut impl Write) -> Result<()> {
@@ -595,7 +591,7 @@ mod tests {
         .unwrap();
         let mut agents = AgentRegistry::open(&state).unwrap();
         agents
-            .create_in(GENERAL, &agent, Some(AGENT), &definition, 0)
+            .create(GENERAL, &agent, Some(AGENT), &definition, 0)
             .unwrap();
         (directory, state)
     }
@@ -860,9 +856,7 @@ mod tests {
                 Some(part) => limited(part.path(), json!({list: [named]})),
                 None => limited(BLOCKED, json!([{"tool": "shell", "scope": "git push *"}])),
             };
-            spaces
-                .update(id, None, ACTOR, |space| space.limits = limits)
-                .unwrap();
+            spaces.changed(id, |space| space.limits = limits);
             let command = owner::allow_command(&refusal(part).unwrap()).unwrap();
             pasted(&state, &command);
             assert_eq!(refusal(part), None, "{command}");

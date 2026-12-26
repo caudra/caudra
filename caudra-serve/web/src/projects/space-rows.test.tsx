@@ -11,13 +11,12 @@ import { activityLabel } from "#web/sessions/activity-mark"
 import { noSessionsIn } from "#web/sessions/session-list"
 import { click, cutAfter, flush, mount, testId, testIds, type, unmount } from "#web/test/spaces"
 import { chatTab, HOME_TAB } from "@/center/model"
-import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { heldPath, searchPath, type ListedSession, type SessionMatch, type SessionPage } from "@/sessions/api"
 import { GENERAL, type SpaceId } from "@/spaces/api"
 import { PICKED_SPACE } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, NEW_SPACE, RELEASE, spacesHub, TWO_RELEASES } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, NEW_SPACE, RELEASE, spacesHub, testStatus, TWO_RELEASES } from "@/test/spaces"
 
 const APP: Project = { id: "app", root: "/work/app", name: "App", worktrees: null, sessions: [], spaces: [CAUDRA] }
 const TOOLS: Project = { id: "tools", root: "/work/tools", name: "Tools", worktrees: null, sessions: [], spaces: [RELEASE] }
@@ -30,7 +29,6 @@ const UNDECIDED = row("undecided", SITE, null)
 const RESTS = row("rests", SITE, CLIENT)
 const IN_GENERAL = { ...row("in-general", SITE, null), space: undefined }
 const hit = ({ id, cwd, space }: ListedSession): SessionMatch => ({ id, cwd, title: id, time: "", snippet: [], space })
-const status = ({ id, space }: ListedSession, state: SessionStatus["state"]): SessionStatus => ({ session: id, state, holder: "server", subagents: [], more: 0, space })
 
 afterEach(() => {
   unmount()
@@ -45,18 +43,8 @@ const ChatTab = () => <output data-testid="chat-tab-name">{useTabFace(chatTab(RE
 async function open(sessions: ListedSession[] = [RELEASED], answers: Record<string, unknown> = {}) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise(() => undefined)) as unknown as typeof globalThis.fetch)
   const asked: unknown[] = []
-  const read: string[] = []
-  const spaces = spacesHub()
-  const known: Record<string, unknown> = { [heldPath()]: [], ...answers }
-  const { store } = await mount({
-    ...spaces,
-    fetch: async (path, init) => {
-      const answer = known[path.split("?")[0]!]
-      if (answer === undefined) return spaces.fetch(path, init)
-      read.push(path)
-      return Response.json(answer)
-    },
-  }, (
+  const hub = spacesHub({ answers: { [heldPath()]: [], ...answers } })
+  const { store } = await mount(hub, (
     <SidebarProvider open>
       <ShellContext.Provider value={{} as Shell}>
         <AppSidebar collapsible="none" />
@@ -72,10 +60,10 @@ async function open(sessions: ListedSession[] = [RELEASED], answers: Record<stri
   await act(async () => store.setState({
     connection: "online", chatConnection: "open", projectTree: [APP, TOOLS, SITE], refreshProjects: async () => undefined, listSessions: list,
     known: Object.fromEntries([RELEASED, ASKS, UNDECIDED, RESTS].map((session) => [session.id, session])),
-    statuses: { [ASKS.id]: status(ASKS, { blocked: "question" }), [UNDECIDED.id]: status(UNDECIDED, "working") },
+    statuses: { [ASKS.id]: testStatus(ASKS.id, { blocked: "question" }, ASKS.space), [UNDECIDED.id]: testStatus(UNDECIDED.id, "working", UNDECIDED.space) },
     workingOrder: [UNDECIDED.id],
   }))
-  return { asked, read, store }
+  return { asked, read: hub.read, store }
 }
 
 const spaceRow = (space: SpaceId) => testIds("switcher-space").find((element) => element.dataset.space === space)!
@@ -160,7 +148,7 @@ test("a picked space lists its own sessions and projects, and what waits or work
 test("the button of a picked space tells what waits in other spaces, and Home leaves their files out", async () => {
   const { store } = await open([])
   await act(async () => store.setState(({ statuses }) => ({
-    statuses: { ...statuses, [RELEASED.id]: status(RELEASED, { blocked: "question" }) },
+    statuses: { ...statuses, [RELEASED.id]: testStatus(RELEASED.id, { blocked: "question" }, RELEASED.space) },
     recentFiles: [APP, SITE].map(({ id }) => ({ node: SELF_NODE, worktree: id, path: "notes.md", at: 0 })),
   })))
   await pick(CAUDRA)

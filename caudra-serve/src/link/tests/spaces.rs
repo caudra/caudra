@@ -152,21 +152,6 @@ fn tree(node: &TestNode) -> SpaceTree {
     database(node.root()).spaces().tree().unwrap()
 }
 
-pub(super) fn space(
-    database: &SessionDatabase,
-    name: &str,
-    parent: SpaceId,
-    limits: Limits,
-) -> SpaceId {
-    let space = NewSpace {
-        name: name.into(),
-        parent,
-        limits,
-        default_mode: None,
-    };
-    database.spaces().create(space, ACTOR).unwrap().id
-}
-
 /// At most `tokens` on each day.
 fn at_most(tokens: u64) -> Limits {
     Limits {
@@ -238,12 +223,11 @@ fn install(rig: &Rig, node: &TestNode) -> Result<(), SpaceError> {
 fn with_spaces() -> (Linked, SpaceId) {
     let linked = following();
     let hub = hub_database(&linked.rig);
-    let space = space(&hub, NAME, ALL_SPACES, Limits::default());
-    hub.spaces()
-        .update(GENERAL, None, ACTOR, |general| {
-            general.limits.effort = Some(EFFORT.into());
-        })
-        .unwrap();
+    let spaces = hub.spaces();
+    let space = spaces.made(NAME);
+    spaces.changed(GENERAL, |general| {
+        general.limits.effort = Some(EFFORT.into());
+    });
     eventually(NEVER_APPLIED, || {
         let tree = tree(&linked.node);
         tree.get(GENERAL).unwrap().limits.effort.is_some()
@@ -372,7 +356,7 @@ async fn welcomed(link: &Link, tree: HubTree) -> Channel {
 fn space_of_hub(id: &str, machine: &SessionDatabase) -> (SpaceId, HubTree) {
     let directory = private_dir();
     let hub = database(directory.path());
-    let space = space(&hub, NAME, ALL_SPACES, Limits::default());
+    let space = hub.spaces().made(NAME);
     let tree = hub.spaces().tree_for(MACHINE).unwrap();
     machine.spaces().install(id, &tree).unwrap();
     (space, tree)
@@ -410,7 +394,7 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
     let (machine, offer, mut channel) = offering(&hub).await;
     let database = SessionDatabase::open_state(&hub.store).unwrap();
     let change = |name| {
-        let space = space(&database, name, ALL_SPACES, Limits::default());
+        let space = database.spaces().made(name);
         charge(&database, space, 1);
     };
     let decide = || assert!(hub.unbind_node_folder(&machine.key, PROJECT));
@@ -452,7 +436,7 @@ async fn a_machine_that_refuses_the_spaces_gets_the_ones_after_them() {
     assert_eq!(told(&mut channel, 1).await, ["adopted"]);
 
     let database = SessionDatabase::open_state(&hub.store).unwrap();
-    space(&database, NAME, ALL_SPACES, Limits::default());
+    database.spaces().made(NAME);
     tell_changed();
 
     assert_eq!(told(&mut channel, 1).await, ["spaces"]);
@@ -535,9 +519,11 @@ fn a_peer_without_the_feature_gets_no_new_frame(
     } = Linked::around(rig, node.saying(machine_says));
     manage(&rig, &node, &open);
     let hub = hub_database(&rig);
-    let first = space(&hub, NAME, ALL_SPACES, Limits::default());
+    let spaces = hub.spaces();
+    let first = spaces.made(NAME);
     install(&rig, &node).unwrap();
-    let second = space(&hub, INNER, first, Limits::default());
+    let second = spaces.made(INNER);
+    spaces.changed(second, |second| second.parent = Some(first));
     let machine = database(node.root());
     let homes = BTreeMap::from([(COMPUTER.to_owned(), first)]);
     machine
@@ -553,11 +539,7 @@ fn a_peer_without_the_feature_gets_no_new_frame(
         synced.is_some_and(|project| project.synced)
     });
 
-    let home = hub
-        .spaces()
-        .tree()
-        .unwrap()
-        .home(ItemKind::Computer, COMPUTER);
+    let home = spaces.tree().unwrap().home(ItemKind::Computer, COMPUTER);
     assert_eq!(home == first, told);
     assert_eq!(tree(&node).get(second).is_some(), told);
 }
@@ -567,14 +549,11 @@ fn a_peer_without_the_feature_gets_no_new_frame(
 fn a_change_on_the_hub_applies_on_the_machine() {
     let linked = following();
     let hub = hub_database(&linked.rig);
-    let space = space(&hub, NAME, ALL_SPACES, Limits::default());
+    let spaces = hub.spaces();
+    let space = spaces.made(NAME);
     eventually(NEVER_APPLIED, || tree(&linked.node).get(space).is_some());
 
-    hub.spaces()
-        .update(space, None, ACTOR, |space| {
-            space.limits.effort = Some(EFFORT.into());
-        })
-        .unwrap();
+    spaces.changed(space, |space| space.limits.effort = Some(EFFORT.into()));
     eventually(NEVER_APPLIED, || {
         let tree = tree(&linked.node);
         tree.get(space).unwrap().limits.effort.as_deref() == Some(EFFORT)
@@ -586,12 +565,7 @@ fn applied_spaces_wake_the_collections_that_came_before_them() {
     let linked = following();
     let woken = memory_sync::changed();
 
-    space(
-        &hub_database(&linked.rig),
-        NAME,
-        ALL_SPACES,
-        Limits::default(),
-    );
+    hub_database(&linked.rig).spaces().made(NAME);
 
     let woken = async { time::timeout(WAIT, woken).await.is_ok() };
     assert!(linked.rig.hub.block_on(woken), "{NEVER_APPLIED}");
@@ -603,7 +577,13 @@ fn an_offline_machine_enforces_and_catches_up() {
         rig, node, open, ..
     } = following();
     let hub = hub_database(&rig);
-    let space = space(&hub, NAME, ALL_SPACES, at_most(100));
+    let space = NewSpace {
+        name: NAME.into(),
+        parent: ALL_SPACES,
+        limits: at_most(100),
+        default_mode: None,
+    };
+    let space = hub.spaces().create(space, ACTOR).unwrap().id;
     charge(&hub, space, 40);
     tell_changed();
     let machine = database(node.root());
@@ -618,8 +598,7 @@ fn an_offline_machine_enforces_and_catches_up() {
     assert!(matches!(ask(), Err(Refusal::Spent { .. })));
 
     hub.spaces()
-        .update(space, None, ACTOR, |space| space.limits = at_most(200))
-        .unwrap();
+        .changed(space, |space| space.limits = at_most(200));
     let _open = node.reconnect(&rig.hub).unwrap();
     eventually(NEVER_COUNTED, || spent(&hub, space) == 100);
     eventually(NEVER_APPLIED, || ask().is_ok());
@@ -640,8 +619,10 @@ fn two_machines_spend_once() {
         database(other.root()),
     ];
     let [hub, machine, second] = &databases;
-    let outer = space(hub, NAME, ALL_SPACES, at_most(1_000));
-    let inner = space(hub, INNER, outer, Limits::default());
+    let spaces = hub.spaces();
+    let [outer, inner] = [NAME, INNER].map(|name| spaces.made(name));
+    spaces.changed(outer, |space| space.limits = at_most(1_000));
+    spaces.changed(inner, |space| space.parent = Some(outer));
     let agree_on = |tokens| {
         eventually(NEVER_COUNTED, || {
             tell_changed();
@@ -669,7 +650,7 @@ fn two_machines_spend_once() {
 fn the_next_start_moves_the_secrets_of_a_deleted_space() {
     let Linked { rig, node, .. } = &managed(TestNode::local(Arc::default()));
     let hub = hub_database(rig);
-    let [gone, heir] = [NAME, INNER].map(|name| space(&hub, name, ALL_SPACES, Limits::default()));
+    let [gone, heir] = [NAME, INNER].map(|name| hub.spaces().made(name));
     install(rig, node).unwrap();
     let machine = StateDir::from_path(node.root().to_owned());
     save_remembered_secret(&machine, &scoped(gone, SECRET), VALUE).unwrap();
@@ -749,7 +730,7 @@ impl Machine {
     /// Adds space `name` to the hub, which notices.
     fn add_space(&self, name: &str) {
         let database = SessionDatabase::open_state(&self.hub.store).unwrap();
-        space(&database, name, ALL_SPACES, Limits::default());
+        database.spaces().made(name);
         assert!(self.hub.spaces().look());
     }
 
@@ -922,7 +903,7 @@ fn first_use_names_machines_that_open_no_more_sessions() {
     let asks = json!({ "default_mode": "ask" });
     assert_eq!(stopped_by(rig, (Method::PATCH, &general, asks)), nobody);
 
-    space(&hub_database(rig), NAME, ALL_SPACES, Limits::default());
+    hub_database(rig).spaces().made(NAME);
     assert_eq!(stopped_by(rig, add(INNER)), nobody);
 }
 
@@ -1044,7 +1025,7 @@ async fn a_machine_linked_for_mail_alone_is_not_called_outdated() {
 async fn a_machine_is_held_to_the_spaces_from_its_first_link_on() {
     let (hub, _own, _state) = hub_hosting(SessionId::generate());
     let database = SessionDatabase::open_state(&hub.store).unwrap();
-    space(&database, NAME, ALL_SPACES, Limits::default());
+    database.spaces().made(NAME);
 
     let machine = Process::link_saying(&hub, machine_says(true, true)).await;
     until_linked(&hub, &machine.key, 1).await;
@@ -1163,7 +1144,7 @@ fn a_machine_gets_sessions_once_it_applied_the_spaces() {
     let mut stream = StatusStream::open(&rig);
     stream.presence(&rig, NODES_EVENT, &id);
     let hub = hub_database(&rig);
-    space(&hub, NAME, ALL_SPACES, Limits::default());
+    hub.spaces().made(NAME);
     assert!(rig.hub.server.links().unwrap().spaces().look());
     let revision = hub.spaces().tree().unwrap().revision();
     let applied = json!({ CONFIRMED_FIELD: revision, BLOCKED_FIELD: null });
@@ -1221,12 +1202,7 @@ fn the_log_says_once_each_time_that_the_spaces_cannot_be_read() {
 fn a_moved_session_is_told_again() {
     let showing = Arc::new(Showing::default());
     let linked = managed(TestNode::showing(Arc::clone(&showing) as _).with_store());
-    let space = space(
-        &hub_database(&linked.rig),
-        NAME,
-        ALL_SPACES,
-        Limits::default(),
-    );
+    let space = hub_database(&linked.rig).spaces().made(NAME);
     eventually(NEVER_APPLIED, || tree(&linked.node).get(space).is_some());
     let mut session = Session::<StoredMessage, Value, Value>::new(MODEL, CWD);
     session.set_space(Some(GENERAL));
@@ -1262,7 +1238,7 @@ fn a_machines_lists_are_fetched_again_as_its_spaces_change() {
     };
     fetched(1);
 
-    let space = space(&database, NAME, ALL_SPACES, Limits::default());
+    let space = database.spaces().made(NAME);
     fetched(2);
     database.spaces().delete(space, GENERAL, ACTOR).unwrap();
     fetched(3);
@@ -1272,7 +1248,7 @@ fn a_machines_lists_are_fetched_again_as_its_spaces_change() {
 fn a_machines_projects_name_only_spaces_the_hub_has() {
     let rig = Rig::start();
     let hub = database(rig.hub.state_dir.persistent_path());
-    let made = || space(&hub, NAME, ALL_SPACES, Limits::default());
+    let made = || hub.spaces().made(NAME);
     let deleted = made();
     hub.spaces().delete(deleted, GENERAL, ACTOR).unwrap();
     let (known, unknown) = (made(), SpaceId::generate());

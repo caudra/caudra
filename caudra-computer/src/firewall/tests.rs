@@ -26,13 +26,6 @@ fn https(destination: &str) -> Rule {
     }
 }
 
-fn denying(hosts: &[&str], policy: Policy) -> Policy {
-    Policy {
-        denied_hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
-        ..policy
-    }
-}
-
 #[test_case(r#"{"mode":"internet"}"#; "missing version")]
 #[test_case(r#"{"version":2,"mode":"internet"}"#; "unsupported version")]
 #[test_case(r#"{"version":1,"mode":"internet","deny":[]}"#; "unknown field")]
@@ -436,9 +429,9 @@ fn equal_policies_share_a_digest_whatever_their_spelling() {
 #[test_case(Policy::restricted(vec![https(NAME)]), Policy::restricted(vec![https(OTHER)]), true ; "another_destination")]
 #[test_case(Policy::restricted(vec![https(NAME), https(OTHER)]), Policy::restricted(vec![https(OTHER)]), false ; "fewer_destinations")]
 #[test_case(Policy::restricted(vec![https(PUBLIC_ADDRESSES)]), Policy::restricted(vec![https(NAME)]), false ; "covered_by_public")]
-#[test_case(denying(&[NAME], Policy::internet()), denying(&[CHILD], Policy::internet()), true ; "a_host_no_longer_denied")]
-#[test_case(denying(&[CHILD], Policy::internet()), denying(&[NAME], Policy::internet()), false ; "a_wider_denial")]
-#[test_case(denying(&[NAME], Policy::internet()), Policy::offline(), false ; "a_denial_taken_offline")]
+#[test_case(Policy::internet().denying([NAME]), Policy::internet().denying([CHILD]), true ; "a_host_no_longer_denied")]
+#[test_case(Policy::internet().denying([CHILD]), Policy::internet().denying([NAME]), false ; "a_wider_denial")]
+#[test_case(Policy::internet().denying([NAME]), Policy::offline(), false ; "a_denial_taken_offline")]
 fn a_policy_widens_when_it_reaches_more(before: Policy, next: Policy, widens: bool) {
     assert_eq!(before.widens(&next).unwrap(), widens);
 }
@@ -446,7 +439,7 @@ fn a_policy_widens_when_it_reaches_more(before: Policy, next: Policy, widens: bo
 #[test_case(Policy::internet() ; "internet")]
 #[test_case(Policy::restricted(vec![Rule { subdomains: true, ..https("example.com") }]) ; "a_rule_for_a_parent")]
 fn except_denies_apex_and_children(allowing: Policy) {
-    let policy = denying(&[NAME], allowing);
+    let policy = allowing.denying([NAME]);
     let engine = policy.compile(None).unwrap();
     for host in [NAME, CHILD] {
         let decision = policy.check(host, Protocol::Tcp, HTTPS, &[]).unwrap();
@@ -465,12 +458,10 @@ fn except_denies_apex_and_children(allowing: Policy) {
 
 #[test]
 fn denied_hosts_are_kept_once_in_order() {
-    let spelled = denying(
-        &["z.test.", CHILD, " Packages.Example.COM ", "z.test"],
-        Policy::internet(),
-    );
+    let spelled =
+        Policy::internet().denying(["z.test.", CHILD, " Packages.Example.COM ", "z.test"]);
     let policy = Policy::parse(&spelled.to_json().unwrap()).unwrap();
-    assert_eq!(policy, denying(&[NAME, "z.test"], Policy::internet()));
+    assert_eq!(policy, Policy::internet().denying([NAME, "z.test"]));
     assert_eq!(policy.digest().unwrap(), spelled.digest().unwrap());
 }
 
@@ -479,7 +470,7 @@ fn denied_hosts_are_kept_once_in_order() {
 #[test_case("*.example.com" ; "wildcard")]
 fn a_denied_host_that_would_not_hold_is_refused(host: &str) {
     assert!(matches!(
-        denying(&[host], Policy::internet()).compile(None),
+        Policy::internet().denying([host]).compile(None),
         Err(FirewallError::DeniedHost(refused)) if refused == host
     ));
 }
@@ -489,18 +480,13 @@ fn oversized_denials_are_refused_before_they_are_saved() {
     let label = "a".repeat(60);
     let long = format!("{label}.{label}.{label}.{label}.test");
     let hosts = |count: usize| (0..count).map(|index| format!("{index}.{long}"));
-    let policy = Policy {
-        denied_hosts: hosts(MAX_DENIED_HOSTS + 1).collect(),
-        ..Policy::internet()
-    };
+    let policy = Policy::internet().denying(hosts(MAX_DENIED_HOSTS + 1));
     assert!(matches!(
         policy.to_json(),
         Err(FirewallError::TooManyDeniedHosts)
     ));
-    let policy = Policy {
-        denied_hosts: hosts(MAX_DENIED_HOSTS).collect(),
-        ..Policy::restricted(hosts(MAX_RULES).map(|host| https(&host)).collect())
-    };
+    let policy = Policy::restricted(hosts(MAX_RULES).map(|host| https(&host)).collect())
+        .denying(hosts(MAX_DENIED_HOSTS));
     assert!(matches!(policy.to_json(), Err(FirewallError::TooLarge)));
 }
 

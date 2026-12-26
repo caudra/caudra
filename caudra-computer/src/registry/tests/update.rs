@@ -208,10 +208,9 @@ fn an_update_that_keeps_the_firewall_opens_no_mirrors(presets: &str, expected: U
     ubuntu(&fixture, MIRRORS, 0);
     block_on(async {
         let computers = fixture.open().await;
-        let policy = Policy {
-            denied_hosts: vec![UPDATE_HOST.to_owned()],
-            ..Policy::from_presets(presets).unwrap()
-        };
+        let policy = Policy::from_presets(presets)
+            .unwrap()
+            .denying([UPDATE_HOST]);
         computers.create(online(NAME, Some(policy))).await.unwrap();
         let mut plan = computers
             .plan_update(Some(&[NAME.to_owned()]))
@@ -230,11 +229,7 @@ fn opened_mirrors_leave_denied_hosts_denied() {
     let fixture = Fixture::new();
     block_on(async {
         let computers = fixture.open().await;
-        let denied_hosts = vec![UPDATE_HOST.to_owned()];
-        let policy = Policy {
-            denied_hosts: denied_hosts.clone(),
-            ..Policy::offline()
-        };
+        let policy = Policy::offline().denying([UPDATE_HOST]);
         let vm = computers.create(online(NAME, Some(policy))).await.unwrap();
         let saved = computers.stored_firewall(vm.record.id).await.unwrap();
         let mirrors = update_access(Some("ubuntu"), &[UPDATE_HOST.to_owned()]).unwrap();
@@ -245,7 +240,7 @@ fn opened_mirrors_leave_denied_hosts_denied() {
             .unwrap();
         assert_eq!(
             fixture.backend.enforced_policy(NAME).unwrap().denied_hosts,
-            denied_hosts
+            [UPDATE_HOST]
         );
     });
 }

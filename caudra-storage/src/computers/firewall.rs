@@ -766,10 +766,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{FirewallSource, HUB_SUFFIX, HubMirror, MirrorPlan, ProfileSource};
-    use crate::computers::tests::{claim, fixture, record};
+    use crate::computers::tests::{fixture, inserted};
     use crate::computers::{ComputerStore, LifecycleError, Origin, Reference};
     use crate::id::{ComputerId, HubFirewallProfileId};
-    use crate::spaces::GENERAL;
 
     const HUB: &str = "node_hub";
     const TENURE: &str = "tenure-one";
@@ -784,14 +783,7 @@ mod tests {
     const NOW: u64 = 9_000;
 
     fn running(store: &mut ComputerStore, name: &str) -> (ComputerId, u64) {
-        let created = store
-            .insert_as(
-                &record(name),
-                &Origin::Independent { from: None },
-                GENERAL,
-                &claim(),
-            )
-            .unwrap();
+        let created = inserted(store, name, &Origin::Independent { from: None });
         store.finish(&created, true).unwrap();
         (created.computer, created.boot)
     }

@@ -494,10 +494,7 @@ impl Computers {
     async fn without_internet(&self, id: ComputerId) -> Result<Policy, RegistryError> {
         let saved = self.stored_firewall(id).await?;
         let denied = saved.and_then(|saved| Policy::parse(&saved.policy).ok());
-        Ok(Policy {
-            denied_hosts: denied.map(|saved| saved.denied_hosts).unwrap_or_default(),
-            ..Policy::offline()
-        })
+        Ok(Policy::offline().denying(denied.map(|saved| saved.denied_hosts).unwrap_or_default()))
     }
 
     async fn contain(&self, computer: &Computer, revision: u64) -> Result<(), RegistryError> {
@@ -673,12 +670,10 @@ impl Computers {
             Mode::Offline => mirrors.rules.clone(),
             Mode::Restricted => policy.rules.iter().chain(&mirrors.rules).cloned().collect(),
         };
-        let widened = Policy {
-            denied_hosts: policy.denied_hosts,
-            ..Policy::restricted(rules)
-        }
-        .normalize()?
-        .policy;
+        let widened = Policy::restricted(rules)
+            .denying(policy.denied_hosts)
+            .normalize()?
+            .policy;
         self.set_mirrors(id, boot, saved.revision, Some(widened.to_json()?), &widened)
             .await
             .map(Some)

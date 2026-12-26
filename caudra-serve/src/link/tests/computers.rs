@@ -16,8 +16,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::StoredSession;
 use caudra_agent::tools::native::computer::wire::{
-    AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, PROTOCOL_VERSION, PointerButton,
-    ScreenshotReply, TransferMode,
+    AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, PointerButton, ScreenshotReply,
+    TransferMode,
 };
 use caudra_browser::codrive::RunEvent;
 use caudra_computer::backend::{Command, ImageInfo};
@@ -27,14 +27,13 @@ use caudra_computer::fake::CannedExec;
 use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
 use caudra_config::LinkService;
 use caudra_config::computers::ComputersConfig;
-use caudra_config::spaces::CallerSpace;
 use caudra_link::NodeIdentity;
 use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
 use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
 use caudra_storage::id::{ComputerId, NodeId, SessionId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -52,6 +51,7 @@ use super::{
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::auth::UNKNOWN_SPACE;
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
+use crate::computers::space_tests::from_space;
 use crate::computers::transfers::settle::ATTENTION;
 use crate::computers::transfers::{HUB_ONLY, PATH as TRANSFERS, PLAN, REFUSED_SETTLE, SETTLEMENT};
 use crate::computers::{
@@ -330,18 +330,8 @@ fn created_as(linked: &Linked, name: &str) -> Value {
 
 fn call(request: AgentRequest) -> AgentCall {
     AgentCall {
-        version: PROTOCOL_VERSION,
         session: Some(SESSION.to_owned()),
-        space: CallerSpace::default(),
-        user: false,
-        computer: None,
-        boot: None,
-        review: None,
-        control: None,
-        lease: None,
-        node: None,
-        apps: None,
-        request,
+        ..from_space(GENERAL, request)
     }
 }
 
@@ -391,14 +381,8 @@ fn hub_space(linked: &Linked) -> SpaceId {
 }
 
 fn space_in(state: &StateDir) -> SpaceId {
-    let space = NewSpace {
-        name: SPACE.to_owned(),
-        parent: ALL_SPACES,
-        limits: Default::default(),
-        default_mode: None,
-    };
     let database = SessionDatabase::open_state(state).unwrap();
-    database.spaces().create(space, OWNER).unwrap().id
+    database.spaces().made(SPACE)
 }
 
 /// A machine with computers that has the spaces of its hub, and one of them.
@@ -493,10 +477,9 @@ fn an_agent_of_general_finds_no_computer_of_a_space_on_a_machine(own_spaces: boo
 
 /// Creates computer [`NAME`] on the machine for an agent of the hub that works in `space`.
 fn create_in(linked: &Linked, space: SpaceId) -> Result<Value, String> {
-    let websites = Vec::new();
     let call = AgentCall {
-        space: CallerSpace { space, websites },
-        ..call(create())
+        session: Some(SESSION.to_owned()),
+        ..from_space(space, create())
     };
     let hub = &linked.rig.hub;
     hub.block_on(forwarded(&hub.server.state().nodes, &linked.id, call))

@@ -501,7 +501,6 @@ impl ProjectRegistry<'_> {
         )?)
     }
 
-    /// The space `project` belongs to.
     pub fn home(&self, project: ProjectId) -> Result<SpaceId, ProjectRegistryError> {
         Ok(spaces::home(
             self.connection,
@@ -1111,7 +1110,7 @@ fn parse_project(text: &str, field: &'static str) -> Result<ProjectId, SessionEr
     text.parse().map_err(|error| corrupt(field, error))
 }
 
-fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
+pub(crate) fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
     SessionError::CorruptDatabaseValue {
         field,
         reason: error.to_string(),
@@ -1127,8 +1126,7 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace};
+    use crate::spaces::{Access, GENERAL};
 
     const NAME: &str = "caudra";
     const OTHER_NAME: &str = "workcell";
@@ -1494,13 +1492,7 @@ mod tests {
                 .id
         });
         let spaces = database.spaces();
-        let space = NewSpace {
-            name: NAME.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let space = spaces.create(space, SPACE_ACTOR).unwrap().id;
+        let space = spaces.made(NAME);
         spaces
             .set_home(
                 ItemKind::Project,
@@ -1605,13 +1597,7 @@ mod tests {
         let (_temp, database) = open();
         let ([held, in_general], space) = apart(&database);
         let (registry, spaces) = (database.project_registry(), database.spaces());
-        let asked = NewSpace {
-            name: OTHER_NAME.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let asked = spaces.create(asked, SPACE_ACTOR).unwrap().id;
+        let asked = spaces.made(OTHER_NAME);
         let create = || registry.create(NAME, ProjectKind::Git, LOCAL_NODE, false);
         let [merged, new] = [create(), create()].map(|project| project.unwrap().id);
         let known = |project| registry.get(project).unwrap().unwrap();

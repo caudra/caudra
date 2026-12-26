@@ -18,7 +18,6 @@ use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceTree, Spaces};
 
 use super::{GIT_MARKER, ProjectsError};
 
-/// A folder that is bound to a project.
 #[derive(Clone)]
 pub(crate) struct BoundFolder {
     pub(crate) root: PathBuf,
@@ -109,7 +108,6 @@ impl BoundFolders {
         self.bound.contains_key(local_id) || self.unbound.contains_key(local_id)
     }
 
-    /// The project the folder `local_id` is bound to.
     pub(crate) fn project_of(&self, local_id: &str) -> Option<ProjectId> {
         Some(self.bound.get(local_id)?.project)
     }

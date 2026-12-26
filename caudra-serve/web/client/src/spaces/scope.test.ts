@@ -7,21 +7,19 @@ import type { Project } from "@/projects/api"
 import { heldPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { GENERAL, SPACES_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
 import { askedSpace, inPickedSpace, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
-import { createAppStore, GROUP_KEY, SPACE_KEY, type TokenStorage } from "@/store"
+import { GROUP_KEY, SPACE_KEY, type TokenStorage } from "@/store"
 import { testNodeId } from "@/test/ids"
-import { TEST_PAGE } from "@/test/page"
-import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, storeOn, TEST_SPACES, testStatus } from "@/test/spaces"
 
 const ID = "s1"
 const ROW = { root: "/work/app", sessions: "/api/n/self/projects/app/sessions" }
 const LISTED: ListedSession = { id: ID, cwd: ROW.root, title: null, name: "fix the build", space: RELEASE }
 const PROJECT: Project = { id: "app", root: ROW.root, name: "app", worktrees: null, sessions: [] }
-const ONLY_GENERAL: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
 const WITHOUT_CAUDRA: SpacesView = { ...TEST_SPACES, spaces: TEST_SPACES.spaces.filter(({ id }) => id !== CAUDRA) }
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
 const statusIn = (space?: SpaceId | null): Record<string, SessionStatus> =>
-  ({ [ID]: { session: ID, state: "working", holder: "server", subagents: [], more: 0, ...(space !== undefined && { space }) } })
+  ({ [ID]: testStatus(ID, "working", space) })
 
 test.each<[string, SpaceId | null | undefined, Record<string, SessionStatus>, SpaceId | null]>([
   ["General while neither its row nor its status names a space", undefined, {}, GENERAL],
@@ -74,18 +72,10 @@ function browser(kept: Record<string, string> = {}) {
   return { storage, picked: () => [GROUP_KEY, SPACE_KEY].map((key) => JSON.parse(saved.get(key) ?? "null") as unknown) }
 }
 
-/** The store of a page that loads with `storage`, its hub answering as `hub` and listing {@link LISTED}. */
-function load(storage: TokenStorage, hub = spacesHub()) {
-  const store = createAppStore({
-    page: TEST_PAGE,
-    fetch: async (path, init) => (path === heldPath() ? Response.json([]) : hub.fetch(path, init)),
-    storage,
-    openSocket: () => new Promise(() => undefined),
-    route: { read: () => null, write: () => undefined },
-    schedule: (flush) => queueMicrotask(flush),
-    newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined,
-  })
+/** The store of a page that loads with `storage`, its hub holding `view` and listing {@link LISTED}. */
+function load(storage: TokenStorage, view = TEST_SPACES) {
+  const hub = spacesHub({ view, answers: { [heldPath()]: [] } })
+  const store = storeOn(hub, { storage })
   const listSessions = mock(async (..._asked: unknown[]): Promise<SessionPage> => ({ sessions: [LISTED], nextCursor: null }))
   store.setState({ listSessions })
   return { hub, listSessions, store }
@@ -143,7 +133,7 @@ test("a page without a picked space reads no spaces to list the sessions", async
 
 test.each<[string, SpacesView]>([["it is deleted", WITHOUT_CAUDRA], ["General alone is left", ONLY_GENERAL]])("a picked space gives way to every project once %s", async (_, view) => {
   const { picked, storage } = browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) })
-  const { listSessions, store } = load(storage, spacesHub({ view }))
+  const { listSessions, store } = load(storage, view)
 
   await store.getState().refreshSpaces()
 

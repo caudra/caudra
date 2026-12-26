@@ -909,7 +909,7 @@ use crate::mail_journal::{self, JournalEntry, JournalWrite};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
 use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
-use crate::spaces::{self, item_use, session_space};
+use crate::spaces::{self, session_space};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
@@ -10977,7 +10977,14 @@ pub(crate) fn query_uses(
     let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
     let mut uses = BTreeSet::new();
     while let Some(row) = rows.next()? {
-        uses.insert(item_use(row, 0)?);
+        uses.insert(ItemUse {
+            kind: row.get(0)?,
+            item: row.get(1)?,
+            blocked_by: row
+                .get::<_, Option<String>>(2)?
+                .map(|space| spaces::parse_space(&space))
+                .transpose()?,
+        });
     }
     Ok(uses)
 }

@@ -228,13 +228,12 @@ mod tests {
 
     use caudra_storage::id::SessionId as CaudraSessionId;
     use caudra_storage::sessions::{Pin, SessionArrangement, SessionLease, hold_lease_catalog};
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::GENERAL;
 
     use super::*;
     use crate::lifecycle::SPACE_NOT_AN_ID;
     use crate::test_support::{
-        ACTOR, CLIENT_SPACE, FIXTURE_SESSION_ID, FRAME_TIMEOUT, OFFLINE_SPEC, web_fixture,
+        CLIENT_SPACE, FIXTURE_SESSION_ID, FRAME_TIMEOUT, OFFLINE_SPEC, web_fixture,
     };
 
     const PROJECT: &str = "/project";
@@ -296,16 +295,6 @@ mod tests {
 
     fn listed(storage: &StateDir, request: ListSessionsRequest) -> ListSessionsResponse {
         list_sessions(storage, &request).unwrap()
-    }
-
-    fn create_space(database: &SessionDatabase) -> SpaceId {
-        let new = NewSpace {
-            name: CLIENT_SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        database.spaces().create(new, ACTOR).unwrap().id
     }
 
     fn arrange(storage: &StateDir, session: &SessionId, pin: Option<i64>, archived: bool) {
@@ -429,7 +418,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let database = SessionDatabase::open_state(&storage).unwrap();
-        create_space(&database);
+        database.spaces().made(CLIENT_SPACE);
         let tree = database.spaces().tree().unwrap();
         let space = FIXTURE_SPACE.parse().unwrap();
         let request = asking(META_SPACE, json!(FIXTURE_SPACE));
@@ -460,7 +449,7 @@ mod tests {
         let made = OnceCell::new();
 
         let (tree, known) = with_tree(&reader.spaces(), |tree| {
-            let space = made.get_or_init(|| create_space(&writer));
+            let space = made.get_or_init(|| writer.spaces().made(CLIENT_SPACE));
             Ok(tree.get(*space).is_some())
         })
         .unwrap();

@@ -88,7 +88,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::cancel::CancelToken;
 
-    const ACTOR: &str = "test";
     const SPENT: u64 = 10;
     const RAISED: u64 = 1_000;
     const DOLLAR_MICROS: u64 = 1_000_000;
@@ -96,7 +95,7 @@ pub(crate) mod tests {
 
     pub(crate) fn change(state: &StateDir, space: SpaceId, edit: impl FnOnce(&mut Space)) {
         let database = SessionDatabase::open_state(state).unwrap();
-        database.spaces().update(space, None, ACTOR, edit).unwrap();
+        database.spaces().changed(space, edit);
     }
 
     /// Pauses `space`, or lets it run again.

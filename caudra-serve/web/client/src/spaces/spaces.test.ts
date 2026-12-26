@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { PERMISSIONS_OPTION } from "@/acp/wire"
-import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
+import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
 import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
@@ -9,31 +9,12 @@ import refusals from "@/spaces/fixtures/refusals.json"
 import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
 import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
-import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
-import { TEST_PAGE } from "@/test/page"
-import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type TokenStorage } from "@/store"
+import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, storeOn, TEST_SPACES, testItem, testMachine, testSpace, testStatus, TWO_RELEASES, withSpace, written } from "@/test/spaces"
 
 const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
 const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
-
-function storeOn(hub: Pick<SpacesHub, "fetch">, extra: Partial<StoreDeps> = {}) {
-  return createAppStore({
-    page: TEST_PAGE,
-    fetch: hub.fetch,
-    storage,
-    openSocket: () => new Promise(() => undefined),
-    route: { read: () => null, write: () => undefined },
-    schedule: (flush) => queueMicrotask(flush),
-    newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined,
-    ...extra,
-  })
-}
-
-const status = (session: string, state: SessionStatus["state"], space?: string | null): SessionStatus => ({
-  session, state, subagents: [], more: 0, holder: "server", ...(space !== undefined && { space }),
-})
 
 /** What the store of a browser holds of the offer of Client after the chat "a" asked, where the server offers `tools`. */
 async function offered(tools: string[], storage: TokenStorage) {
@@ -86,7 +67,7 @@ test.each<[Mode | null, string[], Mode | null]>([
 })
 
 test("a session counts in its space and every space around it, and nowhere while undecided", () => {
-  const statuses = [status("a", "working", RELEASE), status("b", { blocked: "question" }, CAUDRA), status("c", "working", null), status("d", "working"), status("e", "idle", RELEASE)]
+  const statuses = [testStatus("a", "working", RELEASE), testStatus("b", { blocked: "question" }, CAUDRA), testStatus("c", "working", null), testStatus("d", "working"), testStatus("e", "idle", RELEASE)]
   const counts = countsBySpace(TEST_SPACES, { statuses: Object.fromEntries(statuses.map((each) => [each.session, each])), sessions: {}, unseenSessions: {} })
   expect(counts).toEqual({
     [ALL_SPACES]: { running: 2, waiting: 1 },
@@ -115,7 +96,7 @@ test("a space may hold a computer once the items could not be read, and does not
 test("only a chat that asks before a tool can hear of an offer, for a space that sets no tools itself", () => {
   const sessions = (mode: Mode) => ({ a: { configOptions: [{ id: PERMISSIONS_OPTION, currentValue: mode }] } }) as unknown as AppState["sessions"]
   const asking = (mode: Mode, space?: string | null, spaces: SpacesView | null = TEST_SPACES) =>
-    askingSpace({ spaces, statuses: { a: status("a", "working", space) }, sessions: sessions(mode) }, "a")?.name ?? null
+    askingSpace({ spaces, statuses: { a: testStatus("a", "working", space) }, sessions: sessions(mode) }, "a")?.name ?? null
   expect([asking("ask", CLIENT), asking("ask")]).toEqual(["Client", "General"])
   expect([asking("auto", CLIENT), asking("yolo", CLIENT), asking("ask", null), asking("ask", RELEASE)]).toEqual([null, null, null, null])
   expect([asking("ask", CLIENT, null), asking("ask", CLIENT, { ...TEST_SPACES, used: false })]).toEqual([null, null])
@@ -268,8 +249,8 @@ test("the spaces are asked for only once the event tells of them, and again only
   const asked = () => hub.read.filter((path) => path.startsWith(SPACES_PATH))
   store.getState().followEvents()
   events.tell(SNAPSHOT_EVENT, [])
-  events.tell(STATUS_EVENT, status("a", "working", RELEASE))
-  events.tell(STATUS_EVENT, status("a", "idle", RELEASE))
+  events.tell(STATUS_EVENT, testStatus("a", "working", RELEASE))
+  events.tell(STATUS_EVENT, testStatus("a", "idle", RELEASE))
   await settled()
   expect(store.getState().statusLive).toBe(true)
   expect([asked(), relisted]).toEqual([[], []])
@@ -317,8 +298,8 @@ test("a page that shows the spaces reads them again when a session stops working
     { setTimeout: (run, ms) => { timers.push({ run, ms }); return () => undefined } },
   )
   const work = async (session: string) => {
-    events.tell(STATUS_EVENT, status(session, "working"))
-    events.tell(STATUS_EVENT, status(session, "idle"))
+    events.tell(STATUS_EVENT, testStatus(session, "working"))
+    events.tell(STATUS_EVENT, testStatus(session, "idle"))
     await settled()
     timers.findLast(({ ms }) => ms === WORKING_GRACE_MS)!.run()
     await settled()

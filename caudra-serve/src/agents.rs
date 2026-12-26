@@ -246,7 +246,7 @@ async fn create(
         created_ms: now_ms(),
     };
     let view = registry(&mail, move |registry| {
-        registry.create_in(
+        registry.create(
             space,
             &agent,
             alias.as_deref(),
@@ -598,8 +598,7 @@ mod tests {
     use caudra_storage::project_registry::{
         BindingState, DecidedBy, Decision, NodeBinding, ProjectKind,
     };
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
+    use caudra_storage::spaces::ItemKind;
     use test_case::test_case;
 
     use super::*;
@@ -618,13 +617,7 @@ mod tests {
         let directory = private_dir();
         let state = StateDir::from_path(directory.path().to_owned());
         let database = SessionDatabase::open_state(&state).unwrap();
-        let space = NewSpace {
-            name: SPACE.into(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let space = database.spaces().made(SPACE);
         let registry = database.project_registry();
         for (id, folder) in folders.into_iter().enumerate() {
             let project = registry.create(folder, ProjectKind::Git, NODE, true);

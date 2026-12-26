@@ -42,10 +42,9 @@ use caudra_storage::messages::{
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{OpenSession, PermissionMode, Session, SessionDatabase};
-use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
-    ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, SpaceError,
-    SpaceSpend, scoped,
+    Access as ItemAccess, GENERAL, ItemKind as SpaceItem, SpaceError, SpaceSpend, scoped,
 };
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future::{self, block_on};
@@ -60,7 +59,7 @@ use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::hub_provider_accounts::manage;
 use super::mail::{Machine, REQUEST, TEXT, listed, listing, messaging, routing_mail};
 use super::spaces::{
-    BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, hide_spaces, project, space,
+    BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, hide_spaces, project,
 };
 use super::{
     HUB_LABEL, INSTANCES_FIELD, Linked, MODEL, PAUSED_FIELD, POLICY_FIELD, Rig, Showing,
@@ -92,7 +91,7 @@ use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
 };
 use crate::node_instance::NodeClaim;
-use crate::test_server::{Reply, TestServer, private_dir};
+use crate::test_server::{Reply, TestServer, private_dir, set_budget};
 use crate::workbench::page::encoded;
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
@@ -359,7 +358,7 @@ fn open(
     let session = (!resumed).then(|| {
         let config = MessagingConfig::default();
         let session = peers
-            .register_agent(descriptor, &config, None, &peer, space)
+            .register_in(descriptor, &config, None, Some(&peer), None, space)
             .unwrap();
         session.claim_handle().unwrap();
         session
@@ -515,14 +514,8 @@ fn create_in(
 
 /// A space of the hub besides General.
 fn new_space(rig: &Rig, name: &str) -> SpaceId {
-    let space = NewSpace {
-        name: name.to_owned(),
-        parent: ALL_SPACES,
-        limits: Limits::default(),
-        default_mode: None,
-    };
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    database.spaces().create(space, TESTER).unwrap().id
+    database.spaces().made(name)
 }
 
 /// Moves `project` to `space` as the owner of the hub does.
@@ -1016,7 +1009,7 @@ fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unb
         eventually(NEVER_DELIVERED, || host.held() == before);
     }
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    let space = space(&database, SPACE_NAME, ALL_SPACES, Limits::default());
+    let space = database.spaces().made(SPACE_NAME);
     assert!(links.spaces().look());
 
     mail(&sender, ALIAS);
@@ -1196,25 +1189,10 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     assert_eq!(inbox_summary(&rig), totals(0, 0, 0, 0));
 }
 
-/// Lets `space` spend `usd` a day.
-fn set_budget(rig: &Rig, space: SpaceId, usd: f64) {
-    let budget = Budget {
-        usd: Some(usd),
-        tokens: None,
-        per: BudgetPeriod::Day,
-    };
-    let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    (database.spaces())
-        .update(space, None, TESTER, |space| {
-            space.limits.budget = Some(budget);
-        })
-        .unwrap();
-}
-
 /// The space `SPACE`, whose budget of a dollar a day is spent.
 fn spent_space(rig: &Rig) -> SpaceId {
     let space = new_space(rig, SPACE);
-    set_budget(rig, space, DOLLAR);
+    set_budget(&rig.hub.state_dir, space, DOLLAR);
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
     let spend = SpaceSpend::new(DOLLAR, 0);
     database.spaces().charge(space, spend).unwrap();
@@ -1232,7 +1210,7 @@ fn listed_budgets(rig: &Rig) -> Vec<BudgetItem> {
 #[test]
 fn a_spent_budget_waits_once_per_space() {
     let rig = routing_mail(None);
-    set_budget(&rig, new_space(&rig, OTHER_SPACE), DOLLAR);
+    set_budget(&rig.hub.state_dir, new_space(&rig, OTHER_SPACE), DOLLAR);
     let space = spent_space(&rig);
 
     let items = listed_inbox(&rig).items;
@@ -1256,7 +1234,7 @@ fn a_raised_budget_leaves_the_inbox() {
     let space = spent_space(&rig);
     let before = listed_budgets(&rig).len();
 
-    set_budget(&rig, space, 2.0 * DOLLAR);
+    set_budget(&rig.hub.state_dir, space, 2.0 * DOLLAR);
 
     assert_eq!(before, 1);
     assert_eq!(listed_budgets(&rig), []);
@@ -1341,9 +1319,8 @@ fn a_spent_budget_moves_the_inbox_version(broken: bool) {
 fn pause_home(rig: &Rig, agent: &AgentId, paused: bool) {
     let registry = AgentRegistry::open(&rig.hub.state_dir).unwrap();
     let space = registry.home(agent).unwrap();
-    (registry.spaces())
-        .update(space, None, TESTER, |space| space.paused = paused)
-        .unwrap();
+    let spaces = registry.spaces();
+    spaces.changed(space, |space| space.paused = paused);
 }
 
 /// A hub that holds mail for the agent it answers, whose space is paused.
@@ -1703,8 +1680,7 @@ fn an_agent_is_held_to_where_its_conversation_opened(stored: bool) {
     let state = state_dir(&directory);
     let cwd = state.persistent_path();
     let mut hub = database(cwd);
-    let [opened_in, moved_to] =
-        [SPACE, OTHER_SPACE].map(|name| space(&hub, name, ALL_SPACES, Limits::default()));
+    let [opened_in, moved_to] = [SPACE, OTHER_SPACE].map(|name| hub.spaces().made(name));
     let agent = NewAgent {
         id: AgentId::generate(),
         node: HUB_LABEL.to_owned(),
@@ -1714,7 +1690,7 @@ fn an_agent_is_held_to_where_its_conversation_opened(stored: bool) {
     };
     let mut registry = AgentRegistry::open(&state).unwrap();
     registry
-        .create_in(opened_in, &agent, None, &definition(cwd), now_ms())
+        .create(opened_in, &agent, None, &definition(cwd), now_ms())
         .unwrap();
     let opened = registry
         .bind_conversation(&agent.id, &SessionId::generate(), None, now_ms())

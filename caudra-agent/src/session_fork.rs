@@ -997,8 +997,6 @@ mod tests {
         Projected, ProjectedRows, RuntimeRetry, SessionDatabase, SessionRows, StoredMode,
         StoredPeerControls, StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
     };
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputRef, ToolOutputStore};
     use std::path::Path;
@@ -1007,6 +1005,7 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionLifetime, PermissionRequest};
+    use crate::spaces::tests::space;
     use crate::stored_session::open_stored_session_selective_with_cursor;
     use crate::tools::{BATCH_TOOL_NAME, TASK_TOOL_NAME};
     use crate::{SubagentTaskSpec, TaskCard, TextOutput, ToolOutput};
@@ -1952,16 +1951,7 @@ mod tests {
     fn a_fork_works_in_the_space_of_its_source() {
         let temp = TempDir::new().unwrap();
         let storage = storage(&temp);
-        let space = {
-            let database = SessionDatabase::open_state(&storage).unwrap();
-            let space = NewSpace {
-                name: SPACE.into(),
-                parent: ALL_SPACES,
-                limits: Limits::default(),
-                default_mode: None,
-            };
-            database.spaces().create(space, SPACE).unwrap().id
-        };
+        let space = space(&storage, SPACE);
         let mut source = StoredSession::new(MODEL_SPEC, CWD);
         source.set_space(Some(space));
         source

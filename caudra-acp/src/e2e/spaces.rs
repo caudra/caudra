@@ -13,7 +13,7 @@ use caudra_storage::id::SpaceId;
 use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
-use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+use caudra_storage::spaces::{GENERAL, Space};
 use serde_json::{Value, json};
 use test_case::test_case;
 
@@ -36,7 +36,6 @@ const STORED_CWD: &str = "/project";
 const SPACE: &str = "Release";
 /// A space inside [`SPACE`].
 const INNER: &str = "Hotfix";
-const ACTOR: &str = "test";
 const MODEL_CATEGORY: &str = "model";
 const PROMPT: &str = "Say hello.";
 const REPLY: &str = "Hello.";
@@ -52,17 +51,13 @@ fn only(model: &str) -> Limits {
 
 /// A space whose agents may chat with `model` alone.
 fn space_with(model: &str) -> SpaceId {
-    create(SPACE, ALL_SPACES, only(model))
+    let space = database().spaces().made(SPACE);
+    change(space, |space| space.limits = only(model));
+    space
 }
 
-fn create(name: &str, parent: SpaceId, limits: Limits) -> SpaceId {
-    let space = NewSpace {
-        name: name.to_owned(),
-        parent,
-        limits,
-        default_mode: None,
-    };
-    database().spaces().create(space, ACTOR).unwrap().id
+fn change(space: SpaceId, change: impl FnOnce(&mut Space)) {
+    database().spaces().changed(space, change);
 }
 
 /// A session of `cwd` stored in `space`.
@@ -129,35 +124,20 @@ fn space_after_a_turn(client: &mut Client, sid: &Value) -> Option<SpaceId> {
     database().spaces().session_space(session).unwrap()
 }
 
-#[test]
-fn a_session_works_in_the_space_its_client_named() {
+#[test_case(|space| (json!({META_SPACE: space}), space); "the_space_its_client_named")]
+#[test_case(|_| (json!({}), GENERAL); "general_when_nobody_named_a_space")]
+fn a_session_works_in(named: fn(SpaceId) -> (Value, SpaceId)) {
     isolated(|| {
-        let space = space_with(OFFLINE_SPEC);
+        let (meta, expected) = named(space_with(OFFLINE_SPEC));
         let mut client = Client::opening_on(OFFLINE_SPEC);
         client.initialize();
         let (cwd, script) = client.project(PROJECT);
 
-        let started = start(&mut client, &cwd, json!({META_SPACE: space}));
+        let started = start(&mut client, &cwd, meta);
 
         let sid = &started["result"]["sessionId"];
         script.reply(Reply::Text(REPLY));
-        assert_eq!(space_after_a_turn(&mut client, sid), Some(space));
-    });
-}
-
-#[test]
-fn a_session_works_in_general_when_nobody_named_a_space() {
-    isolated(|| {
-        space_with(OFFLINE_SPEC);
-        let mut client = Client::start();
-        client.initialize();
-        let (cwd, script) = client.project(PROJECT);
-
-        let started = start(&mut client, &cwd, json!({}));
-
-        let sid = &started["result"]["sessionId"];
-        script.reply(Reply::Text(REPLY));
-        assert_eq!(space_after_a_turn(&mut client, sid), Some(GENERAL));
+        assert_eq!(space_after_a_turn(&mut client, sid), Some(expected));
     });
 }
 
@@ -195,12 +175,9 @@ fn a_session_starts_in_the_permission_mode(
 ) {
     isolated(|| {
         let space = space_with(OFFLINE_SPEC);
-        database()
-            .spaces()
-            .update(space, None, ACTOR, |space| {
-                space.default_mode = Some(PermissionMode::Yolo);
-            })
-            .unwrap();
+        change(space, |space| {
+            space.default_mode = Some(PermissionMode::Yolo)
+        });
         let mut client = Client::serving(|models| AcpParams {
             permission_mode: started_with,
             ..params(OFFLINE_SPEC, models)
@@ -274,8 +251,8 @@ fn an_unconfirmed_folder_answers_what_to_ask(open: fn(&mut Client, &Path) -> Val
 #[test]
 fn a_list_of_a_space_holds_its_inner_spaces() {
     isolated(|| {
-        let outer = create(SPACE, ALL_SPACES, Limits::default());
-        let inner = create(INNER, outer, Limits::default());
+        let [outer, inner] = [SPACE, INNER].map(|name| database().spaces().made(name));
+        change(inner, |space| space.parent = Some(outer));
         let saved = |space| stored(space, STORED_CWD);
         let in_outer = (saved(Some(outer)), Some(json!(outer)));
         let in_inner = (saved(Some(inner)), Some(json!(inner)));
@@ -330,10 +307,7 @@ fn a_blocked_model_ends_the_turn_with_its_refusal(
         let mut observer = host.connect();
         let observing = observer.request(SESSION_OBSERVE, json!({"sessionId": sid}));
         observer.response(observing);
-        database()
-            .spaces()
-            .update(space, None, ACTOR, |space| space.limits = limits)
-            .unwrap();
+        change(space, |space| space.limits = limits);
         script.reply(Reply::Refused(blocked(LimitPart::ProviderAccount, ACCOUNT)));
 
         let prompt = client.prompt(sid, PROMPT);

@@ -2939,8 +2939,8 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::SpaceId;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::{ItemSet, Limits};
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, Spaces};
+    use caudra_storage::spaces::limits::ItemSet;
+    use caudra_storage::spaces::{GENERAL, Spaces};
     use ratatui::buffer::Cell;
     use ratatui::style::Modifier;
     use std::fs;
@@ -3114,7 +3114,6 @@ mod tests {
     const NO_SHORT_MODE_MSG: &str = "no width drew the short mode label beside the activity chips";
     /// Longer than the chat name's slot, so the bar has to cut it.
     const LONG_CHAT_NAME: &str = "prowlix-instance-with-a-very-long-name";
-    const SPACE_ACTOR: &str = "test";
     const OUTER_SPACE: &str = "Caudra";
     const SPACE: &str = "Release";
     const LONG_SPACE: &str = "Release candidates for the spring";
@@ -4323,36 +4322,22 @@ mod tests {
         );
     }
 
-    fn space_in(spaces: &Spaces<'_>, parent: SpaceId, name: &str) -> SpaceId {
-        let space = NewSpace {
-            name: name.to_owned(),
-            parent,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        spaces.create(space, SPACE_ACTOR).unwrap().id
-    }
-
     fn limited_general(spaces: &Spaces<'_>) -> SpaceId {
-        spaces
-            .update(GENERAL, None, SPACE_ACTOR, |general| {
-                general.limits.tools = Some(ItemSet::Only([].into()));
-            })
-            .unwrap();
+        spaces.changed(GENERAL, |general| {
+            general.limits.tools = Some(ItemSet::Only([].into()));
+        });
         GENERAL
     }
 
     fn paused_above(spaces: &Spaces<'_>) -> SpaceId {
-        let outer = space_in(spaces, ALL_SPACES, OUTER_SPACE);
-        let inner = space_in(spaces, outer, SPACE);
-        spaces
-            .update(outer, None, SPACE_ACTOR, |space| space.paused = true)
-            .unwrap();
+        let [outer, inner] = [OUTER_SPACE, SPACE].map(|name| spaces.made(name));
+        spaces.changed(inner, |space| space.parent = Some(outer));
+        spaces.changed(outer, |space| space.paused = true);
         inner
     }
 
     fn long_named(spaces: &Spaces<'_>) -> SpaceId {
-        space_in(spaces, ALL_SPACES, LONG_SPACE)
+        spaces.made(LONG_SPACE)
     }
 
     /// What a session sees of the space `set_up` answers with.
@@ -4404,7 +4389,7 @@ mod tests {
     #[test_case(long_named, true; "named_beside_other_chips")]
     #[test_case(|spaces| {
         let space = long_named(spaces);
-        spaces.update(space, None, SPACE_ACTOR, |space| space.paused = true).unwrap();
+        spaces.changed(space, |space| space.paused = true);
         space
     }, false; "paused")]
     fn a_long_space_name_leaves_the_yolo_chip_its_columns(

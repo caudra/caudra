@@ -26,14 +26,14 @@ use crate::fault::{self, Fault};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::memory_collections::Collection;
 use crate::project_identity::ProjectId;
-use crate::project_registry::DecidedBy;
+use crate::project_registry::{DecidedBy, corrupt};
 use crate::scope::Scope;
 use crate::sessions::{
     ItemUse, PermissionMode, SessionDatabase, SessionError, UsedBySession, from_i64, id_from_row,
     query_uses, to_i64,
 };
 use crate::topics::{MAX_TOPIC_BYTES, parse_topic};
-use crate::{StateDir, StorageError};
+use crate::{StateClass, StateDir, StorageError};
 use limits::{Limits, LimitsError, MICROS_PER_USD};
 
 /// The baseline above every space. No work happens in it, and nothing lives
@@ -63,6 +63,8 @@ pub const THIS_NODE: &str = "";
 pub const HUB_ACTOR: &str = "hub";
 /// Who placed the copy that a transfer made, see [`Spaces::hand_on`].
 const TRANSFER_ACTOR: &str = "transfer";
+#[cfg(debug_assertions)]
+const TEST_ACTOR: &str = "test";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
 /// Limits kept outside the tree: the field, how to read each with the two
@@ -462,12 +464,6 @@ impl SpaceSpend {
     }
 }
 
-impl fmt::Display for SpaceSpend {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "${:.2}, {} tokens", self.usd(), self.tokens)
-    }
-}
-
 /// What a space spent on one UTC day, as machines tell each other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -859,7 +855,6 @@ impl HubTree {
     }
 }
 
-/// A space to create.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSpace {
     pub name: String,
@@ -875,7 +870,7 @@ pub struct Spaces<'a> {
 
 /// Whether the machine of `state_dir` has a space besides General.
 pub fn is_divided(state_dir: &StateDir) -> Result<bool, SpaceError> {
-    match SessionDatabase::open_with_spaces(state_dir)? {
+    match SessionDatabase::open_with_spaces(&state_dir.for_class(StateClass::Persistent))? {
         Some(database) => Ok(database.spaces().tree()?.is_divided()),
         None => Ok(false),
     }
@@ -1050,6 +1045,24 @@ impl Spaces<'_> {
             tree.check(&after)?;
             Ok(put(connection, Some(before), after, actor)?)
         })
+    }
+
+    /// Creates the space `name` next to General, for tests.
+    #[cfg(debug_assertions)]
+    pub fn made(&self, name: &str) -> SpaceId {
+        let new = NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        self.create(new, TEST_ACTOR).unwrap().id
+    }
+
+    /// Applies `edit` to the space `id`, for tests.
+    #[cfg(debug_assertions)]
+    pub fn changed(&self, id: SpaceId, edit: impl FnOnce(&mut Space)) {
+        self.update(id, None, TEST_ACTOR, edit).unwrap();
     }
 
     /// Deletes the space `id`, handing what it holds, its inner spaces and its
@@ -2730,19 +2743,6 @@ pub(crate) fn session_space(
     space.flatten().map(|space| parse_space(&space)).transpose()
 }
 
-/// Reads `kind`, `item` and `nullif(blocked_by, '')`, in columns that begin at
-/// `first`.
-pub(crate) fn item_use(row: &Row<'_>, first: usize) -> Result<ItemUse, SessionError> {
-    Ok(ItemUse {
-        kind: row.get(first)?,
-        item: row.get(first + 1)?,
-        blocked_by: row
-            .get::<_, Option<String>>(first + 2)?
-            .map(|space| parse_space(&space))
-            .transpose()?,
-    })
-}
-
 /// As [`Spaces::resolve`] answers it. General is never deleted, so it costs no
 /// read.
 pub(crate) fn resolve(
@@ -2900,13 +2900,6 @@ fn json<T: DeserializeOwned>(
 
 fn encode(value: &impl Serialize) -> Result<String, SessionError> {
     Ok(serde_json::to_string(value).map_err(StorageError::from)?)
-}
-
-fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
-    SessionError::CorruptDatabaseValue {
-        field,
-        reason: error.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -3087,7 +3080,11 @@ mod tests {
 
         space(&database, NAME, GENERAL);
 
-        assert!(is_divided(&state).unwrap());
+        let volatile = tempdir().unwrap();
+        let ephemeral = StateDir::split(volatile.path().into(), directory.path().into());
+        for state in [state, ephemeral] {
+            assert!(is_divided(&state).unwrap());
+        }
         assert_eq!(settled(), None);
     }
 
@@ -3174,10 +3171,7 @@ mod tests {
             )
             .unwrap();
         let caudra = space(&database, "Caudra", ALL_SPACES);
-        database
-            .spaces()
-            .update(caudra, None, ACTOR, |space| space.limits = limits("high"))
-            .unwrap();
+        edit(&database, caudra, |space| space.limits = limits("high"));
         if managed {
             manage(&database);
         }
@@ -3422,16 +3416,10 @@ mod tests {
     fn edits_made_together_fail_together() {
         let (_directory, database) = database();
         let spaces = database.spaces();
-        let new = |parent| NewSpace {
-            name: "Caudra".into(),
-            parent,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let refused: Result<(), SpaceError> = spaces.atomically(|spaces| {
-            let created = spaces.create(new(ALL_SPACES), ACTOR)?;
+            let created = spaces.create(new("Caudra"), ACTOR)?;
             assert!(spaces.tree()?.get(created.id).is_some());
-            spaces.create(new(ALL_SPACES), ACTOR).map(|_| ())
+            spaces.create(new("Caudra"), ACTOR).map(|_| ())
         });
         assert!(matches!(refused, Err(SpaceError::NameTaken(_))));
         assert_eq!(spaces.tree().unwrap(), SpaceTree::default());
@@ -3443,15 +3431,7 @@ mod tests {
         let outer = space(&database, "Caudra", ALL_SPACES);
         space(&database, "caudra", outer);
         assert!(matches!(
-            database.spaces().create(
-                NewSpace {
-                    name: "CAUDRA".into(),
-                    parent: ALL_SPACES,
-                    limits: Limits::default(),
-                    default_mode: None,
-                },
-                ACTOR,
-            ),
+            database.spaces().create(new("CAUDRA"), ACTOR),
             Err(SpaceError::NameTaken(_))
         ));
     }
@@ -3680,9 +3660,7 @@ mod tests {
         let inner = space(&database, "caudra", doomed);
         let heir = space(&database, "Client", ALL_SPACES);
         let spaces = database.spaces();
-        spaces
-            .update(doomed, None, ACTOR, |space| space.parent = Some(heir))
-            .unwrap();
+        edit(&database, doomed, |space| space.parent = Some(heir));
 
         spaces.delete(doomed, heir, ACTOR).unwrap();
 

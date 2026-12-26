@@ -1124,7 +1124,7 @@ fn linked_messaging(
 /// startup instead of leaving scripts to address an unnamed session.
 fn reserve_launch_name(host: &PeerHost, session: &mut AppSession, name: &str) -> Result<()> {
     let handle = parse_handle(name).map_err(|error| eyre!(error))?;
-    smol::block_on(host.reserve_in(session.id, &handle, session.space().unwrap_or(GENERAL)))
+    smol::block_on(host.reserve_handle(session.id, &handle, session.space().unwrap_or(GENERAL)))
         .map_err(|error| eyre!(error))?;
     session.meta.peer_controls.get_or_insert_default().handle = Some(handle);
     if setup::session_history_head(session).is_none() {
@@ -1158,7 +1158,7 @@ fn join_launch_groups(host: &PeerHost, session: &mut AppSession, groups: &[Strin
     if groups.is_empty() {
         return Ok(());
     }
-    smol::block_on(host.check_groups_in(groups, session.space().unwrap_or(GENERAL)))
+    smol::block_on(host.check_groups(groups, session.space().unwrap_or(GENERAL)))
         .map_err(|error| eyre!(error))?;
     let current = session
         .meta
@@ -2390,8 +2390,8 @@ mod tests {
     use caudra_storage::project_identity::ProjectId;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
+    use caudra_storage::spaces::ItemKind;
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
     use caudra_ui::SessionAddress;
@@ -3000,15 +3000,8 @@ mod tests {
             fs::create_dir(storage.path()).unwrap();
             fs::create_dir(&folder).unwrap();
             let database = SessionDatabase::open_state(&storage).unwrap();
-            let [outer, other] = [OUTER_SPACE, OTHER_SPACE].map(|name| {
-                let space = NewSpace {
-                    name: name.to_owned(),
-                    parent: ALL_SPACES,
-                    limits: Limits::default(),
-                    default_mode: None,
-                };
-                database.spaces().create(space, TEST_MODEL).unwrap().id
-            });
+            let [outer, other] =
+                [OUTER_SPACE, OTHER_SPACE].map(|name| database.spaces().made(name));
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             session.set_space(Some(outer));
             session.save(&storage).unwrap();
@@ -3465,8 +3458,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.to_string(), INJECTED_CONFIG_FAILURE);
         drop(resolved);
-        let restored =
-            resolve_sessions(true, None, TEST_MODEL, &destination, None, &storage).unwrap();
+        let restored = continued(&destination, &storage).unwrap();
         assert_eq!(
             restored
                 .tabs
@@ -4017,32 +4009,20 @@ mod tests {
         );
     }
 
+    /// What `--continue` opens in `folder`.
+    fn continued(folder: &Path, storage: &StateDir) -> Result<ResolvedSessions> {
+        resolve_sessions(true, None, TEST_MODEL, folder, None, storage)
+    }
+
     #[test]
     fn continue_does_not_fall_back_when_latest_session_is_active() {
         let temp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let mut session = AppSession::new(TEST_MODEL, "/project");
         session.save(&storage).unwrap();
-        let first = resolve_sessions(
-            true,
-            None,
-            TEST_MODEL,
-            Path::new("/project"),
-            None,
-            &storage,
-        )
-        .unwrap();
+        let first = continued(Path::new("/project"), &storage).unwrap();
 
-        let error = resolve_sessions(
-            true,
-            None,
-            TEST_MODEL,
-            Path::new("/project"),
-            None,
-            &storage,
-        )
-        .err()
-        .unwrap();
+        let error = continued(Path::new("/project"), &storage).err().unwrap();
 
         assert!(error.to_string().contains("already open"), "{error}");
         drop(first);
@@ -4070,8 +4050,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved =
-            resolve_sessions(true, None, TEST_MODEL, &workspace, None, &storage).unwrap();
+        let resolved = continued(&workspace, &storage).unwrap();
 
         assert_eq!(
             resolved
@@ -4207,8 +4186,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved =
-            resolve_sessions(true, None, TEST_MODEL, &workspace, None, &storage).unwrap();
+        let resolved = continued(&workspace, &storage).unwrap();
 
         assert_eq!(resolved.tabs.len(), 1);
         assert_eq!(resolved.tabs[0].session.id, newest);

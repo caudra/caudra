@@ -896,7 +896,7 @@ impl Hub {
         };
         AgentRegistry::open(&state)
             .unwrap()
-            .create_in(
+            .create(
                 owner,
                 &agent,
                 Some("peer_sleeper"),

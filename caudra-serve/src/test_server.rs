@@ -25,8 +25,9 @@ use caudra_agent::worktree::Backend;
 use caudra_docs::Library;
 use caudra_integrations::transport::{Request, Response, Transport, TransportError};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE, SessionLease};
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE, SessionDatabase, SessionLease};
+use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
 use flate2::read::GzDecoder;
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1085,6 +1086,18 @@ pub(crate) fn private_dir() -> TempDir {
     #[cfg(unix)]
     fs::set_permissions(dir.path(), Permissions::from_mode(PRIVATE_MODE)).unwrap();
     dir
+}
+
+/// Lets `space` spend `usd` a day.
+pub(crate) fn set_budget(state: &StateDir, space: SpaceId, usd: f64) {
+    let budget = Budget {
+        usd: Some(usd),
+        tokens: None,
+        per: BudgetPeriod::Day,
+    };
+    let database = SessionDatabase::open_state(state).unwrap();
+    let spaces = database.spaces();
+    spaces.changed(space, |space| space.limits.budget = Some(budget));
 }
 
 pub(crate) fn no_status() -> StatusFeed {

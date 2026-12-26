@@ -12,9 +12,8 @@ import { SpacesPage } from "#web/spaces/spaces-page"
 import { toastsFromNow } from "#web/test/toasts"
 import type { LinkedNode } from "@/nodes/api"
 import type { SpacesView } from "@/spaces/api"
-import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { TEST_PAGE } from "@/test/page"
-import type { SpacesHub } from "@/test/spaces"
+import { StoreContext, type AppStore } from "@/store"
+import { storeOn, type SpacesHub } from "@/test/spaces"
 
 /** More turns than any chain of answers and renders of these tests takes. */
 const TURNS = 20
@@ -31,10 +30,19 @@ export const cutAfter = (space: string, within: ParentNode = document) =>
   [...within.querySelectorAll(".truncate")].filter(({ textContent }) => textContent === space).map(({ parentElement }) => parentElement!.lastElementChild!.textContent)
 export const saveButton = () => testId("space-edit-save") as HTMLButtonElement
 export const openTab = () => document.querySelector<HTMLElement>('[role="tabpanel"][data-state="active"]')
+/** The box of the tool `name` in the form of a limit. */
+export const nameBox = (name: string) => document.querySelector<HTMLElement>(`[data-testid="set-name"][data-name="${name}"]`)
 export const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name) ?? null
 
 export async function flush() {
   for (let turn = 0; turn < TURNS; turn++) await act(async () => undefined)
+}
+
+/** The page while its store holds `spaces`. */
+export async function htmlWith(store: AppStore, spaces: SpacesView | null) {
+  await act(async () => store.setState({ spaces }))
+  await flush()
+  return document.body.innerHTML
 }
 
 /** Lets the spaces of `hub` become `view` elsewhere, and the page read them. */
@@ -98,16 +106,7 @@ export function toastsSaid() {
 /** Renders `children` at the address `at` of a browser whose hub answers as `hub` and links `nodes`. Timers stand still
  * but for `pause`. */
 export async function mount(hub: SpacesHub, children: ReactNode, { at = "/", nodes = [] }: { at?: string; nodes?: LinkedNode[] } = {}) {
-  const store = createAppStore({
-    page: TEST_PAGE,
-    fetch: hub.fetch,
-    storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
-    openSocket: () => new Promise(() => undefined),
-    route: { read: () => null, write: () => undefined },
-    schedule: (run) => queueMicrotask(run),
-    newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined,
-  })
+  const store = storeOn(hub)
   store.setState({ nodeListing: { kind: "listed", nodes } })
   await store.getState().refreshSpaces()
   const router = appRouter(createMemoryHistory({ initialEntries: [at] }))

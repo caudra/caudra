@@ -28,12 +28,12 @@ use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
 use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
-    ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Revision, Space,
-    SpaceError, SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
+    ALL_SPACES, Access, Change, ItemKind, NewSpace, PATH_SEPARATOR, Revision, Space, SpaceError,
+    SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
 };
-use caudra_storage::{StateClass, StateDir};
+use caudra_storage::{StateClass, StateDir, present};
 use color_eyre::eyre;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
@@ -165,15 +165,9 @@ pub struct SpaceChange {
     pub parent: Option<SpaceId>,
     pub limits: Option<Limits>,
     /// `Some(None)` leaves the mode to the machine.
-    #[serde(deserialize_with = "sent_mode")]
+    #[serde(deserialize_with = "present")]
     pub default_mode: Option<Option<PermissionMode>>,
     pub paused: Option<bool>,
-}
-
-fn sent_mode<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<PermissionMode>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 /// What an [`edit`] did, or would do.
@@ -506,7 +500,10 @@ impl<'a> Editor<'a> {
                     let elsewhere =
                         *kind == ItemKind::Computer && item.parse::<ComputerId>().is_ok();
                     if self.known(*kind, item).is_none() && !elsewhere {
-                        return Err(unknown(before, *kind, item));
+                        return Err(OwnerError::Unknown {
+                            kind: *kind,
+                            item: before.name(item),
+                        });
                     }
                     if *kind == ItemKind::Project && access == Some(Access::Home) {
                         projects.push(item.parse().map_err(unreadable)?);
@@ -745,18 +742,6 @@ impl<'a> Editor<'a> {
             _ => held.item.as_str().into(),
         }
     }
-}
-
-/// The error for an item that is not here. A topic or a secret of another space
-/// goes by the path of that space, as people name it.
-fn unknown(tree: &SpaceTree, kind: ItemKind, key: &str) -> OwnerError {
-    let (space, name) = split_scoped(key);
-    let item = if space == GENERAL {
-        name.to_owned()
-    } else {
-        format!("{}{PATH_SEPARATOR}{name}", tree.path(space))
-    };
-    OwnerError::Unknown { kind, item }
 }
 
 /// The kind and the name of the model whose spend a session files under `key`.
@@ -1332,7 +1317,7 @@ mod tests {
         load_remembered_secret, remembered_path, save_remembered_secret,
     };
     use caudra_storage::sessions::{SessionLease, StoredTokenUsage};
-    use caudra_storage::spaces::DaySpend;
+    use caudra_storage::spaces::{DaySpend, GENERAL};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, from_value, json};
@@ -1665,9 +1650,9 @@ mod tests {
     fn managed(hub: &Fixture) -> StateDir {
         let machine = StateDir::from_path(hub.state.path().with_file_name(MACHINE));
         let database = open(&machine).unwrap();
+        let spaces = database.spaces();
         for mode in [Some(PermissionMode::Ask), None] {
-            let set = |space: &mut Space| space.default_mode = mode;
-            database.spaces().update(GENERAL, None, ACTOR, set).unwrap();
+            spaces.changed(GENERAL, |space| space.default_mode = mode);
         }
         follow(hub, &machine);
         machine
@@ -2286,7 +2271,7 @@ mod tests {
         };
         let mut agents = AgentRegistry::open(state).unwrap();
         agents
-            .create_in(space, &agent, Some(ALIAS), &definition, 0)
+            .create(space, &agent, Some(ALIAS), &definition, 0)
             .unwrap();
         agent.id
     }
@@ -2382,12 +2367,9 @@ mod tests {
     fn history_ends_with_the_page_that_has_the_first_change() {
         let fixture = Fixture::new(DecidedBy::Operator);
         let database = open(&fixture.state).unwrap();
+        let spaces = database.spaces();
         for number in 0..HISTORY_PAGE {
-            let paused = |space: &mut Space| space.paused = number % 2 == 0;
-            database
-                .spaces()
-                .update(fixture.home, None, ACTOR, paused)
-                .unwrap();
+            spaces.changed(fixture.home, |space| space.paused = number % 2 == 0);
         }
         let first = history(&fixture.state, None, None).unwrap();
         assert_eq!((first.changes.len(), first.more), (HISTORY_PAGE, true));
@@ -2429,11 +2411,7 @@ mod tests {
         let fixture = Fixture::new(DecidedBy::Operator);
         let database = open(&fixture.state).unwrap();
         let spaces = database.spaces();
-        spaces
-            .update(fixture.other, None, ACTOR, |space| {
-                space.parent = Some(fixture.home)
-            })
-            .unwrap();
+        spaces.changed(fixture.other, |space| space.parent = Some(fixture.home));
         for space in [fixture.home, fixture.other] {
             spaces.charge(space, SpaceSpend::new(1.5, 10)).unwrap();
         }
@@ -2444,10 +2422,9 @@ mod tests {
             tokens: 5,
         };
         spaces.take_spend(MACHINE, &[last_week]).unwrap();
-        let budget = |space: &mut Space| {
+        spaces.changed(fixture.home, |space| {
             space.limits = from_value(json!({"budget": {"tokens": 100, "per": "week"}})).unwrap()
-        };
-        spaces.update(fixture.home, None, ACTOR, budget).unwrap();
+        });
 
         let tree = spaces.tree().unwrap();
         let spent = [fixture.home, fixture.other].map(|space| {

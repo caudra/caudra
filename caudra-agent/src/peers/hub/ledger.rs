@@ -35,7 +35,7 @@ use super::super::{
     STATUS_REJECTED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, THREAD_FULL,
     THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_THREAD, WorkAction, audience_members,
     check_publication, forget_shared_handles, handle_address, lock, parse_handle_address,
-    recipient_room, subscribed,
+    recipient_room, split_agent, subscribed,
 };
 use super::command::{HubHistory, NO_HUB_HISTORY, rows, show_recipients};
 use super::owner::{OwnerParticipant, owner_target};
@@ -442,7 +442,7 @@ fn run_work(
                 ..WorkFilter::default()
             };
             WorkAnswer::Items {
-                items: log.work_in(space, &filter, None, rows(limit))?,
+                items: log.work(Some(space), &filter, None, rows(limit))?,
                 cut: false,
             }
         }
@@ -466,7 +466,7 @@ fn run_work(
                 ..WorkFilter::default()
             };
             WorkAnswer::Items {
-                items: log.work_in(space, &filter, Some(after), rows(limit))?,
+                items: log.work_changed_after(space, &filter, after, rows(limit))?,
                 cut: false,
             }
         }
@@ -577,7 +577,7 @@ fn run_read(
         }
         HistoryRead::Channels => HistoryAnswer::Channels {
             channels: log
-                .channels_in(session, Some(space))?
+                .channels(session, space)?
                 .into_iter()
                 .filter_map(|mut row| {
                     if let MessageChannel::Topic(key) = &mut row.channel {
@@ -1462,10 +1462,7 @@ impl<S: MailStore> RouterState<S> {
     ) -> Option<String> {
         if let Some(address) = target.strip_prefix(HANDLE_PREFIX) {
             let address = parse_handle_address(address).ok()?;
-            let (alias, agent) = match address.split_once(AGENT_SEPARATOR) {
-                Some((alias, id)) => (alias, Some(id.parse::<AgentId>().ok()?)),
-                None => (address.as_str(), None),
-            };
+            let (alias, agent) = split_agent(&address).ok()?;
             let key = self.alias_for(viewer, alias, agent).ok()?;
             return match self.store.resolve(&key, agent.as_ref()) {
                 Ok(Resolution::Agent { agent, .. }) => Some(agent.node),

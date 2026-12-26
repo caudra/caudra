@@ -122,7 +122,6 @@ impl ResolvedProviderAccount {
         )
     }
 
-    /// Refuses this account when `limits` block it.
     pub fn check(&self, limits: &EffectiveLimits) -> Result<(), Blocked> {
         let lent = match &self.source {
             CredentialSource::Hub {

@@ -292,7 +292,7 @@ pub(crate) mod tests {
     use caudra_storage::sessions::{RuntimeRetry, StoredTokenUsage};
     use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionRecord};
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{DaySpend, GENERAL, NewSpace, SpaceError, Spaces};
+    use caudra_storage::spaces::{DaySpend, GENERAL, SpaceError, Spaces};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, from_value, json};
@@ -401,14 +401,11 @@ pub(crate) mod tests {
 
     /// Creates a space inside the one of the fixture's project.
     fn inner(fixture: &Fixture) -> SpaceId {
-        let space = NewSpace {
-            name: INNER.to_owned(),
-            parent: fixture.home,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = open(&fixture.state).unwrap();
-        database.spaces().create(space, ACTOR).unwrap().id
+        let spaces = database.spaces();
+        let inner = spaces.made(INNER);
+        spaces.changed(inner, |space| space.parent = Some(fixture.home));
+        inner
     }
 
     #[test_case(&[SHELL; 6], true; "six_alike")]

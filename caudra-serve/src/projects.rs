@@ -3538,8 +3538,7 @@ mod tests {
         OpenSession, PermissionMode, Session, SessionDatabase, SessionError, SessionLease,
         TitleSource,
     };
-    use caudra_storage::spaces::limits::Limits as SpaceLimits;
-    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
     use caudra_storage::worktrees;
     use caudra_storage::{StateDir, now_epoch};
     #[cfg(unix)]
@@ -5814,16 +5813,6 @@ mod tests {
         bound
     }
 
-    fn space(database: &SessionDatabase, name: &str) -> SpaceId {
-        let new = NewSpace {
-            name: name.into(),
-            parent: ALL_SPACES,
-            limits: SpaceLimits::default(),
-            default_mode: None,
-        };
-        database.spaces().create(new, SPACES_ACTOR).unwrap().id
-    }
-
     #[test_case(Fixture::new, bound_folder ; "a_lasting_server")]
     #[test_case(Fixture::ephemeral, bound_folder ; "an_ephemeral_server")]
     #[test_case(Fixture::new, bound_bare ; "a_bare_repository")]
@@ -5846,13 +5835,11 @@ mod tests {
             assert!(listed[&unbound].is_empty());
         };
 
-        spaces
-            .update(GENERAL, None, SPACES_ACTOR, |general| {
-                general.limits.effort = Some(EFFORT.into());
-            })
-            .unwrap();
+        spaces.changed(GENERAL, |general| {
+            general.limits.effort = Some(EFFORT.into());
+        });
         named(&[]);
-        let [other, home] = [OTHER_SPACE, SPACE].map(|name| space(&database, name));
+        let [other, home] = [OTHER_SPACE, SPACE].map(|name| spaces.made(name));
         named(&[GENERAL]);
         spaces
             .set_home(ItemKind::Project, &item, home, SPACES_ACTOR)
@@ -5870,7 +5857,8 @@ mod tests {
         let (root, _) = bound_folder(&fixture);
         fixture.session_in(&root);
         let state = fixture.saved_state();
-        space(&SessionDatabase::open_state(&state).unwrap(), SPACE);
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database.spaces().made(SPACE);
         let listed = || {
             let project = fixture.only_project();
             (project.spaces, project.sessions[0].space)

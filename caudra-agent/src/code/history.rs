@@ -999,8 +999,7 @@ mod tests {
     use caudra_storage::id::SessionRef;
     use caudra_storage::paths::canonicalize_clean;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1299,14 +1298,8 @@ mod tests {
 
     fn leave_general(state: &StateDir, session: SessionId) {
         let database = SessionDatabase::open_state(state).unwrap();
-        let space = NewSpace {
-            name: "Release".into(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let spaces = database.spaces();
-        let elsewhere = spaces.create(space, "test").unwrap().id;
+        let elsewhere = spaces.made("Release");
         spaces.move_sessions(&[session], elsewhere, "test").unwrap();
     }
 

@@ -28,8 +28,8 @@ use caudra_storage::StateDir;
 use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
 use caudra_storage::commission_spans::SpanKind;
 use caudra_storage::id::{
-    AgentId, CommissionId, PREFIX_SEPARATOR, PeerMessage, PeerMessageId, PeerName, PeerNameId,
-    SessionId, SlugKind, SpaceId, canonical_slug,
+    AgentId, CommissionId, IdParseError, PREFIX_SEPARATOR, PeerMessage, PeerMessageId, PeerName,
+    PeerNameId, SessionId, SlugKind, SpaceId, canonical_slug,
 };
 use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
@@ -1468,14 +1468,6 @@ impl WireMode {
     }
 }
 
-fn permission_name(mode: &PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Ask => "ask",
-        PermissionMode::Auto => "auto",
-        PermissionMode::Yolo => "yolo",
-    }
-}
-
 fn parse_permission(value: &str) -> Option<PermissionMode> {
     [
         PermissionMode::Ask,
@@ -1483,7 +1475,7 @@ fn parse_permission(value: &str) -> Option<PermissionMode> {
         PermissionMode::Yolo,
     ]
     .into_iter()
-    .find(|mode| permission_name(mode) == value)
+    .find(|mode| mode.as_str() == value)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1643,7 +1635,7 @@ impl Sender {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             mode: self.mode.as_str().into(),
-            permission: permission_name(&self.permission_mode).into(),
+            permission: self.permission_mode.as_str().into(),
             external: self.external,
             hook: self.hook.clone(),
             node: self.node.as_ref().map(|node| node.id.clone()),
@@ -1909,6 +1901,15 @@ pub fn parse_handle_address(value: &str) -> Result<String, String> {
         .filter(|parsed| parsed.to_string() == agent)
         .ok_or_else(|| INVALID_AGENT.to_owned())?;
     Ok(format!("{handle}{AGENT_SEPARATOR}{agent}"))
+}
+
+/// The name in `address` and the agent it ends in, if any, as in
+/// `name#agt_...`.
+fn split_agent(address: &str) -> Result<(&str, Option<AgentId>), IdParseError> {
+    match address.split_once(AGENT_SEPARATOR) {
+        Some((name, agent)) => Ok((name, Some(agent.parse()?))),
+        None => Ok((address, None)),
+    }
 }
 
 fn handle_in_use(handle: &str) -> String {
@@ -2427,7 +2428,7 @@ impl PeerHost {
         space: SpaceContext,
     ) -> PeerSession {
         let session_id = SessionId::generate();
-        self.reserve_in(session_id, handle, space.held().space())
+        self.reserve_handle(session_id, handle, space.held().space())
             .await
             .unwrap();
         let session = self
@@ -2479,92 +2480,40 @@ impl PeerHost {
         })
     }
 
+    /// [`Self::register_with_controls`] with nothing stored.
+    #[cfg(debug_assertions)]
     pub fn register(&self, descriptor: PeerDescriptor) -> Result<PeerSession, String> {
         self.register_with_controls(descriptor, &MessagingConfig::default(), None)
     }
 
+    /// [`Self::register_in`] for a session without an agent or a screener.
+    #[cfg(debug_assertions)]
     pub fn register_with_controls(
         &self,
         descriptor: PeerDescriptor,
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
     ) -> Result<PeerSession, String> {
-        self.register_as(
-            descriptor,
-            messaging,
-            controls,
-            None,
-            None,
-            SpaceContext::detached(),
-        )
-    }
-
-    /// [`Self::register_with_controls`], or [`Self::register_agent`] for
-    /// `agent`, for a session that screens what it receives through
-    /// `screener` from the moment it registers.
-    #[cfg(all(test, unix))]
-    pub(crate) fn register_screened(
-        &self,
-        descriptor: PeerDescriptor,
-        messaging: &MessagingConfig,
-        controls: Option<StoredPeerControls>,
-        agent: Option<&PeerAgent>,
-        screener: ScreenerSource,
-    ) -> Result<PeerSession, String> {
         self.register_in(
             descriptor,
             messaging,
             controls,
-            agent,
-            Some(screener),
+            None,
+            None,
             SpaceContext::detached(),
         )
     }
 
-    pub(crate) fn register_in(
-        &self,
-        descriptor: PeerDescriptor,
-        messaging: &MessagingConfig,
-        controls: Option<StoredPeerControls>,
-        agent: Option<&PeerAgent>,
-        screener: Option<ScreenerSource>,
-        space: SpaceContext,
-    ) -> Result<PeerSession, String> {
-        let Some(agent) = agent else {
-            return self.register_as(descriptor, messaging, controls, None, screener, space);
-        };
-        let controls = agent_controls(controls, agent);
-        self.register_as(
-            descriptor,
-            messaging,
-            Some(controls),
-            Some(agent.id),
-            screener,
-            space,
-        )
-    }
-
-    /// [`Self::register_with_controls`] for a session that runs as the
-    /// persistent `agent` in `space`, which the hub matches its wakes and
-    /// queued mail to. The inbound policy the agent's revision sets replaces
-    /// the stored one, and the agent's alias the stored name.
-    pub fn register_agent(
-        &self,
-        descriptor: PeerDescriptor,
-        messaging: &MessagingConfig,
-        controls: Option<StoredPeerControls>,
-        agent: &PeerAgent,
-        space: SpaceContext,
-    ) -> Result<PeerSession, String> {
-        self.register_in(descriptor, messaging, controls, Some(agent), None, space)
-    }
-
-    fn register_as(
+    /// Registers a session in `space`, which screens what it receives through
+    /// `screener` from the start. The hub matches wakes and queued mail to the
+    /// persistent `agent` it runs as. The inbound policy the agent's revision
+    /// sets replaces the stored one, and the agent's alias the stored name.
+    pub fn register_in(
         &self,
         mut descriptor: PeerDescriptor,
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
-        agent: Option<AgentId>,
+        agent: Option<&PeerAgent>,
         screener: Option<ScreenerSource>,
         space: SpaceContext,
     ) -> Result<PeerSession, String> {
@@ -2577,7 +2526,11 @@ impl PeerHost {
             .project_inbound
             .clone()
             .unwrap_or(InboundPolicy::Accept);
-        let controls = controls.unwrap_or_default();
+        let controls = match agent {
+            Some(agent) => agent_controls(controls, agent),
+            None => controls.unwrap_or_default(),
+        };
+        let agent = agent.map(|agent| agent.id);
         validate_patterns(&controls.topics)?;
         check_memberships(&controls.groups)?;
         let inbound_override = controls
@@ -2700,11 +2653,7 @@ impl PeerHost {
 
     /// Claims `handle` for `session` before it registers, so a conflict can stop
     /// startup. The session's [`PeerSession::claim_handle`] takes the claim over.
-    pub async fn reserve_handle(&self, session: SessionId, handle: &str) -> Result<(), String> {
-        self.reserve_in(session, handle, GENERAL).await
-    }
-
-    pub async fn reserve_in(
+    pub async fn reserve_handle(
         &self,
         session: SessionId,
         handle: &str,
@@ -3031,12 +2980,7 @@ impl PeerSession {
             )
         };
         let session = self.session_id();
-        let space = self
-            .0
-            .space
-            .current()
-            .map_err(|error| error.to_string())?
-            .space();
+        let space = self.0.current_space()?;
         let stored = [(chosen, None), (derived, Some(NameSource::Title))];
         let mut passed_over = None;
         let mut claimed = None;
@@ -3104,12 +3048,7 @@ impl PeerSession {
             return Ok(());
         };
         let session = self.session_id();
-        let space = self
-            .0
-            .space
-            .current()
-            .map_err(|error| error.to_string())?
-            .space();
+        let space = self.0.current_space()?;
         let conflicted = lock(&self.0.state).conflicted.clone();
         let candidates = candidates.filter(|(handle, _)| !conflicted.contains(handle));
         for (handle, source) in candidates {
@@ -3151,12 +3090,7 @@ impl PeerSession {
             )
         };
         let session = self.session_id();
-        let space = self
-            .0
-            .space
-            .current()
-            .map_err(|error| error.to_string())?
-            .space();
+        let space = self.0.current_space()?;
         let claim = derived_handles(Some(&label), &project_label(&cwd), session)
             .filter(|(candidate, _)| candidate != handle && !conflicted.contains(candidate))
             .find_map(|(candidate, source)| {
@@ -3315,11 +3249,9 @@ impl PeerSession {
 
     /// Where this session's mail goes, as the setup check reads it.
     pub async fn hub_reach(&self) -> HubReach {
-        match self.0.space.current() {
-            Ok(view) => self.0.host.hub_reach(self.session_id(), view.space()).await,
-            Err(error) => HubReach::Failed {
-                reason: error.to_string(),
-            },
+        match self.0.current_space() {
+            Ok(space) => self.0.host.hub_reach(self.session_id(), space).await,
+            Err(reason) => HubReach::Failed { reason },
         }
     }
 
@@ -3329,10 +3261,7 @@ impl PeerSession {
         let mut directory = self
             .0
             .host
-            .discover(
-                self.session_id(),
-                self.0.space.current().map_err(|e| e.to_string())?.space(),
-            )
+            .discover(self.session_id(), self.0.current_space()?)
             .await?;
         lock(&self.0.state).ensure_open()?;
         directory
@@ -3505,10 +3434,8 @@ impl PeerSession {
     /// A name qualified with an agent reaches only that agent.
     async fn resolve_handle(&self, handle: &str) -> Result<Destination, SendFailure> {
         let address = parse_handle_address(handle).map_err(SendFailure::invalid)?;
-        let (handle, agent) = match address.split_once(AGENT_SEPARATOR) {
-            Some((handle, agent)) => (handle, agent.parse::<AgentId>().ok()),
-            None => (address.as_str(), None),
-        };
+        let (handle, agent) =
+            split_agent(&address).map_err(|error| SendFailure::invalid(error.to_string()))?;
         let unknown = |reason| SendFailure::new(SendFailureKind::UnknownRecipient, reason);
         if lock(&self.0.state).claimed_handle().as_deref() == Some(handle)
             && agent.is_none_or(|agent| self.0.agent == Some(agent))
@@ -3605,11 +3532,7 @@ impl PeerSession {
             let issued = if let Some(previous) = previous {
                 if let Some(receipt) = &previous.receipt
                     && settles(&receipt.status)
-                    && self
-                        .0
-                        .space
-                        .current()
-                        .is_ok_and(|view| !view.tree().is_divided())
+                    && self.0.undivided()
                 {
                     return Ok(receipt.clone());
                 }
@@ -3849,15 +3772,7 @@ impl PeerSession {
             && previous.issued.reusable(request, &fingerprint, epoch)?
         {
             return Ok(match previous.settled() {
-                Some(settled)
-                    if self
-                        .0
-                        .space
-                        .current()
-                        .is_ok_and(|view| !view.tree().is_divided()) =>
-                {
-                    Err(settled.clone())
-                }
+                Some(settled) if self.0.undivided() => Err(settled.clone()),
                 _ => Ok(Prepared {
                     delivery: previous.delivery(text),
                     epoch,
@@ -5170,6 +5085,19 @@ impl SessionState {
 }
 
 impl SessionInner {
+    /// The space the session works in now.
+    fn current_space(&self) -> Result<SpaceId, String> {
+        let view = self.space.current().map_err(|error| error.to_string())?;
+        Ok(view.space())
+    }
+
+    /// Whether General is known to be the only space.
+    fn undivided(&self) -> bool {
+        self.space
+            .current()
+            .is_ok_and(|view| !view.tree().is_divided())
+    }
+
     fn close(&self) {
         let released = self.close_locked(&mut lock(&self.state));
         self.mark_released(released);
@@ -5782,10 +5710,7 @@ impl HostInner {
                 .values()
                 .filter_map(Weak::upgrade)
                 .any(|session| {
-                    session
-                        .space
-                        .current()
-                        .is_ok_and(|view| view.space() == space)
+                    session.current_space() == Ok(space)
                         && lock(&session.state).claimed_handle().as_deref() == Some(handle)
                 })
     }
@@ -5880,7 +5805,7 @@ impl HostInner {
         sessions
             .iter()
             .filter_map(|session| {
-                let space = session.space.current().ok()?.space();
+                let space = session.current_space().ok()?;
                 let state = lock(&session.state);
                 state.open.then(|| PeerInfo {
                     space: (space != GENERAL).then_some(space),
@@ -6054,6 +5979,7 @@ mod tests {
     use caudra_storage::sessions::{
         DEFAULT_TITLE, PermissionMode, StoredInboundPolicy, StoredPeerControls,
     };
+    use caudra_storage::spaces::GENERAL;
     use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
     use tempfile::{Builder, TempDir};
@@ -8891,12 +8817,12 @@ mod tests {
             let second = host(directory.path());
             let descriptor = descriptor(directory.path(), InboundPolicy::Auto);
             first
-                .reserve_handle(descriptor.session_id, HANDLE)
+                .reserve_handle(descriptor.session_id, HANDLE, GENERAL)
                 .await
                 .unwrap();
             assert_eq!(
                 second
-                    .reserve_handle(SessionId::generate(), HANDLE)
+                    .reserve_handle(SessionId::generate(), HANDLE, GENERAL)
                     .await
                     .unwrap_err(),
                 format!("{}; {ALIAS_HELD} {LOOPBACK_LABEL}", handle_in_use(HANDLE))
@@ -8905,7 +8831,7 @@ mod tests {
             holder.claim_handle().unwrap();
             assert!(lock(&first.0.reserved).is_empty());
             let conflict = second
-                .reserve_handle(SessionId::generate(), HANDLE)
+                .reserve_handle(SessionId::generate(), HANDLE, GENERAL)
                 .await
                 .unwrap_err();
             assert!(conflict.contains(&descriptor.name), "{conflict}");

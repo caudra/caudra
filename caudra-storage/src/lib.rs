@@ -133,6 +133,7 @@ pub use sessions::{
 
 #[cfg(unix)]
 use rustix::process::getuid;
+use serde::{Deserialize, Deserializer};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -877,6 +878,14 @@ pub fn format_integer(value: u64) -> String {
         grouped.push(digit);
     }
     grouped
+}
+
+/// Reads a field that was sent, as `Some(None)` when it holds `null`. With
+/// `#[serde(default)]` it is `None` when left out.
+pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]

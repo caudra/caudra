@@ -4,8 +4,7 @@ use caudra_agent::secrets::scope::save_remembered;
 use caudra_config::decisions::DecisionFeatures;
 use caudra_storage::id::SpaceId;
 use caudra_storage::secrets::load_remembered_secret;
-use caudra_storage::spaces::limits::Limits;
-use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, scoped};
+use caudra_storage::spaces::{GENERAL, scoped};
 use test_case::test_case;
 
 const PEER_TOPICS_COMMAND: &str = "/topics subscribe ci.*";
@@ -2497,14 +2496,8 @@ impl SecondSpace {
         app.shell_env.config_path = Some(temp.path().join(Self::CONFIG_FILE));
         app.state.session_mut().set_space(Some(GENERAL));
         app.state.session_mut().save(&storage).unwrap();
-        let client = NewSpace {
-            name: "Client".to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(&storage).unwrap();
-        let space = database.spaces().create(client, Self::ACTOR).unwrap().id;
+        let space = database.spaces().made("Client");
         Self {
             _temp: temp,
             _writer: writer,

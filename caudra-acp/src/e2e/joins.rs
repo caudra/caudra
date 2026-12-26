@@ -63,7 +63,7 @@ use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
 use crate::test_support::{
-    ACTOR, CLIENT_SPACE, FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC, client_space,
+    CLIENT_SPACE, FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC, client_space, in_general,
 };
 
 const BEFORE_SUBSCRIBING: usize = 8;
@@ -176,16 +176,7 @@ pub(super) fn host(serving: Serving, adjust: impl FnOnce(&mut AcpParams)) -> Hos
 /// serves it on a host serving tabs.
 fn opened(host: &Host, serving: Serving, cwd: &Path) -> (NativeAttachment, Option<Publication>) {
     match serving {
-        Serving::Spawned => (
-            open(
-                host,
-                Open::New {
-                    cwd: cwd.into(),
-                    space: GENERAL,
-                },
-            ),
-            None,
-        ),
+        Serving::Spawned => (open(host, in_general(cwd)), None),
         Serving::PublishedTab => {
             let attachment = tab(host, cwd);
             let id = session_of(&attachment);
@@ -387,13 +378,7 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
         let host = host(Serving::Spawned, |_| {});
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let opener = open(
-            &host,
-            Open::New {
-                cwd: cwd.clone(),
-                space: GENERAL,
-            },
-        );
+        let opener = open(&host, in_general(&cwd));
         let asked: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
         let asking = Arc::clone(&asked);
         let factory: ChangeServiceFactory = Arc::new(move |dir: &Path| {
@@ -434,13 +419,7 @@ fn a_link_sends_the_hosts_hooks_and_each_event_its_runtime_announces() {
         let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let opener = open(
-            &host,
-            Open::New {
-                cwd,
-                space: GENERAL,
-            },
-        );
+        let opener = open(&host, in_general(cwd));
         let hooks = opener.reads.runtimes.hooks().expect(NO_HOOKS);
         smol::block_on(hooks.handle().booted());
         let joined_at = hooks.handle().state();
@@ -539,13 +518,7 @@ fn a_link_sends_the_mirror_a_runtime_restarted_by_a_move_published() {
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let (moved_to, _moved) = client.project(MOVED_TO);
-        let opener = open(
-            &host,
-            Open::New {
-                cwd,
-                space: GENERAL,
-            },
-        );
+        let opener = open(&host, in_general(cwd));
         let hooks = opener.reads.runtimes.hooks().expect(NO_HOOKS);
         smol::block_on(hooks.handle().booted());
         let booted = hooks.handle().state();
@@ -1072,8 +1045,7 @@ fn a_link_keeps_a_session_within_its_space() {
         SessionDatabase::open_state(&state)
             .unwrap()
             .spaces()
-            .update(GENERAL, None, ACTOR, |general| general.limits = blocked)
-            .unwrap();
+            .changed(GENERAL, |general| general.limits = blocked);
         let (opener, _) = opened(&host, Serving::Spawned, &cwd);
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
 
@@ -1419,14 +1391,7 @@ fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
             host_lua: Some(Arc::new(RunsForks(host.host.fork_runner())) as Arc<dyn HostLua>),
             ..TabParams::default()
         };
-        let opener = open_tab(
-            &host,
-            Open::New {
-                cwd,
-                space: GENERAL,
-            },
-            tab,
-        );
+        let opener = open_tab(&host, in_general(cwd), tab);
         let source = session_of(&opener);
         queue(&opener, PROMPT, AgentMode::Build);
         script.reply(Reply::Text(REPLY));

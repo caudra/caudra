@@ -301,8 +301,7 @@ mod tests {
     use caudra_storage::agents::{Agent, AliasBinding, Lifecycle};
     use caudra_storage::id::{AgentId, SpaceId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::GENERAL;
     use clap::Parser;
     use tempfile::tempdir;
     use test_case::test_case;
@@ -554,14 +553,8 @@ mod tests {
     fn a_listed_agent_outside_general_is_named_with_its_space() {
         let directory = tempdir().unwrap();
         let state = StateDir::from_path(directory.path().to_path_buf());
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(&state).unwrap();
-        let space = database.spaces().create(space, NODE).unwrap().id;
+        let space = database.spaces().made(SPACE);
         let mut out = Vec::new();
 
         write_agents(

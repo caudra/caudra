@@ -2,10 +2,10 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { act } from "react"
 
 import { nextSearch, SPACES_PAGE, spacesSearch } from "#web/spaces/search"
-import { buttonNamed, changeElsewhere, choose, click, flush, menuOf, openSpaces, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, choose, click, flush, menuOf, nameBox, openSpaces, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { undoHistory } from "@/lib/undo"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACES_PATH, type Limits, type SpacesView, type Written } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACES_PATH, type Limits, type Written } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import {
   CHANGE_ON_HUB,
@@ -37,14 +37,12 @@ import {
   UNDO_CHANGE,
   WHO_THIS_AFFECTS,
 } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, withSpace, written } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, UNPROCESSABLE, WITHOUT_CLIENT, withSpace, written } from "@/test/spaces"
 
-const UNPROCESSABLE = 422
 const CONFLICT = 409
 const EMPTY_NAME = "The limit tools holds an empty name."
 const NOT_NOW = "The spaces are being written by another process."
 const LIMITS_CHANGED = "Release limits changed"
-const UNUSED: SpacesView = { ...TEST_SPACES, used: false, spaces: TEST_SPACES.spaces.slice(0, 2) }
 const TOOLS = [{ group: "", names: ["file_read", "shell"] }, { group: "browser", names: ["browser:save"] }]
 
 afterEach(unmount)
@@ -53,12 +51,11 @@ const shownSpace = () => testId("space-details")?.dataset.space
 const treeRow = (id: string) => document.querySelector<HTMLElement>(`[data-testid="space-row"][data-space="${id}"]`)!
 const limitRow = (part: Part) => document.querySelector<HTMLElement>(`[data-testid="space-limit-row"][data-part="${part}"]`)!
 const form = (name: "unset" | "only" | "except") => testId(`set-form-${name}`)
-const nameBox = (name: string) => document.querySelector<HTMLElement>(`[data-testid="set-name"][data-name="${name}"]`)
 const listedNames = () => testIds("set-name").map((box) => `${box.dataset.name}${box.getAttribute("aria-checked") === "true" ? " x" : ""}`)
 const says = (part: Part) => ({ own: testId("space-limit-value", limitRow(part))?.textContent, around: testIds("space-limit-around", limitRow(part)).map((line) => line.textContent) })
 
 test("without spaces the page says what they are for, and opens the limits of everything", async () => {
-  await openSpaces(spacesHub({ view: UNUSED }))
+  await openSpaces(spacesHub({ view: ONLY_GENERAL }))
   expect(testId("spaces-empty")?.textContent).toContain(KEEP_WORK_APART)
   expect(shows("space-tree")).toBe(false)
   await click(testId("spaces-empty")!.querySelector("button:last-of-type"))
@@ -354,7 +351,7 @@ test.each([
 })
 
 test("a machine that a hub manages offers nothing while it has no spaces", async () => {
-  await openSpaces(spacesHub({ view: { ...UNUSED, managed_by: "Home hub" } }))
+  await openSpaces(spacesHub({ view: { ...ONLY_GENERAL, managed_by: "Home hub" } }))
   expect(testId("spaces-empty")?.querySelectorAll("button").length).toBe(0)
 })
 

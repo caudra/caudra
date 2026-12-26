@@ -77,15 +77,16 @@ impl Receiver {
         )
         .unwrap();
         let session = host
-            .register_agent(
+            .register_in(
                 self.descriptor(inbound),
                 &MessagingConfig::default(),
                 None,
-                &PeerAgent {
+                Some(&PeerAgent {
                     id: self.agent,
                     alias: None,
                     inbound: None,
-                },
+                }),
+                None,
                 SpaceContext::detached(),
             )
             .unwrap();
