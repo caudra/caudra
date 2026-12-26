@@ -300,6 +300,7 @@ impl LinkHub {
 
     /// Fails with why machine `id` does not apply the hub's spaces while they
     /// are in use, as [`MachineGate::ready`] does.
+    #[cfg(caudra_computers)]
     pub(crate) async fn ready(&self, id: &str) -> Result<(), String> {
         let gate = self.linked().get(id).map(|machine| self.gate(machine));
         gate.unwrap_or_default().ready().await
