@@ -19,7 +19,7 @@ use super::{
 use crate::backend::{Cancel, ComputerBackend, ImageInfo};
 use crate::catalog::UPDATE_HOSTS_LABEL;
 use crate::fake::{CannedExec, FakeBackend};
-use crate::firewall::{Policy, update_access};
+use crate::firewall::{MAX_RULES, Policy, Rule, update_access};
 use crate::microsandbox::node::NodeTransport;
 use crate::registry::update::{
     CHANGE_LIMIT, CHECK, DIRECT, FOLLOWER_CHANGED, MAX_WARNINGS, MIRRORS, MIRRORS_BLOCKED,
@@ -221,6 +221,28 @@ fn an_update_that_keeps_the_firewall_opens_no_mirrors(presets: &str, expected: U
             .update_all(&plan.targets, &|_, _| {}, &Cancel::never())
             .await;
         assert_eq!(results, [expected]);
+    });
+}
+
+#[test]
+fn a_full_firewall_that_allows_the_mirrors_lets_an_update_run() {
+    let fixture = Fixture::new();
+    ubuntu(&fixture, MIRRORS, 0);
+    let mirrors = Policy::from_presets("ubuntu@1").unwrap().rules;
+    let others = (mirrors.len()..MAX_RULES).map(|index| Rule {
+        destination: format!("{index}.test"),
+        ..mirrors[0].clone()
+    });
+    let full = Policy::restricted(mirrors.iter().cloned().chain(others).collect());
+    block_on(async {
+        let computers = fixture.open().await;
+        computers
+            .create(online(NAME, Some(full.clone())))
+            .await
+            .unwrap();
+        let (_, results) = update(&computers, &[NAME]).await;
+        assert_eq!(results, [UpdateResult::Updated]);
+        assert_eq!(saved_policy(&computers, NAME).await, full);
     });
 }
 
