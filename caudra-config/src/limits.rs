@@ -544,6 +544,8 @@ impl Level {
         let sets = LimitPart::ALL
             .into_iter()
             .filter_map(|part| part.set(&limits).map(|set| (part, set)))
+            // All except nothing is everything, which is no limit.
+            .filter(|(_, set)| !matches!(set, ItemSet::Except(items) if items.is_empty()))
             .map(|(part, set)| {
                 let only = matches!(set, ItemSet::Only(_));
                 Ok(PartSet {
@@ -849,6 +851,13 @@ mod tests {
                 by: LevelOwner::Task(INNER.into()),
             })
         );
+    }
+
+    #[test]
+    fn all_except_nothing_is_no_limit() {
+        let limits = chain("{}", r#"{"repositories":{"except":[]}}"#);
+        limits.check_unnamed(LimitPart::Repository).unwrap();
+        assert!(!limits.limits_part(LimitPart::Repository));
     }
 
     #[test_case("mcp:github.list_issues", false; "its_tool")]
