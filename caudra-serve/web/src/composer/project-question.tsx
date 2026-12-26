@@ -32,7 +32,7 @@ export default function ProjectQuestion({ request }: { request: string }) {
   }
   return (
     <AlertDialog open onOpenChange={() => { if (!answering) cancelStart(request) }}>
-      <AlertDialogContent data-testid="project-question" className="data-[size=default]:sm:max-w-md">
+      <AlertDialogContent data-testid="project-question" className="overflow-y-auto data-[size=default]:sm:max-w-md">
         <AlertDialogHeader>
           <AlertDialogTitle className="wrap-anywhere">{belongsTo(question.folder, question.project.name, question.space.path)}</AlertDialogTitle>
           <AlertDialogDescription>{CHOICE_REMEMBERED}</AlertDialogDescription>
