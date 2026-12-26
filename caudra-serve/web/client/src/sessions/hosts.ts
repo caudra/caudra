@@ -27,6 +27,11 @@ export const OLDER_BUILD = "Older build"
 export const STOPPED_TITLE = "Session host stopped"
 export const STOPPED_DETAIL = "The chat is saved, and your draft stays here. Start the host to continue."
 export const HOST_DONE = "Done"
+export const FORCE_HOST_DETAIL = "This cancels the session's running turn, subagents, shell commands, and queued prompts. The saved chat stays."
+export const FORCE_HOST: Record<ForcedHostAction, { title: string; confirm: string }> = {
+  stop: { title: "Stop the busy host?", confirm: "Stop anyway" },
+  restart: { title: "Restart the busy host?", confirm: "Restart anyway" },
+}
 export const NO_HOSTS_ACTED = "No hosts to change."
 
 const stateSchema = z.enum(["running", "stopped", "sleeping", "unavailable"])
@@ -47,8 +52,10 @@ export type SessionHost = z.infer<typeof hostSchema>
 export type SessionHosts = z.infer<typeof listingSchema>
 export type HostResult = z.infer<typeof resultsSchema>["results"][number]
 export type HostAction = "start" | "stop" | "restart"
+/** An action that cancels the work of a busy host, which the user confirms first. */
+export type ForcedHostAction = Exclude<HostAction, "start">
 /** One host by its session, or with `idle` every idle one. */
-export type HostRequest = { action: HostAction; session: string } | { action: Exclude<HostAction, "start">; idle: true }
+export type HostRequest = { action: HostAction; session: string; force?: boolean } | { action: ForcedHostAction; idle: true }
 
 export const HOST_STATES: Record<HostState, string> = {
   running: "Running",
@@ -114,8 +121,13 @@ export function hostLabel(host: SessionHost): string {
 }
 
 /** What a host's actions may do now, given its state. Start wakes any host
- * not running; stop and restart need a running one, and restart an idle one. */
+ * not running; stop and restart need a running one. */
 export function hostActions(host: SessionHost | null): Record<HostAction, boolean> {
   const running = host?.state === "running"
-  return { start: !running, stop: running, restart: running && !host.busy }
+  return { start: !running, stop: running, restart: running }
+}
+
+/** `action` when it would cancel `host`'s work, or null when it can go ahead. */
+export function forcedHostAction(host: SessionHost | null, action: HostAction): ForcedHostAction | null {
+  return host?.busy === true && action !== "start" ? action : null
 }

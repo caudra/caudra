@@ -30,6 +30,7 @@ pub(crate) const BOTH_TARGETS: &str = "Name one session or set idle, not both\n"
 pub(crate) const NO_TARGET: &str = "Name the session, or set idle to act on every idle host\n";
 pub(crate) const IDLE_START: &str =
     "Start takes one session. Only stop and restart act on every idle host\n";
+pub(crate) const FORCE_ONE: &str = "Only a stop or restart of one session takes force\n";
 const NOT_FINISHED: &str = "The session hosts did not answer. The server's log says why\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,16 +49,24 @@ pub struct HostRequest {
     pub session: Option<SessionId>,
     #[serde(default)]
     pub idle: bool,
+    /// Stops the session's host even while it works.
+    #[serde(default)]
+    pub force: bool,
 }
 
 impl HostRequest {
     /// Why the request names no target this server acts on, `Ok` when it
-    /// names exactly one.
+    /// names exactly one, which `force` narrows to a host that runs.
     pub fn check(&self) -> Result<(), &'static str> {
         match (&self.session, self.idle) {
             (Some(_), true) => Err(BOTH_TARGETS),
             (None, false) => Err(NO_TARGET),
             (None, true) if self.action == HostAction::Start => Err(IDLE_START),
+            (session, _)
+                if self.force && (session.is_none() || self.action == HostAction::Start) =>
+            {
+                Err(FORCE_ONE)
+            }
             _ => Ok(()),
         }
     }
@@ -154,13 +163,14 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{BOTH_TARGETS, HostAction, HostRequest, IDLE_START, NO_TARGET};
+    use super::{BOTH_TARGETS, FORCE_ONE, HostAction, HostRequest, IDLE_START, NO_TARGET};
 
     fn request(action: HostAction, session: bool, idle: bool) -> HostRequest {
         HostRequest {
             action,
             session: session.then(SessionId::generate),
             idle,
+            force: false,
         }
     }
 
@@ -180,6 +190,18 @@ mod tests {
         assert_eq!(request(action, session, idle).check(), checked);
     }
 
+    #[test_case(HostAction::Stop, true, Ok(()) ; "stop_one")]
+    #[test_case(HostAction::Restart, true, Ok(()) ; "restart_one")]
+    #[test_case(HostAction::Start, true, Err(FORCE_ONE) ; "start_one")]
+    #[test_case(HostAction::Restart, false, Err(FORCE_ONE) ; "restart_idle")]
+    fn force_takes_one_running_host(action: HostAction, session: bool, checked: Result<(), &str>) {
+        let forced = HostRequest {
+            force: true,
+            ..request(action, session, !session)
+        };
+        assert_eq!(forced.check(), checked);
+    }
+
     #[test]
     fn a_request_reads_from_the_documented_shape() {
         let session = SessionId::generate();
@@ -193,6 +215,7 @@ mod tests {
                 action: HostAction::Restart,
                 session: Some(session),
                 idle: false,
+                force: false,
             }
         );
     }

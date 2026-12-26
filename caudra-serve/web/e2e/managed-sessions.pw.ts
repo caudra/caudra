@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { STOPPED_PLACEHOLDER } from "../client/src/headless/composer"
-import { SESSION_HOSTS_PATH, STOP_HOST, type SessionHosts } from "../client/src/sessions/hosts"
+import { FORCE_HOST, RESTART_HOST, SESSION_HOSTS_PATH, STOP_HOST, type SessionHosts } from "../client/src/sessions/hosts"
 import { startSession } from "./actions"
 import { runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
@@ -99,8 +99,9 @@ test("stopped hosts leave Manage and reopen with the chat and its draft", async 
   await expect(row).toHaveAttribute("data-state", "running")
   await expect(row.getByRole("button", { name: SESSION_TITLE, exact: true })).toBeVisible()
   await expect(row).not.toContainText(SMOKE_PROMPT)
-  await expect(row.getByTestId("host-restart")).toBeDisabled()
-  await row.getByTestId("host-restart").click({ force: true })
+  await row.getByTestId("host-restart").click()
+  await expect(page.getByRole("alertdialog", { name: FORCE_HOST.restart.title })).toBeVisible()
+  await page.getByRole("button", { name: "Cancel" }).click()
   await expect(page.getByTestId("session-hosts")).toBeVisible()
   await expect(page.getByTestId("server-build")).toBeVisible()
   await page.getByTestId("restart-idle-hosts").click()
@@ -172,6 +173,31 @@ test("stopped hosts leave Manage and reopen with the chat and its draft", async 
   await page.goto(HOSTS_PAGE)
   await expect(page.getByTestId("server-build")).toBeVisible()
   await expect(row).toHaveCount(0)
+})
+
+test("a busy host restarts once confirmed, and the chat goes on", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "the sidebar session menu is the desktop's")
+  test.setTimeout(180_000)
+  const hub = await runtime()
+  await signIn(page, hub)
+  const sessionId = (await startSession(page, hub.project, HOLD_PROMPT)).split("/").at(-1)!
+  const chat = page.locator(`[data-testid="chat"][data-session-id="${sessionId}"]`)
+  await expect(chat.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+  await expect.poll(async () => (await hostOf(page, sessionId))?.busy).toBe(true)
+  const generation = (await hostOf(page, sessionId))?.generation
+
+  await page.locator(`[data-testid="session-row"][data-session-id="${sessionId}"]`).locator("..").getByRole("button", { name: /^Actions for / }).click()
+  await expect(page.getByTestId("host-details")).toContainText("busy")
+  await page.getByRole("menuitem", { name: RESTART_HOST }).click()
+  await page.getByRole("button", { name: FORCE_HOST.restart.confirm }).click()
+  await expect.poll(async () => (await hostOf(page, sessionId))?.generation, { timeout: 60_000 }).not.toBe(generation)
+
+  await expect.poll(async () => (await hostOf(page, sessionId))?.busy).toBe(false)
+  await expect(chat.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+  await chat.getByTestId("prompt").fill(SMOKE_PROMPT)
+  await expect(chat.getByTestId("send")).toBeEnabled()
+  await chat.getByTestId("prompt").press("Enter")
+  await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
 })
 
 test("a session host ending reloads only the chat it ran, over the socket the page kept", async ({ page }, info) => {
