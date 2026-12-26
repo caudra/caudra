@@ -1741,10 +1741,12 @@ impl NodeSync {
         })
     }
 
-    pub fn created(&self, collection: &str, epoch: u64) -> Result<(), SyncError> {
+    /// Takes the hub's answer that it created `collection`, asked for while it
+    /// was in `space`.
+    pub fn created(&self, collection: &str, space: SpaceId, epoch: u64) -> Result<(), SyncError> {
         Ok(self
             .journal()
-            .acknowledged_create(collection, &self.hub, epoch)?)
+            .acknowledged_create(collection, space, &self.hub, epoch)?)
     }
 
     pub fn detached_forgets(&self) -> Result<Vec<SyncFrame>, SyncError> {
@@ -3045,6 +3047,45 @@ mod tests {
             [asked_for(), asked_for()],
             [(false, None), (true, Some(space))]
         );
+    }
+
+    #[test]
+    fn a_collection_made_anew_in_another_space_joins_no_former_one_on_the_hub() {
+        let (hub, node) = (Hub::new(), Node::new());
+        let [hub_journal, journal] =
+            [&hub.state, &node.state].map(|state| MemoryJournal::open(state).unwrap());
+        let space = hub_journal.spaces().made(ASKED);
+        let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+        journal.spaces().install(HUB, &sent).unwrap();
+        let rows = journal.collections();
+        let request = |space| {
+            let draft = CollectionDraft::default();
+            rows.request(&asked(), &draft, CreatedBy::Agent, space)
+                .unwrap()
+        };
+        let asked_for = || match node.sync.creates().unwrap().pop() {
+            Some(SyncFrame::Create { collection }) => collection,
+            frame => panic!("{frame:?}"),
+        };
+
+        let former = request(GENERAL);
+        let created = hub.sync.create(NODE, true, &asked_for()).unwrap();
+        rows.retire(&former.scope, former.revision, || Ok(()))
+            .unwrap();
+        request(space);
+        node.sync.created(ASKED, GENERAL, created.unwrap()).unwrap();
+
+        let shared = hub.sync.shared_with(NODE).unwrap();
+        assert_eq!(node.sync.adopt(&shared[&asked()]).unwrap(), None);
+        assert_eq!(
+            hub.sync.create(NODE, true, &asked_for()).unwrap(),
+            Err(CreateRefusal::NameTaken)
+        );
+        let home = |journal: &MemoryJournal| {
+            let spaces = journal.spaces().tree().unwrap();
+            spaces.home(ItemKind::Memory, ASKED)
+        };
+        assert_eq!([home(&hub_journal), home(&journal)], [GENERAL, space]);
     }
 
     #[test_case(|_, _| {}, true ; "still_shared")]

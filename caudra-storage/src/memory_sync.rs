@@ -1325,13 +1325,21 @@ impl MemoryJournal {
         Ok(membership)
     }
 
+    /// Records that hub `hub` created `collection`, which this node asked for
+    /// while it was in `space`. One that is in another space by now joins
+    /// nothing, as a new one of the same name may be.
     pub fn acknowledged_create(
         &self,
         collection: &str,
+        space: SpaceId,
         hub: &str,
         epoch: u64,
     ) -> Result<(), MemoryJournalError> {
-        self.write_one(CREATES_OPERATION, "UPDATE memory_sync_creates SET acknowledged = ?3, refused = NULL WHERE collection = ?1 AND hub = ?2 AND (refused IS NULL OR refused = ?4)", params![collection,hub,sql_u64(epoch)?,CreateRefusal::UnknownProject.as_str()])?;
+        let transaction = self.begin_write(CREATES_OPERATION)?;
+        if spaces::home(&transaction, ItemKind::Memory, collection)? == space {
+            transaction.execute("UPDATE memory_sync_creates SET acknowledged = ?3, refused = NULL WHERE collection = ?1 AND hub = ?2 AND (refused IS NULL OR refused = ?4)", params![collection,hub,sql_u64(epoch)?,CreateRefusal::UnknownProject.as_str()])?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
@@ -2323,7 +2331,7 @@ mod tests {
         );
         journal.pending_creates(HUB).unwrap();
         journal
-            .acknowledged_create(COLLECTION, HUB, VERSION)
+            .acknowledged_create(COLLECTION, GENERAL, HUB, VERSION)
             .unwrap();
         let adopted = journal
             .adopt_collection(&hub_row(origin), GENERAL, HUB, VERSION, 0)

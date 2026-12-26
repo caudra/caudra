@@ -7,6 +7,7 @@
 //! change this process makes to a global collection, and look again every
 //! [`RESCAN`] for the rest.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,9 +23,11 @@ use caudra_link::control::{Control, MEMORY_FEATURE, Message};
 use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::memory_sync::{Answer, Settle};
+use caudra_storage::spaces::GENERAL;
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{mpsc, watch};
@@ -782,7 +785,7 @@ async fn sync_over(
         sync: Arc::clone(sync),
         synced: BTreeSet::new(),
         in_flight: HashMap::new(),
-        creating: HashSet::new(),
+        creating: HashMap::new(),
     };
     let served = future::or(reading, async {
         tokio::select! {
@@ -812,8 +815,8 @@ struct NodeChannel {
     /// answers to these count.
     in_flight: HashMap<u64, InFlight>,
     /// The collections this channel asked the hub to create, not yet
-    /// answered.
-    creating: HashSet<String>,
+    /// answered, each with the space it was in then.
+    creating: HashMap<String, SpaceId>,
 }
 
 impl NodeChannel {
@@ -904,8 +907,9 @@ impl NodeChannel {
     ) -> Result<(), SyncError> {
         for create in off(&self.sync, NodeSync::creates).await? {
             if let SyncFrame::Create { collection } = &create
-                && self.creating.insert(collection.name.clone())
+                && let Entry::Vacant(asked) = self.creating.entry(collection.name.clone())
             {
+                asked.insert(collection.space.unwrap_or(GENERAL));
                 write_frame(writer, &create).await?;
             }
         }
@@ -956,8 +960,9 @@ impl NodeChannel {
             }
             SyncFrame::Created { collection, epoch } => {
                 tracing::debug!(%collection, "the hub created a memory collection this machine asked for");
-                if self.creating.remove(&collection) {
-                    off(&self.sync, move |sync| sync.created(&collection, epoch)).await?;
+                if let Some(space) = self.creating.remove(&collection) {
+                    let created = move |sync: &NodeSync| sync.created(&collection, space, epoch);
+                    off(&self.sync, created).await?;
                 }
                 Ok(())
             }
@@ -1127,7 +1132,7 @@ mod tests {
     use caudra_storage::memory_collections::Collection;
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
     use tempfile::tempdir;
     use test_case::test_case;
@@ -1141,7 +1146,7 @@ mod tests {
         let mut channel = NodeChannel {
             sync: Arc::new(sync),
             synced: synced.clone(),
-            creating: HashSet::new(),
+            creating: HashMap::new(),
             in_flight: HashMap::new(),
         };
         block_on(channel.receive(

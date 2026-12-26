@@ -532,7 +532,8 @@ impl CollectionStore<'_> {
     /// Creates `collection` in `space` for node `node`, which asked for it,
     /// and shares it with that node alone, in one step. A node asking again
     /// for a collection it created and still shares gets the row as it
-    /// stands.
+    /// stands, unless that is in another space than `space`, where its notes
+    /// do not belong.
     pub fn create_for(
         &self,
         collection: &Collection,
@@ -544,6 +545,7 @@ impl CollectionStore<'_> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
         if let Some(row) = read_row(&transaction, &collection.scope())?
             && row.origin_node.as_deref() == Some(node)
+            && spaces::home(&transaction, ItemKind::Memory, collection.as_str())? == space
             && let Some(epoch) = transaction
                 .query_row(
                     "SELECT epoch FROM memory_sync_members WHERE collection = ?1 AND node = ?2",
