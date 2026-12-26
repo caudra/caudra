@@ -96,6 +96,8 @@ const MICROS_FIELD: &str = "space_spend.micros";
 const TOKENS_FIELD: &str = "space_spend.tokens";
 /// The fields of a [`Space`] that an undo puts back part by part.
 const UNDONE_BY_PART: [&str; 2] = ["limits", "models"];
+/// Reads the [`Spaces::history`] to its first edit.
+const EVERY_EDIT: usize = u32::MAX as usize;
 
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE spaces (
@@ -1374,25 +1376,38 @@ impl Spaces<'_> {
         })
     }
 
-    /// Moves the memory collections of `former` that show in `project` along
-    /// with it to `space`, where it is by now. One stays while it also shows in
-    /// a project of another space, or while the hub that manages this machine
-    /// shares it, because that decides where it is.
+    /// Moves `sessions`, which worked on `project` in its `former` space, along
+    /// with it to `space`, where it is by now, and so the memory collections of
+    /// `former` that show in it. A collection stays while it also shows in a
+    /// project of another space, or while the hub that manages this machine
+    /// shares it, because that decides where it is. While `former` may still use
+    /// the project, only what came there along with it goes back, because the
+    /// rest may hold what only `former` knows.
     pub fn follow_project(
         &self,
         project: ProjectId,
         former: SpaceId,
         space: SpaceId,
+        mut sessions: Vec<SessionId>,
         actor: &str,
     ) -> Result<(), SpaceError> {
         self.write(|connection| {
+            let tree = tree(connection)?;
+            let project = project.to_string();
+            let came = match tree.access(former, ItemKind::Project, &project) {
+                Some(_) => Some(self.came_with(&project, space, former)?),
+                None => None,
+            };
+            if let Some((came, _)) = &came {
+                sessions.retain(|session| came.contains(session));
+            }
+            self.move_sessions(&sessions, space, actor)?;
             let mut shown = BTreeMap::<String, BTreeSet<String>>::new();
             let mut statement = connection.prepare_cached(SELECT_SHOWN)?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 shown.entry(row.get(0)?).or_default().insert(row.get(1)?);
             }
-            let tree = tree(connection)?;
             let hub = managed_by(connection)?;
             let mut accepted = connection.prepare_cached(SELECT_ACCEPTED)?;
             for (scope, projects) in shown {
@@ -1401,8 +1416,10 @@ impl Spaces<'_> {
                 };
                 let name = collection.as_str();
                 let there = |project: &String| tree.home(ItemKind::Project, project) == space;
-                if tree.home(ItemKind::Memory, name) == former
-                    && projects.contains(&project.to_string())
+                let goes = came.as_ref().is_none_or(|(_, came)| came.contains(name));
+                if goes
+                    && tree.home(ItemKind::Memory, name) == former
+                    && projects.contains(&project)
                     && projects.iter().all(there)
                     && !accepted.exists(params![name, hub])?
                 {
@@ -1411,6 +1428,49 @@ impl Spaces<'_> {
             }
             Ok(())
         })
+    }
+
+    /// The sessions and the memory collections that came from `from` to `to`
+    /// along with `project`.
+    fn came_with(
+        &self,
+        project: &str,
+        from: SpaceId,
+        to: SpaceId,
+    ) -> Result<(BTreeSet<SessionId>, BTreeSet<String>), SpaceError> {
+        let (mut sessions, mut collections) = (BTreeSet::new(), BTreeSet::new());
+        let history = self.history(Some(to), None, EVERY_EDIT)?;
+        for edit in history.chunk_by(|newer, older| newer.batch == older.batch) {
+            let moved = |wanted| {
+                edit.iter().filter_map(move |made| match &made.change {
+                    Change::Item {
+                        kind,
+                        item,
+                        before,
+                        after,
+                    } if *kind == wanted && (home_in(before), home_in(after)) == (from, to) => {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+            };
+            if !moved(ItemKind::Project).any(|item| item == project) {
+                continue;
+            }
+            collections.extend(moved(ItemKind::Memory).cloned());
+            for made in edit {
+                if let Change::Sessions {
+                    sessions: along,
+                    before,
+                    after,
+                } = &made.change
+                    && (*before, *after) == (Some(from), to)
+                {
+                    sessions.extend(along);
+                }
+            }
+        }
+        Ok((sessions, collections))
     }
 
     /// Stores that `after` decided that `folder`, a local id of this machine,
@@ -4194,7 +4254,7 @@ mod tests {
         manage(&database);
 
         spaces
-            .follow_project(moved, GENERAL, caudra, HUB_ACTOR)
+            .follow_project(moved, GENERAL, caudra, Vec::new(), HUB_ACTOR)
             .unwrap();
 
         let tree = spaces.tree().unwrap();

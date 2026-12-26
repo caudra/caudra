@@ -282,8 +282,7 @@ fn bring_along(
     }
     let folders = BoundFolders::read(&registry)?;
     let along = working_on(&folders, sessions, project, Some(former));
-    spaces.move_sessions(&along, space, actor)?;
-    spaces.follow_project(project, former, space, actor)?;
+    spaces.follow_project(project, former, space, along, actor)?;
     Ok(())
 }
 

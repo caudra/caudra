@@ -1088,6 +1088,7 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::engine::run_in_process;
+    use crate::memory::collections::tests::shown_in;
     use crate::spaces::tests::space;
 
     const HUB: &str = "hub";
@@ -1765,6 +1766,60 @@ mod tests {
 
         assert_eq!(home(&state, project), theirs);
         assert_eq!(space_of(&state, session), Some(GENERAL));
+    }
+
+    /// The rest may hold what only the space that shares the project knows.
+    #[test]
+    fn an_undone_move_takes_back_only_what_came_along() {
+        run_in_process();
+        let fixture = Fixture::new();
+        let [ours, theirs] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let project = fixture.hub_clone(ours, true);
+        let hub = open(&fixture.hub_state).unwrap();
+        let (spaces, item) = (hub.spaces(), project.to_string());
+        let shared = Some(Access::Use);
+        spaces
+            .share(ItemKind::Project, &item, theirs, shared, ACTOR)
+            .unwrap();
+        fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let node = fixture.node(NODE_A);
+        link(&fixture.hub, NODE_A, &node);
+        let state = fixture.state(NODE_A);
+        let cwd = fixture.folder(NODE_A, FIRST);
+        let [along, by_hand, there] =
+            [ours, ours, theirs].map(|space| session_in(&state, &cwd, space));
+        let machine = open(&state).unwrap();
+        machine
+            .spaces()
+            .move_sessions(&[by_hand], theirs, ACTOR)
+            .unwrap();
+        let notes = [(FIRST, ours), (SECOND, theirs)];
+        for (name, space) in notes {
+            shown_in(&state, name, space, &[project]);
+        }
+        let homes_of_notes = || {
+            let tree = machine.spaces().tree().unwrap();
+            notes.map(|(name, _)| tree.home(ItemKind::Memory, name))
+        };
+
+        spaces
+            .set_home(ItemKind::Project, &item, theirs, ACTOR)
+            .unwrap();
+        let change = spaces.history(None, None, 1).unwrap()[0].batch;
+        link(&fixture.hub, NODE_A, &node);
+        assert_eq!(space_of(&state, along), Some(theirs));
+        assert_eq!(homes_of_notes(), [theirs; 2]);
+        let later = session_in(&state, &cwd, theirs);
+
+        spaces.undo(change, &BTreeSet::new(), ACTOR).unwrap();
+        link(&fixture.hub, NODE_A, &node);
+
+        assert_eq!(home(&state, project), ours);
+        assert_eq!(space_of(&state, along), Some(ours));
+        for session in [by_hand, there, later] {
+            assert_eq!(space_of(&state, session), Some(theirs));
+        }
+        assert_eq!(homes_of_notes(), [ours, theirs]);
     }
 
     #[test]

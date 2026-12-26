@@ -598,10 +598,8 @@ impl<'a> Editor<'a> {
     }
 
     /// After an undo, moves what came to a project in the space it leaves, while
-    /// it was there, along with it: the sessions that started on it, and the
-    /// memory collections as in [`Spaces::follow_project`]. All of it stays when
-    /// that space may still use the project, because it may hold what only that
-    /// space knows.
+    /// it was there, along with it as in [`Spaces::follow_project`]: the sessions
+    /// that started on it, and the memory collections.
     fn bring_later_work(
         &self,
         spaces: &Spaces<'_>,
@@ -615,15 +613,11 @@ impl<'a> Editor<'a> {
             };
             let item = project.to_string();
             let left = before.home(ItemKind::Project, &item);
-            if now.access(left, ItemKind::Project, &item).is_some() {
-                continue;
-            }
             let mut later = working_on(folders, &self.sessions, project, Some(left));
             let started_there = |started| started > made.at_ms;
             later.retain(|session| session.created_ms().is_some_and(started_there));
             let home = now.home(ItemKind::Project, &item);
-            spaces.move_sessions(&later, home, self.actor)?;
-            spaces.follow_project(project, left, home, self.actor)?;
+            spaces.follow_project(project, left, home, later, self.actor)?;
         }
         Ok(())
     }
