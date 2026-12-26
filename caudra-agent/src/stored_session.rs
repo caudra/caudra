@@ -481,6 +481,7 @@ pub(crate) mod tests {
         let mut done = ToolDoneEvent::error(RECORDED_CALL.into(), "");
         done.is_error = false;
         done.accounting.source = Some(RECORDED_TOOL.into());
+        done.accounting.outcome = Some(ToolOutcome::Ok);
         done.accounting.duration_ms = RECORDED_DURATION_MS;
         if let Some(failure) = failure {
             done = done.with_failure(failure);

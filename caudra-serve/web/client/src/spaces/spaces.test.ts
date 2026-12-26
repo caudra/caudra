@@ -8,7 +8,7 @@ import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
 import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { createAppStore, STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type StoreDeps, type TokenStorage } from "@/store"
 import { TEST_PAGE } from "@/test/page"
 import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, testSpace, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
@@ -189,6 +189,13 @@ test("what a space allows is said of its path where another space has the same n
   expect(words).toMatchObject({ saved: "Caudra/Release allows shell now.", unchanged: "Caudra/Release allows this already." })
 })
 
+test.each([
+  [TEST_SPACES, "computer:exec", { title: "Block computer:exec in Caudra/Release?", warning: undefined, saved: "Release blocks computer:exec now.", unchanged: "Release blocks this already.", link: "Open Release" }],
+  [TWO_RELEASES, "shell", { title: "Block shell in Caudra/Release?", warning: "This blocks the shell tool, not only this command.", saved: "Caudra/Release blocks shell now.", unchanged: "Caudra/Release blocks this already.", link: "Open Caudra/Release" }],
+])("blocking a tool is asked about in the words of allowing it", (view, tool, words) => {
+  expect(blockWords(view, spaceOf(view, RELEASE)!, tool)).toEqual({ item: tool, action: "Block", ...words })
+})
+
 test("a part goes into the document and out of it without touching the others", () => {
   const limits: Limits = { tools: { only: ["file_read"] }, models: { chat: { only: ["openai/*"] }, images: { only: [] } } }
   for (const part of PARTS) expect(partOf(withPart({}, part, partOf(limits, part)), part)).toEqual(partOf(limits, part))
@@ -212,6 +219,7 @@ test.each<[SpaceEdit, string, string, unknown]>([
   [{ kind: "delete", id: CLIENT, into: GENERAL }, "DELETE", `${SPACES_PATH}/${CLIENT}?into=${GENERAL}`, undefined],
   [{ kind: "hold", id: CLIENT, items: [{ kind: "topic", item: "t" }], access: null }, "PUT", `${SPACES_PATH}/${CLIENT}/items`, { items: [{ kind: "topic", item: "t" }], access: null }],
   [{ kind: "allow", id: CLIENT, allowance: { part: { model: "chat" }, item: "a/b" } }, "POST", `${SPACES_PATH}/${CLIENT}/allow`, { part: { model: "chat" }, item: "a/b" }],
+  [{ kind: "block", id: CLIENT, part: "tool", item: "shell" }, "POST", `${SPACES_PATH}/${CLIENT}/block`, { part: "tool", item: "shell" }],
   [{ kind: "undo", change: 7 }, "POST", `${SPACES_PATH}/history/7/undo`, undefined],
 ])("%j names the revision it was made from, as a preview too", async (edit, method, path, body) => {
   const hub = spacesHub()

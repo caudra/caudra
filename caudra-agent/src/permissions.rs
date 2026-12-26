@@ -34,7 +34,7 @@ pub use structured::{
     PermissionRuleRecord, PermissionSubject, PolicyRule, PromptReason, READ_ONLY_MCP_TOOL_OPTION,
     ResourceCoverage, ResourceStanding, RuleOrigin, SESSION_HISTORY_READS_OPTION,
     SESSION_HISTORY_RESOURCE, SOURCE_NODE_ATTRIBUTE, ScriptLanguage, SelectedInputError,
-    SelectedPermissionArgument, ShellOpacity, StructuredPermissionDecision,
+    SelectedPermissionArgument, ShellOpacity, SpaceBlock, StructuredPermissionDecision,
     StructuredPermissionEffect, StructuredPermissionRule, TARGET_NODE_ATTRIBUTE,
     UnknownShellOpacity, all_in_computer, argument_constraint_matches, canonical_json,
     canonical_json_sha256, escape_json_pointer_segment, evaluate_structured_permission_rules,

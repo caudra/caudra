@@ -520,6 +520,8 @@ mod tests {
     const FROM: &str = "ninfer-4090";
     const TO: &str = "ninfer";
     const OTHER: &str = "anthropic";
+    /// A provider whose name starts like [`FROM`].
+    const ALIKE: &str = "ninfer-4090-b";
     const WORK: &str = "work";
     const TEAM: &str = "team";
     const CHAT_MODELS: &str = "models.chat";
@@ -748,12 +750,13 @@ mod tests {
         let (_temp, dir) = state_dir();
         let mut database = SessionDatabase::open(&dir).unwrap();
         let mut session = TestSession::new(MODEL, CWD);
-        let other = account(OTHER, WORK);
+        let [other, alike] = [OTHER, ALIKE].map(|provider| account(provider, WORK));
         for used in [
             account(FROM, WORK),
             refused_model(FROM),
             renamed.clone(),
             other.clone(),
+            alike.clone(),
         ] {
             session.add_use(used);
         }
@@ -764,7 +767,7 @@ mod tests {
         let loaded: TestSession = database.load(session.id).unwrap();
         assert_eq!(
             loaded.uses(),
-            &BTreeSet::from([renamed, refused, other]),
+            &BTreeSet::from([renamed, refused, other, alike]),
             "{MOVED}"
         );
     }

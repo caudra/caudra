@@ -174,6 +174,9 @@ export interface SpacePatch {
 export type Allowance = { part: LimitPart; item: string } | { call: BlockedCall }
 
 export type AllowEdit = { kind: "allow"; id: SpaceId; allowance: Allowance }
+export type BlockEdit = { kind: "block"; id: SpaceId; part: LimitPart; item: string }
+/** An edit that allows or blocks one thing in a space. */
+export type LimitEdit = AllowEdit | BlockEdit
 
 /** One change of the spaces. A `hold` moves items into the space, shares them with it, or stops sharing them. */
 export type SpaceEdit =
@@ -181,7 +184,7 @@ export type SpaceEdit =
   | { kind: "change"; id: SpaceId; patch: SpacePatch }
   | { kind: "delete"; id: SpaceId; into: SpaceId }
   | { kind: "hold"; id: SpaceId; items: ItemRef[]; access: "home" | Access | null }
-  | AllowEdit
+  | LimitEdit
   | { kind: "undo"; change: number }
 
 export interface SpacesClient {
@@ -215,6 +218,8 @@ function requestOf(edit: SpaceEdit): { method: string; path: string; into?: Spac
       return { method: "PUT", path: `${spacePath(edit.id)}/items`, body: { items: edit.items, access: edit.access } }
     case "allow":
       return { method: "POST", path: `${spacePath(edit.id)}/allow`, body: edit.allowance }
+    case "block":
+      return { method: "POST", path: `${spacePath(edit.id)}/block`, body: { part: edit.part, item: edit.item } }
     case "undo":
       return { method: "POST", path: `${SPACE_HISTORY_PATH}/${edit.change}/undo` }
   }

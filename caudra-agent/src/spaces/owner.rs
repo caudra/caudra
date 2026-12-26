@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::limits::{
-    Allowance, Blocked, Level, LevelError, LevelOwner, LimitPart, ModelUse, Refusal, allow,
+    Allowance, Blocked, Level, LevelError, LevelOwner, LimitPart, ModelUse, Refusal, allow, block,
 };
 use caudra_config::spaces::{Price, SpaceView};
 use caudra_providers::provider_accounts::check_provider;
@@ -38,6 +38,7 @@ use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
 use crate::memory::visibility::shared_rows;
+use crate::permissions::SpaceBlock;
 use crate::projects::operator::{SessionsByFolder, by_folder, move_with, working_on};
 use crate::secrets::scope::{
     DroppedSecret, hand_over_leftovers, hand_over_remembered, stays_behind,
@@ -49,7 +50,9 @@ const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
 const CENTS: u64 = 100;
 const MICROS_PER_CENT: u64 = 10_000;
 const NO_CENTS: &str = ".00";
-const ALLOW_COMMAND: [&str; 3] = ["caudra", "space", "allow"];
+const SPACE_COMMAND: [&str; 2] = ["caudra", "space"];
+const ALLOW_ACTION: &str = "allow";
+const BLOCK_ACTION: &str = "block";
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
@@ -140,6 +143,12 @@ pub enum Edit {
     Allow {
         space: SpaceId,
         what: Allowance,
+    },
+    /// Blocks `item` in the limits of `space`.
+    Block {
+        space: SpaceId,
+        part: LimitPart,
+        item: String,
     },
     /// Takes back the change of this number in the history.
     Undo {
@@ -369,7 +378,7 @@ impl<'a> Editor<'a> {
         }
         Ok(Self {
             items: match edit {
-                Edit::Change { .. } | Edit::Allow { .. } => Vec::new(),
+                Edit::Change { .. } | Edit::Allow { .. } | Edit::Block { .. } => Vec::new(),
                 _ => items(state)?,
             },
             installed: InstalledNames::read(database, config).map_err(unreadable)?,
@@ -512,6 +521,13 @@ impl<'a> Editor<'a> {
                 Level::check(&limits)?;
                 spaces.update(space, None, self.actor, |space| space.limits = limits)?;
                 removed = entries;
+                space
+            }
+            Edit::Block { space, part, item } => {
+                let held = before.get(space).ok_or(SpaceError::NotFound(space))?;
+                let limits = block(&held.limits, part, &item)?;
+                Level::check(&limits)?;
+                spaces.update(space, None, self.actor, |space| space.limits = limits)?;
                 space
             }
             Edit::Undo { change } => {
@@ -988,9 +1004,7 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
 }
 
 /// The command that lifts what `refusal` names, `None` unless the limits of a
-/// space block it. A budget or a pause is not lifted by allowing an item, and
-/// control characters in one could run something else once pasted. The command
-/// names the space by its id, because another space may have the same name.
+/// space block it. A budget or a pause is not lifted by allowing an item.
 pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let (part, item, by) = match refusal {
         Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item.clone(), by),
@@ -1000,11 +1014,30 @@ pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let LevelOwner::Space { id, .. } = by else {
         return None;
     };
+    space_command(ALLOW_ACTION, *id, part, &item)
+}
+
+/// The command that blocks what a prompt offers to block.
+pub fn block_command(block: &SpaceBlock) -> Option<String> {
+    space_command(
+        BLOCK_ACTION,
+        block.space,
+        LimitPart::Tool.path(),
+        &block.tool,
+    )
+}
+
+/// The command that does `action` with `item` in the limits of `space`, whose
+/// id it uses, because another space may have the same name. `None` when
+/// control characters in `item` could run something else once pasted.
+fn space_command(action: &str, space: SpaceId, part: &str, item: &str) -> Option<String> {
     if item.contains(char::is_control) {
         return None;
     }
-    let space = id.to_string();
-    let command = ALLOW_COMMAND.into_iter().chain([&space, part, &item]);
+    let space = space.to_string();
+    let command = SPACE_COMMAND
+        .into_iter()
+        .chain([action, &space, part, item]);
     Some(shell_words::join(command))
 }
 
@@ -1288,7 +1321,7 @@ mod tests {
         }
     }
 
-    fn every_edit(fixture: &Fixture) -> [Edit; 6] {
+    fn every_edit(fixture: &Fixture) -> [Edit; 7] {
         let space = fixture.home;
         [
             Edit::Create {
@@ -1311,6 +1344,11 @@ mod tests {
                     part: LimitPart::Tool,
                     item: "shell".to_owned(),
                 },
+            },
+            Edit::Block {
+                space,
+                part: LimitPart::Tool,
+                item: "shell".to_owned(),
             },
             Edit::Undo {
                 change: SECOND_CHANGE,

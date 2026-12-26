@@ -70,8 +70,11 @@ export const SHELL_GETS_AROUND = "An agent with shell on this machine runs as yo
 export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 
 export const ALLOW = "Allow"
+export const BLOCK = "Block"
 export const FOR_EVERY_SESSION = "This changes the limits for every session in this space and its inner spaces."
 export const allowIn = (space: string) => `${ALLOW} in ${space}`
+export const blockIn = (space: string) => `${BLOCK} in ${space}`
+export const BLOCKS_THE_TOOL = "This blocks the shell tool, not only this command."
 export const openNamed = (space: string) => `Open ${space}`
 export const blockedBy = (space: string) => `Blocked by ${space}`
 export const removesEntry = (entry: string) => `This removes the entry ${entry}. Everything it blocked is allowed again.`
@@ -330,25 +333,34 @@ export interface ItemWords {
   item: string
   title: string
   action: string
+  /** What the link to the limits says, where only a change of them helps. */
+  link: string
   warning?: string
   saved: string
   /** Stands for `saved` when the limits said so already. */
   unchanged: string
 }
 
-export function allowWords(view: SpacesView, { id, name, path }: SpaceView, allowance: Allowance): ItemWords {
-  const item = thingText(allowance)
-  const named = namedThing(allowance)
+const ALLOWING = { action: ALLOW, does: "allows", ofShell: SHELL_GETS_AROUND }
+const BLOCKING = { action: BLOCK, does: "blocks", ofShell: BLOCKS_THE_TOOL }
+
+function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView, { id, name, path }: SpaceView, thing: Allowance): ItemWords {
+  const item = thingText(thing)
+  const named = namedThing(thing)
   const label = spaceLabel(view, id) ?? name
   return {
     item,
-    title: `${ALLOW} ${named} in ${path}?`,
-    action: ALLOW,
-    warning: "part" in allowance && allowance.part === "tool" && item === SHELL ? SHELL_GETS_AROUND : undefined,
-    saved: `${label} allows ${named} now.`,
-    unchanged: `${label} allows this already.`,
+    title: `${action} ${named} in ${path}?`,
+    action,
+    link: openNamed(label),
+    warning: "part" in thing && thing.part === "tool" && item === SHELL ? ofShell : undefined,
+    saved: `${label} ${does} ${named} now.`,
+    unchanged: `${label} ${does} this already.`,
   }
 }
+
+export const allowWords = (view: SpacesView, space: SpaceView, allowance: Allowance) => itemWords(ALLOWING, view, space, allowance)
+export const blockWords = (view: SpacesView, space: SpaceView, tool: string) => itemWords(BLOCKING, view, space, { part: "tool", item: tool })
 
 /** What keeps the linked `machine` from following the space `id` as the hub has it: why it opens no sessions, and a pause
  * it has not heard of. */

@@ -58,10 +58,11 @@ use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSi
 use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
 use crate::permissions::{
     PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
-    PermissionResourceKind, filesystem_permission_resource,
+    PermissionResourceKind, SpaceBlock, filesystem_permission_resource,
 };
 use crate::secrets::SessionSecrets;
 use crate::secrets::scope::SpaceShellEnv;
+use crate::spaces::space_block;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
@@ -702,6 +703,23 @@ impl ToolContext {
                 ) && !roots.admits(Path::new(&resource.value))
             })
             .then_some(refusal)
+    }
+
+    /// `intent` as the prompt of a `tool` call shows it, a module call the way its snippet wrote
+    /// it.
+    pub(crate) fn in_prompt(&self, tool: &str, mut intent: PermissionIntent) -> PermissionIntent {
+        if let Some(hosted) = &self.hosted {
+            intent.action = Some(hosted.called_as.clone());
+        }
+        intent.space_block = self.space_block(tool);
+        intent
+    }
+
+    /// What the prompt of a `tool` call offers to block in the space, a module call by the name
+    /// limits know it by.
+    pub(crate) fn space_block(&self, tool: &str) -> Option<SpaceBlock> {
+        let hosted = self.hosted.as_ref().filter(|hosted| hosted.is_for(tool));
+        space_block(&self.space, hosted.map_or(tool, HostedCall::guarded))
     }
 
     /// The `[agent.shell_env]` this agent's local shell commands receive.

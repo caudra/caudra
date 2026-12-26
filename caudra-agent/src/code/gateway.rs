@@ -60,6 +60,7 @@ use crate::permissions::{
     PermissionExecutorKind, PermissionManager, PermissionSubject, guard_tool_call,
 };
 use crate::restart::RunDeadline;
+use crate::spaces::space_block;
 use crate::tools::native::batch::child_tool_use_id;
 use crate::tools::registry::PermissionIntent;
 use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect, ToolFailure};
@@ -683,7 +684,8 @@ impl Gateway {
         (printed, result_repeats(&output.result, &answers))
     }
 
-    fn begin(&self, call: CodeCall) -> usize {
+    fn begin(&self, module: &str, mut call: CodeCall) -> usize {
+        call.module = Some(module.to_owned());
         let index = {
             let mut calls = self.calls();
             calls.push(call.clone());
@@ -827,10 +829,10 @@ impl Gateway {
         } = plan;
         self.within_allowance()?;
         let name = row.qualified_name();
-        let guarded = guard_name(module, &row);
+        let guarded = guard_name(module, &row.server, &row.tool);
         let input = row.input.clone();
         let picked = module == MCP_MODULE && self.0.ctx.permissions.picked(&row.server);
-        let index = self.begin(row);
+        let index = self.begin(module, row);
         let mut child = self.child(index);
         let started = Instant::now();
         let authorized = authorize(
@@ -983,7 +985,7 @@ impl Gateway {
         } = plan;
         row.title = Some(format!("{}{RESUMED_SUFFIX}", row.called_as));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        let index = self.begin(row);
+        let index = self.begin(module.doc().namespace, row);
         self.wait_out(module, index, Instant::now(), &call, handle)
             .await
     }
@@ -1077,7 +1079,8 @@ impl Gateway {
         input: &Value,
     ) -> Result<usize, ScriptReply> {
         self.within_allowance().map_err(Err)?;
-        let mut refusal = within_space(&self.0.ctx, &guard_name(module, &row)).err();
+        let guarded = guard_name(module, &row.server, &row.tool);
+        let mut refusal = within_space(&self.0.ctx, &guarded).err();
         if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, input) {
             refusal.get_or_insert_with(|| {
                 ScriptError::new(
@@ -1087,7 +1090,7 @@ impl Gateway {
             });
         }
         if let Some(error) = refusal {
-            let index = self.begin(row);
+            let index = self.begin(module, row);
             return Err(self.refused(index, Instant::now(), error));
         }
         row.title = Some(self.0.ctx.registry.resolve_header(
@@ -1096,7 +1099,7 @@ impl Gateway {
             &self.0.ctx.permissions.project_cwd(),
         ));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        Ok(self.begin(row))
+        Ok(self.begin(module, row))
     }
 
     /// Runs `tool` with `input` through tool dispatch for the row at `index`, for at most
@@ -1111,10 +1114,18 @@ impl Gateway {
         timeout: Option<Duration>,
         hosting: Hosting,
     ) -> Result<HostedAnswer, ScriptReply> {
-        let prompt = self.calls().get(index).map_or_else(String::new, |row| {
-            prompt_action(&row.called_as, &row.input, None)
-        });
-        let hosted = HostedCall::new(tool, prompt).in_run(self.0.hosted.clone());
+        let (prompt, guarded) = self
+            .calls()
+            .get(index)
+            .map(|row| {
+                let module = row.module.as_deref().unwrap_or_default();
+                let guarded = guard_name(module, &row.server, &row.tool);
+                (prompt_action(&row.called_as, &row.input, None), guarded)
+            })
+            .unwrap_or_default();
+        let hosted = HostedCall::new(tool, prompt)
+            .guarded_as(guarded)
+            .in_run(self.0.hosted.clone());
         let hosted = match hosting {
             Hosting::Call => hosted,
             Hosting::Outcome { .. } => hosted.covered(),
@@ -1367,7 +1378,7 @@ impl Gateway {
         if let Err(spent) = self.within_allowance() {
             return Some(spent);
         }
-        let index = self.begin(unplanned_row(doc, call));
+        let index = self.begin(doc.namespace, unplanned_row(doc, call));
         self.refused(index, Instant::now(), refusal).err()
     }
 
@@ -1380,7 +1391,7 @@ impl Gateway {
             && !ctx.call_allowance.is_spent()
             && ctx.space.refusal_in(&error.message).is_some()
         {
-            let index = self.begin(unplanned_row(doc, call));
+            let index = self.begin(doc.namespace, unplanned_row(doc, call));
             self.settle(
                 index,
                 Instant::now(),
@@ -1888,15 +1899,15 @@ fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
     })
 }
 
-/// The name a tool guard knows a module call by: `mcp:<server>.<tool>` for a server's tool, and
-/// `<module>:<call>` for any other, such as `history:search`.
-fn guard_name(module: &str, row: &CodeCall) -> String {
-    let call = match module {
-        MCP_MODULE => row.qualified_name(),
-        APPS_MODULE if row.server != APPS_MODULE => row.qualified_name(),
-        _ => row.tool.clone(),
-    };
-    format!("{module}{GUARD_NAME_SEPARATOR}{call}")
+/// The name limits and tool guards know a module call by: `mcp:<server>.<tool>` for a server's
+/// tool, `apps:<app>.<tool>` for an app's, and `<module>:<call>` for any other, such as
+/// `history:search`.
+pub(crate) fn guard_name(module: &str, server: &str, tool: &str) -> String {
+    let with_server = module == MCP_MODULE || (module == APPS_MODULE && server != APPS_MODULE);
+    match with_server {
+        true => format!("{module}{GUARD_NAME_SEPARATOR}{server}{SEPARATOR}{tool}"),
+        false => format!("{module}{GUARD_NAME_SEPARATOR}{tool}"),
+    }
 }
 
 /// The row of a call its module planned none for. The tool of a server or an app takes one object
@@ -1990,6 +2001,7 @@ async fn authorize(
     if matches!(key, ToolKey::Native(_)) {
         intent = intent.with_action(prompt_action(name, input, context.as_deref()));
     }
+    intent.space_block = space_block(&ctx.space, &guarded);
     ctx.permissions
         .enforce_with_intent(
             &key,
@@ -2071,8 +2083,10 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::spaces::limits::{ItemSet, Limits};
     use caudra_storage::spaces::{GENERAL, Space};
+    use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
@@ -2083,6 +2097,7 @@ mod tests {
     use crate::AgentMode;
     use crate::agent::aside::ASIDE_TOOLS_SPENT;
     use crate::agent::change_recording::fixture::{FakeChanges, Step};
+    use crate::agent::tool_dispatch::tests::background_shell;
     use crate::code::CodeSession;
     use crate::code::board;
     use crate::code::decide;
@@ -2090,7 +2105,8 @@ mod tests {
     use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{
-        DECIDE_HELPER, DECISIONS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER, SEARCH_HELPER,
+        DECIDE_HELPER, DECISIONS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER, RESOURCES_HELPER,
+        SEARCH_HELPER, SERVERS_HELPER,
     };
     use crate::code::runner::ScriptException;
     use crate::code::runner::{ReplState, ScriptRunner, install};
@@ -2113,22 +2129,25 @@ mod tests {
     };
     use std::borrow::Cow;
 
-    use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
+    use crate::code::names::{HOST_MODULE, IMAGE_MODULE, RENDER_MODULE};
+    use crate::code::render::RenderHost;
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::session::persist::tool_calls;
     use crate::spaces::activity::tests::offered;
+    use crate::spaces::tests::offered_block;
+    use crate::tools::native;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::image_generate::ImageGenerate;
     use crate::tools::registry::{
-        ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
-        ToolInvocation, ToolRegistry,
+        BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
+        ToolError, ToolExecResult, ToolInvocation, ToolRegistry,
     };
     use crate::tools::test_support::{
         NamedMock, guarded_permissions, stub_ctx, stub_ctx_asking, stub_ctx_with,
         stub_ctx_with_permissions,
     };
     use crate::tools::{
-        BATCH_TOOL_NAME, CODE_TOOL_NAME, DescriptionContext, FILE_WRITE_TOOL_NAME,
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, DescriptionContext, FILE_WRITE_TOOL_NAME, SHELL_TOOL_NAME,
         TODOWRITE_TOOL_NAME, ToolAudience, ToolSource, VIEW_IMAGE_TOOL_NAME,
     };
     use crate::types::ToolOutput;
@@ -3176,26 +3195,27 @@ mod tests {
                 },
                 permission: Permission::ask(
                     ToolKey::parse(&qualified).unwrap(),
-                    PermissionIntent::new(
-                        PermissionScopes::single(qualified),
-                        vec![PermissionResource {
-                            kind: PermissionResourceKind::Custom {
-                                name: FAKE_MODULE.to_owned(),
-                            },
-                            value: FAKE_MODULE.to_owned(),
-                            access: Some(PermissionResourceAccess::Write),
-                            protected: false,
-                            requires_prompt: false,
-                            attributes: BTreeMap::new(),
-                        }],
-                        PermissionRisk::Low,
-                    ),
+                    write_intent(PermissionScopes::single(qualified)),
                     None,
                 ),
                 read_only: false,
                 run,
             })))
         }
+    }
+
+    fn write_intent(scopes: PermissionScopes) -> PermissionIntent {
+        let ledger = PermissionResource {
+            kind: PermissionResourceKind::Custom {
+                name: FAKE_MODULE.to_owned(),
+            },
+            value: FAKE_MODULE.to_owned(),
+            access: Some(PermissionResourceAccess::Write),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::new(),
+        };
+        PermissionIntent::new(scopes, vec![ledger], PermissionRisk::Low)
     }
 
     /// A module's exempt calls stay local only under its own namespace, since a server's or an app's
@@ -3256,25 +3276,30 @@ mod tests {
         }
     }
 
-    /// A gateway to one call of each kind: a server's tool, a call its module plans and one a
-    /// registered tool answers.
     fn every_kind_of_call(space: SpaceContext) -> (TempDir, Gateway) {
         let (dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
         let mut ctx = hosted_ctx(&AgentMode::Build, ToolEffect::ReadOnly);
         ctx.permissions = permissions;
-        let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
-        let server = server.within(&space);
         ctx.space = space;
+        (dir, to_every_kind_of_call(ctx))
+    }
+
+    /// A gateway to one call of each kind: a server's tool, a call its module plans and one a
+    /// registered tool answers.
+    fn to_every_kind_of_call(ctx: ToolContext) -> Gateway {
+        let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
+        let server = server.within(&ctx.space);
         let host = ToolModule::host(&ctx);
-        let gateway = Gateway::new(
+        let render = ToolModule::render(&ctx);
+        Gateway::new(
             ctx,
             vec![
                 Arc::new(McpModule::new(server)),
                 Arc::new(FakeModule::default()),
                 Arc::new(host),
+                Arc::new(render),
             ],
-        );
-        (dir, gateway)
+        )
     }
 
     const SERVER_CALL: &str = "mcp:stub.lookup";
@@ -3311,6 +3336,52 @@ mod tests {
         assert_eq!(row.status, CodeCallStatus::Refused);
         assert_eq!(row.refusal.as_deref(), Some(&refusal));
         assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
+    }
+
+    /// Runs only once the agent read `help("render")`.
+    fn render_page() -> ScriptCall {
+        ScriptCall {
+            args: vec![json!("<p>Release</p>")],
+            ..plain_call(RENDER_MODULE, "html")
+        }
+    }
+
+    #[test_case(plain_call(NAMESPACE, LOOKUP), SERVER_CALL ; "of_a_servers_tool")]
+    #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), PLANNED_CALL ; "of_a_planned_call")]
+    #[test_case(plain_call(HOST_MODULE, ENVIRONMENT_METHOD), HOSTED_CALL ; "of_a_hosted_tool")]
+    #[test_case(render_page(), "render:html" ; "of_a_hosted_tool_that_names_only_its_scopes")]
+    fn a_prompt_names_what_a_limit_would_block(call: ScriptCall, known_as: &str) {
+        let (_state_dir, state, space) = general();
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
+        permissions.enter(&space);
+        let (event_tx, events) = flume::unbounded();
+        let mut ctx = hosted_ctx_with(
+            &AgentMode::Build,
+            ToolEffect::ReadOnly,
+            Some(&EventSender::new(event_tx, 0)),
+            FakeEnvironment {
+                asks: true,
+                ..FakeEnvironment::default()
+            },
+        );
+        ctx.permissions = Arc::clone(&permissions);
+        ctx.answers = Some(Arc::default());
+        ctx.space = space;
+        native::register(&ctx.registry).unwrap();
+        let session = SessionId::generate();
+        let _shows_pages = RenderHost::new(session, || true);
+        ctx.session_id = Some(SessionRef::from(session));
+        ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state.clone())));
+        let gateway = to_every_kind_of_call(ctx);
+        help(&gateway, Some(RENDER_MODULE)).unwrap();
+        let call = async || {
+            let reply = invoke(&gateway, call.clone()).await;
+            reply.unwrap_err().message
+        };
+
+        let offered = smol::block_on(offered_block(&state, &permissions, &events, call));
+
+        assert_eq!(offered, known_as);
     }
 
     /// Only the module can tell which server a resource is read from, so it refuses while it plans.
@@ -3535,8 +3606,11 @@ mod tests {
         let ctx = &gateway.0.ctx;
         let batch = json!({"tool_calls": [{"tool": BATCHED_TOOL, "parameters": {}}]});
         let mut filed = Vec::new();
-        for (tool, input) in [(DIRECT_TOOL, json!({})), (BATCH_TOOL_NAME, batch)] {
-            let done = call_directly(ctx, tool, input).await;
+        for done in [
+            call_directly(ctx, DIRECT_TOOL, json!({})).await,
+            call_directly(ctx, BATCH_TOOL_NAME, batch).await,
+            background_shell(ctx.space.clone()).await,
+        ] {
             let calls = tool_calls(&done, RECORD_ROOT).into_iter();
             filed.extend(calls.map(|call| (call.tool, call.source, call.outcome)));
         }
@@ -3547,15 +3621,18 @@ mod tests {
             ctx.clone(),
             vec![Arc::new(history), Arc::new(McpModule::new(resources))],
         );
-        let search = |module| ScriptCall {
-            args: vec![json!(LOOKUP)],
-            ..plain_call(module, SEARCH_HELPER)
+        let naming = |argument: &str, module, name| ScriptCall {
+            args: vec![json!(argument)],
+            ..plain_call(module, name)
         };
+        let search = |module| naming(LOOKUP, module, SEARCH_HELPER);
         for (gateway, call) in [
+            (gateway, plain_call(MCP_MODULE, SERVERS_HELPER)),
             (gateway, search(MCP_MODULE)),
             (gateway, plain_call(NAMESPACE, LOOKUP)),
             (gateway, plain_call(HOST_MODULE, ENVIRONMENT_METHOD)),
             (&reading, search(HISTORY_MODULE)),
+            (&reading, naming(NAMESPACE, MCP_MODULE, RESOURCES_HELPER)),
             (&reading, read_resource()),
         ] {
             invoke(gateway, call).await.unwrap();
@@ -3596,10 +3673,24 @@ mod tests {
                     DIRECT_TOOL,
                     BATCHED_TOOL,
                     BATCH_TOOL_NAME,
+                    SHELL_TOOL_NAME,
                     LOOKUP_TOOL,
                     HOSTED_TOOL,
                     "history.search",
                     "stub.read_resource",
+                ]
+            );
+            let in_code = filed
+                .iter()
+                .filter(|(_, source, _)| source.starts_with(CALL_SOURCE));
+            assert_eq!(
+                in_code
+                    .map(|(tool, source, _)| (tool.as_str(), source.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    (LOOKUP_TOOL, "code:mcp"),
+                    ("history.search", "code:history"),
+                    ("stub.read_resource", "code:mcp"),
                 ]
             );
             let tools = offered(&state, GENERAL, |session| {
@@ -3864,10 +3955,12 @@ mod tests {
     const ENVIRONMENT_CALL: &str = "host.environment()";
 
     /// Stands in for the Workcell tool `host.environment()` runs.
-    #[derive(Default)]
+    #[derive(Clone, Copy, Default)]
     struct FakeEnvironment {
         /// Whether it answers only once its context is cancelled.
         awaits_cancel: bool,
+        /// Whether the user is asked before each call.
+        asks: bool,
     }
 
     impl Tool for FakeEnvironment {
@@ -3884,19 +3977,22 @@ mod tests {
         }
 
         fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(FakeEnvironmentCall {
-                awaits_cancel: self.awaits_cancel,
-            }))
+            Ok(Box::new(*self))
         }
     }
 
-    struct FakeEnvironmentCall {
-        awaits_cancel: bool,
-    }
-
-    impl ToolInvocation for FakeEnvironmentCall {
+    impl ToolInvocation for FakeEnvironment {
         fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(HOSTED_HEADER.to_owned()))
+        }
+
+        fn preflight<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
+            let scopes = PermissionScopes::force_prompt(HOSTED_HEADER.to_owned());
+            let intent = self.asks.then(|| write_intent(scopes));
+            Box::pin(future::ready(Ok(intent)))
         }
 
         fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -3968,6 +4064,7 @@ mod tests {
     fn a_hosted_call_past_its_timeout_keeps_its_card() {
         let tool = FakeEnvironment {
             awaits_cancel: true,
+            ..FakeEnvironment::default()
         };
         let ctx = hosted_ctx_with(&AgentMode::Build, ToolEffect::ReadOnly, None, tool);
         let (reply, calls) = call_environment_within(&ctx, Some(CALL_TIMEOUT));
@@ -4052,12 +4149,7 @@ mod tests {
     #[test_case(MCP_MODULE, NAMESPACE, LOOKUP => "mcp:stub.lookup" ; "server_tool")]
     #[test_case(HISTORY_MODULE, HISTORY_MODULE, SEARCH_HELPER => "history:search" ; "module_call")]
     fn a_guard_knows_a_module_call_by_its_module(module: &str, server: &str, tool: &str) -> String {
-        let row = CodeCall {
-            server: server.to_owned(),
-            tool: tool.to_owned(),
-            ..CodeCall::default()
-        };
-        guard_name(module, &row)
+        guard_name(module, server, tool)
     }
 
     /// The reported bug: a slow tool's row read as a bare module call until the tool answered.

@@ -734,10 +734,7 @@ pub(crate) async fn ask(
     let builtin_allows = source
         .as_ref()
         .is_some_and(TrustedToolSource::builtin_allows);
-    let intent = match &ctx.hosted {
-        Some(hosted) => intent.with_action(hosted.called_as.clone()),
-        None => intent,
-    };
+    let intent = ctx.in_prompt(tool, intent);
     if unsettled == WhenUnsettled::Allow {
         match standing(ctx, tool, &intent, input) {
             UnaskedStanding::Denies(error) => return Err(denied(&error.to_string())),
