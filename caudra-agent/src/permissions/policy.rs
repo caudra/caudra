@@ -19,6 +19,7 @@ use crate::hooks::authorization::{
 use crate::session::prompt_submit::PromptSubmitHook;
 use crate::tools::{CODE_TOOL_NAME, PermissionIntent, PermissionScopes, native};
 use caudra_config::limits::Refusal;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
@@ -961,6 +962,42 @@ fn file_denial(
     Some(rule)
 }
 
+/// Refuses `request` from a folder `project` when it asks for a website or makes a call that the
+/// limits of `space`, or of the agent's task, block. A file a limit keeps from a file tool is kept
+/// from every tool that asks for it.
+pub(crate) fn check_limits(
+    space: &SpaceContext,
+    request: &PermissionRequest,
+    project: &Path,
+) -> Result<(), PermissionPolicyError> {
+    let refused = |refusal: Refusal| PermissionPolicyError(space.refuse(refusal).to_string());
+    let view = space.current().map_err(refused)?;
+    let websites = request
+        .resources
+        .iter()
+        .filter(|resource| resource.kind == PermissionResourceKind::Url)
+        .filter_map(|resource| Url::parse(&resource.value).ok());
+    for url in websites {
+        let allowed = view.limits().check_url(&url);
+        allowed.map_err(|blocked| refused(blocked.into()))?;
+    }
+    let files = LazyCell::new(|| on_files(request));
+    for (owner, call, denial) in view.limits().blocked_calls() {
+        let named = compile_configured_rule(denial, request, project)?
+            .is_some_and(|denial| permission_rule_intersects_request(&denial, request));
+        if named
+            || configured_file_denial(denial, &files, project)?
+                .is_some_and(|denial| permission_rule_intersects_request(&denial, &files))
+        {
+            return Err(refused(Refusal::BlockedCall {
+                call: call.clone(),
+                by: owner.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// The files and folders of `request` as the file tools would ask for them, looking through a
 /// folder being a way to read it.
 fn on_files(request: &PermissionRequest) -> PermissionRequest {
@@ -1448,43 +1485,15 @@ impl PermissionManager {
         ))
     }
 
-    /// Refuses `request` when it asks for a website or makes a call that the
-    /// limits of the agent's space, or of its task, block. A file a limit keeps
-    /// from a file tool is kept from every tool that asks for it.
+    /// [`check_limits`] for a call of this agent.
     pub(super) fn check_limits(
         &self,
         request: &PermissionRequest,
     ) -> Result<(), PermissionPolicyError> {
-        let Some(space) = self.space() else {
-            return Ok(());
-        };
-        let refused = |refusal: Refusal| PermissionPolicyError(space.refuse(refusal).to_string());
-        let view = space.current().map_err(refused)?;
-        let websites = request
-            .resources
-            .iter()
-            .filter(|resource| resource.kind == PermissionResourceKind::Url)
-            .filter_map(|resource| Url::parse(&resource.value).ok());
-        for url in websites {
-            let allowed = view.limits().check_url(&url);
-            allowed.map_err(|blocked| refused(blocked.into()))?;
+        match self.space() {
+            Some(space) => check_limits(&space, request, &self.project_cwd()),
+            None => Ok(()),
         }
-        let project = self.project_cwd();
-        let files = LazyCell::new(|| on_files(request));
-        for (owner, call, denial) in view.limits().blocked_calls() {
-            let named = compile_configured_rule(denial, request, &project)?
-                .is_some_and(|denial| permission_rule_intersects_request(&denial, request));
-            if named
-                || configured_file_denial(denial, &files, &project)?
-                    .is_some_and(|denial| permission_rule_intersects_request(&denial, &files))
-            {
-                return Err(refused(Refusal::BlockedCall {
-                    call: call.clone(),
-                    by: owner.clone(),
-                }));
-            }
-        }
-        Ok(())
     }
 
     /// The deny rules the file tools hold on files, as they speak to `request`: a configured or

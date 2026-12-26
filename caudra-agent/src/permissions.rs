@@ -51,6 +51,7 @@ mod manager;
 pub(crate) use manager::PassiveDecisionRevision;
 pub use manager::{PermissionManager, PermissionProjectFilter, RevokedRuleScope};
 mod policy;
+pub(crate) use policy::check_limits;
 pub use policy::{
     ActivePolicyRule, COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE,
     CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE, CURRENT_PROJECT_ATTRIBUTE, CURRENT_PROJECT_VALUE,

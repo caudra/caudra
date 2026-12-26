@@ -42,7 +42,8 @@ impl SpaceConnections {
     }
 
     /// What the space allows now, unless that rules out `operation` through `connection`. The
-    /// issues a typed operation reads are known only once it answered.
+    /// issues a typed operation reads may be of other repositories than it names, which is known
+    /// only once it answered.
     pub fn check(
         &self,
         connection: &Available,
@@ -71,13 +72,14 @@ impl SpaceConnections {
                     None => limits.check_unnamed(LimitPart::Repository)?,
                 }
             }
-            Operation::Issue {
-                repo: Some(repo), ..
+            Operation::Issue { key, repo } => {
+                let named = repository_of(key);
+                if !named.is_empty() && named != key {
+                    limits.check(LimitPart::Repository, named)?;
+                }
+                check_repo(limits, repo.as_deref())?;
             }
-            | Operation::Search {
-                repo: Some(repo), ..
-            } if !repo.contains(PATH_SEPARATOR) => limits.check_unnamed(LimitPart::Repository)?,
-            Operation::Issue { .. } | Operation::Search { .. } => {}
+            Operation::Search { repo, .. } => check_repo(limits, repo.as_deref())?,
         }
         Ok(view)
     }
@@ -128,6 +130,17 @@ impl Connections for SpaceConnections {
             answer.reply = Err(HostFailure::new(FailureKind::Refused, refusal.to_string()));
         }
         answer
+    }
+}
+
+/// Refuses a `repo` the limits block, and one named by a number while they limit any.
+fn check_repo(limits: &EffectiveLimits, repo: Option<&str>) -> Result<(), Refusal> {
+    match repo {
+        Some(repo) if repo.contains(PATH_SEPARATOR) => {
+            Ok(limits.check(LimitPart::Repository, repo)?)
+        }
+        Some(_) => limits.check_unnamed(LimitPart::Repository),
+        None => Ok(()),
     }
 }
 
@@ -279,6 +292,19 @@ mod tests {
         let limits = json!({REPOSITORIES: {"except": ["octo/blocked"]}});
         let refused = answer(&held(limits, data), GITHUB, kind, payload).unwrap_err();
         assert!(refused.contains("does not say which one"), "{refused}");
+    }
+
+    #[test_case("issue", json!({"key": "octo/blocked#1", "repo": "octo/hello"}); "named_by_an_issue")]
+    #[test_case("issue", json!({"key": "1", "repo": "octo/blocked"}); "that_holds_an_issue")]
+    #[test_case("search", json!({"query": "plan", "repo": "octo/blocked"}); "to_search")]
+    fn a_blocked_repository_is_never_asked(kind: &str, payload: Value) {
+        let limits = json!({REPOSITORIES: {"except": ["octo/blocked"]}});
+        let connections = held(limits, json!({ITEMS: []}));
+        let refused = answer(&connections, GITHUB, kind, payload).unwrap_err();
+        assert!(
+            refused.contains("blocks the repository octo/blocked"),
+            "{refused}"
+        );
     }
 
     #[test]

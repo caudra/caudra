@@ -49,7 +49,9 @@ use crate::mcp::protocol::INVALID_PARAMS;
 #[cfg(debug_assertions)]
 use crate::mcp::stub_server;
 use crate::mcp::{McpHandle, SEPARATOR, config_disables, config_disallows, start_in};
-use crate::permissions::PermissionManager;
+use crate::permissions::{
+    PermissionManager, PermissionRequest, check_limits, mcp_permission_intent,
+};
 use crate::tools::ToolFailure;
 
 /// How long a server runs without a call before it stops.
@@ -479,6 +481,8 @@ impl McpPool {
         let deadline = Instant::now() + timeout;
         let limited = guard_name(MCP_MODULE, &server, &tool);
         space.check(LimitPart::Tool, &limited).map_err(refused)?;
+        let arguments = Value::Object(arguments);
+        check_blocked(space, &server, &tool, &arguments)?;
         let ReadConfig { config, .. } = self.servers.read();
         let server = server.as_str();
         let Some(authority) = config.authority(server) else {
@@ -513,7 +517,6 @@ impl McpPool {
         let lease = self
             .lease(server, &authority, &config)
             .map_err(|failure| redacted(&redactor, failure))?;
-        let arguments = Value::Object(arguments);
         let answered = smol::block_on(async {
             within(server, deadline, NOT_READY, cancel, ready(&lease)).await?;
             let bound = lease
@@ -928,6 +931,24 @@ async fn within<T>(
     future::or(work, future::or(cancelled, timed_out)).await
 }
 
+/// Refuses a call the limits of `space` block. It names no file, so no folder matters to them.
+fn check_blocked(
+    space: &SpaceContext,
+    server: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(), HostFailure> {
+    let key = ToolKey::McpTool {
+        server: server.into(),
+        tool: tool.into(),
+    };
+    let folder = PathBuf::new();
+    let intent = mcp_permission_intent(&key, arguments, None);
+    let request = PermissionRequest::from_intent(String::new(), key, &intent, Value::Null, &folder);
+    check_limits(space, &request, &folder)
+        .map_err(|blocked| HostFailure::new(FailureKind::Refused, blocked.to_string()))
+}
+
 fn refusal(kind: FailureKind, subject: &str, reason: &str, cause: McpCause) -> McpFailure {
     McpFailure::new(HostFailure::new(kind, format!("{subject} {reason}")), cause)
 }
@@ -1219,6 +1240,7 @@ mod tests {
 
     #[test_case(json!({"mcp_servers": {"except": [LINEAR]}}), false ; "a_server")]
     #[test_case(json!({"tools": {"except": ["mcp:linear.create_issue"]}}), true ; "a_tool")]
+    #[test_case(json!({"blocked": [{"tool": "linear.create_issue", "scope": "*"}]}), true ; "a_call")]
     fn what_a_space_blocks_neither_starts_nor_answers(limits: Value, others_answer: bool) {
         let rig = rig(&[LINEAR]);
         let limits = serde_json::from_value(limits).unwrap();
