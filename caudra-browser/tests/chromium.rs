@@ -3663,6 +3663,19 @@ async fn a_download_reaches_only_the_project_that_started_it(kind: ViewerKind) {
     assert!(browser.download(&download.guid, OTHER_PROJECT).is_none());
 }
 
+/// Such a frame leaves the page's own session as it moves to a renderer of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_from_a_frame_of_another_site_is_its_projects() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let downloading = format!("frame.src = frame.src.replace('{PARTING}', '{DOWNLOAD}')");
+    evaluate(&lab, &tab, &PARTING_FRAME.replace(THEN, &downloading)).await;
+
+    eventually(|| async { (browser.downloads(PROJECT).len() == 1).then_some(()) }).await;
+}
+
 #[test_case(ViewerKind::Screencast ; "screencast")]
 #[test_case(ViewerKind::Dom ; "dom")]
 #[tokio::test(flavor = "multi_thread")]

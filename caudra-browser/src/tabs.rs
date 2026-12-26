@@ -342,6 +342,11 @@ impl Tab {
         iter::once(self.target.as_str()).chain(children)
     }
 
+    /// Whether its page is or has frame `frame`.
+    fn shows(&self, frame: &str) -> bool {
+        self.frames.contains(frame) || self.targets().any(|target| target == frame)
+    }
+
     /// The user's hold of the tab while its waiter still waits.
     fn pending_hold(&self) -> Option<&Hold> {
         self.holds.last().filter(|hold| hold.pending())
@@ -1903,7 +1908,7 @@ impl Browser {
                     let (project, context, agents) = registry
                         .tabs
                         .iter()
-                        .find(|tab| tab.target == frame || tab.frames.contains(frame))
+                        .find(|tab| tab.shows(frame))
                         .map(|tab| {
                             let agents = tab.owner != Owner::User;
                             (tab.project.clone(), tab.context.clone(), agents)
