@@ -719,7 +719,7 @@ impl Model {
     /// the catalog's provider key, not a builtin; metadata is read once from the
     /// catalog and cached on the `Model` so `supports_thinking`/`supports_vision`
     /// do not need a live catalog lookup.
-    fn from_catalog(
+    pub(crate) fn from_catalog(
         slug: &str,
         model_id: &str,
         meta: crate::providers::catalog::CatalogMetaView,
