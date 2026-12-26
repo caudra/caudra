@@ -46,6 +46,7 @@ const NO_MATCHES: &str = "No matches";
 const DEFAULT_BINDING: &str = "default";
 const PINNED_BINDING: &str = "pinned";
 const UNAVAILABLE_PREFIX: &str = "Unavailable: ";
+const NOT_IN_SPACE: &str = "cannot be used in this space";
 const JOB_KEY_PREFIX: &str = "@job:";
 const PICKER_WIDTH_PERCENT: u16 = 90;
 const UNBIND_LABEL: &str = "R";
@@ -1231,12 +1232,22 @@ fn job_entry(
     model_policy: &ModelPolicy,
 ) -> ModelEntry {
     let binding = model_registry::binding(purpose);
-    job_entry_with_binding(purpose, binding, current_model, model_policy)
+    let usable = model_registry::usable_binding(purpose, model_policy);
+    job_entry_with_binding(
+        purpose,
+        binding,
+        usable.as_ref(),
+        current_model,
+        model_policy,
+    )
 }
 
+/// The row of a job with the `binding` the user made, of which the space may
+/// leave nothing `usable`.
 fn job_entry_with_binding(
     purpose: ModelPurpose,
     binding: Option<Binding>,
+    usable: Option<&Binding>,
     current_model: &Model,
     model_policy: &ModelPolicy,
 ) -> ModelEntry {
@@ -1245,19 +1256,17 @@ fn job_entry_with_binding(
         Some(Binding::Same(target)) => format!("same as {}", target.label()),
         Some(Binding::Exact(_)) => PINNED_BINDING.to_string(),
     };
-    let detail =
-        match Model::resolve_binding(purpose, binding.as_ref(), current_model, model_policy) {
-            Ok(model) => model.spec(),
-            Err(error) => {
-                let unavailable = format!("{UNAVAILABLE_PREFIX}{error}");
-                match binding.as_ref() {
-                    Some(Binding::Exact(spec)) => {
-                        format!("{spec}{DETAIL_SEPARATOR}{unavailable}")
-                    }
-                    _ => unavailable,
-                }
-            }
-        };
+    let resolved = Model::resolve_binding(purpose, usable, current_model, model_policy);
+    let detail = match (resolved, &binding) {
+        (Ok(model), Some(Binding::Exact(spec))) if usable.is_none() => {
+            format!("{}{DETAIL_SEPARATOR}{spec} {NOT_IN_SPACE}", model.spec())
+        }
+        (Ok(model), _) => model.spec(),
+        (Err(error), Some(Binding::Exact(spec))) => {
+            format!("{spec}{DETAIL_SEPARATOR}{UNAVAILABLE_PREFIX}{error}")
+        }
+        (Err(error), _) => format!("{UNAVAILABLE_PREFIX}{error}"),
+    };
     ModelEntry {
         spec: format!("{JOB_KEY_PREFIX}{purpose}"),
         id: purpose.label().to_string(),
@@ -1821,31 +1830,38 @@ mod tests {
     #[test]
     fn job_rows_show_direct_binding_and_resolution_errors() {
         let current = current_model(SONNET_SPEC);
-        let pinned = job_entry_with_binding(
-            ModelPurpose::Goal,
-            Some(Binding::Exact(OPUS_SPEC.into())),
-            &current,
-            &ModelPolicy::default(),
-        );
+        let entry = |binding: Binding, usable: bool, policy: &ModelPolicy| {
+            job_entry_with_binding(
+                ModelPurpose::Goal,
+                Some(binding.clone()),
+                usable.then_some(&binding),
+                &current,
+                policy,
+            )
+        };
+        let opus = || Binding::Exact(OPUS_SPEC.into());
+        let pinned = entry(opus(), true, &ModelPolicy::default());
         assert_eq!(pinned.suffix(), Some(PINNED_BINDING));
         assert_eq!(pinned.detail(), Some(OPUS_SPEC));
 
-        let policy = ModelPolicy::new(&[], &[SONNET_SPEC.to_string()]).unwrap();
-        let entry = job_entry_with_binding(
-            ModelPurpose::Goal,
-            Some(Binding::Exact(SONNET_SPEC.into())),
-            &current,
-            &policy,
+        let policy = ModelPolicy::new(&[], &[OPUS_SPEC.to_string()]).unwrap();
+        let excluded = entry(opus(), true, &policy);
+        assert_eq!(excluded.suffix(), Some(PINNED_BINDING));
+        assert!(excluded.detail.starts_with(OPUS_SPEC));
+        assert!(excluded.detail.contains(UNAVAILABLE_PREFIX));
+
+        let blocked = entry(opus(), false, &ModelPolicy::default());
+        assert_eq!(blocked.suffix(), Some(PINNED_BINDING));
+        assert!(!blocked.detail.starts_with(OPUS_SPEC));
+        assert!(
+            blocked
+                .detail
+                .ends_with(&format!("{OPUS_SPEC} {NOT_IN_SPACE}"))
         );
 
-        assert_eq!(entry.suffix(), Some(PINNED_BINDING));
-        assert!(entry.detail.starts_with(SONNET_SPEC));
-        assert!(entry.detail.contains(UNAVAILABLE_PREFIX));
-
-        let same = job_entry_with_binding(
-            ModelPurpose::Goal,
-            Some(Binding::Same(ModelPurpose::Fast)),
-            &current,
+        let same = entry(
+            Binding::Same(ModelPurpose::Fast),
+            true,
             &ModelPolicy::default(),
         );
         assert_eq!(same.suffix(), Some("same as Fast"));

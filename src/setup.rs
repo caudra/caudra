@@ -95,9 +95,15 @@ pub fn resolve_model(
         );
     }
     let default = provider_config.default_model.as_deref();
-    if default.is_some_and(|spec| policy.space_blocks(spec))
+    if let Some(spec) = default
+        && policy.space_blocks(spec)
         && let Some(allowed) = available_default(policy)
     {
+        tracing::warn!(
+            spec,
+            model = %allowed.spec(),
+            "the space blocks default_model, falling back to an allowed one"
+        );
         return Ok(allowed);
     }
     if let Some(spec) = default {

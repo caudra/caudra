@@ -4,6 +4,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use caudra_config::ModelPolicy;
 use caudra_config::limits::{ModelUse, Refusal};
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{Price, SpaceContext, SpaceView};
@@ -14,7 +15,7 @@ use tracing::warn;
 
 use crate::model::{Model, TokenUsage};
 use crate::provider::{BoxFuture, CacheWarm, ProviderKind};
-use crate::provider_accounts::RoutedProviderAccount;
+use crate::provider_accounts::{RoutedProviderAccount, check_provider};
 use crate::providers::custom;
 use crate::{AgentError, ContentBlock, Message, RequestOptions};
 
@@ -101,6 +102,22 @@ pub fn refusal(space: &SpaceContext, model: &Model) -> Option<Refusal> {
 /// fails instead.
 pub fn held_back(space: &SpaceContext, model: &Model) -> Option<Refusal> {
     refusal(space, model).filter(Refusal::is_temporary)
+}
+
+/// Whether the space of `policy` lets no request to the model `spec` out. It
+/// blocks the model or each account that could pay for it, or it has a budget
+/// in dollars and nobody knows the price. By the limits last read.
+pub(crate) fn never_admits(policy: &ModelPolicy, spec: &str) -> bool {
+    let Some(view) = policy.space().map(SpaceContext::held) else {
+        return false;
+    };
+    let limits = view.limits();
+    let in_dollars = || limits.budgets().any(|(_, budget)| budget.usd.is_some());
+    policy.space_blocks(spec)
+        || Model::from_spec(spec).is_ok_and(|model| {
+            check_provider(&model.provider, limits).is_err()
+                || in_dollars() && price(&model) == Price::Unknown
+        })
 }
 
 /// Whether anyone knows what `model` costs. Only one that runs on the user's
@@ -265,6 +282,8 @@ mod tests {
     const SLUG: &str = "anthropic";
     const SPEC: &str = "anthropic/claude-sonnet-4-5";
     const LOCAL_SPEC: &str = "ollama/qwen3";
+    const UNLISTED_SPEC: &str = "anthropic/claude-nobody-knows";
+    const IN_DOLLARS: &str = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
     const PROMPT: &str = "eight by";
     const USAGE: TokenUsage = TokenUsage {
         input: 1_000,
@@ -473,8 +492,7 @@ mod tests {
     #[test_case(SPEC, true; "listed_price")]
     #[test_case(LOCAL_SPEC, false; "own_hardware")]
     fn a_free_model_is_not_held_by_a_budget_in_dollars(spec: &str, held: bool) {
-        let budget = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
-        let fixture = Fixture::new(budget, Reply::Uses(USAGE));
+        let fixture = Fixture::new(IN_DOLLARS, Reply::Uses(USAGE));
         let space = fixture.space();
         let model = Model::from_spec(spec).unwrap();
         assert_eq!(held_back(&space, &model), None);
@@ -496,9 +514,25 @@ mod tests {
         assert_eq!(held_back(&space, &model), None);
     }
 
+    #[test_case(r#"{"models":{"chat":{"except":["ollama/*"]}}}"#, LOCAL_SPEC, true; "a_blocked_model")]
+    #[test_case(r#"{"provider_accounts":{"except":["ollama:*"]}}"#, LOCAL_SPEC, true; "blocked_accounts")]
+    #[test_case(IN_DOLLARS, UNLISTED_SPEC, true; "a_price_nobody_knows")]
+    #[test_case(IN_DOLLARS, SPEC, false; "a_listed_price")]
+    #[test_case(IN_DOLLARS, LOCAL_SPEC, false; "own_hardware")]
+    #[test_case(r#"{"budget":{"tokens":1,"per":"day"}}"#, UNLISTED_SPEC, false; "a_budget_in_tokens")]
+    fn a_space_never_admits_what_it_blocks_or_cannot_price(
+        limits: &str,
+        spec: &str,
+        expected: bool,
+    ) {
+        let fixture = Fixture::new(limits, Reply::Uses(USAGE));
+        let policy = ModelPolicy::default().within(&fixture.space());
+        assert_eq!(never_admits(&policy, spec), expected);
+    }
+
     #[test_case(SPEC, Price::Known; "listed_price")]
     #[test_case(LOCAL_SPEC, Price::Free; "own_hardware")]
-    #[test_case("anthropic/claude-nobody-knows", Price::Unknown; "a_model_nobody_lists")]
+    #[test_case(UNLISTED_SPEC, Price::Unknown; "a_model_nobody_lists")]
     fn a_price_is_known_or_free_or_neither(spec: &str, expected: Price) {
         assert_eq!(price(&Model::from_spec(spec).unwrap()), expected);
     }

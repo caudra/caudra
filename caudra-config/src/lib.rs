@@ -4045,6 +4045,11 @@ impl ModelPolicy {
         }
     }
 
+    /// The space whose limits hold beside the settings.
+    pub fn space(&self) -> Option<&SpaceContext> {
+        self.space.as_ref()
+    }
+
     fn compile(field: &'static str, patterns: &[String]) -> Result<GlobSet, ConfigError> {
         let mut globset = GlobSetBuilder::new();
         for pattern in patterns {

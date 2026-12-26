@@ -30,6 +30,7 @@ use tracing::warn;
 
 use crate::model::ModelInfo;
 use crate::providers::local::OllamaModelInfo;
+use crate::spending::never_admits;
 
 static REGISTRY: OnceLock<RwLock<ModelRegistry>> = OnceLock::new();
 
@@ -120,11 +121,11 @@ pub fn binding(purpose: ModelPurpose) -> Option<Binding> {
 }
 
 /// The binding of `purpose` that `policy` lets a session use. One to a model
-/// that the limits of the space block counts as none, because the user made it
-/// for every space.
+/// that the space [never admits](never_admits) counts as none, because the user
+/// made it for every space.
 pub fn usable_binding(purpose: ModelPurpose, policy: &ModelPolicy) -> Option<Binding> {
     binding(purpose)
-        .filter(|binding| !matches!(binding, Binding::Exact(spec) if policy.space_blocks(spec)))
+        .filter(|binding| !matches!(binding, Binding::Exact(spec) if never_admits(policy, spec)))
 }
 
 /// Purposes bound directly to `spec`, so a picker can show which slots claim a

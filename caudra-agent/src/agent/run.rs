@@ -381,6 +381,14 @@ const TODOS_CLOSE: &str = "\n]}";
 const ESCAPED_OPEN_ANGLE: &str = "\\u003c";
 const ESCAPED_CLOSE_ANGLE: &str = "\\u003e";
 
+/// Reads the limits of the space again, which may have changed since an idle
+/// session last sent a request.
+fn reread_limits(model_policy: &ModelPolicy) {
+    if let Some(space) = model_policy.space() {
+        space.shown();
+    }
+}
+
 /// Resolves an explicit or global binding against the selected Chat model.
 /// With no binding, the caller's effective model is the automatic fallback.
 pub fn resolve_purpose_model(
@@ -390,6 +398,7 @@ pub fn resolve_purpose_model(
     chat_model: &Model,
     model_policy: &ModelPolicy,
 ) -> Result<Model, ModelError> {
+    reread_limits(model_policy);
     let binding = model_registry::usable_binding(purpose, model_policy);
     resolve_captured_purpose_model(
         purpose,
@@ -461,6 +470,7 @@ pub fn resolve_compaction_model(
     timeouts: caudra_providers::Timeouts,
     model_policy: &ModelPolicy,
 ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
+    reread_limits(model_policy);
     let mut compact_model =
         Model::resolve(ModelPurpose::Compact, model, model_policy).map_err(|error| {
             AgentError::Config {
@@ -6962,7 +6972,7 @@ mod tests {
     use crate::code::typst::skill::typst_skill;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
-    use crate::hold::tests::{change, pause};
+    use crate::hold::tests::{change, limit, pause};
     use crate::mcp::tool_names;
     use crate::media::load_stored_media;
     use crate::memory::relevance::RECALL_OPEN;
@@ -6989,7 +6999,7 @@ mod tests {
     use caudra_providers::provider_accounts::RefusedProviderAccount;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::DecidedBy;
-    use caudra_storage::spaces::ItemKind;
+    use caudra_storage::spaces::{GENERAL, ItemKind};
 
     const REFUSED_PROMPT: &str = "a prompt a limit refused";
     const DEFAULT_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
@@ -10432,6 +10442,44 @@ mod tests {
             assert!(Arc::ptr_eq(&resolved_provider, &current_provider));
             assert_eq!(resolved_model.spec(), current_model.spec());
         });
+    }
+
+    #[test_case(ModelPurpose::Plan ; "plan")]
+    #[test_case(ModelPurpose::Compact ; "compact")]
+    fn a_job_follows_a_limit_set_while_the_session_was_idle(purpose: ModelPurpose) {
+        let directory = tempdir();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let policy = ModelPolicy::default().within(&space);
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(Vec::new()));
+        let model = default_model();
+        let route = || ModelRoute {
+            provider: &provider,
+            model: &model,
+        };
+        let bound = Binding::Exact(PLAN_MODEL_SPEC.into());
+        model_registry::set_binding_and_persist(purpose, bound, &state).unwrap();
+        limit(
+            &state,
+            GENERAL,
+            json!({"models": {"chat": {"except": [PLAN_MODEL_SPEC]}}}),
+        );
+
+        let timeouts = Timeouts::default();
+        let resolved = match purpose {
+            ModelPurpose::Compact => resolve_compaction_model(&provider, &model, timeouts, &policy),
+            _ => smol::block_on(resolve_model_for_purpose(
+                route(),
+                route(),
+                purpose,
+                None,
+                timeouts,
+                &policy,
+            )),
+        };
+        model_registry::clear_binding_and_persist(purpose, &state).unwrap();
+
+        assert_eq!(resolved.unwrap().1.spec(), model.spec());
     }
 
     fn text_response(stop_reason: StopReason) -> StreamResponse {

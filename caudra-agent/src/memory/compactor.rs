@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::ModelPolicy;
-use caudra_config::spaces::SpaceContext;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{Provider, from_model_async};
 use caudra_providers::{
@@ -191,20 +191,23 @@ fn resolver(policy: Arc<ModelPolicy>, timeouts: Timeouts) -> Resolve {
     })
 }
 
-/// What the summarizer was chosen from: the chat model, its provider, and
-/// every job binding, since the Memory job may follow another job's.
+/// What the summarizer was chosen from: the chat model, its provider, every
+/// job binding, since the Memory job may follow another job's, and the space,
+/// which may block the model of a binding.
 struct Seen {
     provider: Arc<dyn Provider>,
     spec: String,
     bindings: [Option<Binding>; ModelPurpose::ALL.len()],
+    view: Arc<SpaceView>,
 }
 
 impl Seen {
-    fn now(provider: Arc<dyn Provider>, spec: String) -> Self {
+    fn now(provider: Arc<dyn Provider>, spec: String, space: &SpaceContext) -> Self {
         Self {
             provider,
             spec,
             bindings: ModelPurpose::ALL.map(model_registry::binding),
+            view: space.shown(),
         }
     }
 
@@ -212,12 +215,13 @@ impl Seen {
         Arc::ptr_eq(&self.provider, &other.provider)
             && self.spec == other.spec
             && self.bindings == other.bindings
+            && Arc::ptr_eq(&self.view, &other.view)
     }
 }
 
 /// The summarizer last chosen, looked up again only when the session
-/// switches chat model or provider, or a job binding changes. Lines in
-/// progress keep the summarizer they started with.
+/// switches chat model or provider, or a job binding or a space changes. Lines
+/// in progress keep the summarizer they started with.
 #[derive(Default)]
 struct Choice {
     seen: Option<Seen>,
@@ -225,12 +229,17 @@ struct Choice {
 }
 
 impl Choice {
-    /// True when the chat model or a binding changed since the last look,
-    /// and with it, perhaps, the summarizer.
-    async fn follow(&mut self, chat: &ModelResolver, resolve: &Resolve) -> bool {
+    /// True when the chat model, a binding or a space changed since the last
+    /// look, and with it, perhaps, the summarizer.
+    async fn follow(
+        &mut self,
+        chat: &ModelResolver,
+        resolve: &Resolve,
+        space: &SpaceContext,
+    ) -> bool {
         let (provider, model) = chat();
         let spec = model.spec();
-        let seen = Seen::now(Arc::clone(&provider), spec.clone());
+        let seen = Seen::now(Arc::clone(&provider), spec.clone(), space);
         if self.seen.as_ref().is_some_and(|last| last.same(&seen)) {
             return false;
         }
@@ -432,7 +441,7 @@ impl Shared {
         // its turn instead of being lost.
         let mut nudged = nudge.listen();
         loop {
-            if choice.follow(&self.chat, &self.resolve).await {
+            if choice.follow(&self.chat, &self.resolve, &self.space).await {
                 held.clear();
             }
             if let Some(summarizer) = &choice.summarizer {
@@ -967,6 +976,7 @@ mod tests {
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{ModelInfo, ProviderEvent, StopReason, StreamResponse, TokenUsage};
     use caudra_storage::memory_journal::EntryOrigin;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::UsageLedger;
     use flume::Receiver;
     use serde_json::Value;
@@ -974,6 +984,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::hold::tests::limit;
     use crate::memory::store::Source;
     use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
     use crate::types::{Envelope, MEMORY_EVENT_RUN_ID};
@@ -1570,7 +1581,9 @@ mod tests {
             let resolve = resolver(Arc::new(policy), Timeouts::default());
             let mut choice = Choice::default();
 
-            choice.follow(&chat, &resolve).await;
+            choice
+                .follow(&chat, &resolve, &SpaceContext::detached())
+                .await;
 
             if bound.is_some() {
                 model_registry::clear_binding_and_persist(ModelPurpose::Memory, &state).unwrap();
@@ -1608,10 +1621,10 @@ mod tests {
         });
     }
 
-    /// Binding the Memory job mid-session changes the summarizer, with the
-    /// chat model left as it was.
+    /// Binding the Memory job mid-session changes the summarizer, and so does
+    /// blocking its model, with the chat model left as it was.
     #[test]
-    fn a_new_binding_is_followed_without_a_chat_switch() {
+    fn a_new_binding_or_limit_is_followed_without_a_chat_switch() {
         smol::block_on(async {
             let state = TempDir::new().unwrap();
             let state = StateDir::from_path(state.path().to_path_buf());
@@ -1620,18 +1633,30 @@ mod tests {
                 let model = Model::from_spec(CHAT_SPEC).unwrap();
                 (Arc::clone(&provider), Arc::new(model))
             });
-            let resolve = resolver(Arc::new(ModelPolicy::default()), Timeouts::default());
+            let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+            let policy = ModelPolicy::default().within(&space);
+            let resolve = resolver(Arc::new(policy), Timeouts::default());
             let mut choice = Choice::default();
-            choice.follow(&chat, &resolve).await;
+            choice.follow(&chat, &resolve, &space).await;
 
             let binding = Binding::Exact(FAST_SPEC.to_owned());
             model_registry::set_binding_and_persist(ModelPurpose::Memory, binding, &state).unwrap();
-            let looked = choice.follow(&chat, &resolve).await;
+            let mut chosen = Vec::new();
+            for blocked in [
+                json!({}),
+                json!({"models": {"chat": {"except": [FAST_SPEC]}}}),
+            ] {
+                limit(&state, GENERAL, blocked);
+                assert!(
+                    choice.follow(&chat, &resolve, &space).await,
+                    "{BINDING_MISSED}"
+                );
+                let summarizer = choice.summarizer.as_ref().unwrap();
+                chosen.push(summarizer.model.spec());
+            }
             model_registry::clear_binding_and_persist(ModelPurpose::Memory, &state).unwrap();
 
-            let chosen = choice.summarizer.map(|summarizer| summarizer.model.spec());
-            assert!(looked, "{BINDING_MISSED}");
-            assert_eq!(chosen.as_deref(), Some(FAST_SPEC), "{BINDING_MISSED}");
+            assert_eq!(chosen, [FAST_SPEC, CHAT_SPEC], "{BINDING_MISSED}");
         });
     }
 

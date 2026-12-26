@@ -120,7 +120,7 @@ The limit does not hold for:
 - Under `except`, the name of a model blocks every other name of the same model: its releases, such as `-latest` or a date, its long context window (`-1m`) and variants such as `:free`. Under `only`, a name allows itself and no other. Case does not matter. The same model at another provider, such as OpenRouter, needs its own entry.
 - ChatGPT draws an image with the help of a chat model. `models.images` decides about that request, and the tokens of the chat model count towards the [budget](#set-a-budget).
 - A session that has no model of its own starts on your default model. If the space blocks that one, Caudra picks the recommended model of a signed-in provider that the space allows, or else one that the space names in full. If there is none, the first message is refused until you choose an allowed model.
-- A blocked model that you assigned to a [job](/docs/providers/#model-jobs) in `/model` never stops a session. Caudra uses the model that does the job without your assignment, or turns the feature off. A blocked model that a task or a prompt profile names is refused.
+- A model that you assigned to a [job](/docs/providers/#model-jobs) in `/model` never stops a session. When the space blocks the model or all its accounts, or has a [budget](#set-a-budget) in dollars and the price of the model is unknown, Caudra uses the model that does the job without your assignment, or turns the feature off. A blocked model that a task or a prompt profile names is refused.
 - A blocked decision model turns off the features that need it, such as [Auto mode](/docs/permissions/auto-mode/).
 - `models.embeddings` limits [embedding endpoints](/docs/providers/#embedding-endpoints). It has no effect yet, because no session uses them.
 
