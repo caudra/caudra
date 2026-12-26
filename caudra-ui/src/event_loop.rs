@@ -6583,7 +6583,7 @@ mod tests {
     pub(super) const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
     const SPACE_MODEL_TEST: &str =
         "event_loop::tests::a_new_tab_starts_on_a_model_its_space_allows";
-    const ASKING_SPACE: &str = "Client work";
+    const OTHER_SPACE: &str = "Client work";
     const MOVER: &str = "test";
     const ONE_PASSED: &str = "test result: ok. 1 passed";
     pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
@@ -8157,22 +8157,24 @@ mod tests {
             });
         });
         change_general(&ctx.storage, |general| {
-            general.default_mode = Some(PermissionMode::Ask);
+            general.default_mode = Some(PermissionMode::Auto);
         });
         assert_eq!(runtime.app.permissions.mode(), PermissionMode::Yolo);
 
         take_over(&mut runtime, &ctx).unwrap();
 
-        assert_eq!(runtime.app.permissions.mode(), PermissionMode::Ask);
+        assert_eq!(runtime.app.permissions.mode(), PermissionMode::Auto);
         runtime.handles.cancel();
     }
 
-    /// The servers of the tab stay those of the space it opened in.
+    /// The servers of the tab stay those of the space it opened in. It starts its own, because
+    /// the ones the fixture holds for the process run outside any space.
     #[test]
     fn a_plan_a_link_hands_over_starts_in_the_mode_of_the_space_its_session_moved_to() {
         let mut captured = None;
         let (runtime, ctx) = stored_runtime_prepared(|source, ctx| {
             captured = Some(captured_plan_action(source));
+            ctx.root_mcps = Arc::default();
             change_general(&ctx.storage, |general| {
                 general.default_mode = Some(PermissionMode::Yolo);
             });
@@ -8180,11 +8182,12 @@ mod tests {
         let session = runtime.id();
         let database = SessionDatabase::open_state(&ctx.storage).unwrap();
         let spaces = database.spaces();
-        let asking = spaces.made(ASKING_SPACE);
-        spaces.changed(asking, |space| {
-            space.default_mode = Some(PermissionMode::Ask)
+        let other = spaces.made(OTHER_SPACE);
+        spaces.changed(other, |space| {
+            space.default_mode = Some(PermissionMode::Auto)
         });
-        spaces.move_sessions(&[session], asking, MOVER).unwrap();
+        spaces.move_sessions(&[session], other, MOVER).unwrap();
+        assert_eq!(runtime.mcp.space.default_mode(), Some(PermissionMode::Yolo));
         let cwd = PathBuf::from(&runtime.app.state.session.cwd);
         let reload = config_reload::tests::tab_roots_only(&cwd);
         let mut terminal = undrawn_terminal();
@@ -8207,7 +8210,7 @@ mod tests {
                     header,
                 },
                 cwd,
-                space: asking,
+                space: other,
                 max_permission_mode: None,
             },
             reply: flume::unbounded().0,
@@ -8215,8 +8218,8 @@ mod tests {
 
         assert_eq!(event_loop.sessions.len(), 2);
         let started = &event_loop.sessions[1].app;
-        assert_eq!(started.state.session.space(), Some(asking));
-        assert_eq!(started.permissions.mode(), PermissionMode::Ask);
+        assert_eq!(started.state.session.space(), Some(other));
+        assert_eq!(started.permissions.mode(), PermissionMode::Auto);
         for runtime in event_loop.sessions.drain(..) {
             runtime.handles.cancel();
         }

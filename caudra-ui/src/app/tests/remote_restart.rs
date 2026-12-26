@@ -3,7 +3,7 @@
 
 use caudra_agent::AgentConfig;
 use caudra_agent::agent::subagent::BUILD_FROM_READ_ONLY;
-use caudra_agent::background::RestartSeen;
+use caudra_agent::background::{BackgroundTasks, RestartSeen};
 use caudra_agent::restart::{MainState, NOTHING_AWAITS_RESUME, ResumeOffer};
 use caudra_agent::session::control::{Transition, WorkspaceRebindTarget};
 use caudra_config::{PermissionsConfig, ResumeInterrupted};
@@ -27,7 +27,8 @@ const BACKGROUND_ONLY_KEPT: &str =
     "a resume of background tasks alone must end the other tab's offer as it ends the host tab's";
 const UNREFUSED: &str = "a resume nothing awaits must be refused as a task kill is";
 const RESTART_DIVERGED: &str = "a resume must restart the cut-off task in the mode, plan and reasoning the host's tab shows, on either tab";
-const RESTART_UNSEEN: &str = "a resume must restart the cut-off task, or be refused";
+const RESTART_UNSEEN: &str =
+    "a resume must restart the cut-off task, or tell the main chat why it may not";
 const PICKED_THINKING: &str = "high";
 const MOVE_DIVERGED: &str = "a resume after a workspace move must restart the cut-off task on the session's background tasks, on either tab";
 
@@ -344,6 +345,20 @@ fn continue_after_a_move_restarts_the_cut_off_task_as_the_hosts_tab_does() {
     assert_eq!(on_host, (true, true), "{MOVE_DIVERGED}");
 }
 
+/// Whether the cut-off task restarted, or ended with what refused it as its report.
+fn restarted_or_reported(runtime: &BackgroundTasks) -> bool {
+    runtime
+        .restarts_seen()
+        .first()
+        .is_some_and(|restart| match &restart.refusal {
+            Some(refusal) => runtime.status(TASK_ID).is_ok_and(|task| {
+                task.result
+                    .is_some_and(|report| report["error"] == *refusal)
+            }),
+            None => true,
+        })
+}
+
 /// How the cut-off task restarted once the remote tab, else the host's tab, resumed it, after
 /// `prepare` set the host's tab up, and what the host's tab showed it would restart under.
 fn restarted(
@@ -360,7 +375,7 @@ fn restarted(
     } else {
         let _ = app.continue_run();
     }
-    let seen = within(|| !runtime.restarts_seen().is_empty());
+    let seen = within(|| restarted_or_reported(&runtime));
     let restarts = runtime.restarts_seen();
     let shown = RestartSeen {
         task_id: TASK_ID.into(),
