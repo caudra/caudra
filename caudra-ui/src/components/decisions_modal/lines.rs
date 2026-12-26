@@ -8,7 +8,6 @@ use caudra_config::ClockFormat;
 use caudra_config::decisions::{DecisionThresholds, DecisionsConfig, FeatureMode};
 use caudra_config::named_endpoint::KeySource;
 use caudra_storage::decision_log::{DecisionEffect, DecisionStats, EndpointKind, LoggedDecision};
-use caudra_storage::sessions::PermissionMode;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::style::{Modifier, Style};
@@ -195,7 +194,7 @@ pub(super) fn overview(ctx: &DecisionsModalContext, theme: &Theme) -> Vec<Line<'
         },
         theme,
     ));
-    lines.push(field("Permissions", mode_name(ctx.mode), theme));
+    lines.push(field("Permissions", ctx.mode.as_str(), theme));
 
     lines.push(Line::default());
     lines.push(heading(THRESHOLDS_HEADING, theme));
@@ -896,14 +895,6 @@ fn kind_label(kind: &EndpointKind) -> &'static str {
     match kind {
         EndpointKind::Local => "local",
         EndpointKind::Remote => "remote",
-    }
-}
-
-fn mode_name(mode: &PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Ask => "ask",
-        PermissionMode::Auto => "auto",
-        PermissionMode::Yolo => "yolo",
     }
 }
 

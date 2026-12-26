@@ -1094,7 +1094,7 @@ fn parse_project(text: &str, field: &'static str) -> Result<ProjectId, SessionEr
     text.parse().map_err(|error| corrupt(field, error))
 }
 
-fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
+pub(crate) fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
     SessionError::CorruptDatabaseValue {
         field,
         reason: error.to_string(),

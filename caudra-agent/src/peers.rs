@@ -1468,14 +1468,6 @@ impl WireMode {
     }
 }
 
-fn permission_name(mode: &PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Ask => "ask",
-        PermissionMode::Auto => "auto",
-        PermissionMode::Yolo => "yolo",
-    }
-}
-
 fn parse_permission(value: &str) -> Option<PermissionMode> {
     [
         PermissionMode::Ask,
@@ -1483,7 +1475,7 @@ fn parse_permission(value: &str) -> Option<PermissionMode> {
         PermissionMode::Yolo,
     ]
     .into_iter()
-    .find(|mode| permission_name(mode) == value)
+    .find(|mode| mode.as_str() == value)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1643,7 +1635,7 @@ impl Sender {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             mode: self.mode.as_str().into(),
-            permission: permission_name(&self.permission_mode).into(),
+            permission: self.permission_mode.as_str().into(),
             external: self.external,
             hook: self.hook.clone(),
             node: self.node.as_ref().map(|node| node.id.clone()),

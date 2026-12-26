@@ -139,7 +139,7 @@ fn bound_root(state: &StateDir, cwd: &Path) -> Result<String> {
     Ok(binding.map_or_else(|| cwd.display().to_string(), |binding| binding.root))
 }
 
-fn print_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
+pub(super) fn print_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *out, value)?;
     Ok(writeln!(out)?)
 }

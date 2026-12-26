@@ -28,8 +28,8 @@ use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
 use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
-    ALL_SPACES, Access, Change, GENERAL, ItemKind, NewSpace, PATH_SEPARATOR, Revision, SpaceError,
-    SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
+    ALL_SPACES, Access, Change, ItemKind, NewSpace, Revision, SpaceError, SpaceSpend, SpaceTree,
+    Spaces, can_undo, scoped, split_scoped,
 };
 use caudra_storage::{StateClass, StateDir};
 use color_eyre::eyre;
@@ -504,7 +504,10 @@ impl<'a> Editor<'a> {
                     let elsewhere =
                         *kind == ItemKind::Computer && item.parse::<ComputerId>().is_ok();
                     if self.known(*kind, item).is_none() && !elsewhere {
-                        return Err(unknown(before, *kind, item));
+                        return Err(OwnerError::Unknown {
+                            kind: *kind,
+                            item: before.name(item),
+                        });
                     }
                     if *kind == ItemKind::Project && access == Some(Access::Home) {
                         projects.push(item.parse().map_err(unreadable)?);
@@ -714,18 +717,6 @@ impl<'a> Editor<'a> {
             _ => held.item.as_str().into(),
         }
     }
-}
-
-/// The error for an item that is not here. A topic or a secret of another space
-/// goes by the path of that space, as people name it.
-fn unknown(tree: &SpaceTree, kind: ItemKind, key: &str) -> OwnerError {
-    let (space, name) = split_scoped(key);
-    let item = if space == GENERAL {
-        name.to_owned()
-    } else {
-        format!("{}{PATH_SEPARATOR}{name}", tree.path(space))
-    };
-    OwnerError::Unknown { kind, item }
 }
 
 /// The kind and the name of the model whose spend a session files under `key`.
@@ -1273,7 +1264,7 @@ mod tests {
         load_remembered_secret, remembered_path, save_remembered_secret,
     };
     use caudra_storage::sessions::{SessionLease, StoredTokenUsage};
-    use caudra_storage::spaces::DaySpend;
+    use caudra_storage::spaces::{DaySpend, GENERAL};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, from_value, json};

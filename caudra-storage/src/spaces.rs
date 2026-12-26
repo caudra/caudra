@@ -25,7 +25,7 @@ use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::fault::{self, Fault};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
 use crate::project_identity::ProjectId;
-use crate::project_registry::DecidedBy;
+use crate::project_registry::{DecidedBy, corrupt};
 use crate::scope::Scope;
 use crate::sessions::{
     ItemUse, PermissionMode, SessionDatabase, SessionError, UsedBySession, from_i64, id_from_row,
@@ -445,12 +445,6 @@ impl SpaceSpend {
 
     pub fn usd(&self) -> f64 {
         self.micros as f64 / MICROS_PER_USD
-    }
-}
-
-impl fmt::Display for SpaceSpend {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "${:.2}, {} tokens", self.usd(), self.tokens)
     }
 }
 
@@ -2587,19 +2581,6 @@ pub(crate) fn session_space(
     space.flatten().map(|space| parse_space(&space)).transpose()
 }
 
-/// Reads `kind`, `item` and `nullif(blocked_by, '')`, in columns that begin at
-/// `first`.
-pub(crate) fn item_use(row: &Row<'_>, first: usize) -> Result<ItemUse, SessionError> {
-    Ok(ItemUse {
-        kind: row.get(first)?,
-        item: row.get(first + 1)?,
-        blocked_by: row
-            .get::<_, Option<String>>(first + 2)?
-            .map(|space| parse_space(&space))
-            .transpose()?,
-    })
-}
-
 /// As [`Spaces::resolve`] answers it. General is never deleted, so it costs no
 /// read.
 pub(crate) fn resolve(
@@ -2756,13 +2737,6 @@ fn json<T: DeserializeOwned>(
 
 fn encode(value: &impl Serialize) -> Result<String, SessionError> {
     Ok(serde_json::to_string(value).map_err(StorageError::from)?)
-}
-
-fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
-    SessionError::CorruptDatabaseValue {
-        field,
-        reason: error.to_string(),
-    }
 }
 
 #[cfg(test)]
