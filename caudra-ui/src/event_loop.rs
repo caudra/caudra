@@ -72,6 +72,7 @@ use caudra_acp::{
     SharedMcpStart, TabMcp, TabParams,
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
+use caudra_agent::agent::reread_limits;
 use caudra_agent::headless::{AdoptionPolicy, TabRuntime};
 use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
@@ -865,8 +866,9 @@ impl SessionRuntime {
     /// `prepare` does everything that could refuse the next one, so a
     /// refusal leaves this session running, then its hooks
     /// stop, then `commit` saves it through the shared writer and
-    /// installs the next, whose own runtime the result opens. A session that
-    /// stays after all starts them again at a boundary of its own.
+    /// installs the next, whose own runtime the result opens. The next one
+    /// starts in the mode of its space, as in a tab of its own. A session that
+    /// stays after all starts its hooks again at a boundary of its own.
     fn replace_session<Prepared, T>(
         &mut self,
         ctx: &SpawnCtx,
@@ -877,7 +879,7 @@ impl SessionRuntime {
         self.close_peer();
         self.handles.quiesce();
         self.take_published();
-        commit(&mut self.app, prepared).inspect_err(|_| {
+        let committed = commit(&mut self.app, prepared).inspect_err(|_| {
             let history = self.handles.history.load().messages.to_vec();
             let rewrite_generation = self.app.state.session.meta.rewrite_generation;
             if let Err(error) = self.restore(history, rewrite_generation, None, ctx) {
@@ -888,7 +890,12 @@ impl SessionRuntime {
                 ));
             }
             self.install_peer();
-        })
+        })?;
+        let permissions = &self.app.permissions;
+        if let Some(space) = permissions.space() {
+            permissions.set_seed_mode(ctx.starting_mode(&space));
+        }
+        Ok(committed)
     }
 
     /// Hands the app what the session's runtime already published, so the
@@ -1553,12 +1560,14 @@ impl SpawnCtx {
     }
 
     /// Checked as a pick is made, so a model that cannot run is refused here
-    /// rather than once a conversation is already moving to it.
+    /// rather than once a conversation is already moving to it. A controller
+    /// picks for an unfocused tab too, which does not follow its space.
     fn resolve_model(
         &self,
         spec: &str,
         policy: &ModelPolicy,
     ) -> Result<(Model, Arc<dyn Provider>), String> {
+        reread_limits(policy);
         policy.check(spec).map_err(|refusal| refusal.to_string())?;
         let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
         let provider = from_model(&mut model, self.timeouts)
@@ -1621,6 +1630,20 @@ impl SpawnCtx {
     fn plan_tab(&self, source: &App) -> Result<SessionTab, String> {
         check_plan_source(source)?;
         self.fresh_tab(&source.state.session, Some(StoredMode::Build))
+    }
+
+    /// [`Self::plan_tab`] for a plan a link hands over: its session starts in the mode of its
+    /// own space, lowered to the link's cap.
+    fn linked_plan_tab(
+        &self,
+        source: &App,
+        handoff: &HostPlanHandoff,
+    ) -> Result<SessionTab, String> {
+        let mut tab = self.plan_tab(source)?;
+        let space = enter_space(&self.storage, &mut tab.session)?;
+        tab.session.meta.permission_mode =
+            Some(handoff.permission_mode(self.starting_mode(&space)));
+        Ok(tab)
     }
 
     #[cfg(test)]
@@ -4353,15 +4376,14 @@ impl<'t> EventLoop<'t> {
             let _ = reply.send(Err(TAB_CLOSED.to_owned()));
             return;
         };
-        let mut tab = match self.ctx.plan_tab(&self.sessions[index].app) {
+        let source = &self.sessions[index].app;
+        let tab = match self.ctx.linked_plan_tab(source, &handoff) {
             Ok(tab) => tab,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
             }
         };
-        let starting = self.ctx.starting_mode(&self.sessions[index].mcp.space);
-        tab.session.meta.permission_mode = Some(handoff.permission_mode(starting));
         let HostPlanHandoff {
             input,
             plan:
@@ -6565,6 +6587,8 @@ mod tests {
     pub(super) const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
     const SPACE_MODEL_TEST: &str =
         "event_loop::tests::a_new_tab_starts_on_a_model_its_space_allows";
+    const OTHER_SPACE: &str = "Client work";
+    const MOVER: &str = "test";
     const ONE_PASSED: &str = "test result: ok. 1 passed";
     pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
     const MISSING_PLAN_PROFILE: &str = "missing-plan-handoff-profile";
@@ -8142,17 +8166,151 @@ mod tests {
         runtime.handles.cancel();
     }
 
+    fn load_in_place(runtime: &mut SessionRuntime, ctx: &SpawnCtx) -> Result<(), String> {
+        let current = &runtime.app.state.session;
+        let stored = AppSession::new(&current.model, &current.cwd);
+        runtime
+            .replace_session(
+                ctx,
+                |app| app.prepare_load(stored, LoadProgress::SILENT),
+                |app, prepared| app.commit_load(prepared, &test_model(), LoadProgress::SILENT),
+            )
+            .map(drop)
+    }
+
+    #[test_case(|tab, ctx| tab.replace_session(ctx, App::prepare_session_reset, App::commit_session_reset).map(drop); "new_session")]
+    #[test_case(|tab, ctx| tab.replace_session(ctx, App::prepare_plan_reset, App::commit_plan_reset).map(drop); "plan_session")]
+    #[test_case(load_in_place; "stored_session")]
+    fn a_session_taking_over_a_tab_starts_in_the_mode_its_space_has_now(
+        take_over: fn(&mut SessionRuntime, &SpawnCtx) -> Result<(), String>,
+    ) {
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
+            change_general(&ctx.storage, |general| {
+                general.default_mode = Some(PermissionMode::Yolo);
+            });
+        });
+        change_general(&ctx.storage, |general| {
+            general.default_mode = Some(PermissionMode::Auto);
+        });
+        assert_eq!(runtime.app.permissions.mode(), PermissionMode::Yolo);
+
+        take_over(&mut runtime, &ctx).unwrap();
+
+        assert_eq!(runtime.app.permissions.mode(), PermissionMode::Auto);
+        runtime.handles.cancel();
+    }
+
+    /// The servers of the tab stay those of the space it opened in. It starts its own, because
+    /// the ones the fixture holds for the process run outside any space.
+    #[test]
+    fn a_plan_a_link_hands_over_starts_in_the_mode_of_the_space_its_session_moved_to() {
+        let mut captured = None;
+        let (runtime, ctx) = stored_runtime_prepared(|source, ctx| {
+            captured = Some(captured_plan_action(source));
+            ctx.root_mcps = Arc::default();
+            change_general(&ctx.storage, |general| {
+                general.default_mode = Some(PermissionMode::Yolo);
+            });
+        });
+        let session = runtime.id();
+        let database = SessionDatabase::open_state(&ctx.storage).unwrap();
+        let spaces = database.spaces();
+        let other = spaces.made(OTHER_SPACE);
+        spaces.changed(other, |space| {
+            space.default_mode = Some(PermissionMode::Auto)
+        });
+        spaces.move_sessions(&[session], other, MOVER).unwrap();
+        assert_eq!(runtime.mcp.space.default_mode(), Some(PermissionMode::Yolo));
+        let cwd = PathBuf::from(&runtime.app.state.session.cwd);
+        let reload = config_reload::tests::tab_roots_only(&cwd);
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let PlanHandoff {
+            input,
+            content,
+            header,
+            target,
+            ..
+        } = captured.unwrap();
+
+        event_loop.implement_for_link(PlanAdoption {
+            session,
+            handoff: HostPlanHandoff {
+                input,
+                plan: PlanImplementation {
+                    target,
+                    content,
+                    header,
+                },
+                cwd,
+                space: other,
+                max_permission_mode: None,
+            },
+            reply: flume::unbounded().0,
+        });
+
+        assert_eq!(event_loop.sessions.len(), 2);
+        let started = &event_loop.sessions[1].app;
+        assert_eq!(started.state.session.space(), Some(other));
+        assert_eq!(started.permissions.mode(), PermissionMode::Auto);
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
+    }
+
+    fn block_model(storage: &StateDir, model: &str) {
+        change_general(storage, |general| {
+            general.limits.models.chat = Some(ItemSet::Except([model.to_owned()].into()));
+        });
+    }
+
+    /// The session's runtime enters the space on its own, and what it entered is all that is
+    /// read again.
+    #[test_case(false; "as_it_opens")]
+    #[test_case(true; "after_new")]
+    fn a_tab_offers_models_by_the_limits_its_runtime_reads(after_new: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        if after_new {
+            let mut actions = runtime
+                .replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset)
+                .unwrap();
+            let Some(Action::NewSession(lease)) = actions.pop() else {
+                panic!("expected a new session");
+            };
+            runtime.start_new_session(lease, &ctx);
+            runtime.finish_step(&ctx).unwrap();
+        }
+        let blocked = test_model().spec();
+        assert!(runtime.app.model_policy.allows(&blocked));
+
+        block_model(&ctx.storage, &blocked);
+        runtime.app.permissions.space().unwrap().shown();
+
+        assert!(!runtime.app.model_policy.allows(&blocked));
+        runtime.handles.cancel();
+    }
+
+    /// A controller picks for a tab nobody looks at, which reads its space only when it runs.
+    #[test]
+    fn a_pick_is_held_to_the_limits_its_space_has_now() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let blocked = test_model().spec();
+        block_model(&ctx.storage, &blocked);
+
+        let picked = runtime.change_model_with(&blocked, App::select_model, &ctx);
+
+        let refusal = runtime.app.model_policy.check(&blocked).unwrap_err();
+        assert_eq!(picked, Err(refusal.to_string()));
+        runtime.handles.cancel();
+    }
+
     #[test]
     fn a_new_tab_starts_on_a_model_its_space_allows() {
         if !holds_a_key(ANTHROPIC_KEY_ENV, SPACE_MODEL_TEST) {
             return;
         }
         let blocked = test_model().spec();
-        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
-            change_general(&ctx.storage, |general| {
-                general.limits.models.chat = Some(ItemSet::Except([blocked.clone()].into()));
-            });
-        });
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| block_model(&ctx.storage, &blocked));
         let opened = runtime.app.state.model.spec();
         assert_ne!(opened, blocked);
         assert_eq!(runtime.handles.model_slot.load().model.spec(), opened);

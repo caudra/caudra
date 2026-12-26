@@ -86,6 +86,7 @@ Caudra does not rerun shell commands or repeat questions. A shell command that w
 
 Edge cases:
 
+- A task that cannot restart, for example because its [space](/docs/spaces/limits/) now blocks the `task` tool, sends the main chat a report that says why.
 - A task that had finished, but whose result an earlier version lost to a busy database, is delivered once from its saved transcript.
 - Automatic wakes that the lost result stopped are turned back on. Wakes you stopped yourself stay stopped.
 

@@ -180,7 +180,8 @@ function refRow(ref: TargetRef): ListedSession {
 
 /** Every session the page knows of and could add to: those lists showed, those the projects of
  * each machine hold, those the page opened, and the one the source chose before as it was chosen,
- * each once and none of `gone`. */
+ * each once and none of `gone`. A project tells which space its sessions work in now, while the row
+ * of an older list can name the one they were in before it moved. */
 function knownSessions(state: RankState, gone: ReadonlySet<string>): ListedSession[] {
   const rows = new Map<string, ListedSession>()
   const add = (row: ListedSession) => {
@@ -190,7 +191,11 @@ function knownSessions(state: RankState, gone: ReadonlySet<string>): ListedSessi
   for (const row of Object.values(state.known)) add(row)
   for (const node of [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)]) {
     for (const project of projectsOf(state, node) ?? []) {
-      for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) add(projectRow(session, node))
+      for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) {
+        const row = rows.get(session.id)
+        if (row) rows.set(row.id, { ...row, space: session.space })
+        else add(projectRow(session, node))
+      }
     }
   }
   for (const session of Object.values(state.sessions)) {

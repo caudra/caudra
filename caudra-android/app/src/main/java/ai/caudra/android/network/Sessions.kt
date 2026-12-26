@@ -237,6 +237,8 @@ private data class Status(
     val progress: TodoProgress?,
     val shells: SessionShells?,
     val space: String?,
+    /** The session is open nowhere. No status follows when it changes, so its row stays as listed. */
+    val closed: Boolean,
 )
 
 private fun shellsOf(row: JSONObject): SessionShells? {
@@ -268,9 +270,8 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
         val terminal = if (row.node == SELF && local != null) states[local to row.id] else null
         val state = if (terminal != null && terminal.order > (direct?.order ?: 0)) terminal else direct
         when {
-            state == null -> row
-            state === terminal && state.holder == null -> if (state.label == IDLE) row else row.copy(status = UNAVAILABLE)
-            state === terminal && !online -> row.copy(status = UNAVAILABLE)
+            state == null || state.closed -> row
+            state === terminal && (state.holder == null || !online) -> row.copy(status = UNAVAILABLE)
             else -> row.copy(status = state.label, host = local.takeIf { state === terminal }, blocker = state.blocker,
                 waitingSince = state.waitingSince, mode = state.mode, progress = state.progress, shells = state.shells, space = state.space)
         }
@@ -314,7 +315,8 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
         val progress = if (unavailable) null else TodoProgress.fromSummary(row.optJSONObject("todos"))
         val shells = if (unavailable) null else shellsOf(row)
         val saved = row.opt("saved") == true
-        (snapshot ?: states)[key] = Status(++order, holder, saved, label, blocker, since, mode, progress, shells, row.textField("space"))
+        val closed = row.opt("holder") === JSONObject.NULL
+        (snapshot ?: states)[key] = Status(++order, holder, saved, label, blocker, since, mode, progress, shells, row.textField("space"), closed)
         if (snapshot != null) return
         val local = listing?.local
         val alias = when (node) {

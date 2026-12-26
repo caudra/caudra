@@ -4,7 +4,7 @@ import { chatTab } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
-import { heldPath, type ListedSession, type SessionPage } from "@/sessions/api"
+import { heldPath, searchPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { GENERAL, SPACES_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
 import { askedSpace, inPickedSpace, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
 import { GROUP_KEY, SPACE_KEY, type TokenStorage } from "@/store"
@@ -120,6 +120,22 @@ test("a picked space learns the open chats that it does not list, as their tabs 
 
   expect(store.getState().known).toEqual({ [ID]: LISTED, [elsewhere.id]: elsewhere })
   expect(listSessions.mock.calls.filter(([, , , space]) => space === undefined)).toHaveLength(1)
+})
+
+test("an open search and the archive of a picked space lose what moved out of it once the spaces change", async () => {
+  const { hub, listSessions, store } = load(browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) }).storage)
+  const finds = (matches: ListedSession[]) => { hub.answers = { ...hub.answers, [searchPath()]: { matches, indexing: false } } }
+  const shown = () => [store.getState().search?.matches, store.getState().archived]
+  finds([LISTED])
+  await store.getState().searchSessions("build")
+  await store.getState().showArchived()
+  expect(shown()).toEqual([[LISTED], [LISTED]])
+
+  finds([])
+  listSessions.mockResolvedValue({ sessions: [], nextCursor: null })
+  store.getState().hearSpaces()
+  await settled()
+  expect(shown()).toEqual([[], []])
 })
 
 test("a page without a picked space reads no spaces to list the sessions", async () => {

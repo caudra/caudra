@@ -6,7 +6,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_models::{ALLOWED_NPM, BLOCKED_CATALOG_PROVIDERS, npm_endpoint};
@@ -155,20 +154,6 @@ impl ProviderData {
 
     pub fn resolve_auth(&self, state_dir: &StateDir) -> Option<ResolvedAuth> {
         self.build_auth(state_dir).into_resolved()
-    }
-
-    /// Resolve auth with optional dynamic override (e.g. from Lua).
-    pub fn resolve_auth_with_override(
-        &self,
-        override_auth: Option<&Arc<Mutex<ResolvedAuth>>>,
-        state_dir: &StateDir,
-    ) -> Option<ResolvedAuth> {
-        if OPENCODE_FAMILY_SLUGS.contains(&self.slug.as_str())
-            && let Some(auth) = override_auth
-        {
-            return Some(auth.lock().unwrap().clone());
-        }
-        self.resolve_auth(state_dir)
     }
 
     pub fn available_models(

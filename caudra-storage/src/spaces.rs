@@ -1217,6 +1217,13 @@ impl Spaces<'_> {
                 let sql = format!("UPDATE {table} SET space_id = ?2 WHERE space_id = ?1");
                 connection.execute(&sql, ids)?;
             }
+            // An open stream keeps reading the space it began in, so the
+            // next generation ends it and its program opens another.
+            connection.execute(
+                "UPDATE mail_subscriptions SET generation = generation + 1 WHERE token_id IN
+                 (SELECT token_id FROM mail_tokens WHERE scopes ->> '$.space' = ?1)",
+                params![id.to_string()],
+            )?;
             connection.execute(
                 "UPDATE mail_tokens SET scopes = json_set(scopes, '$.space', ?2)
                  WHERE scopes ->> '$.space' = ?1",
@@ -1630,6 +1637,34 @@ impl Spaces<'_> {
         })
     }
 
+    /// Moves the names that `session` holds on the machine `node` to `space`,
+    /// where that machine has it now. A session the hub stores takes them along
+    /// in [`Self::move_sessions`], and the name of a persistent agent follows in
+    /// [`Self::follow_sessions`].
+    pub fn follow_session(
+        &self,
+        node: &str,
+        session: SessionId,
+        space: SpaceId,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            check_holder(connection, space)?;
+            if self.reported(session, space)? != Some(space) {
+                return Ok(());
+            }
+            let mut held = connection.prepare_cached(
+                "SELECT agent_id FROM agents
+                 WHERE node = ?1 AND holder_session = ?2 AND NOT persistent",
+            )?;
+            let mut rows = held.query([node, &session.to_string()])?;
+            while let Some(row) = rows.next()? {
+                let agent: String = row.get(0)?;
+                move_alias(connection, &agent, space, NameClash::Number)?;
+            }
+            Ok(())
+        })
+    }
+
     /// The newest `limit` edits, or those that came before the edit `before`,
     /// each with every revision it made, the newest first. With a `space`, only
     /// edits of it or of an item it has, had or shares.
@@ -2021,9 +2056,10 @@ impl Spaces<'_> {
     }
 
     /// Gives `copy`, which a transfer made of `source`, the home that `source`
-    /// has here now, and its shares too when it `moved`. This happens once, so
-    /// that a repeat undoes no change made since. A source that nobody placed
-    /// here tells nothing, and the copy stays where its own machine put it.
+    /// has here now, and its shares too when it `moved`. This happens once, and
+    /// not after somebody moved or shared the copy, so that a late call undoes
+    /// no change. A source that nobody placed here tells nothing, and the copy
+    /// stays where its own machine put it.
     pub fn hand_on(
         &self,
         kind: ItemKind,
@@ -2035,11 +2071,13 @@ impl Spaces<'_> {
             let mut changed = connection.prepare_cached(
                 "SELECT 1 FROM space_revisions
                  WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = ?1
-                     AND change ->> '$.item' = ?2 AND actor = coalesce(?3, actor)",
+                     AND change ->> '$.item' = ?2
+                     AND (actor = coalesce(?3, actor)
+                          OR json_array_length(change, '$.before') > 0)",
             )?;
             let placed = changed.exists(params![kind.as_str(), source, None::<&str>])?;
-            let handed_on = changed.exists(params![kind.as_str(), copy, TRANSFER_ACTOR])?;
-            if !placed || handed_on {
+            let decided = changed.exists(params![kind.as_str(), copy, TRANSFER_ACTOR])?;
+            if !placed || decided {
                 return Ok(());
             }
             let mut rows = item_rows(connection, kind, source)?;
@@ -4704,9 +4742,9 @@ mod tests {
         assert_eq!(access(COMPUTER), Some(Access::Use));
     }
 
-    /// The machine reported the home of the copy already, so the first time changes nothing.
-    #[test]
-    fn a_home_is_handed_on_once() {
+    #[test_case(true; "by_a_repeat")]
+    #[test_case(false; "by_a_late_first_time")]
+    fn handing_on_a_home_undoes_no_later_move(handed_on_before: bool) {
         let (_directory, hub) = database();
         let [caudra, client] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
         let spaces = hub.spaces();
@@ -4721,8 +4759,16 @@ mod tests {
                 .unwrap();
         };
         place(COMPUTER, caudra);
-        place(OWN_COMPUTER, caudra);
-        hand_on();
+        spaces
+            .take_homes(
+                ItemKind::Computer,
+                &[(OWN_COMPUTER.to_owned(), caudra)].into(),
+                MACHINE,
+            )
+            .unwrap();
+        if handed_on_before {
+            hand_on();
+        }
         place(OWN_COMPUTER, client);
 
         hand_on();

@@ -194,7 +194,8 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
   const client = useApp((state) => state.spacesClient)
   const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const [activity, setActivity] = useState<SpaceActivity | null>(null)
-  const { failed, retry } = useReadAgain(() => client.activity(space.id), setActivity, [client, space.id])
+  // `view` also changes without a new revision, once a session spent something.
+  const { failed, retry } = useReadAgain(() => client.activity(space.id), setActivity, [client, space.id, view])
   const [allowing, setAllowing] = useState<ReturnType<typeof allowanceOf>>(null)
   const keepFocus = useKeptFocus(allowing !== null)
   return (

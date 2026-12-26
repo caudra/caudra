@@ -668,7 +668,14 @@ impl Computers {
         let rules = match policy.mode {
             Mode::Internet => return Ok(None),
             Mode::Offline => mirrors.rules.clone(),
-            Mode::Restricted => policy.rules.iter().chain(&mirrors.rules).cloned().collect(),
+            Mode::Restricted => {
+                let missing = mirrors.rules.iter().filter(|rule| {
+                    !policy
+                        .check(&rule.destination, rule.protocol, rule.port, &[])
+                        .is_ok_and(|decision| decision.allowed)
+                });
+                policy.rules.iter().chain(missing).cloned().collect()
+            }
         };
         let widened = Policy::restricted(rules)
             .denying(policy.denied_hosts)

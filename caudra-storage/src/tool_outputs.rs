@@ -18,7 +18,7 @@ use crate::sessions::{
     RuntimeRetry, SessionDatabase, SessionError, compress_payload, from_i64, from_i64_usize,
     id_from_row, to_i64,
 };
-use crate::{DESCRIPTIVE_ID_ATTEMPTS, DescriptiveIdCandidates, StateDir, StorageError};
+use crate::{DescriptiveIdCandidates, StateDir, StorageError};
 
 mod legacy;
 mod text;
@@ -46,6 +46,7 @@ const MAX_GREP_CONTEXT: usize = 5;
 pub(crate) const UNREFERENCED_OUTPUT_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const DEFAULT_OUTPUT_LABEL: &str = "output";
 const PAYLOAD_FIELD: &str = "saved_tool_outputs.payload";
+const OUTPUT_ID_FIELD: &str = "saved_tool_outputs.output_id";
 const SAVE_OPERATION: &str = "save tool output";
 const LOAD_OPERATION: &str = "load tool output";
 const DELETE_OPERATION: &str = "delete tool output";
@@ -130,10 +131,6 @@ pub enum ToolOutputError {
     PatternTooLong { char_count: usize, max_chars: usize },
     #[error("invalid grep pattern: {0}")]
     InvalidPattern(#[from] regex::Error),
-    #[error(
-        "could not allocate a tool output ID after {DESCRIPTIVE_ID_ATTEMPTS} candidates; use a different label or remove unneeded session outputs"
-    )]
-    IdCollision,
     #[error(transparent)]
     Database(Box<SessionError>),
 }
@@ -413,29 +410,37 @@ impl ToolOutputStore {
             SAVE_OPERATION,
             Some(session_id),
             |transaction| {
-                let mut insert = transaction.prepare_cached(
-                    "INSERT INTO saved_tool_outputs \
-                     (session_id, output_id, created_at, byte_count, payload) \
-                 VALUES (?1, ?2, unixepoch(), ?3, ?4) \
-                 ON CONFLICT(session_id, output_id) DO NOTHING",
+                let mut saved = transaction.prepare_cached(
+                    "SELECT 1 FROM saved_tool_outputs WHERE session_id = ?1 AND output_id = ?2",
                 )?;
-                for id in DescriptiveIdCandidates::new(label, DEFAULT_OUTPUT_LABEL)
-                    .map_while(|candidate| OutputId::from_body(&candidate).ok())
-                {
-                    let inserted = insert.execute(params![
+                let id = DescriptiveIdCandidates::new(label, DEFAULT_OUTPUT_LABEL).claim_free(
+                    |candidate| {
+                        let id = OutputId::from_body(candidate).map_err(|error| {
+                            SessionError::CorruptDatabaseValue {
+                                field: OUTPUT_ID_FIELD,
+                                reason: error.to_string(),
+                            }
+                        })?;
+                        let taken =
+                            saved.exists(params![session_id.as_bytes().as_slice(), id.as_str()])?;
+                        Ok::<_, SessionError>((!taken).then_some(id))
+                    },
+                )?;
+                transaction
+                    .prepare_cached(
+                        "INSERT INTO saved_tool_outputs \
+                             (session_id, output_id, created_at, byte_count, payload) \
+                         VALUES (?1, ?2, unixepoch(), ?3, ?4)",
+                    )?
+                    .execute(params![
                         session_id.as_bytes().as_slice(),
                         id.as_str(),
                         byte_count,
                         &payload
                     ])?;
-                    if inserted == 1 {
-                        return Ok(Some(id));
-                    }
-                }
-                Ok(None)
+                Ok(id)
             },
         )?;
-        let id = id.ok_or(ToolOutputError::IdCollision)?;
         Ok(ToolOutputRef {
             id,
             byte_count: text.len(),
@@ -733,8 +738,8 @@ mod tests {
     const ROW_OVERHEAD_BYTES: usize = 1024;
     const LEGACY_CLEANUP_KIND: &str = "tool_output";
     const STALE: &str = "UPDATE saved_tool_outputs SET created_at = 0";
-    const FOREIGN_KEY_IS_NOT_A_COLLISION: &str =
-        "an output for a session without a row must fail as itself, not as an ID collision";
+    const MISSING_SESSION_IS_A_DATABASE_ERROR: &str =
+        "an output for a session without a row must fail as a database error";
     const PRUNE_KEEPS_REFERENCED: &str = "an output a record still names must survive pruning";
     const IMPORT_SKIPS_UNUSABLE: &str = "a legacy file that cannot be imported must be left out";
 
@@ -830,7 +835,7 @@ mod tests {
 
         assert!(
             matches!(error, ToolOutputError::Database(_)),
-            "{FOREIGN_KEY_IS_NOT_A_COLLISION}: {error:?}"
+            "{MISSING_SESSION_IS_A_DATABASE_ERROR}: {error:?}"
         );
     }
 
@@ -1173,34 +1178,33 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_candidates_are_an_id_collision_that_keeps_every_output() {
+    fn a_label_never_runs_out_of_ids() {
+        const TAKEN: usize = 10_000;
         let (_temp, store, session_id) = test_store();
-        let winner = store
-            .put_named(session_id, EXACT_TEXT, READABLE_ID)
+        let first = store.put_named(session_id, EXACT_TEXT, NAMED_ID).unwrap();
+        database(&store)
+            .connection()
+            .execute(
+                "WITH RECURSIVE numbers(number) AS \
+                     (SELECT 2 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?3) \
+                 INSERT INTO saved_tool_outputs \
+                     (session_id, output_id, created_at, byte_count, payload) \
+                 SELECT ?1, ?2 || '-' || number, 0, 0, x'' FROM numbers",
+                params![
+                    session_id.as_bytes().as_slice(),
+                    first.id.as_str(),
+                    TAKEN as i64
+                ],
+            )
             .unwrap();
-        let mut database = database(&store);
-        let transaction = database.connection_mut().transaction().unwrap();
-        for candidate in DescriptiveIdCandidates::new(READABLE_ID, DEFAULT_OUTPUT_LABEL).skip(1) {
-            transaction
-                .execute(
-                    "INSERT INTO saved_tool_outputs \
-                         (session_id, output_id, created_at, byte_count, payload) \
-                     VALUES (?1, ?2, 0, 0, x'')",
-                    params![
-                        session_id.as_bytes().as_slice(),
-                        OutputId::from_body(&candidate).unwrap().as_str()
-                    ],
-                )
-                .unwrap();
-        }
-        transaction.commit().unwrap();
-        drop(database);
-        let mut loser = store.begin_named(session_id, READABLE_ID);
-        loser.append(PAGED_TEXT).unwrap();
 
-        assert!(matches!(loser.finish(), Err(ToolOutputError::IdCollision)));
-        assert_eq!(row_count(&store), DESCRIPTIVE_ID_ATTEMPTS as u64);
-        assert_eq!(store.load_text(session_id, winner.id).unwrap(), EXACT_TEXT);
+        for (number, text) in [(TAKEN + 1, PAGED_TEXT), (TAKEN + 2, STREAMED_TEXT)] {
+            let saved = store.put_named(session_id, text, NAMED_ID).unwrap();
+            assert_eq!(saved.id.body(), format!("{NAMED_ID}-{number}"));
+            assert_eq!(store.load_text(session_id, saved.id).unwrap(), text);
+        }
+        assert_eq!(store.load_text(session_id, first.id).unwrap(), EXACT_TEXT);
+        assert_eq!(row_count(&store), TAKEN as u64 + 2);
     }
 
     #[test]

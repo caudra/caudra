@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_browser::agent::{self, AgentError, AgentRequest};
 use caudra_browser::capture::{CaptureError, CaptureInfo, CapturedFile};
-use caudra_browser::codrive::Waiting;
+use caudra_browser::codrive::{RunEvent, Waiting};
 use caudra_browser::cookies::{self, CookieError, Cookies};
 use caudra_browser::deck_export::{self, ExportOptions, Exported, Slot};
 use caudra_browser::devtools::Assets;
@@ -989,6 +989,28 @@ impl Browsers {
             });
         }
         started
+    }
+
+    /// Ends the run of `session` that `request` ends, and answers as its tab does. `None` when no
+    /// such run drives a tab. A session may end its run in a profile or a project it may no longer
+    /// use, since no other run can start on the tab until then.
+    pub(super) fn end_own_run(
+        &self,
+        session: Option<&str>,
+        request: &AgentRequest,
+    ) -> Option<Value> {
+        let AgentRequest::Drive {
+            tab: Some(tab),
+            event: RunEvent::End { run, waiting },
+        } = request
+        else {
+            return None;
+        };
+        let session = session?;
+        self.running_browsers()
+            .iter()
+            .any(|browser| browser.end_own_run(tab, session, run, waiting.as_deref()))
+            .then(|| json!({ "tab": tab }))
     }
 
     /// Runs one agent call of `asker` in the browsers of the profiles they see: an `open` in the

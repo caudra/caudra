@@ -10,7 +10,7 @@ use caudra_storage::computers::{
     Intent, Lifecycle, Mirror, Origin, ProfileSource, Template,
 };
 use caudra_storage::id::{ComputerId, HubFirewallProfileId, SpaceId};
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::{GENERAL, ItemKind};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -403,9 +403,11 @@ impl Computers {
     pub async fn transfer_review(&self) -> Result<Review, RegistryError> {
         let mut computers = Vec::new();
         let mut outside_general = BTreeSet::new();
-        for computer in self.list().await? {
+        let listed = self.list().await?;
+        let spaces = self.with_store(|store| store.spaces()).await?;
+        for computer in listed {
             let id = computer.record.id;
-            if self.with_store(move |store| store.space(id)).await? != GENERAL {
+            if spaces.home(ItemKind::Computer, &id.to_string()) != GENERAL {
                 outside_general.insert(id);
             }
             computers.push(self.candidate(computer).await?);

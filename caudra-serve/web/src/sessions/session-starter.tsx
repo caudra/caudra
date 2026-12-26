@@ -20,7 +20,8 @@ import { SELF_NODE } from "@/lib/node"
 import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
-import { openingSpace } from "@/spaces/place"
+import { GENERAL } from "@/spaces/api"
+import { homeAt, openingSpace } from "@/spaces/place"
 import { askedSpace } from "@/spaces/scope"
 import { spaceBefore } from "@/spaces/text"
 import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
@@ -29,6 +30,7 @@ const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
 export const CHOOSE_PLACE = "Choose a place"
 export const START_INCOGNITO = "Start incognito chat"
 export const WORKTREE_NAME = "Worktree name"
+export const PROJECT_MOVED = "Worktree created, but its project is in another space now. Start again to open the chat there."
 
 export default function SessionStarter({
   place, placement = "tab", initialText = "", card, sends = true, autoFocus = false, offersIncognito = false, promptRef, complete, onBusyChange,
@@ -182,11 +184,14 @@ export default function SessionStarter({
     try {
       let destination = target
       if (fresh) {
+        const home = () => homeAt(store.getState(), node, target.cwd) ?? GENERAL
+        const before = home()
         setPhase("Creating worktree…")
         destination = await preparePlace(store, target, fresh)
         setChosen(destination)
         setFresh(null)
         if (!proceed()) throw new Error("Worktree created. Start again to open the chat here.")
+        if (asked === null && home() !== before) throw new Error(PROJECT_MOVED)
         if (node === SELF_NODE && store.getState().modelSetup?.ready === false) return
         const latest = startModels(store.getState(), node)
         const current = latest?.models.find(item => item.id === (model ?? latest.defaultModel))

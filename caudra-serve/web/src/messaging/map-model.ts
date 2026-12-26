@@ -3,7 +3,7 @@ import type { SpacesView } from "@/spaces/api"
 import { divided } from "@/spaces/model"
 import { readNames } from "@/spaces/place"
 import { OWNER, type Activity, type Snapshot, type Topic, type Trace, type WorkGroup } from "@/store/messaging"
-import { matches, patternOf, placeOf, recipients, type Memberships, type Recipient, type Selection } from "./memberships"
+import { matches, namesOf, patternOf, placeOf, reaches, recipients, type Memberships, type Recipient, type Selection } from "./memberships"
 import type { MessagingSearch } from "./model"
 import {
   BROADCASTS_BY_SPACE, counted, DELIVERY_LABELS, ELIGIBLE, KIND_NAMES, LAYER_NAMES, MEMBER_STATES, more, NO_RECIPIENTS, NO_RECIPIENTS_DETAIL,
@@ -164,7 +164,16 @@ export function routingGraph(data: Snapshot, view: RoutingView): MapGraph {
     if (existing) existing.details.push(...details.filter(line => !existing.details.includes(line)))
     else edges.set(id, { id, source, target, label, dashed: true, tone, details, change })
   }
-  const subscriptions = (target: Recipient): Memberships => target.live ?? target.agent?.revision?.definition ?? {}
+  const meant = new Map(data.topics.flatMap(topic => namesOf(topic).map(name => [name, topic.name])))
+  const subscriptions = (target: Recipient): Memberships => {
+    const own: Memberships = target.live ?? target.agent?.revision?.definition ?? {}
+    return { ...own, topics: own.topics?.map(name => meant.get(name) ?? name) }
+  }
+  /** The topics of other spaces that a subscription to the wildcard `expression` takes. They lead past its node, as a
+   * group with the same wildcard gets nothing from them. */
+  const sharedWith = (expression: string): Source[] => data.topics
+    .filter(topic => wildcard(expression) && !matches(expression, topic.name) && reaches(expression, topic))
+    .map(({ name }) => ({ source: topicId(name), topic: name, via: expression }))
 
   const expressions = [...members.flatMap(target => subscriptions(target).topics ?? []), ...(shows("groups") ? data.groups.flatMap(group => group.patterns.map(pattern => patternOf(group, pattern))) : [])]
   const topics = new Map(data.topics.map(topic => [topic.name, topic]))
@@ -208,7 +217,7 @@ export function routingGraph(data: Snapshot, view: RoutingView): MapGraph {
     const tail = [note, ELIGIBLE].filter((line): line is string => !!line)
     const tone = STATE_TONES[state] === "ok" ? "default" : STATE_TONES[state]
     const routes = [
-      ...(own.topics ?? []).flatMap(expression => sources(expression).map(route => ({
+      ...(own.topics ?? []).flatMap(expression => [...sources(expression), ...sharedWith(expression)].map(route => ({
         source: route.source,
         label: route.via ? `via ${route.via}` : route.topic ? "exact" : "wildcard",
         line: route.via ? `${target.name} gets ${route.topic} through the wildcard ${route.via}.` : route.topic ? `${target.name} subscribes to ${expression} exactly.` : `${target.name} subscribes to the wildcard ${expression}, which also covers future topics.`,

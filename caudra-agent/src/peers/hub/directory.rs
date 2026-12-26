@@ -47,10 +47,8 @@ impl<S: MailStore> RouterState<S> {
             .into_iter()
             .filter_map(|mut peer| {
                 if peer.space() != viewer {
-                    let agent = self
-                        .spoken_for(&peer.target)
-                        .ok()?
-                        .filter(|agent| shared(*agent))?;
+                    let agent = peer.agent.filter(|agent| shared(*agent))?;
+                    self.spoken_for(&peer.target).ok()??;
                     peer.handle = Some(format!("{}#{agent}", peer.handle?));
                     peer.name.clear();
                     peer.cwd.clear();

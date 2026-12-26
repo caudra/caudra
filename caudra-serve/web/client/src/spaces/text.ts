@@ -2,7 +2,7 @@ import { formatTokens } from "@/chat/turn/facts"
 import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
-import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type LimitEdit, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall, Budget, LimitPart, Period } from "@/spaces/refusal"
 
@@ -362,6 +362,7 @@ function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView,
 
 export const allowWords = (view: SpacesView, space: SpaceView, allowance: Allowance) => itemWords(ALLOWING, view, space, allowance)
 export const blockWords = (view: SpacesView, space: SpaceView, tool: string) => itemWords(BLOCKING, view, space, { part: "tool", item: tool })
+export const limitWords = (view: SpacesView, space: SpaceView, edit: LimitEdit) => (edit.kind === "allow" ? allowWords(view, space, edit.allowance) : blockWords(view, space, edit.item))
 
 /** What keeps the linked `machine` from following the space `id` as the hub has it: why it opens no sessions, and a pause
  * it has not heard of. */

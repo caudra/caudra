@@ -22,6 +22,8 @@ const SITE_HOST: &str = "127.0.0.1";
 /// The same site under another name.
 const OTHER_HOST: &str = "localhost";
 const UNUSED_HOST: &str = "example.com";
+const RUN: &str = "brn_sign-up";
+const GOAL: &str = "Sign up for the newsletter";
 const DOWNLOADS_A_FILE: &str = "Object.assign(document.createElement('a'), \
     { href: 'data:text/plain,notes', download: 'notes.txt' }).click()";
 
@@ -84,15 +86,20 @@ impl Rig {
         blocked.to_string()
     }
 
-    /// What an agent of `space` gets for `request` in the project.
-    fn asked_from(&self, space: SpaceId, request: Value) -> AgentReply {
+    /// What `session` of `space` gets for `request` in the project.
+    fn asked_by(&self, session: &str, space: SpaceId, request: Value) -> AgentReply {
         self.fixture.agent(&AgentCall {
+            session: Some(session.to_owned()),
             space: CallerSpace {
                 space,
                 websites: Vec::new(),
             },
             ..self.fixture.call(agent_request(request))
         })
+    }
+
+    fn asked_from(&self, space: SpaceId, request: Value) -> AgentReply {
+        self.asked_by(SESSION, space, request)
     }
 
     fn asked(&self, request: Value) -> AgentReply {
@@ -242,6 +249,49 @@ fn unshare_revokes_all_browser_lookups() {
     assert!(matches!(open(), AgentReply::Ok(_)));
 }
 
+/// Two sessions can call their runs the same, so another session's end leaves the run.
+#[test_case(ItemKind::BrowserProfile, None ; "in_a_profile_no_longer_shared")]
+#[test_case(ItemKind::BrowserProfile, Some(Access::Read) ; "in_a_profile_it_may_only_read")]
+#[test_case(ItemKind::Project, None ; "in_a_project_no_longer_shared")]
+fn a_session_ends_its_run_where_it_may_no_longer_act(shared: ItemKind, left: Option<Access>) {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let rig = Rig::over(fixture);
+    let (item, borrower) = match shared {
+        ItemKind::Project => (rig.project.to_string(), GENERAL),
+        _ => (WORK_PROFILE.to_owned(), rig.space),
+    };
+    rig.share(shared, &item, borrower, Some(Access::Use));
+    let open = json!({ "action": "open", "url": PAGE });
+    let AgentReply::Ok(opened) = rig.asked_by(SESSION, borrower, open) else {
+        panic!("the agent could not open a page while it was shared");
+    };
+    let tab = json!({ "tab": opened["tab"] });
+    let drive = |session, event: Value| {
+        let drive = json!({ "action": "drive", "tab": tab["tab"], "event": event });
+        rig.asked_by(session, borrower, drive)
+    };
+    let driving = || {
+        let path = rig.fixture.path("status");
+        let status = body(&rig.fixture.device(Method::GET, &path, None));
+        status["tabs"][0]["driving"]["run"].clone()
+    };
+    let started = drive(
+        SESSION,
+        json!({ "kind": "start", "run": RUN, "goal": GOAL }),
+    );
+    assert_eq!(started, AgentReply::Ok(tab.clone()));
+
+    rig.share(shared, &item, borrower, left);
+
+    let end = json!({ "kind": "end", "run": RUN });
+    drive(OTHER_SESSION, end.clone());
+    assert_eq!(driving(), RUN);
+    assert_eq!(drive(SESSION, end), AgentReply::Ok(tab.clone()));
+    assert_eq!(driving(), Value::Null);
+}
+
 #[test]
 fn a_profile_unshared_during_a_call_is_hidden_from_it() {
     let rig = Rig::over(Fixture::without_browser());
@@ -270,19 +320,9 @@ fn a_shared_browser_names_no_session_of_another_space() {
     let written = rig.answered(json!({ "action": "har", "tab": opened["tab"] }));
     let capture = &written["capture"];
     let sessions = |space, session: &str| {
-        let ask = |request| {
-            let call = AgentCall {
-                session: Some(session.to_owned()),
-                space: CallerSpace {
-                    space,
-                    websites: Vec::new(),
-                },
-                ..rig.fixture.call(agent_request(request))
-            };
-            match rig.fixture.agent(&call) {
-                AgentReply::Ok(answer) => answer,
-                refused => panic!("{refused:?}"),
-            }
+        let ask = |request| match rig.asked_by(session, space, request) {
+            AgentReply::Ok(answer) => answer,
+            refused => panic!("{refused:?}"),
         };
         let status = ask(json!({ "action": "status" }));
         let one = ask(json!({ "action": "capture_status", "capture": capture }));

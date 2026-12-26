@@ -366,6 +366,8 @@ struct State {
     #[cfg(test)]
     terminal_failures: VecDeque<SessionError>,
     #[cfg(test)]
+    output_failure: Option<ToolOutputError>,
+    #[cfg(test)]
     busy_retry: Option<Duration>,
     #[cfg(test)]
     admission_committed: Option<(flume::Sender<()>, flume::Receiver<()>)>,
@@ -834,8 +836,11 @@ impl BackgroundTasks {
                     if record.output_ref.is_none()
                         && let Some(outcome) = &record.outcome
                     {
-                        record.output_ref =
-                            Some(store_outcome(&load_dir, session, outcome, &retry)?);
+                        record.output_ref = saved_or_left_out(
+                            store_outcome(&load_dir, session, outcome, &retry),
+                            session,
+                            &record.invocation_id,
+                        )?;
                     }
                     for event in &mut record.events {
                         event.accepted |= db
@@ -946,6 +951,8 @@ impl BackgroundTasks {
                 permits: None,
                 #[cfg(test)]
                 terminal_failures: VecDeque::new(),
+                #[cfg(test)]
+                output_failure: None,
                 #[cfg(test)]
                 busy_retry: None,
                 #[cfg(test)]
@@ -2136,7 +2143,11 @@ impl BackgroundTasks {
             }
         }
         if let Some(output) = terminal.output.clone() {
-            terminal.record.output_ref = Some(self.store_output(output).await?);
+            terminal.record.output_ref = saved_or_left_out(
+                self.store_output(output).await,
+                self.0.session,
+                &terminal.record.invocation_id,
+            )?;
             terminal.output = None;
         }
         if !matches!(
@@ -2183,6 +2194,10 @@ impl BackgroundTasks {
         let session = self.0.session;
         #[cfg(test)]
         let save_checked = self.lock().save_checked.clone();
+        #[cfg(test)]
+        if let Some(error) = self.lock().output_failure.take() {
+            return Err(SaveError::output(&error));
+        }
         smol::unblock(move || {
             let waiting = || {
                 #[cfg(test)]
@@ -2271,7 +2286,7 @@ impl BackgroundTasks {
             };
             let invocation = record.invocation_id.clone();
             let task_id = record.task_id.clone();
-            match self.recover(record, reply).await {
+            match self.conclude(record, Ok(reply)).await {
                 Ok(()) => {
                     info!(
                         %session,
@@ -2293,7 +2308,39 @@ impl BackgroundTasks {
         recovered
     }
 
-    async fn recover(&self, mut record: TaskRecord, reply: String) -> Result<(), String> {
+    /// Ends `job`, which `error` kept from restarting, with `error` as its report. The main chat
+    /// was told that a report arrives and may wait for it. A task that went on since keeps its
+    /// record.
+    pub async fn report_unresumed(&self, job: &InterruptedJob, error: String) {
+        let reported = async {
+            let admission = Admission {
+                scope: self.main_scope(),
+                cancel: CancelToken::none(),
+                deadline: Deadline::None,
+            };
+            admission.check()?;
+            let latest = self.prior_record(&job.task_id, None, &admission).await?;
+            let Some(mut record) = latest.filter(|latest| {
+                latest.invocation_id == job.invocation_id && latest.state == INTERRUPTED_STATE
+            }) else {
+                return Ok(());
+            };
+            record.background = true;
+            record.receipt_accepted = true;
+            self.conclude(record, Err(error)).await
+        };
+        if let Err(error) = reported.await {
+            warn!(session = %self.0.session, task_id = %job.task_id, %error, "a task that did not resume goes unreported");
+        }
+    }
+
+    /// Ends `record`, which a load found cut off, with the reply it had finished with or with why
+    /// it does not go on, and delivers that once.
+    async fn conclude(
+        &self,
+        mut record: TaskRecord,
+        verdict: Result<String, String>,
+    ) -> Result<(), String> {
         let dir = self.0.dir.clone();
         let session = self.0.session;
         let invocation = record.invocation_id.clone();
@@ -2308,26 +2355,43 @@ impl BackgroundTasks {
         })
         .await
         .map_err(|error| error.to_string())?;
+        let (state, output, error, transcript) = match verdict {
+            Ok(reply) => (
+                "succeeded",
+                Value::String(reply),
+                None,
+                TranscriptWrite::Remove,
+            ),
+            Err(error) => (
+                FAILED_STATE,
+                Value::Null,
+                Some(error),
+                TranscriptWrite::Keep,
+            ),
+        };
+        let recovered = error.is_none();
         let outcome = TaskOutcome {
             task_id: Some(record.task_id.clone()),
             mode: None,
             model: None,
             thinking: None,
-            success: true,
+            success: recovered,
             cancelled: false,
-            output: Value::String(reply),
-            error: None,
+            output,
+            error,
             tokens_used: 0,
             duration_ms: 0,
             undelivered_guidance: Vec::new(),
         };
         let mut value = serde_json::to_value(outcome).map_err(|error| error.to_string())?;
-        value[RECOVERED_FIELD] = json!(true);
+        if recovered {
+            value[RECOVERED_FIELD] = json!(true);
+        }
         let output = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
         {
             let _gate = self.0.gate.lock().await;
             let terminal = outcome_text(&value);
-            record.state = "succeeded".into();
+            record.state = state.into();
             record.generation = self.generation();
             record.outcome = Some(value);
             record.events.push(TaskEvent {
@@ -2342,7 +2406,7 @@ impl BackgroundTasks {
             });
             self.stage_terminal(Terminal {
                 record,
-                transcript: TranscriptWrite::Remove.into(),
+                transcript: transcript.into(),
                 messages: None,
                 output: Some(TerminalOutput {
                     text: output,
@@ -4218,11 +4282,27 @@ fn store_outcome(
     session: SessionId,
     value: &Value,
     retry: &RuntimeRetry<'_>,
-) -> Result<ToolOutputRef, String> {
-    let serialized = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+) -> Result<ToolOutputRef, SaveError> {
     ToolOutputStore::new(dir.clone())
-        .put_named_within(session, &serialized, TASK_OUTPUT_LABEL, retry)
-        .map_err(|error| SaveError::output(&error).into())
+        .put_named_within(session, &format!("{value:#}"), TASK_OUTPUT_LABEL, retry)
+        .map_err(|error| SaveError::output(&error))
+}
+
+/// The saved output, or `None` when it can never be saved. The record holds the
+/// outcome itself, so losing the separate copy must not lose the task. A busy
+/// database is still an error, for the caller to try again.
+fn saved_or_left_out(
+    saved: Result<ToolOutputRef, SaveError>,
+    session: SessionId,
+    invocation: &str,
+) -> Result<Option<ToolOutputRef>, SaveError> {
+    match saved {
+        Err(error) if !error.contention => {
+            warn!(%session, invocation, %error, "task settled without its saved output");
+            Ok(None)
+        }
+        saved => saved.map(Some),
+    }
 }
 
 /// The transcript an invocation last saved, if it saved one.
@@ -4833,7 +4913,7 @@ mod tests {
         },
         id::{ControllerId, SessionId},
         sessions::{RuntimeRetry, SessionDatabase, SessionError},
-        tool_outputs::ToolOutputStore,
+        tool_outputs::{ToolOutputError, ToolOutputStore},
     };
     use futures_lite::future::{self, poll_once};
     use serde_json::{Value, json};
@@ -5846,6 +5926,37 @@ mod tests {
             assert_eq!(delivered.len(), 1);
             assert_eq!(delivered[0].event_id, stored[0].events[0].event_id);
             assert!(fixture.tasks.claim_messages().unwrap().is_empty());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_saved_leaves_the_result_and_the_session_working() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.launch().await;
+            fixture.tasks.lock().output_failure = Some(ToolOutputError::TooLarge {
+                byte_count: 1,
+                max_bytes: 0,
+            });
+            fixture.responses.send(final_response()).unwrap();
+
+            fixture.tasks.join_jobs().await.unwrap();
+
+            assert!(fixture.tasks.lock().failure.is_none());
+            let stored = stored_records(&fixture);
+            assert_eq!(stored[0].state, SUCCEEDED);
+            assert_eq!(stored[0].output_ref, None);
+            fixture.open_receipt().await;
+            let delivered: Vec<_> = fixture
+                .tasks
+                .claim_messages()
+                .unwrap()
+                .into_iter()
+                .filter(|message| message.task_event.is_some())
+                .collect();
+            assert_eq!(delivered.len(), 1);
+            assert!(delivered[0].first_text_content().unwrap().contains(RESULT));
             fixture.tasks.shutdown().await.unwrap();
         });
     }

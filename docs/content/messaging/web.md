@@ -154,7 +154,7 @@ Use the [API credential](/docs/serve/api/) for hub routes under `/api`. Supply a
 | `GET /api/agents` | Non-retired agents with `agent`, `alias`, `revision`, and `conversation` |
 | `POST /api/agents` | Create with `definition` and optional `alias` and `node`. |
 | `GET /api/agents/<agent>` | Read one agent. |
-| `PATCH /api/agents/<agent>` | Replace `definition` with the current `revision`. A stale revision returns `409 revision_conflict`. |
+| `PATCH /api/agents/<agent>` | Replace `definition` with the current `revision`. A `definition` without `limits` keeps the agent's limits, and `"limits": {}` removes them. A stale revision returns `409 revision_conflict`. |
 | `POST /api/agents/<agent>/pause`, `…/resume`, `…/retire` | Pause, resume, or retire the agent. |
 | `POST /api/agents/<agent>/reclaim` | Assign a retired `alias` with the retired agent's ID in `old`. |
 

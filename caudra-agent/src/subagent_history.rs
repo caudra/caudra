@@ -16,7 +16,6 @@ use caudra_storage::thinking::StoredThinking;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const TASK_ID_EXHAUSTED: &str = "task identity allocation exhausted after 4096 candidates; use a different description or start a new session";
 /// The primary chat's name, which a bare `main` from a model must keep meaning.
 const MAIN_TASK_BODY: &str = "main";
 const INHERITED_MODEL: &str = "the session's Subagent model";
@@ -379,23 +378,22 @@ impl SubagentHistoryStore {
         label: &str,
         mut occupied: impl FnMut(&str) -> Result<bool, String>,
     ) -> Result<SubagentHistoryLease, String> {
-        let candidates = DescriptiveIdCandidates::new(label, "task")
-            .filter(|candidate| candidate != MAIN_TASK_BODY)
-            .map_while(|candidate| TaskId::from_body(&candidate).ok())
-            .map(TaskId::into_string);
-        for task_id in candidates {
+        DescriptiveIdCandidates::new(label, "task").claim_free(|candidate| {
+            if candidate == MAIN_TASK_BODY {
+                return Ok(None);
+            }
+            let task_id = TaskId::from_body(candidate)
+                .map_err(|error| error.to_string())?
+                .into_string();
             let mut state = self.lock();
             if state.active.contains(&task_id) || state.occupied(&task_id) {
-                continue;
+                return Ok(None);
             }
             state.active.insert(task_id.clone());
             drop(state);
             let lease = SubagentHistoryLease::new(self.clone(), task_id, None, None);
-            if !occupied(lease.task_id())? {
-                return Ok(lease);
-            }
-        }
-        Err(TASK_ID_EXHAUSTED.into())
+            Ok((!occupied(lease.task_id())?).then_some(lease))
+        })
     }
 
     pub fn seeded(histories: HashMap<String, Arc<Vec<Message>>>) -> Self {
@@ -1132,41 +1130,29 @@ mod tests {
 
     #[test_case(false; "live")]
     #[test_case(true; "durable")]
-    fn generated_reservation_is_bounded_and_skips_durable_ids(durable: bool) {
+    fn a_description_never_runs_out_of_ids(durable: bool) {
+        const TAKEN: usize = 5_000;
         let store = SubagentHistoryStore::default();
-        let occupied: Vec<_> = if durable {
-            Vec::new()
-        } else {
-            DescriptiveIdCandidates::new(LABEL, "task")
-                .map(|id| {
-                    store
-                        .reserve(TaskId::from_body(&id).unwrap().into_string())
-                        .unwrap()
-                })
-                .collect()
-        };
-        let mut attempts = 0;
-        let error = store
-            .reserve_generated(LABEL, |_| {
-                attempts += 1;
-                Ok(durable)
+        let taken: HashSet<String> = (1..=TAKEN)
+            .map(|number| match number {
+                1 => LABEL_ID.to_owned(),
+                number => format!("{LABEL_ID}-{number}"),
             })
-            .unwrap_err();
-        assert_eq!(error, TASK_ID_EXHAUSTED);
-        assert_eq!(
-            attempts,
-            if durable {
-                DescriptiveIdCandidates::new(LABEL, "task").count()
-            } else {
-                0
-            }
-        );
-        drop(occupied);
-        assert_eq!(store.active_count(), 0);
+            .collect();
+        let live: Vec<_> = taken
+            .iter()
+            .filter(|_| !durable)
+            .map(|id| store.reserve(id.clone()).unwrap())
+            .collect();
+
         let lease = store
-            .reserve_generated(LABEL, |id| Ok(id == LABEL_ID))
+            .reserve_generated(LABEL, |id| Ok(durable && taken.contains(id)))
             .unwrap();
-        assert_eq!(lease.task_id(), SECOND_ID);
+
+        assert_eq!(lease.task_id(), format!("{LABEL_ID}-{}", TAKEN + 1));
+        assert_eq!(store.active_count(), live.len() + 1);
+        drop((live, lease));
+        assert_eq!(store.active_count(), 0);
     }
 
     #[test_case("MAIN", "tsk_main-2"; "reserved_main")]

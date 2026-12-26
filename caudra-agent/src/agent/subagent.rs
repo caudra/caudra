@@ -1283,10 +1283,14 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             .map_err(|error| error.to_string())?
     };
 
-    let vars = ctx.task_environment.clone().set(
-        "{task_system_prompt_profiles}",
-        bindings.task_tool_summary(BUILTIN_TASK_PROFILE_DESCRIPTION),
-    );
+    let vars = ctx
+        .task_environment
+        .clone()
+        .within(ctx.space.shown().space())
+        .set(
+            "{task_system_prompt_profiles}",
+            bindings.task_tool_summary(BUILTIN_TASK_PROFILE_DESCRIPTION),
+        );
     let (cwd, space) = (vars.apply("{cwd}").into_owned(), ctx.space.clone());
     let instructions =
         smol::unblock(move || crate::agent::load_instruction_text(&cwd, &space)).await;
@@ -2252,6 +2256,7 @@ mod tests {
     use crate::memory::relevance::tests::{NoteEngine, note_decisions};
     use crate::permissions::{PermissionManager, PermissionMode, PermissionRequest};
     use crate::prompt::EFFICIENT_TOOLS_LABEL;
+    use crate::scratch::local_dir;
     use crate::spaces::tests::Fixture as Spaces;
     use crate::subagent_history::{DeferredTask, testing};
     use crate::tools::BATCH_TOOL_NAME;
@@ -3226,6 +3231,22 @@ mod tests {
             assert!(!subagent.system.contains(TASK_CWD));
             subagent.close();
         });
+    }
+
+    /// A restart hands over the environment from before the session's first
+    /// turn, which names General's directory.
+    #[test]
+    fn a_task_is_told_the_scratch_directory_of_its_space() {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        let mut ctx = stub_ctx_in(&spaces.cwd, Vec::new());
+        ctx.space = spaces.context(spaces.home);
+        let opened = open_task(&ctx, task_options(Some(SubagentTaskMode::Build)));
+        let mut subagent = smol::block_on(opened).unwrap();
+
+        let environment = subagent.environment.as_deref().expect(ENVIRONMENT_MISSING);
+        let scratch = local_dir(spaces.home).unwrap();
+        assert!(environment.contains(&*scratch.to_string_lossy()));
+        subagent.close();
     }
 
     /// The mode is the one thing a subagent must not be able to talk itself out

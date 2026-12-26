@@ -221,7 +221,7 @@ Task IDs and output handles are readable names built from what produced them. Al
 
 - Names use lowercase ASCII letters, digits, and hyphens. A label with no usable characters gets the fallback name. Display descriptions stay unchanged.
 - Only recognized executable names and fixed subcommands contribute to a shell label. Arguments, paths, and command output do not, and unknown or complex commands fall back to `shell`.
-- Duplicate names get `-2`, `-3`, and so on. A shell job and its output can have different suffixes. Names after the prefix are at most 64 characters including the suffix.
+- Duplicate names get `-2`, `-3`, and so on, without an upper limit. A shell job and its output can have different suffixes. Names after the prefix are at most 64 characters including the suffix, so a long name is cut to fit a longer number.
 - Existing IDs and output handles stay valid, and so does an ID given without its prefix.
 - Continuations keep the original task ID even when the description changes.
 - Reloading or copying a session preserves its saved output references.

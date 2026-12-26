@@ -556,6 +556,7 @@ const RELAY: &str = "/relay.js";
 /// A service worker that sends each request of the pages it controls itself.
 const RELAY_BODY: &str = "addEventListener('activate', event => event.waitUntil(clients.claim())); addEventListener('fetch', event => event.respondWith(fetch(event.request)));";
 const CONTROLLED_BY_RELAY: &str = "navigator.serviceWorker.register('/relay.js').then(() => navigator.serviceWorker.controller || new Promise(taken => navigator.serviceWorker.oncontrollerchange = taken)).then(() => true)";
+const IS_CONTROLLED: &str = "navigator.serviceWorker.controller !== null";
 const CTRL_CLICK_SECOND: &str = "{ const link = document.createElement('a'); link.href = '/second'; link.dispatchEvent(new MouseEvent('click', { ctrlKey: true })) }";
 const GO_BACK: &str = "setTimeout(() => history.back()), true";
 /// Opens the second page as a popup and says whether it loaded: a page that did not is of another
@@ -5221,6 +5222,31 @@ async fn a_policy_holds_a_page_its_service_worker_controls(asking: &str) {
 
     assert_eq!(evaluate(&lab, &tab, asking).await, FETCH_REFUSED);
     assert_eq!(site.heads_for(SECOND).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_worker_controls_a_page_the_policy_holds_only_once_the_user_loads_it() {
+    let Some(lab) = lab() else { return };
+    let site = Recorder::new(vec![(LAB, html(LAB_PAGE)), (RELAY, javascript(RELAY_BODY))]);
+    let url = format!("{}{LAB}", site.site);
+    let tab = open_url(&lab, url.clone()).await;
+    assert_eq!(evaluate(&lab, &tab, CONTROLLED_BY_RELAY).await, true);
+    let browser = lab.supervisor.current().unwrap();
+    let controlled = async |expected| {
+        (evaluate_attached(&browser, &tab, IS_CONTROLLED).await == expected).then_some(())
+    };
+    lab.block(SECOND);
+
+    run(&lab, navigating(&tab, &url)).await.unwrap();
+    eventually(|| controlled(false)).await;
+
+    take_over(&browser, &tab).await;
+    browser.navigate(&tab, &url).await.unwrap();
+    eventually(|| controlled(true)).await;
+
+    browser.hand_back(&tab, None).unwrap();
+    run(&lab, navigating(&tab, &url)).await.unwrap();
+    eventually(|| controlled(false)).await;
 }
 
 /// A popup asks for its page before the browser tells of the popup.

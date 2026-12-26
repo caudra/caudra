@@ -88,8 +88,7 @@ pub enum Verdict {
     Block(Cow<'static, str>),
 }
 
-/// Decides what a page may load. It runs once per request while the tab list waits, so it answers
-/// at once.
+/// Decides what a page may load. It runs once per request, which waits for the answer.
 pub trait RequestPolicy: Send + Sync {
     fn decide(&self, request: &Paused<'_>) -> Verdict;
 }

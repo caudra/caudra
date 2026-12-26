@@ -195,6 +195,13 @@ impl<S: MailStore> MailRouter<S> {
                 let tree = lock(&router.state).tree().unwrap_or_default();
                 show_recipients(&tree, &mut receipt, destinations);
             }
+            // A repeat may answer for what the owner sent to another space.
+            for (recipient, destination) in receipt.recipients.iter_mut().zip(destinations) {
+                let space = destination.space.unwrap_or(GENERAL);
+                if sender.viewer.is_some_and(|viewer| viewer != space) {
+                    recipient.title = handle_address(&named.handle);
+                }
+            }
             untargeted(receipt)
         };
         let now = (router.options.clock)();
@@ -643,8 +650,7 @@ impl<S: MailStore> RouterState<S> {
             .alias_for(Some(viewer), &named.handle, named.agent)
             .map_err(QueueRefusal::Store)?;
         let home = split_scoped(&key).0;
-        let own = home == viewer;
-        let reached = own || self.authorize(&target, delivery).is_ok();
+        let reached = home == viewer || self.authorize(&target, delivery).is_ok();
         let holder = self.alias_holder(&key).filter(|_| reached);
         let route = match (bound, &holder) {
             (Bound::Any, _) | (Bound::Saved(_), None) => target.clone(),
@@ -680,7 +686,7 @@ impl<S: MailStore> RouterState<S> {
         let destination = Destination {
             target: self.qualified(&target, Some(viewer)),
             session: recipient.session.clone(),
-            title: holder.filter(|_| own).map_or(handle, |peer| peer.name),
+            title: holder.map_or(handle, |peer| peer.name),
             handle: recipient.handle.clone(),
             node: None,
             space: (space != GENERAL).then_some(space),
@@ -747,19 +753,29 @@ pub(super) fn rows(limit: u32) -> usize {
     (limit as usize).min(MAX_COMMAND_ROWS)
 }
 
-/// `channel` with the key the history keeps for what a person named.
+/// `channel` with the key the history keeps for what a person named. After
+/// `General/` it names that space too, since a bare name means every space.
 fn keyed(tree: &SpaceTree, channel: LogChannel) -> Result<LogChannel, SpaceError> {
+    let key = |written: &str, spelled: fn(&str) -> String| -> Result<String, SpaceError> {
+        let key = tree.key(written)?;
+        let (space, name) = split_scoped(&key);
+        let name = spelled(name);
+        Ok(if written.contains(PATH_SEPARATOR) {
+            format!("{space}{PATH_SEPARATOR}{name}")
+        } else {
+            name
+        })
+    };
     Ok(match channel {
         LogChannel::Topics { pattern } => LogChannel::Topics {
-            pattern: tree.key(&pattern)?,
+            pattern: key(&pattern, str::to_owned)?,
         },
-        LogChannel::With { handle } => {
-            let key = tree.key(handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle))?;
-            let (space, name) = split_scoped(&key);
-            LogChannel::With {
-                handle: scoped(space, &canonical_slug::<PeerName>(name)),
-            }
-        }
+        LogChannel::With { handle } => LogChannel::With {
+            handle: key(
+                handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle),
+                canonical_slug::<PeerName>,
+            )?,
+        },
         channel => channel,
     })
 }
@@ -777,6 +793,7 @@ fn read_log(
         LogChannel::All => HistoryChannel::All,
         LogChannel::Broadcast => HistoryChannel::Broadcast,
         LogChannel::Topics { pattern } => {
+            let everywhere = !pattern.contains(PATH_SEPARATOR);
             let (space, pattern) = split_scoped(&pattern);
             HistoryChannel::Topics(
                 log.directory()?
@@ -784,7 +801,7 @@ fn read_log(
                     .map(|summary| summary.topic)
                     .filter(|topic| {
                         let (home, name) = split_scoped(topic);
-                        (space == GENERAL || space == home) && pattern_matches(pattern, name)
+                        (everywhere || space == home) && pattern_matches(pattern, name)
                     })
                     .collect(),
             )

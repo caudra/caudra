@@ -642,8 +642,6 @@ impl SpaceContext {
             return Ok(Vec::new());
         };
         let today = day_of(now_millis());
-        let database = held(&live.database);
-        let spaces = database.spaces();
         let mut spent_budgets = Vec::new();
         for space in view.tree.spaces() {
             let Some(budget) = &space.limits.budget else {
@@ -651,8 +649,12 @@ impl SpaceContext {
             };
             let period = budget.per.around(today);
             let next = date_of(period.end);
-            let spent = spaces
-                .spend(&view.tree.within(space.id), period)
+            let within = view.tree.within(space.id);
+            // Held for one sum at a time, because every agent's check waits
+            // for this connection.
+            let spent = held(&live.database)
+                .spaces()
+                .spend(&within, period)
                 .map_err(Refusal::unreadable)?;
             if is_used_up(budget, spent) {
                 spent_budgets.push(SpentBudget {

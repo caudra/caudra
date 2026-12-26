@@ -1,11 +1,14 @@
 //! The gate every request to a model passes, whatever it is for. The space it
 //! is sent for says whether it may go out, and is charged what it cost.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::ModelPolicy;
-use caudra_config::limits::{ModelUse, Refusal};
+use caudra_config::limits::{LimitPart, ModelUse, Refusal};
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{Price, SpaceContext, SpaceView};
 use caudra_storage::spaces::SpaceSpend;
@@ -17,10 +20,12 @@ use crate::model::{Model, TokenUsage};
 use crate::provider::{BoxFuture, CacheWarm, ProviderKind};
 use crate::provider_accounts::{RoutedProviderAccount, check_provider};
 use crate::providers::custom;
+use crate::providers::opencode::answering;
 use crate::{AgentError, ContentBlock, Message, RequestOptions};
 
 const NO_SPACE: &str = "a model request needs a space to be sent for";
 const BYTES_PER_TOKEN: u64 = 4;
+const CHAT_MODEL: LimitPart = LimitPart::Model(ModelUse::Chat);
 
 /// A charge on its way to a space, which arrives whether or not anyone waits
 /// for it.
@@ -70,6 +75,16 @@ pub(crate) fn as_sent(model: &Model, opts: &RequestOptions) -> RequestOptions {
     }
 }
 
+/// Asks `space` whether a request to `model` that costs `price` may go out
+/// now. One that OpenCode hands on needs both models allowed.
+fn ask(space: &SpaceContext, model: &Model, price: Price) -> Result<Arc<SpaceView>, Refusal> {
+    let answers = answering(model);
+    if let Cow::Owned(_) = answers {
+        space.check(CHAT_MODEL, &model.spec())?;
+    }
+    space.check_request(ModelUse::Chat, &answers.spec(), price)
+}
+
 /// Asks the space of `opts` whether `model` may be sent a request now, and
 /// returns the options it may go out with.
 async fn admit(
@@ -81,16 +96,14 @@ async fn admit(
     })?;
     let view = {
         let (space, model) = (space.clone(), model.clone());
-        smol::unblock(move || space.check_request(ModelUse::Chat, &model.spec(), price(&model)))
-            .await?
+        smol::unblock(move || ask(&space, &model, price(&model))).await?
     };
     Ok((space, held_to(&view, model, opts)))
 }
 
 /// Why `model` may be sent no request in `space` now. Blocks on storage.
 pub fn refusal(space: &SpaceContext, model: &Model) -> Option<Refusal> {
-    let spec = model.spec();
-    let refused = |price| space.check_request(ModelUse::Chat, &spec, price).err();
+    let refused = |price| ask(space, model, price).err();
     match refused(Price::Known)? {
         Refusal::Spent { .. } => refused(price(model)),
         refusal => Some(refusal),
@@ -115,7 +128,12 @@ pub(crate) fn never_admits(policy: &ModelPolicy, spec: &str) -> bool {
     let in_dollars = || limits.budgets().any(|(_, budget)| budget.usd.is_some());
     policy.space_blocks(spec)
         || Model::from_spec(spec).is_ok_and(|model| {
-            check_provider(&model.provider, limits).is_err()
+            let answers = answering(&model);
+            let providers = BTreeSet::from([&model.provider, &answers.provider]);
+            !limits.allows(CHAT_MODEL, &answers.spec())
+                || providers
+                    .into_iter()
+                    .any(|provider| check_provider(provider, limits).is_err())
                 || in_dollars() && price(&model) == Price::Unknown
         })
 }
@@ -123,6 +141,7 @@ pub(crate) fn never_admits(policy: &ModelPolicy, spec: &str) -> bool {
 /// Whether anyone knows what `model` costs. Only one that runs on the user's
 /// own hardware, or that a provider lists or the user declares as free, is.
 pub fn price(model: &Model) -> Price {
+    let model = answering(model);
     if model.billed_cost(&TokenUsage::default(), false).is_some() {
         return Price::Known;
     }
@@ -130,7 +149,7 @@ pub fn price(model: &Model) -> Price {
         ProviderKind::from_str(&model.provider),
         Ok(ProviderKind::Ollama | ProviderKind::LlamaCpp)
     );
-    if runs_here || model.is_free() || declared_free(model) {
+    if runs_here || model.is_free() || declared_free(&model) {
         Price::Free
     } else {
         Price::Unknown
@@ -145,10 +164,8 @@ fn declared_free(model: &Model) -> bool {
 }
 
 fn spend(model: &Model, usage: &TokenUsage, fast: bool) -> SpaceSpend {
-    SpaceSpend::new(
-        model.billed_cost(usage, fast).unwrap_or_default(),
-        usage.context_tokens(),
-    )
+    let cost = answering(model).billed_cost(usage, fast);
+    SpaceSpend::new(cost.unwrap_or_default(), usage.context_tokens())
 }
 
 /// A request a space let out, until it is charged.
@@ -193,7 +210,7 @@ impl<'a> Bill<'a> {
     /// price for that.
     pub(crate) fn charge_estimate(&self, streamed: u64) -> Charge {
         let prompt = self.prompt_bytes() / BYTES_PER_TOKEN;
-        let cached = self.model.pricing.cache_read > 0.0;
+        let cached = answering(self.model).pricing.cache_read > 0.0;
         self.charge(&TokenUsage {
             input: if cached { 0 } else { prompt },
             cache_read: if cached { prompt } else { 0 },
@@ -261,9 +278,9 @@ impl CacheWarm for ChargedWarm {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
-    use caudra_config::limits::{Blocked, LevelOwner, LimitPart};
+    use caudra_config::limits::{Blocked, LevelOwner};
     use caudra_storage::StateDir;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
@@ -283,6 +300,9 @@ mod tests {
     const SPEC: &str = "anthropic/claude-sonnet-4-5";
     const LOCAL_SPEC: &str = "ollama/qwen3";
     const UNLISTED_SPEC: &str = "anthropic/claude-nobody-knows";
+    const ANSWERING_SPEC: &str = "baseten/openai/gpt-oss-120b";
+    /// OpenCode hands it on to [`ANSWERING_SPEC`].
+    const HANDED_ON_SPEC: &str = "opencode/baseten/openai/gpt-oss-120b";
     const IN_DOLLARS: &str = r#"{"budget":{"usd":1.0,"per":"day"}}"#;
     const PROMPT: &str = "eight by";
     const USAGE: TokenUsage = TokenUsage {
@@ -514,7 +534,31 @@ mod tests {
         assert_eq!(held_back(&space, &model), None);
     }
 
+    #[test_case(r#"{"models":{"chat":{"only":["opencode/*"]}}}"#, ANSWERING_SPEC; "a_list_without_the_model_that_answers")]
+    #[test_case(r#"{"models":{"chat":{"except":["baseten/*"]}}}"#, ANSWERING_SPEC; "the_model_that_answers")]
+    #[test_case(r#"{"models":{"chat":{"except":["opencode/*"]}}}"#, HANDED_ON_SPEC; "the_model_that_was_asked_for")]
+    fn a_request_opencode_hands_on_needs_both_models_allowed(limits: &str, blocked: &str) {
+        let fixture = Fixture::new(limits, Reply::Uses(USAGE));
+        let model = Model::from_spec(HANDED_ON_SPEC).unwrap();
+        let refused = refusal(&fixture.space(), &model);
+        assert!(
+            matches!(&refused, Some(Refusal::Blocked(refused)) if refused.item == blocked),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_opencode_hands_on_costs_what_the_model_that_answers_costs() {
+        let [asked, answers] = [HANDED_ON_SPEC, ANSWERING_SPEC].map(|spec| {
+            let model = Model::from_spec(spec).unwrap();
+            assert_eq!(price(&model), Price::Known);
+            spend(&model, &USAGE, false)
+        });
+        assert_eq!(asked, answers);
+    }
+
     #[test_case(r#"{"models":{"chat":{"except":["ollama/*"]}}}"#, LOCAL_SPEC, true; "a_blocked_model")]
+    #[test_case(r#"{"models":{"chat":{"except":["baseten/*"]}}}"#, HANDED_ON_SPEC, true; "a_blocked_model_opencode_hands_on_to")]
     #[test_case(r#"{"provider_accounts":{"except":["ollama:*"]}}"#, LOCAL_SPEC, true; "blocked_accounts")]
     #[test_case(IN_DOLLARS, UNLISTED_SPEC, true; "a_price_nobody_knows")]
     #[test_case(IN_DOLLARS, SPEC, false; "a_listed_price")]

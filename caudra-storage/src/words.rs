@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 const SEED_BYTES: usize = 12;
 pub const DESCRIPTIVE_ID_MAX_LEN: usize = 64;
-pub const DESCRIPTIVE_ID_ATTEMPTS: usize = 4_096;
+const DESCRIPTIVE_ID_ATTEMPTS: usize = 4_096;
 const DESCRIPTIVE_ID_BASE_LEN: usize =
     DESCRIPTIVE_ID_MAX_LEN - DESCRIPTIVE_ID_ATTEMPTS.ilog10() as usize - 2;
 const DEFAULT_DESCRIPTIVE_LABEL: &str = "task";
@@ -63,6 +63,46 @@ impl DescriptiveIdCandidates {
         }
         (!base.is_empty()).then_some(Self { base, next: 1 })
     }
+
+    /// What `claim` makes of a free candidate, where `None` means the candidate is taken. Unlike
+    /// iterating, this has no last candidate, and it asks about a number of candidates that grows
+    /// with the logarithm of how many are taken. It settles on the first free number unless
+    /// earlier ones were freed out of order, when it may settle on a later one.
+    pub fn claim_free<T, E>(
+        self,
+        mut claim: impl FnMut(&str) -> Result<Option<T>, E>,
+    ) -> Result<T, E> {
+        let mut taken = 0;
+        let mut free = 1;
+        let mut claimed = loop {
+            if let Some(claimed) = claim(&self.numbered(free))? {
+                break claimed;
+            }
+            taken = free;
+            free *= 2;
+        };
+        while free - taken > 1 {
+            let middle = taken.midpoint(free);
+            match claim(&self.numbered(middle))? {
+                Some(earlier) => {
+                    claimed = earlier;
+                    free = middle;
+                }
+                None => taken = middle,
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// The base alone for 1, else the base and `number`, with the base cut when both do not fit.
+    fn numbered(&self, number: usize) -> String {
+        if number == 1 {
+            return self.base.clone();
+        }
+        let suffix = format!("-{number}");
+        let length = self.base.len().min(DESCRIPTIVE_ID_MAX_LEN - suffix.len());
+        format!("{}{suffix}", self.base[..length].trim_end_matches('-'))
+    }
 }
 
 impl Iterator for DescriptiveIdCandidates {
@@ -72,11 +112,7 @@ impl Iterator for DescriptiveIdCandidates {
         if self.next > DESCRIPTIVE_ID_ATTEMPTS {
             return None;
         }
-        let candidate = if self.next == 1 {
-            self.base.clone()
-        } else {
-            format!("{}-{}", self.base, self.next)
-        };
+        let candidate = self.numbered(self.next);
         self.next += 1;
         Some(candidate)
     }
@@ -179,12 +215,15 @@ pub fn derived_phrase(domain: &str, value: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::{
         DESCRIPTIVE_ID_ATTEMPTS, DESCRIPTIVE_ID_BASE_LEN, DESCRIPTIVE_ID_MAX_LEN,
         DescriptiveIdCandidates, derived_phrase, ends_with_phrase, random_phrase,
     };
     use test_case::test_case;
 
+    const CLAIM_FAILED: &str = "claim failed";
     const DOMAIN: &str = "words-test.v1";
     const OTHER_DOMAIN: &str = "words-test.v2";
     const VALUE: &[u8] = b"/home/user/app";
@@ -256,6 +295,46 @@ mod tests {
         }
         assert_eq!(candidates.next(), None);
         assert_eq!(candidates.next(), None);
+    }
+
+    #[test_case(0; "none")]
+    #[test_case(1; "one")]
+    #[test_case(5; "five")]
+    #[test_case(DESCRIPTIVE_ID_ATTEMPTS; "all_the_iterator_offers")]
+    #[test_case(1_000_000; "a_million")]
+    fn claiming_finds_the_number_after_the_taken_ones(taken: usize) {
+        let base = "a".repeat(DESCRIPTIVE_ID_BASE_LEN);
+        let mut claims = 0;
+        let claimed = DescriptiveIdCandidates::new(&base, "task")
+            .claim_free(|candidate| {
+                claims += 1;
+                assert!(candidate.len() <= DESCRIPTIVE_ID_MAX_LEN);
+                let number = candidate
+                    .rsplit_once('-')
+                    .map_or(1, |(_, number)| number.parse().unwrap());
+                Ok::<_, Infallible>((number > taken).then_some(number))
+            })
+            .unwrap();
+        assert_eq!(claimed, taken + 1);
+        assert!(claims <= 2 * (taken + 1).ilog2() + 2, "{claims}");
+    }
+
+    #[test]
+    fn claiming_cuts_a_base_too_long_for_its_number_without_doubling_the_hyphen() {
+        const NUMBER: usize = 10_000;
+        let base = format!("{}-b", "a".repeat(DESCRIPTIVE_ID_BASE_LEN - 2));
+        let candidate = DescriptiveIdCandidates::new(&base, "task").numbered(NUMBER);
+        assert_eq!(
+            candidate,
+            format!("{}-{NUMBER}", "a".repeat(DESCRIPTIVE_ID_BASE_LEN - 2))
+        );
+    }
+
+    #[test]
+    fn a_failed_claim_ends_the_search() {
+        let claimed = DescriptiveIdCandidates::new("label", "task")
+            .claim_free(|_| Err::<Option<()>, _>(CLAIM_FAILED));
+        assert_eq!(claimed, Err(CLAIM_FAILED));
     }
 
     #[test]

@@ -71,19 +71,32 @@ impl GuestLevel {
 
 /// What `tools` says about the tools of MCP servers. The computer's own tools count as
 /// [`COMPUTER_CALL`], so their names mean nothing here. Only a pattern that starts with a
-/// wildcard may still take some of them away.
+/// wildcard other than a single `*` may still take some of them away.
 fn server_tools(tools: &ItemSet) -> Option<ItemSet> {
-    let of_a_server = |name: &&String| {
+    let of_a_server = |name: &String| {
         let start = name.split(WILDCARDS).next().unwrap_or_default();
         start.starts_with(MCP_TOOL_PREFIX) || MCP_TOOL_PREFIX.starts_with(start)
     };
-    let mut named: BTreeSet<_> = tools.items().iter().filter(of_a_server).cloned().collect();
+    let names = tools.items().iter().flat_map(|name| with_a_start(name));
+    let mut named: BTreeSet<_> = names.filter(of_a_server).collect();
     match tools {
         ItemSet::Only(_) => {
             named.extend(COMPUTER_TOOL_NAMES.iter().map(|name| (*name).to_owned()));
             Some(ItemSet::Only(named))
         }
         ItemSet::Except(_) => (!named.is_empty()).then_some(ItemSet::Except(named)),
+    }
+}
+
+/// `name`. One that starts with `*` becomes two patterns, which together match the same tools of
+/// MCP servers: one for a `*` that stands for nothing, and one for a `*` that stands for a text,
+/// which has to start with the first letter of their names. No tool of the computer does.
+fn with_a_start(name: &str) -> Vec<String> {
+    match name.strip_prefix('*') {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('*') => {
+            vec![rest.to_owned(), format!("{}{name}", &MCP_TOOL_PREFIX[..1])]
+        }
+        _ => vec![name.to_owned()],
     }
 }
 
@@ -163,6 +176,10 @@ mod tests {
     #[test_case(json!({"except": [SERVER_TOOL, "shell"]}), "mcp:github.open", true; "another_tool_of_the_server")]
     #[test_case(json!({"except": ["mcp"]}), SERVER_TOOL, false; "every_server_blocked")]
     #[test_case(json!({"except": ["*.close"]}), SERVER_TOOL, false; "blocked_by_a_pattern")]
+    #[test_case(json!({"except": ["*:github*"]}), SERVER_TOOL, false; "blocked_by_a_pattern_within_the_prefix")]
+    #[test_case(json!({"except": ["*mcp:github*"]}), SERVER_TOOL, false; "blocked_by_a_pattern_before_the_prefix")]
+    #[test_case(json!({"except": ["*write"]}), "mcp:files.write", false; "server_tool_a_pattern_ends_like")]
+    #[test_case(json!({"except": ["*write"]}), "file_write", true; "own_tool_a_pattern_ends_like")]
     fn a_guest_judges_only_the_tools_of_servers_by_name(tools: Value, tool: &str, allowed: bool) {
         let space = sent(json!({ "tools": tools }))
             .unwrap()

@@ -14,7 +14,7 @@ export function DeleteSpaceDialog({ view, space, close, go }: { view: SpacesView
   const said = useSaidSaved()
   const [into, setInto] = useState(space.parent === null || space.parent === ALL_SPACES ? GENERAL : space.parent)
   const inside = within(view, space.id)
-  const review = useReviewedEdit({ kind: "delete", id: space.id, into }, () => said(deletedSpace(space.name), null), () => go({ space: into, edit: undefined }, true))
+  const review = useReviewedEdit({ kind: "delete", id: space.id, into }, () => said(deletedSpace(space.name), null), () => go({ space: into, edit: undefined }, true), space.path)
   return (
     <ReviewedDialog title={deleteTitle(space.name)} detail={DELETE_DETAIL} action={DELETE_SPACE} icon={Trash2Icon} destructive review={review} fields={["into"]} close={close} testId="space-delete">
       <SpaceSelect

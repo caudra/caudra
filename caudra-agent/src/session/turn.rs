@@ -1112,7 +1112,6 @@ impl ContextRefresh for TurnAssembler {
         active: ActiveContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RefreshedContext, AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let vars = refreshed_environment(self.vars(), template::env_vars());
             let current = self.read_instructions().await;
             let instructions = InstructionBaseline::adopt(current, history.epoch());
             let instructions_notice = restored_notice(
@@ -1139,6 +1138,8 @@ impl ContextRefresh for TurnAssembler {
                 });
             let policy = self.profile_tool_policy();
             let space = self.base.space.shown();
+            let vars =
+                refreshed_environment(self.vars(), template::env_vars()).within(space.space());
             let bindings = self.base.prompt_profiles.bind_for_tasks(
                 active.model,
                 &self.chat_model,
@@ -1414,7 +1415,8 @@ pub(crate) mod tests {
     use arc_swap::ArcSwap;
     use caudra_config::ToolKey;
     use caudra_providers::{
-        ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, Role,
+        ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, RequestOptions,
+        Role,
     };
     use caudra_storage::id::{SessionId, SessionRef, SpaceId};
     use caudra_storage::memory_collections::{Collection, DEFAULT_COLLECTION};
@@ -1425,13 +1427,14 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::{
-        AgentParams, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots, TurnAssembler,
-        TurnSession, framed_system, model_purpose, rebuild_after, refreshed_environment,
-        restored_notice, tool_names,
+        ActiveContext, AgentParams, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots,
+        TurnAssembler, TurnSession, framed_system, model_purpose, rebuild_after,
+        refreshed_environment, restored_notice, tool_names,
     };
     use crate::editable_queue::input;
     use crate::hold::tests::limit;
     use crate::memory::store::{MemoryStore, collection_dir};
+    use crate::scratch::local_dir;
     use crate::spaces::tests::Fixture;
     use crate::template::{self, Vars};
     use crate::tools::test_support::{NamedMock, stub_ctx_in};
@@ -1666,6 +1669,33 @@ pub(crate) mod tests {
         assert_eq!(refreshed.apply("{cwd}"), SESSION_CWD);
         assert_eq!(refreshed.apply("{platform}"), SESSION_PLATFORM);
         assert_eq!(refreshed.apply("{scratch}"), SCRATCH);
+    }
+
+    #[test]
+    fn a_compaction_names_the_scratch_directory_of_the_sessions_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let mut session = assembler(&fixture, fixture.home, |_| {});
+        let mut history = History::default();
+        smol::block_on(session.initialize(&mut history)).unwrap();
+        let slot = session.model_slot.load_full();
+        let (tools, tool_filter) = (session.tools().clone(), session.effective_tool_filter());
+        let (mode, options) = (AgentMode::Build, RequestOptions::default());
+        let compacted = session.refresher(slot.model.clone()).refresh(
+            &history,
+            ActiveContext {
+                provider: &slot.provider,
+                model: &slot.model,
+                tools: &tools,
+                tool_filter: &tool_filter,
+                mode: &mode,
+                plan: None,
+                options: &options,
+            },
+        );
+        let environment = smol::block_on(compacted).unwrap().environment.unwrap();
+
+        let scratch = local_dir(fixture.home).unwrap();
+        assert!(environment.contains(&*scratch.to_string_lossy()));
     }
 
     #[test_case(crate::prompt::INSTRUCTIONS_CHANGED_MARKER, crate::prompt::INSTRUCTIONS_RESTORED_PROMPT; "restored_instruction_drift")]

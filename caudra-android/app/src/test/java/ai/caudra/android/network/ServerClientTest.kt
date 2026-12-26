@@ -397,6 +397,23 @@ class ServerClientTest {
         assertEquals(listOf(row.copy(status = "unavailable"), other), states.applyTo(rows, host))
     }
 
+    @Test fun aClosedSessionTakesItsSpaceFromTheListAndAnOpenOneFromItsStatus() {
+        val local = node(1).getString("id")
+        val listed = Session("a", "self", "Title", "", "", "idle", 0, space = "spc_b")
+        val states = SessionStates()
+        states.accept("snapshot", "[]")
+        fun shown(node: String, status: String): Session {
+            states.accept("status", """{"session":"a","node":"$node",$status}""")
+            return states.applyTo(listOf(listed), local).single()
+        }
+        val inTerminal = """"state":"working","holder":"terminal","held_by":{"node":"$local"}"""
+        for ((node, open) in listOf("self" to """"state":"working","holder":"server"""", local to inTerminal)) {
+            assertEquals("spc_a", shown(node, """$open,"space":"spc_a"""").space)
+            assertNull(shown(node, open).space)
+            assertEquals(listed, shown(node, """"state":null,"holder":null,"space":"spc_a""""))
+        }
+    }
+
     @Test fun eventsReplaceSnapshotsAndIgnoreUnrelatedUpdates() {
         val source = Buffer().writeUtf8(": keep-alive\r\n\r\nevent: snapshot\r\ndata: [\r\ndata: {\"session\":\"a\",\"state\":\"working\"}]\r\n\r\n" +
             "event: unknown\ndata: {}\n\nevent: status\ndata: {\"session\":\"a\",\"state\":\"done\"}\n\nevent: snapshot\ndata: []\n\nevent: renew\ndata: {}\n\n")

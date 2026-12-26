@@ -148,7 +148,7 @@ function Details({ ref, header, id, counts, view, search, create, go }: SpacesPr
           {search.edit !== undefined && create && <LimitDialog key={search.edit} view={view} space={space} part={search.edit} close={() => go({ edit: undefined }, true)} />}
         </>
       )}
-      {deleting !== null && <DeleteSpaceDialog view={view} space={deleting} close={() => setDeleting(null)} go={go} />}
+      {deleting !== null && <DeleteSpaceDialog view={view} space={space ?? deleting} close={() => setDeleting(null)} go={go} />}
     </section>
   )
 }

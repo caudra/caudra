@@ -101,6 +101,7 @@ Only one live session can hold a name. A session saves its chosen name even befo
 | Startup with `--name` | Startup fails. The error identifies the holder if discovery finds it. |
 | Resume in the holder's process | The session warns and uses a derived name. `This session` in the peer manager lists both names. |
 | Resume in another process | The process logs a warning. The hub lists the session without a name under its word-based target. |
+| Move to another [space](/docs/spaces/) | The session gets the name with a number, as in `@peer_ci-watcher-2`, and keeps its waiting mail. |
 
 ## Messaging and spaces
 

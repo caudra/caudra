@@ -45,10 +45,10 @@ const ANSWERS: Record<string, unknown> = {
 
 const row = (id: string, name: string) => ({ id, cwd: APP, title: name, name }) satisfies ListedSession
 const ROWS = [row(WAITING, "Pick a region"), row(WORKING, "Ship it"), row(DONE, "Fix the build")]
-const PROJECT: Project = {
-  id: "app", root: APP, name: "App", sessions: [],
-  worktrees: [{ id: "app", root: APP, branch: "main", main: true, sessions: ROWS.map(({ id, title, cwd }, index) => ({ id, title, cwd, updated_at: index })) }],
-}
+const projectIn = (space?: SpaceId): Project => ({
+  id: "app", root: APP, name: "App", sessions: [], ...(space && { spaces: [space] }),
+  worktrees: [{ id: "app", root: APP, branch: "main", main: true, sessions: ROWS.map(({ id, title, cwd }, index) => ({ id, title, cwd, updated_at: index, ...(space && { space }) })) }],
+})
 
 afterEach(() => {
   unmount()
@@ -64,7 +64,7 @@ const listed = (space?: SpaceId): Partial<ReturnType<AppStore["getState"]>> => (
   known: Object.fromEntries(ROWS.map((session) => [session.id, { ...session, ...(space && { space }) }])),
   statuses: { [WAITING]: testStatus(WAITING, { blocked: "question" }, space), [WORKING]: testStatus(WORKING, "working", space) },
   workingOrder: [WORKING],
-  projectTree: [{ ...PROJECT, ...(space && { spaces: [space] }) }],
+  projectTree: [projectIn(space)],
   recentFiles: [{ node: SELF_NODE, worktree: "app", path: "docs/plan.md", at: 1 }],
 })
 

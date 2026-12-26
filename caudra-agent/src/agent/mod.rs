@@ -86,7 +86,7 @@ pub use run::last_announced;
 pub(crate) use run::standing_notice;
 pub use run::{
     Agent, AgentParams, AgentRunParams, ConversationRoute, ModelRoute, estimate_content_tokens,
-    estimate_message_tokens, resolve_compaction_model, resolve_model_for_purpose,
+    estimate_message_tokens, reread_limits, resolve_compaction_model, resolve_model_for_purpose,
     resolve_purpose_model,
 };
 #[cfg(test)]

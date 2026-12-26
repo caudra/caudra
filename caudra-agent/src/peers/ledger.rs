@@ -94,6 +94,21 @@ pub enum WorkOp {
     },
 }
 
+impl WorkOp {
+    /// Carries the token of a lease, which proves that the hub gave the
+    /// session the work. The hub takes it from a session it no longer lists,
+    /// so a closed session can still return or pause its work.
+    pub(super) fn leased(&self) -> bool {
+        matches!(
+            self,
+            Self::Release { .. }
+                | Self::Renew { .. }
+                | Self::Pause { .. }
+                | Self::Finish { token: Some(_), .. }
+        )
+    }
+}
+
 /// What a member's inbound policy admits, which the hub applies to the work
 /// it offers and the member checks again on what it receives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,7 +393,15 @@ impl Ledger {
         send(link.as_ref(), route)
     }
 
+    /// Sends an `op` on a lease before this returns, so the hub hears a pause
+    /// before anything the cancelled turn says next. The hub needs no roster
+    /// for it. Any other `op` waits until the hub heard this host's roster.
     pub(super) fn work(&self, op: WorkOp) -> LedgerFuture<WorkAnswer> {
+        if op.leased()
+            && let Some((link, _)) = self.host.upgrade().and_then(|host| host.mail())
+        {
+            return link.work(self.route.clone(), op);
+        }
         self.request(move |link, route| link.work(route, op))
     }
 
