@@ -5850,8 +5850,11 @@ mod tests {
         assert_eq!(received.sender.name, LABEL);
         let receipt = receipt_of(smol::block_on(sent));
         assert_eq!(receipt.recipients[0].handle.as_deref(), Some(FULL_ALIAS));
-        let with = LogChannel::With { handle: to.into() };
-        assert_eq!(fixture.owner_log(with).len(), 1);
+        let with = |handle: &str| {
+            let handle = handle.to_owned();
+            fixture.owner_log(LogChannel::With { handle }).len()
+        };
+        assert_eq!((with(to), with(&format!("General/{ALIAS}"))), (1, 0));
     }
 
     /// The owner and a session in General share a script's keys, so what the
@@ -5910,6 +5913,7 @@ mod tests {
         };
         assert_eq!(topics("ci.*"), [TOPIC, FULL_TOPIC, FULL_TOPIC]);
         assert_eq!(topics("laptop/ci.*"), [FULL_TOPIC, FULL_TOPIC]);
+        assert_eq!(topics("General/ci.*"), [TOPIC]);
     }
 
     #[test]

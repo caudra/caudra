@@ -753,19 +753,29 @@ pub(super) fn rows(limit: u32) -> usize {
     (limit as usize).min(MAX_COMMAND_ROWS)
 }
 
-/// `channel` with the key the history keeps for what a person named.
+/// `channel` with the key the history keeps for what a person named. After
+/// `General/` it names that space too, since a bare name means every space.
 fn keyed(tree: &SpaceTree, channel: LogChannel) -> Result<LogChannel, SpaceError> {
+    let key = |written: &str, spelled: fn(&str) -> String| -> Result<String, SpaceError> {
+        let key = tree.key(written)?;
+        let (space, name) = split_scoped(&key);
+        let name = spelled(name);
+        Ok(if written.contains(PATH_SEPARATOR) {
+            format!("{space}{PATH_SEPARATOR}{name}")
+        } else {
+            name
+        })
+    };
     Ok(match channel {
         LogChannel::Topics { pattern } => LogChannel::Topics {
-            pattern: tree.key(&pattern)?,
+            pattern: key(&pattern, str::to_owned)?,
         },
-        LogChannel::With { handle } => {
-            let key = tree.key(handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle))?;
-            let (space, name) = split_scoped(&key);
-            LogChannel::With {
-                handle: scoped(space, &canonical_slug::<PeerName>(name)),
-            }
-        }
+        LogChannel::With { handle } => LogChannel::With {
+            handle: key(
+                handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle),
+                canonical_slug::<PeerName>,
+            )?,
+        },
         channel => channel,
     })
 }
@@ -783,6 +793,7 @@ fn read_log(
         LogChannel::All => HistoryChannel::All,
         LogChannel::Broadcast => HistoryChannel::Broadcast,
         LogChannel::Topics { pattern } => {
+            let everywhere = !pattern.contains(PATH_SEPARATOR);
             let (space, pattern) = split_scoped(&pattern);
             HistoryChannel::Topics(
                 log.directory()?
@@ -790,7 +801,7 @@ fn read_log(
                     .map(|summary| summary.topic)
                     .filter(|topic| {
                         let (home, name) = split_scoped(topic);
-                        (space == GENERAL || space == home) && pattern_matches(pattern, name)
+                        (everywhere || space == home) && pattern_matches(pattern, name)
                     })
                     .collect(),
             )

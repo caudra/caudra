@@ -47,7 +47,7 @@ use crate::StateDir;
 use crate::id::{IdParseError, SpaceId};
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError, to_i64};
-use crate::spaces::{GENERAL, split_scoped};
+use crate::spaces::{GENERAL, PATH_SEPARATOR, split_scoped};
 use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -99,9 +99,9 @@ const DIRECT_FILTER: &str = "m.kind = 'direct' AND EXISTS (
         (m.sender_session = ?3 AND d.recipient_session = ?4)
         OR (m.sender_session = ?4 AND d.recipient_session = ?3)))";
 const NAMED_FILTER: &str = "m.kind = 'direct' AND (
-    (m.sender_handle = ?3 AND (?4 IS NULL OR m.space_id = ?4))
+    (m.sender_handle = ?3 AND (?4 IS NULL OR coalesce(m.space_id, ?5) = ?4))
     OR EXISTS (SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3
-        AND (?4 IS NULL OR d.space_id = ?4)))";
+        AND (?4 IS NULL OR coalesce(d.space_id, ?5) = ?4)))";
 const ALL_FILTER: &str = "1";
 /// Schema 58: the provenance the hub attests on a recorded message, kept so
 /// a message read back from history still carries it.
@@ -881,8 +881,15 @@ impl MessageLog {
             ),
             HistoryChannel::Named(name) => {
                 let (space, handle) = split_scoped(name);
-                let space = (space != GENERAL).then(|| space.to_string());
-                (NAMED_FILTER, vec![handle.to_owned().into(), space.into()])
+                let space = name.contains(PATH_SEPARATOR).then(|| space.to_string());
+                (
+                    NAMED_FILTER,
+                    vec![
+                        handle.to_owned().into(),
+                        space.into(),
+                        GENERAL.to_string().into(),
+                    ],
+                )
             }
             HistoryChannel::Thread(root) => (THREAD_FILTER, vec![Value::Integer(*root)]),
             HistoryChannel::All => (ALL_FILTER, Vec::new()),
@@ -2327,14 +2334,13 @@ mod tests {
             ..recipient()
         };
         for (id, space) in [("general", None), ("private", Some(space))] {
-            log.record(
-                &message(id, MessageAudience::Direct, ROUTE, SESSION),
-                &[to(space)],
-            )
-            .unwrap();
+            let mut sent = message(id, MessageAudience::Direct, ROUTE, SESSION);
+            sent.sender.space = space;
+            log.record(&sent, &[to(space)]).unwrap();
         }
         for (name, expected) in [
             (scoped(space, RECIPIENT_NAME), &["private"][..]),
+            (format!("{GENERAL}/{RECIPIENT_NAME}"), &["general"]),
             (RECIPIENT_NAME.into(), &["private", "general"]),
         ] {
             let channel = HistoryChannel::Named(name);
