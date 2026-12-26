@@ -542,11 +542,14 @@ mod tests {
     use std::process::Command;
 
     use caudra_config::PermissionsConfig;
+    use caudra_storage::auth::now_millis;
+    use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
     use caudra_storage::serve_record::serve_record_path;
-    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::sessions::{LedgerEntry, SessionDatabase, StoredTokenUsage};
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -567,6 +570,7 @@ mod tests {
     const COLLECTION: &str = "recipes";
     const REMOTE: &str = "https://example.test/ours.git";
     const MODEL: &str = "test/model";
+    const YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 
     /// Three spaces that look at the same files: `caudra` holds the project
     /// in `ours`, and `client` the one in `theirs`, which has a linked
@@ -965,6 +969,100 @@ mod tests {
             [fixture.client, fixture.caudra, GENERAL].map(open),
             [[true; 2], [false; 2], [false; 2]]
         );
+    }
+
+    /// What `[Caudra, General]` may read of the notes of a repository inside
+    /// `ours` that has a project in General, once it is gone and a year later.
+    #[test]
+    fn the_notes_of_a_forgotten_folder_stay_in_general() {
+        let fixture = Fixture::new();
+        let vendor = fixture.base.join("ours/vendor");
+        let note = fixture.state.path().join(notes_of(&vendor)).join(NOTE);
+        let mut database = SessionDatabase::open_state(&fixture.state).unwrap();
+        let session = StoredSession::new(MODEL, vendor.to_str().unwrap());
+        database.save(&session, None).unwrap();
+        let project = database
+            .project_registry()
+            .create("vendor", ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        projects::bind(&fixture.state, &vendor, project, DecidedBy::Auto).unwrap();
+        fs::remove_dir_all(&vendor).unwrap();
+        let gone = now_millis();
+        let open = |now| {
+            projects::sweep(&fixture.state, now).unwrap();
+            [fixture.caudra, GENERAL].map(|space| read(&fixture.walls(space), &note).is_ok())
+        };
+
+        assert_eq!([gone, gone + YEAR_MS].map(open), [[false, true]; 2]);
+    }
+
+    /// What `[Client, General]` may read of the notes of a folder inside a plain
+    /// one of Client, once it is gone and a year later. It never had a project.
+    #[test]
+    fn the_notes_of_a_forgotten_folder_without_a_project_stay_with_the_one_around_it() {
+        let fixture = Fixture::new();
+        let docs = fixture.base.join("work/client/api/docs");
+        fs::create_dir(&docs).unwrap();
+        let found = projects::find(&fixture.state, &docs, fixture.client).unwrap();
+        let note = fixture.state.path().join(notes_of(&docs)).join(NOTE);
+        fs::remove_dir(&docs).unwrap();
+        let gone = now_millis();
+        let open = |now| {
+            projects::sweep(&fixture.state, now).unwrap();
+            [fixture.client, GENERAL].map(|space| read(&fixture.walls(space), &note).is_ok())
+        };
+
+        assert_eq!(found, None);
+        assert_eq!([gone, gone + YEAR_MS].map(open), [[true, false]; 2]);
+    }
+
+    fn delete(database: &mut SessionDatabase, session: SessionId) {
+        database.delete(session, None).unwrap();
+    }
+
+    fn change_directory(database: &mut SessionDatabase, session: SessionId) {
+        let (mut session, cursor): (StoredSession, _) = database.load_with_cursor(session).unwrap();
+        session.set_cwd("/".to_owned());
+        database.save(&session, Some(&cursor)).unwrap();
+    }
+
+    /// What `[Client, General]` may read of the notes of a folder below a marked
+    /// one of Client, before and after its only session leaves it.
+    #[test_case(delete; "deleted")]
+    #[test_case(change_directory; "working_elsewhere")]
+    fn notes_below_a_marked_folder_stay_in_its_space_without_a_session(
+        leave: fn(&mut SessionDatabase, SessionId),
+    ) {
+        let fixture = Fixture::new();
+        let notes = fixture.work_below_a_marker();
+        let note = fixture.state.path().join(notes).join(NOTE);
+        let mut database = SessionDatabase::open_state(&fixture.state).unwrap();
+        let session = database.local_session_locations().unwrap().remove(0);
+        database
+            .record_usage(&LedgerEntry {
+                bucket_start: 0,
+                provider: MODEL,
+                provider_account: "",
+                model: MODEL,
+                cwd: &session.cwd,
+                purpose: LedgerPurpose::Chat,
+                ephemeral: false,
+                subscription: false,
+                usage: StoredTokenUsage {
+                    input: 1,
+                    ..StoredTokenUsage::default()
+                },
+                cost: None,
+            })
+            .unwrap();
+        let open =
+            || [fixture.client, GENERAL].map(|space| read(&fixture.walls(space), &note).is_ok());
+        let before = open();
+
+        leave(&mut database, session.id);
+
+        assert_eq!([before, open()], [[true, false]; 2]);
     }
 
     #[test_case(|library| library.skill_dirs(); "skills")]

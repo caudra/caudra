@@ -159,6 +159,17 @@ impl BoundFolders {
         })
     }
 
+    /// The project whose space a session at the canonical `cwd` works in, which is
+    /// in the checkout `tree` of the folder `local_id`: that of this folder, unless
+    /// the user bound one in `tree` that holds `cwd`, else that of the nearest one
+    /// around it that the user bound.
+    pub(crate) fn worked_on(&self, local_id: &str, tree: &Path, cwd: &Path) -> Option<ProjectId> {
+        match self.bound_by_user(cwd) {
+            Some(bound) if bound.root.starts_with(tree) => Some(bound.project),
+            around => self.project_of(local_id).or_else(|| Some(around?.project)),
+        }
+    }
+
     /// The [`Self::keeper`] of the notes a session at `cwd` keeps under
     /// `local_id`. While that is not the id of `cwd`, the files there say
     /// nothing about these notes: an agent can write them.

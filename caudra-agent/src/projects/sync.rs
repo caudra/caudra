@@ -923,7 +923,8 @@ impl NodeProjects {
     /// unless this machine keeps spaces of its own. A frame whose spaces this
     /// machine refuses changes nothing. A merge that the user made here the other
     /// way round turns first, because those spaces name only the project that the
-    /// hub kept.
+    /// hub kept. Without the spaces of the hub, two projects that are in
+    /// different spaces here stay two, whatever the hub takes them for.
     pub fn take(
         &self,
         frame: &ProjectsFrame,
@@ -937,8 +938,9 @@ impl NodeProjects {
             database.project_registry().turn_merge(*from, &record)?;
         }
         if let Some(sent) = sent {
-            let taken =
-                self.with_tree(&database, sent, |registry| self.apply(registry, frame, now));
+            let taken = self.with_tree(&database, sent, |registry| {
+                self.apply(registry, frame, false, now)
+            });
             match taken {
                 Err(ProjectsSyncError::Space(SpaceError::OwnSpaces))
                     if database.spaces().managed_by()?.as_ref() != Some(&self.hub) => {}
@@ -953,7 +955,7 @@ impl NodeProjects {
         }
         database
             .project_registry()
-            .atomically(|registry| self.apply(registry, frame, now))
+            .atomically(|registry| self.apply(registry, frame, true, now))
     }
 
     fn with_tree<T>(
@@ -969,12 +971,16 @@ impl NodeProjects {
         &self,
         registry: &ProjectRegistry<'_>,
         frame: &ProjectsFrame,
+        own_spaces: bool,
         now: u64,
     ) -> Result<Option<ProjectId>, ProjectsSyncError> {
         match frame {
             ProjectsFrame::Alias { from, project } => {
+                let apart = own_spaces && apart(registry, *from, project.id)?;
                 keep(registry, &self.hub, project)?;
-                registry.add_alias(*from, project.id)?;
+                if !apart {
+                    registry.add_alias(*from, project.id)?;
+                }
                 Ok(Some(*from))
             }
             ProjectsFrame::Adopted { id } => {
@@ -985,10 +991,16 @@ impl NodeProjects {
                 if aliases.len() > MAX_LISTED || projects.len() > MAX_LISTED {
                     return Err(ProjectsSyncError::Protocol(TOO_MANY));
                 }
+                let mut merged = Vec::new();
+                for (alias, project) in aliases {
+                    if !own_spaces || !apart(registry, *alias, *project)? {
+                        merged.push((alias, project));
+                    }
+                }
                 for project in projects {
                     keep(registry, &self.hub, project)?;
                 }
-                for (alias, project) in aliases {
+                for (alias, project) in merged {
                     if registry.get(*project)?.is_some()
                         && registry.canonical(*alias)? != registry.canonical(*project)?
                     {
@@ -1040,6 +1052,18 @@ fn told(
     })
 }
 
+/// Whether both projects are here, each in a space of its own.
+fn apart(
+    registry: &ProjectRegistry<'_>,
+    first: ProjectId,
+    second: ProjectId,
+) -> Result<bool, ProjectRegistryError> {
+    let (Some(first), Some(second)) = (registry.get(first)?, registry.get(second)?) else {
+        return Ok(false);
+    };
+    Ok(registry.home(first.id)? != registry.home(second.id)?)
+}
+
 /// Stores the hub's `project` as part of the hub's registry, its name,
 /// description, kind and revision replacing any edit made here.
 fn keep(
@@ -1088,6 +1112,7 @@ mod tests {
     use caudra_storage::fault::{self, Fault};
     use caudra_storage::id::AgentId;
     use caudra_storage::mail_journal::{MailJournal, WokenAgent};
+    use caudra_storage::memory_collections::Collection;
     use caudra_storage::project_identity::ProjectResolver;
     use caudra_storage::project_registry::ProjectEdit;
     use caudra_storage::projects::local_project_id;
@@ -1098,12 +1123,15 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::super::holders::{BoundFolders, keeper_home};
     use super::super::marker::write_marker;
+    use super::super::operator::{SessionsByFolder, move_to_space};
     use super::super::resolve::Resolver;
     use super::*;
     use crate::StoredSession;
     use crate::engine::run_in_process;
     use crate::memory::collections::tests::shown_in;
+    use crate::memory::sync::{HubSync, NodeSync};
     use crate::spaces::tests::space;
 
     const HUB: &str = "hub";
@@ -2042,6 +2070,45 @@ mod tests {
         assert_eq!(space_of(&state, session), Some(GENERAL));
     }
 
+    /// While the hub of a machine was away from its own hub, the user merged the
+    /// project of the machine into one of that hub, and moved another one on the
+    /// upper hub. Their history joins the two only after that move.
+    #[test]
+    fn a_merge_before_a_match_on_the_hub_of_a_hub_moves_no_session_of_a_node() {
+        run_in_process();
+        let fixture = Fixture::new();
+        let theirs = space(&fixture.hub_state, FIRST);
+        let above = fixture.hub_project(REMOTE);
+        let [between, state] = [NODE_A, NODE_B].map(|id| fixture.state(id));
+        fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let project = fixture.node_project(NODE_B, FIRST, OTHER_REMOTE, true);
+        let below = HubProjects::open(&between).unwrap();
+        let upper = fixture.node(NODE_A);
+        let node = NodeProjects::open(&state, NODE_A.to_owned(), None).unwrap();
+        let sync = || {
+            link(&fixture.hub, NODE_A, &upper);
+            link(&below, NODE_B, &node);
+        };
+        sync();
+        let session = session_in(&state, &fixture.folder(NODE_B, FIRST), GENERAL);
+
+        let own = fixture.node_project(NODE_A, SECOND, REMOTE, true);
+        open(&between)
+            .unwrap()
+            .project_registry()
+            .merge(project, own)
+            .unwrap();
+        open(&fixture.hub_state)
+            .unwrap()
+            .spaces()
+            .set_home(ItemKind::Project, &above.to_string(), theirs, ACTOR)
+            .unwrap();
+        sync();
+
+        assert_eq!(canonical(&state, project), above);
+        assert_eq!(space_of(&state, session), Some(GENERAL));
+    }
+
     /// While the machine was away, the user deleted the space of the project on
     /// its hub, and another hub, which has the project elsewhere, began to
     /// manage that one.
@@ -2401,7 +2468,7 @@ mod tests {
     #[test_case(|spaces, project, former, _| {
         spaces.set_home(ItemKind::Project, project, former, ACTOR)
     } ; "by_a_move")]
-    #[test_case(|spaces, _, _, moved| spaces.undo(moved, &BTreeSet::new(), ACTOR) ; "by_undo")]
+    #[test_case(|spaces, _, _, moved| spaces.undo(moved, &BTreeMap::new(), ACTOR) ; "by_undo")]
     fn a_project_taken_back_on_the_machine_alone_goes_to_the_hubs_space_alone(
         take_back: fn(&Spaces<'_>, &str, SpaceId, u64) -> Result<(), SpaceError>,
     ) {
@@ -2515,7 +2582,7 @@ mod tests {
             spaces.history(None, None, 1).unwrap()[0].batch
         };
         let take_back = |change| {
-            spaces.undo(change, &BTreeSet::new(), ACTOR).unwrap();
+            spaces.undo(change, &BTreeMap::new(), ACTOR).unwrap();
             link(&fixture.hub, NODE_A, &node);
             assert_eq!(home(&state, project), ours);
         };
@@ -2593,6 +2660,96 @@ mod tests {
         assert_eq!(report.refused, Some(TreeRefusal::OwnSpaces));
         assert_eq!(report.applied, None);
         assert_eq!(canonical(&state, local), theirs);
+    }
+
+    /// The hub takes a second checkout for the project that this node moved to a
+    /// space of its own.
+    #[test]
+    fn a_node_with_spaces_of_its_own_merges_none_across_them() {
+        let fixture = Fixture::new();
+        let theirs = fixture.hub_project(REMOTE);
+        let first = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let state = fixture.state(NODE_A);
+        let own = space(&state, FIRST);
+        link_refused(&fixture);
+        assert_eq!(canonical(&state, first), theirs);
+        let machine = open(&state).unwrap();
+        machine.project_registry().place(theirs, own).unwrap();
+        let second = fixture.node_project(NODE_A, SECOND, REMOTE, true);
+
+        link_refused(&fixture);
+
+        assert_eq!(canonical(&fixture.hub_state, second), theirs);
+        assert_eq!(canonical(&state, second), second);
+        assert_eq!([theirs, second].map(|id| home(&state, id)), [own, GENERAL]);
+    }
+
+    /// The user moved one of two projects to a space that only this machine has,
+    /// so its hub knows both in General. Any agent can write the remote of the
+    /// one into the repository of the other.
+    #[test]
+    fn a_remote_alone_brings_no_notes_to_a_space_the_hub_does_not_know() {
+        run_in_process();
+        let fixture = Fixture::new();
+        let state = fixture.state(NODE_A);
+        let own = space(&state, SECOND);
+        let project = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        link_refused(&fixture);
+        let machine = open(&state).unwrap();
+        machine
+            .spaces()
+            .set_home(ItemKind::Project, &project.to_string(), own, ACTOR)
+            .unwrap();
+        let registry = machine.project_registry();
+        let clone = registry
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        let mut known = evidence(&fingerprint(REMOTE, true));
+        known.retain(|item| item.kind == EvidenceKind::Remote);
+        registry
+            .record_evidence(clone, LOCAL_NODE, &known, NOW)
+            .unwrap();
+        let folder = fixture.folder(NODE_A, SECOND);
+        let decision = bound(clone, DecidedBy::Auto);
+        store_binding(&state, &folder, REMOTE, true, decision);
+
+        link_refused(&fixture);
+
+        let folders = BoundFolders::read(&registry).unwrap();
+        let keeper = folders.keeper(&local_project_id(&folder), None);
+        let tree = machine.spaces().tree().unwrap();
+        assert_eq!(keeper_home(&tree, keeper), GENERAL);
+    }
+
+    /// The collection also shows in a project of the hub that has no folder on
+    /// this machine, so the hub never tells it of that one.
+    #[test_case(false ; "with_spaces_of_its_own")]
+    #[test_case(true ; "that_its_hub_let_go")]
+    fn a_collection_of_a_hub_stays_with_a_project_unknown_to_a_machine(managed: bool) {
+        run_in_process();
+        let fixture = Fixture::new();
+        let state = fixture.state(NODE_A);
+        let owner = if managed { &fixture.hub_state } else { &state };
+        let target = space(owner, SECOND);
+        let [project, elsewhere] = [REMOTE, OTHER_REMOTE].map(|remote| fixture.hub_project(remote));
+        shown_in(&fixture.hub_state, FIRST, GENERAL, &[project, elsewhere]);
+        fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+        let hub = HubSync::open(fixture.hub_state.clone()).unwrap();
+        hub.share(&Collection::new(FIRST).unwrap(), NODE_A).unwrap();
+        let shared: Vec<_> = hub.shared_with(NODE_A).unwrap().into_values().collect();
+        let mirror = NodeSync::open(state.clone(), HUB.to_owned()).unwrap();
+        assert_eq!(mirror.welcomed(&shared).unwrap().len(), shared.len());
+        let machine = open(&state).unwrap();
+        machine.spaces().release(None).unwrap();
+
+        let sessions = SessionsByFolder::new();
+        move_to_space(&machine, &sessions, &[project], target, ACTOR).unwrap();
+
+        assert_eq!(home(&state, project), target);
+        let tree = machine.spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Memory, FIRST), GENERAL);
     }
 
     /// A hub restored from a backup may not know a space that it sent before.

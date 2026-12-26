@@ -10,6 +10,7 @@ use caudra_files::scm::fingerprint::Fingerprint;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit,
@@ -26,9 +27,18 @@ use super::{
 };
 use crate::secrets::scope::hand_over_leftovers;
 
-/// Sessions under the space of each and the folder it worked in, by its local
-/// id and its place, which for a worktree are those of its repository.
-pub(crate) type SessionsByFolder = BTreeMap<(String, PathBuf, SpaceId), Vec<SessionId>>;
+/// Where sessions work, by their directory as it is stored.
+pub(crate) type SessionsByFolder = HashMap<String, Workplace>;
+
+pub(crate) struct Workplace {
+    /// Canonical, and for a folder that is gone that of its repository.
+    cwd: PathBuf,
+    /// The binding of the repository or folder this is in, and its checkout.
+    local_id: String,
+    tree: PathBuf,
+    /// The sessions here, each with its space.
+    sessions: Vec<(SpaceId, SessionId)>,
+}
 
 pub struct ProjectOverview {
     pub record: ProjectRecord,
@@ -179,6 +189,7 @@ pub(crate) fn move_to_space(
     let registry = database.project_registry();
     database.spaces().atomically(|spaces| {
         let before = spaces.tree()?;
+        let folders = BoundFolders::read(&registry)?;
         let mut moved = Vec::new();
         for project in projects {
             let project = existing(&registry, *project)?.id;
@@ -186,7 +197,7 @@ pub(crate) fn move_to_space(
             moved.push(project);
         }
         for project in moved {
-            bring_along(database, sessions, project, &before, actor)?;
+            bring_along(database, sessions, project, &before, &folders, actor)?;
         }
         Ok(())
     })
@@ -220,8 +231,9 @@ where
         SessionsByFolder::new()
     };
     let value = spaces.atomically(|spaces| {
+        let folders = BoundFolders::read(&registry)?;
         for project in spaces.install(hub, sent)? {
-            bring_along(database, &sessions, project, &own, HUB_ACTOR)?;
+            bring_along(database, &sessions, project, &own, &folders, HUB_ACTOR)?;
         }
         with(&registry)
     })?;
@@ -232,12 +244,15 @@ where
 }
 
 /// Moves what worked on `project` in the space it had `before` to the one where
-/// it is by now, `sessions` being those of every folder.
+/// it is by now, `sessions` being those of every folder. `folders` are as they
+/// were before the move. It confirms some of them, and a session that worked on
+/// another project in one of those stays with that.
 fn bring_along(
     database: &SessionDatabase,
     sessions: &SessionsByFolder,
     project: ProjectId,
     before: &SpaceTree,
+    folders: &BoundFolders,
     actor: &str,
 ) -> Result<(), ProjectRegistryError> {
     let registry = database.project_registry();
@@ -245,12 +260,12 @@ fn bring_along(
     let tree = spaces.tree()?;
     let item = project.to_string();
     let [former, space] = [before, &tree].map(|tree| tree.home(ItemKind::Project, &item));
-    let folders = BoundFolders::read(&registry)?;
+    let known = BoundFolders::read(&registry)?;
     let of_another = |folder: &BoundFolder| {
         let home = keeper_home(&tree, Some(folder.project));
         ![GENERAL, space].contains(&home)
     };
-    let elsewhere: Vec<_> = folders
+    let elsewhere: Vec<_> = known
         .iter()
         .filter(|folder| of_another(folder))
         .flat_map(BoundFolder::places)
@@ -263,44 +278,51 @@ fn bring_along(
         }
         let root = Path::new(&folder.root);
         let holds_others = elsewhere.iter().any(|place| place.starts_with(root));
-        let around = folders.bound_by_user(root);
+        let around = known.bound_by_user(root);
         if !holds_others || around.is_some_and(|around| of_another(&around)) {
             spaces.decide_folder(folder.local_id, project, decided, confirmed, actor)?;
         }
     }
-    let folders = BoundFolders::read(&registry)?;
-    let along = working_on(&folders, sessions, project, Some(former));
+    let known = BoundFolders::read(&registry)?;
+    let along = working_on(&[folders, &known], sessions, project, Some(former));
     spaces.follow_project(project, along, before, actor)?;
     Ok(())
 }
 
-/// Those of `sessions` whose folder belongs to `project`, in `space` where one
-/// is given.
+/// Those of `sessions` that worked on `project`, in `space` where one is given.
+/// The first of `folders` that knows what a session worked on decides.
 pub(crate) fn working_on(
-    folders: &BoundFolders,
+    folders: &[&BoundFolders],
     sessions: &SessionsByFolder,
     project: ProjectId,
     space: Option<SpaceId>,
 ) -> Vec<SessionId> {
+    let worked_on = |place: &Workplace| {
+        folders
+            .iter()
+            .find_map(|folders| folders.worked_on(&place.local_id, &place.tree, &place.cwd))
+    };
     sessions
-        .iter()
-        .filter(|((local_id, place, held_by), _)| {
-            space.is_none_or(|space| space == *held_by)
-                && folders.keeper(local_id, Some(place)) == Some(project)
-        })
-        .flat_map(|(_, sessions)| sessions)
-        .copied()
+        .values()
+        .filter(|place| worked_on(place) == Some(project))
+        .flat_map(|place| &place.sessions)
+        .filter(|(held_by, _)| space.is_none_or(|space| space == *held_by))
+        .map(|(_, session)| *session)
         .collect()
 }
 
-/// The sessions of this machine that are `wanted`. Blocks on storage and on
-/// git.
+/// The sessions of this machine that are `wanted`. A directory that was in
+/// another repository when a session there last spent something still counts as
+/// a part of that one, also once either is gone. Blocks on storage and on git.
 pub(crate) fn by_folder(
     database: &SessionDatabase,
     wanted: impl Fn(SessionId) -> bool,
 ) -> Result<SessionsByFolder, ProjectRegistryError> {
     let places = database.recorded_places()?;
-    let mut folders = HashMap::<String, (String, PathBuf)>::new();
+    let bindings = database.project_registry().bindings()?.into_iter();
+    let bound: HashMap<_, _> = bindings
+        .map(|binding| (binding.root, binding.local_id))
+        .collect();
     let mut sessions = SessionsByFolder::new();
     for session in database.local_session_locations()? {
         if !wanted(session.id) {
@@ -309,19 +331,30 @@ pub(crate) fn by_folder(
         let Some(space) = database.spaces().session_space(session.id)? else {
             continue;
         };
-        let (local_id, place) = folders.entry(session.cwd).or_insert_with_key(|cwd| {
+        let place = sessions.entry(session.cwd).or_insert_with_key(|cwd| {
+            let recorded = places.get(cwd);
             let folder = Path::new(cwd);
-            let folder = match places.get(cwd) {
+            let folder = match recorded {
                 Some(place) if !folder.is_dir() => Path::new(&place.project),
                 _ => folder,
             };
-            let folder = Folder::of(folder);
-            (folder.local_id, folder.state_root)
+            let cwd = canonicalize_clean(folder);
+            let known = recorded.and_then(|place| Some((bound.get(&place.project)?, place)));
+            let (local_id, tree) = match known {
+                Some((local_id, place)) => (local_id.clone(), PathBuf::from(&place.worktree)),
+                None => {
+                    let folder = Folder::of(&cwd);
+                    (folder.local_id, folder.tree)
+                }
+            };
+            Workplace {
+                cwd,
+                local_id,
+                tree,
+                sessions: Vec::new(),
+            }
         });
-        sessions
-            .entry((local_id.clone(), place.clone(), space))
-            .or_default()
-            .push(session.id);
+        place.sessions.push((space, session.id));
     }
     Ok(sessions)
 }

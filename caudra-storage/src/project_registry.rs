@@ -257,11 +257,11 @@ const TOUCH_BINDING: &str =
     "UPDATE project_bindings SET last_seen_ms = max(last_seen_ms, ?2) WHERE local_id = ?1";
 const MARK_ONE_ABSENT: &str = "UPDATE project_bindings SET state = 'absent', absent_ms = ?2 \
      WHERE local_id = ?1 AND state != 'absent'";
-/// Forgetting a folder of a space other than General would hand what is kept
-/// for it to General.
+/// Forgetting a folder would hand what is kept for it to the folder around it
+/// that the user bound, else to General. That may be another space once one
+/// other than General has a project.
 const PRUNE_ABSENT: &str = "DELETE FROM project_bindings WHERE state = 'absent' AND absent_ms < ?1 \
-     AND NOT EXISTS (SELECT 1 FROM space_items \
-     WHERE kind = 'project' AND item = project_id AND access = 'home')";
+     AND NOT EXISTS (SELECT 1 FROM space_items WHERE kind = 'project' AND access = 'home')";
 const FORGET_BINDING: &str = "DELETE FROM project_bindings WHERE local_id = ?1";
 
 const UPSERT_NODE_BINDING: &str = concat!(
@@ -613,7 +613,7 @@ impl ProjectRegistry<'_> {
         }
         let deleted = transaction.prepare_cached(DELETE_PROJECT)?.execute([&id])? > 0;
         if deleted {
-            spaces::retire(&transaction, ItemKind::Project, &id, SPACE_ACTOR)?;
+            spaces::retire(&transaction, ItemKind::Project, &id, None, SPACE_ACTOR)?;
         }
         transaction.commit()?;
         Ok(deleted)
@@ -662,6 +662,7 @@ impl ProjectRegistry<'_> {
             &transaction,
             ItemKind::Project,
             &from.to_string(),
+            Some(&into.to_string()),
             SPACE_ACTOR,
         )?;
         fold(&transaction, from, into)?;
@@ -687,10 +688,11 @@ impl ProjectRegistry<'_> {
             return Err(ProjectRegistryError::NotFound(project));
         }
         if spaces::managed_by(&transaction)?.is_some() {
-            spaces::forget(
+            spaces::forget_merged(
                 &transaction,
                 ItemKind::Project,
                 &alias.to_string(),
+                Some(&project.to_string()),
                 SPACE_ACTOR,
             )?;
         }
@@ -1844,21 +1846,21 @@ mod tests {
     }
 
     #[test]
-    fn what_is_kept_for_a_folder_of_another_space_stays_with_it_while_it_is_absent() {
+    fn what_is_kept_for_an_absent_folder_stays_with_it_while_another_space_has_a_project() {
         let (_temp, database) = open();
         let (projects, _) = apart(&database);
         let registry = database.project_registry();
-        for (folder, project) in [LOCAL_ID, OTHER_LOCAL_ID].into_iter().zip(projects) {
+        let folders = [LOCAL_ID, OTHER_LOCAL_ID];
+        for (folder, project) in folders.into_iter().zip(projects) {
             let bound = decision(BindingState::Bound, Some(project));
             registry.upsert_binding(&binding(folder, bound)).unwrap();
             registry.mark_absent(folder, EARLY).unwrap();
         }
 
-        assert_eq!(registry.prune_absent_before(LATEST).unwrap(), 1);
+        assert_eq!(registry.prune_absent_before(LATEST).unwrap(), 0);
 
-        let kept = registry.binding(LOCAL_ID).unwrap().unwrap();
-        assert_eq!(kept.decision.project, Some(projects[0]));
-        assert_eq!(registry.binding(OTHER_LOCAL_ID).unwrap(), None);
+        let kept = folders.map(|folder| registry.binding(folder).unwrap().unwrap());
+        assert_eq!(kept.map(|kept| kept.decision.project), projects.map(Some));
     }
 
     #[test]

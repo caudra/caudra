@@ -539,9 +539,14 @@ impl<'a> Editor<'a> {
                     return Err(SpaceError::Changed.into());
                 }
                 let folders = self.folders_of_undone()?;
-                let mut returning = BTreeSet::new();
-                for project in self.undone.iter().filter_map(project_in) {
-                    returning.extend(working_on(&folders, &self.sessions, project, None));
+                let mut returning = BTreeMap::new();
+                for made in &self.undone {
+                    if let (Some(project), Some((_, _, [former, _]))) =
+                        (project_in(made), made.change.moved())
+                    {
+                        let sessions = working_on(&[&folders], &self.sessions, project, None);
+                        returning.extend(sessions.into_iter().map(|session| (session, former)));
+                    }
                 }
                 spaces.undo(change, &returning, self.actor)?;
                 self.bring_later_work(spaces, before, &folders)?;
@@ -608,7 +613,7 @@ impl<'a> Editor<'a> {
                 continue;
             };
             let left = before.home(ItemKind::Project, &project.to_string());
-            let mut later = working_on(folders, &self.sessions, project, Some(left));
+            let mut later = working_on(&[folders], &self.sessions, project, Some(left));
             let started_there = |started| started > made.at_ms;
             later.retain(|session| session.created_ms().is_some_and(started_there));
             spaces.follow_project(project, later, before, self.actor)?;
@@ -1907,6 +1912,39 @@ mod tests {
     fn later_work_stays_where_the_project_is_shared() {
         let places = places_after_an_undone_move(Some(Access::Use));
         assert_eq!(places, [OUTER, OUTER, OTHER, OTHER, OTHER, OTHER]);
+    }
+
+    /// Two projects came from different spaces, and the session went from one to
+    /// the other since.
+    #[test]
+    fn a_session_with_work_of_two_projects_stays_when_both_go_back() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let beside = fixture.cwd.with_file_name("beside");
+        fs::create_dir(&beside).unwrap();
+        let from_general = settle(&fixture.state, &beside, GENERAL, DecidedBy::Operator);
+        let [stays, between] = [(); 2].map(|()| store_session(&fixture, fixture.home));
+        let projects = [fixture.project, from_general];
+        let together = Edit::Hold {
+            space: fixture.other,
+            items: projects
+                .map(|project| (ItemKind::Project, project.to_string()))
+                .to_vec(),
+            access: Some(Access::Home),
+        };
+        let moved = made(&fixture.state, together, true).unwrap();
+        change_session(&fixture.state, between, |session| {
+            session.cwd = beside.to_str().unwrap().to_owned();
+        });
+
+        let undo = Edit::Undo {
+            change: moved.change.unwrap(),
+        };
+        made(&fixture.state, undo, true).unwrap();
+
+        let database = open(&fixture.state).unwrap();
+        let spaces = [stays, between]
+            .map(|session| database.spaces().session_space(session).unwrap().unwrap());
+        assert_eq!(spaces, [fixture.home, fixture.other]);
     }
 
     /// One edit took them out of General and the project out of its own space.

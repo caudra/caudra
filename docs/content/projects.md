@@ -51,7 +51,7 @@ Caudra never switches a bound folder to another project on its own.
 
 - If root commits stop matching after a history rewrite, the binding stays in effect. `Projects` flags it as `stale` for review.
 - `caudra project unbind` refuses all projects until you run `caudra project bind`. Agents of every space can then open the folder. Its notes and board cards belong to `General`, or to the project of a folder around it that you bound.
-- A missing folder becomes `absent`, and keeps its project when it returns. Caudra forgets it after 90 days if its project belongs to `General`.
+- A missing folder becomes `absent`, and keeps its project when it returns. Caudra forgets it after 90 days if all your projects belong to `General`.
 
 ## The space of a project
 

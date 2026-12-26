@@ -195,11 +195,9 @@ const SELECT_NAMED: &str = "
     LEFT JOIN project_aliases ON kind = 'project' AND alias = item
     WHERE kind = 'computer' OR kind = 'project' AND became IN (SELECT id FROM projects)
     UNION SELECT 'memory', collection, collection FROM memory_sync_members WHERE node = ?1";
-/// Each change of the home or the shares of a project, oldest first, with the
-/// project that it was merged into since.
+/// Each change of the home or the shares of a project, oldest first.
 const SELECT_PROJECT_CHANGES: &str = "
-    SELECT change, project_id
-    FROM space_revisions LEFT JOIN project_aliases ON alias = change ->> '$.item'
+    SELECT change FROM space_revisions
     WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = 'project'
     ORDER BY revision";
 /// Makes every project wait for the answer of a hub again, unless no space,
@@ -217,6 +215,10 @@ const SELECT_SHOWN: &str = "
 /// Whether the hub `?2` shares the memory collection `?1` with this machine.
 const SELECT_ACCEPTED: &str =
     "SELECT 1 FROM memory_sync_accepted WHERE collection = ?1 AND hub = ?2 AND active = 1";
+
+/// Whether any hub shares the memory collection `?1` with this machine.
+const SELECT_MIRRORED: &str =
+    "SELECT 1 FROM memory_sync_accepted WHERE collection = ?1 AND active = 1";
 
 /// The newest `?3` edits before the edit `?2` that name the space `?1`, each
 /// one whole.
@@ -394,6 +396,9 @@ pub enum Change {
         item: String,
         before: Vec<SpaceItem>,
         after: Vec<SpaceItem>,
+        /// What it was merged into, where that is why it is gone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        became: Option<String>,
     },
     Sessions {
         sessions: Vec<SessionId>,
@@ -438,13 +443,14 @@ impl Change {
 
     /// The item that somebody moved with this change, and the spaces it went
     /// from and to.
-    fn moved(&self) -> Option<(ItemKind, &str, [SpaceId; 2])> {
+    pub fn moved(&self) -> Option<(ItemKind, &str, [SpaceId; 2])> {
         match self {
             Self::Item {
                 kind,
                 item,
                 before,
                 after,
+                ..
             } if !before.is_empty() && !after.is_empty() => {
                 let [from, to] = [before, after].map(|holders| home_in(holders));
                 (from != to).then_some((*kind, item, [from, to]))
@@ -1446,10 +1452,11 @@ impl Spaces<'_> {
     /// along with it to the one where it is by now, and so the memory
     /// collections of the former space that show in it. A collection stays while
     /// it also shows in a project of another space, if the same edit took it out
-    /// of the former space already, as an undo may, or while the hub that manages
-    /// this machine shares it, because that decides where it is. While the former
-    /// space may still use the project, only what came there along with it goes
-    /// back, because the rest may hold what only that space knows.
+    /// of the former space already, as an undo may, or while a hub shares it,
+    /// because it may show in projects of that hub which this machine does not
+    /// know. While the former space may still use the project, only what came
+    /// there along with it goes back, because the rest may hold what only that
+    /// space knows.
     pub fn follow_project(
         &self,
         project: ProjectId,
@@ -1476,9 +1483,8 @@ impl Spaces<'_> {
             while let Some(row) = rows.next()? {
                 shown.entry(row.get(0)?).or_default().insert(row.get(1)?);
             }
-            let hub = managed_by(connection)?;
             let left = resolve(connection, former)?;
-            let mut accepted = connection.prepare_cached(SELECT_ACCEPTED)?;
+            let mut mirrored = connection.prepare_cached(SELECT_MIRRORED)?;
             for (scope, projects) in shown {
                 let Some(collection) = Collection::from_scope(&scope) else {
                     continue;
@@ -1491,7 +1497,7 @@ impl Spaces<'_> {
                     && Some(tree.home(ItemKind::Memory, name)) == left
                     && projects.contains(&project)
                     && projects.iter().all(there)
-                    && !accepted.exists(params![name, hub])?
+                    && !mirrored.exists([name])?
                 {
                     let kind = ItemKind::Memory;
                     settle(connection, kind, name, space, actor, Cause::Edit)?;
@@ -1643,12 +1649,12 @@ impl Spaces<'_> {
     }
 
     /// Puts back what the edit `batch` changed, as an edit that can be undone
-    /// as well. What already is as it was before stays as it is. Of the
-    /// sessions it moved, only the `returning` ones go back.
+    /// as well. What already is as it was before stays as it is. A session it
+    /// moved goes back only where `returning` names the space it came from.
     pub fn undo(
         &self,
         batch: u64,
-        returning: &BTreeSet<SessionId>,
+        returning: &BTreeMap<SessionId, SpaceId>,
         actor: &str,
     ) -> Result<(), SpaceError> {
         self.write(|connection| {
@@ -1674,7 +1680,7 @@ impl Spaces<'_> {
     fn put_back(
         &self,
         change: Change,
-        returning: &BTreeSet<SessionId>,
+        returning: &BTreeMap<SessionId, SpaceId>,
         moves_sessions: bool,
         actor: &str,
     ) -> Result<(), SpaceError> {
@@ -1697,6 +1703,7 @@ impl Spaces<'_> {
                 item,
                 before,
                 after,
+                ..
             } => {
                 self.check_edit(Some(kind))?;
                 let now = with_home(kind, &item, item_rows(connection, kind, &item)?);
@@ -1736,7 +1743,7 @@ impl Spaces<'_> {
             } => {
                 let mut still = Vec::new();
                 for session in sessions {
-                    if returning.contains(&session)
+                    if returning.get(&session) == Some(&before)
                         && session_space(connection, session)? == Some(after)
                     {
                         still.push(session);
@@ -2692,6 +2699,7 @@ fn replace_item(
             item: item.to_owned(),
             before,
             after: with_home(kind, item, after),
+            became: None,
         },
     )
 }
@@ -2746,18 +2754,30 @@ pub(crate) fn forget(
     item: &str,
     actor: &str,
 ) -> Result<(), SessionError> {
+    forget_merged(connection, kind, item, None, actor)
+}
+
+/// Forgets `item` like [`forget`], and records what it `became`.
+pub(crate) fn forget_merged(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    became: Option<&str>,
+    actor: &str,
+) -> Result<(), SessionError> {
     if item_rows(connection, kind, item)?.is_empty() {
         return Ok(());
     }
-    retire(connection, kind, item, actor)
+    retire(connection, kind, item, became, actor)
 }
 
-/// Forgets `item` like [`forget`], and records where it was also when that is
-/// General, for [`last_home`].
+/// Forgets `item` like [`forget_merged`], and records where it was also when
+/// that is General, for [`last_home`] and [`ways`].
 pub(crate) fn retire(
     connection: &Connection,
     kind: ItemKind,
     item: &str,
+    became: Option<&str>,
     actor: &str,
 ) -> Result<(), SessionError> {
     let before = with_home(kind, item, item_rows(connection, kind, item)?);
@@ -2768,6 +2788,7 @@ pub(crate) fn retire(
         item: item.to_owned(),
         before,
         after: Vec::new(),
+        became: became.map(str::to_owned),
     };
     record(connection, home, actor, &change)
 }
@@ -2792,7 +2813,7 @@ pub(crate) fn rename(
             *into = rows;
         })?;
     }
-    Ok(forget(connection, kind, from, actor)?)
+    Ok(forget_merged(connection, kind, from, Some(into), actor)?)
 }
 
 /// The space `item` belongs to.
@@ -2981,22 +3002,32 @@ fn ways(
 ) -> Result<BTreeMap<String, (SpaceId, BTreeSet<SpaceId>)>, SessionError> {
     let mut statement = connection.prepare_cached(SELECT_PROJECT_CHANGES)?;
     let mut changes = statement.query([])?;
-    let mut merged = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut together = BTreeMap::<String, BTreeSet<String>>::new();
     let mut ways = BTreeMap::<String, (SpaceId, BTreeSet<SpaceId>)>::new();
     while let Some(row) = changes.next()? {
         let change: Change = json(row, 0, CHANGE_FIELD)?;
-        let Change::Item { item, after, .. } = &change else {
+        let Change::Item {
+            item,
+            after,
+            became,
+            ..
+        } = &change
+        else {
             continue;
         };
+        let alone = |project: &String| BTreeSet::from([project.clone()]);
         if after.is_empty() {
-            if let Some(into) = row.get(1)? {
-                merged.entry(into).or_default().insert(item.clone());
+            let gone = together.remove(item).unwrap_or_else(|| alone(item));
+            if let Some(into) = became {
+                let kept = together.entry(into.clone());
+                kept.or_insert_with(|| alone(into)).extend(gone);
             }
             continue;
         }
         let home = home_in(after);
         let from = change.moved().map(|(_, _, [from, _])| from);
-        for project in merged.get(item).into_iter().flatten().chain([item]) {
+        let along = together.entry(item.clone());
+        for project in along.or_insert_with(|| alone(item)).iter() {
             let (last, left) = ways
                 .entry(project.clone())
                 .or_insert((GENERAL, BTreeSet::new()));
@@ -3947,7 +3978,7 @@ mod tests {
         });
 
         let spaces = database.spaces();
-        spaces.undo(changed, &BTreeSet::new(), "phone").unwrap();
+        spaces.undo(changed, &BTreeMap::new(), "phone").unwrap();
 
         let tree = spaces.tree().unwrap();
         let undone = tree.get(id).unwrap();
@@ -4005,7 +4036,7 @@ mod tests {
         let spaces = database.spaces();
         let before = spaces.tree().unwrap();
         assert!(matches!(
-            spaces.undo(changed, &BTreeSet::new(), ACTOR),
+            spaces.undo(changed, &BTreeMap::new(), ACTOR),
             Err(SpaceError::Changed)
         ));
         assert_eq!(spaces.tree().unwrap(), before);
@@ -4028,11 +4059,9 @@ mod tests {
         spaces
             .move_sessions(&sessions[2..3], client, ACTOR)
             .unwrap();
-        let elsewhere = sessions[3];
-        let returning = sessions
-            .into_iter()
-            .filter(|session| *session != elsewhere)
-            .collect();
+        let mut returning = BTreeMap::from([(sessions[1], client)]);
+        returning.extend([sessions[0], sessions[2]].map(|session| (session, caudra)));
+        returning.insert(sessions[3], client);
 
         spaces.undo(moved, &returning, ACTOR).unwrap();
 
@@ -4063,7 +4092,7 @@ mod tests {
         assert!(!can_undo(&spaces.history(None, None, 1).unwrap(), false));
         for number in [changed, changed + 1, u64::MAX] {
             assert!(matches!(
-                spaces.undo(number, &BTreeSet::new(), ACTOR),
+                spaces.undo(number, &BTreeMap::new(), ACTOR),
                 Err(SpaceError::NoUndo)
             ));
         }
@@ -4114,7 +4143,7 @@ mod tests {
 
         for expected in [&before, &after, &before] {
             spaces
-                .undo(newest(&database, None), &BTreeSet::new(), ACTOR)
+                .undo(newest(&database, None), &BTreeMap::new(), ACTOR)
                 .unwrap();
             assert_eq!(state(), *expected);
         }
@@ -4437,6 +4466,34 @@ mod tests {
         let item = kept.to_string();
         place(hub.connection(), ItemKind::Project, &item, GENERAL, ACTOR).unwrap();
         assert_eq!(left(), [BTreeSet::new(), BTreeSet::new()]);
+    }
+
+    #[test]
+    fn a_project_merged_twice_goes_no_way_of_the_last_one_before_it() {
+        let (_directory, hub) = database();
+        let [caudra, client, shop] =
+            ["Caudra", "Client", "Shop"].map(|name| space(&hub, name, ALL_SPACES));
+        let registry = hub.project_registry();
+        let project_in = |space| {
+            let project = registry.create(NAME, ProjectKind::Folder, LOCAL_NODE, false);
+            let project = project.unwrap().id;
+            registry.place(project, space).unwrap();
+            project
+        };
+        let [first, second] = [(); 2].map(|()| project_in(caudra));
+        let last = project_in(shop);
+        registry.merge(first, second).unwrap();
+        for project in [last, second] {
+            hub.spaces()
+                .set_home(ItemKind::Project, &project.to_string(), client, ACTOR)
+                .unwrap();
+        }
+        registry.merge(second, last).unwrap();
+
+        let moved = hub.spaces().tree_for(MACHINE).unwrap().moved;
+        let ways = [(first, caudra), (second, caudra), (last, shop)];
+        let expected = ways.map(|(project, space)| (project, [space].into()));
+        assert_eq!(moved, expected.into());
     }
 
     #[test_case(ItemKind::Memory, Some((HUB, true)), true; "a_collection_from_this_hub")]

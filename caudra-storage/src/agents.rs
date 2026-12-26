@@ -1112,7 +1112,7 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::num::NonZeroU32;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -1325,7 +1325,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(registry.home(&agent).unwrap(), space);
-        let returning = [session].into();
+        let returning = [(session, GENERAL)].into();
         registry
             .spaces()
             .undo(newest_batch(&registry), &returning, HUB)
@@ -1352,7 +1352,7 @@ mod tests {
 
         registry
             .spaces()
-            .undo(newest_batch(&registry), &BTreeSet::new(), HUB)
+            .undo(newest_batch(&registry), &BTreeMap::new(), HUB)
             .unwrap();
 
         assert_eq!(
@@ -1384,7 +1384,7 @@ mod tests {
 
         let undone = registry
             .spaces()
-            .undo(newest_batch(&registry), &BTreeSet::new(), USER);
+            .undo(newest_batch(&registry), &BTreeMap::new(), USER);
 
         assert!(matches!(undone, Err(SpaceError::Changed)), "{undone:?}");
         assert_eq!(registry.home(&agent).unwrap(), space);
@@ -1405,7 +1405,7 @@ mod tests {
         assert!(matches!(
             registry
                 .spaces()
-                .undo(newest_batch(&registry), &BTreeSet::new(), HUB),
+                .undo(newest_batch(&registry), &BTreeMap::new(), HUB),
             Err(SpaceError::Changed)
         ));
     }

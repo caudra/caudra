@@ -263,12 +263,16 @@ pub fn folder_access(
     })
 }
 
-/// Where the sessions of this machine work, by the id their notes are kept
-/// under and by the one they were kept under before a repository was made around
-/// the folder.
+/// Where the sessions of this machine work or once spent something, by the id
+/// their notes are kept under and by the one they were kept under before a
+/// repository was made around the folder.
 pub(crate) fn session_folders(state: &StateDir) -> Result<HashMap<String, PathBuf>, ProjectsError> {
-    let sessions = open(state)?.local_session_locations()?;
-    let folders: BTreeSet<_> = sessions.into_iter().map(|session| session.cwd).collect();
+    let database = open(state)?;
+    let sessions = database.local_session_locations()?.into_iter();
+    let folders: BTreeSet<_> = sessions
+        .map(|session| session.cwd)
+        .chain(database.recorded_places()?.into_keys())
+        .collect();
     let places = |folder: String| {
         let folder = Path::new(&folder);
         let place = canonicalize_clean(folder);
@@ -654,11 +658,18 @@ mod tests {
 
     /// Moves `project` to `space` as the user does.
     fn move_to_space(state: &StateDir, project: ProjectId, space: SpaceId) {
+        move_together(state, &[project], space);
+    }
+
+    fn move_together(state: &StateDir, projects: &[ProjectId], space: SpaceId) {
         let expected = open(state).unwrap().spaces().revision().unwrap();
         let config = state.path().with_file_name(CONFIG_FILE);
+        let items = projects.iter();
         let edit = Edit::Hold {
             space,
-            items: vec![(ItemKind::Project, project.to_string())],
+            items: items
+                .map(|id| (ItemKind::Project, id.to_string()))
+                .collect(),
             access: Some(Access::Home),
         };
         owner::edit(state, &config, expected, edit, ACTOR, true).unwrap();
@@ -922,6 +933,88 @@ mod tests {
         let space = space(&fixture.state, NAME);
 
         move_to_space(&fixture.state, project, space);
+
+        assert_eq!(fixture.space_of(session), Some(space));
+    }
+
+    #[test]
+    fn a_folder_the_user_bound_below_a_marker_keeps_its_sessions() {
+        let fixture = Fixture::new();
+        let outer = fixture.folder(PLAIN);
+        let inner = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
+        let [inside, around] = [(); 2].map(|()| fixture.create_project());
+        bind(&fixture.state, &inner, inside, DecidedBy::Operator).unwrap();
+        write_marker(&outer, around, false).unwrap();
+        let marked = shared(&fixture.state).project_for(&outer, GENERAL);
+        assert_eq!(marked.unwrap().project, around);
+        let sessions = [&inner, &outer].map(|cwd| fixture.session_in(cwd));
+        let [first, second] = [NAME, SECOND].map(|name| space(&fixture.state, name));
+        let homes = || sessions.map(|session| fixture.space_of(session).unwrap());
+
+        move_to_space(&fixture.state, around, first);
+        assert_eq!(homes(), [GENERAL, first]);
+
+        move_to_space(&fixture.state, inside, second);
+        assert_eq!(homes(), [second, first]);
+    }
+
+    /// A session of General, the project it worked on and the one that has its
+    /// folder since, both in General.
+    type WorkedOn = (SessionId, [ProjectId; 2]);
+
+    /// The session worked in a repository inside `outer`, which `lose` ends.
+    fn in_a_lost_repository(fixture: &Fixture, outer: &Path, lose: fn(&Path)) -> WorkedOn {
+        let name = outer.join(SECOND);
+        let inner = fixture.repository(name.to_str().unwrap());
+        let projects = [inner.as_path(), outer].map(|folder| matched(fixture, folder, GENERAL));
+        let session = fixture.session_in(&inner);
+        lose(&inner);
+        (session, projects)
+    }
+
+    fn remove(repository: &Path) {
+        fs::remove_dir_all(repository).unwrap();
+    }
+
+    fn in_a_folder_that_became_a_repository(fixture: &Fixture) -> WorkedOn {
+        let worked_on = matched(fixture, &fixture.repository(FIRST), GENERAL);
+        let name = format!("{FIRST}/{SECOND}");
+        let session = fixture.session_in(&fixture.folder(&name));
+        let since = matched(fixture, &fixture.repository(&name), GENERAL);
+        (session, [worked_on, since])
+    }
+
+    /// An agent can write that marker.
+    fn in_a_lost_repository_below_a_marker(fixture: &Fixture) -> WorkedOn {
+        let outer = fixture.folder(PLAIN);
+        let worked = in_a_lost_repository(fixture, &outer, remove);
+        write_marker(&outer, worked.1[1], false).unwrap();
+        worked
+    }
+
+    /// The user moves only the project that has the folder of the session since.
+    #[test_case(|fixture| in_a_lost_repository(fixture, &fixture.repository(FIRST), remove) ; "in_a_repository_that_is_gone")]
+    #[test_case(|fixture| in_a_lost_repository(fixture, &fixture.repository(FIRST), |inner| remove(&inner.join(GIT_MARKER))) ; "in_a_folder_that_is_no_repository_anymore")]
+    #[test_case(in_a_lost_repository_below_a_marker ; "in_a_repository_that_is_gone_below_a_marker")]
+    #[test_case(in_a_folder_that_became_a_repository ; "in_a_folder_that_became_a_repository")]
+    fn a_session_stays_with_the_project_it_worked_on(worked: fn(&Fixture) -> WorkedOn) {
+        let fixture = Fixture::new();
+        let (session, [worked_on, since]) = worked(&fixture);
+        let space = space(&fixture.state, NAME);
+
+        move_to_space(&fixture.state, since, space);
+
+        assert_eq!(fixture.home_of(worked_on), GENERAL);
+        assert_eq!(fixture.space_of(session), Some(GENERAL));
+    }
+
+    #[test]
+    fn a_session_goes_with_the_project_it_worked_on_when_both_move() {
+        let fixture = Fixture::new();
+        let (session, projects) = in_a_folder_that_became_a_repository(&fixture);
+        let space = space(&fixture.state, NAME);
+
+        move_together(&fixture.state, &[projects[1], projects[0]], space);
 
         assert_eq!(fixture.space_of(session), Some(space));
     }
