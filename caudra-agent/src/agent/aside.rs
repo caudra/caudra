@@ -1424,8 +1424,12 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                while scope.status(&card.task_id).unwrap().state != JOB_RUNNING {
-                    scope.wait_for_change(scope.revision()).await.unwrap();
+                loop {
+                    let revision = scope.revision();
+                    if scope.status(&card.task_id).unwrap().state == JOB_RUNNING {
+                        break;
+                    }
+                    scope.wait_for_change(revision).await.unwrap();
                 }
                 Self {
                     _root: root,
