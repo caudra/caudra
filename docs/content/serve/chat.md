@@ -112,9 +112,10 @@ Select `All projects` or the current name beside `Graph` in the sidebar. Pick a 
 |---|---|
 | A worktree | Sessions in it and its subdirectories, including sessions opened through a symlink |
 | A project | Every session in it, in each of its worktrees too |
-| A [space](/docs/spaces/#in-the-web-ui), once you have a second one | Every session in it and in the spaces inside it |
-| `All projects` | Every session |
+| A [space](/docs/spaces/#in-the-web-ui), once you have a second one | Every session on this server in it and in the spaces inside it |
+| `All projects` | Every session on this server |
 
+- To see all sessions of a [linked machine](/docs/serve/nodes/), pick its projects. `Needs you` and `Working` show its sessions whatever you pick.
 - Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project, worktree or space is gone, the list goes back to `All projects`.
 - Each row keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one. A space shows the tabs of `All projects`.
 - Picking the row that is already picked changes nothing and keeps the open chat. `Overview` shows the row's [Home](/docs/serve/web-ui/#home).

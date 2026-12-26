@@ -72,7 +72,7 @@ A headless run works in the [space](/docs/spaces/) of its folder's project and s
 
 - `--space <name>` picks the space when the folder has no project, or when its project is shared with that space.
 - Caudra may have matched the folder with a project of another space [by evidence alone](/docs/projects/#the-space-of-a-project). The run then fails and names both. Pass `--space`, or confirm the project once with `caudra project bind`.
-- In a script that an agent runs, a headless run always works in the space of that agent.
+- In a script that an agent runs, a headless run works in the space of that agent. It fails with `An agent can start a session only in its own space.` if that space may not use the folder or if `--space` names another one.
 
 ## Claude Code compatibility
 

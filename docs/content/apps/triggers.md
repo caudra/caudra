@@ -5,7 +5,7 @@ description: "Run an app's handlers on a schedule or from a webhook, and start s
 
 A trigger runs one of an [app's](/docs/apps/) handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs, never in a session alone. The [Apps page](/docs/apps/page/#pause-triggers) pauses and resumes each trigger.
 
-Triggers do not run while the app's space is [paused](/docs/spaces/#pause-a-space). What comes due or arrives then is recorded as skipped, as when you pause the trigger itself. If `caudra serve` is stopped during the pause and starts after you resume the space, a schedule catches up on its [missed occurrences](#missed-occurrences) as after any other stop.
+Triggers do not run while the app's space is [paused](/docs/spaces/#pause-a-space). What comes due or arrives then is recorded as skipped, as when you pause the trigger itself. A handler that was already running can no longer open or message a session, or notify you. If `caudra serve` is stopped during the pause and starts after you resume the space, a schedule catches up on its [missed occurrences](#missed-occurrences) as after any other stop.
 
 ```mermaid
 flowchart LR
@@ -90,7 +90,7 @@ A service delivers a webhook with `POST /apps/webhooks/<app>/<trigger>` on the s
 
 - The route needs no device credential, because the trigger's secret signs each delivery.
 - The service must reach the server, through [Caudra Connect](/docs/connect/) or a host that `allowed_hosts` in [`[serve]`](/docs/serve/#ports-and-addresses) lists.
-- Caudra looks up the secret's value in `[agent.shell_env] set` of your global config, then in the environment `caudra serve` started in.
+- Caudra looks up the secret's value in `[agent.shell_env] set` of your global config and in the [secrets of the app's space](/docs/secrets/#secrets-and-spaces), then in the environment `caudra serve` started in.
 
 ### Signing schemes
 

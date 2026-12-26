@@ -70,7 +70,7 @@ The learner reports its findings, and Caudra checks every item before it writes 
 | --- | --- | --- |
 | `project` | The project's instruction file, `AGENTS.md` unless another one is already loaded | Conventions and facts true for anyone working on the project |
 | `local` | `AGENTS.local.md` beside it | Facts about your machine or setup in this project |
-| `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project. Only sessions in the space `General` write it |
+| `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project. Only sessions in the space `General` write it, and only while `General` sees the memory collection `default` |
 | `memory` | [Memory](/docs/memory/) notes | Detail too long or narrow for an always-loaded file |
 
 In a linked git worktree, the project and local files are the worktree's own, which its sessions load.

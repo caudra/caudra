@@ -22,8 +22,8 @@ caudra message log --topic 'ci.*' --limit 50 --json
 | `send --to <NAME>` | The live session that holds a [messaging name](/docs/messaging/#messaging-names), with or without its `@` |
 | `send --to-session <ID>` | One session by its id, such as `$CAUDRA_SESSION_ID` in a command the session runs. The message reaches the session under the name it holds when the message goes out, or queues under the name it saved while it is not live. See [Notify the session that started a script](/docs/messaging/programs/#notify-the-session-that-started-a-script) |
 
-- To name a topic or a session outside `General`, put its [space](/docs/spaces/) first, as in `Acme/ci.failures` or `@Acme/ci-watcher`.
-- With more than one space, `broadcast` reaches only the sessions in `General`. When a session runs the command, it reaches those in the space of that session.
+- In your own terminal, put the [space](/docs/spaces/) first to name a topic or a session outside `General`, as in `Acme/ci.failures` or `@Acme/ci-watcher`. With more than one space, `broadcast` reaches only the sessions in `General`.
+- When a session runs the command, a name stands for what its own space reaches, and a name with a space in front is refused. `broadcast` reaches the sessions in the space of that session.
 - `publish` and `broadcast` reach at most `max_fanout` sessions, and the receipt counts the rest as skipped.
 - The text is the last argument. Without it, the command reads stdin, which must not be a terminal.
 - The text must be UTF-8 within 32 KiB. One trailing line ending on stdin is dropped.
@@ -194,7 +194,7 @@ The command exits 1 when any line is an error, else 0. [Check your setup](/docs/
 
 ## caudra agents
 
-`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine. Name an agent by its id or its messaging name. Outside `General`, put its [space](/docs/spaces/) first, as in `Acme/release`. The name alone is enough while no other space uses it.
+`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine. Name an agent by its id or its messaging name. Outside `General`, put its [space](/docs/spaces/) first, as in `Acme/release`. The name alone is enough while no other space uses it. `create --alias` and `reclaim` take the name alone, because the space follows from the project the agent works in.
 
 ```bash
 caudra agents create --alias release --cwd /home/me/src/app --inbound hold

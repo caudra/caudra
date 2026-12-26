@@ -314,7 +314,7 @@ Each node holds one entry per name. [Manage nodes…](#managing-nodes-in-bulk) c
 
 ### Keep a chat secret on the hub
 
-`Keep it on the hub` on a managed node's web chat secret card saves a secret on the hub. The node receives it only through a lease, which the tool waits up to 30 seconds for.
+`Keep it on the hub` on a managed node's web chat secret card saves a secret on the hub. Only sessions in the [space](/docs/spaces/) `General` offer it, because the hub lends nothing to the others. The node receives it only through a lease, which the tool waits up to 30 seconds for.
 
 | What the node holds under that name | Result |
 | --- | --- |

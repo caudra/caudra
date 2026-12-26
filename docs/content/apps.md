@@ -169,7 +169,7 @@ Every app belongs to one [space](/docs/spaces/), the one of the agent that publi
 - A call keeps to the [limits](/docs/spaces/limits/) of the app's space and to those of the caller. The caller's space pays for it.
 - An app uses the secrets of its own space, whoever calls it.
 - The app's UI, triggers and webhooks run in the app's space. A session that a trigger starts works there too, and opens only in a folder that the space may use.
-- `caudra space share app <name> <space>` shares an app, and `caudra space move app <name> <space>` moves it.
+- `caudra space share app <name> <space>` shares an app, and `caudra space move app <name> <space>` moves it. Move or share the secrets of the app too, because it no longer finds those that stay in the old space.
 
 ## Secrets and the network
 
@@ -184,7 +184,7 @@ An app can send a secret it declares under `uses.secrets` in a request header, b
 | Caller | Where Caudra looks |
 | --- | --- |
 | A session | The session's [secrets](/docs/secrets/) if it works in the app's space, then `[agent.shell_env] set` and the secrets remembered there, then the environment Caudra started in |
-| The app's UI | `[agent.shell_env] set` of your global config, then the environment `caudra serve` started in |
+| The app's UI and its triggers | `[agent.shell_env] set` of your global config and the secrets of the app's space, then the environment `caudra serve` started in |
 | `apps.try` | Nowhere. It never sends secrets. |
 
 Caudra replaces each secret value a call sent with `[secret:NAME]` in that call's result, error, logs, and run log entry, and in the response headers and bodies the app reads. It also catches the value written as a JSON string. It matches the exact value only, so an app that encodes or transforms a secret can still reveal it.

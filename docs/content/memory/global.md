@@ -90,11 +90,11 @@ Every shared collection belongs to one [space](/docs/spaces/), and other spaces 
 
 - `everywhere` and `targets` choose among the projects of the spaces that see the collection.
 - When you move a project to another space, a collection that shows only in that project moves with it. A collection that shows in several projects moves with the last of them. One that shows everywhere stays. Caudra names every collection that the agents of the project no longer see, so that you can share it.
-- A project's `local` notes are seen in the space that holds the project and in the spaces you shared the project with. The notes of a folder without a project are seen in `General`.
-- To an agent, a collection of another space looks the same as one that does not exist. Names are unique across all spaces, so an agent cannot create a collection under a name that another space uses.
+- A project's `local` notes are seen in the space that holds the project and in the spaces you shared the project with. The notes of a folder without a project are seen in `General`. Inside a folder that you bound, they are seen where the project of that folder is.
+- To an agent, a collection of another space looks the same as one that does not exist. Names are unique across all spaces, so a new collection cannot take a name that another space uses.
 - When you move a collection or stop sharing it, a running session loses it at its next call.
 - When you share a collection, running sessions can use it with the `memory` tool from their next call on. Their memory view lists it once they start again or compact.
-- A collection that an agent creates belongs to the space of its session.
+- A collection that the [learner or a dream](/docs/learning/) creates belongs to the space of its session. One that you create on the `Memory` page belongs to `General` until you move it.
 
 ## Where a note belongs
 

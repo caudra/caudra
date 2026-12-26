@@ -49,7 +49,7 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 **Allow models** on the **Sessions** tab chooses which models the computer's sessions may use and what they may cost. Until you save it, no session can start.
 
 - The list shows models with a known price, context window, and output limit. Anthropic needs an account with an API key. Your own [custom providers](/docs/providers/#providers-toml) work too, and a local one may have a price of zero. Subscription sign-ins and Amazon Bedrock are not offered.
-- You can allow up to 16 models. The first is used when a program in the computer names none.
+- You can allow up to 16 models. If a program in the computer names none, Caudra uses the first one that the computer's [space](/docs/spaces/) allows.
 - **Limits for one turn** and **Limits for one day** cap the cost. **More limits** caps tokens, requests, and requests at once.
 - The hub refuses a request before it sends it when the request could go over a limit. It counts a long conversation by its size, so set a turn limit well above the cost of one request. A request that was cut off counts with the most it may have cost, because its real cost is unknown.
 - Saving a change stops a session that is answering in the computer. **Remove access** ends all model use and leaves Caudra installed.

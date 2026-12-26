@@ -18,7 +18,7 @@ flowchart TD
 
 - An inner space can tighten what the space around it allows. It cannot loosen it.
 - The baseline holds for every space, `General` included.
-- A change applies at once. A turn that is already running follows it from its next tool call and its next model request.
+- A change applies at once. A turn that is already running follows it from its next tool call and its next model request. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) may stop instead.
 
 Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). When a chat says that a space blocks something, you can [allow it from there](#allow-something-from-a-chat).
 
@@ -72,12 +72,12 @@ Three parts are not lists: [`blocked`](#block-single-commands-and-files), [`effo
 
 ## Limit tools
 
-The name of a tool covers everything below it. `computer` covers `computer:exec`, and `mcp:github` covers every tool of that MCP server. Agents are not told about tools that are blocked for them.
+The name of a tool covers everything below it. `computer` covers `computer:exec`, and `mcp:github` covers every tool of that MCP server. A blocked tool is not offered to agents. Modules of `code` stay listed, and a call of a blocked one is refused.
 
 - A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module.
 - `batch`, `code` and `tool_output` only carry other calls. They are always available, even if a list under `except` names them, and the calls inside them are checked one by one.
 - Blocking `shell` also blocks `host` and `pstack`, because they start programs on this machine. A list under `only` has to name each of them.
-- With a list under `only`, an MCP tool needs its server in the list too, such as `mcp:github`. Reading the resources of a server also needs `mcp:read_resource`.
+- With a list under `only`, name each MCP tool, such as `mcp:github.list_issues`, or every tool of a server with `mcp:github`. `mcp:search`, `mcp:servers`, `mcp:resources` and `mcp:read_resource` need entries of their own. If you also limit `mcp_servers`, the server has to be allowed there.
 - A tool that a plugin adds later is blocked under `only` and allowed under `except`.
 - Caudra warns about a name that has no effect, such as one that no tool has.
 
@@ -88,7 +88,7 @@ The name of a tool covers everything below it. `computer` covers `computer:exec`
 - A scope for `shell` also holds for commands that run in a computer, and for a program named by its path. `rm *` covers `/bin/rm`.
 - A scope for a file tool also holds for other tools that read or write the same files. A search that starts in a folder above them still finds them.
 - An agent that may run a shell can often reach the same result with another command. Block the `shell` tool where that matters.
-- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the tools that change files on this machine together with the shell.
+- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the file tools together with the shell. Agents can still make documents and images on this machine.
 
 ## Limit websites
 
@@ -98,9 +98,9 @@ The limit holds for:
 
 - `webfetch`, with every redirect it follows
 - Pages in the browser and pages drawn with `render.screenshot`
-- Requests of apps
+- Requests that apps send themselves
 - Packages that Typst downloads
-- MCP servers that a project brings
+- The address of a remote MCP server that a project brings
 - Pages from `render.html`, which load nothing from the web while a limit on websites holds
 
 Computers that agents of the space create get the list as their [firewall](/docs/spaces/computers/#websites-a-computer-can-reach).
@@ -108,18 +108,19 @@ Computers that agents of the space create get the list as their [firewall](/docs
 The limit does not hold for:
 
 - `websearch`, which sends the query to a search service. To block it, name it in `tools` under `except`.
-- MCP servers in your global `mcp.toml`. Limit them with `mcp_servers`.
+- MCP servers in your global `mcp.toml`, and servers that a project starts as a program on this machine. Limit them with `mcp_servers`.
+- Requests of apps through a connection. Limit them with `connections`.
 - Commands in the host shell, such as `curl`. Block the `shell` tool where that matters.
 - Connections that an HTML page opens without loading anything, by WebRTC or by a link such as `preconnect`. The web UI shows a page as soon as an agent publishes it with `render.html` or writes an `.html` file in the project. Browsers offer no way to stop these connections. Where that matters, block `render:html` and every tool that can write files.
 
 ## Limit models and effort
 
-`models.chat` covers every request an agent sends to a chat model, including titles, compaction and side questions. `models.decisions` and `models.images` cover decision models and image generation. `effort` is the highest reasoning effort, such as `medium`. A request that asks for more goes out with that level.
+`models.chat` covers every request an agent sends to a chat model, including titles, compaction and side questions. `models.decisions` and `models.images` cover decision models and image generation. `effort` is the highest reasoning effort, such as `medium`. A request that asks for more goes out with that level, or with the lowest one the model has if that is higher.
 
-- Under `except`, the name of a model blocks every other name of the same model: its releases, such as `-latest` or a date, its long context window (`-1m`) and variants such as `:free`. Under `only`, a name allows itself and no other. Case does not matter.
+- Under `except`, the name of a model blocks every other name of the same model: its releases, such as `-latest` or a date, its long context window (`-1m`) and variants such as `:free`. Under `only`, a name allows itself and no other. Case does not matter. The same model at another provider, such as OpenRouter, needs its own entry.
 - ChatGPT draws an image with the help of a chat model. `models.images` decides about that request, and the tokens of the chat model count towards the [budget](#set-a-budget).
-- A session that has no model of its own starts on your default model. If the space blocks that one, it starts on the first model that the space allows and one of your accounts serves.
-- A blocked helper model never stops a session. Caudra uses the session's model for that work, or turns the feature off.
+- A session that has no model of its own starts on your default model. If the space blocks that one, Caudra picks the recommended model of a signed-in provider that the space allows, or else one that the space names in full. If there is none, the first message is refused until you choose an allowed model.
+- A blocked model that you assigned to a [job](/docs/providers/#model-jobs) in `/model` never stops a session. Caudra uses the model that does the job without your assignment, or turns the feature off. A blocked model that a task or a prompt profile names is refused.
 - A blocked decision model turns off the features that need it, such as [Auto mode](/docs/permissions/auto-mode/).
 - `models.embeddings` limits [embedding endpoints](/docs/providers/#embedding-endpoints). It has no effect yet, because no session uses them.
 
@@ -133,7 +134,7 @@ A key that only [image generation](/docs/tools/) uses has the account name `imag
 
 - A blocked skill is neither offered nor loaded. The files of the skill stay readable for agents that may read their folder.
 - A session whose default prompt profile is blocked starts on the first allowed one. A session that was set to a blocked profile is refused until you choose another. A profile you block during a turn is refused from the next turn on.
-- A blocked MCP server does not start for the space, and its tools, prompts and resources are not offered. After you allow it again, reconnect it in `/mcp` or start a new session.
+- A blocked MCP server does not start for the space, and its tools, prompts and resources are not offered. After you allow it again, turn it on in `/mcp`, choose `Reconnect` in the server's menu in the web UI, or start a new session.
 
 ## Limit connections and repositories
 
@@ -149,7 +150,7 @@ While repositories are limited, a request has to name one:
 
 GraphQL and searches over all repositories are refused, because their answers can hold any repository. So are requests that name a repository by its number, or by a name it had before it moved. Case does not matter in names. When the [issue search of an app](/docs/apps/#call-a-connection) names no repository, its results leave out the issues of blocked ones.
 
-These two limits do not cover MCP servers, `pstack`, or `git` and `gh` in a shell.
+These two limits do not cover MCP servers, `pstack`, pages that `webfetch` or the browser opens, or `git` and `gh` in a shell.
 
 ## Set a budget
 
@@ -167,7 +168,7 @@ When a budget is spent, running replies finish and the next request is refused. 
 - What you spent before you updated to a version with spaces does not count. The [usage page](/docs/serve/usage/) still shows it.
 - An image whose provider names no tokens counts with an estimate from its size.
 - Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
-- Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers and decision models on your own network count as free. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
+- Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers and decision models on your own network count as free, so they go on after the amount is spent. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
 - A reply that was stopped counts with an estimate once the provider started to answer.
 - A budget of $0 allows only models that cost nothing, and a budget of 0 tokens allows none. The inbox does not ask about either.
 
@@ -205,11 +206,11 @@ When a space blocks a call or a message, the chat shows how to lift that limit:
 | --- | --- |
 | Web UI | Select `Allow in Release` on the card `Blocked by Release`. |
 | Android app | Tap `Allow in Release` on the card of the call. |
-| Terminal | Copy the [`caudra space allow`](/docs/cli/spaces/#allow-what-a-space-blocks) command below the refused call, and run it in a terminal outside Caudra. |
+| Terminal | Copy the [`caudra space allow`](/docs/cli/spaces/#allow-what-a-space-blocks) command below the refused call, and run it in a terminal outside Caudra. On a machine that a hub manages, run it on the hub. |
 
 - The limit changes for every session in that space and in the spaces inside it. The web UI and the app show you what changes before they save it.
 - Caudra does not repeat the call. Ask the agent to try again. If the space refused your own message, send it again.
-- `Open Release` replaces the button when no single name can be allowed, such as for a spent budget or a request that names no repository.
+- In the web UI, `Open Release` replaces the button when no single name can be allowed, such as for a spent budget or a request that names no repository.
 - A limit of one persistent agent has no button. [Change its definition](#limit-one-persistent-agent) instead.
 
 ## Block a tool from a permission prompt
@@ -219,7 +220,7 @@ Once you use spaces, you can answer a permission prompt by blocking its tool in 
 | Where | What to do |
 | --- | --- |
 | Web UI | Select `Block in Release`. A dialog such as `Block shell in Release?` lists the [open sessions that lose the tool](/docs/spaces/web/#see-who-a-change-affects). `Block` saves the limit and rejects the call. |
-| Terminal | Choose `No, and tell the agent what to do instead`. Copy the [`caudra space block`](/docs/cli/spaces/#block-something-in-a-space) command below the text field, and run it in a terminal outside Caudra. |
+| Terminal | Choose `No, and tell the agent what to do instead`. Copy the [`caudra space block`](/docs/cli/spaces/#block-something-in-a-space) command below the text field, and run it in a terminal outside Caudra. On a machine that a hub manages, run it on the hub. |
 
 - The limit covers every call of the tool. Blocking `shell` refuses all commands, also the ones you would allow. To refuse single commands, [write them under `blocked`](#block-single-commands-and-files).
 - If you close the dialog without saving, the prompt still waits for your answer.

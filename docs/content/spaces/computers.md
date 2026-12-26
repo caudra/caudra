@@ -7,7 +7,7 @@ The agents of a [space](/docs/spaces/) see only the [computers](/docs/computers/
 
 ## Computers of a space
 
-A computer belongs to one space, together with its terminals, screenshots and downloads.
+A computer belongs to one space, together with its terminals. Screenshots and files that an agent saved from it stay with the space of that agent, also after you move the computer or stop sharing it.
 
 - A computer that an agent creates belongs to the space of that agent.
 - A computer that you create belongs to `General`. `caudra space move computer devbox Acme` moves it to `Acme`.
@@ -15,7 +15,7 @@ A computer belongs to one space, together with its terminals, screenshots and do
 - A computer that [moves to another machine](/docs/computers/#move-and-copy-computers) keeps its space and the spaces it is shared with. A copy on another machine belongs to the space of the original, and is shared with nobody.
 - Once you use spaces, limits or pauses, agents on the hub can use the computers of a linked machine only if the machine [applies the hub's spaces](/docs/spaces/#spaces-on-linked-machines). You can always use them.
 
-Agents of a space you share a computer with can use it like one of their own. If you share it for reading, they can see its screen and read its files and terminals. They cannot run commands in it or change it.
+Agents of a space you share a computer with can use it like one of their own. They can also remove it or move it to another machine. If you share it for reading, they can see its screen and read its files and terminals. They cannot run commands in it or change it.
 
 Every space can start computers from your [templates](/docs/computers/#publish-a-template). As soon as you have a second space, agents can no longer update a template or copy its draft as a new template.
 
@@ -38,17 +38,23 @@ Computers you create yourself and computers that exist already keep the firewall
 A [session in a computer](/docs/computers/sessions/) follows the limits and the budget of the space its computer belongs to.
 
 - The agent's shell and file tools in the computer count as `computer:exec`. An agent can still run commands in a computer when its space blocks the `shell` tool. Block `computer` to prevent that.
-- A turn that runs in a computer stops when you change the limits of the space or pause it.
+- A turn that runs in a computer stops when you pause the space, block `computer`, or change the limits on MCP servers, MCP tools or single calls (`blocked`).
 - A turn also stops before its next model request when the space blocks the model or has spent its budget. The session says which space stopped it.
 - A stopped turn does not go on by itself when you resume the space or raise the budget. Send a prompt to continue.
 - If Caudra in the computer is too old to hold the limits, the session asks you to [update it](/docs/computers/sessions/#update-caudra-in-a-computer) first.
 
 ## Browser profiles of a space
 
-The profile of a project belongs to the space of the project. If you share the project, agents of the other space use the same cookies and logins. If you share it for reading, they can read open pages but cannot open or click anything.
+The profile of a project belongs to the space of the project. If you share a project that uses no named profile, agents of the other space use the same cookies and logins. If you share it for reading, they can read open pages but cannot open or click anything.
 
-A named profile belongs to `General` until you move it, as in `caudra space move browser_profile work Acme`.
+A named profile belongs to `General` until you move it, as in `caudra space move browser_profile work Acme`. Agents of other spaces do not see it unless you share it. If their project uses it, they work in the project's own profile instead, without its logins.
 
-If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections, start shared or service workers, or send requests with `fetchLater`, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Signing in with a passkey or with FedCM, the browser's own sign-in through another website, does not work there while an agent uses the page. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.
+If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot use what Caudra cannot check:
+
+- WebSocket, WebTransport and WebRTC connections. A page that updates live, such as a chat, may stop updating.
+- Shared workers, service workers and requests sent with `fetchLater`.
+- A passkey or FedCM, the browser's own sign-in through another website, while an agent uses the page.
+
+Tabs you open yourself are not limited until an agent uses them, and neither is a tab of an agent while you control it. After you take over a tab, reload the page, because an open page keeps these restrictions until it loads again.
 
 The agents of such a space cannot use the headless shell, because it loads pages ahead of a visit and Caudra cannot check them. Use the full Chrome for Testing, or set [`[browser] executable`](/docs/serve/browser/#find-or-download-a-browser) to your own Chrome or Chromium.

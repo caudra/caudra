@@ -62,7 +62,7 @@ After `snapshot` and on each change, list events identify the server as `"self"`
 
 | Event | Example | When it changes |
 | --- | --- | --- |
-| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you use [spaces](/docs/spaces/), `spaces` on a project lists the IDs of its own space and of those it is shared with. |
+| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you have a second [space](/docs/spaces/), `spaces` on a project lists the ID of its own space, then those it is shared with. A folder that belongs to no project has none. |
 | `terminals` | `{"node": "self", "terminals": […]}` | Terminal starts, exits, or closes. Matches `GET /api/n/self/terminals`. |
 | `sessions` | `{"node": "self", "clock": 3}` | Creation, rename, pin, archive, deletion, or save ahead of another session. Opening, closing, changing holders, or going private also advances the clock. The page then lists the sessions again. |
 | `board` | `{"node": "self", "repository": "…", "clock": 7}` | The repository's [board](/docs/board/) changes. |
@@ -119,7 +119,7 @@ After `snapshot`, each changed session gets a `status` event such as `{"session"
 | `holder` | `"terminal"` for a TUI, `"server"` otherwise, or `null` when closed everywhere. `"stopping": true` marks a server-closed session still stopping. |
 | `held_by` | For a [linked process](/docs/serve/nodes/), `{"node": "…", "instance": "…", "kind": "tui", "pid": …, "tenure": …}`. `kind` is `"tui"`, `"headless"`, or `"server"`. `tenure` increases on takeover by another process behind the same instance, such as another TUI of a `caudra node`. |
 | `"offline": true` | The process disconnected. Sessions stay listed because they can still run there. |
-| `space` | ID of the session's [space](/docs/spaces/). Absent for `General`, and `null` if no space is decided yet. |
+| `space` | ID of the session's [space](/docs/spaces/). Absent for `General` and until you use spaces. `null` if no space is decided yet, or if the server does not know the space the node named. |
 | `subagents` | Each has `{"id": "…", "name": "…", "started_at_ms": …}` plus `"background"` when the holder reports whether it runs in the background. |
 | `shells` | Running command count including background commands. Omitted when unreported, for example by an older process. |
 | `running_shells` | Newest 8 running commands, oldest first. Omitted when none listed. Each has `{"call_id": "…", "started_at_ms": …}` for the starting tool call and Unix time in milliseconds. Unknown time is `0` or absent. `"subagent"` identifies a subagent call and `"task"` a background task. |

@@ -56,8 +56,9 @@ caudra space share project design-system Acme
 caudra space share project design-system Acme --stop
 ```
 
-- A memory collection is shared for reading unless you add `--use`. Everything else is shared for use unless you add `--read`.
+- A memory collection is shared for reading unless you add `--use`. Everything else is shared for use unless you add `--read`. For a saved secret there is no difference, because commands in the other space receive its value either way.
 - Sharing works for one space at a time. Spaces inside that space need a share of their own.
+- When you move something to another space, the spaces it is shared with keep their access. Only a saved secret loses its shares.
 - When you stop sharing, running agents lose access from their next call on. The `AGENTS.md`, skills, slash commands and MCP servers of a project folder no longer reach them from their next turn on.
 - Sharing one agent of an inner space gives other agents a way to ask for work there. The shared agent keeps working under its own limits. An agent that you share for reading only shows up in their lists. They cannot write to it.
 
@@ -78,7 +79,7 @@ Agents reach only their own space and what is shared with it, in every part of C
 - Folders of projects that belong to other spaces, and the directories where Caudra keeps its state, data and cache
 - Temporary files. Each space has its own scratch directory, unless you set `TMPDIR` in `[agent.shell_env]`.
 
-Something hidden looks the same to an agent as something that does not exist. The names of apps and memory collections are an exception: a name that another space uses is refused as taken. Your own views, such as the list of sessions that need you, show every space with its name.
+Something hidden looks the same to an agent as something that does not exist, with two exceptions. A name that another space uses for an app, a memory collection or a computer is refused as taken. A closed folder is refused as not open to the space. Your own views, such as the list of sessions that need you, show every space with its name.
 
 These rules decide which folders an agent can open:
 
@@ -122,9 +123,13 @@ A session takes the mode when it starts or is opened again. An inner space does 
 
 ## Pause a space
 
-Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves, unless you set [`resume_interrupted`](/docs/sessions/#agent-resume-interrupted) to `ask` or `off`. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) never goes on by itself. Subagents and background commands do not start again. Their agent is told that they stopped. A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
+Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. `caudra space pause Acme` pauses a space and every space inside it, and `caudra space resume Acme` lets them work again.
 
-`caudra space pause Acme` pauses a space and every space inside it, and `caudra space resume Acme` lets them work again.
+- When you resume the space, turns that were cut go on by themselves. Messages you sent during the pause are answered then. Neither happens if you set [`resume_interrupted`](/docs/sessions/#agent-resume-interrupted) to `ask` or `off`.
+- A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) never goes on by itself.
+- Subagents and background commands do not start again. Their agent is told that they stopped.
+- [Hooks](/docs/hooks/#pause) and [app triggers](/docs/apps/triggers/) skip what comes in during the pause.
+- Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
 
 ## In the terminal
 
@@ -142,7 +147,7 @@ The [Spaces page](/docs/spaces/web/) shows every space with its limits, its cont
 
 - Select the name beside `Graph` in the sidebar. The list that opens holds your spaces above the projects. Pick a space to see [only its sessions](/docs/serve/chat/#pick-a-project-or-worktree) and those of the spaces inside it.
 - A session outside `General` shows the name of its space before its project. While a project is picked, only sessions outside the space of that project show one.
-- `Needs you` and `Working` hold the sessions of every space, whichever one you picked.
+- `Needs you`, `Action required` and `Working` hold the sessions of every space, whichever one you picked.
 - A new chat works in the space you picked if that space may use the project of the folder, or if the folder has no project. Otherwise it works in the space of the project.
 - When a space blocks something, the chat names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
 - When several spaces have the same name, the web UI shows their paths, such as `Acme/Release`.
@@ -158,7 +163,7 @@ When you delete `Release` into `Acme`:
 - What `Release` spent counts in the [budget](/docs/spaces/limits/#set-a-budget) of `Acme`.
 - `Acme` gets nothing that other spaces shared with `Release`.
 - If `Acme` already has a saved secret of the same name, it keeps its own and the other one is deleted. Caudra also stops sharing the saved secrets of `Release` with other spaces.
-- If `Acme` already has an inner space, a persistent agent or a topic of the same name, Caudra names it and deletes nothing.
+- If `Acme` already has an inner space, a persistent agent, a topic or a [consumer group](/docs/messaging/topics/#consumer-groups) of the same name, Caudra names it and deletes nothing.
 
 `General` and the baseline of all spaces cannot be moved, renamed or deleted. The baseline cannot be paused.
 

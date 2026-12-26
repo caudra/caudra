@@ -35,7 +35,7 @@ Select a row to open the details of that space, which show the same counts besid
 | `Inside` | The new space follows the limits of the space you choose here. |
 | `Projects` | They move into the new space with their sessions, boards and notes, and with the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in them. |
 | `Budget` | The most its agents may spend in a day, a week or a month |
-| `Commands only in computers` | Blocks the shell, the tools that change files on this machine, and every MCP server except the remote ones in your global `mcp.toml` that are enabled now. Agents can still read files here, make documents and run commands in [computers](/docs/computers/). |
+| `Commands only in computers` | Blocks the tools that run programs or change files on this machine, such as `shell`, `pstack` and `code_intel`, and every MCP server except the remote ones in your global `mcp.toml` that are enabled now. Agents can still read files here, make documents and run commands in [computers](/docs/computers/). |
 | `Include your general preferences` | Agents can read the notes in your `default` memory collection, and cannot change them. The page turns this on by default. |
 
 - The page offers `Commands only in computers` only where this machine can run computers. In such a space, an MCP server that you add later stays blocked until you allow it.
@@ -101,7 +101,7 @@ The `Activity` tab can turn the tools that a space used into a limit, which bloc
 3. Turn on `Stop asking (YOLO)` if new sessions should use these tools without asking you. Open sessions keep their mode.
 4. Select `Save`.
 
-A chat in Ask mode shows the offer too, below a permission prompt. There, `Review limits` opens the `Activity` tab, and `Not now` hides the offer in this browser until the suggested tools change.
+A chat in Ask mode shows the offer too, below a permission prompt. There, `Review limits` opens the `Activity` tab, and `Not now` hides that line in this browser until the suggested tools change.
 
 Caudra makes no offer in these cases:
 

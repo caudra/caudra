@@ -53,7 +53,7 @@ stateDiagram-v2
 set = { CLOUDFLARE_API_TOKEN = "{file:/home/me/.local/state/caudra/secrets/CLOUDFLARE_API_TOKEN}" }
 ```
 
-If `set` already holds a different value, Caudra saves the secret for this session only and tells the agent why. To replace the entry, move the secret in `/secrets` and confirm.
+In `General`, if `set` already holds a different value, Caudra saves the secret for this session only and tells the agent why. To replace the entry, move the secret in `/secrets` and confirm.
 
 ### Secrets and spaces
 
@@ -66,7 +66,7 @@ A remembered secret belongs to the [space](/docs/spaces/) of the session it was 
 
 ## Manage secrets
 
-`/secrets` opens the `Secrets` section of [`/env`](/docs/cli/#forwarding-more-variables). Each row shows the name, a `session` or `remembered` badge, and any time left. Even `v` leaves the value masked.
+`/secrets` opens the `Secrets` section of [`/env`](/docs/cli/#forwarding-more-variables). Each row shows the name, a `session` or `remembered` badge, and any time left. Even `v` leaves the value masked. A secret that another space shares with this one is not listed, although commands receive it.
 
 | Key | Action |
 | --- | --- |
@@ -85,7 +85,7 @@ With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each mac
 A [hub](/docs/serve/hub/#hub-env-and-secrets) can lend variables and secrets to [managed nodes](/docs/serve/nodes/#manage-a-node).
 
 - Each entry has a label, variable name, kind, value or reference, and list of nodes. For example, `prod` and `staging` can both supply `AWS_PROFILE`. Assigning a second entry of that name to a node replaces the first.
-- The hub also offers its `[agent.shell_env] set` entries and remembered secrets under their variable names. It never lends `pass` patterns.
+- The hub also offers its `[agent.shell_env] set` entries and the remembered secrets of `General` under their variable names. It never lends `pass` patterns.
 - The hub reads references each time it lends a value. `{env:NAME}` uses the environment of the hub's `caudra serve`.
 - Lent values reach shell commands and [pstack scripts](/docs/code/#pstack-scripts) of sessions in the [space](/docs/spaces/) `General`. The node's MCP and provider configs cannot read them through `{env:NAME}`.
 - Shell output shows literal variables as written. Secrets and values containing any reference appear as `${NAME}`.
@@ -111,7 +111,7 @@ Secrets reach only shell commands that run on the session's machine. Each interf
 | --- | --- |
 | [Headless runs](/docs/headless/) such as `caudra -p` | Caudra refuses the request because it cannot show a card. |
 | [ACP](/docs/acp/#permissions-and-questions) | Clients with form elicitation offer this session or all sessions. Caudra marks the value field `caudra/masked` in its `_meta`, and only clients that read the mark mask the field. Without forms, Caudra refuses the request. ACP has no `/secrets`. |
-| [Web UI](/docs/serve/chat/) | The [card choices](#the-card) also apply here. `Keep it for all sessions` replaces `Remember for all sessions`. On a managed node, `Keep it on the hub` saves a [hub secret](/docs/serve/hub/#hub-env-and-secrets) and lends it to that node. |
+| [Web UI](/docs/serve/chat/) | The [card choices](#the-card) also apply here. `Keep it for all sessions` replaces `Remember for all sessions`. For a session in `General` on a managed node, `Keep it on the hub` saves a [hub secret](/docs/serve/hub/#hub-env-and-secrets) and lends it to that node. |
 | [Autopilot](/docs/permissions/#autopilot) | Autopilot never answers a secret card for you. |
 
 ## What secret masking protects {#what-this-protects}

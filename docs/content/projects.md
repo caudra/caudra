@@ -50,22 +50,31 @@ A binding records who chose the project. Only a choice you make confirms it and 
 Caudra never switches a bound folder to another project on its own.
 
 - If root commits stop matching after a history rewrite, the binding stays in effect. `Projects` flags it as `stale` for review.
-- `caudra project unbind` refuses all projects until you run `caudra project bind`.
-- A missing folder becomes `absent`. It keeps its project if it returns before Caudra forgets it after 90 days.
+- `caudra project unbind` refuses all projects until you run `caudra project bind`. Agents of every space can then open the folder. Its notes and board cards belong to `General`, or to the project of a folder around it that you bound.
+- A missing folder becomes `absent`, and keeps its project when it returns. Caudra forgets it after 90 days if its project belongs to `General`.
 
 ## The space of a project
 
-Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first. Inside a project folder that you bound, it joins the space of that project. A folder that already has notes or board cards in `General` stays there. A project that you make with `Split off` on the `Projects` page stays in the space that had the folder. `caudra space move project <project> <space>` moves it with its sessions, boards and notes, and with the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it.
+Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A session that you start in a space the project is shared with follows the limits of that space instead.
 
-Moving a project also [confirms](#bound-by-you-bound-by-evidence) the folders that Caudra matched to it, except a folder that holds a folder of another space. Undoing the move takes this back.
+A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first, except in these cases:
 
-When a folder's project belongs to a space other than `General` and the binding is not [confirmed](#bound-by-you-bound-by-evidence), Caudra asks once before it starts a session there:
+- Inside a project folder that you bound, it joins the space of that project.
+- A folder that already has notes, board cards or private [graphs](/docs/code/#graphs) in `General` stays there.
+- A project that you make with `Split off` on the `Projects` page stays in the space that had the folder.
+
+`caudra space move project <project> <space>` moves a project with its sessions, boards and notes, and with the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it.
+
+Moving a project also [confirms](#bound-by-you-bound-by-evidence) the folders that Caudra matched to it, except a folder that holds a folder of another space. Undoing the move takes this back. Folders on linked machines stay confirmed.
+
+Caudra asks once before it starts a session in a folder whose binding is not [confirmed](#bound-by-you-bound-by-evidence), if its project belongs to a space other than `General` or if you picked a space that may not use the project:
 
 | Answer in the terminal | Button in the web UI | What happens |
 | --- | --- | --- |
 | `y` | `Yes, use Acme` | Caudra confirms the binding, as `caudra project bind` does, and the session works in the space of the project. |
 | `n` | `No, use General`, or `No, use Release` if you picked `Release` | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked, or in `General` if you picked none. |
 
+- If you named a space with `--space` that may not use the project, `y` confirms the folder but starts no session. Start again without `--space`.
 - `Cancel` in the web UI starts no session and leaves the folder as it is. Your prompt stays in the message box.
 - A session that you start in a space that may use the project opens without the question. Pick the space with `--space`, or [in the web UI](/docs/spaces/#in-the-web-ui).
 - Where Caudra cannot ask, such as in a headless run, a new terminal tab, an incognito chat in the web UI or the Android app, you get an error that names the project and its space.

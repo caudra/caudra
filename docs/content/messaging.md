@@ -109,13 +109,20 @@ Once you have a second [space](/docs/spaces/), sessions and agents reach only wh
 | Thing | What applies |
 | --- | --- |
 | Names | A name is unique within its space. Two spaces can each have an agent `@release` and a topic `builds`. |
-| Persistent agents | An agent belongs to the space of the project it works in, and moves along with that project. If the new space already has an agent of that name, an agent on a linked machine gets a number, as in `@release-2`. `caudra space move agent <ID> <SPACE>` moves an agent that never had a conversation. |
+| Persistent agents | An agent belongs to the space of the project it works in. Once it has had a conversation, it [moves along](#agents-of-a-moved-project) with that project. |
 | Topics | A shared topic keeps its name. When `Acme` shares `builds` with `Client`, agents in `Client` that publish to `builds` reach the topic of `Acme`. |
 | Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space its token was created for. That is `General` unless you add `--space`. |
 
 You see the messages of every space. To name an agent, a topic or a consumer group outside `General`, put its space first, as in `Acme/release`. For an agent, the name alone is enough while no other space uses it.
 
-Once you have a second space, an agent's shell can still send with `caudra message`, as that agent. The commands that read or manage messaging are refused there, because they show every space.
+Once you have a second space, `caudra message` in an agent's shell sends only to what the space of that agent reaches. The commands that read or manage messaging are refused there, because they show every space.
+
+### Agents of a moved project
+
+When you move a project to another [space](/docs/spaces/), its [persistent agents](#persistent-agents) move along, except in these cases:
+
+- An agent that never had a conversation stays in the old space and cannot wake. Its mail waits until you run `caudra space move agent <ID> <SPACE>`.
+- If the new space already has an agent of that name, the project cannot move until you retire one of the two. An agent on a linked machine moves anyway and gets a number, as in `@release-2`.
 
 ## Persistent agents
 
@@ -165,7 +172,7 @@ Only the server or `caudra node` on the pinned machine can open the conversation
 - The process is paused or `--cwd` falls outside its roots.
 - The process refuses new sessions on the first wake.
 - The agent is paused or disabled.
-- The [space](/docs/spaces/) of the agent is paused or has spent its budget. The mail goes out once the space can work again.
+- The [space](/docs/spaces/) of the agent is paused, or has spent the budget that pays for the model in the agent's definition. The mail goes out once the space can work again.
 
 Mail that waits for 7 days [expires](#retention-and-backups), whatever holds it. If the agent should still get it, send it again.
 

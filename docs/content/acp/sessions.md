@@ -33,11 +33,16 @@ If a directory only looks like a project of another space, the session does not 
 | Field | Value |
 | --- | --- |
 | `kind` | `"confirmProject"` |
-| `folder`, `localId` | The directory, and the ID this machine knows it by |
+| `folder`, `localId` | The root of the checkout or marked folder that holds the directory, and the ID this machine knows it by |
 | `project` | `{id, name}` of the project it looks like |
 | `space` | `{id, path}` of the space that project belongs to |
 
-Ask the user whether the directory is that project. If it is, send `session/new` again with the ID of that space. If it is another project, run `caudra project unbind` in the directory first.
+Ask the user whether the directory is that project:
+
+- If it is, run `caudra project bind <project ID>` in the directory and send the request again. To open one session without settling this, send `session/new` again with the ID of that space. The next `session/new` without `space` gets the same error.
+- If it is another project, run `caudra project unbind` in the directory first.
+
+`session/load`, `session/resume` and `session/fork` return the same error for a saved session that belongs to no space yet. They take no `space`, so only `caudra project bind` or `caudra project unbind` helps.
 
 ## Start mode
 

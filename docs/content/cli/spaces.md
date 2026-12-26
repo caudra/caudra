@@ -23,7 +23,7 @@ caudra space show Release
 | `set <SPACE>` | Change a space. `--name` renames it |
 | `allow <SPACE> <PART> <ITEM>` | [Allow something the space blocks](#allow-what-a-space-blocks) |
 | `block <SPACE> <PART> <ITEM>` | [Block something in the space](#block-something-in-a-space) |
-| `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes along its sessions and the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it |
+| `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes along its sessions and the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it. Spaces it is shared with keep their access, except to a secret |
 | `share <KIND> <ITEM> <SPACE>` | [Let another space use something](/docs/spaces/#share-something-with-another-space), or only read it |
 | `pause <SPACE>`, `resume <SPACE>` | Stop the work in a space and in every space inside it, then let agents work there again |
 | `delete <SPACE> --into <SPACE>` | Delete a space and give everything it held to another one. Asks first unless you add `--yes` |
@@ -32,9 +32,10 @@ caudra space show Release
 
 - Name a space by its ID, by its path such as `Acme/Release`, or by its name. If a top-level space has the name, Caudra takes that one. If several spaces inside others have it, Caudra prints their paths and changes nothing.
 - The baseline of all spaces is called `All spaces`.
-- `<KIND>` is `project`, `memory`, `computer`, `browser_profile`, `agent`, `topic`, `app` or `secret`. `<ITEM>` is its name or ID as `caudra space show` prints it. Outside `General`, the name of a topic or a secret starts with its space, such as `Acme/GH_TOKEN`.
+- `<KIND>` is `project`, `memory`, `computer`, `browser_profile`, `agent`, `topic`, `app` or `secret`. `<ITEM>` is its name as `caudra space show` prints it, or its ID from `caudra space show <SPACE> --json`. Outside `General`, the name of a topic or a secret starts with its space, such as `Acme/GH_TOKEN`.
 - The name of a space has 1 to 64 characters and no `/`.
 - Only you can run these commands. They are refused in the shell of an agent.
+- On a machine that a hub manages, the commands that change a space, or that move or share a project, memory or a computer, are refused. Run them on the hub.
 
 | Flag | Description |
 |---|---|
@@ -44,7 +45,7 @@ caudra space show Release
 | `--budget <BUDGET>` | With `new` and `set`, the [most its agents may spend](/docs/spaces/limits/#set-a-budget), such as `20/day` in US dollars or `"5000000 tokens/week"`. For a budget in dollars and in tokens at once, use `--limits` or the Spaces page. The other limits stay as they are. `none` removes the budget |
 | `--read`, `--use` | With `share`, let the other space read only, or use it. Memory is read only by default, and everything else is shared for use |
 | `--stop` | With `share`, stop sharing |
-| `--json` | Print JSON |
+| `--json` | Print JSON. `export` prints TOML either way |
 
 ### Allow what a space blocks
 

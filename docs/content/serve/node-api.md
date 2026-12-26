@@ -538,12 +538,14 @@ These routes list the [projects](/docs/projects/) of this server and its nodes, 
 |---|---|
 | `GET /api/hub-projects` | Lists the projects with their folders on each machine, and the folders refused every project |
 | `GET /api/hub-projects/review` | Lists the folders that wait for a decision and the projects that may merge |
-| `PATCH /api/hub-projects/<id>` | Changes the `name` or `description` of a project at its `revision` |
-| `DELETE /api/hub-projects/<id>` | Deletes a project at its `revision` and refuses its folders every project |
+| `PATCH /api/hub-projects/<id>` | Changes a project from `{"name": "…", "description": "…", "revision": 3}`, where `name` or `description` may be left out |
+| `DELETE /api/hub-projects/<id>` | Deletes a project from `{"revision": 3}` and refuses its folders every project |
 | `POST /api/hub-projects/merge` | Folds the project `from` into the project `into` |
 | `POST /api/hub-projects/bind` | Binds a folder to `project` |
 | `POST /api/hub-projects/unbind` | Refuses a folder every project |
 | `POST /api/hub-projects/split` | Binds a folder to a new project of its own |
+
+`PATCH` and `DELETE` read the `revision` of the project from the JSON body rather than from `If-Match`.
 
 `bind`, `unbind` and `split` name the folder by its `local_id`, and by its `node` unless it is on this server. They answer the `project` the folder belongs to now, or `null` after `unbind`.
 
@@ -565,7 +567,7 @@ The server refuses a change of projects or folders with one of these answers:
 | `409` | `revision_conflict` | The project changed after its `revision` |
 | `409` | `spaces_apart` | The projects to merge belong to different spaces |
 | `409` | `guess_outdated` | The folder was decided before the answer arrived |
-| `409` | `node_offline` | The node is not linked now |
+| `409` | `node_offline` | The node is not linked, or cannot take the change now |
 | `500` | `unreadable` | The server cannot read or save its projects |
 
 ## Nodes and memory
@@ -594,7 +596,7 @@ These routes pair, list, and remove nodes, and manage the memory collections the
 | An instance's `pid` | For display, not identity |
 | An instance's `policy` | Its own, from its first appearance online |
 | `created_at`, `last_seen` | `null` for local processes |
-| `spaces` | How the node follows the hub's [spaces](/docs/spaces/#spaces-on-linked-machines), such as `{"confirmed": 12, "blocked": null}`: the last revision it applied, and why no session opens there. `null` while spaces are not in use |
+| `spaces` | How the node follows the hub's [spaces](/docs/spaces/#spaces-on-linked-machines), such as `{"confirmed": 12, "blocked": null}`. `confirmed` is the last revision it applied since this server started, or `null`. `blocked` says why no session opens there, and is `null` while the node is not linked. The whole field is `null` for local processes and while spaces are not in use |
 
 ### Invite a node
 

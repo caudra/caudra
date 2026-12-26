@@ -17,6 +17,7 @@ For `/api` requests other than sockets, send the server secret or a device token
 | The [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) and [event stream](/docs/messaging/programs/#stream-events-to-a-program) routes under `/mail/` | An ingress token only, never the secret or a device token. A request may come without an `Origin` header |
 | `POST /api/login-code` and `POST /api/shutdown` | The secret only. A signed-in browser gets `403 Forbidden` |
 | `POST /api/restart` | The secret or a device token, so a signed-in browser can restart the server |
+| Routes under `/api/spaces` | A device token only. The secret gets `403 Forbidden`, because only you may see and change every [space](/docs/spaces/) |
 
 The server checks the origin of browser requests that change data or open a socket:
 
@@ -259,7 +260,7 @@ The project and worktree routes answer with these shapes:
 
 | Object | Fields |
 |---|---|
-| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, and `sessions`, the sessions in none of its checkouts |
+| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, `sessions`, the sessions in none of its checkouts, and once you have a second [space](/docs/spaces/), `spaces`, the ID of its own space and then those it is shared with |
 | Worktree | `id`, `root`, `branch`, which is `null` on a detached `HEAD`, `main` for the main checkout, `sessions`, and `origin`, the `session` that added a linked worktree with that session's `title` and `cwd`, or `null` |
 | Session | `id`, `title`, `cwd`, `updated_at` in seconds, and [`space`](#space-of-a-listed-session) |
 

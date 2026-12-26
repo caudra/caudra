@@ -417,7 +417,7 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 
 The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version other than through an [update](#update-computers), change administrator access, clone disks, keep a disposable or widen its firewall.
 
-Agents of a [space](/docs/spaces/computers/) see only the computers that belong to it or are shared with it.
+Agents of a [space](/docs/spaces/computers/) see only the computers that belong to it or are shared with it. Once you have a second space, only you can update a computer that is linked to a template.
 
 The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `transfer` [moves or copies](#move-and-copy-computers) them to another machine after `transfer_plan`. `await help("computer")` returns every call with its signature.
 

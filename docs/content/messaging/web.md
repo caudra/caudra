@@ -120,7 +120,7 @@ Each entry shows recipient, age, sender, and reason. Labels after the sender ide
 | Section | What to check or do |
 | --- | --- |
 | `Waiting for you` | A persistent agent needs a permission decision, answer, or sign-in. |
-| `Spent budgets` | A [budget](/docs/spaces/limits/#set-a-budget) is spent. Select `Raise the budget` to change it for good, or `Continue tomorrow`, `Continue next week`, or `Continue next month` to let the work wait until the budget starts over. |
+| `Spent budgets` | A [budget](/docs/spaces/limits/#set-a-budget) is spent. Select `Raise the budget` to change it for good, or `Continue tomorrow`, `Continue next week`, or `Continue next month` to let the work wait until the budget starts over. After `caudra serve` restarts, the inbox asks again. |
 | `Commissions to approve` | Select `Review` on `Needs approval` to read the full request, requester, assignee, and due date. Choose `Approve` or `Reject…`. The requester sees the required rejection reason. |
 | `Failed commissions` | Read the reason for failure or an assignee's decline. Select `Dismiss` under `⋯` to remove it. Requests you rejected stay out of this list. |
 | `Paused group work` | Check the group, publisher, message opening, and pause reason. `Retry` restores all attempts. `Cancel` under `⋯` gives up on the item, as in [group commands](/docs/messaging/topics/#join-and-manage-groups). Filter with `Paused`. |
@@ -166,7 +166,7 @@ Use these routes for inbox items:
 | `GET /api/inbox/<row>/review` | Held message `text`, `summary`, `revision`, and `token` |
 | `POST /api/inbox/<row>/decision` | Send `decision` set to `approve` or `reject` with the review's `token` and `revision`. |
 | `POST /api/inbox/work/<work>` | Send `action` set to `retry` or `cancel` with `revision` from the listed `work`. |
-| `POST /api/inbox/budget/<space>/later` | Let the work of a space wait until its spent budget starts over. Success returns `204`. |
+| `POST /api/inbox/budget/<space>/later` | Let the work of a space wait until its spent budget starts over. `<space>` is the ID in the item's `budget.space`. Success returns `204`. |
 | `POST /api/commissions/<id>/dismiss` | Remove a failed or declined commission. Success returns `204`. |
 
 To learn when the inbox may have changed, follow the `inbox` event on [`GET /api/events`](/docs/serve/events/#opening-events).
