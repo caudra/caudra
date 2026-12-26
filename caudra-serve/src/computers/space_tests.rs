@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use caudra_agent::StoredSession;
 use caudra_agent::tools::native::computer::wire::{AgentCall, AgentRequest, PROTOCOL_VERSION};
+use caudra_browser::codrive::RunEvent;
 use caudra_computer::fake::{CannedExec, FakeBackend};
 use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
@@ -59,6 +60,9 @@ const OS_ID: &[u8] = b"ubuntu\n";
 const UPGRADE_LINE: &[u8] = b"Unpacking libc6\n";
 const SKIPPED: &str = "skipped";
 const WAIT: Duration = Duration::from_secs(30);
+const RUN: &str = "run";
+const GOAL: &str = "File the report";
+const LEASE: u64 = 7;
 
 struct Rig {
     server: TestServer,
@@ -266,7 +270,7 @@ fn on_the_computer(action: &str, terminal: u64) -> Option<AgentRequest> {
         "preview" => json!({"request": {"action": "type", "name": NAME, "text": "x"}}),
         "act" => json!({"name": NAME, "observation": "seen", "element": "e1", "op": "click"}),
         "wait_for" => json!({"name": NAME, "role": "button", "label": "OK", "timeout_sec": 0}),
-        "drive" => json!({"name": NAME, "event": {"kind": "end", "run": "run"}}),
+        "drive" => json!({"name": NAME, "event": {"kind": "end", "run": RUN}}),
         "await_hand_back" => json!({"name": NAME, "hold": 1}),
         "await_control" => json!({"name": NAME, "control": 1}),
         "update_plan" | "update" => json!({"names": [NAME]}),
@@ -409,6 +413,31 @@ fn a_session_stops_waiting_for_a_computer_it_may_no_longer_use(access: Option<Ac
         .unwrap();
 
     assert!(controls.holds().borrow().is_empty());
+}
+
+#[test_case(None ; "no_longer_shared")]
+#[test_case(Some(Access::Read) ; "only_to_read")]
+fn a_session_ends_its_run_on_a_computer_it_may_no_longer_use(access: Option<Access>) {
+    let rig = Rig::start();
+    let (_, borrower, _) = rig.lent(Some(Access::Use));
+    let codrives = rig.server.server.computers().codrives();
+    let start = RunEvent::Start {
+        run: RUN.to_owned(),
+        goal: GOAL.to_owned(),
+    };
+    codrives
+        .on_run(rig.id(), Some(borrower.clone()), Some(LEASE), start)
+        .unwrap();
+    rig.share(access);
+
+    rig.answer(AgentCall {
+        session: Some(borrower),
+        lease: Some(LEASE),
+        ..from_space(GENERAL, on_the_computer("drive", 0).unwrap())
+    })
+    .unwrap();
+
+    assert!(!codrives.driven(rig.id()));
 }
 
 /// Without spaces to keep apart, the refusal still names what runs.

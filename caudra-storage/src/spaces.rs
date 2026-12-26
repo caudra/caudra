@@ -2014,9 +2014,10 @@ impl Spaces<'_> {
     }
 
     /// Gives `copy`, which a transfer made of `source`, the home that `source`
-    /// has here now, and its shares too when it `moved`. This happens once, so
-    /// that a repeat undoes no change made since. A source that nobody placed
-    /// here tells nothing, and the copy stays where its own machine put it.
+    /// has here now, and its shares too when it `moved`. This happens once, and
+    /// not after somebody moved or shared the copy, so that a late call undoes
+    /// no change. A source that nobody placed here tells nothing, and the copy
+    /// stays where its own machine put it.
     pub fn hand_on(
         &self,
         kind: ItemKind,
@@ -2028,11 +2029,13 @@ impl Spaces<'_> {
             let mut changed = connection.prepare_cached(
                 "SELECT 1 FROM space_revisions
                  WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = ?1
-                     AND change ->> '$.item' = ?2 AND actor = coalesce(?3, actor)",
+                     AND change ->> '$.item' = ?2
+                     AND (actor = coalesce(?3, actor)
+                          OR json_array_length(change, '$.before') > 0)",
             )?;
             let placed = changed.exists(params![kind.as_str(), source, None::<&str>])?;
-            let handed_on = changed.exists(params![kind.as_str(), copy, TRANSFER_ACTOR])?;
-            if !placed || handed_on {
+            let decided = changed.exists(params![kind.as_str(), copy, TRANSFER_ACTOR])?;
+            if !placed || decided {
                 return Ok(());
             }
             let mut rows = item_rows(connection, kind, source)?;
@@ -4647,9 +4650,9 @@ mod tests {
         assert_eq!(access(COMPUTER), Some(Access::Use));
     }
 
-    /// The machine reported the home of the copy already, so the first time changes nothing.
-    #[test]
-    fn a_home_is_handed_on_once() {
+    #[test_case(true; "by_a_repeat")]
+    #[test_case(false; "by_a_late_first_time")]
+    fn handing_on_a_home_undoes_no_later_move(handed_on_before: bool) {
         let (_directory, hub) = database();
         let [caudra, client] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
         let spaces = hub.spaces();
@@ -4664,8 +4667,16 @@ mod tests {
                 .unwrap();
         };
         place(COMPUTER, caudra);
-        place(OWN_COMPUTER, caudra);
-        hand_on();
+        spaces
+            .take_homes(
+                ItemKind::Computer,
+                &[(OWN_COMPUTER.to_owned(), caudra)].into(),
+                MACHINE,
+            )
+            .unwrap();
+        if handed_on_before {
+            hand_on();
+        }
         place(OWN_COMPUTER, client);
 
         hand_on();

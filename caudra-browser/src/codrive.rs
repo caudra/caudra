@@ -273,6 +273,11 @@ impl CoDrive {
         }
     }
 
+    /// The agent session whose run drives the tab, when a session's run does.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.run.as_ref()?.session.as_deref()
+    }
+
     /// The run that drives the tab.
     pub fn run_id(&self) -> Option<&str> {
         self.run.as_ref().map(|run| run.id.as_str())

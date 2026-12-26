@@ -37,7 +37,8 @@ pub(super) fn firewall(limits: &EffectiveLimits) -> Result<Option<Policy>, Compu
 }
 
 /// What lets a computer load `host` and every host below it, nothing for a host no computer
-/// reaches.
+/// reaches. The rules for a top-level domain stay, though no firewall takes them, so that a
+/// computer is refused instead of started without the websites below it.
 fn rules(host: &str) -> Vec<Rule> {
     let destination = destination(host);
     let rules = WEB_PORTS.map(|port| Rule {
@@ -47,10 +48,11 @@ fn rules(host: &str) -> Vec<Rule> {
         end_port: None,
         subdomains: is_host_name(destination),
     });
-    Policy::restricted(rules.to_vec())
-        .normalize()
-        .map(|review| review.policy.rules)
-        .unwrap_or_default()
+    match Policy::restricted(rules.to_vec()).normalize() {
+        Ok(review) => review.policy.rules,
+        Err(_) if is_host_name(&format!("www.{destination}")) => rules.to_vec(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Whether a computer with internet access reaches `host`.
@@ -122,10 +124,13 @@ mod tests {
     #[test_case(&[json!({"only": []})] ; "no_website")]
     #[test_case(&[json!({"only": ["example.com"]}), json!({"only": ["example.org"]})] ; "none_in_both")]
     #[test_case(&[json!({"only": ["localhost"]})] ; "none_a_computer_reaches")]
+    #[test_case(&[json!({"only": ["internal", "jira.corp.internal", "10.0.0.1"]})] ; "private_network")]
     fn empty_only_is_offline(lists: &[Value]) {
         assert_eq!(held_to(lists).unwrap(), Some(Policy::offline()));
     }
 
+    #[test_case(json!({"only": ["org"]}) ; "allowed_top_level_domain")]
+    #[test_case(json!({"only": ["example.com", "org"]}) ; "allowed_top_level_domain_beside_a_host")]
     #[test_case(json!({"except": ["com"]}) ; "top_level_domain")]
     #[test_case(json!({"except": ["1.1.1.1"]}) ; "public_address")]
     #[test_case(json!({"only": hosts(MAX_RULES / WEB_PORTS.len() + 1)}) ; "too_many_allowed")]
