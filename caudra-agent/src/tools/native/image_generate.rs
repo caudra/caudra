@@ -22,8 +22,8 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_config::spaces::{Price, SpaceContext};
 use caudra_providers::images::{
     GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImagePricing, ImageRequest, ImageSize,
-    ImageUsage, chat_cost, generate, image_cost, image_entry, image_pricing, resolve_backend,
-    select,
+    ImageUsage, chat_cost, generate, image_cost, image_entry, image_pricing, list_price_backend,
+    resolve_backend, select,
 };
 use caudra_providers::spending::{self, Charge};
 use caudra_providers::{AgentError, Billing, ImageMediaType, ImageSource, TokenUsage};
@@ -319,10 +319,9 @@ impl ImageGenerateCall {
             AgentError::Refused(refusal) => ToolError::from(ctx.space.refuse(*refusal)),
             error => ToolError::from(error.to_string()),
         })?;
-        let entry = image_entry(&spec.backend, &[&spec.model]);
-        if let Some(entry) = &entry {
+        if let Some(entry) = image_entry(&spec.backend, &[&spec.model]) {
             check_request(
-                entry,
+                &entry,
                 &spec,
                 self.raw_references.len(),
                 self.quality.as_deref(),
@@ -341,7 +340,7 @@ impl ImageGenerateCall {
             references: &references,
             seed: self.seed,
         };
-        admit(&ctx.space, &spec, entry.as_ref()).await?;
+        admit(&ctx.space, &spec).await?;
         let mut booking = Booking::new(ctx, &endpoint, &request);
         let generated = generate(&endpoint, &request, &booking.accepted)
             .await
@@ -364,14 +363,13 @@ impl ImageGenerateCall {
     }
 }
 
-/// Asks `space` whether `spec` may be sent a request now, at the price its
-/// `entry` lists.
-async fn admit(
-    space: &SpaceContext,
-    spec: &ImageSpec,
-    entry: Option<&ImageModel>,
-) -> Result<(), ToolError> {
-    let price = match entry.map(|entry| image_pricing(entry, Timestamp::now())) {
+/// Asks `space` whether `spec` may be sent a request now, at its list price.
+async fn admit(space: &SpaceContext, spec: &ImageSpec) -> Result<(), ToolError> {
+    let entry = image_entry(list_price_backend(&spec.backend), &[&spec.model]);
+    let price = match entry
+        .as_ref()
+        .map(|entry| image_pricing(entry, Timestamp::now()))
+    {
         None | Some(ImagePricing::Subscription | ImagePricing::Unknown) => Price::Unknown,
         Some(_) => Price::Known,
     };
@@ -453,7 +451,7 @@ impl<'a> Booking<'a> {
         let ended = Timestamp::now();
         let cost = |billing| {
             let models = [answered, self.model];
-            let backend = &self.endpoint.backend;
+            let backend = list_price_backend(&self.endpoint.backend);
             image_cost(backend, &models, self.quality, usage, billing, ended)
         };
         let tokens = TokenUsage {
@@ -845,13 +843,13 @@ mod tests {
         );
     }
 
-    fn endpoint(billing: Billing) -> ImageEndpoint {
+    fn endpoint() -> ImageEndpoint {
         ImageEndpoint {
             backend: "bfl".to_owned(),
             wire: ImageWire::Bfl,
             base_url: "https://api.bfl.ai/v1".to_owned(),
             headers: Vec::new(),
-            billing,
+            billing: Billing::Api,
             provider_account: String::new(),
         }
     }
@@ -871,7 +869,7 @@ mod tests {
     #[test_case(true, 1; "accepted_then_dropped_is_booked_once")]
     fn a_dropped_generation_books_only_what_was_accepted(accepted: bool, booked: usize) {
         let ctx = stub_ctx(&AgentMode::Build);
-        let endpoint = endpoint(Billing::Api);
+        let endpoint = endpoint();
         let request = request();
         let booking = Booking::new(&ctx, &endpoint, &request);
         booking.accepted.store(accepted, Ordering::Release);
@@ -888,7 +886,7 @@ mod tests {
     #[test]
     fn a_finished_generation_is_booked_once_with_what_it_used() {
         let ctx = stub_ctx(&AgentMode::Build);
-        let endpoint = endpoint(Billing::Api);
+        let endpoint = endpoint();
         let request = request();
         let mut booking = Booking::new(&ctx, &endpoint, &request);
         booking.accepted.store(true, Ordering::Release);
@@ -914,18 +912,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_space_pays_the_list_prices_of_an_image_a_plan_covers() {
+    #[test_case("chatgpt", "gpt-image-2.5-flare", "openai", 1_056; "a_plan_without_prices")]
+    #[test_case("bfl", "flux-2-pro", "bfl", 0; "a_backend_that_names_no_tokens")]
+    fn a_space_pays_the_list_prices_of_an_image_a_plan_covers(
+        backend: &str,
+        model: &str,
+        listed_by: &str,
+        output_tokens: u32,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let state = StateDir::from_path(directory.path().to_path_buf());
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.space = SpaceContext::enter(&state, None, GENERAL).unwrap();
-        let endpoint = endpoint(Billing::Subscription);
-        let request = request();
+        let endpoint = ImageEndpoint {
+            backend: backend.to_owned(),
+            billing: Billing::Subscription,
+            ..endpoint()
+        };
+        let request = ImageRequest { model, ..request() };
         let mut booking = Booking::new(&ctx, &endpoint, &request);
         let usage = ImageUsage {
             images: 1,
             output_pixels: USUAL_PIXELS,
+            output_tokens,
             chat: TokenUsage {
                 input: 1_000,
                 output: 200,
@@ -933,7 +942,7 @@ mod tests {
             },
             ..ImageUsage::default()
         };
-        let (cost, charge) = booking.book(request.model, &usage);
+        let (cost, charge) = booking.book(model, &usage);
         smol::block_on(charge.settled());
 
         let spent = SessionDatabase::open_state(&state)
@@ -942,30 +951,28 @@ mod tests {
             .spend(&[GENERAL].into(), 0..u32::MAX.into())
             .unwrap();
         assert_eq!(cost, ImageCost::Subscription);
-        let models = [request.model];
-        let image = image_cost(
-            &endpoint.backend,
-            &models,
-            None,
-            &usage,
-            Billing::Api,
-            Timestamp::now(),
-        );
+        let now = Timestamp::now();
+        let image = image_cost(listed_by, &[model], None, &usage, Billing::Api, now);
         let (image, chat) = (image.usd().unwrap(), chat_cost(&usage.chat).unwrap());
         assert!(image > 0.0 && chat > 0.0);
-        let tokens = u64::from(tokens_of_pixels(USUAL_PIXELS)) + usage.chat.context_tokens();
+        let drawn = match output_tokens {
+            0 => tokens_of_pixels(USUAL_PIXELS),
+            tokens => tokens,
+        };
+        let tokens = u64::from(drawn) + usage.chat.context_tokens();
         assert_eq!(spent, SpaceSpend::new(image + chat, tokens));
     }
 
-    #[test_case(serde_json::json!({"models": {"images": {"only": ["openai/*"]}}}), false; "a_model_the_space_blocks")]
-    #[test_case(serde_json::json!({"budget": {"usd": 1.0, "per": "day"}}), false; "a_model_nobody_can_price")]
-    #[test_case(serde_json::json!({"budget": {"tokens": 1, "per": "day"}}), true; "a_budget_in_tokens")]
-    fn a_space_decides_which_image_models_are_asked(limits: Value, sent: bool) {
+    #[test_case("bfl/nobody-lists-this", serde_json::json!({"models": {"images": {"only": ["openai/*"]}}}), false; "a_model_the_space_blocks")]
+    #[test_case("bfl/nobody-lists-this", serde_json::json!({"budget": {"usd": 1.0, "per": "day"}}), false; "a_model_nobody_can_price")]
+    #[test_case("bfl/nobody-lists-this", serde_json::json!({"budget": {"tokens": 1, "per": "day"}}), true; "a_budget_in_tokens")]
+    #[test_case("chatgpt/gpt-image-2.5-flare", serde_json::json!({"budget": {"usd": 1.0, "per": "day"}}), true; "a_model_of_a_plan")]
+    fn a_space_decides_which_image_models_are_asked(spec: &str, limits: Value, sent: bool) {
         let space = SpaceContext::detached()
             .with_limits(PROMPT, serde_json::from_value(limits).unwrap())
             .unwrap();
-        let spec = ImageSpec::new("bfl", "nobody-lists-this");
-        assert_eq!(smol::block_on(admit(&space, &spec, None)).is_ok(), sent);
+        let spec: ImageSpec = spec.parse().unwrap();
+        assert_eq!(smol::block_on(admit(&space, &spec)).is_ok(), sent);
     }
 
     #[test]

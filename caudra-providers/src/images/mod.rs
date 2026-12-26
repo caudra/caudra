@@ -22,7 +22,9 @@ pub use backend::{
     backend_status, choices, images_available, resolve_backend, select,
 };
 pub use caudra_models::{ImageModel, ImagePricing};
-pub use pricing::{ImageCost, image_cost, image_entry, image_pricing, price_summary};
+pub use pricing::{
+    ImageCost, image_cost, image_entry, image_pricing, list_price_backend, price_summary,
+};
 pub use responses::chat_cost;
 pub use size::{ImageSize, SizeTier};
 

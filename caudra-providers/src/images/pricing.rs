@@ -1,6 +1,7 @@
 //! What an image call costs. A cost the backend reports wins; otherwise the
 //! price comes from the `image_models` table of the model file.
 
+use caudra_config::images::{ImageBackendPreset, ImageCredential};
 use caudra_models::{ImageModel, ImagePricing};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,15 @@ pub fn image_entry(backend: &str, models: &[&str]) -> Option<ImageModel> {
             .max_by_key(|entry| entry.id.len())
             .cloned()
     })
+}
+
+/// The backend whose prices are the list prices of `backend`. A subscription
+/// has none of its own, so the API of its provider counts.
+pub fn list_price_backend(backend: &str) -> &str {
+    match ImageBackendPreset::find(backend).map(|preset| preset.credential) {
+        Some(ImageCredential::Subscription { provider }) => provider,
+        _ => backend,
+    }
 }
 
 /// What a call that ended at `at` cost, priced at the rates in force then.
