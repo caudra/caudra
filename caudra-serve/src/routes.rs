@@ -15,7 +15,6 @@ use caudra_integrations::Hub;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
 use caudra_storage::id::{Node as NodeKind, canonical_id};
-use caudra_storage::spaces::is_divided;
 use http::header::InvalidHeaderValue;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
@@ -29,7 +28,7 @@ use hyper::ext::Protocol;
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::{task, time};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{Action, Requester, Resource, Target, authorize};
@@ -42,8 +41,8 @@ use crate::apps::{self, AppFrames};
 use crate::assets::pages;
 use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
-    Principal, SocketScope, request_host, require_cli, require_credential, require_known_host,
-    require_same_origin,
+    Principal, SocketScope, person_only, request_host, require_cli, require_credential,
+    require_known_host, require_same_origin,
 };
 use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, VIEWER_TICKET_PATH};
 use crate::commissions;
@@ -528,21 +527,15 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
     }
 }
 
-/// Refuses a session once this machine has a space besides General, because
-/// these routes show every space.
+/// [`person_only`] for the routes of the hub that show the messages of every space.
 async fn require_mail_owner(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if auth::caller(&state, &request).session.is_some() {
-        let state_dir = state.state_dir.clone();
-        let divided = task::spawn_blocking(move || is_divided(&state_dir)).await;
-        if !matches!(divided, Ok(Ok(false))) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-    }
-    next.run(request).await
+    let caller = auth::caller(&state, &request);
+    request.extensions_mut().insert(caller);
+    person_only(State(state.state_dir.clone()), request, next).await
 }
 
 /// The process of its node `uri` selects, if it selects one.

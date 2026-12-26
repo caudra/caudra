@@ -32,7 +32,7 @@ use crate::sessions::{
     query_uses, to_i64,
 };
 use crate::topics::{MAX_TOPIC_BYTES, parse_topic};
-use crate::{StateDir, StorageError};
+use crate::{StateClass, StateDir, StorageError};
 use limits::{Limits, LimitsError, MICROS_PER_USD};
 
 /// The baseline above every space. No work happens in it, and nothing lives
@@ -855,7 +855,7 @@ pub struct Spaces<'a> {
 
 /// Whether the machine of `state_dir` has a space besides General.
 pub fn is_divided(state_dir: &StateDir) -> Result<bool, SpaceError> {
-    match SessionDatabase::open_with_spaces(state_dir)? {
+    match SessionDatabase::open_with_spaces(&state_dir.for_class(StateClass::Persistent))? {
         Some(database) => Ok(database.spaces().tree()?.is_divided()),
         None => Ok(false),
     }
@@ -2914,7 +2914,11 @@ mod tests {
 
         space(&database, NAME, GENERAL);
 
-        assert!(is_divided(&state).unwrap());
+        let volatile = tempdir().unwrap();
+        let ephemeral = StateDir::split(volatile.path().into(), directory.path().into());
+        for state in [state, ephemeral] {
+            assert!(is_divided(&state).unwrap());
+        }
         assert_eq!(settled(), None);
     }
 

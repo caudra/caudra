@@ -17,6 +17,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 #[cfg(caudra_computers)]
 use caudra_storage::sessions::{holds_session_lease, process_started};
+use caudra_storage::spaces::is_divided;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -1221,8 +1222,8 @@ pub(crate) async fn person_only(
         .get::<Caller>()
         .is_some_and(|caller| caller.session.is_some());
     if agent {
-        let general = calling_space(&state_dir, None, CallerSpace::default()).await;
-        if general.map_or(true, |general| general.held().tree().is_divided()) {
+        let divided = spawn_blocking(move || is_divided(&state_dir)).await;
+        if !matches!(divided, Ok(Ok(false))) {
             tracing::debug!(route = route(&request), "{PERSON_ONLY_REFUSED}");
             return (StatusCode::FORBIDDEN, PERSON_ONLY).into_response();
         }
