@@ -3,7 +3,7 @@
 //! them with, and `/api/messaging/status`, the setup check as the hub sees
 //! it. Refusals answer `{"reason"}` as the mail endpoints do.
 
-use std::path::Path as FilePath;
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use caudra_storage::agents::{
 use caudra_storage::id::{AgentId, Node, PeerName, SpaceId, canonical_id, canonical_slug};
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, StoredInboundPolicy, StoredMode};
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{GENERAL, SpaceError, scoped, split_scoped};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::Client;
-use crate::link::{MAIL_OFF, local_hub, now_ms};
+use crate::link::{MAIL_OFF, below, local_hub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
 use crate::workbench::page::encoded;
@@ -100,7 +101,26 @@ pub struct CreateAgent {
 #[serde(deny_unknown_fields)]
 pub struct EditAgent {
     pub revision: u32,
-    pub definition: AgentDefinition,
+    pub definition: EditedDefinition,
+}
+
+/// Limits left out keep those the agent has, because a program from before
+/// limits drops what it cannot read. Empty ones lift them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditedDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limits: Option<Limits>,
+    #[serde(flatten)]
+    rest: AgentDefinition,
+}
+
+impl From<AgentDefinition> for EditedDefinition {
+    fn from(mut definition: AgentDefinition) -> Self {
+        Self {
+            limits: Some(mem::take(&mut definition.limits)),
+            rest: definition,
+        }
+    }
 }
 
 /// Binds the retired `alias`, whose tombstone names `old`, to the agent the
@@ -232,7 +252,7 @@ async fn create(
         }
         None => {
             let node = node.clone();
-            tokio::task::spawn_blocking(move || space_on(&state, &node, cwd.as_ref()))
+            tokio::task::spawn_blocking(move || space_on(&state, &node, &cwd))
                 .await
                 .map_err(MailError::internal)?
                 .map_err(MailError::internal)?
@@ -261,13 +281,13 @@ async fn create(
 
 /// The space of the project that the folder `cwd` is in on the linked machine
 /// `node`, or General when the machine told the hub of none. Blocks.
-fn space_on(state: &StateDir, node: &str, cwd: &FilePath) -> Result<SpaceId, ProjectRegistryError> {
+fn space_on(state: &StateDir, node: &str, cwd: &str) -> Result<SpaceId, ProjectRegistryError> {
     let database = SessionDatabase::open_state(state)?;
     let registry = database.project_registry();
     let around = registry
         .node_bindings(Some(node))?
         .into_iter()
-        .filter(|folder| cwd.starts_with(&folder.display_path))
+        .filter(|folder| below(cwd, &folder.display_path))
         .filter_map(|folder| Some((folder.display_path.len(), folder.decision.project?)))
         .max_by_key(|(length, _)| *length);
     around.map_or(Ok(GENERAL), |(_, project)| registry.home(project))
@@ -278,9 +298,17 @@ async fn edit(
     Path(id): Path<String>,
     Json(request): Json<EditAgent>,
 ) -> Result<Json<AgentView>, MailError> {
-    let definition = checked(request.definition)?;
+    let EditedDefinition { limits, rest } = request.definition;
+    let keeps_limits = limits.is_none();
+    let mut definition = checked(AgentDefinition {
+        limits: limits.unwrap_or_default(),
+        ..rest
+    })?;
     let view = registry(&service(&state)?, move |registry| {
         let agent = named(registry, &id)?;
+        if keeps_limits && let Some(current) = registry.current(&agent)? {
+            definition.limits = current.definition.limits;
+        }
         registry.update(&agent, request.revision, &definition, now_ms())?;
         view(registry, &agent)
     })
@@ -609,11 +637,19 @@ mod tests {
     const NODE: &str = "studio";
     const OUTER: &str = "/work";
     const INNER: &str = "/work/app";
+    const WINDOWS_OUTER: &str = "C:\\work";
+    const WINDOWS_INNER: &str = "C:\\work\\app";
+    const WINDOWS_FOLDER: &str = "C:\\work\\app\\src";
 
     /// The registry lists the folders by their IDs, so either may come last.
-    #[test_case([OUTER, INNER]; "listed_last")]
-    #[test_case([INNER, OUTER]; "listed_first")]
-    fn an_agent_works_in_the_space_of_the_nearest_project(folders: [&str; 2]) {
+    #[test_case([OUTER, INNER], INNER, INNER; "listed_last")]
+    #[test_case([INNER, OUTER], INNER, INNER; "listed_first")]
+    #[test_case([WINDOWS_OUTER, WINDOWS_INNER], WINDOWS_INNER, WINDOWS_FOLDER; "on_windows")]
+    fn an_agent_works_in_the_space_of_the_nearest_project(
+        folders: [&str; 2],
+        nearest: &str,
+        cwd: &str,
+    ) {
         let directory = private_dir();
         let state = StateDir::from_path(directory.path().to_owned());
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -635,13 +671,13 @@ mod tests {
                 updated_ms: 0,
             };
             registry.upsert_node_binding(&bound).unwrap();
-            if folder == INNER {
+            if folder == nearest {
                 (database.spaces())
                     .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
                     .unwrap();
             }
         }
 
-        assert_eq!(space_on(&state, NODE, FilePath::new(INNER)).unwrap(), space);
+        assert_eq!(space_on(&state, NODE, cwd).unwrap(), space);
     }
 }

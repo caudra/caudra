@@ -101,7 +101,8 @@ pub const AGENT_BINDING_REQUIRED: &str =
     "This messaging name belongs to a persistent agent's bound conversation";
 pub const ALIAS_KEPT_FOR_HOLDER: &str =
     "Mail waits under this messaging name for the session that held it before";
-pub const ALIAS_NUMBERED: &str = "This session moved to a space where another session has this messaging name, so it got the name with a number";
+/// Precedes the name that the session has instead.
+pub const ALIAS_NUMBERED: &str = "After a move between spaces another session has this messaging name. This session now has the name";
 pub const INVALID_SETTLEMENT: &str = "The settlement does not belong to this endpoint or delivery";
 const DEAD_LETTER: &str =
     "The recipient did not admit the message within the delivery attempt limit";
@@ -864,6 +865,9 @@ enum Refusal {
     /// Pinned to another machine or held by another live session there,
     /// whose label it names.
     Held(String),
+    /// Another session has it since a move between spaces. This one has the
+    /// name it holds instead.
+    Numbered(String),
     Store(String),
     Policy(&'static str),
 }
@@ -873,6 +877,7 @@ impl Refusal {
         match self {
             Self::Policy(reason) => reason.into(),
             Self::Held(holder) => format!("{ALIAS_HELD} {holder}"),
+            Self::Numbered(name) => format!("{ALIAS_NUMBERED} {name}"),
             Self::Store(error) => {
                 warn!(%error, "messaging name not claimed");
                 HUB_STORE.into()
@@ -1386,6 +1391,7 @@ impl<S: MailStore> MailConnection<S> {
                         }
                         if receipt.status == STATUS_REFUSED {
                             state.offered.remove(&token.row);
+                            state.deadlines.notify(usize::MAX);
                         }
                     }
                     let _ = pending.answer.try_send(receipt);
@@ -2105,6 +2111,7 @@ impl<S: MailStore> RouterState<S> {
                             .is_some_and(|admission| admission.token == token.nonce) =>
                     {
                         self.store.reject(token.row, reason, now)?;
+                        self.deadlines.notify(usize::MAX);
                     }
                     None if self.store.outcome(token.row)?.is_some_and(|outcome| {
                         outcome.agent == token.agent && outcome.kind == OutcomeKind::Rejected
@@ -2191,6 +2198,16 @@ impl<S: MailStore> RouterState<S> {
     ) -> Result<AgentPin, Refusal> {
         let (session, advertised) = identity;
         let node = self.endpoints[&endpoint].node.id.clone();
+        let space = split_scoped(alias).0;
+        let held = self.store.held_by(session).map_err(Refusal::Store)?;
+        if let Some(spaces) = self.store.spaces()
+            && held.iter().any(|held| split_scoped(&held.alias).0 != space)
+        {
+            // Only its roster tells that a session of a linked machine moved.
+            spaces
+                .follow_session(&node, session, space)
+                .map_err(|error| Refusal::Store(error.to_string()))?;
+        }
         if matches!(
             self.store.resolve(alias, None).map_err(Refusal::Store)?,
             Resolution::Retired { .. }
@@ -2248,10 +2265,8 @@ impl<S: MailStore> RouterState<S> {
             }
             owner => {
                 let holder = self.store.holder(&pin.agent).map_err(Refusal::Store)?;
-                if owner.is_none()
-                    && let Some(reason) = self.kept_for(&pin, holder, session)?
-                {
-                    return Err(Refusal::Policy(reason));
+                if owner.is_none() {
+                    self.kept_for(&pin, holder, session)?;
                 }
                 if holder != Some(session) {
                     self.store
@@ -2271,35 +2286,46 @@ impl<S: MailStore> RouterState<S> {
         }
     }
 
-    /// Why `pin`'s name stays with `holder`, a session other than `session`.
-    /// Mail waits for it under a generated name, which a session that derives
-    /// the same name later must never read. Or a move into the holder's space
-    /// gave `session` this name with a number, under which its own mail waits.
+    /// Refuses `session` the name of `pin` while it stays with `holder`,
+    /// another session. Mail waits for it under a generated name, which a
+    /// session that derives the same name later must never read. Or a move gave
+    /// `session` this name with a number, under which its own mail waits.
     fn kept_for(
         &mut self,
         pin: &AgentPin,
         holder: Option<SessionId>,
         session: SessionId,
-    ) -> Result<Option<&'static str>, Refusal> {
+    ) -> Result<(), Refusal> {
         if holder == Some(session) {
-            return Ok(None);
+            return Ok(());
         }
         if pin.generated && self.store.counts(&pin.agent).map_err(Refusal::Store)?.agent > 0 {
-            return Ok(Some(ALIAS_KEPT_FOR_HOLDER));
+            return Err(Refusal::Policy(ALIAS_KEPT_FOR_HOLDER));
         }
-        if holder.is_none() || !self.tree().map_err(Refusal::Store)?.is_divided() {
+        if holder.is_some()
+            && let Some(name) = self.numbered(&pin.alias, session)?
+        {
+            return Err(Refusal::Numbered(name));
+        }
+        Ok(())
+    }
+
+    /// The name with a number that a move between spaces gave `session` in
+    /// place of `alias`, unless the session answers to it.
+    fn numbered(&mut self, alias: &str, session: SessionId) -> Result<Option<String>, Refusal> {
+        if !self.tree().map_err(Refusal::Store)?.is_divided() {
             return Ok(None);
         }
         let own = self.store.held_by(session).map_err(Refusal::Store)?;
-        let numbered = own.iter().any(|own| {
+        let numbered = own.iter().find(|own| {
             !self.owners.contains_key(&own.alias)
                 && own
                     .alias
-                    .strip_prefix(&pin.alias)
+                    .strip_prefix(alias)
                     .and_then(|suffix| suffix.strip_prefix('-'))
                     .is_some_and(|number| number.parse::<u32>().is_ok())
         });
-        Ok(numbered.then_some(ALIAS_NUMBERED))
+        Ok(numbered.map(|own| split_scoped(&own.alias).1.to_owned()))
     }
 
     /// Reserves `alias` for `session` of `endpoint` before its roster shows
@@ -2348,9 +2374,7 @@ impl<S: MailStore> RouterState<S> {
             return None;
         }
         let holder = self.store.holder(&pin.agent).ok()?;
-        if self.kept_for(&pin, holder, session).ok()?.is_some() {
-            return None;
-        }
+        self.kept_for(&pin, holder, session).ok()?;
         if holder != Some(session) {
             self.store.hold(&pin.agent, session).ok()?;
         }
@@ -2501,27 +2525,21 @@ impl<S: MailStore> RouterState<S> {
                         returned.push(pin);
                     }
                 }
-                Err(Refusal::Held(holder)) => {
-                    conflicts.insert(alias.clone());
-                    if !known_conflicts.contains(alias) {
-                        notices.push(MailFrame::Conflict {
-                            session: peer.session_id,
-                            handle: split_scoped(alias).1.to_owned(),
-                            holder,
-                        });
-                    }
-                }
-                Err(Refusal::Policy(reason)) => {
-                    conflicts.insert(alias.clone());
-                    if !known_conflicts.contains(alias) {
-                        notices.push(MailFrame::Conflict {
-                            session: peer.session_id,
-                            handle: split_scoped(alias).1.to_owned(),
-                            holder: reason.into(),
-                        });
-                    }
-                }
                 Err(Refusal::Store(error)) => warn!(%error, alias, "messaging name not read"),
+                Err(refusal) => {
+                    conflicts.insert(alias.clone());
+                    if !known_conflicts.contains(alias) {
+                        let numbered = self.numbered(alias, peer.session_id).ok().flatten();
+                        notices.push(MailFrame::Conflict {
+                            session: peer.session_id,
+                            handle: split_scoped(alias).1.to_owned(),
+                            holder: match numbered.map_or(refusal, Refusal::Numbered) {
+                                Refusal::Held(holder) => holder,
+                                refusal => refusal.reason(),
+                            },
+                        });
+                    }
+                }
             }
         }
         let Some(linked) = self.endpoints.get_mut(&endpoint) else {
@@ -4566,9 +4584,13 @@ mod tests {
 
         /// Asks the hub as its owner.
         fn ask(&self, request: MailCommand) -> smol::Task<CommandAnswer> {
+            self.ask_as(MailActor::Owner, request)
+        }
+
+        fn ask_as(&self, actor: MailActor, request: MailCommand) -> smol::Task<CommandAnswer> {
             let router = self.caller.connection.router.clone();
             let command = MailCommand::As {
-                actor: MailActor::Owner,
+                actor,
                 request: Box::new(request),
             };
             smol::spawn(async move { router.command(node(HUB), command).await })
@@ -5607,6 +5629,21 @@ mod tests {
     }
 
     #[test]
+    fn a_session_of_a_linked_machine_gets_its_outcome_in_the_space_it_moved_to() {
+        let mut fixture = Divided::new();
+        fixture.admit_caller(Some(WAKEABLE_ALIAS));
+        let (commission, _) = fixture
+            .caller
+            .request_of(&fixture.owner, &fixture.address());
+
+        fixture.caller.roster(Some(WAKEABLE_ALIAS));
+        fixture.outcome_of(&fixture.owner, commission);
+
+        let outcome = fixture.caller.take();
+        assert!(outcome.commission.unwrap().finish.is_some());
+    }
+
+    #[test]
     fn an_outcome_for_a_retired_requester_is_recorded_in_the_space_it_worked_in() {
         let mut fixture = Divided::new();
         fixture.admit_caller(Some(WAKEABLE_ALIAS));
@@ -5726,8 +5763,9 @@ mod tests {
         assert_eq!(registered(private), 1);
     }
 
-    #[test]
-    fn a_moved_session_takes_its_numbered_name_rather_than_that_of_another() {
+    #[test_case(false; "that_left")]
+    #[test_case(true; "that_is_live")]
+    fn a_moved_session_takes_its_numbered_name_rather_than_that_of_another(live: bool) {
         let fixture = Divided::new();
         let moved = route(&fixture.caller.route.host);
         let derived = |route: &Route, space, handle: &str| PeerInfo {
@@ -5735,37 +5773,36 @@ mod tests {
             space,
             ..peer(route, Some(handle))
         };
+        let other = derived(&fixture.caller.route, None, MISSING_ALIAS);
         fixture.caller.receive(MailFrame::roster(vec![
-            derived(&fixture.caller.route, None, MISSING_ALIAS),
+            other.clone(),
             derived(&moved, Some(fixture.private), MISSING_ALIAS),
         ]));
         let database = fixture.save(moved.session, Some(fixture.private));
-        fixture.caller.receive(MailFrame::roster(Vec::new()));
+        let list = |handle: Option<&str>| {
+            let mut peers = Vec::from_iter(live.then(|| other.clone()));
+            peers.extend(handle.map(|handle| derived(&moved, None, handle)));
+            fixture.caller.receive(MailFrame::roster(peers));
+        };
+        list(None);
         database
             .spaces()
             .move_sessions(&[moved.session], GENERAL, HUB)
             .unwrap();
 
-        fixture.caller.receive(MailFrame::roster(vec![derived(
-            &moved,
-            None,
-            MISSING_ALIAS,
-        )]));
+        list(Some(MISSING_ALIAS));
 
+        let numbered = format!("{MISSING_ALIAS}-2");
         match fixture.caller.next() {
             MailFrame::Conflict { handle, holder, .. } => {
-                assert_eq!(
-                    (handle.as_str(), holder.as_str()),
-                    (MISSING_ALIAS, ALIAS_NUMBERED)
-                );
+                assert_eq!(handle, MISSING_ALIAS);
+                assert_eq!(holder, format!("{ALIAS_NUMBERED} {numbered}"));
             }
             frame => panic!("expected a conflict, got {frame:?}"),
         }
-        let numbered = format!("{MISSING_ALIAS}-2");
-        fixture
-            .caller
-            .receive(MailFrame::roster(vec![derived(&moved, None, &numbered)]));
-        assert_eq!(fixture.caller.handles(), [(moved.target(), Some(numbered))]);
+        list(Some(&numbered));
+        let handles = fixture.caller.handles();
+        assert!(handles.contains(&(moved.target(), Some(numbered))));
     }
 
     #[test]
@@ -5813,8 +5850,38 @@ mod tests {
         assert_eq!(received.sender.name, LABEL);
         let receipt = receipt_of(smol::block_on(sent));
         assert_eq!(receipt.recipients[0].handle.as_deref(), Some(FULL_ALIAS));
-        let with = LogChannel::With { handle: to.into() };
-        assert_eq!(fixture.owner_log(with).len(), 1);
+        let with = |handle: &str| {
+            let handle = handle.to_owned();
+            fixture.owner_log(LogChannel::With { handle }).len()
+        };
+        assert_eq!((with(to), with(&format!("General/{ALIAS}"))), (1, 0));
+    }
+
+    /// The owner and a session in General share a script's keys, so what the
+    /// session repeats may have gone to another space.
+    #[test]
+    fn a_repeat_from_general_names_no_session_of_another_space() {
+        let fixture = Divided::new();
+        let send = MailCommand::Send {
+            from: LABEL.into(),
+            to: ALIAS.into(),
+            text: TEXT.into(),
+            key: Some(RETRY_KEY.into()),
+            quiet: false,
+        };
+        let sent = fixture.ask(send.clone());
+        fixture.owner.take();
+        let sent = receipt_of(smol::block_on(sent));
+        let session = MailActor::Session {
+            session: fixture.caller.route.session,
+            space: GENERAL,
+        };
+
+        let repeated = receipt_of(smol::block_on(fixture.ask_as(session, send)));
+
+        assert_eq!(repeated.message_id, sent.message_id);
+        assert_eq!(sent.recipients[0].title, NAME);
+        assert_eq!(repeated.recipients[0].title, handle_address(ALIAS));
     }
 
     #[test]
@@ -5846,6 +5913,7 @@ mod tests {
         };
         assert_eq!(topics("ci.*"), [TOPIC, FULL_TOPIC, FULL_TOPIC]);
         assert_eq!(topics("laptop/ci.*"), [FULL_TOPIC, FULL_TOPIC]);
+        assert_eq!(topics("General/ci.*"), [TOPIC]);
     }
 
     #[test]
@@ -7201,10 +7269,13 @@ mod tests {
         assert!(recipient.frames.is_empty());
     }
 
-    /// A session titled [`TITLE`] with `controls`, after its hub said a
-    /// session on another machine holds the name it answered to.
+    /// A session titled [`TITLE`] with `controls`, after its hub said that
+    /// `holder` has the name it answered to.
     #[cfg(unix)]
-    fn after_conflict(controls: Option<StoredPeerControls>) -> (TempDir, PeerHost, PeerSession) {
+    fn after_conflict(
+        controls: Option<StoredPeerControls>,
+        holder: String,
+    ) -> (TempDir, PeerHost, PeerSession) {
         let directory = directory();
         let host = PeerHost::unlinked_in(directory.path().to_owned(), Arc::default()).unwrap();
         let session = host
@@ -7226,7 +7297,7 @@ mod tests {
             .send(MailFrame::Conflict {
                 session: session.session_id(),
                 handle: TITLED_ALIAS.into(),
-                holder: node(NODE).label,
+                holder,
             })
             .unwrap();
         drop(to_node);
@@ -7245,7 +7316,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn conflicting_derived_name_moves_to_next_candidate() {
-        let (_directory, _host, session) = after_conflict(None);
+        let (_directory, _host, session) = after_conflict(None, node(NODE).label);
         assert_eq!(session.handle().as_deref(), Some(SECOND_TITLED_ALIAS));
         assert_eq!(
             session.controls().derived_handle.as_deref(),
@@ -7256,13 +7327,29 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn conflicting_chosen_name_stays() {
-        let (_directory, _host, session) = after_conflict(Some(StoredPeerControls {
-            handle: Some(TITLED_ALIAS.into()),
-            ..StoredPeerControls::default()
-        }));
+        let (_directory, _host, session) = after_conflict(chosen_name(), node(NODE).label);
         assert_eq!(session.handle().as_deref(), Some(TITLED_ALIAS));
         assert_eq!(session.controls().handle.as_deref(), Some(TITLED_ALIAS));
         assert_eq!(session.controls().derived_handle, None);
+    }
+
+    /// Its mail waits under the name with a number, which its title may spell
+    /// no longer.
+    #[cfg(unix)]
+    #[test_case(None; "a_name_from_a_title")]
+    #[test_case(chosen_name(); "a_chosen_name")]
+    fn a_session_answers_to_the_name_a_move_gave_it(controls: Option<StoredPeerControls>) {
+        let given = format!("{ALIAS_NUMBERED} {WAKEABLE_ALIAS}");
+        let (_directory, _host, session) = after_conflict(controls, given);
+        assert_eq!(session.handle().as_deref(), Some(WAKEABLE_ALIAS));
+    }
+
+    #[cfg(unix)]
+    fn chosen_name() -> Option<StoredPeerControls> {
+        Some(StoredPeerControls {
+            handle: Some(TITLED_ALIAS.into()),
+            ..StoredPeerControls::default()
+        })
     }
 
     /// Who names which cause for the message it sends.

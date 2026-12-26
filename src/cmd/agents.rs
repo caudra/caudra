@@ -130,12 +130,13 @@ fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result
             if enable || disable {
                 changed.enabled = enable;
             }
+            let limits = changed.limits.clone();
             let request = EditAgent {
                 revision: revision.unwrap_or(current.revision),
-                definition: changed,
+                definition: changed.into(),
             };
             let saved = edit_agent(state, &target.agent, &request)?;
-            check_saved(&saved, &request.definition.limits)?;
+            check_saved(&saved, &limits)?;
             (saved, target.json)
         }
         AgentAction::Pause(target) => lifecycle(state, target, LifecycleChange::Pause)?,

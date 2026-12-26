@@ -37,7 +37,7 @@ use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef, SpaceId};
 use caudra_storage::mail_journal::{MailJournal, WokenAgent};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
-    MessageSender, NewMessage, REQUEST_EXPIRED, WorkState, Worker,
+    MessageSender, NewMessage, REQUEST_EXPIRED, REQUEST_UNDELIVERED, WorkState, Worker,
 };
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::DecidedBy;
@@ -132,6 +132,7 @@ const WAKES_PER_HOUR: NonZeroU32 = NonZeroU32::new(60).unwrap();
 const REQUESTER_ALIAS: &str = "peer_planner";
 const COMMISSION_KEY: &str = "nightly-fix";
 const HOLD_INBOUND: &str = "hold";
+const REFUSE_INBOUND: &str = "refuse";
 const REJECTION: &str = "Not this week";
 const DECLINE_REASON: &str = "Out of scope for this agent";
 const UNKNOWN_COMMISSION: &str = "com_01m74j70wseejvse8rx38arjz7";
@@ -1862,7 +1863,8 @@ fn an_edit_naming_a_stale_revision_conflicts() {
             definition: AgentDefinition {
                 model: Some(CHANGED_MODEL.to_owned()),
                 ..machine.definition()
-            },
+            }
+            .into(),
         };
         rig.send(
             Method::PATCH,
@@ -1880,6 +1882,35 @@ fn an_edit_naming_a_stale_revision_conflicts() {
     assert_eq!(edited.revision.unwrap().revision, first + 1);
     assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
     assert_eq!(reason(&stale), REVISION_CONFLICT);
+}
+
+/// A program from before limits sends the definition back without them.
+#[test]
+fn an_edit_lifts_the_limits_of_an_agent_only_when_it_names_them() {
+    let rig = routing_mail(None);
+    let unlimited = definition(rig.hub.state_dir.persistent_path());
+    let limited = AgentDefinition {
+        limits: serde_json::from_value(json!({ "tools": { "except": [LIMITED_TOOL] } })).unwrap(),
+        ..unlimited.clone()
+    };
+    let agent = create(&rig, Some(ALIAS), None, limited.clone());
+    let edited = |request: Value| {
+        let reply = rig.send(Method::PATCH, &at(AGENT_PATH, ALIAS), Some(request));
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let view: AgentView = serde_json::from_str(&reply.body).unwrap();
+        view.revision.unwrap()
+    };
+    let first = agent.revision.unwrap().revision;
+
+    let silent = edited(json!({ "revision": first, "definition": unlimited }));
+    let lifting = EditAgent {
+        revision: silent.revision,
+        definition: unlimited.clone().into(),
+    };
+    let lifted = edited(serde_json::to_value(lifting).unwrap());
+
+    assert_eq!(silent.definition, limited);
+    assert_eq!(lifted.definition, unlimited);
 }
 
 #[test]
@@ -2027,6 +2058,17 @@ impl Commissioning {
             .find(|item| item.kind == ItemKind::CommissionFailed)
     }
 
+    /// Which commission the inbox lists as failed, once it does, and why.
+    fn until_failed(&self) -> (CommissionId, Option<String>) {
+        let mut failed = None;
+        eventually(NEVER_FAILED, || {
+            failed = self.failed();
+            failed.is_some()
+        });
+        let failed = failed.unwrap().commission.unwrap().commission;
+        (failed.id, failed.reason)
+    }
+
     fn dismiss(&self, id: &str) -> Reply {
         self.rig.send(Method::POST, &at(DISMISS_PATH, id), None)
     }
@@ -2138,21 +2180,38 @@ fn a_commission_whose_request_expires_in_a_paused_space_fails_and_tells_only_the
 
     router.sweep(now_ms() + MAIL_RETENTION.as_millis() as u64);
 
-    let mut failed = None;
-    eventually(NEVER_FAILED, || {
-        failed = commissioning.failed();
-        failed.is_some()
-    });
-    let failed = failed.unwrap().commission.unwrap().commission;
     assert_eq!(
-        (failed.id, failed.reason.as_deref()),
-        (commission.id, Some(REQUEST_EXPIRED))
+        commissioning.until_failed(),
+        (commission.id, Some(REQUEST_EXPIRED.to_owned()))
     );
     let mut listed = listed_inbox(&commissioning.rig).items.into_iter();
     let expired = listed.find(|item| item.kind == ItemKind::Expired).unwrap();
     assert_eq!(expired.reason.as_deref(), Some(SPACE_PAUSED));
     eventually(NEVER_CLAIMED, || commissioning.requester.has_pending());
     assert!(commissioning.host.opens().is_empty());
+}
+
+#[test]
+fn a_commission_whose_assignee_refuses_the_request_fails_and_mails_its_requester() {
+    let commissioning = Commissioning::new();
+    let commission = commissioning.request().commission;
+    let mut registry = AgentRegistry::open(&commissioning.rig.hub.state_dir).unwrap();
+    let current = registry.current(&commission.assignee).unwrap().unwrap();
+    let refusing = AgentDefinition {
+        inbound_policy: REFUSE_INBOUND.to_owned(),
+        ..current.definition
+    };
+    registry
+        .update(&commission.assignee, current.revision, &refusing, now_ms())
+        .unwrap();
+
+    commissioning.decide(APPROVE_PATH, commission.id, commission.revision, None);
+
+    assert_eq!(
+        commissioning.until_failed(),
+        (commission.id, Some(REQUEST_UNDELIVERED.to_owned()))
+    );
+    eventually(NEVER_CLAIMED, || commissioning.requester.has_pending());
 }
 
 #[test]

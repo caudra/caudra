@@ -80,6 +80,7 @@ Under [`[link]`](/docs/configuration/#link), `mail_hub` selects a paired hub by 
 | `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/topics/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
 
 - The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included.
+- A name or a pattern without a [space](/docs/spaces/) in front matches in every space. `--with General/ci-watcher` matches only in `General`.
 - `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids.
 
 ### Consumer groups from the shell

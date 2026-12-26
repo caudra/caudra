@@ -29,7 +29,9 @@ use thiserror::Error;
 use tracing::warn;
 
 use super::commission::{CommissionAnswer, CommissionOp};
-use super::hub::{CONTROL_NOT_GRANTED, ControlApplied, ControlOp, UNKNOWN_INSTANCE};
+use super::hub::{
+    ALIAS_NUMBERED, CONTROL_NOT_GRANTED, ControlApplied, ControlOp, UNKNOWN_INSTANCE,
+};
 use super::ledger::{
     HistoryAnswer, HistoryNote, HistoryRead, LedgerFailure, Publication, PublishRefusal,
     PublishRefusalKind, WorkAnswer, WorkOp,
@@ -97,7 +99,9 @@ pub enum MailFrame {
         peers: Vec<PeerInfo>,
     },
     /// `handle` of `session` is pinned to an agent on the machine `holder`
-    /// names, its label when linked, else its node id.
+    /// names, its label when linked, else its node id. Or `holder` says why
+    /// the session cannot have it, and after [`ALIAS_NUMBERED`] what it is
+    /// called instead.
     Conflict {
         session: SessionId,
         handle: String,
@@ -1133,10 +1137,10 @@ async fn read(
                 session,
                 handle,
                 holder,
-            } => match host
-                .upgrade()
-                .map(|host| host.yield_handle(session, &handle))
-            {
+            } => match host.upgrade().map(|host| {
+                let given = holder.strip_prefix(ALIAS_NUMBERED).map(str::trim_start);
+                host.yield_handle(session, &handle, given)
+            }) {
                 Some(Ok(Some(renamed))) => warn!(
                     %session,
                     handle,

@@ -1211,6 +1211,13 @@ impl Spaces<'_> {
                 let sql = format!("UPDATE {table} SET space_id = ?2 WHERE space_id = ?1");
                 connection.execute(&sql, ids)?;
             }
+            // An open stream keeps reading the space it began in, so the
+            // next generation ends it and its program opens another.
+            connection.execute(
+                "UPDATE mail_subscriptions SET generation = generation + 1 WHERE token_id IN
+                 (SELECT token_id FROM mail_tokens WHERE scopes ->> '$.space' = ?1)",
+                params![id.to_string()],
+            )?;
             connection.execute(
                 "UPDATE mail_tokens SET scopes = json_set(scopes, '$.space', ?2)
                  WHERE scopes ->> '$.space' = ?1",
@@ -1619,6 +1626,34 @@ impl Spaces<'_> {
                 {
                     move_agent(connection, &agent, *space, node, NameClash::Number)?;
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// Moves the names that `session` holds on the machine `node` to `space`,
+    /// where that machine has it now. A session the hub stores takes them along
+    /// in [`Self::move_sessions`], and the name of a persistent agent follows in
+    /// [`Self::follow_sessions`].
+    pub fn follow_session(
+        &self,
+        node: &str,
+        session: SessionId,
+        space: SpaceId,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            check_holder(connection, space)?;
+            if self.reported(session, space)? != Some(space) {
+                return Ok(());
+            }
+            let mut held = connection.prepare_cached(
+                "SELECT agent_id FROM agents
+                 WHERE node = ?1 AND holder_session = ?2 AND NOT persistent",
+            )?;
+            let mut rows = held.query([node, &session.to_string()])?;
+            while let Some(row) = rows.next()? {
+                let agent: String = row.get(0)?;
+                move_alias(connection, &agent, space, NameClash::Number)?;
             }
             Ok(())
         })

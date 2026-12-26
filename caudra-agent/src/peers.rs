@@ -2804,8 +2804,9 @@ impl PeerHost {
         &self,
         session: SessionId,
         handle: &str,
+        given: Option<&str>,
     ) -> Result<Option<String>, String> {
-        self.registered(session)?.yield_handle(handle)
+        self.registered(session)?.yield_handle(handle, given)
     }
 
     fn registered(&self, session: SessionId) -> Result<PeerSession, String> {
@@ -3068,16 +3069,15 @@ impl PeerSession {
     /// Caudra gave it: to the next free name the session's title, worktree or
     /// id spells, which it stores in place of `handle` when its title spells
     /// it. Answers the name it moved to, and `None` for a name its user
-    /// chose, which it keeps.
-    fn yield_handle(&self, handle: &str) -> Result<Option<String>, String> {
+    /// chose, which it keeps. With a name the hub has `given` it, it moves
+    /// there even from a chosen one, because its mail waits there.
+    fn yield_handle(&self, handle: &str, given: Option<&str>) -> Result<Option<String>, String> {
+        let yields =
+            |claim: &HandleClaim| claim.handle == handle && (claim.derived || given.is_some());
         let (label, cwd, conflicted) = {
             let mut state = lock(&self.0.state);
             state.ensure_open()?;
-            if !state
-                .claim
-                .as_ref()
-                .is_some_and(|claim| claim.derived && claim.handle == handle)
-            {
+            if !state.claim.as_ref().is_some_and(yields) {
                 return Ok(None);
             }
             if state.conflicted.len() < MAX_NAME_ATTEMPTS {
@@ -3091,8 +3091,14 @@ impl PeerSession {
         };
         let session = self.session_id();
         let space = self.0.current_space()?;
-        let claim = derived_handles(Some(&label), &project_label(&cwd), session)
-            .filter(|(candidate, _)| candidate != handle && !conflicted.contains(candidate))
+        let claim = given
+            .map(|given| (given.to_owned(), NameSource::Title))
+            .into_iter()
+            .chain(
+                derived_handles(Some(&label), &project_label(&cwd), session).filter(
+                    |(candidate, _)| candidate != handle && !conflicted.contains(candidate),
+                ),
+            )
             .find_map(|(candidate, source)| {
                 self.0
                     .host

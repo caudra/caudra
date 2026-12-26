@@ -198,17 +198,16 @@ const REPORT_WINDOW_MS: u64 = 60_000;
 const NOTE_COLUMNS: &str = "seq, kind, author, body, message_id, interrupt, created_ms";
 /// Delivery statuses of mail the hub or the recipient still holds unread.
 const UNREAD_STATUSES: &str = "('pending', 'queued', 'held', 'unknown')";
-/// The requests that never reached their assignee, as the hub gave up on
-/// their mail, each with ?2 or ?3. One past its deadline ?1 fails for that.
-/// Why the mail waited stays with the assignee, whose space the requester may
-/// not know.
+/// The requests that never reached their assignee, as it refused their mail or
+/// the hub gave up on it, each with ?2 or ?3. One past its deadline ?1 fails
+/// for that. Why the mail was lost stays with the assignee, whose space the
+/// requester may not know.
 const LOST_REQUESTS: &str = "SELECT c.commission_id,
          CASE o.outcome WHEN 'expired' THEN ?2 ELSE ?3 END
-     FROM mail_outcomes o JOIN commissions c ON c.commission_id = CASE
-         WHEN NOT json_valid(o.delivery) THEN NULL
-         WHEN json_extract(o.delivery, '$.commission.guidance') IS NULL
-         THEN json_extract(o.delivery, '$.commission.id') END
-     WHERE o.outcome IN ('expired', 'dead_lettered') AND c.state = 'requested'
+     FROM commissions c JOIN group_work w ON w.id = c.work_id
+     JOIN messages m ON m.seq = w.seq
+     JOIN mail_outcomes o ON o.sender_route = m.sender_route AND o.message_id = m.message_id
+     WHERE o.outcome IN ('expired', 'dead_lettered', 'rejected') AND c.state = 'requested'
          AND (c.deadline_ms IS NULL OR c.deadline_ms > ?1)
      GROUP BY c.commission_id";
 /// Delivery statuses of mail the recipient's conversation took in.
@@ -2035,7 +2034,7 @@ mod tests {
     use crate::StateDir;
     use crate::agents::{AgentRegistry, NewAgent};
     use crate::id::{AgentId, CommissionId, SpaceId};
-    use crate::mail::{AgentPin, MailQueue, NewMail};
+    use crate::mail::{AgentPin, MailQueue, NewMail, OutcomeKind};
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
@@ -2082,12 +2081,6 @@ mod tests {
     const KEPT: &str = "the first commission must still be kept";
     const ALIAS: &str = "peer_builder";
     const PROBLEM: &str = "The space is paused";
-    /// Stands for the id of the commission in the mail below.
-    const THE_COMMISSION: &str = "$id";
-    const REQUEST_MAIL: &str = r#"{"commission":{"id":"$id"}}"#;
-    const GUIDANCE_MAIL: &str = r#"{"commission":{"id":"$id","guidance":{"from":"owner"}}}"#;
-    const OTHER_MAIL: &str = r#"{"text":"$id"}"#;
-    const UNREADABLE_MAIL: &str = "$id";
 
     #[derive(Debug, Clone, Copy)]
     enum Stage {
@@ -2269,9 +2262,9 @@ mod tests {
             self.commissions().commission(id).unwrap().unwrap()
         }
 
-        /// Queues `delivery` about `id` for the assignee, where [`PROBLEM`]
-        /// holds it until the hub gives up on it.
-        fn lose_mail(&self, id: &CommissionId, delivery: &str, expired: bool) {
+        /// Queues the mail `message_id` for the assignee, which [`PROBLEM`]
+        /// keeps from it until it ends as `outcome`.
+        fn lose_mail(&self, message_id: &str, outcome: OutcomeKind) {
             let mut queue = MailQueue::open(&self.state).unwrap();
             queue
                 .insert_pin(&AgentPin {
@@ -2288,19 +2281,23 @@ mod tests {
                 .enqueue(&NewMail {
                     agent: self.assignee,
                     sender_route: ROUTE.into(),
-                    message_id: KEY.into(),
-                    delivery: delivery.replace(THE_COMMISSION, &id.to_string()),
+                    message_id: message_id.into(),
+                    delivery: TEXT.into(),
                     created_ms: NOW_MS,
                     expires_ms: LAPSED_MS,
                     chain: None,
                 })
                 .unwrap();
-            if expired {
-                queue.note_problem(row, PROBLEM).unwrap();
-                queue.expire(LAPSED_MS).unwrap();
-            } else {
-                queue.dead_letter(row, PROBLEM, LAPSED_MS).unwrap();
-            }
+            let lost = match outcome {
+                OutcomeKind::Expired => {
+                    queue.note_problem(row, PROBLEM).unwrap();
+                    queue.expire(LAPSED_MS).unwrap() == 1
+                }
+                OutcomeKind::DeadLettered => queue.dead_letter(row, PROBLEM, LAPSED_MS).unwrap(),
+                OutcomeKind::Rejected => queue.reject(row, PROBLEM, LAPSED_MS).unwrap(),
+                OutcomeKind::Settled => false,
+            };
+            assert!(lost);
         }
 
         fn act(
@@ -3409,12 +3406,16 @@ mod tests {
         );
     }
 
-    #[test_case(true, REQUEST_EXPIRED; "expired")]
-    #[test_case(false, REQUEST_UNDELIVERED; "dead_lettered")]
-    fn a_commission_whose_request_is_lost_fails_once_with_the_reason(expired: bool, lost: &str) {
+    #[test_case(OutcomeKind::Expired, REQUEST_EXPIRED; "expired")]
+    #[test_case(OutcomeKind::DeadLettered, REQUEST_UNDELIVERED; "dead_lettered")]
+    #[test_case(OutcomeKind::Rejected, REQUEST_UNDELIVERED; "refused")]
+    fn a_commission_whose_request_is_lost_fails_once_with_the_reason(
+        outcome: OutcomeKind,
+        lost: &str,
+    ) {
         let mut fixture = Fixture::new();
         let requested = fixture.request(false);
-        fixture.lose_mail(&requested.id, REQUEST_MAIL, expired);
+        fixture.lose_mail(KEY, outcome);
 
         let failed = fixture.commissions().expire(LAPSED_MS).unwrap();
 
@@ -3428,14 +3429,12 @@ mod tests {
         assert!(fixture.commissions().expire(LAPSED_MS).unwrap().is_empty());
     }
 
-    #[test_case(Stage::Requested, GUIDANCE_MAIL; "guidance")]
-    #[test_case(Stage::Requested, OTHER_MAIL; "mail_about_no_commission")]
-    #[test_case(Stage::Requested, UNREADABLE_MAIL; "unreadable_mail")]
-    #[test_case(Stage::Accepted, REQUEST_MAIL; "the_request_of_an_accepted_commission")]
-    fn other_lost_mail_fails_no_commission(stage: Stage, delivery: &str) {
+    #[test_case(Stage::Requested, OTHER_KEY; "mail_that_is_no_request")]
+    #[test_case(Stage::Accepted, KEY; "the_request_of_an_accepted_commission")]
+    fn other_lost_mail_fails_no_commission(stage: Stage, message_id: &str) {
         let mut fixture = Fixture::new();
         let (commission, _) = fixture.reach(stage);
-        fixture.lose_mail(&commission.id, delivery, true);
+        fixture.lose_mail(message_id, OutcomeKind::Expired);
 
         assert!(fixture.commissions().expire(LAPSED_MS).unwrap().is_empty());
         assert_eq!(fixture.current(&commission.id).state, commission.state);
