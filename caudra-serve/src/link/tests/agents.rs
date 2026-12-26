@@ -1863,7 +1863,8 @@ fn an_edit_naming_a_stale_revision_conflicts() {
             definition: AgentDefinition {
                 model: Some(CHANGED_MODEL.to_owned()),
                 ..machine.definition()
-            },
+            }
+            .into(),
         };
         rig.send(
             Method::PATCH,
@@ -1881,6 +1882,35 @@ fn an_edit_naming_a_stale_revision_conflicts() {
     assert_eq!(edited.revision.unwrap().revision, first + 1);
     assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
     assert_eq!(reason(&stale), REVISION_CONFLICT);
+}
+
+/// A program from before limits sends the definition back without them.
+#[test]
+fn an_edit_lifts_the_limits_of_an_agent_only_when_it_names_them() {
+    let rig = routing_mail(None);
+    let unlimited = definition(rig.hub.state_dir.persistent_path());
+    let limited = AgentDefinition {
+        limits: serde_json::from_value(json!({ "tools": { "except": [LIMITED_TOOL] } })).unwrap(),
+        ..unlimited.clone()
+    };
+    let agent = create(&rig, Some(ALIAS), None, limited.clone());
+    let edited = |request: Value| {
+        let reply = rig.send(Method::PATCH, &at(AGENT_PATH, ALIAS), Some(request));
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let view: AgentView = serde_json::from_str(&reply.body).unwrap();
+        view.revision.unwrap()
+    };
+    let first = agent.revision.unwrap().revision;
+
+    let silent = edited(json!({ "revision": first, "definition": unlimited }));
+    let lifting = EditAgent {
+        revision: silent.revision,
+        definition: unlimited.clone().into(),
+    };
+    let lifted = edited(serde_json::to_value(lifting).unwrap());
+
+    assert_eq!(silent.definition, limited);
+    assert_eq!(lifted.definition, unlimited);
 }
 
 #[test]

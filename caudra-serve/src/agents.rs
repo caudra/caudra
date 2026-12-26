@@ -3,6 +3,7 @@
 //! them with, and `/api/messaging/status`, the setup check as the hub sees
 //! it. Refusals answer `{"reason"}` as the mail endpoints do.
 
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use caudra_storage::agents::{
 use caudra_storage::id::{AgentId, Node, PeerName, SpaceId, canonical_id, canonical_slug};
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, StoredInboundPolicy, StoredMode};
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{GENERAL, SpaceError, scoped, split_scoped};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -99,7 +101,26 @@ pub struct CreateAgent {
 #[serde(deny_unknown_fields)]
 pub struct EditAgent {
     pub revision: u32,
-    pub definition: AgentDefinition,
+    pub definition: EditedDefinition,
+}
+
+/// Limits left out keep those the agent has, because a program from before
+/// limits drops what it cannot read. Empty ones lift them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditedDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limits: Option<Limits>,
+    #[serde(flatten)]
+    rest: AgentDefinition,
+}
+
+impl From<AgentDefinition> for EditedDefinition {
+    fn from(mut definition: AgentDefinition) -> Self {
+        Self {
+            limits: Some(mem::take(&mut definition.limits)),
+            rest: definition,
+        }
+    }
 }
 
 /// Binds the retired `alias`, whose tombstone names `old`, to the agent the
@@ -277,9 +298,17 @@ async fn edit(
     Path(id): Path<String>,
     Json(request): Json<EditAgent>,
 ) -> Result<Json<AgentView>, MailError> {
-    let definition = checked(request.definition)?;
+    let EditedDefinition { limits, rest } = request.definition;
+    let keeps_limits = limits.is_none();
+    let mut definition = checked(AgentDefinition {
+        limits: limits.unwrap_or_default(),
+        ..rest
+    })?;
     let view = registry(&service(&state)?, move |registry| {
         let agent = named(registry, &id)?;
+        if keeps_limits && let Some(current) = registry.current(&agent)? {
+            definition.limits = current.definition.limits;
+        }
         registry.update(&agent, request.revision, &definition, now_ms())?;
         view(registry, &agent)
     })
