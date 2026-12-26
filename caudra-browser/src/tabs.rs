@@ -1734,6 +1734,14 @@ impl Browser {
         }
     }
 
+    /// Ends run `run` on tab `id` when `session` drives the tab with it, and says whether it did.
+    pub fn end_own_run(&self, id: &str, session: &str, run: &str, waiting: Option<&str>) -> bool {
+        self.co_drive(id, |codrive| {
+            codrive.session() == Some(session) && codrive.end(run, waiting).is_ok()
+        })
+        .unwrap_or_default()
+    }
+
     /// What the run driving tab `id` reads before a step, `None` when no run drives it. Only
     /// that run, as `reader`, takes the user's steer texts.
     pub(crate) fn run_control(&self, id: &str, reader: Option<&str>) -> Option<RunControl> {
