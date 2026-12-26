@@ -913,6 +913,14 @@ mod tests {
             |place| place.store(&self.state, self.cwd)
         }
 
+        fn revert_op(&self, run: i64, op: i64) -> Reverted {
+            revert_op(&self.learning, run, op, self.cwd, &self.store_for()).unwrap()
+        }
+
+        fn revert_run(&self, run: i64) -> (usize, usize) {
+            revert_run(&self.learning, run, self.cwd, &self.store_for()).unwrap()
+        }
+
         fn body(&self, store: &MemoryStore, name: &str) -> Option<String> {
             store
                 .journal()
@@ -984,14 +992,8 @@ mod tests {
         assert_eq!(fixture.body(&fixture.memory, name), None);
         assert_eq!(fixture.body(&work, name).as_deref(), Some(body));
         assert_eq!(work.cues().unwrap()[name], [CUE]);
-        let reverted = revert_op(
-            &fixture.learning,
-            dreamt.run,
-            0,
-            fixture.cwd,
-            &fixture.store_for(),
-        );
-        assert_eq!(reverted.unwrap(), Reverted::Reverted);
+        let reverted = fixture.revert_op(dreamt.run, 0);
+        assert_eq!(reverted, Reverted::Reverted);
         assert_eq!(fixture.body(&fixture.memory, name).as_deref(), Some(body));
         assert_eq!(fixture.body(&work, name), None);
         assert_eq!(fixture.memory.cues().unwrap()[name], [CUE]);
@@ -1158,15 +1160,9 @@ mod tests {
         assert!(fixture.row(WORK).is_none(), "{:?}", reasons(&dreamt));
         fixture.use_up(WORK, GENERAL);
 
-        let reverted = revert_op(
-            &fixture.learning,
-            dreamt.run,
-            0,
-            fixture.cwd,
-            &fixture.store_for(),
-        );
+        let reverted = fixture.revert_op(dreamt.run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Reverted);
+        assert_eq!(reverted, Reverted::Reverted);
         assert!(fixture.row(WORK).is_some());
         assert_eq!(fixture.home(WORK), fixture.space);
     }
@@ -1312,13 +1308,7 @@ mod tests {
                 .unwrap();
         }
 
-        let reverted = revert_run(
-            &fixture.learning,
-            dreamt.run,
-            fixture.cwd,
-            &fixture.store_for(),
-        )
-        .unwrap();
+        let reverted = fixture.revert_run(dreamt.run);
 
         let left = usize::from(given_a_note);
         assert_eq!(reverted, (NOTES.len() + 1 - left, left));
@@ -1345,28 +1335,12 @@ mod tests {
             .update(&row.scope, row.revision, &operator_patch(), true)
             .unwrap();
 
-        let reverted = revert_run(
-            &fixture.learning,
-            dreamt.run,
-            fixture.cwd,
-            &fixture.store_for(),
-        )
-        .unwrap();
+        let reverted = fixture.revert_run(dreamt.run);
 
         assert_eq!(reverted, (NOTES.len(), 1));
         assert_eq!(fixture.memory.current().unwrap().len(), NOTES.len());
         assert!(fixture.row(NEW).is_some());
-        assert_eq!(
-            revert_op(
-                &fixture.learning,
-                dreamt.run,
-                0,
-                fixture.cwd,
-                &fixture.store_for()
-            )
-            .unwrap(),
-            Reverted::Changed
-        );
+        assert_eq!(fixture.revert_op(dreamt.run, 0), Reverted::Changed);
     }
 
     #[test_case(false ; "an_undone_creation")]

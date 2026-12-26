@@ -1123,6 +1123,15 @@ mod tests {
             |place| place.store(&self.state, Path::new(PROJECT))
         }
 
+        fn revert_op(&self, run: i64, op: i64) -> Reverted {
+            let cwd = Path::new(PROJECT);
+            revert_op(&self.learning, run, op, cwd, &self.store_for()).unwrap()
+        }
+
+        fn revert_run(&self, run: i64) -> (usize, usize) {
+            revert_run(&self.learning, run, Path::new(PROJECT), &self.store_for()).unwrap()
+        }
+
         fn merge(&self) -> serde_json::Value {
             json!({"op": "merge", "from": [KEPT, DUPLICATE], "into": KEPT,
                 "content": MERGED_BODY, "evidence": self.cited})
@@ -1148,15 +1157,9 @@ mod tests {
         let edits = fixture.learning.edits(run).unwrap();
         assert!(edits.iter().all(|edit| edit.op == Some(0)), "{edits:?}");
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            Path::new(PROJECT),
-            &fixture.store_for(),
-        );
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Reverted);
+        assert_eq!(reverted, Reverted::Reverted);
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DUPLICATE_BODY));
         assert!(
@@ -1203,16 +1206,7 @@ mod tests {
         assert!(moved.is_empty());
         assert_eq!((counts.applied, counts.indexed), (1, 1));
         assert_eq!(current(), [true]);
-        assert_eq!(
-            revert_run(
-                &fixture.learning,
-                run,
-                Path::new(PROJECT),
-                &fixture.store_for()
-            )
-            .unwrap(),
-            (2, 0)
-        );
+        assert_eq!(fixture.revert_run(run), (2, 0));
         assert!(current().is_empty());
     }
 
@@ -1227,14 +1221,9 @@ mod tests {
         assert_eq!(counts.applied, 3);
         assert_eq!(fixture.memory.cues().unwrap()[DUPLICATE], [CUE]);
 
-        let reverted = revert_run(
-            &fixture.learning,
-            run,
-            Path::new(PROJECT),
-            &fixture.store_for(),
-        );
+        let reverted = fixture.revert_run(run);
 
-        assert_eq!(reverted.unwrap(), (3, 0));
+        assert_eq!(reverted, (3, 0));
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY));
         assert!(fixture.memory.cues().unwrap().is_empty());
@@ -1256,13 +1245,7 @@ mod tests {
         ]);
         assert!(!fixture.memory.accesses().unwrap().contains_key(STALE));
 
-        revert_run(
-            &fixture.learning,
-            run,
-            Path::new(PROJECT),
-            &fixture.store_for(),
-        )
-        .unwrap();
+        fixture.revert_run(run);
 
         assert_eq!(fixture.memory.accesses().unwrap()[STALE].recalled, 1);
     }
@@ -1279,14 +1262,9 @@ mod tests {
             .write(KEPT, KEPT_BODY, &session_origin())
             .unwrap();
 
-        let reverted = revert_run(
-            &fixture.learning,
-            run,
-            Path::new(PROJECT),
-            &fixture.store_for(),
-        );
+        let reverted = fixture.revert_run(run);
 
-        assert_eq!(reverted.unwrap(), (0, 2));
+        assert_eq!(reverted, (0, 2));
         assert_eq!(fixture.body(STALE), None);
         assert!(
             fixture
@@ -1320,17 +1298,7 @@ mod tests {
             fixture.learning.edits(run).unwrap()[0].edit.target,
             VERIFIED_TARGET
         );
-        assert_eq!(
-            revert_op(
-                &fixture.learning,
-                run,
-                0,
-                Path::new(PROJECT),
-                &fixture.store_for()
-            )
-            .unwrap(),
-            Reverted::Reverted
-        );
+        assert_eq!(fixture.revert_op(run, 0), Reverted::Reverted);
         assert_eq!(verified(&fixture), None);
     }
 
@@ -1350,16 +1318,7 @@ mod tests {
         assert_eq!((counts.applied, counts.awaiting), (1, 1));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY.trim_end()));
         assert_eq!(fixture.body(DUPLICATE), None);
-        assert_eq!(
-            revert_run(
-                &fixture.learning,
-                run,
-                Path::new(PROJECT),
-                &fixture.store_for()
-            )
-            .unwrap(),
-            (1, 0)
-        );
+        assert_eq!(fixture.revert_run(run), (1, 0));
         assert!(accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
         assert_eq!(fixture.body(STALE), Some(format!("{REVISED_BODY}\n")));
         assert_eq!(
@@ -1636,15 +1595,9 @@ mod tests {
             .write(KEPT, REVISED_BODY, &EntryOrigin::External)
             .unwrap();
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            Path::new(PROJECT),
-            &fixture.store_for(),
-        );
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Changed);
+        assert_eq!(reverted, Reverted::Changed);
         assert_eq!(fixture.body(DUPLICATE), None);
     }
 
@@ -1675,15 +1628,9 @@ mod tests {
         assert!(fixture.learning.edits(run).unwrap().is_empty());
         assert_eq!(fixture.learning.transcript(run).unwrap(), None);
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            Path::new(PROJECT),
-            &fixture.store_for(),
-        );
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Changed);
+        assert_eq!(reverted, Reverted::Changed);
         assert_eq!(fixture.body(STALE), None);
         assert!(!notes_dir(&fixture).join(STALE).exists());
     }
@@ -1700,15 +1647,9 @@ mod tests {
             .unwrap();
         fixture.memory.delete(STALE, &session_origin()).unwrap();
 
-        let reverted = revert_op(
-            &fixture.learning,
-            run,
-            0,
-            Path::new(PROJECT),
-            &fixture.store_for(),
-        );
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Changed);
+        assert_eq!(reverted, Reverted::Changed);
         assert_eq!(fixture.body(STALE), None);
     }
 

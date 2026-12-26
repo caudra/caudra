@@ -3463,6 +3463,11 @@ mod tests {
         assert_ne!(binding.generation(), current.generation());
     }
 
+    /// The servers of `config` in no space.
+    fn servers_of(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerInner {
+        parse_entries(config, state_dir, &SpaceContext::detached())
+    }
+
     #[test]
     fn parse_entries_sorts_servers_by_name() {
         let config = make_config(vec![
@@ -3470,7 +3475,7 @@ mod tests {
             ("alpha", stdio_raw(&["a"])),
             ("mid", stdio_raw(&["m"])),
         ]);
-        let inner = parse_entries(config, None, &SpaceContext::detached());
+        let inner = servers_of(config, None);
         let names: Vec<&str> = inner.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "mid", "zeta"]);
     }
@@ -3507,7 +3512,7 @@ mod tests {
             )],
         );
 
-        let inner = parse_entries(config, None, &SpaceContext::detached());
+        let inner = servers_of(config, None);
         let status = |name: &str| {
             &inner
                 .entries
@@ -3541,10 +3546,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
         std::fs::create_dir(&project).unwrap();
-        let inner = parse_entries(
+        let inner = servers_of(
             make_project_config(&project, vec![("project", stdio_raw(&[MISSING_PROGRAM]))]),
             None,
-            &SpaceContext::detached(),
         );
         let (tx, _rx) = flume::unbounded();
 
@@ -3569,10 +3573,9 @@ mod tests {
         let digest = security_digest(&raw);
         trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
 
-        let trusted = parse_entries(
+        let trusted = servers_of(
             make_project_config(&project, vec![("project", raw.clone())]),
             Some(state_dir.clone()),
-            &SpaceContext::detached(),
         );
         assert_eq!(trusted.entries[0].status, McpServerStatus::Connecting);
 
@@ -3580,10 +3583,9 @@ mod tests {
             unreachable!();
         };
         stdio.command.push("changed".into());
-        let drifted = parse_entries(
+        let drifted = servers_of(
             make_project_config(&project, vec![("project", raw)]),
             Some(state_dir.clone()),
-            &SpaceContext::detached(),
         );
         assert_eq!(drifted.entries[0].status, McpServerStatus::AwaitingTrust);
         let persisted = SessionDatabase::open_state(&state_dir)
@@ -3606,10 +3608,9 @@ mod tests {
         let digest = security_digest(&raw);
         trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
 
-        let inner = parse_entries(
+        let inner = servers_of(
             make_project_config(&project, vec![("project", raw)]),
             Some(state_dir),
-            &SpaceContext::detached(),
         );
 
         assert_eq!(inner.entries[0].status, McpServerStatus::AwaitingTrust);
@@ -3629,10 +3630,9 @@ mod tests {
             raw.enabled = false;
             let digest = security_digest(&raw);
             trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
-            let mut inner = parse_entries(
+            let mut inner = servers_of(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir),
-                &SpaceContext::detached(),
             );
 
             handle_toggle(&mut inner, "project", true).await;
@@ -3668,10 +3668,9 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let project = tmp.path().join("project");
             std::fs::create_dir(&project).unwrap();
-            let mut inner = parse_entries(
+            let mut inner = servers_of(
                 make_project_config(&project, vec![("project", stdio_raw(&[MISSING_PROGRAM]))]),
                 None,
-                &SpaceContext::detached(),
             );
 
             handle_reconnect(&mut inner, "project").await;
@@ -3679,10 +3678,9 @@ mod tests {
 
             let mut disabled = stdio_raw(&[MISSING_PROGRAM]);
             disabled.enabled = false;
-            let mut toggled = parse_entries(
+            let mut toggled = servers_of(
                 make_project_config(&project, vec![("project", disabled)]),
                 None,
-                &SpaceContext::detached(),
             );
             handle_toggle(&mut toggled, "project", true).await;
             assert_eq!(toggled.entries[0].status, McpServerStatus::AwaitingTrust);
@@ -3706,10 +3704,9 @@ mod tests {
             let raw = stdio_raw(&[MISSING_PROGRAM]);
             let digest = security_digest(&raw);
             trust_project(&state_dir, &project, "project", &NO_VARIABLES, &digest).unwrap();
-            let mut inner = parse_entries(
+            let mut inner = servers_of(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir.clone()),
-                &SpaceContext::detached(),
             );
 
             handle_reject(&mut inner, "project").await;
@@ -3732,10 +3729,9 @@ mod tests {
             let state_dir = StateDir::from_path(tmp.path().join("state"));
             let raw = stdio_raw(&[MISSING_PROGRAM]);
             let digest = security_digest(&raw);
-            let mut inner = parse_entries(
+            let mut inner = servers_of(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir.clone()),
-                &SpaceContext::detached(),
             );
 
             handle_trust(&mut inner, "project", true).await;
@@ -4064,11 +4060,7 @@ mod tests {
         smol::block_on(async {
             let mut raw = stdio_raw(&[]);
             raw.enabled = false;
-            let mut inner = parse_entries(
-                make_config(vec![("srv", raw)]),
-                None,
-                &SpaceContext::detached(),
-            );
+            let mut inner = servers_of(make_config(vec![("srv", raw)]), None);
 
             handle_toggle(&mut inner, "srv", true).await;
 
@@ -4301,7 +4293,7 @@ mod tests {
     fn reload_with_an_unchanged_config_keeps_the_connection() {
         smol::block_on(async {
             let config = || make_config(vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]);
-            let mut inner = parse_entries(config(), None, &SpaceContext::detached());
+            let mut inner = servers_of(config(), None);
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
 
             let (connects, rx) = reload(&mut inner, config()).await;
@@ -4320,10 +4312,9 @@ mod tests {
     #[test_case(true; "disabled")]
     fn reload_stops_a_server_and_drops_its_tools(still_listed: bool) {
         smol::block_on(async {
-            let mut inner = parse_entries(
+            let mut inner = servers_of(
                 make_config(vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]),
                 None,
-                &SpaceContext::detached(),
             );
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let mut disabled = stdio_raw(&[MISSING_PROGRAM]);
@@ -4362,11 +4353,7 @@ mod tests {
     fn reload_starts_an_added_server_under_startup_rules(source: McpConfigSource, starts: bool) {
         smol::block_on(async {
             let running = (RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]));
-            let mut inner = parse_entries(
-                make_config(vec![running.clone()]),
-                None,
-                &SpaceContext::detached(),
-            );
+            let mut inner = servers_of(make_config(vec![running.clone()]), None);
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let mut config =
                 make_config(vec![running, (OTHER_SERVER, stdio_raw(&[MISSING_PROGRAM]))]);
@@ -4396,11 +4383,7 @@ mod tests {
     fn reload_restarts_a_changed_server(change: fn(&mut RawServerConfig)) {
         smol::block_on(async {
             let mut raw = stdio_raw(&[MISSING_PROGRAM]);
-            let mut inner = parse_entries(
-                make_config(vec![(RELOAD_SERVER, raw.clone())]),
-                None,
-                &SpaceContext::detached(),
-            );
+            let mut inner = servers_of(make_config(vec![(RELOAD_SERVER, raw.clone())]), None);
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             change(&mut raw);
 
@@ -4442,10 +4425,9 @@ mod tests {
             let state_dir = StateDir::from_path(tmp.path().join("state"));
             let mut raw = stdio_with_secret(FIRST_SECRET);
             raw.set_project_env(&env_of(&[ENV_KEY], FIRST_SECRET));
-            let mut inner = parse_entries(
+            let mut inner = servers_of(
                 make_project_config(&project, vec![(RELOAD_SERVER, raw.clone())]),
                 Some(state_dir),
-                &SpaceContext::detached(),
             );
             handle_trust(&mut inner, RELOAD_SERVER, persist).await;
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
@@ -4497,7 +4479,7 @@ mod tests {
                 ))
                 .unwrap()
             };
-            let mut inner = parse_entries(load(), None, &SpaceContext::detached());
+            let mut inner = servers_of(load(), None);
             let transport = initially_enabled.then(|| connect_fake(&mut inner, RELOAD_SERVER));
             // The toggle persists on a detached task; writing here instead
             // leaves the file whole before it is read back.
@@ -4542,11 +4524,7 @@ mod tests {
             write(true);
             let loaded =
                 config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
-            let mut inner = parse_entries(
-                config::complete(loaded).unwrap(),
-                None,
-                &SpaceContext::detached(),
-            );
+            let mut inner = servers_of(config::complete(loaded).unwrap(), None);
             inner.global_dir = Some(global.clone());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             write(false);
@@ -4575,11 +4553,7 @@ mod tests {
             std::fs::create_dir(&global).unwrap();
             let loaded =
                 config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
-            let mut inner = parse_entries(
-                config::complete(loaded).unwrap(),
-                None,
-                &SpaceContext::detached(),
-            );
+            let mut inner = servers_of(config::complete(loaded).unwrap(), None);
             inner.global_dir = Some(global.clone());
             let handle = published(&inner);
             let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -4626,7 +4600,7 @@ mod tests {
                     stdio_raw(&[MISSING_PROGRAM]).transport,
                 )],
             );
-            let mut inner = parse_entries(config, None, &SpaceContext::detached());
+            let mut inner = servers_of(config, None);
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let servers = if claimed {
                 vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]
@@ -4652,13 +4626,12 @@ mod tests {
     #[test]
     fn reload_command_applies_before_a_later_shutdown() {
         smol::block_on(async {
-            let mut inner = parse_entries(
+            let mut inner = servers_of(
                 make_config(vec![
                     (RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM])),
                     (OTHER_SERVER, stdio_raw(&[MISSING_PROGRAM])),
                 ]),
                 None,
-                &SpaceContext::detached(),
             );
             let kept = connect_fake(&mut inner, RELOAD_SERVER);
             let removed = connect_fake(&mut inner, OTHER_SERVER);
@@ -5348,9 +5321,7 @@ mod tests {
             RELOAD_SERVER.into(),
             Revocation::new(LENT_BINDING, LentMcpAuth::None, url_mark),
         );
-        parse_entries(config, None, &SpaceContext::detached()).entries[0]
-            .authority_digest
-            .clone()
+        servers_of(config, None).entries[0].authority_digest.clone()
     }
 
     /// A grant to a server at a URL the hub hides binds to the hub's mark
