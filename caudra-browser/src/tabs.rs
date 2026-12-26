@@ -626,7 +626,6 @@ impl Tab {
         let url = params["request"]["url"].as_str().unwrap_or_default();
         self.enforced
             .interception
-            .patterns
             .iter()
             .any(|pattern| routes::matches(pattern, url))
     }
@@ -655,21 +654,12 @@ impl Tab {
     }
 }
 
-/// How the sessions of a tab and its frames catch its requests.
-#[derive(Clone, Default, PartialEq, Eq)]
-struct Interception {
-    /// The URL patterns requests pause at, for the tab's policies or the agent's routes: none
-    /// while nothing intercepts them.
-    patterns: Vec<String>,
-    /// Whether requests go past the page's service worker.
-    past_service_worker: bool,
-}
-
 /// What one session of a tab holds its frames or its worker to.
 #[derive(Default)]
 struct Enforced {
-    /// How the session catches requests, once Chromium agreed.
-    interception: Interception,
+    /// The URL patterns the session's requests pause at, for the tab's policies or the agent's
+    /// routes, once Chromium agreed: none while nothing intercepts them.
+    interception: Vec<String>,
     /// Set while they lose [`NO_SOCKETS`]: the answer to the call that made it so, which names the
     /// script that a frame's next documents run.
     no_sockets: Option<Reply>,
@@ -2326,9 +2316,9 @@ impl Browser {
                 watcher.on_tab_event(&tab, &event, &children);
             }
         });
-        self.sync_sockets(&id);
         self.cdp
             .notify(NETWORK_ENABLE, network::enable_params(), Some(&session));
+        self.sync_sockets(&id);
         self.sync_interception(&id).await;
         self.cdp
             .call(AUTO_ATTACH, child::auto_attach(true), Some(&session))
@@ -2669,10 +2659,10 @@ impl Browser {
     /// policies, records its requests, and attaches what it starts in turn. Then it runs, whatever
     /// failed, so no page waits on it.
     async fn prepare_child(&self, id: &str, child: &str, kind: ChildKind) {
-        self.sync_sockets(id);
         let session = Some(child);
         self.cdp
             .notify(NETWORK_ENABLE, network::enable_params(), session);
+        self.sync_sockets(id);
         if kind == ChildKind::Frame {
             self.sync_interception(id).await;
         }
@@ -2949,15 +2939,11 @@ impl Browser {
         let filtering = self.filters.borrow().is_some();
         let change = self
             .with_tab(id, |tab| {
-                let policed = tab.policy.is_some();
-                let wanted = Interception {
-                    patterns: match filtering || policed {
-                        true => vec![PATTERN.to_owned()],
-                        false => tab.routes.patterns(),
-                    },
-                    past_service_worker: policed,
+                let wanted = match filtering || tab.policy.is_some() {
+                    true => vec![PATTERN.to_owned()],
+                    false => tab.routes.patterns(),
                 };
-                let holding = wanted.patterns.is_empty() && !tab.delays.is_empty();
+                let holding = wanted.is_empty() && !tab.delays.is_empty();
                 (!holding).then(|| {
                     let sessions: Vec<String> = tab
                         .sessions()
@@ -2973,9 +2959,10 @@ impl Browser {
         let Some((sessions, wanted)) = change else {
             return;
         };
+        let (method, params) = interception_call(&wanted);
         for session in sessions {
-            if let Err(error) = self.intercept(&session, &wanted).await {
-                tracing::debug!(%error, tab = id, "could not change what a tab intercepts");
+            if let Err(error) = self.cdp.call(method, params.clone(), Some(&session)).await {
+                tracing::debug!(%error, tab = id, method, "could not change what a tab intercepts");
                 continue;
             }
             self.with_tab(id, |tab| {
@@ -2986,9 +2973,10 @@ impl Browser {
         }
     }
 
-    /// Takes [`NO_SOCKETS`] from tab `id`'s documents and dedicated workers while a policy of its
-    /// own holds it, and leaves them to the documents it loads once none does. It waits for no
-    /// page, which may be stuck: a session runs the script before anything sent to it later.
+    /// While a policy of its own holds tab `id`, takes [`NO_SOCKETS`] from its documents and
+    /// dedicated workers, and sends the documents' requests past their service worker. The
+    /// documents it loads once none does have both again. It waits for no page, which may be stuck:
+    /// a session runs the script before anything sent to it later.
     fn sync_sockets(&self, id: &str) {
         self.with_tab(id, |tab| {
             let held = tab.policy().is_some();
@@ -3006,12 +2994,14 @@ impl Browser {
         });
     }
 
-    /// Runs [`NO_SOCKETS`] in the documents of frame session `session` now and as each loads, or in
-    /// its worker.
+    /// Runs [`NO_SOCKETS`] in the documents of frame session `session` now and as each loads, whose
+    /// requests go past the service worker from then on, or in its worker.
     fn take_sockets(&self, session: &str, kind: ChildKind) -> Reply {
         let session = Some(session);
         match kind {
             ChildKind::Frame => {
+                self.cdp
+                    .notify(BYPASS_SERVICE_WORKER, json!({ "bypass": true }), session);
                 self.cdp.notify("Page.enable", json!({}), session);
                 self.cdp.ask(
                     "Page.addScriptToEvaluateOnNewDocument",
@@ -3027,8 +3017,14 @@ impl Browser {
         }
     }
 
-    /// Stops running the script that `taken` names in the documents session `session` loads.
+    /// Leaves the documents session `session` loads their service worker, and stops running the
+    /// script that `taken` names in them.
     fn give_sockets_back(&self, session: &str, taken: Reply) {
+        self.cdp.notify(
+            BYPASS_SERVICE_WORKER,
+            json!({ "bypass": false }),
+            Some(session),
+        );
         let cdp = Arc::clone(&self.cdp);
         let session = session.to_owned();
         tokio::spawn(async move {
@@ -3040,19 +3036,6 @@ impl Browser {
                 );
             }
         });
-    }
-
-    /// Makes `session` catch requests as `wanted`. It does not wait for the page, which may be
-    /// stuck, to answer how it treats its service worker.
-    async fn intercept(&self, session: &str, wanted: &Interception) -> Result<(), CdpError> {
-        self.cdp.notify(
-            BYPASS_SERVICE_WORKER,
-            json!({ "bypass": wanted.past_service_worker }),
-            Some(session),
-        );
-        let (method, params) = interception_call(&wanted.patterns);
-        self.cdp.call(method, params, Some(session)).await?;
-        Ok(())
     }
 
     /// Follows the profile's filters to every tab as they change, until the browser closes.
