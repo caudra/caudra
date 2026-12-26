@@ -364,6 +364,8 @@ struct State {
     #[cfg(test)]
     terminal_failures: VecDeque<SessionError>,
     #[cfg(test)]
+    output_failure: Option<ToolOutputError>,
+    #[cfg(test)]
     busy_retry: Option<Duration>,
     #[cfg(test)]
     admission_committed: Option<(flume::Sender<()>, flume::Receiver<()>)>,
@@ -832,8 +834,11 @@ impl BackgroundTasks {
                     if record.output_ref.is_none()
                         && let Some(outcome) = &record.outcome
                     {
-                        record.output_ref =
-                            Some(store_outcome(&load_dir, session, outcome, &retry)?);
+                        record.output_ref = saved_or_left_out(
+                            store_outcome(&load_dir, session, outcome, &retry),
+                            session,
+                            &record.invocation_id,
+                        )?;
                     }
                     for event in &mut record.events {
                         event.accepted |= db
@@ -944,6 +949,8 @@ impl BackgroundTasks {
                 permits: None,
                 #[cfg(test)]
                 terminal_failures: VecDeque::new(),
+                #[cfg(test)]
+                output_failure: None,
                 #[cfg(test)]
                 busy_retry: None,
                 #[cfg(test)]
@@ -2133,7 +2140,11 @@ impl BackgroundTasks {
             }
         }
         if let Some(output) = terminal.output.clone() {
-            terminal.record.output_ref = Some(self.store_output(output).await?);
+            terminal.record.output_ref = saved_or_left_out(
+                self.store_output(output).await,
+                self.0.session,
+                &terminal.record.invocation_id,
+            )?;
             terminal.output = None;
         }
         if !matches!(
@@ -2180,6 +2191,10 @@ impl BackgroundTasks {
         let session = self.0.session;
         #[cfg(test)]
         let save_checked = self.lock().save_checked.clone();
+        #[cfg(test)]
+        if let Some(error) = self.lock().output_failure.take() {
+            return Err(SaveError::output(&error));
+        }
         smol::unblock(move || {
             let waiting = || {
                 #[cfg(test)]
@@ -4178,11 +4193,27 @@ fn store_outcome(
     session: SessionId,
     value: &Value,
     retry: &RuntimeRetry<'_>,
-) -> Result<ToolOutputRef, String> {
-    let serialized = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+) -> Result<ToolOutputRef, SaveError> {
     ToolOutputStore::new(dir.clone())
-        .put_named_within(session, &serialized, TASK_OUTPUT_LABEL, retry)
-        .map_err(|error| SaveError::output(&error).into())
+        .put_named_within(session, &format!("{value:#}"), TASK_OUTPUT_LABEL, retry)
+        .map_err(|error| SaveError::output(&error))
+}
+
+/// The saved output, or `None` when it can never be saved. The record holds the
+/// outcome itself, so losing the separate copy must not lose the task. A busy
+/// database is still an error, for the caller to try again.
+fn saved_or_left_out(
+    saved: Result<ToolOutputRef, SaveError>,
+    session: SessionId,
+    invocation: &str,
+) -> Result<Option<ToolOutputRef>, SaveError> {
+    match saved {
+        Err(error) if !error.contention => {
+            warn!(%session, invocation, %error, "task settled without its saved output");
+            Ok(None)
+        }
+        saved => saved.map(Some),
+    }
 }
 
 /// The transcript an invocation last saved, if it saved one.
@@ -4793,7 +4824,7 @@ mod tests {
         },
         id::{ControllerId, SessionId},
         sessions::{RuntimeRetry, SessionDatabase, SessionError},
-        tool_outputs::ToolOutputStore,
+        tool_outputs::{ToolOutputError, ToolOutputStore},
     };
     use futures_lite::future::{self, poll_once};
     use serde_json::{Value, json};
@@ -5806,6 +5837,37 @@ mod tests {
             assert_eq!(delivered.len(), 1);
             assert_eq!(delivered[0].event_id, stored[0].events[0].event_id);
             assert!(fixture.tasks.claim_messages().unwrap().is_empty());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_saved_leaves_the_result_and_the_session_working() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.launch().await;
+            fixture.tasks.lock().output_failure = Some(ToolOutputError::TooLarge {
+                byte_count: 1,
+                max_bytes: 0,
+            });
+            fixture.responses.send(final_response()).unwrap();
+
+            fixture.tasks.join_jobs().await.unwrap();
+
+            assert!(fixture.tasks.lock().failure.is_none());
+            let stored = stored_records(&fixture);
+            assert_eq!(stored[0].state, SUCCEEDED);
+            assert_eq!(stored[0].output_ref, None);
+            fixture.open_receipt().await;
+            let delivered: Vec<_> = fixture
+                .tasks
+                .claim_messages()
+                .unwrap()
+                .into_iter()
+                .filter(|message| message.task_event.is_some())
+                .collect();
+            assert_eq!(delivered.len(), 1);
+            assert!(delivered[0].first_text_content().unwrap().contains(RESULT));
             fixture.tasks.shutdown().await.unwrap();
         });
     }

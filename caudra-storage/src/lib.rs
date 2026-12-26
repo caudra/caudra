@@ -119,8 +119,7 @@ pub mod worktree_origins;
 pub mod worktrees;
 
 pub use words::{
-    DESCRIPTIVE_ID_ATTEMPTS, DESCRIPTIVE_ID_MAX_LEN, DescriptiveIdCandidates, derived_phrase,
-    random_task_id,
+    DESCRIPTIVE_ID_MAX_LEN, DescriptiveIdCandidates, derived_phrase, random_task_id,
 };
 
 pub use sessions::{
