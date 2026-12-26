@@ -786,7 +786,7 @@ fn stdio_config<'a>(servers: impl IntoIterator<Item = (&'a str, &'a str, bool)>)
                 timeout: STUB_TIMEOUT_MS,
                 transport: RawTransport::Stdio(RawStdioFields {
                     command: vec![command.to_owned()],
-                    environment: HashMap::new(),
+                    ..RawStdioFields::default()
                 }),
             },
         );

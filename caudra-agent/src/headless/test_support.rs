@@ -908,7 +908,7 @@ pub(super) fn server_config(cwd: &Path) -> McpConfig {
         timeout: DEFAULT_TIMEOUT_MS,
         transport: RawTransport::Stdio(RawStdioFields {
             command: Vec::new(),
-            environment: HashMap::new(),
+            ..RawStdioFields::default()
         }),
     };
     McpConfig {

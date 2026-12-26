@@ -29,10 +29,11 @@ Download [`caudra.example.toml`](/docs/caudra.example.toml).
 # writes itself, or what needs rules of its own: permissions.toml (permission
 # rules for tools and MCP servers), mcp.toml (MCP servers), providers.toml
 # (model providers, their models, and their accounts), init.lua (Lua code that
-# sets up plugins), .env (environment variables, such as API keys, for any the
-# environment does not set), commands/ (custom slash commands, one Markdown
-# file each). `caudra config files` shows where each one lives, and
-# `caudra config example FILE` prints the reference of a TOML file.
+# sets up plugins), .env (environment variables, such as API keys, which in a
+# project reach only the stdio servers of its mcp.toml), commands/ (custom
+# slash commands, one Markdown file each). `caudra config files` shows where
+# each one lives, and `caudra config example FILE` prints the reference of a
+# TOML file.
 #
 # Full reference: https://caudra.ai/docs/configuration/
 

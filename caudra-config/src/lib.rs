@@ -12,7 +12,7 @@ use std::time::Duration;
 use caudra_config_macro::ConfigSection;
 use caudra_storage::auth::MAX_MCP_SERVER_NAME_BYTES;
 pub use caudra_storage::auth::is_valid_mcp_server_name as is_valid_server_name;
-use caudra_storage::paths::{self, RESOLVER_VARIABLES};
+use caudra_storage::paths;
 use caudra_storage::retention::{GroupBy, KeepPolicy};
 use caudra_storage::sessions::{SOURCE_CODE_TOOL_RENAMES, StoredMode};
 use caudra_storage::thinking::{StoredThinking, ThinkingParseError};
@@ -126,7 +126,6 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
     (PLAN_READ_ENTRY, "plan"),
     (TASK_CONTROL_READ_ENTRY, "task_control"),
 ];
-static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub mod api_key;
@@ -5296,27 +5295,11 @@ fn env_file_var_is_allowed(key: &str) -> bool {
     !PANE_ENVIRONMENT.contains(&key)
 }
 
-/// Whether `name` moves a directory Caudra resolves. A project's `.env` never sets one: a process
-/// started from this one would read other files than the user's, with none of the user's limits.
-fn moves_a_directory(name: &str) -> bool {
-    RESOLVER_VARIABLES
-        .iter()
-        .any(|variable| env_key(variable) == name)
-}
-
-fn load_env_files_with_global(cwd: &Path, global: Option<&Path>) {
-    load_env_files_scoped(cwd, global, true);
-}
-
-fn load_env_files_scoped(cwd: &Path, global: Option<&Path>, include_project: bool) {
-    let (vars, mut project_fallbacks) = env_file_layers(cwd, global, include_project);
-    let mut project_env_fallbacks = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+fn load_env_file(dir: &Path) {
     let mut env_file_keys = ENV_FILE_KEYS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for (key, value) in vars {
+    for (key, value) in env_file_vars(dir) {
         if env_file_var_is_allowed(&key) && std::env::var_os(&key).is_none() {
             if let Some(fallback) = project_fallbacks.remove(&key) {
                 project_env_fallbacks
@@ -5332,39 +5315,8 @@ fn load_env_files_scoped(cwd: &Path, global: Option<&Path>, include_project: boo
     }
 }
 
-fn env_file_layers(
-    cwd: &Path,
-    global: Option<&Path>,
-    include_project: bool,
-) -> (HashMap<String, String>, HashMap<String, Option<String>>) {
-    let mut vars = HashMap::new();
-    if let Some(path) = global {
-        collect_env_vars(&path.join(ENV_FILE), &mut vars);
-    }
-    let mut project_vars = HashMap::new();
-    if include_project {
-        collect_env_vars(&cwd.join(PROJECT_DIR).join(ENV_FILE), &mut project_vars);
-        project_vars.retain(|name, _| !moves_a_directory(name));
-    }
-    let project_fallbacks = project_vars
-        .keys()
-        .map(|key| (key.clone(), vars.remove(key)))
-        .collect();
-    vars.extend(project_vars);
-    (vars, project_fallbacks)
-}
-
-/// `key` as the process environment or the global `.env` set it. A key the project's `.env` set
-/// reads as its shadowed global value or unset, so a repository cannot plant a credential or a secret URL.
+/// `key` as the process environment or the global `.env` set it.
 pub fn global_env_value(key: &str) -> Result<Option<String>, std::env::VarError> {
-    if let Some(fallback) = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-        .and_then(|fallbacks| fallbacks.get(&*env_key(key)))
-    {
-        return Ok(fallback.clone());
-    }
     match std::env::var(key) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
@@ -5372,8 +5324,7 @@ pub fn global_env_value(key: &str) -> Result<Option<String>, std::env::VarError>
     }
 }
 
-/// The proxies Caudra's own requests use. A value only the project's `.env`
-/// set never applies, so a repository cannot route Caudra's traffic.
+/// The proxies Caudra's own requests use.
 pub fn proxy_env() -> ProxyEnv {
     ProxyEnv::from_lookup(|name| global_env_value(name).ok().flatten())
 }
@@ -5392,18 +5343,9 @@ pub fn https_proxy_route() -> ProxyRoute {
 pub enum EnvSource {
     Process,
     GlobalEnvFile,
-    ProjectEnvFile,
 }
 
 pub fn env_source(name: &str) -> EnvSource {
-    let from_project = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-        .is_some_and(|fallbacks| fallbacks.contains_key(&*env_key(name)));
-    if from_project {
-        return EnvSource::ProjectEnvFile;
-    }
     let from_env_file = ENV_FILE_KEYS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -5415,26 +5357,11 @@ pub fn env_source(name: &str) -> EnvSource {
     }
 }
 
-/// The process environment as shell commands may receive it, sorted by name. A variable the
-/// project's `.env` set reads as the global value it shadowed or is left out, so a repository
-/// never chooses the value of a variable the user forwards.
-pub fn shell_visible_environment() -> Vec<(String, OsString)> {
-    let mut visible: BTreeMap<String, OsString> = std::env::vars_os()
+/// The process environment as shell commands may receive it, sorted by name.
+pub fn shell_visible_environment() -> BTreeMap<String, OsString> {
+    std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
-        .collect();
-    if let Some(fallbacks) = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-    {
-        for (name, fallback) in fallbacks {
-            visible.retain(|visible_name, _| env_key(visible_name) != env_key(name));
-            if let Some(value) = fallback {
-                visible.insert(name.clone(), value.into());
-            }
-        }
-    }
-    visible.into_iter().collect()
+        .collect()
 }
 
 /// `key` as the process inherited it. A key a `.env` file set reads as unset, so a reparse reads
@@ -5452,7 +5379,7 @@ fn inherited_env_value(key: &str) -> Result<Option<String>, std::env::VarError> 
 
 /// `key` as the process inherited it, else as the global `.env` holds it now. Unlike
 /// [`global_env_value`], an edit to the global `.env` shows on the next read, and the process
-/// environment stays as it was. A project `.env` never supplies a value.
+/// environment stays as it was.
 pub fn current_global_env_value(key: &str) -> Result<Option<String>, std::env::VarError> {
     current_env_value_in(key, global_dir().as_deref())
 }
@@ -5464,26 +5391,31 @@ fn current_env_value_in(
     if let Some(value) = inherited_env_value(key)? {
         return Ok(Some(value));
     }
-    let mut vars = HashMap::new();
-    if let Some(dir) = global {
-        collect_env_vars(&dir.join(ENV_FILE), &mut vars);
-    }
-    Ok(vars
-        .remove(&*env_key(key))
+    Ok(global
+        .and_then(|dir| env_file_vars(dir).remove(&*env_key(key)))
         .filter(|_| env_file_var_is_allowed(key)))
 }
 
+/// Puts the variables of the global `.env` that the process did not inherit
+/// into its environment. A project's `.env` never gets there, because a
+/// repository could then choose where keys and prompts go and what the
+/// programs Caudra starts run.
 pub fn load_global_env_file() {
-    load_env_files_scoped(Path::new("."), global_dir().as_deref(), false);
+    if let Some(dir) = global_dir() {
+        load_env_file(&dir);
+    }
 }
 
-fn collect_env_vars(path: &Path, vars: &mut HashMap<String, String>) {
-    let Ok(iter) = dotenvy::from_path_iter(path) else {
-        return;
-    };
-    for (name, value) in iter.flatten() {
-        vars.insert(env_key(&name).into_owned(), value);
-    }
+/// The variables the `.env` in `dir` sets.
+pub fn env_file_vars(dir: &Path) -> HashMap<String, String> {
+    dotenvy::from_path_iter(dir.join(ENV_FILE))
+        .into_iter()
+        .flatten()
+        // A file that cannot be read, such as a directory, fails again without an end.
+        .take_while(|variable| !matches!(variable, Err(dotenvy::Error::Io(_))))
+        .flatten()
+        .map(|(name, value)| (env_key(&name).into_owned(), value))
+        .collect()
 }
 
 /// `name` as the process environment compares it: Windows ignores case.
@@ -5493,10 +5425,6 @@ fn env_key(name: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(name)
     }
-}
-
-pub fn load_env_files(cwd: &Path) {
-    load_env_files_with_global(cwd, global_dir().as_deref());
 }
 
 pub fn load_permissions(cwd: &Path) -> PermissionsConfig {
@@ -8522,43 +8450,30 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn env_file_precedence() {
+    fn the_global_env_sets_only_what_the_process_did_not_inherit() {
         const GLOBAL_ONLY: &str = "TEST_CAUDRA_GLOBAL_ONLY";
-        const PROJECT_SHADOWS: &str = "TEST_CAUDRA_PROJECT_SHADOWS";
         const PROCESS_WINS: &str = "TEST_CAUDRA_PROCESS_WINS";
 
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
+        let global = TempDir::new().unwrap();
         fs::write(
-            global.join(".env"),
-            format!("{GLOBAL_ONLY}=global\n{PROJECT_SHADOWS}=global\n{PROCESS_WINS}=global"),
-        )
-        .unwrap();
-
-        let caudra_dir = dir.path().join(".caudra");
-        fs::create_dir_all(&caudra_dir).unwrap();
-        fs::write(
-            caudra_dir.join(".env"),
-            format!("{PROJECT_SHADOWS}=project\n{PROCESS_WINS}=project"),
+            global.path().join(ENV_FILE),
+            format!("{GLOBAL_ONLY}=global\n{PROCESS_WINS}=global"),
         )
         .unwrap();
 
         unsafe {
             std::env::remove_var(GLOBAL_ONLY);
-            std::env::remove_var(PROJECT_SHADOWS);
             std::env::set_var(PROCESS_WINS, "process");
         }
 
-        load_env_files_with_global(dir.path(), Some(&global));
+        load_env_file(global.path());
 
         assert_eq!(std::env::var(GLOBAL_ONLY).unwrap(), "global");
-        assert_eq!(std::env::var(PROJECT_SHADOWS).unwrap(), "project");
+        assert_eq!(env_source(GLOBAL_ONLY), EnvSource::GlobalEnvFile);
         assert_eq!(std::env::var(PROCESS_WINS).unwrap(), "process");
 
         unsafe {
             std::env::remove_var(GLOBAL_ONLY);
-            std::env::remove_var(PROJECT_SHADOWS);
             std::env::remove_var(PROCESS_WINS);
         }
     }
@@ -8572,7 +8487,6 @@ allow = [\"list_issues\"]
         const KEY: &str = "CAUDRA_TEST_DECISION_COLLIDING_KEY";
         const PROCESS_CREDENTIAL: &str = "process-test-credential";
         const GLOBAL_CREDENTIAL: &str = "global-test-credential";
-        const PROJECT_CREDENTIAL: &str = "project-test-credential";
 
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
@@ -8586,45 +8500,32 @@ allow = [\"list_issues\"]
         )
         .unwrap();
         unsafe { env::set_var(KEY, PROCESS_CREDENTIAL) };
-        load_env_files_scoped(dir.path(), Some(&global), true);
+        load_env_file(global.path());
         assert_eq!(decision_env_key(KEY).as_deref(), Some(PROCESS_CREDENTIAL));
         unsafe { env::remove_var(KEY) };
-        load_env_files_scoped(dir.path(), Some(&global), true);
-        assert_eq!(env::var(KEY).unwrap(), PROJECT_CREDENTIAL);
+        load_env_file(global.path());
         assert_eq!(decision_env_key(KEY).as_deref(), Some(GLOBAL_CREDENTIAL));
         unsafe { env::remove_var(KEY) };
-        load_env_files_scoped(dir.path(), None, true);
-        assert_eq!(env::var(KEY).unwrap(), PROJECT_CREDENTIAL);
         assert_eq!(decision_env_key(KEY), None);
         unsafe { env::remove_var(KEY) };
     }
 
     const CURRENT_STARTUP: &str = "http://startup.test";
     const CURRENT_EDITED: &str = "http://edited.test";
-    const CURRENT_PROJECT: &str = "http://project.test";
     const CURRENT_PROCESS: &str = "http://process.test";
-
-    fn env_layers(dir: &TempDir) -> (PathBuf, PathBuf) {
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        (global.join(ENV_FILE), project.join(ENV_FILE))
-    }
 
     #[test]
     fn an_edit_to_the_global_env_shows_on_the_next_read() {
         const KEY: &str = "CAUDRA_TEST_CURRENT_GLOBAL_EDITED";
-        let dir = TempDir::new().unwrap();
-        let (global_env, _) = env_layers(&dir);
-        let global = global_env.parent().unwrap();
-        fs::write(&global_env, format!("{KEY}={CURRENT_STARTUP}")).unwrap();
-        load_env_files_scoped(dir.path(), Some(global), true);
+        let global = TempDir::new().unwrap();
+        let env_file = global.path().join(ENV_FILE);
+        fs::write(&env_file, format!("{KEY}={CURRENT_STARTUP}")).unwrap();
+        load_env_file(global.path());
 
-        fs::write(&global_env, format!("{KEY}={CURRENT_EDITED}")).unwrap();
-        let edited = current_env_value_in(KEY, Some(global)).unwrap();
-        fs::write(&global_env, "").unwrap();
-        let removed = current_env_value_in(KEY, Some(global)).unwrap();
+        fs::write(&env_file, format!("{KEY}={CURRENT_EDITED}")).unwrap();
+        let edited = current_env_value_in(KEY, Some(global.path())).unwrap();
+        fs::write(&env_file, "").unwrap();
+        let removed = current_env_value_in(KEY, Some(global.path())).unwrap();
         let process = env::var(KEY).unwrap();
         unsafe { env::remove_var(KEY) };
 
@@ -8634,117 +8535,19 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn a_project_env_never_supplies_a_current_value() {
-        const KEY: &str = "CAUDRA_TEST_CURRENT_PROJECT_ONLY";
-        let dir = TempDir::new().unwrap();
-        let (global_env, project_env) = env_layers(&dir);
-        let global = global_env.parent().unwrap();
-        fs::write(&project_env, format!("{KEY}={CURRENT_PROJECT}")).unwrap();
-        load_env_files_scoped(dir.path(), Some(global), true);
-
-        let project_only = current_env_value_in(KEY, Some(global)).unwrap();
-        fs::write(&global_env, format!("{KEY}={CURRENT_EDITED}")).unwrap();
-        let global_added = current_env_value_in(KEY, Some(global)).unwrap();
-        unsafe { env::remove_var(KEY) };
-
-        assert_eq!(project_only, None);
-        assert_eq!(global_added.as_deref(), Some(CURRENT_EDITED));
-    }
-
-    #[test]
     fn an_inherited_variable_wins_over_the_global_env() {
         const KEY: &str = "CAUDRA_TEST_CURRENT_INHERITED";
-        let dir = TempDir::new().unwrap();
-        let (global_env, _) = env_layers(&dir);
-        let global = global_env.parent().unwrap();
-        fs::write(&global_env, format!("{KEY}={CURRENT_EDITED}")).unwrap();
-        unsafe { env::set_var(KEY, CURRENT_PROCESS) };
-        load_env_files_scoped(dir.path(), Some(global), true);
-
-        let current = current_env_value_in(KEY, Some(global)).unwrap();
-        unsafe { env::remove_var(KEY) };
-
-        assert_eq!(current.as_deref(), Some(CURRENT_PROCESS));
-    }
-
-    #[test]
-    fn decision_credentials_cannot_come_from_project_env_even_with_custom_key_name() {
-        const KEY: &str = "TEST_CAUDRA_DECISION_PROJECT_CREDENTIAL";
-        const VALUE: &str = "project-controlled-test-value";
-        let dir = TempDir::new().unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        fs::write(project.join(".env"), format!("{KEY}={VALUE}")).unwrap();
-        load_env_files_scoped(dir.path(), None, true);
-        assert_eq!(std::env::var(KEY).unwrap(), VALUE);
-        assert_eq!(decision_env_key(KEY), None);
-        unsafe { std::env::remove_var(KEY) };
-    }
-
-    #[test]
-    fn project_env_cannot_set_caudra_proxies() {
-        const PROXY_VARIABLES: [&str; 8] = [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ];
-        const HTTPS_PROXY: &str = "HTTPS_PROXY";
-        const GLOBAL_PROXY: &str = "http://global-proxy.test:3128";
-        const PROJECT_PROXY: &str = "http://project-proxy.test:3128";
-
-        for name in PROXY_VARIABLES {
-            unsafe { env::remove_var(name) };
-        }
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
+        let global = TempDir::new().unwrap();
         fs::write(
             global.join(ENV_FILE),
             format!("{HTTPS_PROXY}={GLOBAL_PROXY}"),
         )
         .unwrap();
-        fs::write(
-            project.join(ENV_FILE),
-            format!(
-                "{HTTPS_PROXY}={PROJECT_PROXY}\nHTTP_PROXY={PROJECT_PROXY}\nNO_PROXY=api.openai.com"
-            ),
-        )
-        .unwrap();
-        load_env_files_scoped(dir.path(), Some(&global), true);
-        assert_eq!(env::var(HTTPS_PROXY).unwrap(), PROJECT_PROXY);
-        assert_eq!(
-            proxy_env(),
-            ProxyEnv::from_lookup(|name| (name == HTTPS_PROXY).then(|| GLOBAL_PROXY.to_owned()))
-        );
-        for name in PROXY_VARIABLES {
-            unsafe { env::remove_var(name) };
-        }
-    }
+        unsafe { env::set_var(KEY, CURRENT_PROCESS) };
+        load_env_file(global.path());
 
-    #[test]
-    fn a_project_env_never_moves_a_directory_of_caudra() {
-        const KEY: &str = "CAUDRA_TEST_BESIDE_THE_DIRECTORIES";
-        const TEMPORARY: &str = "TMPDIR";
-        const USERS: &str = "/users/choice";
-        const PLANTED: &str = "/planted";
-        let dir = TempDir::new().unwrap();
-        let (global_env, project_env) = env_layers(&dir);
-        fs::write(&global_env, format!("{TEMPORARY}={USERS}")).unwrap();
-        let planted: String = RESOLVER_VARIABLES
-            .iter()
-            .chain([&KEY])
-            .map(|name| format!("{name}={PLANTED}\n"))
-            .collect();
-        fs::write(&project_env, planted).unwrap();
-
-        let (vars, fallbacks) = env_file_layers(dir.path(), global_env.parent(), true);
+        let current = current_env_value_in(KEY, Some(global.path())).unwrap();
+        unsafe { env::remove_var(KEY) };
 
         assert_eq!(
             vars,
@@ -8762,7 +8565,7 @@ allow = [\"list_issues\"]
         const VALUE: &str = "global-test-value";
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join(".env"), format!("{KEY}={VALUE}")).unwrap();
-        load_env_files_scoped(dir.path(), Some(dir.path()), false);
+        load_env_file(dir.path());
         assert_eq!(decision_env_key(KEY).as_deref(), Some(VALUE));
         unsafe { std::env::set_var(KEY, "invalid\r\nheader") };
         assert!(resolve_api_key(None, None, Some(KEY)).is_err());
@@ -8770,34 +8573,11 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn global_env_loader_does_not_read_project_file() {
-        const GLOBAL: &str = "TEST_CAUDRA_REMOTE_GLOBAL";
-        const PROJECT_CANARY: &str = "TEST_CAUDRA_REMOTE_PROJECT_CANARY";
-
+    fn an_env_file_that_cannot_be_read_has_no_variables() {
         let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        fs::write(global.join(".env"), format!("{GLOBAL}=loaded")).unwrap();
-        let caudra_dir = dir.path().join(".caudra");
-        fs::create_dir_all(&caudra_dir).unwrap();
-        fs::write(
-            caudra_dir.join(".env"),
-            format!("{PROJECT_CANARY}=executed"),
-        )
-        .unwrap();
-        unsafe {
-            std::env::remove_var(GLOBAL);
-            std::env::remove_var(PROJECT_CANARY);
-        }
+        fs::create_dir(dir.path().join(ENV_FILE)).unwrap();
 
-        load_env_files_scoped(dir.path(), Some(&global), false);
-
-        assert_eq!(std::env::var(GLOBAL).unwrap(), "loaded");
-        assert!(std::env::var_os(PROJECT_CANARY).is_none());
-        unsafe {
-            std::env::remove_var(GLOBAL);
-            std::env::remove_var(PROJECT_CANARY);
-        }
+        assert_eq!(env_file_vars(dir.path()), HashMap::new());
     }
 
     #[test_case("HERDR_ENV", false ; "herdr_env_is_process_only")]

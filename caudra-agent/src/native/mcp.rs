@@ -223,6 +223,8 @@ pub struct WireMcpReview {
     pub url: Option<String>,
     pub config_source: WireMcpConfigSource,
     pub environment_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_env_names: Vec<String>,
     pub header_names: Vec<String>,
 }
 
@@ -237,6 +239,7 @@ impl Project for McpReviewSummary {
             url,
             config_source,
             environment_names,
+            project_env_names,
             header_names,
         } = self;
         WireMcpReview {
@@ -244,6 +247,7 @@ impl Project for McpReviewSummary {
             url: url.clone(),
             config_source: config_source.project(),
             environment_names: environment_names.clone(),
+            project_env_names: project_env_names.clone(),
             header_names: header_names.clone(),
         }
     }
@@ -256,6 +260,7 @@ impl FromWire for McpReviewSummary {
             url,
             config_source,
             environment_names,
+            project_env_names,
             header_names,
         } = wire;
         Ok(Self {
@@ -263,6 +268,7 @@ impl FromWire for McpReviewSummary {
             url,
             config_source: FromWire::from_wire(config_source)?,
             environment_names,
+            project_env_names,
             header_names,
         })
     }
@@ -497,7 +503,7 @@ mod tests {
             timeout: caudra_config::mcp::DEFAULT_TIMEOUT_MS,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: Vec::new(),
-                environment: HashMap::new(),
+                ..RawStdioFields::default()
             }),
         };
         let config = McpConfig {
@@ -685,6 +691,7 @@ mod tests {
                 url: None,
                 config_source: McpConfigSource::Project,
                 environment_names: Vec::new(),
+                project_env_names: Vec::new(),
                 header_names: Vec::new(),
             },
             kind: None,

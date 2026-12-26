@@ -109,11 +109,8 @@ const RELOCATION_DESTINATION_CHANGED: &str =
     "Destination directory changed; refresh the relocation preview";
 const RELOCATION_ROLLBACK_FAILED: &str =
     "Could not restore the original working directory; the UI was not restarted";
-const PROJECT_ENV_PATH: &str = ".caudra/.env";
 const MESSAGING_UNAVAILABLE: &str = "Agent messaging unavailable";
 const LAUNCH_NEEDS_LOCAL_MESSAGING: &str = "--name, --topic, and --receive-broadcasts need agent messaging, which only local sessions support";
-const RELOCATION_ENV_RESTART: &str =
-    "Run caudra --continue from the destination to load its environment safely";
 const RELOCATION_USAGE_UNCHANGED: &str = "Historical project usage attribution was left unchanged";
 const RELOCATION_USAGE_EMPTY: &str =
     "No historical project usage was recorded for the source directory";
@@ -1110,13 +1107,6 @@ fn resumed_session_cwd(cli: &Cli, storage: &StateDir) -> Result<(Option<PathBuf>
     Ok((cwd.map(PathBuf::from).filter(|path| path.is_dir()), moved))
 }
 
-fn project_env_present(cwd: &Path) -> bool {
-    match fs::symlink_metadata(cwd.join(PROJECT_ENV_PATH)) {
-        Ok(_) => true,
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
-    }
-}
-
 /// The messaging host of a `--print` run or an SDK session, linked to the hub
 /// that holds this machine's mail when one does.
 fn linked_messaging(
@@ -1202,22 +1192,6 @@ fn relocation_moves_live_tabs(tabs: &[SessionTab], request: &SessionRelocation) 
             .iter()
             .any(|expected| expected.id == tab.session.id && expected.cwd != request.destination)
     })
-}
-
-fn relocation_requires_env_restart(
-    tabs: &[SessionTab],
-    request: &SessionRelocation,
-    startup_cwd: &Path,
-    startup_project_env: bool,
-) -> bool {
-    relocation_moves_live_tabs(tabs, request)
-        && (startup_project_env
-            || project_env_present(startup_cwd)
-            || project_env_present(Path::new(&request.destination))
-            || request
-                .sessions
-                .iter()
-                .any(|source| project_env_present(Path::new(&source.cwd))))
 }
 
 fn rebase_relocation_versions(
@@ -1698,7 +1672,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         })?;
         cwd = session_cwd;
     }
-    let startup_project_env = project_env_present(&cwd);
 
     let workcell_runtime = Arc::new(super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,
@@ -2269,14 +2242,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         };
         let started = Instant::now();
         let space = focused_space(&reloaded, f);
-        let restart_for_env = relocation.as_ref().is_some_and(|relocation| {
-            relocation_requires_env_restart(
-                &reloaded,
-                &relocation.request,
-                &cwd,
-                startup_project_env,
-            )
-        });
         let relocation = match relocation {
             Some(relocation) if !relocation_moves_live_tabs(&reloaded, &relocation.request) => {
                 let original_cwd = env::current_dir().unwrap_or_else(|_| runtime_cwd.clone());
@@ -2333,7 +2298,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             )?;
             tabs = resolved.tabs;
             focused = resolved.focused;
-            let worktree_change = follow_up.is_some();
             warnings.extend(match follow_up {
                 Some(follow_up) => {
                     follow_up.finish(resolved.warnings, committed.is_some(), &worktrees, &storage)
@@ -2341,20 +2305,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 None => resolved.warnings,
             });
             committed_relocation = committed;
-            if restart_for_env && let Some(committed) = &committed_relocation {
-                drop(sweeper);
-                teardown.join();
-                if let Some(reporter) = host_reporter.take() {
-                    reporter.release();
-                }
-                if worktree_change {
-                    for warning in &warnings {
-                        eprintln!("{warning}");
-                    }
-                }
-                eprintln!("{committed}. {RELOCATION_ENV_RESTART}.");
-                return Ok(ExitCode::SUCCESS.into());
-            }
         } else {
             teardown.defer(move || drop(stack));
             tabs = reloaded;
@@ -3387,73 +3337,6 @@ mod tests {
         }
     }
 
-    #[test_case(PROJECT_ENV_PATH, true; "project_env")]
-    #[test_case(".env", false; "root_env_is_not_project_env")]
-    #[test_case(".caudra/config.lua", false; "other_project_file")]
-    fn project_env_detection_is_scoped_to_project_env(relative: &str, expected: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        assert!(!project_env_present(temp.path()));
-        let path = temp.path().join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "").unwrap();
-        assert_eq!(project_env_present(temp.path()), expected);
-        fs::remove_file(path).unwrap();
-        assert!(!project_env_present(temp.path()));
-    }
-
-    #[cfg(unix)]
-    #[test_case(false; "existing_target")]
-    #[test_case(true; "dangling_target")]
-    fn project_env_detection_is_conservative_for_symlinks(dangling: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("target");
-        if !dangling {
-            fs::write(&target, "").unwrap();
-        }
-        let path = temp.path().join(PROJECT_ENV_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        symlink(target, path).unwrap();
-        assert!(project_env_present(temp.path()));
-    }
-
-    #[test_case(None, true, false; "no_project_env")]
-    #[test_case(Some("source"), true, true; "source_project_env")]
-    #[test_case(Some("destination"), true, true; "destination_project_env")]
-    #[test_case(Some("startup"), true, true; "startup_project_env_appeared")]
-    #[test_case(None, false, false; "missing_source_without_env")]
-    #[test_case(Some("destination"), false, true; "missing_source_destination_env")]
-    #[test_case(Some("startup"), false, true; "missing_source_startup_env")]
-    fn live_relocation_checks_project_environments(
-        env_directory: Option<&str>,
-        source_exists: bool,
-        expected: bool,
-    ) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let source = temp.path().join("source");
-        let destination = temp.path().join("destination");
-        let startup = temp.path().join("startup");
-        for directory in [&destination, &startup] {
-            fs::create_dir(directory).unwrap();
-        }
-        if source_exists {
-            fs::create_dir(&source).unwrap();
-        }
-        let startup_project_env = project_env_present(&startup);
-        if let Some(directory) = env_directory {
-            let path = temp.path().join(directory).join(PROJECT_ENV_PATH);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "").unwrap();
-        }
-        let tabs = vec![relocation_test_tab(&storage, &source)];
-        let handoff = relocation_handoff(&storage, &tabs, &source, &destination, false);
-        assert!(relocation_moves_live_tabs(&tabs, &handoff.request));
-        assert_eq!(
-            relocation_requires_env_restart(&tabs, &handoff.request, &startup, startup_project_env),
-            expected
-        );
-    }
-
     #[test_case(&[], true, true ; "tui_adopts_the_session_directory")]
     #[test_case(&["--print"], true, false ; "print_mode_stays")]
     #[test_case(&["--ephemeral"], true, false ; "ephemeral_run_stays")]
@@ -3479,40 +3362,6 @@ mod tests {
             resumed_session_cwd(&cli, &storage).unwrap(),
             (adopted.then_some(project), Vec::new())
         );
-    }
-
-    #[test_case(false; "startup_env_removed")]
-    #[test_case(true; "startup_directory_removed")]
-    fn live_relocation_remembers_captured_startup_environment(remove_directory: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let source = temp.path().join("missing source");
-        let destination = temp.path().join("destination");
-        fs::create_dir(&destination).unwrap();
-        let startup = temp.path().join("startup");
-        let path = startup.join(PROJECT_ENV_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "").unwrap();
-        let startup_project_env = project_env_present(&startup);
-        if remove_directory {
-            fs::remove_dir_all(&startup).unwrap();
-        } else {
-            fs::remove_file(path).unwrap();
-        }
-        let tabs = vec![relocation_test_tab(&storage, &source)];
-        let handoff = relocation_handoff(&storage, &tabs, &source, &destination, false);
-        assert!(!relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &startup,
-            false,
-        ));
-        assert!(relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &startup,
-            startup_project_env,
-        ));
     }
 
     #[test_case(false, false; "current_only_new_layout")]
@@ -3556,6 +3405,7 @@ mod tests {
         }
         let mut handoff = relocation_handoff(&storage, &tabs, &source, &destination, bulk);
         handoff.donor = Some((donor, destination.to_string_lossy().into_owned()));
+        assert!(relocation_moves_live_tabs(&tabs, &handoff.request));
         let mut old_lineage = tabs[0].session.clone();
         old_lineage.save(&storage).unwrap();
         let mut installed = Vec::new();
@@ -3733,11 +3583,9 @@ mod tests {
         }
     }
 
-    #[test_case(false, false; "closed_source")]
-    #[test_case(true, false; "empty_source")]
-    #[test_case(false, true; "closed_source_with_project_env")]
-    #[test_case(true, true; "empty_source_with_project_env")]
-    fn relocation_of_other_source_keeps_invoking_tabs_and_cwd(empty: bool, with_env: bool) {
+    #[test_case(false; "closed_source")]
+    #[test_case(true; "empty_source")]
+    fn relocation_of_other_source_keeps_invoking_tabs_and_cwd(empty: bool) {
         let temp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(temp.path().join("state"));
         let source = temp.path().join("deleted source");
@@ -3756,20 +3604,7 @@ mod tests {
         };
         write_workspace_tabs(&storage, &destination, &destination_tabs).unwrap();
         let handoff = relocation_handoff(&storage, &tabs, &source, &destination, true);
-        if with_env {
-            for directory in [&source, &destination, &invoking] {
-                let path = directory.join(PROJECT_ENV_PATH);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, "").unwrap();
-            }
-        }
         assert!(!relocation_moves_live_tabs(&tabs, &handoff.request));
-        assert!(!relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &invoking,
-            project_env_present(&invoking),
-        ));
         let (resolved, committed) =
             relocate_stopped_sessions(tabs, 1, handoff, &storage, &invoking, |_| {
                 panic!("closed-source migration must not change process cwd")
@@ -3814,16 +3649,7 @@ mod tests {
             relocation_test_tab(&storage, &cwd),
         ];
         let handoff = relocation_handoff(&storage, &tabs, &cwd, &cwd, bulk);
-        let path = cwd.join(PROJECT_ENV_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "").unwrap();
         assert!(!relocation_moves_live_tabs(&tabs, &handoff.request));
-        assert!(!relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &cwd,
-            project_env_present(&cwd),
-        ));
         let layout = WorkspaceTabs {
             open: tabs.iter().map(|tab| tab.session.id).collect(),
             focused: Some(tabs[1].session.id),

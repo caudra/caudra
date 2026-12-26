@@ -397,7 +397,7 @@ mod tests {
     use super::*;
     use crate::atomic_file::AtomicFileError;
     use crate::config_file::{CONFIG_FILE, load_global_config};
-    use crate::{ENV_FILE, PROJECT_DIR, RawConfig, load_env_files_scoped};
+    use crate::{ENV_FILE, RawConfig};
 
     const ORIGINAL: &str = "# my settings\nversion = 14\n\n[ui]\n# keep this\ntheme = \"{env:CAUDRA_TEST_SHELL_ENV_THEME}\" # trailing\n\n[agent]\ntodo_reminder = false\n";
     const THEME_VARIABLE: &str = "CAUDRA_TEST_SHELL_ENV_THEME";
@@ -736,61 +736,6 @@ mod tests {
         unsafe {
             std::env::remove_var(FIRST);
             std::env::remove_var(EXACT);
-        }
-    }
-
-    #[test]
-    fn project_env_values_never_reach_the_overlay() {
-        const PREFIX: &str = "CAUDRA_TEST_PROVENANCE_*";
-        const SHADOWED: &str = "CAUDRA_TEST_PROVENANCE_SHADOWED";
-        const PROJECT_ONLY: &str = "CAUDRA_TEST_PROVENANCE_PROJECT_ONLY";
-        const GLOBAL_ONLY: &str = "CAUDRA_TEST_PROVENANCE_GLOBAL_ONLY";
-        let dir = TempDir::new().unwrap();
-        let global = dir.path().join("global");
-        fs::create_dir_all(&global).unwrap();
-        fs::write(
-            global.join(ENV_FILE),
-            format!("{SHADOWED}=global\n{GLOBAL_ONLY}=global\n"),
-        )
-        .unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        fs::write(
-            project.join(ENV_FILE),
-            format!("{SHADOWED}=project\n{PROJECT_ONLY}=project\n"),
-        )
-        .unwrap();
-        unsafe {
-            for name in [SHADOWED, PROJECT_ONLY, GLOBAL_ONLY] {
-                std::env::remove_var(name);
-            }
-        }
-        load_env_files_scoped(dir.path(), Some(&global), true);
-        assert_eq!(std::env::var(SHADOWED).unwrap(), "project");
-        assert_eq!(
-            crate::env_source(SHADOWED),
-            crate::EnvSource::ProjectEnvFile
-        );
-        assert_eq!(
-            crate::env_source(GLOBAL_ONLY),
-            crate::EnvSource::GlobalEnvFile
-        );
-
-        let overlay = forwarded_variables(&ShellEnvConfig {
-            pass: vec![pattern(PREFIX)],
-            ..ShellEnvConfig::default()
-        });
-        assert_eq!(
-            overlay,
-            [
-                (GLOBAL_ONLY.into(), "global".into()),
-                (SHADOWED.into(), "global".into()),
-            ]
-        );
-        unsafe {
-            for name in [SHADOWED, PROJECT_ONLY, GLOBAL_ONLY] {
-                std::env::remove_var(name);
-            }
         }
     }
 }

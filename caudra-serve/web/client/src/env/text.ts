@@ -131,11 +131,10 @@ export function lentStatusText(status: LentStatus): string {
   return STATUS_LABELS.active
 }
 
-export const SOURCE_LABELS: Record<EnvSource, string> = { process: "Process", global_env_file: "Global .env", project_env_file: "Project .env" }
+export const SOURCE_LABELS: Record<EnvSource, string> = { process: "Process", global_env_file: "Global .env" }
 export const HOST_GROUPS = { forwarded: "Forwarded", not_forwarded: "Not forwarded", unforwardable: "Not forwardable" } as const
 const UNFORWARDABLE: Record<string, string> = {
   invalid_name: "Not a variable name",
-  project_env_file: "Only the project's .env sets it",
   bash_startup: "It decides how Bash starts",
 }
 /** Why a host variable is forwarded as it is, or null when its switch says it all. */

@@ -1700,7 +1700,7 @@ mod tests {
             timeout: DEFAULT_TIMEOUT_MS,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: Vec::new(),
-                environment: HashMap::new(),
+                ..RawStdioFields::default()
             }),
         };
         let config = McpConfig {
