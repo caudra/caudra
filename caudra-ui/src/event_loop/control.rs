@@ -1494,17 +1494,16 @@ impl SessionRuntime {
                 if !self.profile_switch_needed(&name, ctx)? {
                     return Ok(self.unchanged());
                 }
+                let on_host = Transition::Profile {
+                    name: name.clone(),
+                    profile: profile.clone(),
+                };
+                let opened = self.handles.ask_host(on_host, &self.app)?;
                 self.app.state.system_prompt_profile_name.clone_from(&name);
                 self.app.state.system_prompt_profile.clone_from(&profile);
                 self.app.invalidate_permission_authority();
                 self.app.checkpoint_now();
-                let receipt = self.take_transition(
-                    Swap::Profile(profile.clone()),
-                    Transition::Profile {
-                        name: name.clone(),
-                        profile,
-                    },
-                )?;
+                let receipt = self.take_transition(opened, Swap::Profile(profile))?;
                 self.app.flash(format!("System prompt: {name}"));
                 Ok(receipt)
             }
@@ -1561,6 +1560,7 @@ impl SessionRuntime {
                     cwd: cwd.clone(),
                     permissions: permissions.clone(),
                 }));
+                let opened = self.handles.ask_host(on_host, &self.app)?;
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
                 let mcp = ctx.mcp_for(&cwd, &self.mcp.space);
@@ -1569,11 +1569,11 @@ impl SessionRuntime {
                 self.app.adopt_mcp_reader(self.handles.mcp_reader());
                 self.app.set_mcp_config_errors(mcp.errors());
                 let receipt = self.take_transition(
+                    opened,
                     Swap::Local {
                         cwd,
                         mcp: Some(mcp.handle.clone()),
                     },
-                    on_host,
                 );
                 self.mcp = mcp;
                 receipt
@@ -1660,14 +1660,20 @@ impl SessionRuntime {
         Ok(None)
     }
 
-    /// Moves the session at a new boundary: it takes `swap` up in process, and a copy's host
-    /// takes `on_host` up as it resolves it.
+    /// Follows the boundary the session's host `opened`, or else has the session take `swap` up
+    /// at a new one.
     fn take_transition(
         &mut self,
+        opened: Option<TransitionReceipt>,
         swap: Swap,
-        on_host: Transition,
     ) -> Result<TransitionReceipt, ControlError> {
-        self.open_transition(|handles, app| handles.transition_or_ask_host(swap, on_host, app))
+        self.open_transition(|handles, app| match opened {
+            Some(receipt) => {
+                handles.follow_boundary(&receipt, app);
+                Ok(receipt)
+            }
+            None => handles.transition(swap, app),
+        })
     }
 
     /// Opens a transition's boundary through `open`, at which the session
@@ -5136,7 +5142,7 @@ mod tests {
             timeout: DEFAULT_TIMEOUT_MS,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: Vec::new(),
-                environment: HashMap::new(),
+                ..RawStdioFields::default()
             }),
         };
         let config = McpConfig {

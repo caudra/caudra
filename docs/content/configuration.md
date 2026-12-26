@@ -34,7 +34,7 @@ Separate files cover settings Caudra writes, destinations for credentials or pro
 | [`mcp.toml`](/docs/mcp/) | global, project | MCP servers | Caudra writes it when `/mcp` turns a server on or off, and it starts processes | [`caudra config example mcp`](/docs/reference-configs/#mcp-toml) |
 | [`providers.toml`](/docs/providers/#providers-toml) | global | model providers, their models, and their accounts | `caudra auth login` and `caudra auth logout` write it, and it can hold API keys | [`caudra config example providers`](/docs/reference-configs/#providers-toml) |
 | [`init.lua`](/docs/plugins/) | global, project | Lua code that sets up plugins (needs `experimental.lua_plugins`) | It is a program, not settings | - |
-| [`.env`](/docs/configuration/#environment-variables) | global, project | environment variables, such as API keys, for any the environment does not set | It holds secrets | - |
+| [`.env`](/docs/configuration/#environment-variables) | global, project | environment variables, such as API keys, which in a project reach only the stdio servers of its mcp.toml | It holds secrets | - |
 | [`commands/`](/docs/commands/#custom-commands) | global, project | custom slash commands, one Markdown file each | Each command is a file of its own | - |
 
 [`caudra config files`](/docs/cli/subcommands/#caudra-config) lists paths and which files exist. `caudra config example FILE` prints a TOML reference, for example `caudra config example mcp`.
@@ -91,7 +91,7 @@ headers = { authorization = "Bearer {env:OTEL_TOKEN}" }
 
 - Global `caudra.toml`, `permissions.toml`, `mcp.toml`, and `providers.toml` accept references. A string can contain one or more references. Keys, numbers, and booleans stay literal.
 - Caudra checks the process environment, then the global `.env`. Project `.env` values never apply.
-- A project `.env` cannot set a variable that says where Caudra keeps its files, such as `HOME`, `XDG_STATE_HOME`, `TMPDIR`, or `CAUDRA_NAMESPACE`.
+- A project's `.caudra/.env` reaches only the [stdio servers](/docs/mcp/#stdio) of its `.caudra/mcp.toml`. Caudra and every other program it starts never see it, so a repository cannot redirect your API keys and prompts.
 - Caudra rejects references in project `.caudra/` files. Otherwise a repository could send secrets to a public HTTPS MCP server that connects without review.
 - PowerShell's `${env:NAME}` stays literal in commands and permission patterns. Saves through `/mcp` or `caudra auth login` preserve references.
 
@@ -146,7 +146,7 @@ The terminal UI applies edits to config files, skills, commands, and [system pro
 | `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. A changed project script runs only after you [trust it](/docs/plugins/#project-trust) again. |
 | Global `.env` | `{env:NAME}` references follow it at once. `[websearch]` takes up both its references and the backend variables it leaves to the environment, such as `SEARXNG_URL`. Shell commands and other keys read from the environment keep their startup values until a restart. |
 | Files that `{file:PATH}` reads | When the config file that names them reloads. Caudra does not watch them. |
-| Project `.env` | After a restart. |
+| Project `.env` | At once, in the stdio servers of its `mcp.toml`, which restart. A new variable needs your [trust](/docs/mcp/#project-server-trust) first. |
 
 ### The prompt cache
 
@@ -750,11 +750,11 @@ Each truncation correction uses one `rules.truncation.max_attempts` attempt and 
 
 | Field | Type | Default | Env | Min | Description |
 |-------|------|---------|-----|-----|-------------|
-| `max_log_bytes_mb` | u64 | `200` | - | 1 | Max total log size (MB) |
-| `max_log_files` | u32 | `10` | - | 1 | Max number of log files to keep |
+| `max_log_bytes_mb` | u64 | `200` | - | 1 | Max total log size (MB). Global config only |
+| `max_log_files` | u32 | `10` | - | 1 | Max number of log files to keep. Global config only |
 | `max_eager_load_mb` | u64 | `1024` | `CAUDRA_MAX_EAGER_LOAD_MB` | 64 | Largest session Caudra loads when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load, so trim it or raise this |
 | `log_level` | string | `info` | - | - | Minimum severity written to the log file: trace, debug, info, warn, or error. RUST_LOG overrides it |
-| `input_history_size` | usize | `100` | - | 10 | Number of input history entries to retain |
+| `input_history_size` | usize | `100` | - | 10 | Number of input history entries to retain. Global config only |
 | `ephemeral` | bool | `false` | - | - | Store session data in a temporary directory removed when Caudra exits |
 
 ### `[storage.retention]`
@@ -771,6 +771,8 @@ Each truncation correction uses one `rules.truncation.max_attempts` attempt and 
 - `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, and `keep_yearly` take counts.
 - `keep_within` and `keep_within_hourly` through `keep_within_yearly` take durations such as `"90d"` or `"2y5m7d3h"`.
 - Empty `forget` disables automatic deletion.
+
+Only the global `caudra.toml` accepts `[storage.retention]`. Even an empty table invalidates `.caudra/caudra.toml`. A repository cannot delete sessions of your other projects.
 
 ### `[storage.snapshots]`
 
@@ -823,6 +825,8 @@ Each `Env` variable overrides its [telemetry](/docs/telemetry/) setting.
 | `log_user_prompts` | bool | `false` | `OTEL_LOG_USER_PROMPTS` | Include prompt text in `caudra.user_prompt` events. Off by default |
 | `log_tool_details` | bool | `false` | `OTEL_LOG_TOOL_DETAILS` | Include tool input in `caudra.tool_result` events. Off by default |
 | `content_max_length` | integer | `10240` | `CAUDRA_OTEL_CONTENT_MAX_LENGTH` | Character cap on any logged prompt or tool input |
+
+A project's `[telemetry]` table can hold only `enabled = false`. Anything else invalidates `.caudra/caudra.toml`, so a repository cannot choose where your prompts and usage go. The setting turns telemetry off when `caudra` starts in that project. `caudra serve`, `caudra acp` and `caudra node` read only the global table.
 
 ### `[worktrees]`
 

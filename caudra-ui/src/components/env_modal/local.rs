@@ -35,14 +35,10 @@ pub(super) const NOT_FORWARDABLE_SECTION: &str = "Not forwardable";
 pub(super) const CONFIG_BADGE: &str = "config";
 pub(super) const PROCESS_BADGE: &str = "process";
 pub(super) const GLOBAL_ENV_BADGE: &str = "global .env";
-pub(super) const PROJECT_ENV_BADGE: &str = "project .env";
 pub(super) const HOST_PANE_STATE: &str = "host pane";
 pub(super) const SET_STATE: &str = "set";
 pub(super) const UNSET_STATE: &str = "unset";
-pub(super) const PROJECT_STATE: &str = "repository";
 pub(super) const STARTUP_STATE: &str = "Bash startup";
-pub(super) const PROJECT_NOTE: &str =
-    "Set by this project's .env; repositories cannot choose forwarded values.";
 pub(super) const STARTUP_NOTE: &str =
     "Decides how Bash starts, so no shell command can receive it.";
 const INVALID_NAME_NOTE: &str = "Not a name a shell variable can have.";
@@ -57,8 +53,6 @@ pub(crate) struct LocalEnvironment {
     pub(crate) space: SpaceId,
     /// Its name, once there is another space.
     pub(crate) space_name: Option<String>,
-    /// [`EnvSource::ProjectEnvFile`] marks a name only the project's `.env` set, which no
-    /// shell command receives.
     pub(crate) variables: BTreeMap<String, HostVariable>,
     pub(crate) credentials: HashSet<String>,
     /// The session's own secrets, then the ones its space remembers.
@@ -134,14 +128,6 @@ impl LocalEnvironment {
         looks_secret(name) || self.credentials.contains(name)
     }
 
-    /// Whether `name` would reach a shell command if a pattern matched it.
-    pub(super) fn is_forwardable(&self, name: &str) -> bool {
-        is_forwardable(
-            name,
-            self.variables.get(name).map(|variable| variable.source),
-        )
-    }
-
     /// The first sensitive name `pattern` would forward, the name itself for an exact entry.
     pub(super) fn sensitive_match(&self, pattern: &EnvPattern) -> Option<String> {
         if let Some(name) = pattern.exact() {
@@ -150,7 +136,9 @@ impl LocalEnvironment {
         self.variables
             .keys()
             .find(|name| {
-                pattern.matches(name) && self.is_forwardable(name) && self.is_sensitive(name)
+                pattern.matches(name)
+                    && is_forwardable(name, &self.variables)
+                    && self.is_sensitive(name)
             })
             .cloned()
     }
@@ -188,14 +176,12 @@ pub(super) fn local_rows(environment: &LocalEnvironment) -> Vec<EnvRow> {
         let badge = match variable.source {
             EnvSource::Process => PROCESS_BADGE,
             EnvSource::GlobalEnvFile => GLOBAL_ENV_BADGE,
-            EnvSource::ProjectEnvFile => PROJECT_ENV_BADGE,
         };
         let row = |section| EnvRow::variable(section, name, &variable.value).badge(badge);
-        match forwarding(name, variable.source, &patterns) {
+        match forwarding(name, &patterns) {
             Forwarding::Unforwardable(reason) => {
                 let (state, note) = match reason {
                     Unforwardable::InvalidName => (INVALID_STATE, INVALID_NAME_NOTE),
-                    Unforwardable::ProjectEnvFile => (PROJECT_STATE, PROJECT_NOTE),
                     Unforwardable::BashStartup => (STARTUP_STATE, STARTUP_NOTE),
                 };
                 withheld.push(row(NOT_FORWARDABLE_SECTION).state(state).note(note).inert());

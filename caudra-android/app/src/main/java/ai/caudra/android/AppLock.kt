@@ -39,6 +39,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuItem
+import androidx.compose.foundation.text.contextmenu.modifier.filterTextContextMenuComponents
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
@@ -61,6 +63,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
@@ -266,7 +269,10 @@ abstract class GuardedActivity : FragmentActivity() {
                 }
             } else {
                 SideEffect { prompt.automatic = true }
-                holder.SaveableStateProvider("unlocked", content)
+                val ask = stringResource(R.string.widget_ask)
+                holder.SaveableStateProvider("unlocked") {
+                    Box(Modifier.filterTextContextMenuComponents { (it as? TextContextMenuItem)?.label != ask }, propagateMinConstraints = true) { content() }
+                }
             }
         }
     }

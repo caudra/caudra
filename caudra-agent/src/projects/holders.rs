@@ -96,6 +96,14 @@ impl BoundFolders {
         self.bound.values()
     }
 
+    /// Takes the folder `local_id` for one that the user bound, as long as it
+    /// is bound to `project`.
+    pub(crate) fn confirm(&mut self, local_id: &str, project: ProjectId) {
+        if let Some(folder) = self.bound.get_mut(local_id) {
+            folder.confirmed |= folder.project == project;
+        }
+    }
+
     /// Whether the folder `local_id` is among them.
     pub(crate) fn knows(&self, local_id: &str) -> bool {
         self.bound.contains_key(local_id) || self.unbound.contains_key(local_id)

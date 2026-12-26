@@ -1469,9 +1469,8 @@ async fn run_inner(
         let execution_ctx = tracked_ctx.as_ref().unwrap_or(ctx);
         let _slot = match invocation.shell_timeout() {
             Some(_) => {
-                match admit_shell(execution_ctx, &id, annotation.as_deref(), future::pending())
-                    .await
-                {
+                let resumed = annotation.as_deref();
+                match admit_shell(execution_ctx, &id, name, resumed, future::pending()).await {
                     Ok(slot) => slot,
                     Err((failure, message)) => {
                         invocation.abandon(execution_ctx).await;
@@ -1545,10 +1544,11 @@ async fn execute_owned_shell(
 
 /// Holds a local foreground shell until `[agent] shell_max_concurrent` has room for it. Its card
 /// says so while it waits and shows `resumed` again once it starts. One `released` while it waits
-/// runs without a slot.
+/// runs without a slot, and one whose `tool` its space blocks by then does not run.
 async fn admit_shell(
     ctx: &ToolContext,
     id: &str,
+    tool: &str,
     resumed: Option<&str>,
     released: impl Future<Output = ()>,
 ) -> Result<Option<ShellSlot<'static>>, (ToolFailure, String)> {
@@ -1566,22 +1566,26 @@ async fn admit_shell(
             });
         })
         .await;
-    let Some(slot) = slot else {
+    if slot.is_none() {
         if ctx.cancel.is_cancelled() {
             return Err((ToolFailure::Cancelled, ERROR_CANCELLED.into()));
         }
         ctx.deadline
             .check()
             .map_err(|message| (ToolFailure::Timeout, message))?;
-        return Ok(None);
-    };
-    if waited.load(Ordering::Relaxed) {
-        ctx.event_tx.try_send(AgentEvent::ToolAnnotation {
-            id: id.to_owned(),
-            annotation: resumed.unwrap_or_default().to_owned(),
-        });
     }
-    Ok(Some(slot))
+    if waited.load(Ordering::Relaxed) {
+        ctx.space
+            .check(LimitPart::Tool, tool)
+            .map_err(|refusal| (ToolFailure::Denied, refusal.to_string()))?;
+        if slot.is_some() {
+            ctx.event_tx.try_send(AgentEvent::ToolAnnotation {
+                id: id.to_owned(),
+                annotation: resumed.unwrap_or_default().to_owned(),
+            });
+        }
+    }
+    Ok(slot)
 }
 
 async fn deadline_passed(deadline: Deadline) {
@@ -1717,6 +1721,7 @@ async fn promote_at_limit(
         let admitted = admit_shell(
             &execution,
             &call_id,
+            &call_tool,
             start_annotation.as_deref(),
             promoted.cancelled(),
         )
@@ -4424,6 +4429,28 @@ pub(crate) mod tests {
             let (done, ()) = future::zip(fixture.dispatch(), release).await;
             assert!(!done.is_error, "{}", done.output.as_text());
             assert_eq!(fixture.trace.executed.load(Ordering::SeqCst), 1);
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_shell_its_space_blocks_while_it_is_queued_never_runs() {
+        smol::block_on(async {
+            let mut fixture =
+                ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
+            fixture.ctx.space = SpaceContext::enter(&fixture.dir, None, GENERAL).unwrap();
+            let held = hold_the_only_slot(&mut fixture).await;
+            let block = async {
+                fixture.slot_wait().await;
+                change(&fixture.dir, GENERAL, |space| {
+                    space.limits.tools = Some(ItemSet::Only(BTreeSet::new()));
+                });
+                drop(held);
+            };
+            let (done, ()) = future::zip(fixture.dispatch(), block).await;
+            assert_eq!(done.accounting.outcome, Some(LedgerOutcome::Denied));
+            assert_eq!(fixture.trace.executed.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.trace.abandoned.load(Ordering::SeqCst), 1);
             fixture.tasks.shutdown().await.unwrap();
         });
     }

@@ -98,10 +98,7 @@ pub fn lent_rows(
     if hub.lent.held.is_empty() && hub.lent.withheld.is_empty() {
         return Vec::new();
     }
-    let visible: HashSet<String> = shell_visible_environment()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    let visible: HashSet<String> = shell_visible_environment().into_keys().collect();
     hub.rows(&OwnValues {
         patterns: &env.config.pass,
         set: &env.config.set,

@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 
 use caudra_agent::mcp::config as mcp_config;
 use caudra_config::config_file::{self, CONFIG_FORMAT, ConfigFileError};
+use caudra_config::files::{ENV, MCP};
 use caudra_config::link_limits;
 use caudra_config::mcp::MCP_FORMAT;
 use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport, upgrade_global};
 use caudra_config::migration::{self, Stamp};
 use caudra_config::providers::{PROVIDERS_FORMAT, ProvidersConfig};
 use caudra_config::{
-    FeatureFlags, PERMISSIONS_FORMAT, PROJECT_DIR, validate_global_permissions,
+    FeatureFlags, PERMISSIONS_FORMAT, PROJECT_DIR, env_file_vars, validate_global_permissions,
     validate_project_permissions,
 };
 use caudra_storage::StateDir;
@@ -19,6 +20,9 @@ use caudra_storage::sessions::persistent_session_titles;
 pub const MIGRATE_COMMAND: &str = "caudra config migrate";
 pub const MIGRATE_PROJECT_COMMAND: &str = "caudra config migrate --project";
 const OTHER_PROCESSES: &str = "other Caudra processes are running";
+const UNREAD_ENV: &str = "Only the stdio servers of .caudra/mcp.toml get the variables in .caudra/.env. Put variables for Caudra itself into the global .env.";
+/// How the variables that only Caudra reads start.
+const OWN_VARIABLES: [&str; 2] = ["CAUDRA_", "OTEL_"];
 
 /// Every global TOML file, with the parser its upgraded text must pass
 /// before an upgrade writes it.
@@ -133,9 +137,22 @@ impl Startup {
 /// One notice per project file under `cwd` whose format changed since it was
 /// written, skipping the files `shown` already holds and adding the rest. A
 /// file that only lacks its `version` key means the same to every build, so
-/// it needs no notice.
+/// it needs no notice. The project's `.env` gets one if no server reads it or
+/// it holds variables for Caudra.
 pub fn project_notices(cwd: &Path, shown: &mut HashSet<PathBuf>) -> Vec<String> {
-    project_notices_for(cwd, PROJECT_FILES, shown)
+    let mut notices = project_notices_for(cwd, PROJECT_FILES, shown);
+    let project = cwd.join(PROJECT_DIR);
+    let [env, servers] = [ENV, MCP].map(|file| project.join(file.name));
+    if env.is_file() && (!servers.is_file() || sets_own_variable(&project)) && shown.insert(env) {
+        notices.push(UNREAD_ENV.to_owned());
+    }
+    notices
+}
+
+fn sets_own_variable(project: &Path) -> bool {
+    env_file_vars(project)
+        .keys()
+        .any(|name| OWN_VARIABLES.iter().any(|own| name.starts_with(own)))
 }
 
 fn project_notices_for(
@@ -227,7 +244,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use caudra_config::config_file::CONFIG_FILE;
-    use caudra_config::files::{CONFIG_FILES, Scope};
+    use caudra_config::files::{CONFIG_FILES, ENV, MCP, Scope};
     use caudra_config::link_limits::{LIMITS_FILE, LimitsStore, MAX_PERMISSION_MODE_KEY};
     use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport, upgrade_global};
     use caudra_config::migration::{ConfigFormat, MigrationError, Stamp, Step, Upgrade};
@@ -238,7 +255,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{GLOBAL_FILES, PROJECT_FILES, Startup, project_notices_for, upgrade_notices};
+    use super::{
+        GLOBAL_FILES, PROJECT_FILES, Startup, UNREAD_ENV, project_notices, project_notices_for,
+        upgrade_notices,
+    };
 
     const BEHIND_FILE: &str = "behind.toml";
     const TITLE: &str = "Fix the login flow";
@@ -510,5 +530,28 @@ mod tests {
         assert_eq!(first, expected);
         assert!(again.is_empty(), "{again:?}");
         assert_eq!(fs::read_to_string(dir.join(BEHIND_FILE)).unwrap(), text);
+    }
+
+    #[test_case(&[(ENV.name, "TOKEN=1")], true; "alone")]
+    #[test_case(&[(ENV.name, "TOKEN=1"), (MCP.name, "")], false; "beside_servers")]
+    #[test_case(&[(ENV.name, "OTEL_SDK_DISABLED=1"), (MCP.name, "")], true; "for_caudra_beside_servers")]
+    #[test_case(&[], false; "absent")]
+    fn an_env_file_that_does_not_reach_caudra_gets_one_notice(
+        files: &[(&str, &str)],
+        unread: bool,
+    ) {
+        let project = TempDir::new().unwrap();
+        let dir = project.path().join(PROJECT_DIR);
+        fs::create_dir(&dir).unwrap();
+        for (file, text) in files {
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let mut shown = HashSet::new();
+        let mut told = || {
+            project_notices(project.path(), &mut shown)
+                .iter()
+                .any(|notice| notice == UNREAD_ENV)
+        };
+        assert_eq!([told(), told()], [unread, false]);
     }
 }

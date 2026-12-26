@@ -11,7 +11,7 @@ You can use Caudra without spaces. Everything belongs to the space `General` unt
 
 | You want to | Set up |
 | --- | --- |
-| Decide once instead of approving calls all day | A space with limits. New spaces start in YOLO, so agents only stop at a limit. |
+| Decide once instead of approving calls all day | A space with limits. New spaces start in YOLO, so agents stop only at a limit or at a rule of yours that denies the call. |
 | Keep the work for a client apart | A space with its own projects, memory and [provider accounts](/docs/spaces/limits/#limit-provider-accounts) |
 | Work on several repositories as one product | One space with all of them |
 | Let a group of agents run on its own | An inner space with tighter limits and a budget |
@@ -59,7 +59,7 @@ caudra space share project design-system Acme --stop
 - A memory collection is shared for reading unless you add `--use`. Everything else is shared for use unless you add `--read`.
 - Sharing works for one space at a time. Spaces inside that space need a share of their own.
 - When you stop sharing, running agents lose access from their next call on. The `AGENTS.md`, skills, slash commands and MCP servers of a project folder no longer reach them from their next turn on.
-- Sharing one agent of an inner space gives other agents a way to ask for work there. The shared agent keeps working under its own limits.
+- Sharing one agent of an inner space gives other agents a way to ask for work there. The shared agent keeps working under its own limits. An agent that you share for reading only shows up in their lists. They cannot write to it.
 
 ## Spaces inside spaces
 
@@ -75,18 +75,20 @@ Agents reach only their own space and what is shared with it, in every part of C
 - Earlier sessions, their history, summaries and saved outputs
 - Memory, boards, apps and saved secrets
 - Computers and browser profiles
-- Folders of projects that belong to other spaces, and Caudra's own state and config directories
+- Folders of projects that belong to other spaces, and the directories where Caudra keeps its state, data and cache
 - Temporary files. Each space has its own scratch directory, unless you set `TMPDIR` in `[agent.shell_env]`.
 
-Something hidden looks the same to an agent as something that does not exist. Your own views, such as the list of sessions that need you, show every space with its name.
+Something hidden looks the same to an agent as something that does not exist. The names of apps and memory collections are an exception: a name that another space uses is refused as taken. Your own views, such as the list of sessions that need you, show every space with its name.
 
 These rules decide which folders an agent can open:
 
 - A project folder the space may use is open as a whole, including other repositories inside it. A folder inside it that you [bound](/docs/projects/#bound-by-you-bound-by-evidence) to a project of another space stays closed.
-- A folder that belongs to no project is open to every space.
-- Agents cannot make a new repository or a project marker inside a folder that another space uses, or around one.
-- Agents in `General` can open the folders of every project, as they could before you created a space.
-- A search is refused when a closed folder lies below the place it starts from. The agent is told to search a narrower one.
+- A folder that belongs to no project is open to every space. A skill or slash command in it is also offered to agents that work in a folder below it, unless that folder is part of a repository.
+- With the file tools, agents cannot make a repository or a project marker inside a folder that belongs to another space, or around one. This also holds for a project that is shared with them.
+- Agents in `General` can open the folders of every project, as they could before you created a space. Caudra's config and logs are open to them only.
+- Every space can read your global skills, slash commands and document templates. Agents outside `General` can change them only where they lie in a project folder their space may use.
+- Caudra's state, data and cache directories are closed to every space, `General` included. While `General` is your only space, they close as soon as you set a limit.
+- A search is refused when a closed folder lies below the place it starts from. The agent is told to search a narrower one. This also happens in your home directory, because Caudra keeps its state below it.
 - A project folder that you moved or renamed yourself counts as a folder without a project until a session opens there.
 
 ### Spaces and your shell
@@ -120,7 +122,7 @@ A session takes the mode when it starts or is opened again. An inner space does 
 
 ## Pause a space
 
-Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves, except [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space). A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
+Pausing a space stops its running turns, subagents and background commands within a few seconds, and nothing starts in it by itself. When you resume the space, turns that were cut go on by themselves, unless you set [`resume_interrupted`](/docs/sessions/#agent-resume-interrupted) to `ask` or `off`. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) never goes on by itself. Subagents and background commands do not start again. Their agent is told that they stopped. A message you send to a paused session stays in its history and is answered once you resume the space. Terminals you opened and commands you ran with `!` keep running, and so do programs an agent left running inside a computer.
 
 `caudra space pause Acme` pauses a space and every space inside it, and `caudra space resume Acme` lets them work again.
 
@@ -138,8 +140,8 @@ The status bar names the space of your session after the mode, as `[Release]`. A
 
 The [Spaces page](/docs/spaces/web/) shows every space with its limits, its contents and what it spent. Once you have a second space, the sidebar and the chats show spaces too:
 
-- Select the name beside `Graph` in the sidebar. The list that opens holds your spaces above the projects. Pick a space to see [only its sessions](/docs/serve/chat/#pick-a-project-or-worktree).
-- A session outside `General` shows the name of its space before its project.
+- Select the name beside `Graph` in the sidebar. The list that opens holds your spaces above the projects. Pick a space to see [only its sessions](/docs/serve/chat/#pick-a-project-or-worktree) and those of the spaces inside it.
+- A session outside `General` shows the name of its space before its project. While a project is picked, only sessions outside the space of that project show one.
 - `Needs you` and `Working` hold the sessions of every space, whichever one you picked.
 - A new chat works in the space you picked if that space may use the project of the folder, or if the folder has no project. Otherwise it works in the space of the project.
 - When a space blocks something, the chat names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
@@ -148,10 +150,17 @@ The [Spaces page](/docs/spaces/web/) shows every space with its limits, its cont
 ## Move or delete a space
 
 - `caudra space set Release --in Client` moves a space into another one, and `--name` renames it.
-- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, sessions included. If the other space already has a saved secret of the same name, it keeps its own and the other one is deleted. Caudra also stops sharing the saved secrets of the deleted space with other spaces.
+- `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, with its sessions and the spaces inside it.
 - `caudra space history` lists who changed what and when. The [Spaces page](/docs/spaces/web/#see-who-changed-a-space) can also undo a change.
 
-`General` and the baseline of all spaces cannot be moved, renamed or deleted.
+When you delete `Release` into `Acme`:
+
+- What `Release` spent counts in the [budget](/docs/spaces/limits/#set-a-budget) of `Acme`.
+- `Acme` gets nothing that other spaces shared with `Release`.
+- If `Acme` already has a saved secret of the same name, it keeps its own and the other one is deleted. Caudra also stops sharing the saved secrets of `Release` with other spaces.
+- If `Acme` already has an inner space, a persistent agent or a topic of the same name, Caudra names it and deletes nothing.
+
+`General` and the baseline of all spaces cannot be moved, renamed or deleted. The baseline cannot be paused.
 
 ## Copy spaces to another setup
 

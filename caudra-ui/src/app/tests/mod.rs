@@ -2333,6 +2333,7 @@ fn awaiting_mcp_picker() -> McpPicker {
                     url: None,
                     config_source: McpConfigSource::Project,
                     environment_names: vec!["PROJECT_TOKEN".into()],
+                    project_env_names: vec![],
                     header_names: vec![],
                 },
                 kind: None,

@@ -118,7 +118,7 @@ pub const INIT_LUA: ConfigFile = ConfigFile {
 pub const ENV: ConfigFile = ConfigFile {
     name: ENV_FILE,
     scopes: GLOBAL_AND_PROJECT,
-    holds: "environment variables, such as API keys, for any the environment does not set",
+    holds: "environment variables, such as API keys, which in a project reach only the stdio servers of its mcp.toml",
     separate_because: "It holds secrets",
     feature: None,
     docs: "/docs/configuration/#environment-variables",

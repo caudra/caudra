@@ -22,11 +22,11 @@ flowchart TD
 
 Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). When a chat says that a space blocks something, you can [allow it from there](#allow-something-from-a-chat).
 
-An agent that runs `caudra space` in its shell is refused. Once you have a second space, `caudra acp`, `browser`, `computer`, `decisions`, `memory`, `permissions`, `project`, `serve sessions`, `skills` and `storage` are refused there too, because they reach what every space has.
+An agent that runs `caudra space` in its shell is refused. Once you have a second space, `caudra acp`, `agents`, `browser`, `commissions`, `computer`, `decisions`, `memory`, `permissions`, `project`, `serve sessions`, `skills` and `storage` are refused there too, because they reach what every space has. Of `caudra message`, only `send`, `publish` and `broadcast` still work there.
 
 ## Write limits in a file
 
-`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have in the same format. A file without any limits is refused. To remove all limits of a space, run `caudra space set <space> --limits none`.
+`caudra space set <space> --limits <file>` replaces the limits of a space with those in a TOML file. `caudra space export` prints the limits you have with the same keys, below `[space.limits]`. Leave out that prefix when you copy them into a file for `--limits`. A file without any limits is refused. To remove all limits of a space, run `caudra space set <space> --limits none`.
 
 ```toml
 effort = "high"
@@ -76,6 +76,7 @@ The name of a tool covers everything below it. `computer` covers `computer:exec`
 
 - A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module.
 - `batch`, `code` and `tool_output` only carry other calls. They are always available, and the calls inside them are checked one by one.
+- Blocking `shell` also blocks `host` and `pstack`, because they start programs on this machine. A list under `only` has to name each of them.
 - With a list under `only`, an MCP tool needs its server in the list too, such as `mcp:github`. Reading the resources of a server also needs `mcp:read_resource`.
 - A tool that a plugin adds later is blocked under `only` and allowed under `except`.
 - `caudra space set` warns about a name that no tool has.
@@ -87,23 +88,40 @@ The name of a tool covers everything below it. `computer` covers `computer:exec`
 - A scope for `shell` also holds for commands that run in a computer, and for a program named by its path. `rm *` covers `/bin/rm`.
 - A scope for a file tool also holds for other tools that read or write the same files. A search that starts in a folder above them still finds them.
 - An agent that may run a shell can often reach the same result with another command. Block the `shell` tool where that matters.
-- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the file tools on this machine together with the shell.
+- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the tools that change files on this machine together with the shell.
 
 ## Limit websites
 
 A host covers itself and all its subdomains, so `github.com` covers `api.github.com`. Write the host alone, without `https://`, a path, a port or `*.`.
 
-The limit holds for `webfetch` with every redirect it follows, for pages in the browser, for pages drawn with `render.screenshot`, for the requests of apps, and for packages that Typst downloads. Computers that agents of the space create get the list as their [firewall](/docs/spaces/computers/#websites-a-computer-can-reach).
+The limit holds for:
 
-`websearch` sends the query to a search service and is not covered. Add it to `tools` to block it.
+- `webfetch`, with every redirect it follows
+- Pages in the browser and pages drawn with `render.screenshot`
+- Requests of apps
+- Packages that Typst downloads
+- MCP servers that a project brings
+- Pages from `render.html`, which load nothing from the web while a limit on websites holds
+
+Computers that agents of the space create get the list as their [firewall](/docs/spaces/computers/#websites-a-computer-can-reach).
+
+The limit does not hold for:
+
+- `websearch`, which sends the query to a search service. To block it, name it in `tools` under `except`.
+- MCP servers in your global `mcp.toml`. Limit them with `mcp_servers`.
+- Commands in the host shell, such as `curl`. Block the `shell` tool where that matters.
+- Connections that an HTML page opens without loading anything, by WebRTC or by a link such as `preconnect`. The web UI shows a page as soon as an agent publishes it with `render.html` or writes an `.html` file in the project. Browsers offer no way to stop these connections. Where that matters, block `render:html` and every tool that can write files.
 
 ## Limit models and effort
 
 `models.chat` covers every request an agent sends to a chat model, including titles, compaction and side questions. `models.decisions` and `models.images` cover decision models and image generation. `effort` is the highest reasoning effort, such as `medium`. A request that asks for more goes out with that level.
 
-- A session that has no model of its own starts on the first model its space allows.
+- Under `except`, the name of a model blocks every other name of the same model: its releases, such as `-latest` or a date, its long context window (`-1m`) and variants such as `:free`. Under `only`, a name allows itself and no other. Case does not matter.
+- ChatGPT draws an image with the help of a chat model. `models.images` decides about that request, and the tokens of the chat model count towards the [budget](#set-a-budget).
+- A session that has no model of its own starts on your default model. If the space blocks that one, it starts on the first model that the space allows and one of your accounts serves.
 - A blocked helper model never stops a session. Caudra uses the session's model for that work, or turns the feature off.
 - A blocked decision model turns off the features that need it, such as [Auto mode](/docs/permissions/auto-mode/).
+- `models.embeddings` limits [embedding endpoints](/docs/providers/#embedding-endpoints). It has no effect yet, because no session uses them.
 
 ## Limit provider accounts
 
@@ -127,11 +145,11 @@ While repositories are limited, a request has to name one:
 | --- | --- |
 | GitHub, Gitea, Forgejo, Codeberg | Requests under `repos/<owner>/<name>/` |
 | Jira | Requests for an issue, whose key names the project |
-| GitLab | None. Every request is refused. |
+| GitLab | None. Every request is refused. Apps can still use `issue` and `search`. |
 
-GraphQL and searches over all repositories are refused, because their answers can hold any repository. So are requests that name a repository by its number, or by a name it had before it moved. Case does not matter in names.
+GraphQL and searches over all repositories are refused, because their answers can hold any repository. So are requests that name a repository by its number, or by a name it had before it moved. Case does not matter in names. When the [issue search of an app](/docs/apps/#call-a-connection) names no repository, its results leave out the issues of blocked ones.
 
-These two limits do not cover MCP servers, or `git` and `gh` in a shell.
+These two limits do not cover MCP servers, `pstack`, or `git` and `gh` in a shell.
 
 ## Set a budget
 
@@ -142,13 +160,13 @@ caudra space set Release --budget 20/day
 caudra space set Release --budget "5000000 tokens/week"
 ```
 
-When a budget is spent, running replies finish and the next request is refused. The turn goes on by itself when the budget starts over, or as soon as you raise it, except [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space). Until then goals, messages and results of background work start no turn. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) asks you once whether to raise the budget or to wait.
+When a budget is spent, running replies finish and the next request is refused. Goals, messages and results of background work start no turn until the budget starts over or you raise it. Then the refused turn goes on by itself, unless you set [`resume_interrupted`](/docs/sessions/#agent-resume-interrupted) to `ask` or `off`. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) never goes on by itself. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) asks you once whether to raise the budget or to wait.
 
 - Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, decision models and images.
 - Dollars are list prices, also when a subscription covers the request.
 - An image whose provider names no tokens counts with an estimate from its size.
 - Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
-- Under a budget in dollars, a model without a known price is refused. For a chat model on your own hardware, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/). A decision model on your own network counts as free without that.
+- Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers and decision models on your own network count as free. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
 - A reply that was stopped counts with an estimate once the provider started to answer.
 - A budget of $0 allows only models that cost nothing, and a budget of 0 tokens allows none. The inbox does not ask about either.
 
@@ -168,7 +186,7 @@ The limits hold for the conversation of the agent however it is opened, also whe
 
 ## What an agent sees
 
-Agents are told the name of their space and its limits at the start of a session, and again when the limits change. A refused call names what was refused and who refuses it:
+Agents are told their limits at the start of a session, and again when the limits change. Once you have a second space, they are also told the name of theirs. A refused call names what was refused and who refuses it:
 
 | Message | What to do |
 | --- | --- |

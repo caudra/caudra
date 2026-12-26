@@ -353,7 +353,6 @@ The move does this:
 - Detaches active source plans and approvals.
 - Interrupts the session's waiting [hook](/docs/hooks/#storage) firings. Its hooks stay armed.
 - Leaves files where they are. File changes made before the move can no longer be reverted.
-- If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
 
 These block a move:
 
@@ -492,7 +491,7 @@ Retention policies use the vocabulary of `restic forget`. A session is kept when
 - Caudra evaluates the policy per working directory by default, so one busy project cannot starve another project of its kept sessions.
 - Caudra always keeps pinned sessions, sessions open in any Caudra process, sessions with a pending revert, and sessions with activity in the future.
 
-Both policies start empty, so Caudra keeps every session until you set a policy:
+Both policies start empty, so Caudra keeps every session until you set a policy in the global `caudra.toml`:
 
 ```toml
 [storage.retention]

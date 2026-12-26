@@ -1,9 +1,9 @@
 //! Keeps the file tools of an agent out of what its space does not see. A
 //! project folder is open to the spaces that may use the project. Among
 //! Caudra's own files, notes follow their project or collection, each space
-//! has its own scratch directory, and only General sees the rest. Everything
-//! else is open to every space. A shell runs as the user, so it passes these
-//! walls.
+//! has its own scratch directory, only General sees the configuration, and no
+//! space sees the rest, which holds something of every space. Everything else
+//! is open to every space. A shell runs as the user, so it passes these walls.
 
 use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
@@ -12,13 +12,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use caudra_config::files::CONFIG_FILES;
 use caudra_config::limits::Refusal;
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::hub_managed::{SKILLS_DIR, hub_managed_dir};
 use caudra_storage::id::SpaceId;
+use caudra_storage::log::file_path;
 use caudra_storage::memory_collections::GLOBAL_DIR;
 use caudra_storage::paths::{
-    config_dir_path, incremental_canonicalize, logs_dir_path, scratch_root_path,
+    cache_dir_path, config_dir_path, data_dir_path, home, incremental_canonicalize, logs_dir_path,
+    scratch_root_path,
 };
 use caudra_storage::permission_state::{BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE};
 use caudra_storage::project_identity::ProjectId;
@@ -26,6 +29,7 @@ use caudra_storage::projects::{PROJECTS_DIR, local_project_id, project_document_
 use caudra_storage::secrets::REMEMBERED_SECRETS_DIR;
 use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use caudra_storage::{SKILL_REFERENCES_DIR, StateDir, ephemeral_root_of, ephemeral_roots_below};
+use caudra_typst::packages::PackageDirs;
 use caudra_typst::templates::TEMPLATES_SUBDIR;
 use thiserror::Error;
 
@@ -34,12 +38,31 @@ use super::{
     PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, normalize_scope_path,
 };
+use crate::agent::INSTRUCTION_FILES;
+use crate::decisions::PERMISSION_QUESTION_FILE;
+use crate::library::LibraryRoots;
 use crate::projects::{
     BoundFolder, BoundFolders, Folder, GIT_MARKER, MARKER_PATH, ProjectsError, bound_folders,
     holding, kept_access, session_folders,
 };
-use crate::tools::native::skill::SKILLS_SUBDIR;
+use crate::scratch::PREVIEWS_DIRECTORY;
 use crate::tools::resolve_path;
+use crate::worktree::WORKTREES_DIR;
+
+/// Where Linux shows its processes.
+const PROCESSES: &str = "/proc";
+/// What it shows there of what a process was given and holds, such as the secrets
+/// in the environment of a command another space runs.
+const PROCESS_FILES: [&str; 3] = ["cmdline", "environ", "mem"];
+/// What is in the configuration directory besides [`CONFIG_FILES`].
+const OTHER_CONFIGURATION: [&str; 6] = [
+    INSTRUCTION_FILES[0],
+    PERMISSION_QUESTION_FILE,
+    "lua",
+    "plugin.toml",
+    "providers",
+    "themes",
+];
 
 /// A folder that holds a path, and what the agent may do in it.
 type Holder = (PathBuf, Option<Access>);
@@ -92,6 +115,21 @@ impl PermissionManager {
                 .try_for_each(|resource| walls.check(resource, &cwd))
         };
         check().map_err(|error: WallError| PermissionPolicyError(error.to_string()))
+    }
+
+    /// Whether Caudra keeps what `resources` name beside its notes, as it does the plan of a
+    /// session. A plan in a folder of the user is no more open than what else is there.
+    pub(super) fn is_kept_beside_notes(&self, resources: &[PermissionResource]) -> bool {
+        let space = self.space();
+        let Some(state) = space.as_ref().and_then(SpaceContext::state_dir) else {
+            return true;
+        };
+        let notes = resolved(state.persistent_path()).join(PROJECTS_DIR);
+        let cwd = self.project().cwd.clone();
+        resources
+            .iter()
+            .flat_map(|resource| places(&resource.value, &cwd))
+            .all(|place| place.starts_with(&notes))
     }
 }
 
@@ -156,27 +194,84 @@ struct Walls {
     /// The id of the folder the agent works in, which its notes and plans are
     /// kept under, and the project that has them.
     own: (String, Option<ProjectId>),
-    /// Holds those plans while no project has them.
-    plans: Option<PathBuf>,
     /// Holds a directory of notes for every folder, named by its id.
     notes: PathBuf,
     /// Holds a directory for every memory collection, named like it.
     collections: PathBuf,
     /// Hold a directory for every space but General, named by its id.
     per_space: [PathBuf; 2],
-    /// Everything Caudra keeps for itself.
-    caudras: [PathBuf; 4],
-    /// The part of that which every agent may read: skills and what they tell
-    /// it to read, and the user's templates for documents.
-    readable: [PathBuf; 4],
+    /// The other folders Caudra keeps for itself, and those plans while no
+    /// project has them.
+    caudras: Vec<Holder>,
+    /// The folders whose content Caudra offers to the agents of every space.
+    offered: Vec<PathBuf>,
+}
+
+/// The directories Caudra keeps for itself. Some are the same one on Windows.
+struct Directories {
+    config: PathBuf,
+    state: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    logs: PathBuf,
+    scratch: PathBuf,
+}
+
+impl Directories {
+    fn library(&self) -> LibraryRoots {
+        LibraryRoots {
+            config: Some(self.config.clone()),
+            home: home(),
+            hub: None,
+        }
+    }
+
+    /// The directories, and what is in them for more agents than the rest,
+    /// each with what an agent may do there, which `general` tells of what is
+    /// General's. Of two that are the same, the later one counts.
+    fn holders(&self, general: Option<Access>) -> Vec<Holder> {
+        let configuration = CONFIG_FILES
+            .iter()
+            .map(|file| file.name)
+            .chain(OTHER_CONFIGURATION)
+            .map(|name| self.config.join(name))
+            .chain(self.library().profile_dir())
+            .chain([file_path(&self.logs, 0)]);
+        let worktrees = (self.data.join(WORKTREES_DIR), Some(Access::Use));
+        [&self.config, &self.logs, &self.scratch]
+            .map(|root| (root.clone(), general))
+            .into_iter()
+            .chain([&self.state, &self.data, &self.cache].map(|root| (root.clone(), None)))
+            .chain(configuration.map(|file| (file, general)))
+            .chain([worktrees])
+            .collect()
+    }
+
+    fn offered(&self) -> Vec<PathBuf> {
+        let library = self.library();
+        library
+            .skill_dirs()
+            .into_iter()
+            .chain(library.command_dirs())
+            .chain([
+                hub_managed_dir(&self.state).join(SKILLS_DIR),
+                self.state.join(SKILL_REFERENCES_DIR),
+                self.config.join(TEMPLATES_SUBDIR),
+                PackageDirs::standard(&self.cache).cache,
+            ])
+            .map(|folder| resolved(&folder))
+            .collect()
+    }
 }
 
 impl Walls {
     /// The walls around an agent of `space` that works in the canonical `cwd`.
-    /// `None` while no other space holds anything.
+    /// `None` while no other space holds anything and nothing limits the agent,
+    /// which could lift its limits with what Caudra keeps for itself.
     fn around(space: &SpaceContext, cwd: &Path) -> Result<Option<Self>, WallError> {
-        let divided = space.current()?.tree().is_divided();
-        let Some(state) = space.state_dir().filter(|_| divided) else {
+        let view = space.current()?;
+        let needed = view.tree().is_divided() || !view.limits().is_empty();
+        let Some(state) = space.state_dir().filter(|_| needed) else {
             return Ok(None);
         };
         let folders = bound_folders(state)?;
@@ -187,25 +282,31 @@ impl Walls {
         let [plans, _] = project_document_dirs(state, cwd);
         let state_dir = state.clone();
         let state = resolved(state.persistent_path());
-        let config = resolved(&config_dir_path()?);
         let scratch = resolved(&scratch_root_path()?);
+        let general = (view.space() == GENERAL).then_some(Access::Home);
+        let directories = Directories {
+            config: resolved(&config_dir_path()?),
+            state: state.clone(),
+            data: resolved(&data_dir_path()?),
+            cache: resolved(&cache_dir_path()?),
+            logs: resolved(&logs_dir_path()?),
+            scratch: scratch.clone(),
+        };
+        let mut caudras = directories.holders(general);
+        if keeper.is_none() {
+            caudras.push((resolved(&plans), Some(Access::Home)));
+        }
         Ok(Some(Self {
             view,
             state: state_dir,
             folders,
             worked_in: OnceCell::new(),
             own: (own, keeper),
-            plans: keeper.is_none().then(|| resolved(&plans)),
             notes: state.join(PROJECTS_DIR),
             collections: state.join(GLOBAL_DIR),
-            per_space: [state.join(REMEMBERED_SECRETS_DIR), scratch.clone()],
-            readable: [
-                config.join(SKILLS_SUBDIR),
-                hub_managed_dir(&state).join(SKILLS_DIR),
-                state.join(SKILL_REFERENCES_DIR),
-                config.join(TEMPLATES_SUBDIR),
-            ],
-            caudras: [state, config, resolved(&logs_dir_path()?), scratch],
+            per_space: [state.join(REMEMBERED_SECRETS_DIR), scratch],
+            caudras,
+            offered: directories.offered(),
         }))
     }
 
@@ -255,13 +356,21 @@ impl Walls {
 
     /// What the agent may do with `path`. The project folders that hold it
     /// decide, and those above a folder Caudra keeps for itself say nothing
-    /// about what is in that one. In General all project folders are open.
+    /// about what is in that one. What Caudra offers to every space stays
+    /// readable for all. In General all project folders are open.
     fn access(&self, path: &Path) -> Option<Access> {
+        if shows_a_process(path) {
+            return None;
+        }
         let caudras = self.caudras_holder(path);
+        let offered = caudras
+            .as_ref()
+            .is_some_and(|(root, _)| self.offered.contains(root));
         let around = self.folders.around(path).take_while(|folder| {
-            caudras
-                .as_ref()
-                .is_none_or(|(above, _)| folder.root.starts_with(above))
+            offered
+                || caudras
+                    .as_ref()
+                    .is_none_or(|(above, _)| folder.root.starts_with(above))
         });
         let mut holders = holding(around)
             .filter(|_| self.view.space() != GENERAL)
@@ -274,16 +383,22 @@ impl Walls {
         holders
             .filter_map(|folder| self.project_access(folder.project))
             .min()
+            .or(offered.then_some(Access::Read))
     }
 
     /// The nearest holder of `path` among the folders Caudra keeps for itself.
     fn caudras_holder(&self, path: &Path) -> Option<Holder> {
         let own = |space: SpaceId| (space == self.view.space()).then_some(Access::Home);
-        let holds = |root: &&PathBuf| path.starts_with(root);
-        let ephemeral = ephemeral_root_of(path);
-        let caudras = self.caudras.iter().chain(&ephemeral).filter(holds);
-        let readable = self.readable.iter().filter(holds);
-        let plans = self.plans.iter().filter(holds);
+        let caudras = self
+            .caudras
+            .iter()
+            .filter(|(root, _)| path.starts_with(root));
+        let offered = self
+            .offered
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .map(|root| (root.clone(), own(GENERAL).or(Some(Access::Read))));
+        let ephemeral = ephemeral_root_of(path).map(|root| (root, None));
         let notes = entry(&self.notes, path).map(|(root, id)| (root, self.notes_access(&id)));
         let collections = entry(&self.collections, path)
             .map(|(root, name)| (root, self.view.access(ItemKind::Memory, &name)));
@@ -291,11 +406,16 @@ impl Walls {
             .per_space
             .iter()
             .filter_map(|shelf| entry(shelf, path))
-            .map(|(root, name)| (root, own(name.parse().unwrap_or(GENERAL))));
+            .map(|(root, name)| {
+                // Some file systems take the same name in another case for it.
+                let previews = name.to_uppercase() == PREVIEWS_DIRECTORY.to_uppercase();
+                let access = own(name.parse().unwrap_or(GENERAL));
+                (root, access.filter(|_| !previews))
+            });
         caudras
-            .map(|root| (root.clone(), own(GENERAL)))
-            .chain(readable.map(|root| (root.clone(), own(GENERAL).or(Some(Access::Read)))))
-            .chain(plans.map(|root| (root.clone(), Some(Access::Home))))
+            .cloned()
+            .chain(offered)
+            .chain(ephemeral)
             .chain(per_space)
             .chain(notes)
             .chain(collections)
@@ -342,6 +462,8 @@ impl Walls {
             .flat_map(BoundFolder::places);
         self.caudras
             .iter()
+            .map(|(root, _)| root)
+            .chain(&self.offered)
             .cloned()
             .chain(entries)
             .chain(ephemeral_roots_below(path))
@@ -368,6 +490,10 @@ impl Walls {
         holders.peek().is_some()
             && holders.all(|folder| self.project_access(folder.project) != Some(Access::Home))
     }
+}
+
+fn shows_a_process(path: &Path) -> bool {
+    path.starts_with(PROCESSES) && PROCESS_FILES.iter().any(|file| path.ends_with(file))
 }
 
 fn lets(access: Option<Access>, reading: bool) -> bool {
@@ -416,10 +542,10 @@ mod tests {
     use std::process::Command;
 
     use caudra_config::PermissionsConfig;
-    use caudra_storage::paths::home;
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
+    use caudra_storage::serve_record::serve_record_path;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::limits::Limits;
     use caudra_storage::spaces::{ALL_SPACES, NewSpace};
@@ -434,6 +560,7 @@ mod tests {
     use crate::projects;
     use crate::spaces::tests::space;
     use crate::tools::native::plan::PlanAccess;
+    use crate::tools::native::skill::SKILLS_SUBDIR;
 
     const ACTOR: &str = "test";
     const NOTE: &str = "notes.md";
@@ -658,15 +785,32 @@ mod tests {
     #[test_case(|all: &Fixture| all.state.path().join(GLOBAL_DIR).join(COLLECTION) => [false, true, false]; "a_collection")]
     #[test_case(|all: &Fixture| all.state.path().join(REMEMBERED_SECRETS_DIR) => [false, false, true]; "generals_secrets")]
     #[test_case(|all: &Fixture| all.state.path().join(REMEMBERED_SECRETS_DIR).join(all.client.to_string()) => [false, true, false]; "a_spaces_secrets")]
-    #[test_case(|all: &Fixture| all.state.path().to_path_buf() => [false, false, true]; "the_state_directory")]
+    #[test_case(|all: &Fixture| all.state.path().to_path_buf() => [false, false, false]; "the_state_directory")]
+    #[test_case(|_: &Fixture| data_dir_path().unwrap().join("msb") => [false, false, false]; "the_data_directory")]
+    #[test_case(|_: &Fixture| cache_dir_path().unwrap() => [false, false, false]; "the_cache_directory")]
+    #[test_case(|_: &Fixture| data_dir_path().unwrap().join(WORKTREES_DIR) => [true, true, true]; "the_worktrees_in_the_data_directory")]
+    #[test_case(|all: &Fixture| StateDir::ephemeral_beside(&all.state).unwrap().0.path().to_path_buf() => [false, false, false]; "what_an_ephemeral_run_keeps")]
+    #[test_case(|_: &Fixture| logs_dir_path().unwrap() => [false, false, true]; "the_logs")]
     #[test_case(|all: &Fixture| all.config.clone() => [false, false, true]; "the_configuration")]
     #[test_case(|all: &Fixture| all.scratch.join(all.caudra.to_string()) => [true, false, false]; "its_scratch")]
     #[test_case(|all: &Fixture| all.scratch.join("api-quiet-river") => [false, false, true]; "generals_scratch")]
+    #[test_case(|all: &Fixture| all.scratch.join(PREVIEWS_DIRECTORY) => [false, false, false]; "the_pages_the_terminal_opens")]
+    #[test_case(|all: &Fixture| all.scratch.join(PREVIEWS_DIRECTORY.to_uppercase()) => [false, false, false]; "what_may_be_the_same_folder")]
     fn a_path_opens_to_the_spaces_that_see_its_holder(path: fn(&Fixture) -> PathBuf) -> [bool; 3] {
         let fixture = Fixture::new();
         let path = path(&fixture).join(NOTE);
         [fixture.caudra, fixture.client, GENERAL]
             .map(|space| read(&fixture.walls(space), &path).is_ok())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case("self/environ" => [false, false]; "its_environment")]
+    #[test_case("thread-self/cmdline" => [false, false]; "its_arguments")]
+    #[test_case("cpuinfo" => [true, true]; "nothing_of_a_process")]
+    fn no_space_opens_what_a_process_was_given(file: &str) -> [bool; 2] {
+        let fixture = Fixture::new();
+        let file = Path::new(PROCESSES).join(file);
+        [fixture.caudra, GENERAL].map(|space| read(&fixture.walls(space), &file).is_ok())
     }
 
     /// What `[Caudra, Client, a third space]` may open of a folder `inside` one
@@ -847,15 +991,71 @@ mod tests {
         );
     }
 
-    #[test_case(SKILLS_SUBDIR, "review/SKILL.md"; "skills")]
-    #[test_case(TEMPLATES_SUBDIR, "letter/main.typ"; "document_templates")]
-    fn a_space_may_read_what_the_user_set_up_and_only_general_changes_it(folder: &str, file: &str) {
+    #[test_case(|library| library.skill_dirs(); "skills")]
+    #[test_case(|library| library.command_dirs(); "commands")]
+    #[test_case(|_| vec![config_dir_path().unwrap().join(TEMPLATES_SUBDIR)]; "document_templates")]
+    #[test_case(|_| vec![PackageDirs::standard(&cache_dir_path().unwrap()).cache]; "typst_packages")]
+    fn a_space_may_read_what_the_user_set_up_and_only_general_changes_it(
+        folders: fn(&LibraryRoots) -> Vec<PathBuf>,
+    ) {
         let fixture = Fixture::new();
-        let file = fixture.config.join(folder).join(file);
-        let caudra = fixture.walls(fixture.caudra);
-        read(&caudra, &file).unwrap();
-        assert!(matches!(write(&caudra, &file), Err(WallError::ReadOnly(_))));
-        write(&fixture.walls(GENERAL), &file).unwrap();
+        let [caudra, general] = [fixture.caudra, GENERAL].map(|space| fixture.walls(space));
+        for folder in folders(&LibraryRoots::discover()) {
+            let file = folder.join(NOTE);
+            read(&caudra, &file).unwrap();
+            assert!(matches!(write(&caudra, &file), Err(WallError::ReadOnly(_))));
+            write(&general, &file).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_project_that_holds_the_global_skills_changes_them_and_all_read_them() {
+        let fixture = Fixture::new();
+        let skills = fixture.base.join("ours/skills");
+        let file = skills.join(NOTE);
+        let walls = |space| Walls {
+            offered: vec![skills.clone()],
+            ..fixture.walls(space)
+        };
+        for space in [fixture.caudra, GENERAL] {
+            write(&walls(space), &file).unwrap();
+        }
+        let client = walls(fixture.client);
+        read(&client, &file).unwrap();
+        assert!(matches!(write(&client, &file), Err(WallError::ReadOnly(_))));
+        assert!(matches!(
+            read(&client, &fixture.base.join("ours").join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+    }
+
+    /// What `[Caudra, General]` may read on Windows, where Caudra keeps its
+    /// configuration, state, data and logs in one directory.
+    #[test_case(CONFIG_FILES[0].name => [false, true]; "a_configuration_file")]
+    #[test_case(OTHER_CONFIGURATION[5] => [false, true]; "the_themes")]
+    #[test_case("caudra.db" => [false, false]; "the_database")]
+    #[test_case(SKILLS_SUBDIR => [true, true]; "a_skill")]
+    #[test_case(WORKTREES_DIR => [true, true]; "a_worktree")]
+    #[test_case("caudra.log" => [false, true]; "the_log")]
+    fn one_directory_for_everything_opens_only_what_is_named(entry: &str) -> [bool; 2] {
+        let fixture = Fixture::new();
+        let root = fixture.base.join("AppData");
+        [fixture.caudra, GENERAL].map(|space| {
+            let directories = Directories {
+                config: root.clone(),
+                state: root.clone(),
+                data: root.clone(),
+                cache: root.join("cache"),
+                logs: root.clone(),
+                scratch: fixture.scratch.clone(),
+            };
+            let walls = Walls {
+                caudras: directories.holders((space == GENERAL).then_some(Access::Home)),
+                offered: directories.offered(),
+                ..fixture.walls(space)
+            };
+            read(&walls, &root.join(entry)).is_ok()
+        })
     }
 
     #[cfg(unix)]
@@ -960,7 +1160,10 @@ mod tests {
             policy(&closed, None).err().unwrap().to_string(),
             WallError::Closed(closed.clone()).to_string()
         );
-        assert!(policy(&closed, Some(PlanAccess::Read)).is_ok());
+        assert!(policy(&closed, Some(PlanAccess::Read)).is_err());
+        let [plans, _] = project_document_dirs(&fixture.state, &fixture.base.join("theirs"));
+        assert!(policy(&plans.join(NOTE), None).is_err());
+        assert!(policy(&plans.join(NOTE), Some(PlanAccess::Read)).is_ok());
 
         fixture.share_theirs(Some(Access::Read));
         assert!(policy(&closed, None).unwrap().automatic);
@@ -968,11 +1171,15 @@ mod tests {
         assert!(policy(&closed, None).is_err());
     }
 
-    #[test]
-    fn nothing_is_closed_while_general_is_alone() {
+    #[test_case("{}" => true; "without_limits")]
+    #[test_case(r#"{"effort":"low"}"# => false; "with_any_limit")]
+    fn general_alone_opens_caudras_own_files_until_it_has_limits(limits: &str) -> bool {
         let directory = TempDir::new().unwrap();
         let state = StateDir::from_path(directory.path().join("state"));
-        let context = SpaceContext::enter(&state, None, GENERAL).unwrap();
-        assert!(Walls::around(&context, directory.path()).unwrap().is_none());
+        let context = SpaceContext::enter(&state, None, GENERAL)
+            .and_then(|context| context.with_limits(ACTOR, serde_json::from_str(limits).unwrap()))
+            .unwrap();
+        let walls = Walls::around(&context, directory.path()).unwrap();
+        walls.is_none_or(|walls| read(&walls, &serve_record_path(&state)).is_ok())
     }
 }

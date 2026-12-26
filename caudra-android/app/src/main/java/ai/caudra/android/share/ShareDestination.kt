@@ -4,6 +4,7 @@ import ai.caudra.android.HubModel
 import ai.caudra.android.HubState
 import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.Draft
+import ai.caudra.android.chat.NEW_DRAFT
 import ai.caudra.android.chat.previewText
 import ai.caudra.android.files.FilesApi
 import ai.caudra.android.files.Kind
@@ -265,7 +266,7 @@ private fun addShare(model: HubModel, server: Server, draft: Draft, row: Session
         (row != null && current.sessions.orEmpty().none { it.key == row.key })) {
         return "This chat isn’t available. Check the connection and try again."
     }
-    val key = row?.key ?: "new:${place?.key.orEmpty()}"
+    val key = row?.key ?: (NEW_DRAFT + place?.key.orEmpty())
     val drafts = model.drafts(server).messages
     try {
         drafts[key] = mergeShare(drafts[key] ?: Draft(), draft)

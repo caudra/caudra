@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use caudra_agent::mcp::config::{McpConfigSource, RawTransport, read_config};
+use caudra_agent::secrets::scope;
 use caudra_agent::spaces::activity;
 use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange, Spent, Written, sentence};
 use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
@@ -103,6 +104,15 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(ALLOW_PATH, post(allow))
         .route(BLOCK_PATH, post(block))
         .route(ACTIVITY_PATH, get(activity))
+}
+
+/// Moves the secrets that deleted spaces still have to the heirs of these
+/// spaces, for a server that starts. `config` is the global configuration file.
+pub(crate) fn hand_over_leftovers(state: &StateDir, config: &Path) {
+    match open(state) {
+        Ok(database) => scope::hand_over_leftovers(&database, config),
+        Err(error) => tracing::warn!(%error, "could not look for secrets of deleted spaces"),
+    }
 }
 
 type Answer = Result<Response, Refusal>;
@@ -725,11 +735,12 @@ mod tests {
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
+    use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
     use caudra_storage::sessions::{
         ItemUse, RuntimeRetry, Session, SessionDatabase, SessionLease, StoredTokenUsage,
     };
     use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionState};
-    use caudra_storage::spaces::{ALL_SPACES, DaySpend, GENERAL, SpaceSpend};
+    use caudra_storage::spaces::{ALL_SPACES, DaySpend, GENERAL, SpaceSpend, scoped};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use futures_util::FutureExt;
@@ -777,6 +788,8 @@ mod tests {
     const MODEL: &str = "openai/gpt-5";
     const NATIVE: &str = "native:workcell";
     const COMMAND: &str = "cargo build --release";
+    const SECRET: &str = "GH_TOKEN";
+    const VALUE: &str = "secret-canary-4711";
     const MILLIS_PER_SECOND: u64 = 1_000;
     const FIXTURE_TIME: u64 = 1_793_000_000_000;
     /// The tools of the fixture, which stays the same when another one comes.
@@ -1021,6 +1034,23 @@ mod tests {
             assert_eq!(previewed["change"], Value::Null, "{sent:?}");
             assert_eq!(browser.everything(), before, "{sent:?}");
         }
+    }
+
+    #[test]
+    fn a_start_moves_what_a_deleted_space_still_remembers() {
+        let browser = Browser::open();
+        let space = browser.space(OUTER, ALL_SPACES);
+        browser.done(&remove(space, GENERAL));
+        let Browser { server, config, .. } = browser;
+        save_remembered_secret(&server.state_dir, &scoped(space, SECRET), VALUE).unwrap();
+
+        let server = server.restart_with_access(ServerAccess {
+            config_path: Some(config.path().join(CONFIG_FILE)),
+            ..ServerAccess::default()
+        });
+
+        let moved = load_remembered_secret(&server.state_dir, SECRET).unwrap();
+        assert_eq!(moved.as_deref(), Some(VALUE));
     }
 
     #[test]

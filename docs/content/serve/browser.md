@@ -149,7 +149,7 @@ A project `caudra.toml` cannot set `[browser]`.
 
 When the server finds no browser, opening a browser tab starts a download of full Chrome for Testing, which has DevTools. The download is 100 to 200 MB, depending on platform and version, and the tab shows its progress.
 
-- If the download fails, `Download browser` tries again, and `Download options` picks the smaller headless shell instead.
+- If the download fails, `Download browser` tries again, and `Download options` picks the smaller headless shell instead. Agents whose space [limits websites](/docs/spaces/computers/#browser-profiles-of-a-space) cannot use the headless shell.
 - `Download options` also says why the server found no browser.
 - The server downloads Chrome for Testing only when a signed-in browser sends `POST /api/n/self/browser/install` with `"consent": true`. The agent and the server secret cannot start a download.
 

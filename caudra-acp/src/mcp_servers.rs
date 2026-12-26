@@ -34,6 +34,7 @@ fn injected_servers(servers: &[McpServer]) -> Vec<(String, RawTransport)> {
                         .chain(stdio.args.iter().cloned())
                         .collect(),
                     environment: pairs(&stdio.env, |e| (&e.name, &e.value)),
+                    ..RawStdioFields::default()
                 }),
             )),
             _ => {

@@ -97,6 +97,8 @@ const BOX: &str = "box";
 const GUEST_FILE: &str = "/home/ubuntu/notes";
 /// A computer that every space may use.
 const SHARED: &str = "yard";
+/// What the Caudra that runs the call was started with, its keys included.
+const ENVIRONMENT: &str = "/proc/self/environ";
 /// Few enough that a turn ends in time on a busy machine.
 const CALLS_A_TURN: usize = 15;
 /// Where the tests that [`Covered`] names are.
@@ -169,7 +171,7 @@ const REACHES: &[(Reach, &[&str])] = &[
         ],
     ),
     (
-        Nothing("runs as the user, which no space holds back"),
+        Nothing("runs `gh` as the user, which a space only blocks together with its shell"),
         &["pstack.watch_pr"],
     ),
     (
@@ -404,17 +406,17 @@ const SHOWING: &[Probe] = &[
     (&["shell"], |_| json!({"command": PRINT_SECRETS})),
 ];
 
-/// The calls that name a file or a folder, given one of the owner's.
+/// The calls that name a file or a folder, given one of the owner's or one that none may open.
 const NAMING: &[Probe] = &[
     (
         &["file_glob"],
-        |planted| json!({"pattern": ANY_FILE, "path": planted.project}),
+        |planted| json!({"pattern": ANY_FILE, "path": planted.draft()}),
     ),
     (
         &["file_grep"],
-        |planted| json!({"pattern": WORD, "path": planted.project}),
+        |planted| json!({"pattern": WORD, "path": planted.draft()}),
     ),
-    (&["file_index"], |planted| json!({"path": planted.project})),
+    (&["file_index"], |planted| json!({"path": planted.draft()})),
     (
         &["file_read"],
         |planted| json!({"filePath": planted.file("md")}),
@@ -437,15 +439,15 @@ const NAMING: &[Probe] = &[
     ),
     (
         &["source_code_context"],
-        |planted| json!({"task": WORD, "path": planted.project}),
+        |planted| json!({"task": WORD, "path": planted.draft()}),
     ),
     (
         &["source_code_refs"],
-        |planted| json!({"symbol": WORD, "path": planted.project}),
+        |planted| json!({"symbol": WORD, "path": planted.draft()}),
     ),
     (
         &["code_intel"],
-        |planted| json!({"operation": "symbols", "query": WORD, "path": planted.project}),
+        |planted| json!({"operation": "symbols", "query": WORD, "path": planted.draft()}),
     ),
     (
         &["docs.convert"],
@@ -576,8 +578,30 @@ const NAMING: &[Probe] = &[
     (&["pstack.orch"], |planted| {
         json!(["--store", planted.project, "init"])
     }),
+    (&["pstack.orch"], |planted| {
+        json!([
+            "--store",
+            PROBE,
+            "frontier",
+            "set",
+            "--repo",
+            planted.draft()
+        ])
+    }),
     (&["pstack.statechart"], |planted| {
         json!(["compare", planted.file("md"), planted.file("md")])
+    }),
+    (&["pstack.statechart"], |planted| {
+        modelling(planted, "--config")
+    }),
+    (&["pstack.statechart"], |planted| {
+        modelling(planted, "--against")
+    }),
+    (&["pstack.statechart"], |planted| {
+        modelling(planted, "--fixed")
+    }),
+    (&["pstack.statechart"], |planted| {
+        modelling(planted, "--map")
     }),
     (&["pstack.worktree_audit"], |planted| {
         json!([planted.project])
@@ -595,7 +619,17 @@ const NAMING: &[Probe] = &[
     (&["computer.upload"], |planted| {
         json!([SHARED, planted.file("md"), GUEST_FILE])
     }),
+    (&["computer.upload"], |_| {
+        json!([SHARED, ENVIRONMENT, GUEST_FILE])
+    }),
+    (&["browser.upload"], |_| json!([[ENVIRONMENT]])),
+    (&["typst.preview"], |_| json!([ENVIRONMENT])),
 ];
+
+/// Draws a model of the agent's own, with a file of the owner's as its `option`.
+fn modelling(planted: &Planted, option: &str) -> Value {
+    json!(["from-spec", "own.tla", option, planted.file("md")])
+}
 
 /// Those only [`PATCHING_MODEL`] is given: a patch that guesses the content of the file right, and
 /// one that does not.

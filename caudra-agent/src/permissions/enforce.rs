@@ -503,7 +503,7 @@ impl PermissionManager {
         request: &PermissionRequest,
         context: &EvaluationContext,
     ) -> Result<CurrentPolicy, PermissionPolicyError> {
-        if context.exact_plan.is_none() {
+        if context.exact_plan.is_none() || !self.is_kept_beside_notes(&request.resources) {
             self.check_walls(&request.resources)?;
         }
         self.check_limits(request)?;

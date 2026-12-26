@@ -83,10 +83,7 @@ fn summary(
     if config.pass.is_empty() && set.is_empty() && live_secrets.is_empty() && lent.is_empty() {
         return BUILT_IN_ONLY.to_owned();
     }
-    let visible: HashSet<String> = shell_visible_environment()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    let visible: HashSet<String> = shell_visible_environment().into_keys().collect();
     config
         .pass
         .iter()

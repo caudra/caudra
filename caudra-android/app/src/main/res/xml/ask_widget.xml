@@ -1,4 +1,4 @@
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:minWidth="250dp" android:minHeight="56dp" android:minResizeWidth="180dp" android:targetCellWidth="4" android:targetCellHeight="1"
+    android:minWidth="250dp" android:minHeight="56dp" android:minResizeWidth="230dp" android:targetCellWidth="4" android:targetCellHeight="1"
     android:resizeMode="horizontal" android:widgetCategory="home_screen" android:initialLayout="@layout/ask_widget"
     android:previewLayout="@layout/ask_widget" android:description="@string/widget_description" />

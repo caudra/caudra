@@ -405,7 +405,8 @@ pub struct DroppedSecret {
 }
 
 /// Moves what the deleted `space` still remembers to its `heir`, the space that has its other
-/// things now.
+/// things now. One secret that cannot move holds up no other, and what moved is gone at once, so
+/// that a later try brings back nothing the user deleted since.
 pub(crate) fn hand_over_remembered(
     state_dir: &StateDir,
     config: &Path,
@@ -413,14 +414,21 @@ pub(crate) fn hand_over_remembered(
     heir: SpaceId,
 ) -> Result<Vec<DroppedSecret>, SecretError> {
     let mut dropped = Vec::new();
+    let mut failed = None;
     for name in list_remembered_secrets(state_dir, space)? {
-        match copy_remembered(state_dir, config, &scoped(space, &name), heir) {
-            Ok(()) => {}
+        let key = scoped(space, &name);
+        let moved = copy_remembered(state_dir, config, &key, heir)
+            .and_then(|()| Ok(delete_remembered_secret(state_dir, &key)?));
+        match moved {
+            Ok(_) => {}
             Err(SecretError::Taken(_) | SecretError::ForeignEntry(_)) => {
                 dropped.push(DroppedSecret { name, space, heir });
             }
-            Err(error) => return Err(error),
+            Err(error) => failed = failed.or(Some(error)),
         }
+    }
+    if let Some(error) = failed {
+        return Err(error);
     }
     delete_space_secrets(state_dir, space)?;
     Ok(dropped)

@@ -74,7 +74,7 @@ pub fn stdio(name: &'static str, image: &str) -> Server {
         name,
         transport: RawTransport::Stdio(RawStdioFields {
             command,
-            environment: HashMap::new(),
+            ..RawStdioFields::default()
         }),
     }
 }

@@ -37,6 +37,9 @@ pub const RESOLVER_VARIABLES: &[&str] = &[
     "SystemTemp",
     crate::XDG_RUNTIME_DIR_ENV,
 ];
+/// How many symlinks to nothing one path is followed through. Linux gives up
+/// on a path after as many links.
+const MAX_DANGLING_LINKS: usize = 40;
 #[cfg(unix)]
 const DIRECTORY_MODE: u32 = 0o700;
 #[cfg(unix)]
@@ -219,10 +222,17 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
 /// This is the correct canonicalization for security-sensitive path checks
 /// (boundary verification, scope matching) where symlink escapes matter.
 /// Unlike `canonicalize_clean`, this never resolves `..` lexically when
-/// a symlink is in play.
+/// a symlink is in play. A symlink to nothing resolves to the path a write
+/// through it would create.
 ///
 /// Returns `None` if the root/prefix portion of the path cannot be resolved.
 pub fn incremental_canonicalize(path: &Path) -> Option<PathBuf> {
+    canonicalize_through(path, &mut { MAX_DANGLING_LINKS })
+}
+
+/// [`incremental_canonicalize`] that follows at most `links` more symlinks to
+/// nothing.
+fn canonicalize_through(path: &Path, links: &mut usize) -> Option<PathBuf> {
     let mut current = PathBuf::new();
 
     for component in path.components() {
@@ -241,15 +251,19 @@ pub fn incremental_canonicalize(path: &Path) -> Option<PathBuf> {
             }
             Component::Normal(name) => {
                 let next = current.join(name);
-                match next.canonicalize() {
-                    Ok(canon) => current = strip_windows_extended_prefix(&canon),
-                    Err(_) => {
+                current = match next.canonicalize() {
+                    Ok(canon) => strip_windows_extended_prefix(&canon),
+                    Err(_) => match fs::read_link(&next) {
+                        Ok(target) if *links > 0 => {
+                            *links -= 1;
+                            canonicalize_through(&current.join(target), links)?
+                        }
                         // `current` is already canonical from a prior iteration,
                         // so we can append the non-existent tail directly without
                         // re-resolving the parent.
-                        current = next;
-                    }
-                }
+                        _ => next,
+                    },
+                };
             }
         }
     }
@@ -629,6 +643,10 @@ pub fn data_dir() -> Result<PathBuf, std::io::Error> {
     active_path(|paths| &paths.data)
 }
 
+pub fn data_dir_path() -> Result<PathBuf, std::io::Error> {
+    Ok(resolve().map_err(err)?.data.clone())
+}
+
 pub fn state_dir() -> Result<PathBuf, std::io::Error> {
     active_path(|paths| &paths.state)
 }
@@ -1001,6 +1019,26 @@ mod tests {
         let error = ensure(&paths.state).unwrap_err();
 
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test_case("art/page.png", "new/page.png" ; "through_each_of_them")]
+    #[test_case("loop/page.png", "loop/page.png" ; "until_they_go_in_circles")]
+    fn a_symlink_to_nothing_leads_to_what_a_write_would_create(path: &str, place: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir(root.join("folder")).unwrap();
+        for (link, target) in [
+            ("art", "folder/next"),
+            ("folder/next", "../new"),
+            ("loop", "loop/../loop"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        assert_eq!(
+            incremental_canonicalize(&root.join(path)),
+            Some(root.join(place))
+        );
     }
 
     /// The whole reason the scratch levels bypass `create_dir_all`: another
