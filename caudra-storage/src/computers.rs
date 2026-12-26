@@ -28,7 +28,7 @@ pub use templates::{Sealed, SystemId, SystemState, Template, TemplateSystem};
 use crate::StateDir;
 use crate::id::{ComputerId, IdParseError, SpaceId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64};
-use crate::spaces::{self, ItemKind, SpaceError};
+use crate::spaces::{self, ItemKind, SpaceError, SpaceTree};
 
 pub(crate) const BOOT_PURPOSE: &str = r#"
 ALTER TABLE computer_lifecycles ADD COLUMN boot_purpose TEXT NOT NULL DEFAULT 'unconfirmed'
@@ -336,11 +336,12 @@ impl ComputerStore {
     }
 
     pub fn space(&self, computer: ComputerId) -> Result<SpaceId, ComputerStoreError> {
-        Ok(spaces::home(
-            self.database.connection(),
-            ItemKind::Computer,
-            &computer.to_string(),
-        )?)
+        let spaces = self.spaces()?;
+        Ok(spaces.home(ItemKind::Computer, &computer.to_string()))
+    }
+
+    pub fn spaces(&self) -> Result<SpaceTree, ComputerStoreError> {
+        Ok(spaces::tree(self.database.connection())?)
     }
 
     fn update(
