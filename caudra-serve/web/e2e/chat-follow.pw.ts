@@ -509,9 +509,13 @@ test("a run the reader looks at when the next prompt starts stays open, and fold
   await start(page)
   await reads(page, FIRST_RUN)
   await say(page, paragraphs("Fold"), "fold-reply")
+  // The list lets go of its end only once the reply is drawn and it has earlier rows to scroll to.
+  await expect(page.getByText(`Fold paragraph ${LONG_REPLY_PARAGRAPHS - 1}.`, { exact: true })).toBeInViewport()
+  await atEnd(page)
   const looked = run(page, FIRST_RUN[0])
   const calls = looked.getByTestId("tool-card")
   await revealEarlier(page, looked)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
   await looked.evaluate((node) => node.scrollIntoView({ block: "center" }))
   await paint(page)
 
