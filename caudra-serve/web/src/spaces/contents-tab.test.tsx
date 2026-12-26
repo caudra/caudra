@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 
 import { buttonNamed, changeElsewhere, choose, click, menuOf, offeredBy, openSpaces, openTab, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
-import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
+import { GENERAL, SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
 import {
   belongsTo,
@@ -25,6 +25,7 @@ import {
   TRY_AGAIN,
 } from "@/spaces/text"
 import { NO_COMPUTERS } from "@/store/computers"
+import { testNodeId } from "@/test/ids"
 import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
 const READ_HERE = `${belongsTo("Caudra")} · read only`
@@ -255,6 +256,20 @@ test("a computer of a linked machine takes its name from there, and one that no 
   expect(hub.read).toContain(computersPath(gpu.id))
   await act(async () => store.setState({ computers: { [gpu.id]: { ...NO_COMPUTERS, listing: [{ id: "cmp_2", name: "trainer" } as Computer] } } }))
   expect(testIds("space-item").map(({ textContent }) => textContent)).toEqual(["trainergpu"])
+})
+
+test("a computer of a linked machine that no space got yet is in General, unless that machine has spaces of its own", async () => {
+  const listing = (id: string, name: string) => ({ ...NO_COMPUTERS, listing: [{ id, name } as Computer] })
+  const gpu = testMachine([], { spaces: { confirmed: TEST_SPACES.revision, blocked: null } })
+  const apart = testMachine([], { id: testNodeId("apart"), label: "apart", spaces: { confirmed: null, blocked: "apart has spaces of its own." } })
+  const hub = holding([WEBSITE])
+  const { store } = await openSpaces(hub, { space: GENERAL, tab: "contents" }, [gpu, apart])
+  await act(async () => store.setState({ computers: { [gpu.id]: listing("cmp_2", "trainer"), [apart.id]: listing("cmp_3", "builder") } }))
+  expect(testIds("space-item").map(({ textContent }) => textContent)).toEqual(["trainergpu"])
+  await pick(testItem("computer", "cmp_2", "trainer"), MOVE_ITEM)
+  await choose(testId("space-item-into"), "Client")
+  await pause()
+  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "computer", item: "cmp_2" }], access: "home" })
 })
 
 test.each<[string, SpaceItem[], string]>([

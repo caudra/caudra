@@ -6,8 +6,9 @@ import { Button } from "#web/components/ui/button"
 import { AddItemsDialog, MoveItemDialog, ShareItemDialog, StopSharingDialog } from "#web/spaces/item-dialogs"
 import { LoadFailed } from "#web/spaces/parts"
 import { useKeptFocus } from "#web/spaces/use-kept-focus"
+import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
-import { ITEM_KINDS, type ItemKind, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
+import { GENERAL, ITEM_KINDS, type ItemKind, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
 import { byName, isMovable, itemKey, spaceOf, staysHere } from "@/spaces/model"
 import {
   ACCESS_NAMES,
@@ -27,22 +28,31 @@ import {
   sharedWith,
   STOP_SHARING,
 } from "@/spaces/text"
-import { remoteMachines, useApp } from "@/store"
+import { followsSpaces, linkedMachines, remoteMachines, useApp } from "@/store"
 
 const isUnnamed = ({ kind, name }: SpaceItem) => kind === "computer" && name === ""
 
-/** Every item, once they are read. The hub knows a computer of a linked machine by its id alone, so that machine tells
- * its name, and one that no machine lists has none. */
+/** Every item, once they are read. The hub knows a computer of a linked machine only once it was moved or shared, and then by
+ * its id alone. So the machine tells its name, and one that the hub does not know is in General while its machine follows
+ * these spaces. A computer that no machine lists has no name. */
 function useItems(): SpaceItem[] | null {
   const items = useApp((state) => state.spaceItems)?.items ?? null
   const computers = useApp((state) => state.computers)
-  const refreshComputers = useApp((state) => state.refreshComputers)
-  const machines = remoteMachines({ nodeListing: useApp((state) => state.nodeListing) })
-  const asked = items?.some(isUnnamed) ? machines.filter(({ online }) => online).map(({ id }) => id) : []
-  useEffect(() => { for (const id of asked) void refreshComputers(id) }, [refreshComputers, asked.join()])
+  const watchComputers = useApp((state) => state.watchComputers)
+  const nodes = { nodeListing: useApp((state) => state.nodeListing) }
+  const machines = remoteMachines(nodes)
+  const online = linkedMachines(nodes).map(({ id }) => id)
+  useEffect(() => {
+    const watches = online.map((id) => watchComputers(id))
+    return () => watches.forEach((end) => end())
+  }, [watchComputers, online.join()])
   if (items === null) return null
-  const named = new Map(machines.flatMap(({ id, label }) => (computers[id]?.listing ?? []).map((computer) => [computer.id, { name: computer.name, detail: label }])))
-  return byName(items.map((item) => (isUnnamed(item) ? { ...item, ...named.get(item.item) } : item)))
+  const listed = ({ id, label }: LinkedNode) =>
+    (computers[id]?.listing ?? []).map((computer): SpaceItem => ({ kind: "computer", item: computer.id, name: computer.name, detail: label, home: GENERAL, shared: [] }))
+  const named = new Map(machines.flatMap(listed).map(({ item, name, detail }) => [item, { name, detail }]))
+  const known = new Set(items.map(itemKey))
+  const unplaced = machines.filter(({ id }) => followsSpaces(nodes, id)).flatMap(listed).filter((item) => !known.has(itemKey(item)))
+  return byName([...items.map((item) => (isUnnamed(item) ? { ...item, ...named.get(item.item) } : item)), ...unplaced])
 }
 
 function Item({ item, note, actions }: { item: SpaceItem; note?: string; actions: RowAction[] }) {
