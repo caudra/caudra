@@ -525,7 +525,7 @@ impl<S: MailStore> MailRouter<S> {
                     let before = before
                         .map(|name| log.work_item(&name).map(|item| item.id))
                         .transpose()?;
-                    log.work(filter, before, rows(limit))
+                    log.work(None, filter, before, rows(limit))
                 };
                 let mut items = match filter.group.clone() {
                     Some(group) => {

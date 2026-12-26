@@ -246,7 +246,7 @@ async fn create(
         created_ms: now_ms(),
     };
     let view = registry(&mail, move |registry| {
-        registry.create_in(
+        registry.create(
             space,
             &agent,
             alias.as_deref(),

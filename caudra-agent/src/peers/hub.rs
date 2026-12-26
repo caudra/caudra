@@ -4384,7 +4384,7 @@ mod tests {
             created_ms: wall_ms(),
         };
         registry
-            .create_in(space, &new, Some(alias), &definition("accept"), wall_ms())
+            .create(space, &new, Some(alias), &definition("accept"), wall_ms())
             .unwrap();
     }
 

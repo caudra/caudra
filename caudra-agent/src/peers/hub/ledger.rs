@@ -442,7 +442,7 @@ fn run_work(
                 ..WorkFilter::default()
             };
             WorkAnswer::Items {
-                items: log.work_in(space, &filter, None, rows(limit))?,
+                items: log.work(Some(space), &filter, None, rows(limit))?,
                 cut: false,
             }
         }
@@ -466,7 +466,7 @@ fn run_work(
                 ..WorkFilter::default()
             };
             WorkAnswer::Items {
-                items: log.work_in(space, &filter, Some(after), rows(limit))?,
+                items: log.work_changed_after(space, &filter, after, rows(limit))?,
                 cut: false,
             }
         }
@@ -577,7 +577,7 @@ fn run_read(
         }
         HistoryRead::Channels => HistoryAnswer::Channels {
             channels: log
-                .channels_in(session, Some(space))?
+                .channels(session, space)?
                 .into_iter()
                 .filter_map(|mut row| {
                     if let MessageChannel::Topic(key) = &mut row.channel {

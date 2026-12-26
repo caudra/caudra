@@ -2191,7 +2191,7 @@ mod tests {
         };
         let mut agents = AgentRegistry::open(state).unwrap();
         agents
-            .create_in(space, &agent, Some(ALIAS), &definition, 0)
+            .create(space, &agent, Some(ALIAS), &definition, 0)
             .unwrap();
         agent.id
     }

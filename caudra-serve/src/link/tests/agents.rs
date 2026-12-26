@@ -1706,7 +1706,7 @@ fn an_agent_is_held_to_where_its_conversation_opened(stored: bool) {
     };
     let mut registry = AgentRegistry::open(&state).unwrap();
     registry
-        .create_in(opened_in, &agent, None, &definition(cwd), now_ms())
+        .create(opened_in, &agent, None, &definition(cwd), now_ms())
         .unwrap();
     let opened = registry
         .bind_conversation(&agent.id, &SessionId::generate(), None, now_ms())

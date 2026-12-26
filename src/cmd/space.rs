@@ -595,7 +595,7 @@ mod tests {
         .unwrap();
         let mut agents = AgentRegistry::open(&state).unwrap();
         agents
-            .create_in(GENERAL, &agent, Some(AGENT), &definition, 0)
+            .create(GENERAL, &agent, Some(AGENT), &definition, 0)
             .unwrap();
         (directory, state)
     }

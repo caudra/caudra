@@ -1158,7 +1158,7 @@ fn join_launch_groups(host: &PeerHost, session: &mut AppSession, groups: &[Strin
     if groups.is_empty() {
         return Ok(());
     }
-    smol::block_on(host.check_groups_in(groups, session.space().unwrap_or(GENERAL)))
+    smol::block_on(host.check_groups(groups, session.space().unwrap_or(GENERAL)))
         .map_err(|error| eyre!(error))?;
     let current = session
         .meta

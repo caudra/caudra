@@ -589,17 +589,18 @@ impl MessageLog {
         read_group(self.database.connection(), name)
     }
 
-    /// Up to `limit` items `filter` selects queued before item `before`,
-    /// newest first.
+    /// Up to `limit` items `filter` selects in `space`, or in every space,
+    /// queued before item `before`, newest first.
     pub fn work(
         &self,
+        space: Option<SpaceId>,
         filter: &WorkFilter,
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<WorkItem>, MessageLogError> {
         self.filtered_work(
             filter,
-            None,
+            space,
             "w.id < ?1",
             "w.id DESC",
             before.unwrap_or(i64::MAX),
@@ -628,16 +629,24 @@ impl MessageLog {
         usize::try_from(count).map_err(|_| MessageLogError::Invalid("count"))
     }
 
-    /// Up to `limit` items `filter` selects whose latest change took a stamp
-    /// after `after`, oldest change first.
+    /// Up to `limit` items `filter` selects in `space` whose latest change took
+    /// a stamp after `after`, oldest change first.
     pub fn work_changed_after(
         &self,
+        space: SpaceId,
         filter: &WorkFilter,
         after: u64,
         limit: usize,
     ) -> Result<Vec<WorkItem>, MessageLogError> {
         let after = i64::try_from(after).map_err(|_| MessageLogError::Invalid("stamp"))?;
-        self.filtered_work(filter, None, "w.changed > ?1", "w.changed", after, limit)
+        self.filtered_work(
+            filter,
+            Some(space),
+            "w.changed > ?1",
+            "w.changed",
+            after,
+            limit,
+        )
     }
 
     /// The newest stamp any insert or state change of work took.
@@ -647,33 +656,6 @@ impl MessageLog {
             [],
             |row| row_u64(row, 0),
         )?)
-    }
-
-    pub fn work_in(
-        &self,
-        space: SpaceId,
-        filter: &WorkFilter,
-        after: Option<u64>,
-        limit: usize,
-    ) -> Result<Vec<WorkItem>, MessageLogError> {
-        match after {
-            Some(after) => self.filtered_work(
-                filter,
-                Some(space),
-                "w.changed > ?1",
-                "w.changed",
-                i64::try_from(after).map_err(|_| MessageLogError::Invalid("stamp"))?,
-                limit,
-            ),
-            None => self.filtered_work(
-                filter,
-                Some(space),
-                "w.id < ?1",
-                "w.id DESC",
-                i64::MAX,
-                limit,
-            ),
-        }
     }
 
     /// Refuses work of another space as unknown, unless `token` holds it.
@@ -1570,6 +1552,7 @@ mod tests {
         HistoryChannel, MessageAudience, MessageLog, MessageLogError, MessageRef, MessageSender,
         MessageThread, NewMessage, Retention,
     };
+    use crate::spaces::GENERAL;
     use crate::topics::{INVALID_PATTERN, MAX_PATTERNS};
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -2335,7 +2318,7 @@ mod tests {
         let recreated = log.group(GROUP).unwrap();
         assert_eq!(recreated.counts.cancelled, 0);
         assert!(
-            log.work(&WorkFilter::default(), None, PAGE)
+            log.work(None, &WorkFilter::default(), None, PAGE)
                 .unwrap()
                 .is_empty()
         );
@@ -2466,6 +2449,7 @@ mod tests {
         assert_eq!((counts.pending, counts.active, counts.completed), (1, 1, 1));
         let owned = log
             .work(
+                None,
                 &WorkFilter {
                     owner: Some(OTHER_WORKER.into()),
                     states: vec![WorkState::Leased, WorkState::Pausing, WorkState::Paused],
@@ -2479,14 +2463,14 @@ mod tests {
         assert_eq!(owned[0].name, second.work.name);
         assert_eq!(owned[0].message.message.text, TEXT);
         let newest_first: Vec<i64> = log
-            .work(&WorkFilter::default(), None, PAGE)
+            .work(None, &WorkFilter::default(), None, PAGE)
             .unwrap()
             .iter()
             .map(|item| item.id)
             .collect();
         assert!(newest_first.is_sorted_by(|newer, older| newer > older));
         assert_eq!(
-            log.work(&WorkFilter::default(), Some(newest_first[1]), PAGE)
+            log.work(None, &WorkFilter::default(), Some(newest_first[1]), PAGE)
                 .unwrap()
                 .len(),
             1
@@ -2551,7 +2535,11 @@ mod tests {
 
         let mut paged = Vec::new();
         let mut after = 0;
-        while let Some(item) = log.work_changed_after(&filter, after, 1).unwrap().pop() {
+        while let Some(item) = log
+            .work_changed_after(GENERAL, &filter, after, 1)
+            .unwrap()
+            .pop()
+        {
             after = item.changed;
             paged.push(item.name);
         }
@@ -2561,7 +2549,7 @@ mod tests {
             [mine[1].as_str(), mine[2].as_str(), mine[0].as_str()]
         );
         let every = log
-            .work_changed_after(&WorkFilter::default(), 0, PAGE)
+            .work_changed_after(GENERAL, &WorkFilter::default(), 0, PAGE)
             .unwrap();
         assert_eq!(every.len(), mine.len() + 1);
         assert!(every.is_sorted_by(|older, newer| older.changed < newer.changed));

@@ -1169,13 +1169,9 @@ impl PeerSession {
 }
 
 impl PeerHost {
-    /// Fails unless every group in `groups` exists, so a session never waits
-    /// on a group nobody created.
-    pub async fn check_groups(&self, groups: &[String]) -> Result<(), String> {
-        self.check_groups_in(groups, GENERAL).await
-    }
-
-    pub async fn check_groups_in(&self, groups: &[String], space: SpaceId) -> Result<(), String> {
+    /// Fails unless every group in `groups` exists in `space`, so a session
+    /// never waits on a group nobody created.
+    pub async fn check_groups(&self, groups: &[String], space: SpaceId) -> Result<(), String> {
         let checked = self.0.ledger()?.work(WorkOp::Check {
             space: (space != GENERAL).then_some(space),
             groups: groups.to_vec(),
@@ -1235,6 +1231,7 @@ pub(crate) mod unix_tests {
         NewMessage, WorkItem, WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use caudra_storage::sessions::StoredPeerControls;
+    use caudra_storage::spaces::GENERAL;
     use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1875,9 +1872,9 @@ pub(crate) mod unix_tests {
         smol::block_on(async {
             let (directory, host, publisher) = grouped().await;
             let worker = member(&host, directory.path(), InboundPolicy::Auto);
-            host.check_groups(&[GROUP.into()]).await.unwrap();
+            host.check_groups(&[GROUP.into()], GENERAL).await.unwrap();
             let missing = host
-                .check_groups(&[GROUP.into(), MISSING_GROUP.into()])
+                .check_groups(&[GROUP.into(), MISSING_GROUP.into()], GENERAL)
                 .await
                 .unwrap_err();
             assert!(missing.contains(MISSING_GROUP), "{missing}");

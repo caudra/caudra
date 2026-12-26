@@ -897,18 +897,13 @@ impl MessageLog {
         Ok(messages.collect::<Result<_, _>>()?)
     }
 
-    /// Every stored topic, the broadcasts, and `session`'s direct
-    /// conversations, most recently active first.
-    pub fn channels(&self, session: &str) -> Result<Vec<ChannelSummary>, MessageLogError> {
-        self.channels_in(session, None)
-    }
-
-    /// [`Self::channels`] with only the broadcasts sent in `viewer`, and no
-    /// name of a party in another space.
-    pub fn channels_in(
+    /// Every stored topic, the broadcasts sent in `viewer`, and `session`'s
+    /// direct conversations, most recently active first. No party in another
+    /// space is named.
+    pub fn channels(
         &self,
         session: &str,
-        viewer: Option<SpaceId>,
+        viewer: SpaceId,
     ) -> Result<Vec<ChannelSummary>, MessageLogError> {
         let mut channels: Vec<ChannelSummary> = self
             .directory()?
@@ -923,8 +918,8 @@ impl MessageLog {
             })
             .collect();
         channels.extend(self.database.connection().query_row(
-            "SELECT COUNT(*), MAX(seq), MAX(created_ms) FROM messages WHERE kind = 'broadcast' AND (?1 IS NULL OR coalesce(space_id, ?2) = ?1)",
-            params![viewer.map(|id| id.to_string()), GENERAL.to_string()],
+            "SELECT COUNT(*), MAX(seq), MAX(created_ms) FROM messages WHERE kind = 'broadcast' AND coalesce(space_id, ?2) = ?1",
+            [viewer.to_string(), GENERAL.to_string()],
             |row| {
                 let Some(last_seq) = row.get(1)? else {
                     return Ok(None);
@@ -947,7 +942,7 @@ impl MessageLog {
     fn conversations(
         &self,
         session: &str,
-        viewer: Option<SpaceId>,
+        viewer: SpaceId,
     ) -> Result<Vec<ChannelSummary>, MessageLogError> {
         let mut statement = self.database.connection().prepare(
             "SELECT CASE WHEN m.sender_session = ?1 THEN d.recipient_session
@@ -965,7 +960,7 @@ impl MessageLog {
         while let Some(row) = rows.next()? {
             let peer: String = row.get(0)?;
             let space = space_from(row, 8)?.unwrap_or(GENERAL);
-            let (name, handle) = if viewer.is_some_and(|viewer| viewer != space) {
+            let (name, handle) = if viewer != space {
                 (None, None)
             } else if row.get(1)? {
                 (row.get(6)?, row.get(7)?)
@@ -2193,7 +2188,7 @@ mod tests {
         record_direct(&mut log, "received", OTHER_SESSION, SESSION);
         record_direct(&mut log, "unrelated", OTHER_SESSION, RECIPIENT);
         assert_eq!(
-            log.channels(SESSION)
+            log.channels(SESSION, GENERAL)
                 .unwrap()
                 .into_iter()
                 .map(|summary| (summary.channel, summary.count))
@@ -2212,7 +2207,7 @@ mod tests {
         let (_root, _state, mut log) = fixture();
         record_direct(&mut log, "received", RECIPIENT, SESSION);
         let sent = record_direct(&mut log, "sent", SESSION, RECIPIENT);
-        let conversation = |log: &MessageLog| log.channels(SESSION).unwrap().remove(0);
+        let conversation = |log: &MessageLog| log.channels(SESSION, GENERAL).unwrap().remove(0);
         let before_report = conversation(&log);
         assert_eq!(before_report.count, 2);
         assert_eq!(before_report.last_seq, sent);
@@ -2255,8 +2250,8 @@ mod tests {
             space: (!received).then_some(PRIVATE),
         };
         log.record(&sent, &[reached]).unwrap();
-        for (viewer, named) in [(None, true), (Some(PRIVATE), true), (Some(GENERAL), false)] {
-            let conversation = log.channels_in(SESSION, viewer).unwrap().remove(0);
+        for (viewer, named) in [(PRIVATE, true), (GENERAL, false)] {
+            let conversation = log.channels(SESSION, viewer).unwrap().remove(0);
             assert_eq!(
                 (conversation.name.is_some(), conversation.handle.is_some()),
                 (named, named),
