@@ -4,9 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
 
-use globset::{GlobBuilder, GlobSet};
+use globset::{Glob, GlobBuilder, GlobSet};
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -307,8 +308,13 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
                     }
                 }
                 Some(ItemSet::Except(items)) => {
-                    removed = covering(*part, false, items, item)?;
-                    items.retain(|entry| !removed.contains(entry));
+                    for entry in mem::take(items) {
+                        if covers(*part, false, &entry, item)? {
+                            removed.push(entry);
+                        } else {
+                            items.insert(entry);
+                        }
+                    }
                     if items.is_empty() {
                         *set = None;
                     }
@@ -321,17 +327,26 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
 
 /// `limits` with `item` blocked, and what is below it. A list of the only ones
 /// loses the entries for them, and every other list gains one. An entry that
-/// allows more than `item` stays, so the error names it. Limits that block
-/// `item` already stay as they are.
+/// allows any of it along with something else stays, so the error names it.
+/// Limits that block `item` already stay as they are.
 pub fn block(limits: &Limits, part: LimitPart, item: &str) -> Result<Limits, LevelError> {
     let mut limits = limits.clone();
     let entry = literal(part, item);
     let set = part.set_mut(&mut limits);
     match set.get_or_insert_with(|| ItemSet::Except(BTreeSet::new())) {
         ItemSet::Only(items) => {
-            let named = Matcher::new(part, false, &[entry.clone()].into())?;
-            items.retain(|known| *known != entry && !named.matches(known));
-            let entries = covering(part, true, items, item)?;
+            let mut entries = Vec::new();
+            for known in mem::take(items) {
+                if known == entry || covers(part, false, &entry, &known)? {
+                    continue;
+                }
+                if covers(part, true, &known, item)?
+                    || part == LimitPart::Tool && reaches_below(&known, item)
+                {
+                    entries.push(known.clone());
+                }
+                items.insert(known);
+            }
             if !entries.is_empty() {
                 return Err(LevelError::StillAllowed {
                     part,
@@ -349,20 +364,29 @@ pub fn block(limits: &Limits, part: LimitPart, item: &str) -> Result<Limits, Lev
     Ok(limits)
 }
 
-/// The entries of `items` that cover `item`.
-fn covering(
-    part: LimitPart,
-    only: bool,
-    items: &BTreeSet<String>,
-    item: &str,
-) -> Result<Vec<String>, LevelError> {
-    let mut covering = Vec::new();
-    for entry in items {
-        if Matcher::new(part, only, &[entry.clone()].into())?.matches(item) {
-            covering.push(entry.clone());
-        }
-    }
-    Ok(covering)
+/// Whether `entry` covers `item` by itself, on a list of the `only` ones or of
+/// the exceptions.
+fn covers(part: LimitPart, only: bool, entry: &str, item: &str) -> Result<bool, LevelError> {
+    Ok(Matcher::new(part, only, &[entry.to_owned()].into())?.matches(item))
+}
+
+/// Whether the pattern `entry` matches some tool below `item`. It does if some
+/// beginning of it, with its braces closed, matches the start of the names there,
+/// because the rest of a pattern always matches something.
+fn reaches_below(entry: &str, item: &str) -> bool {
+    let ends = entry.char_indices().map(|(end, _)| end);
+    let mut beginnings = ends.chain([entry.len()]).map(|end| &entry[..end]);
+    beginnings.any(|beginning| {
+        (0..=beginning.matches('{').count()).any(|open| {
+            let closed = format!("{beginning}{}", "}".repeat(open));
+            glob(LimitPart::Tool, &closed).is_ok_and(|glob| {
+                let glob = glob.compile_matcher();
+                BELOW_A_TOOL
+                    .iter()
+                    .any(|below| glob.is_match(format!("{item}{below}")))
+            })
+        })
+    })
 }
 
 /// The entry that names `item`, whatever characters a pattern reads otherwise.
@@ -406,28 +430,22 @@ impl Matcher {
             });
             return Ok(Self::Hosts(hosts.collect::<Result<_, _>>()?));
         }
-        let is_model = matches!(part, LimitPart::Model(_));
-        let invalid = |error| LevelError::Pattern { part, error };
-        let glob = |name: &str| {
-            GlobBuilder::new(name)
-                .case_insensitive(is_model || part == LimitPart::Repository)
-                .empty_alternates(true)
-                .build()
-                .map_err(invalid)
-        };
         let mut names = GlobSet::builder();
         for item in items {
-            names.add(glob(item)?);
+            names.add(glob(part, item)?);
             if part == LimitPart::Tool {
                 for below in BELOW_A_TOOL {
-                    names.add(glob(&format!("{item}{below}*"))?);
+                    names.add(glob(part, &format!("{item}{below}*"))?);
                 }
             }
-            if is_model && !only {
-                names.add(glob(&names_of_model(&item.to_lowercase()))?);
+            if matches!(part, LimitPart::Model(_)) && !only {
+                names.add(glob(part, &names_of_model(&item.to_lowercase()))?);
             }
         }
-        Ok(Self::Names(names.build().map_err(invalid)?))
+        let names = names
+            .build()
+            .map_err(|error| LevelError::Pattern { part, error })?;
+        Ok(Self::Names(names))
     }
 
     fn matches(&self, item: &str) -> bool {
@@ -441,6 +459,16 @@ impl Matcher {
             }),
         }
     }
+}
+
+/// The pattern `name` among the items of `part`.
+fn glob(part: LimitPart, name: &str) -> Result<Glob, LevelError> {
+    let ignores_case = matches!(part, LimitPart::Model(_) | LimitPart::Repository);
+    GlobBuilder::new(name)
+        .case_insensitive(ignores_case)
+        .empty_alternates(true)
+        .build()
+        .map_err(|error| LevelError::Pattern { part, error })
 }
 
 /// The pattern of every name that may run the model `entry` names. An entry with
@@ -942,6 +970,12 @@ mod tests {
         "takes_along_what_is_below_it"
     )]
     #[test_case(
+        json!({"models": {"chat": {"only": ["lab/large", "lab/large-1m", "lab/large-mini"]}}}),
+        LimitPart::Model(ModelUse::Chat), "lab/large",
+        json!({"models": {"chat": {"only": ["lab/large-mini"]}}});
+        "takes_along_every_name_of_a_model"
+    )]
+    #[test_case(
         json!({"tools": {"only": ["file_read"]}}),
         LimitPart::Tool, "shell",
         json!({"tools": {"only": ["file_read"]}});
@@ -974,6 +1008,25 @@ mod tests {
         let error = block(&limits, LimitPart::Tool, "computer:exec").unwrap_err();
         assert_eq!(error.field(), "limits.tools");
         assert_eq!(error.to_string(), says);
+    }
+
+    #[test_case("*:exec", "computer", true; "a_call_of_any_module")]
+    #[test_case("mcp:*.list_issues", "mcp:github", true; "a_tool_of_any_server")]
+    #[test_case("{shell,computer:exec}", "computer", true; "one_of_several")]
+    #[test_case("{shell,browser}:exec", "computer", false; "a_call_of_other_modules")]
+    #[test_case("mcp:jira.*", "mcp:github", false; "the_tools_of_another_server")]
+    #[test_case("[ab]*", "computer", false; "names_that_start_otherwise")]
+    fn a_pattern_that_reaches_below_the_item_is_named(pattern: &str, item: &str, reaches: bool) {
+        let limits = from_value(json!({"tools": {"only": [pattern]}})).unwrap();
+        match block(&limits, LimitPart::Tool, item) {
+            Err(LevelError::StillAllowed { entries, .. }) if reaches => {
+                assert_eq!(entries, [pattern]);
+            }
+            blocked => {
+                assert!(!reaches, "{blocked:?}");
+                assert_eq!(blocked.unwrap(), limits);
+            }
+        }
     }
 
     #[test]
