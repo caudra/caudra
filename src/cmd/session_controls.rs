@@ -67,16 +67,17 @@ pub fn run(action: SessionsAction) -> Result<ExitCode> {
 }
 
 fn request(action: SessionsAction) -> Option<HostRequest> {
-    let (action, session, idle) = match action {
+    let (action, session, idle, force) = match action {
         SessionsAction::List => return None,
-        SessionsAction::Start { id } => (HostAction::Start, Some(id), false),
-        SessionsAction::Stop { id, idle } => (HostAction::Stop, id, idle),
-        SessionsAction::Restart { id, idle } => (HostAction::Restart, id, idle),
+        SessionsAction::Start { id } => (HostAction::Start, Some(id), false, false),
+        SessionsAction::Stop { id, idle, force } => (HostAction::Stop, id, idle, force),
+        SessionsAction::Restart { id, idle, force } => (HostAction::Restart, id, idle, force),
     };
     Some(HostRequest {
         action,
         session,
         idle,
+        force,
     })
 }
 
@@ -214,6 +215,7 @@ mod tests {
                 action,
                 session: None,
                 idle: true,
+                force: false,
             })
         );
     }
@@ -228,6 +230,19 @@ mod tests {
 
         assert_eq!((asked.session, asked.idle), (Some(session), false));
         assert_eq!(asked.check(), Ok(()));
+    }
+
+    #[test_case("stop" ; "stop")]
+    #[test_case("restart" ; "restart")]
+    fn force_reaches_the_host_of_one_session(command: &str) {
+        let asked = parsed(&[command, &SessionId::generate().to_string(), "--force"]).unwrap();
+
+        assert!(asked.force);
+        assert_eq!(asked.check(), Ok(()));
+        assert!(
+            Cli::try_parse_from(["caudra", "serve", "sessions", command, "--idle", "--force"])
+                .is_err()
+        );
     }
 
     #[test_case("stop", false, false ; "stop_without_a_target")]

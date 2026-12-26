@@ -2434,6 +2434,9 @@ pub enum SessionsAction {
         /// Stop every idle host and list the busy ones it skipped
         #[arg(long)]
         idle: bool,
+        /// Stop the host even while it works, which cancels its work
+        #[arg(long, conflicts_with = "idle")]
+        force: bool,
     },
     /// Save an idle session's host and start it again on the current build.
     /// Needs a running server
@@ -2444,6 +2447,9 @@ pub enum SessionsAction {
         /// Restart every idle host and list the busy ones it skipped
         #[arg(long)]
         idle: bool,
+        /// Restart the host even while it works, which cancels its work
+        #[arg(long, conflicts_with = "idle")]
+        force: bool,
     },
 }
 

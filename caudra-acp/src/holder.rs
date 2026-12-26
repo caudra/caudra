@@ -112,9 +112,15 @@ impl Holder {
 }
 
 impl SessionState {
+    /// Leaves out a failed background: it takes no more work, and only a new host clears the
+    /// failure. Whatever still runs in it counts.
     fn holder_busy(&self) -> bool {
         let handle = self.owner.handle();
         let queue = &handle.queue;
+        let work = SessionWork::capture(
+            self.owner.background().as_ref(),
+            handle.subagent_cancels.active_count(),
+        );
         self.busy()
             || self.owner.dispatching()
             || handle.cancels.current().is_some()
@@ -126,11 +132,9 @@ impl SessionState {
             || handle.permissions.pending_count() != 0
             || handle.goal.snapshot().is_some()
             || handle.restored.resume_owed()
-            || SessionWork::capture(
-                self.owner.background().as_ref(),
-                handle.subagent_cancels.active_count(),
-            )
-            .pending()
+            || work.running
+            || work.active
+            || work.undelivered
     }
 }
 
@@ -205,6 +209,7 @@ mod tests {
     use caudra_config::limits::{LevelOwner, Refusal};
     use caudra_storage::spaces::GENERAL;
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{EXPIRY, Holder};
@@ -212,6 +217,7 @@ mod tests {
     use crate::ownership::SessionOwnership;
     use crate::test_support::{AgentQueue, TestServer};
 
+    const BACKGROUND_FAILED: &str = "could not save the task";
     const TASK: &str = "task";
     const GOAL: &str = "the build passes";
     const SPACE: &str = "General";
@@ -268,6 +274,26 @@ mod tests {
         let status = test.server.check_holder(true, false, now).unwrap();
         assert!(status.stopped);
         assert!(test.session().owner.handle().queue.stopping());
+    }
+
+    #[test_case(false; "nothing_runs")]
+    #[test_case(true; "a_subagent_still_runs")]
+    fn a_failed_background_holds_its_host_only_while_work_runs(running: bool) {
+        let mut test = holder();
+        let temp = TempDir::new().unwrap();
+        test.session().owner.answers().withdraw_pending();
+        test.background_tasks(&test.sid, &temp)
+            .fail_for_test(BACKGROUND_FAILED);
+        let (trigger, _token) = CancelToken::new();
+        if running {
+            let tasks = &test.session().owner.handle().subagent_cancels;
+            tasks.insert(TASK.to_owned(), trigger);
+        }
+        let status = test
+            .server
+            .check_holder(true, false, Instant::now())
+            .unwrap();
+        assert_eq!((status.busy, status.stopped), (running, !running));
     }
 
     #[test]

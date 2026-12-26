@@ -27,9 +27,10 @@ import { newestShell, type ChatTarget } from "@/chat/reveal"
 import { useSidebar } from "#web/components/ui/sidebar"
 import { MESSAGING_PATH } from "#web/messaging/search"
 import type { ListedSession } from "@/sessions/api"
+import type { ForcedHostAction } from "@/sessions/hosts"
 import { useRevealInChat } from "#web/sessions/reveal"
 import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
-import { HostMenuItems } from "#web/sessions/host-menu-items"
+import { ForceSessionHost, HostMenuItems } from "#web/sessions/host-menu-items"
 import { SelectionContext } from "#web/sessions/selection"
 import {
   actionFailed,
@@ -77,6 +78,7 @@ export default function SessionMenu({
   const tree = useSessionWorktree(session)
   const [linking, setLinking] = useState(false)
   const [deleting, setDeleting] = useState<ListedSession[] | null>(null)
+  const [forcing, setForcing] = useState<ForcedHostAction | null>(null)
   const chosen = useContext(SelectionContext)?.chosen ?? []
   const together = chosen.length > 1 && chosen.some((row) => row.id === session.id) ? chosen : [session]
   const held = useAnyHeldInTerminal(together)
@@ -230,7 +232,7 @@ export default function SessionMenu({
               Fork
             </DropdownMenu.Item>
           )}
-          <HostMenuItems session={session} itemClass={MENU_ITEM} />
+          <HostMenuItems session={session} itemClass={MENU_ITEM} force={setForcing} />
           <DropdownMenu.Separator className="my-1 h-px bg-border" />
           <DropdownMenu.Item
             className={MENU_ITEM}
@@ -250,6 +252,7 @@ export default function SessionMenu({
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
       {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
+      {forcing && <ForceSessionHost session={session} action={forcing} close={() => setForcing(null)} />}
       {linking && tree && <Suspense fallback={null}><SessionCardPicker tree={tree} session={session.id} close={() => setLinking(false)} /></Suspense>}
     </>
   )

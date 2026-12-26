@@ -1,5 +1,5 @@
 import { CirclePauseIcon, CpuIcon, PlayIcon, RotateCwIcon } from "lucide-react"
-import { useEffect } from "react"
+import { useEffect, useState } from "react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -10,7 +10,9 @@ import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { useBulkHostActions } from "@/headless/session-host"
 import { useOpenSession } from "#web/router"
+import { ForceHost } from "#web/session-hosts/force-host"
 import {
+  forcedHostAction,
   hostActions,
   hostDetails,
   hostLabel,
@@ -27,6 +29,7 @@ import {
   SESSION_HOSTS_FAILED,
   SESSION_HOSTS_OFF,
   STOP_IDLE,
+  type ForcedHostAction,
   type HostAction,
   type HostResult,
   type SessionHost,
@@ -42,36 +45,45 @@ function sessionName(state: AppState, sessionId: string): string {
   return state.known[sessionId]?.title || state.sessions[sessionId]?.title || sessionId
 }
 
-function HostRow({ listing, host, acting, act }: { listing: SessionHosts; host: SessionHost; acting: boolean; act: (action: HostAction) => void }) {
+function HostRow({ listing, host, acting, act }: { listing: SessionHosts; host: SessionHost; acting: boolean; act: (action: HostAction, force?: boolean) => void }) {
   const name = useApp((state) => sessionName(state, host.session))
   const openSession = useOpenSession()
   const allowed = hostActions(host)
+  const [forcing, setForcing] = useState<ForcedHostAction | null>(null)
+  const ask = (action: HostAction) => {
+    const forced = forcedHostAction(host, action)
+    if (forced === null) act(action)
+    else setForcing(forced)
+  }
   return (
-    <ListCard
-      icon={CpuIcon}
-      title={name}
-      onOpen={() => openSession(host.session)}
-      wholeCard
-      data-testid="session-host"
-      data-session-id={host.session}
-      data-state={host.state}
-      pills={
-        <>
-          <StatusPill size="sm" tone={host.state !== "running" ? "muted" : host.busy ? "busy" : "ok"} label={hostLabel(host)} />
-          {olderBuild(listing, host) && <StatusPill size="sm" tone="warn" label={OLDER_BUILD} data-testid="older-build" />}
-        </>
-      }
-      meta={hostDetails(host)}
-      aside={(host.state === "running" ? RUNNING_ACTIONS : RESTING_ACTIONS).map((action) => {
-        const Icon = ICONS[action]
-        return (
-          <Button key={action} size="sm" variant="outline" className="disabled:pointer-events-auto disabled:cursor-not-allowed pointer-coarse:min-h-11" disabled={acting || !allowed[action]} onClick={() => act(action)} data-testid={`host-${action}`}>
-            <Icon aria-hidden data-icon="inline-start" />
-            {HOST_ACTIONS[action]}
-          </Button>
-        )
-      })}
-    />
+    <>
+      <ListCard
+        icon={CpuIcon}
+        title={name}
+        onOpen={() => openSession(host.session)}
+        wholeCard
+        data-testid="session-host"
+        data-session-id={host.session}
+        data-state={host.state}
+        pills={
+          <>
+            <StatusPill size="sm" tone={host.state !== "running" ? "muted" : host.busy ? "busy" : "ok"} label={hostLabel(host)} />
+            {olderBuild(listing, host) && <StatusPill size="sm" tone="warn" label={OLDER_BUILD} data-testid="older-build" />}
+          </>
+        }
+        meta={hostDetails(host)}
+        aside={(host.state === "running" ? RUNNING_ACTIONS : RESTING_ACTIONS).map((action) => {
+          const Icon = ICONS[action]
+          return (
+            <Button key={action} size="sm" variant="outline" className="disabled:pointer-events-auto disabled:cursor-not-allowed pointer-coarse:min-h-11" disabled={acting || !allowed[action]} onClick={() => ask(action)} data-testid={`host-${action}`}>
+              <Icon aria-hidden data-icon="inline-start" />
+              {HOST_ACTIONS[action]}
+            </Button>
+          )
+        })}
+      />
+      {forcing && <ForceHost action={forcing} force={() => act(forcing, true)} close={() => setForcing(null)} />}
+    </>
   )
 }
 
@@ -142,7 +154,7 @@ export function SessionHostsPage() {
       {listing !== null && listing.hosts.length > 0 && (
         <ul className="flex flex-col gap-2">
           {listing.hosts.map((host) => (
-            <HostRow key={host.session} listing={listing} host={host} acting={acting} act={(action) => void bulk.act({ action, session: host.session })} />
+            <HostRow key={host.session} listing={listing} host={host} acting={acting} act={(action, force) => void bulk.act({ action, session: host.session, force })} />
           ))}
         </ul>
       )}

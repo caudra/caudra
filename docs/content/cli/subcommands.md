@@ -340,6 +340,8 @@ The login service runs with `--no-startup-link`. Run `caudra serve` for a sign-i
 | `start <ID>` | Start a host for a saved local session that no process owns |
 | `stop <ID>` | Save an idle session and stop its host. Reopening or reloading the chat starts it again |
 | `restart <ID>` | Reload an idle session in a new host with the current binary |
+| `stop <ID> --force` | Stop a session's host even while it works. This [cancels that work](/docs/serve/#update-session-hosts) |
+| `restart <ID> --force` | Restart a session's host even while it works. This cancels that work |
 | `stop --idle` | Stop all idle hosts and report busy ones |
 | `restart --idle` | Restart all idle hosts and report busy ones |
 

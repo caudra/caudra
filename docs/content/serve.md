@@ -245,6 +245,11 @@ Running hosts keep their original build when you restart Serve unless the update
 2. Check the results. Stop and restart refuse a busy host. Bulk actions list the hosts they skipped. A running turn, queued work, a background task, an active goal, or a pending question or approval keeps a host busy.
 3. Wait for the work to finish or cancel it, then retry. If replacement failed after the old host exited, choose `Start host`.
 
+To stop or restart one busy host without waiting, choose `Stop host` or `Restart host` for it, then confirm with `Stop anyway` or `Restart anyway`. This cancels the session's running turn, subagents, shell commands, and queued prompts. The saved chat stays, and nothing resumes on its own.
+
+- Bulk actions never stop a busy host.
+- A host shown as `Unavailable` does not answer, so it cannot be stopped this way.
+
 You can also manage hosts with [`caudra serve sessions`](/docs/cli/subcommands/#caudra-serve-sessions) or the [session hosts API](/docs/serve/api/#session-hosts).
 
 ## Projects and worktrees

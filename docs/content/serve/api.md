@@ -159,7 +159,9 @@ The `state` is `running` if the host answered and `unavailable` otherwise. The l
 | `session`, a local session ID | `start`, `stop`, `restart` | `{"action":"start","session":"<id>"}` |
 | `idle: true` | `stop`, `restart` | `{"action":"restart","idle":true}` |
 
-The response has a `results` array. Each entry names the `session` and includes `error` if the action failed or skipped that session. Check each result, since a busy host can refuse a stop or restart.
+Add `"force": true` to a `stop` or `restart` of one session to act on its host even while it is [busy](/docs/serve/#update-session-hosts). A `start` or an `idle` request with `force` gets `400 Bad Request`.
+
+The response has a `results` array. Each entry names the `session` and includes `error` if the action failed or skipped that session. Check each result, since a busy host refuses a stop or restart without `force`.
 
 ## Sessions, projects, and terminals
 

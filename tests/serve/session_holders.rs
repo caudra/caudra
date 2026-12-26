@@ -213,6 +213,12 @@ summarize_memory = false
         reply["results"].clone()
     }
 
+    fn forced(&self, action: &str, session: &str) {
+        let body = json!({"action": action, "session": session, "force": true});
+        let reply = self.browser.json(Method::POST, HOSTS, Some(body));
+        assert_eq!(reply["results"], json!([{"session": session}]));
+    }
+
     fn applied(&self, action: &str, session: &str) {
         let results = self.control(action, Some(session));
         assert_eq!(results, json!([{"session": session}]));
@@ -772,6 +778,36 @@ fn deleting_a_hosted_session_removes_only_that_session(stopped: bool) {
     assert_eq!(chats.running(&other, false), original);
     let database = SessionDatabase::open_read_only(&state).unwrap();
     assert!(database.local_session_cwd(id).unwrap().is_none());
+}
+
+#[test_case(RESTART ; "restart")]
+#[test_case(STOP ; "stop")]
+fn a_forced_change_cancels_the_turn_of_a_working_host_and_keeps_the_chat(action: &str) {
+    let runtime = Runtime::new().expect("runtime");
+    let listener = provider(&runtime);
+    let chats = Chats::new(&listener, true);
+    let mut viewer = Acp::connect(&runtime, &chats);
+    let session = viewer.create(chats.home.0.path());
+    viewer.send(
+        TURN,
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
+    );
+    let _stream = begin_answer(&runtime, listener);
+    viewer.until(|_, answer| answer == BEFORE);
+    let working = chats.running(&session, true);
+    refused_busy(&chats.control(action, Some(&session)), &session);
+    drop(viewer);
+
+    chats.forced(action, &session);
+    if action == STOP {
+        chats.unhosted(&session);
+    }
+    let mut reopened = Acp::connect(&runtime, &chats);
+    let loaded = reopened.load(chats.home.0.path(), &session);
+    assert!(loaded["result"].is_object(), "{loaded}");
+    assert!(reopened.answer.starts_with(BEFORE), "{}", reopened.answer);
+    assert_ne!(chats.running(&session, false).1, working.1);
 }
 
 #[test]

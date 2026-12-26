@@ -651,7 +651,7 @@ fn manage(dir: &Path, holders: Option<&Holders>, request: Option<HostRequest>) -
     }
     let mut results = Vec::new();
     for (session, expected) in targets {
-        let result = change(dir, holders, session, &request.action, expected.as_deref());
+        let result = change(dir, holders, session, &request, expected.as_deref());
         results.push(match result {
             Ok(()) => json!({"session":session}),
             Err(error) => json!({"session":session,"error":format!("{error:#}")}),
@@ -664,9 +664,10 @@ fn change(
     dir: &Path,
     holders: Option<&Holders>,
     id: SessionId,
-    action: &HostAction,
+    request: &HostRequest,
     expected: Option<&str>,
 ) -> Result<()> {
+    let action = request.action;
     let _guard = operation(dir, id)?;
     let record = Record::read(dir, id)?;
     let mut standby = None;
@@ -679,7 +680,7 @@ fn change(
         if record.state == State::Running {
             if matches!(action, HostAction::Restart) {
                 let (status, _) = record.request(dir, Request::Status)?;
-                ensure!(!status.busy, "Session is busy");
+                ensure!(request.force || !status.busy, "Session is busy");
                 let generation = transport::launch(dir)?;
                 let (ready, _) = ask(dir, &generation, Request::Status)?;
                 ensure!(
@@ -688,7 +689,7 @@ fn change(
                 );
                 standby = Some(generation);
             }
-            record.stop(dir, false)?;
+            record.stop(dir, request.force)?;
         } else if matches!(action, HostAction::Stop) {
             record.state = State::Stopped;
             record.write(dir)?;
@@ -752,6 +753,15 @@ mod tests {
 
     use super::{Record, State, change, manage, operation, owner_lock};
 
+    fn stop(session: SessionId) -> HostRequest {
+        HostRequest {
+            action: HostAction::Stop,
+            session: Some(session),
+            idle: false,
+            force: false,
+        }
+    }
+
     #[test]
     fn listing_omits_inactive_hosts_but_keeps_unreachable_ones() {
         let dir = tempdir().unwrap();
@@ -788,12 +798,7 @@ mod tests {
             cwd: None,
         };
         record.write(dir.path()).unwrap();
-        let ask = HostRequest {
-            action: HostAction::Stop,
-            session: Some(session),
-            idle: false,
-        };
-        let result = manage(dir.path(), None, Some(ask)).unwrap();
+        let result = manage(dir.path(), None, Some(stop(session))).unwrap();
         assert!(result["results"][0]["error"].is_null());
         assert!(matches!(
             Record::read(dir.path(), session).unwrap().unwrap().state,
@@ -813,7 +818,7 @@ mod tests {
         };
         record.write(dir.path()).unwrap();
         let stale = new_generation();
-        assert!(change(dir.path(), None, session, &HostAction::Stop, Some(&stale)).is_err());
+        assert!(change(dir.path(), None, session, &stop(session), Some(&stale)).is_err());
         assert!(matches!(
             Record::read(dir.path(), session).unwrap().unwrap().state,
             State::Sleeping
