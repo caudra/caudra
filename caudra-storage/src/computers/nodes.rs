@@ -442,7 +442,7 @@ mod tests {
     use test_case::test_case;
 
     use crate::StateDir;
-    use crate::computers::tests::{claim, fixture, record};
+    use crate::computers::tests::{claim, fixture, inserted, record};
     use crate::computers::{BootPurpose, ComputerStore, Intent, Launch, Origin};
     use crate::id::NodeId;
     use crate::spaces::GENERAL;
@@ -566,9 +566,7 @@ mod tests {
             ..Launch::default()
         };
         let origin = Origin::Disposable { from: None, launch };
-        let lease = store
-            .insert_as(&record(NAME), &origin, GENERAL, &claim())
-            .unwrap();
+        let lease = inserted(&mut store, NAME, &origin);
         store.finish(&lease, true).unwrap();
         let state = store.lifecycle(lease.computer).unwrap().unwrap();
         let binding = store.enroll_node(&state, hub, hub, ARCHIVE, NOW).unwrap();
@@ -616,9 +614,7 @@ mod tests {
             ..Launch::default()
         };
         let origin = Origin::Disposable { from: None, launch };
-        let lease = store
-            .insert_as(&record(NAME), &origin, GENERAL, &claim())
-            .unwrap();
+        let lease = inserted(&mut store, NAME, &origin);
         let node = store.enroll_new_node(&lease, hub, hub, ARCHIVE, now);
         assert_eq!(node.is_ok(), enrolls);
         store.finish(&lease, true).unwrap();
@@ -640,9 +636,7 @@ mod tests {
         let (_temp, mut store) = fixture();
         let hub = NodeId::generate();
         let origin = Origin::Independent { from: None };
-        let lease = store
-            .insert_as(&record(NAME), &origin, GENERAL, &claim())
-            .unwrap();
+        let lease = inserted(&mut store, NAME, &origin);
         assert!(
             store
                 .enroll_new_node(&lease, hub, hub, ARCHIVE, NOW)

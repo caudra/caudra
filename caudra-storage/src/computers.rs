@@ -453,7 +453,9 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    use super::{Claim, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError};
+    use super::{
+        Claim, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lease, Origin,
+    };
     use crate::StateDir;
     use crate::id::{ComputerId, SpaceId};
     use crate::spaces::{Access, GENERAL, ItemKind, SpaceError};
@@ -497,6 +499,13 @@ mod tests {
             plan: None,
             now_ms: CREATED,
         }
+    }
+
+    /// Records the computer `name` of General, whose creation the lease holds.
+    pub(super) fn inserted(store: &mut ComputerStore, name: &str, origin: &Origin) -> Lease {
+        store
+            .insert_as(&record(name), origin, GENERAL, &claim())
+            .unwrap()
     }
 
     #[test]

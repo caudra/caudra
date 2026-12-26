@@ -842,13 +842,12 @@ fn linked(state: &AppState) -> Result<Arc<LinkHub>, MailError> {
 #[cfg(test)]
 mod tests {
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::{BudgetPeriod, Limits};
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace, SpaceSpend};
+    use caudra_storage::spaces::SpaceSpend;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::test_server::set_budget;
 
-    const TESTER: &str = "tester";
     const SPACE: &str = "Release";
     const DAILY_USD: f64 = 1.0;
 
@@ -857,22 +856,9 @@ mod tests {
     fn later_hides_the_entry_until_the_next_period() {
         let directory = TempDir::new().unwrap();
         let state = StateDir::from_path(directory.path().to_path_buf());
-        let budget = Budget {
-            usd: Some(DAILY_USD),
-            tokens: None,
-            per: BudgetPeriod::Day,
-        };
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits {
-                budget: Some(budget),
-                ..Limits::default()
-            },
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(&state).unwrap();
-        let space = database.spaces().create(space, TESTER).unwrap().id;
+        let space = database.spaces().made(SPACE);
+        set_budget(&state, space, DAILY_USD);
         let spent = SpaceSpend::new(DAILY_USD, 0);
         database.spaces().charge(space, spent).unwrap();
         let budgets = SpentBudgets::new(state, watch::Sender::new(0));

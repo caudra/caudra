@@ -124,35 +124,20 @@ fn space_after_a_turn(client: &mut Client, sid: &Value) -> Option<SpaceId> {
     database().spaces().session_space(session).unwrap()
 }
 
-#[test]
-fn a_session_works_in_the_space_its_client_named() {
+#[test_case(|space| (json!({META_SPACE: space}), space); "the_space_its_client_named")]
+#[test_case(|_| (json!({}), GENERAL); "general_when_nobody_named_a_space")]
+fn a_session_works_in(named: fn(SpaceId) -> (Value, SpaceId)) {
     isolated(|| {
-        let space = space_with(OFFLINE_SPEC);
+        let (meta, expected) = named(space_with(OFFLINE_SPEC));
         let mut client = Client::opening_on(OFFLINE_SPEC);
         client.initialize();
         let (cwd, script) = client.project(PROJECT);
 
-        let started = start(&mut client, &cwd, json!({META_SPACE: space}));
+        let started = start(&mut client, &cwd, meta);
 
         let sid = &started["result"]["sessionId"];
         script.reply(Reply::Text(REPLY));
-        assert_eq!(space_after_a_turn(&mut client, sid), Some(space));
-    });
-}
-
-#[test]
-fn a_session_works_in_general_when_nobody_named_a_space() {
-    isolated(|| {
-        space_with(OFFLINE_SPEC);
-        let mut client = Client::start();
-        client.initialize();
-        let (cwd, script) = client.project(PROJECT);
-
-        let started = start(&mut client, &cwd, json!({}));
-
-        let sid = &started["result"]["sessionId"];
-        script.reply(Reply::Text(REPLY));
-        assert_eq!(space_after_a_turn(&mut client, sid), Some(GENERAL));
+        assert_eq!(space_after_a_turn(&mut client, sid), Some(expected));
     });
 }
 

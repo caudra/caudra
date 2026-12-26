@@ -369,8 +369,7 @@ mod tests {
     use caudra_storage::mail::InboxEntry;
     use caudra_storage::messages::{ListedCommission, WorkItem};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace, SpaceSpend};
+    use caudra_storage::spaces::SpaceSpend;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -380,7 +379,7 @@ mod tests {
     use crate::push::ledger::Stamp;
     use crate::push::ledger::wire::{ALERT_FIELD, AT, AT_FIELD, SEQ, SEQ_FIELD};
     use crate::push::triggers::REVIEW_BODY;
-    use crate::test_server::TestServer;
+    use crate::test_server::{TestServer, set_budget};
 
     const ALIAS: &str = "deployer";
     const GROUP: &str = "ci-triage";
@@ -399,7 +398,6 @@ mod tests {
     const URL_FIELD: &str = "url";
     const REVIEW_ALERT: &str = "review";
     const SPACE: &str = "Acme";
-    const TESTER: &str = "tester";
     const DAILY_USD: f64 = 20.0;
     const BUDGET_SPENT: &str =
         "The space \"Acme\" has spent its budget of $20 a day; it starts over on ";
@@ -512,21 +510,8 @@ mod tests {
     fn a_spent_budget_alerts_once_per_period() {
         let hub = TestServer::start();
         let database = SessionDatabase::open_state(&hub.state_dir).unwrap();
-        let budget = Budget {
-            usd: Some(DAILY_USD),
-            tokens: None,
-            per: BudgetPeriod::Day,
-        };
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits {
-                budget: Some(budget),
-                ..Limits::default()
-            },
-            default_mode: None,
-        };
-        let space = database.spaces().create(space, TESTER).unwrap().id;
+        let space = database.spaces().made(SPACE);
+        set_budget(&hub.state_dir, space, DAILY_USD);
         let spend = || {
             let spent = SpaceSpend::new(DAILY_USD, 0);
             database.spaces().charge(space, spent).unwrap();

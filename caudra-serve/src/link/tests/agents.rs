@@ -44,7 +44,7 @@ use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{
     OpenSession, PermissionMode, SESSIONS_DB_FILE, Session, SessionDatabase,
 };
-use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
     Access as ItemAccess, GENERAL, ItemKind as SpaceItem, SpaceError, SpaceSpend, scoped,
 };
@@ -92,7 +92,7 @@ use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
 };
 use crate::node_instance::NodeClaim;
-use crate::test_server::{Reply, TestServer, private_dir};
+use crate::test_server::{Reply, TestServer, private_dir, set_budget};
 use crate::workbench::page::encoded;
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
@@ -1192,22 +1192,10 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     assert_eq!(inbox_summary(&rig), totals(0, 0, 0, 0));
 }
 
-/// Lets `space` spend `usd` a day.
-fn set_budget(rig: &Rig, space: SpaceId, usd: f64) {
-    let budget = Budget {
-        usd: Some(usd),
-        tokens: None,
-        per: BudgetPeriod::Day,
-    };
-    let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    let spaces = database.spaces();
-    spaces.changed(space, |space| space.limits.budget = Some(budget));
-}
-
 /// The space `SPACE`, whose budget of a dollar a day is spent.
 fn spent_space(rig: &Rig) -> SpaceId {
     let space = new_space(rig, SPACE);
-    set_budget(rig, space, DOLLAR);
+    set_budget(&rig.hub.state_dir, space, DOLLAR);
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
     let spend = SpaceSpend::new(DOLLAR, 0);
     database.spaces().charge(space, spend).unwrap();
@@ -1225,7 +1213,7 @@ fn listed_budgets(rig: &Rig) -> Vec<BudgetItem> {
 #[test]
 fn a_spent_budget_waits_once_per_space() {
     let rig = routing_mail(None);
-    set_budget(&rig, new_space(&rig, OTHER_SPACE), DOLLAR);
+    set_budget(&rig.hub.state_dir, new_space(&rig, OTHER_SPACE), DOLLAR);
     let space = spent_space(&rig);
 
     let items = listed_inbox(&rig).items;
@@ -1249,7 +1237,7 @@ fn a_raised_budget_leaves_the_inbox() {
     let space = spent_space(&rig);
     let before = listed_budgets(&rig).len();
 
-    set_budget(&rig, space, 2.0 * DOLLAR);
+    set_budget(&rig.hub.state_dir, space, 2.0 * DOLLAR);
 
     assert_eq!(before, 1);
     assert_eq!(listed_budgets(&rig), []);
