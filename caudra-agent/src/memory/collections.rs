@@ -831,6 +831,7 @@ pub(crate) mod tests {
         CollectionDraft, CreatedBy, DEFAULT_COLLECTION, DEFAULT_DESCRIPTION,
     };
     use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
+    use caudra_storage::project_identity::{ProjectId, Target};
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
@@ -865,15 +866,37 @@ pub(crate) mod tests {
 
     /// Creates `name` in `owner`, whose projects all see it.
     pub(crate) fn everywhere_in(state: &StateDir, name: &str, owner: SpaceId) -> Arc<MemoryStore> {
-        let collection = Collection::new(name).unwrap();
         let draft = CollectionDraft {
             everywhere: true,
             ..CollectionDraft::default()
         };
+        create_in(state, name, owner, &draft)
+    }
+
+    /// Creates `name` in `owner`, which shows in `projects` alone.
+    pub(crate) fn shown_in(state: &StateDir, name: &str, owner: SpaceId, projects: &[ProjectId]) {
+        let targets = projects.iter().map(|project| Target {
+            project: *project,
+            subpath: None,
+        });
+        let draft = CollectionDraft {
+            targets: targets.collect(),
+            ..CollectionDraft::default()
+        };
+        create_in(state, name, owner, &draft);
+    }
+
+    fn create_in(
+        state: &StateDir,
+        name: &str,
+        owner: SpaceId,
+        draft: &CollectionDraft,
+    ) -> Arc<MemoryStore> {
+        let collection = Collection::new(name).unwrap();
         MemoryJournal::open(state)
             .unwrap()
             .collections()
-            .create(&collection, &draft, CreatedBy::Operator, owner)
+            .create(&collection, draft, CreatedBy::Operator, owner)
             .unwrap();
         fs::create_dir_all(collection_dir(state, &collection)).unwrap();
         MemoryStore::global(state, &collection).unwrap()

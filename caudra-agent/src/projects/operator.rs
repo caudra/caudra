@@ -160,13 +160,14 @@ pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(),
 }
 
 /// Moves `projects` to `space`, each with those of the `sessions` of its former
-/// space that worked in its folders. Those of a space it was only shared with
-/// stay there. A folder that was matched to one of them counts as confirmed
-/// from then on, so nothing asks about it again. One that holds a folder of
-/// another space, which that would open, is confirmed only where a folder
-/// around it that the user bound would keep it open to another space. `General`
-/// is no such space, because every project folder is open to it. All `projects`
-/// are in `space` before anything looks at a folder, so none of them counts as
+/// space that worked in its folders, and with the memory collections as in
+/// `Spaces::follow_project`. Sessions of a space it was only shared with stay
+/// there. A folder that was matched to one of them counts as confirmed from then
+/// on, so nothing asks about it again. One that holds a folder of another space,
+/// which that would open, is confirmed only where a folder around it that the
+/// user bound would keep it open to another space. `General` is no such space,
+/// because every project folder is open to it. All `projects` are in `space`
+/// before anything looks at a folder or a collection, so none of them counts as
 /// another space's.
 pub(crate) fn move_to_space(
     database: &SessionDatabase,
@@ -195,9 +196,10 @@ pub(crate) fn move_to_space(
 /// Puts the tree that `hub` sent in place of this machine's own, and then runs
 /// `with` in the same transaction, so that a project it takes from the hub is
 /// in its space from the start. A project that changes its space takes its
-/// sessions along, as in [`move_to_space`]. The secrets of a space that is gone
-/// follow once all of that is committed. A tree that is refused is refused
-/// before anything looks at the sessions. Blocks on storage and on git.
+/// sessions and memory collections along, as in [`move_to_space`]. The secrets
+/// of a space that is gone follow once all of that is committed. A tree that is
+/// refused is refused before anything looks at the sessions. Blocks on storage
+/// and on git.
 pub fn install_tree<T, E>(
     database: &SessionDatabase,
     config: Option<&Path>,
@@ -272,6 +274,7 @@ fn bring_along(
     let folders = BoundFolders::read(&registry)?;
     let along = working_on(&folders, sessions, project, Some(former));
     spaces.move_sessions(&along, space, actor)?;
+    spaces.follow_project(project, former, space, actor)?;
     Ok(())
 }
 

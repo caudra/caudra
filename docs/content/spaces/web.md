@@ -33,7 +33,7 @@ Select a row to open the details of that space, which show the same counts besid
 | --- | --- |
 | `Name` | Two spaces next to each other cannot have the same name. |
 | `Inside` | The new space follows the limits of the space you choose here. |
-| `Projects` | They move into the new space with their sessions, boards and notes. |
+| `Projects` | They move into the new space with their sessions, boards and notes, and with the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in them. |
 | `Budget` | The most its agents may spend in a day, a week or a month |
 | `Commands only in computers` | Blocks the shell, the tools that change files on this machine, and every MCP server except the remote ones in your global `mcp.toml` that are enabled now. Agents can still read files here, make documents and run commands in [computers](/docs/computers/). |
 | `Include your general preferences` | Agents can read the notes in your `default` memory collection, and cannot change them. The page turns this on by default. |

@@ -24,6 +24,7 @@ use crate::chains::day_of;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::fault::{self, Fault};
 use crate::id::{AgentId, MAX_PEER_NAME_BODY, PeerName, SessionId, SpaceId, canonical_slug};
+use crate::memory_collections::Collection;
 use crate::project_identity::ProjectId;
 use crate::project_registry::DecidedBy;
 use crate::scope::Scope;
@@ -187,6 +188,16 @@ const SELECT_NAMED: &str = "
                             FROM space_revisions WHERE change ->> '$.on' = 'item')
     WHERE kind = 'computer' OR kind = 'project' AND item IN (SELECT id FROM projects)
     UNION SELECT 'memory', collection FROM memory_sync_members WHERE node = ?1";
+/// Each memory collection with targets, once for every project it shows in that
+/// is still here.
+const SELECT_SHOWN: &str = "
+    SELECT scope, projects.id
+    FROM memory_collections, json_each(targets) AS target
+    LEFT JOIN project_aliases ON alias = target.value ->> '$.project'
+    JOIN projects ON projects.id = coalesce(project_id, target.value ->> '$.project')";
+/// Whether the hub `?2` shares the memory collection `?1` with this machine.
+const SELECT_ACCEPTED: &str =
+    "SELECT 1 FROM memory_sync_accepted WHERE collection = ?1 AND hub = ?2 AND active = 1";
 
 /// The newest `?3` edits before the edit `?2` that name the space `?1`, each
 /// one whole.
@@ -1360,6 +1371,45 @@ impl Spaces<'_> {
                 record(connection, space, actor, &change)?;
             }
             Ok(count)
+        })
+    }
+
+    /// Moves the memory collections of `former` that show in `project` along
+    /// with it to `space`, where it is by now. One stays while it also shows in
+    /// a project of another space, or while the hub that manages this machine
+    /// shares it, because that decides where it is.
+    pub fn follow_project(
+        &self,
+        project: ProjectId,
+        former: SpaceId,
+        space: SpaceId,
+        actor: &str,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let mut shown = BTreeMap::<String, BTreeSet<String>>::new();
+            let mut statement = connection.prepare_cached(SELECT_SHOWN)?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                shown.entry(row.get(0)?).or_default().insert(row.get(1)?);
+            }
+            let tree = tree(connection)?;
+            let hub = managed_by(connection)?;
+            let mut accepted = connection.prepare_cached(SELECT_ACCEPTED)?;
+            for (scope, projects) in shown {
+                let Some(collection) = Collection::from_scope(&scope) else {
+                    continue;
+                };
+                let name = collection.as_str();
+                let there = |project: &String| tree.home(ItemKind::Project, project) == space;
+                if tree.home(ItemKind::Memory, name) == former
+                    && projects.contains(&project.to_string())
+                    && projects.iter().all(there)
+                    && !accepted.exists(params![name, hub])?
+                {
+                    place(connection, ItemKind::Memory, name, space, actor)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -2656,9 +2706,7 @@ fn take_items(
     sent: &SpaceTree,
 ) -> Result<Vec<(ProjectId, SpaceId)>, SpaceError> {
     let own = tree(connection)?;
-    let mut accepted = connection.prepare_cached(
-        "SELECT 1 FROM memory_sync_accepted WHERE collection = ?1 AND hub = ?2 AND active = 1",
-    )?;
+    let mut accepted = connection.prepare_cached(SELECT_ACCEPTED)?;
     let mut moved = Vec::new();
     for ((kind, item), holders) in &sent.items {
         for space in holders.keys() {
@@ -2757,6 +2805,9 @@ mod tests {
     use crate::mail_ingress::{
         IngressTokens, NewIngressToken, SecretHash, TokenLimits, TokenPolicy, TokenScopes,
     };
+    use crate::memory_collections::{CollectionDraft, CreatedBy};
+    use crate::memory_journal::MemoryJournal;
+    use crate::project_identity::Target;
     use crate::project_registry::{Binding, BindingState, Decision, LOCAL_NODE, ProjectKind};
     use crate::sessions::Session;
     use crate::tool_ledger::ToolOutcome;
@@ -4090,6 +4141,67 @@ mod tests {
         machine.spaces().install(HUB, &tree).unwrap();
         let home = machine.spaces().tree().unwrap().home(kind, COMPUTER);
         assert_eq!(home == caudra, taken);
+    }
+
+    #[test]
+    fn a_collection_follows_when_it_shows_in_no_project_elsewhere() {
+        let (directory, database) = database();
+        let registry = database.project_registry();
+        let project = || {
+            let project = registry.create(NAME, ProjectKind::Folder, LOCAL_NODE, false);
+            project.unwrap().id
+        };
+        let [moved, staying, gone] = [project(), project(), project()];
+        let former_id = ProjectId::generate();
+        registry.add_alias(former_id, moved).unwrap();
+        registry.delete(gone).unwrap();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&database, name, ALL_SPACES));
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let journal = MemoryJournal::open(&state).unwrap();
+        for (name, shows_in, space) in [
+            ("alone", vec![moved], GENERAL),
+            ("by-former-id", vec![former_id], GENERAL),
+            ("with-deleted", vec![moved, gone], GENERAL),
+            ("with-staying", vec![moved, staying], GENERAL),
+            ("only-staying", vec![staying], GENERAL),
+            ("everywhere", vec![], GENERAL),
+            ("of-client", vec![moved], client),
+            ("of-hub", vec![moved], GENERAL),
+        ] {
+            let targets = shows_in.into_iter().map(|project| Target {
+                project,
+                subpath: None,
+            });
+            let targets: Vec<_> = targets.collect();
+            let draft = CollectionDraft {
+                everywhere: targets.is_empty(),
+                targets,
+                ..CollectionDraft::default()
+            };
+            let collection = Collection::new(name).unwrap();
+            let collections = journal.collections();
+            collections
+                .create(&collection, &draft, CreatedBy::Operator, space)
+                .unwrap();
+        }
+        let sql = "INSERT INTO memory_sync_accepted (collection, hub, accepted_ms, active)
+                   VALUES ('of-hub', ?1, 0, 1)";
+        database.connection().execute(sql, [HUB]).unwrap();
+        let spaces = database.spaces();
+        spaces
+            .set_home(ItemKind::Project, &moved.to_string(), caudra, ACTOR)
+            .unwrap();
+        manage(&database);
+
+        spaces
+            .follow_project(moved, GENERAL, caudra, HUB_ACTOR)
+            .unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let there = tree.items().filter(|held| held.space == caudra);
+        let followed = there.filter(|held| held.kind == ItemKind::Memory);
+        let followed: Vec<_> = followed.map(|held| held.item).collect();
+        assert_eq!(followed, ["alone", "by-former-id", "with-deleted"]);
     }
 
     #[test_case(|spaces, _| spaces.create(new("Client"), ACTOR).map(drop); "create")]

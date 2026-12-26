@@ -454,6 +454,7 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::code::board::repository_key;
+    use crate::memory::collections::tests::shown_in;
     use crate::spaces::check_folder;
     use crate::spaces::owner::{self, Edit};
     use crate::spaces::tests::space;
@@ -476,6 +477,7 @@ mod tests {
     const SOURCE: &str = "src";
     const SOURCE_SUBPATH: &str = "src/";
     const NAME: &str = "repo";
+    const NOTES: &str = "notes";
     const OWNER: &str = "owner";
     const NOTE: &str = "note.md";
     const SECRET: &str = "GH_TOKEN";
@@ -1034,13 +1036,18 @@ mod tests {
     }
 
     #[test]
-    fn sessions_and_worktrees_follow_their_project() {
+    fn the_work_on_a_project_follows_it_on_a_linked_machine() {
         let fixture = Fixture::new();
         let main = fixture.repository(FIRST);
         let worktree = fixture.worktree_of(&main, WORKTREE);
         let resolver = shared(&fixture.state);
         let project = resolver.project_for(&main, GENERAL).unwrap().project;
         let moving = [&main, &worktree].map(|cwd| fixture.session_in(cwd));
+        shown_in(&fixture.state, NOTES, GENERAL, &[project]);
+        let home_of_notes = || {
+            let tree = open(&fixture.state).unwrap().spaces().tree().unwrap();
+            tree.home(ItemKind::Memory, NOTES)
+        };
         let hub_state = fixture.hub_state();
         let hub = HubProjects::open(&hub_state).unwrap();
         let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
@@ -1063,6 +1070,7 @@ mod tests {
 
         let space = move_on_the_hub(NAME);
         assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 2]);
+        assert_eq!(home_of_notes(), space);
         assert!(resolver.project_for(&main, GENERAL).unwrap().confirmed);
 
         let guest = fixture.session_in(&main);
@@ -1071,6 +1079,7 @@ mod tests {
 
         let elsewhere = move_on_the_hub(SECOND);
         assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(elsewhere); 2]);
+        assert_eq!(home_of_notes(), elsewhere);
         assert_eq!(fixture.space_of(guest), Some(GENERAL));
     }
 

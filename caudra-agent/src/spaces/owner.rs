@@ -118,7 +118,7 @@ pub enum Edit {
         parent: SpaceId,
         limits: Limits,
         default_mode: Option<PermissionMode>,
-        /// These move into the new space with their sessions.
+        /// These move into the new space, as in [`move_to_space`].
         projects: Vec<ProjectId>,
         /// Whether its agents may read the collection every machine starts
         /// with, which holds what Caudra knows about the user.
@@ -420,12 +420,14 @@ impl<'a> Editor<'a> {
         } else {
             expected
         };
+        let mut warnings = new_warnings(space, &before, &after);
+        warnings.extend(self.left_behind(&before, &after));
         let written = Written {
             revision,
             change: (revision > expected).then_some(expected + 1),
             space,
             removed,
-            warnings: new_warnings(space, &before, &after),
+            warnings,
             affected: self.affected(&standing, &self.standing(spaces, &after)?)?,
             first_use: after.is_used() && !before.is_used(),
         };
@@ -545,7 +547,7 @@ impl<'a> Editor<'a> {
                     returning.extend(working_on(&folders, &self.sessions, project, None));
                 }
                 spaces.undo(change, &returning, self.actor)?;
-                self.bring_later_sessions(spaces, before, &folders)?;
+                self.bring_later_work(spaces, before, &folders)?;
                 return Ok((None, removed));
             }
         };
@@ -595,10 +597,12 @@ impl<'a> Editor<'a> {
         Ok(folders)
     }
 
-    /// After an undo, moves the sessions that started on a project in the space
-    /// it leaves, while it was there, along with it. They stay when that space
-    /// may still use the project, because they may hold what only it knows.
-    fn bring_later_sessions(
+    /// After an undo, moves what came to a project in the space it leaves, while
+    /// it was there, along with it: the sessions that started on it, and the
+    /// memory collections as in [`Spaces::follow_project`]. All of it stays when
+    /// that space may still use the project, because it may hold what only that
+    /// space knows.
+    fn bring_later_work(
         &self,
         spaces: &Spaces<'_>,
         before: &SpaceTree,
@@ -619,8 +623,41 @@ impl<'a> Editor<'a> {
             later.retain(|session| session.created_ms().is_some_and(started_there));
             let home = now.home(ItemKind::Project, &item);
             spaces.move_sessions(&later, home, self.actor)?;
+            spaces.follow_project(project, left, home, self.actor)?;
         }
         Ok(())
+    }
+
+    /// What to say of the memory collections that a project showed `before` and
+    /// not `after`, because it went to another space without them.
+    fn left_behind(&self, before: &SpaceTree, after: &SpaceTree) -> Vec<String> {
+        let mut left = BTreeMap::<_, Vec<&str>>::new();
+        for project in &self.items {
+            let former = before.home(project.kind, &project.item);
+            let space = after.home(project.kind, &project.item);
+            if project.kind != ItemKind::Project || former == space {
+                continue;
+            }
+            for shown in self.items.iter().filter(|held| held.shows_in(project)) {
+                let sees = |tree: &SpaceTree, space| {
+                    let access = tree.access(space, shown.kind, &shown.item);
+                    access.is_some()
+                };
+                if sees(before, former) && !sees(after, space) {
+                    let projects = left.entry((&shown.item, space)).or_default();
+                    projects.push(project.label());
+                }
+            }
+        }
+        let warnings = left.into_iter().map(|((collection, space), projects)| {
+            format!(
+                "The memory collection {collection} stays in {}, so agents in {} no longer see it. Share it with {} if they need it.",
+                after.path(after.home(ItemKind::Memory, collection)),
+                projects.join(", "),
+                after.path(space),
+            )
+        });
+        warnings.collect()
     }
 
     /// Every open session whose space is decided. One whose limits cannot be
@@ -786,6 +823,10 @@ pub struct Item {
     /// When it was made, 0 unless its name can be in use again for another.
     #[serde(skip)]
     made_ms: u64,
+    /// The projects a memory collection shows in, `None` when it shows in every
+    /// one.
+    #[serde(skip)]
+    targets: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -811,6 +852,13 @@ impl Item {
         let share = self.shared.iter().find(|share| share.space == space);
         share.map(|share| share.access)
     }
+
+    /// Whether this is a memory collection that shows in `project`, as long as
+    /// the project's space sees both.
+    fn shows_in(&self, project: &Self) -> bool {
+        let shown = |targets: &Vec<String>| targets.contains(&project.item);
+        self.kind == ItemKind::Memory && self.targets.as_ref().is_none_or(shown)
+    }
 }
 
 /// Everything on this machine that a space can hold, by kind. What the tree
@@ -832,6 +880,7 @@ pub fn items(state: &StateDir) -> Result<Vec<Item>, OwnerError> {
             name: named.name,
             detail: named.detail,
             made_ms: named.made_ms,
+            targets: named.targets,
         }
     });
     Ok(items.collect())
@@ -843,6 +892,7 @@ struct Named {
     name: String,
     detail: String,
     made_ms: u64,
+    targets: Option<Vec<String>>,
 }
 
 /// Every item by its kind and key.
@@ -871,10 +921,15 @@ fn named_items(
     let (collections, _) = shared_rows(state)?;
     for meta in collections {
         if let Some(collection) = Collection::from_scope(&meta.scope) {
+            let mut targets = Vec::new();
+            for target in meta.targets {
+                targets.push(registry.canonical(target.project)?.to_string());
+            }
             let about = Named {
                 name: collection.to_string(),
                 detail: meta.description,
                 made_ms: meta.created_ms.try_into()?,
+                targets: (!meta.everywhere).then_some(targets),
             };
             add(ItemKind::Memory, collection.to_string(), about);
         }
@@ -1292,7 +1347,7 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::code::output::CALL_SOURCE;
-    use crate::memory::collections::tests::everywhere_in;
+    use crate::memory::collections::tests::{everywhere_in, shown_in};
     use crate::projects;
     use crate::secrets::scope::delete_remembered;
     use crate::spaces::tests::{self, Fixture, OTHER, OUTER, PROJECT, settle};
@@ -1310,6 +1365,8 @@ mod tests {
     const TOPIC: &str = "releases";
     const GENERALS_TOPIC: &str = "announcements";
     const PROFILE: &str = "work";
+    const NOTES: &str = "notes";
+    const TEAM: &str = "team";
     const COMPUTER: &str = "pc_elsewhere";
     const UNPRICED_MODEL: &str = "anthropic/claude-nobody-knows";
     const FREE_MODEL: &str = "ollama/llama3";
@@ -1323,6 +1380,10 @@ mod tests {
     const DROPPED_IN_GENERAL: &str =
         "General already has its own GH_TOKEN, so the one of Caudra is deleted.";
     const NOT_MOVED: &str = "Not all saved secrets of Caudra moved to General";
+    const NOTES_STAY: &str = "The memory collection notes stays in Caudra, so agents in api no \
+         longer see it. Share it with Client if they need it.";
+    const TEAM_STAYS: &str = "The memory collection team stays in Caudra, so agents in api no \
+         longer see it. Share it with Client if they need it.";
     const NO_BASH: &str =
         "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it.";
     /// A change of [`Fixture`], and one a machine made before a hub managed it.
@@ -1655,9 +1716,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_space_takes_projects_sessions_and_preferences_in_one_change() {
+    fn a_new_space_takes_projects_with_their_work_and_preferences_in_one_change() {
         let fixture = Fixture::new(DecidedBy::Operator);
         let session = store_session(&fixture, fixture.home);
+        shown_in(&fixture.state, NOTES, fixture.home, &[fixture.project]);
         let create = Edit::Create {
             name: NEW.to_owned(),
             parent: fixture.home,
@@ -1682,6 +1744,7 @@ mod tests {
                 "Caudra/Release created",
                 "project api belongs to Caudra/Release",
                 "1 session moved to Caudra/Release",
+                "memory notes belongs to Caudra/Release",
                 "memory default belongs to General, shared with Caudra/Release (read)",
             ]
         );
@@ -1795,12 +1858,36 @@ mod tests {
         assert_eq!(deleted.affected, expected);
     }
 
+    #[test]
+    fn a_collection_moves_with_the_last_project_it_shows_in() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, home) = (&fixture.state, fixture.home);
+        let beside = fixture.cwd.with_file_name("beside");
+        fs::create_dir(&beside).unwrap();
+        let last = settle(state, &beside, home, DecidedBy::Operator);
+        shown_in(state, NOTES, home, &[fixture.project, last]);
+        everywhere_in(state, TEAM, home);
+        let moved = |project: ProjectId| {
+            let there = take(fixture.other, ItemKind::Project, &project.to_string());
+            let warnings = made(state, there, true).unwrap().warnings;
+            let tree = open(state).unwrap().spaces().tree().unwrap();
+            (warnings, tree.path(tree.home(ItemKind::Memory, NOTES)))
+        };
+
+        let (warnings, notes) = moved(fixture.project);
+        assert_eq!(warnings, [NOTES_STAY, TEAM_STAYS]);
+        assert_eq!(notes, OUTER);
+        let (warnings, notes) = moved(last);
+        assert_eq!(warnings, [TEAM_STAYS]);
+        assert_eq!(notes, OTHER);
+    }
+
     /// Moves the project to another space, which it was `shared` with before,
-    /// and back. Answers where a session from before the move works then, one
-    /// in a folder inside the project's, one that started on the project after
-    /// the move, one of the other space from before it, and one that left the
-    /// project for another folder.
-    fn sessions_of_an_undone_move(shared: Option<Access>) -> [String; 5] {
+    /// and back. Answers where a session from before the move is then, one in a
+    /// folder inside the project's, a session and a memory collection that came
+    /// to the project after the move, a session of the other space from before
+    /// it, and one that left the project for another folder.
+    fn places_after_an_undone_move(shared: Option<Access>) -> [String; 6] {
         let fixture = Fixture::new(DecidedBy::Operator);
         let project = fixture.project.to_string();
         fixture.share(ItemKind::Project, &project, shared);
@@ -1817,6 +1904,7 @@ mod tests {
         let moved = made(&fixture.state, there, true).unwrap().change.unwrap();
         outwait_newest_change(&fixture.state);
         let later = store_session(&fixture, fixture.other);
+        shown_in(&fixture.state, NOTES, fixture.other, &[fixture.project]);
         work_in(left, fixture.cwd.with_file_name("elsewhere"));
 
         made(&fixture.state, Edit::Undo { change: moved }, true).unwrap();
@@ -1824,22 +1912,25 @@ mod tests {
         let database = open(&fixture.state).unwrap();
         let tree = database.spaces().tree().unwrap();
         assert_eq!(tree.home(ItemKind::Project, &project), fixture.home);
-        [first, inside, later, older, left].map(|session| {
-            let space = database.spaces().session_space(session).unwrap();
-            tree.path(space.unwrap())
-        })
+        let [first, inside, later, older, left] =
+            [first, inside, later, older, left].map(|session| {
+                let space = database.spaces().session_space(session).unwrap();
+                tree.path(space.unwrap())
+            });
+        let notes = tree.path(tree.home(ItemKind::Memory, NOTES));
+        [first, inside, later, notes, older, left]
     }
 
     #[test]
-    fn undoing_a_project_move_takes_later_sessions_along() {
-        let sessions = sessions_of_an_undone_move(None);
-        assert_eq!(sessions, [OUTER, OUTER, OUTER, OTHER, OTHER]);
+    fn undoing_a_project_move_takes_later_work_along() {
+        let places = places_after_an_undone_move(None);
+        assert_eq!(places, [OUTER, OUTER, OUTER, OUTER, OTHER, OTHER]);
     }
 
     #[test]
-    fn later_sessions_stay_where_the_project_is_shared() {
-        let sessions = sessions_of_an_undone_move(Some(Access::Use));
-        assert_eq!(sessions, [OUTER, OUTER, OTHER, OTHER, OTHER]);
+    fn later_work_stays_where_the_project_is_shared() {
+        let places = places_after_an_undone_move(Some(Access::Use));
+        assert_eq!(places, [OUTER, OUTER, OTHER, OTHER, OTHER, OTHER]);
     }
 
     /// Nothing binds the folder `src` in the matched one.

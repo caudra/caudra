@@ -89,6 +89,7 @@ Every shared collection belongs to one [space](/docs/spaces/), and other spaces 
 | Stop sharing it | `caudra space share memory house-style Acme --stop` |
 
 - `everywhere` and `targets` choose among the projects of the spaces that see the collection.
+- When you move a project to another space, a collection that shows only in that project moves with it. A collection that shows in several projects moves with the last of them. One that shows everywhere stays. Caudra names every collection that the agents of the project no longer see, so that you can share it.
 - A project's `local` notes are seen in the space that holds the project and in the spaces you shared the project with. The notes of a folder without a project are seen in `General`.
 - To an agent, a collection of another space looks the same as one that does not exist. Names are unique across all spaces, so an agent cannot create a collection under a name that another space uses.
 - When you move a collection or stop sharing it, a running session loses it at its next call.

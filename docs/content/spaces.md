@@ -38,7 +38,7 @@ Everything in this table has one home space. Without a choice of yours, that is 
 | Thing | Notes |
 | --- | --- |
 | [Projects](/docs/projects/) | Their sessions, [boards](/docs/board/), notes and browser profile come along when you move a project. |
-| [Memory collections](/docs/memory/global/#collections-and-spaces) | A collection shown everywhere is shown in every project of its space. |
+| [Memory collections](/docs/memory/global/#collections-and-spaces) | A collection shown everywhere is shown in every project of its space. One that shows only in certain projects moves with them. |
 | [Computers](/docs/computers/) | An agent that creates a computer creates it in its own space. |
 | [Agents](/docs/messaging/#messaging-and-spaces) and their topics | Two spaces can each have an agent or a topic called `builds`. |
 | [Apps](/docs/apps/) | An app runs under the limits of its own space and of the agent that calls it. The space of the caller pays. |

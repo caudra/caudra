@@ -114,7 +114,7 @@ export const NEW_SPACE_INSIDE = "New space inside"
 export const NAME = "Name"
 export const INSIDE = "Inside"
 export const INSIDE_HINT = "It follows the limits of the space it is in."
-export const THEIR_SESSIONS_COME = "Their sessions, boards and notes come along."
+export const THEIR_SESSIONS_COME = "Their sessions, boards and notes come along, and so do memory collections that show only in them."
 export const COMPUTERS_ONLY = "Commands only in computers"
 export const COMPUTERS_ONLY_DETAIL =
   "Blocks the shell, the tools that change files on this machine, and MCP servers that run here or that you add later. Agents can still read files and make documents here, and run commands in computers."
@@ -167,7 +167,7 @@ export const NOTHING_TO_ADD = { move: "There is nothing to move here.", share: "
 export const MOVE_ITEM = "Move to another space…"
 export const moveItemTitle = (item: string) => `${MOVE} ${item} to`
 export const movedItems = (items: string[], space: string) => `Moved ${listText(items)} to ${space}.`
-export const ITS_SESSIONS_COME = "Its sessions, boards and notes come along."
+export const ITS_SESSIONS_COME = "Its sessions, boards and notes come along, and so do memory collections that show only in it."
 export const SHARE = "Share"
 export const SHARE_ITEM = "Share with another space…"
 export const ACCESS = "Access"

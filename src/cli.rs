@@ -2659,7 +2659,7 @@ pub enum SpaceAction {
         #[command(flatten)]
         edit: SpaceEdit,
     },
-    /// Move a project, or something else a space holds, to another space. The sessions of a project move along
+    /// Move a project, or something else a space holds, to another space. A project takes along its sessions and the memory collections that show only in it
     Move {
         #[command(flatten)]
         item: SpaceItemArgs,
