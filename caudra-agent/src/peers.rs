@@ -2502,7 +2502,7 @@ impl PeerHost {
     /// [`Self::register_with_controls`], or [`Self::register_agent`] for
     /// `agent`, for a session that screens what it receives through
     /// `screener` from the moment it registers.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn register_screened(
         &self,
         descriptor: PeerDescriptor,
