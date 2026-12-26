@@ -26,8 +26,8 @@ use super::super::mail::{
 use super::super::script::{check_label, parse_label, script_session};
 use super::super::topics::pattern_matches;
 use super::super::{
-    AGENT_SEPARATOR, Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route,
-    Sender, WireMode, check_text, handle_address, lock, message_name, parse_handle, token, wall_ms,
+    Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route, Sender, WireMode,
+    check_text, handle_address, lock, message_name, parse_handle, split_agent, token, wall_ms,
 };
 use super::ledger::{Destination, Publisher};
 use super::requests::{self, Admitted, KeyedRequest, Plan, Settled};
@@ -128,13 +128,7 @@ impl Named {
             .rsplit_once(PATH_SEPARATOR)
             .filter(|_| owner)
             .map_or((None, name), |(space, name)| (Some(space), name));
-        let (name, agent) = match name.split_once(AGENT_SEPARATOR) {
-            Some((name, id)) => (
-                name,
-                Some(id.parse::<AgentId>().map_err(|error| error.to_string())?),
-            ),
-            None => (name, None),
-        };
+        let (name, agent) = split_agent(name).map_err(|error| error.to_string())?;
         let handle = parse_handle(name)?;
         Ok(Self {
             written: space.map_or_else(

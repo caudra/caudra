@@ -28,8 +28,8 @@ use caudra_storage::StateDir;
 use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
 use caudra_storage::commission_spans::SpanKind;
 use caudra_storage::id::{
-    AgentId, CommissionId, PREFIX_SEPARATOR, PeerMessage, PeerMessageId, PeerName, PeerNameId,
-    SessionId, SlugKind, SpaceId, canonical_slug,
+    AgentId, CommissionId, IdParseError, PREFIX_SEPARATOR, PeerMessage, PeerMessageId, PeerName,
+    PeerNameId, SessionId, SlugKind, SpaceId, canonical_slug,
 };
 use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
@@ -1903,6 +1903,15 @@ pub fn parse_handle_address(value: &str) -> Result<String, String> {
     Ok(format!("{handle}{AGENT_SEPARATOR}{agent}"))
 }
 
+/// The name in `address` and the agent it ends in, if any, as in
+/// `name#agt_...`.
+fn split_agent(address: &str) -> Result<(&str, Option<AgentId>), IdParseError> {
+    match address.split_once(AGENT_SEPARATOR) {
+        Some((name, agent)) => Ok((name, Some(agent.parse()?))),
+        None => Ok((address, None)),
+    }
+}
+
 fn handle_in_use(handle: &str) -> String {
     format!("Messaging name {HANDLE_PREFIX}{handle} {HANDLE_IN_USE}")
 }
@@ -3425,10 +3434,8 @@ impl PeerSession {
     /// A name qualified with an agent reaches only that agent.
     async fn resolve_handle(&self, handle: &str) -> Result<Destination, SendFailure> {
         let address = parse_handle_address(handle).map_err(SendFailure::invalid)?;
-        let (handle, agent) = match address.split_once(AGENT_SEPARATOR) {
-            Some((handle, agent)) => (handle, agent.parse::<AgentId>().ok()),
-            None => (address.as_str(), None),
-        };
+        let (handle, agent) =
+            split_agent(&address).map_err(|error| SendFailure::invalid(error.to_string()))?;
         let unknown = |reason| SendFailure::new(SendFailureKind::UnknownRecipient, reason);
         if lock(&self.0.state).claimed_handle().as_deref() == Some(handle)
             && agent.is_none_or(|agent| self.0.agent == Some(agent))

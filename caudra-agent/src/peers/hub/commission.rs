@@ -36,7 +36,7 @@ use super::super::{
     Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_DROPPED, STATUS_HELD,
     STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_UNAVAILABLE, SUPERSEDED, SendReceipt, Sender,
     UNKNOWN_HANDLE, WireMode, derived_handles, handle_address, lock, message_name, parse_handle,
-    wall_ms,
+    split_agent, wall_ms,
 };
 use super::command::{HubHistory, rows};
 use super::{
@@ -264,17 +264,7 @@ impl<S> RouterState<S> {
         let alias = target
             .strip_prefix(HANDLE_PREFIX)
             .ok_or_else(|| refused(INVALID_TARGET))?;
-        let (alias, agent) = match alias.split_once('#') {
-            Some((alias, agent)) => (
-                alias,
-                Some(
-                    agent
-                        .parse::<AgentId>()
-                        .map_err(|_| refused(INVALID_TARGET))?,
-                ),
-            ),
-            None => (alias, None),
-        };
+        let (alias, agent) = split_agent(alias).map_err(|_| refused(INVALID_TARGET))?;
         let alias = parse_handle(alias).map_err(|reason| refused(&reason))?;
         let key = self
             .alias_for(Some(space), &alias, agent)

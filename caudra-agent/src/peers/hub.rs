@@ -66,7 +66,7 @@ use super::{
     CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, MessageKey,
     PeerHost, PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
     STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
-    UNKNOWN_HANDLE, lock, parse_handle, token, valid_handle, valid_token, wall_ms,
+    UNKNOWN_HANDLE, lock, parse_handle, split_agent, token, valid_handle, valid_token, wall_ms,
 };
 pub use budget::{Budgets, usd_micros};
 pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, NO_AGENT, OwnerRefusal};
@@ -1895,13 +1895,7 @@ impl<S: MailStore> RouterState<S> {
         target: &str,
     ) -> Result<(SpaceId, Option<AgentId>), QueueRefusal> {
         if let Some(address) = target.strip_prefix(HANDLE_PREFIX) {
-            let (alias, agent) = match address.split_once('#') {
-                Some((alias, id)) => (
-                    alias,
-                    Some(id.parse::<AgentId>().map_err(|_| INVALID_TARGET)?),
-                ),
-                None => (address, None),
-            };
+            let (alias, agent) = split_agent(address).map_err(|_| INVALID_TARGET)?;
             let name = parse_handle(alias).map_err(|_| INVALID_HANDLE)?;
             let key = self
                 .alias_for(viewer, &name, agent)
@@ -3111,12 +3105,8 @@ impl<S: MailStore> RouterState<S> {
                 None => answer(STATUS_UNAVAILABLE, RECIPIENT_BACKLOG),
             };
         };
-        let (alias, agent) = match alias.split_once('#') {
-            Some((alias, agent)) => match agent.parse::<AgentId>() {
-                Ok(agent) => (alias, Some(agent)),
-                Err(_) => return answer(STATUS_REFUSED, INVALID_TARGET),
-            },
-            None => (alias, None),
+        let Ok((alias, agent)) = split_agent(alias) else {
+            return answer(STATUS_REFUSED, INVALID_TARGET);
         };
         let Ok(alias) = parse_handle(alias) else {
             return answer(STATUS_REFUSED, INVALID_HANDLE);
