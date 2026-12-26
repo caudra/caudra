@@ -3252,6 +3252,8 @@ pub struct ToolDoneEvent {
 pub struct ToolAccounting {
     pub duration_ms: u64,
     pub source: Option<Arc<str>>,
+    /// `None` for a shell that went on in the background, whose job says how
+    /// its command ended.
     pub outcome: Option<ToolOutcome>,
     pub model_tokens: u32,
     /// The token estimate the call's annotation quotes: the one it was done
@@ -3277,12 +3279,10 @@ impl ToolDoneEvent {
     }
 
     /// How long the call ran, `None` for one its dispatch never timed, such
-    /// as a refused repeat.
+    /// as a refused repeat, and for one that goes on in the background.
     pub fn timed_ms(&self) -> Option<u64> {
-        self.accounting
-            .source
-            .is_some()
-            .then_some(self.accounting.duration_ms)
+        let ran = self.accounting.source.is_some() && self.accounting.outcome.is_some();
+        ran.then_some(self.accounting.duration_ms)
     }
 
     /// The result as text a calling plugin can read, `Err` when the call failed.

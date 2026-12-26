@@ -378,11 +378,11 @@ pub fn turn_usage(event: &AgentEvent, cwd: &str) -> Option<TurnUsage> {
 /// call of its own and takes its share of the tokens the model read of the
 /// whole answer, the batch keeping the remainder, so the rows still add up to
 /// what the context window was charged. A code run's own calls follow it.
-/// A call with no accounting never reached the dispatch site that fills it
-/// in, such as a synthetic cancellation, so it has no rows: a zero would
-/// invent activity.
+/// A call with no source never reached the dispatch site that fills it in,
+/// such as a synthetic cancellation, so it has no rows: a zero would invent
+/// activity. One without an outcome went on in the background and counts as ok.
 pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
-    let (Some(outcome), Some(source)) = (done.accounting.outcome, &done.accounting.source) else {
+    let Some(source) = &done.accounting.source else {
         return Vec::new();
     };
     let mut calls = Vec::new();
@@ -390,7 +390,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
     if let ToolOutput::Batch { entries, .. } = &done.output {
         for entry in entries {
             let accounting = &entry.accounting;
-            let (Some(outcome), Some(source)) = (accounting.outcome, &accounting.source) else {
+            let Some(source) = &accounting.source else {
                 continue;
             };
             let child_tokens = accounting.model_tokens.min(tokens);
@@ -399,7 +399,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
                 tool: entry.tool.clone(),
                 source: source.to_string(),
                 cwd: cwd.to_owned(),
-                outcome,
+                outcome: accounting.outcome.unwrap_or(ToolOutcome::Ok),
                 duration_ms: accounting.duration_ms,
                 tokens: child_tokens,
             });
@@ -412,7 +412,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
         tool: done.tool.to_string(),
         source: source.to_string(),
         cwd: cwd.to_owned(),
-        outcome,
+        outcome: done.accounting.outcome.unwrap_or(ToolOutcome::Ok),
         duration_ms: done.accounting.duration_ms,
         tokens,
     });
@@ -450,9 +450,11 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{Spend, file_uses, usage_key};
+    use super::{BROWSER_LOADS, Spend, file_uses, usage_key};
+    use crate::code::gateway::guard_name;
     use crate::code::names::{BROWSER_MODULE, INTEGRATIONS_MODULE};
     use crate::code::output::{CodeCall, CodeCallStatus, CodeOutput};
+    use crate::spaces::tool_names;
     use crate::tools::{
         BATCH_TOOL_NAME, CODE_TOOL_NAME, SHELL_TOOL_NAME, ToolEffect, WEBFETCH_TOOL_NAME,
     };
@@ -733,6 +735,15 @@ mod tests {
             .map(|item| (part.path(), *item, None))
             .collect();
         assert_eq!(filed(&session), used);
+    }
+
+    #[test]
+    fn the_browser_has_the_calls_that_load_a_page() {
+        let calls: Vec<_> = tool_names().collect();
+        for load in BROWSER_LOADS {
+            let load = guard_name(BROWSER_MODULE, BROWSER_MODULE, load);
+            assert!(calls.contains(&load), "{load}");
+        }
     }
 
     fn space() -> LevelOwner {

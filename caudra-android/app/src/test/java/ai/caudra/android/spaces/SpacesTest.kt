@@ -16,6 +16,7 @@ class SpacesTest {
     @Test fun rowsSayWhatTheySpentAndWhoPausesThem() {
         val (all, general, caudra, release) = tree.spaces
         assertEquals(listOf("$1.50 this month", "$0.00 this month", "$1.50 of $50 today", "$1.50 this month"), tree.spaces.map(::spendText))
+        assertEquals("29,876 tokens this month", spendText(release.copy(spent = Spent(0.0, 29_876, Period.MONTH))))
         fun spent(budget: String) = spendText(release.copy(limits = JSONObject("""{"budget":$budget}"""), spent = Spent(1012.3, 1_830_000, Period.WEEK)))
         assertEquals("$1,012.30 of $2,000 this week", spent("""{"usd":2000.0,"per":"week"}"""))
         assertEquals("1,830,000 of 5,000,000 tokens this week", spent("""{"tokens":5000000,"per":"week"}"""))

@@ -14,7 +14,7 @@ use super::{
     PermissionAnswer, PermissionExecutorKind, PermissionLifetime, PermissionManager,
     PermissionMode, PermissionPolicyError, PermissionPresentation, PermissionRequest,
     PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionSubject,
-    PolicyRule, PromptReason, ResourceCoverage, RuleOrigin, ShellOpacity,
+    PolicyRule, PromptReason, ResourceCoverage, RuleOrigin, ShellOpacity, SpaceBlock,
     StructuredPermissionDecision, StructuredPermissionEffect, answer_log_fields, command_pattern,
     permission_rule_intersects_request, permission_rules_resource_standing, prompt_forcing_reason,
     remove_pending, subject_kind_and_contract, uncovered_resource_summary,
@@ -599,7 +599,8 @@ impl PermissionManager {
         plan_path: Option<&Path>,
     ) -> Result<(), PermissionError> {
         self.enforce_with_identity(
-            tool, scopes, input, event_tx, answers, request_id, cancel, plan_path, None, true, None,
+            tool, scopes, input, event_tx, answers, request_id, cancel, plan_path, None, true,
+            None, None,
         )
         .await
     }
@@ -618,6 +619,7 @@ impl PermissionManager {
         identity: Option<(PermissionSubject, PermissionExecutorKind)>,
         include_builtin_allows: bool,
         action: Option<&str>,
+        space_block: Option<SpaceBlock>,
     ) -> Result<(), PermissionError> {
         self.enforce_inner(
             tool,
@@ -633,6 +635,7 @@ impl PermissionManager {
             None,
             None,
             action,
+            space_block,
         )
         .await
     }
@@ -663,6 +666,7 @@ impl PermissionManager {
             identity,
             include_builtin_allows,
             Some(intent),
+            None,
             None,
             None,
         )
@@ -909,6 +913,7 @@ impl PermissionManager {
             Some(intent),
             Some(access),
             None,
+            None,
         )
         .await
     }
@@ -929,6 +934,7 @@ impl PermissionManager {
         intent: Option<&PermissionIntent>,
         verified_plan: Option<PlanAccess>,
         action: Option<&str>,
+        space_block: Option<SpaceBlock>,
     ) -> Result<(), PermissionError> {
         // A plan-scoped call is unreviewable in the same way a forced prompt
         // is, so it is built and presented the same way. The difference is what
@@ -1006,7 +1012,7 @@ impl PermissionManager {
                     ),
                 };
             }
-            let request = match &identity {
+            let mut request = match &identity {
                 Some((subject, executor)) => PermissionRequest::from_legacy_with_identity(
                     request_id.to_owned(),
                     tool,
@@ -1026,6 +1032,7 @@ impl PermissionManager {
                     force_prompt,
                 ),
             };
+            request.presentation.space_block.clone_from(&space_block);
             match action {
                 Some(action) => request.with_action(action),
                 None => request,

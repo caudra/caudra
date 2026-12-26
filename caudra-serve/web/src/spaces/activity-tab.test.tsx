@@ -4,7 +4,7 @@ import { afterEach, expect, test } from "bun:test"
 import { buttonNamed, changeElsewhere, click, flush, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type SetPart, type SpaceActivity, type SpaceChange } from "@/spaces/api"
 import fixture from "@/spaces/fixtures/activity.json"
-import { andMore, CANCEL, CHANGE_FAILED, CHANGES_FAILED, INSIDE_COMPUTERS, LATEST_COMMANDS, NOTHING_BLOCKED, NOTHING_USED_YET, PAGES_OPENED, TRY_AGAIN, UNDID, USED_FAILED } from "@/spaces/text"
+import { andMore, CANCEL, CHANGE_FAILED, CHANGES_FAILED, INSIDE_COMPUTERS, LATEST_COMMANDS, limitToUsed, noNewTool, NOTHING_BLOCKED, NOTHING_USED_YET, PAGES_OPENED, TRY_AGAIN, UNDID, USED_FAILED } from "@/spaces/text"
 import { activityPath, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, OUT_OF_REACH, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testItem, testMachine, TWO_RELEASES, withSpace, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
@@ -149,7 +149,7 @@ test("what was blocked tells how long ago its session was active, which can be a
 
 test("the offer and the button that allows something tell two spaces of one name apart", async () => {
   await openSpaces(spacesHub({ view: TWO_RELEASES, activity: { ...NOTHING_DONE, blocked: [BLOCKED], offer: { tools: ["shell"] } } }), { space: NEW_SPACE, tab: "activity" })
-  expect([testId("space-offer")?.querySelector("h3")?.textContent, testId("space-allow-start")?.textContent]).toEqual(["Limit Client/Release to the tools it used?", "Allow in Caudra/Release"])
+  expect([testId("space-offer")?.textContent, testId("space-allow-start")?.textContent]).toEqual([limitToUsed("Client/Release") + noNewTool("Client/Release"), "Allow in Caudra/Release"])
 })
 
 test.each(OUT_OF_REACH)("the question about a space that %s stays open and says why, and the focus goes to the tab once it closes", async (_, view, write, why) => {

@@ -13,11 +13,13 @@ use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{ItemUse, PermissionMode, SessionDatabase, SessionError};
 use caudra_storage::shell_history::{MAX_SHELL_EXECUTIONS, ShellExecutionState};
 use caudra_storage::spaces::limits::BLOCKED;
-use caudra_storage::spaces::{ALL_SPACES, RecordedSession, Space, SpaceTree};
+use caudra_storage::spaces::{ALL_SPACES, ItemKind, RecordedSession, Space, SpaceTree};
 use serde::Serialize;
 
 use super::owner::{OwnerError, model_of, unreadable};
 use super::{InstalledNames, open, unrecorded_tools, used_tool};
+use crate::code::gateway::guard_name;
+use crate::code::names::APPS_MODULE;
 
 /// How many sessions in a row have to do without a new tool before the tools
 /// used so far are offered as a limit.
@@ -87,12 +89,13 @@ pub struct Offer {
 type Named<'a> = (&'a RecordedSession, BTreeSet<(&'static str, String)>);
 
 /// What was done in `space`, `None` when there is no such space. `linked` are
-/// the machines that are linked now. Blocks on storage.
+/// the machines that are linked now, `None` while nobody can tell, when no
+/// limit is offered. Blocks on storage.
 pub fn activity(
     state: &StateDir,
     config: &Path,
     space: SpaceId,
-    linked: &BTreeSet<String>,
+    linked: Option<&BTreeSet<String>>,
 ) -> Result<Option<Activity>, OwnerError> {
     let database = open(state)?;
     let (tree, managed, records) = database.spaces().at_once(|spaces| {
@@ -107,9 +110,10 @@ pub fn activity(
     let sessions = named(&records.sessions, &installed);
     let used = used(&sessions);
     let last = last_with_a_tool(&sessions);
-    let nodes: BTreeSet<_> = records.nodes.intersection(linked).cloned().collect();
-    let offer = (!managed && nodes.is_empty())
-        .then(|| offer(&tree, space, &used, &last))
+    let mut nodes = records.nodes;
+    nodes.retain(|node| linked.is_some_and(|linked| linked.contains(node)));
+    let offer = (!managed && linked.is_some() && nodes.is_empty())
+        .then(|| offer(&tree, space, &used, &last, &installed))
         .flatten();
     Ok(Some(Activity {
         blocked: blocked(&records.sessions, &tree),
@@ -178,8 +182,16 @@ fn last_with_a_tool(sessions: &[Named<'_>]) -> Vec<SessionId> {
 }
 
 /// A limit for the tools of `space`, once none of its `last` sessions was the
-/// first to use one of them.
-fn offer(tree: &Arc<SpaceTree>, space: &Space, used: &[Used], last: &[SessionId]) -> Option<Offer> {
+/// first to use one of them. No session records what an app calls itself, so
+/// the limit holds every tool granted to the `installed` ones that belong
+/// there or were used.
+fn offer(
+    tree: &Arc<SpaceTree>,
+    space: &Space,
+    used: &[Used],
+    last: &[SessionId],
+    installed: &InstalledNames,
+) -> Option<Offer> {
     let asks = matches!(space.default_mode, None | Some(PermissionMode::Ask));
     if !tree.is_used() || space.id == ALL_SPACES || space.limits.tools.is_some() || !asks {
         return None;
@@ -191,11 +203,18 @@ fn offer(tree: &Arc<SpaceTree>, space: &Space, used: &[Used], last: &[SessionId]
     if last.len() < LAST_SESSIONS || tools.clone().any(is_new) {
         return None;
     }
+    let within = tree.within(space.id);
+    let apps = installed.apps.iter().filter(|(app, _)| {
+        let calls = guard_name(APPS_MODULE, app, "");
+        within.contains(&tree.home(ItemKind::App, app))
+            || tools.clone().any(|tool| tool.item.starts_with(&calls))
+    });
     let view = SpaceView::of(space.id, Arc::clone(tree)).ok()?;
     let mut allowed: BTreeSet<&str> = unrecorded_tools().collect();
+    allowed.extend(apps.flat_map(|(_, tools)| tools.iter().map(String::as_str)));
     allowed.extend(tools.map(|tool| tool.item.as_str()));
     allowed.retain(|tool| view.limits().allows(LimitPart::Tool, tool));
-    Some(Offer {
+    (!allowed.is_empty()).then(|| Offer {
         tools: tool_entries(&allowed),
     })
 }
@@ -266,7 +285,9 @@ fn commands(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use caudra_apps::bindings::{MCP_SERVICE, WRITE_MARK};
     use caudra_config::config_file::CONFIG_FILE;
+    use caudra_storage::apps::AppBinding;
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::{RuntimeRetry, StoredTokenUsage};
     use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionRecord};
@@ -279,6 +300,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::StoredSession;
+    use crate::code::names::MCP_MODULE;
     use crate::code::output::CALL_SOURCE;
     use crate::spaces::tests::Fixture;
     use crate::tools::{FILE_READ_TOOL_NAME, SHELL_TOOL_NAME};
@@ -296,6 +318,11 @@ pub(crate) mod tests {
     const WEBSITES: &str = LimitPart::Website.path();
     const WEBSITE: &str = "docs.rs";
     const BLOCKED_CALL: &str = "shell git push *";
+    const APP: &str = "builds";
+    const APP_CALL: &str = "builds.run";
+    const SERVER: &str = "github";
+    const LIST_ISSUES: &str = "list_issues";
+    const CREATE_ISSUE: &str = "create_issue";
     const SHELL: Option<&str> = Some(SHELL_TOOL_NAME);
     const READ: Option<&str> = Some(FILE_READ_TOOL_NAME);
     /// The first session changes at this second, each later one a second
@@ -341,9 +368,12 @@ pub(crate) mod tests {
     }
 
     fn read(state: &StateDir, space: SpaceId) -> Activity {
+        read_with(state, space, Some(&[MACHINE.to_owned()].into()))
+    }
+
+    fn read_with(state: &StateDir, space: SpaceId, linked: Option<&BTreeSet<String>>) -> Activity {
         let config = state.path().join(CONFIG_FILE);
-        let linked = [MACHINE.to_owned()].into();
-        activity(state, &config, space, &linked).unwrap().unwrap()
+        activity(state, &config, space, linked).unwrap().unwrap()
     }
 
     /// The tools `space` is offered once enough sessions did the same `work`.
@@ -410,6 +440,7 @@ pub(crate) mod tests {
     #[test_case(GENERAL, |_, spaces| start_in(spaces, PermissionMode::Yolo); "by_a_space_that_starts_in_yolo")]
     #[test_case(GENERAL, |_, spaces| spaces.take_spend(MACHINE, &[DaySpend { space: GENERAL, day: 1, micros: 1, tokens: 1 }]); "while_a_linked_machine_works_there")]
     #[test_case(GENERAL, |_, spaces| spaces.install(HUB, &spaces.tree_for(HUB)?).map(drop); "on_a_managed_machine")]
+    #[test_case(GENERAL, |_, spaces| limit(spaces, ALL_SPACES, json!({"tools": {"only": []}})); "once_an_outer_space_blocks_every_tool")]
     fn an_offer_is_withheld(space: SpaceId, change: fn(&Fixture, &Spaces<'_>) -> Edited) {
         let fixture = Fixture::new(DecidedBy::Operator);
         let database = open(&fixture.state).unwrap();
@@ -422,6 +453,15 @@ pub(crate) mod tests {
         change(&fixture, &spaces).unwrap();
 
         assert_eq!(read(&fixture.state, space).offer, None);
+    }
+
+    #[test]
+    fn an_offer_waits_until_the_linked_machines_are_known() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        offered(&fixture.state, GENERAL, |session| {
+            call(session, SHELL_TOOL_NAME);
+        });
+        assert_eq!(read_with(&fixture.state, GENERAL, None).offer, None);
     }
 
     #[test]
@@ -456,6 +496,45 @@ pub(crate) mod tests {
                 "source_code_refs",
             ]
         );
+    }
+
+    #[test_case(inner, &[], true; "an_app_inside_the_space")]
+    #[test_case(|fixture| fixture.other, &[APP_CALL], true; "an_app_it_used")]
+    #[test_case(|fixture| fixture.other, &[], false; "an_app_of_another_space")]
+    fn an_offer_holds_what_its_apps_are_granted(
+        home: fn(&Fixture) -> SpaceId,
+        calls: &[&str],
+        held: bool,
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let home = home(&fixture);
+        let database = open(&fixture.state).unwrap();
+        let app = database.reinstall_app(APP, home).unwrap();
+        let granted = AppBinding {
+            role: MCP_SERVICE.to_owned(),
+            service: MCP_SERVICE.to_owned(),
+            connection: SERVER.to_owned(),
+            label: SERVER.to_owned(),
+            identity: String::new(),
+            methods: vec![
+                LIST_ISSUES.to_owned(),
+                format!("{CREATE_ISSUE}{WRITE_MARK}"),
+            ],
+            revision: String::new(),
+            granted_at: 0,
+        };
+        database.set_app_bindings(app, &[granted]).unwrap();
+
+        let tools = offered(&fixture.state, fixture.home, |session| {
+            for tool in calls.iter().chain(&[SHELL_TOOL_NAME]) {
+                call(session, tool);
+            }
+        });
+
+        for tool in [LIST_ISSUES, CREATE_ISSUE] {
+            let tool = guard_name(MCP_MODULE, SERVER, tool);
+            assert_eq!(tools.contains(&tool), held, "{tool}");
+        }
     }
 
     #[test]

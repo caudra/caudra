@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, rm, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
@@ -12,7 +12,7 @@ import { ALL_SPACES, GENERAL, SPACES_PATH, type ItemSet, type NewSpace, type Spa
 import { SHELL, type Part } from "../client/src/spaces/model"
 import * as words from "../client/src/spaces/text"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
-import { choosePlace, expectSessionList, sessionAfter, showProjectList, startSession } from "./actions"
+import { askBeforeCalls, choosePlace, expectSessionList, sessionAfter, showProjectList, startSession } from "./actions"
 import { runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
 import { ASK_REGION, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, NODE_NOTE, NODE_PROMPT, NODE_REPLY, SMOKE_PROMPT, SMOKE_REPLY, WEB_ASK_NOTE_PROMPT, WEB_ASK_REPLY } from "./model"
@@ -33,6 +33,10 @@ const CAUDRA = "Caudra"
 const NIGHTLY = "Nightly"
 const MODEL = "scripted/scripted"
 const NO_SHELL: ItemSet = { except: [SHELL] }
+/** The tool of [`SMOKE_PROMPT`], which reads a file of the project without a question. */
+const READ = "file_read"
+/** How many chats in a row have to do without a new tool before the web UI offers the ones used so far. */
+const CALM_CHATS = 5
 const NIGHTLY_BUDGET = { tokens: 5_000_000, per: "day" } as const
 const STEP_MS = 15_000
 const REPLY_MS = 40_000
@@ -102,8 +106,8 @@ async function pickSpace(page: Page, name: string) {
   return bar
 }
 
-/** Starts a chat in `root` with `prompt` and answers its path. */
-async function chat(page: Page, root: string, prompt: string) {
+/** Starts a chat in `root`, with `prompt` when given, and answers its path. */
+async function chat(page: Page, root: string, prompt?: string) {
   await hideSidebarSheet(page)
   await appAction(page, NEW_SESSION)
   return startSession(page, root, prompt)
@@ -392,6 +396,77 @@ test("spaces keep their chats apart, share a project, and pause with what runs i
     await releaseModel(page)
     await page.goto(held)
     await expect(reply(page, HOLD_DONE)).toBeVisible({ timeout: REPLY_MS })
+  })
+  expect(errors).toEqual([])
+})
+
+test("a space whose chats need no new tool offers the ones they used as a limit", async ({ page }, info) => {
+  test.setTimeout(JOURNEY_MS)
+  const errors = pageErrors(page)
+  const hub = await runtime()
+  const [root] = (await repositories(hub, info, "learned")) as [string]
+  const note = join(root, NODE_NOTE)
+  await signIn(page, hub)
+  const space = await newSpace(page, { name: RELEASE, parent: ALL_SPACES })
+  await asOwner(page, "PATCH", `${SPACES_PATH}/${space}`, { default_mode: "ask" })
+  const question = page.getByTestId("permission-card").filter({ visible: true })
+  const hint = page.getByTestId("limits-hint").filter({ visible: true })
+  const ask = async () => {
+    const path = await chat(page, root)
+    await askBeforeCalls(page)
+    await send(page, NODE_PROMPT)
+    await expect(question).toBeVisible({ timeout: REPLY_MS })
+    return path
+  }
+  const allow = async () => {
+    await question.locator('[data-kind="allow_once"]').click()
+    await expect(reply(page, NODE_REPLY)).toBeVisible({ timeout: REPLY_MS })
+  }
+
+  const waiting = await test.step("the hint waits until five chats in a row needed no new tool", async () => {
+    await pickSpace(page, RELEASE)
+    await ask()
+    await expect(hint).toHaveCount(0)
+    await allow()
+    await send(page, SMOKE_PROMPT)
+    await expect(reply(page, SMOKE_REPLY)).toBeVisible({ timeout: REPLY_MS })
+    for (let calm = 0; calm < CALM_CHATS; calm++) {
+      await chat(page, root, SMOKE_PROMPT)
+      await expect(reply(page, SMOKE_REPLY)).toBeVisible({ timeout: REPLY_MS })
+    }
+    const path = await ask()
+    await expect(hint).toContainText(words.noNewTool(RELEASE))
+    await expectNoOverflow(page)
+    return path
+  })
+
+  await test.step("its limits are the tools the chats used, without the one the user takes off", async () => {
+    await hint.getByRole("link", { name: words.REVIEW_LIMITS, exact: true }).click()
+    const offer = page.getByTestId("space-offer")
+    await expect(offer).toContainText(words.limitToUsed(RELEASE))
+    await page.getByTestId("space-offer-review").click()
+    const dialog = page.getByTestId("space-limit")
+    const listed = (tool: string) => dialog.locator(`[data-testid="set-name"][data-name="${tool}"]`)
+    for (const tool of [SHELL, READ]) await expect(listed(tool)).toBeChecked()
+    await listed(READ).click()
+    await dialog.getByTestId("space-stop-asking").click()
+    await save(page, "space-limit", words.limitsSaved(RELEASE))
+    await expect(offer).toHaveCount(0)
+  })
+
+  await test.step("a new chat runs a listed tool without a question and is refused another", async () => {
+    await page.goto(waiting)
+    await expect(question).toBeVisible({ timeout: REPLY_MS })
+    await expect(hint).toHaveCount(0)
+    await allow()
+    await rm(note)
+    await chat(page, root, NODE_PROMPT)
+    await expect.poll(() => existsSync(note), { timeout: REPLY_MS }).toBe(true)
+    await expect(reply(page, NODE_REPLY)).toBeVisible({ timeout: REPLY_MS })
+    await send(page, SMOKE_PROMPT)
+    const card = page.getByTestId("refusal-card")
+    await expect(card).toContainText(words.blockedBy(RELEASE), { timeout: REPLY_MS })
+    await expect(card).toContainText(READ)
   })
   expect(errors).toEqual([])
 })

@@ -5884,6 +5884,7 @@ mod tests {
             Some((subject, executor)),
             true,
             None,
+            None,
         ));
 
         assert_eq!(enforced.is_ok(), runs);

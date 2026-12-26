@@ -84,6 +84,7 @@ const MOBILE_TARGETS: &str = "permissionTargets";
 const MOBILE_TOOL: &str = "permissionTool";
 /// Where a call runs when it is not this machine, as the prompt's line under the action says.
 const PERMISSION_PLACE: &str = "permissionPlace";
+const SPACE_BLOCK: &str = "spaceBlock";
 /// Opens the text block of a desktop call's prompt that spells out the keys it presses.
 const KEYS_HEADING: &str = "Keys:";
 const PNG_MIME: &str = "image/png";
@@ -796,47 +797,24 @@ fn permission_request(
         tool_call.fields.kind = card.fields.kind;
         tool_call.meta.clone_from(&card.meta);
     }
-    if let Some(targets) = request.sheet_targets()
-        && let Some(fields) = tool_call
-            .meta
-            .get_or_insert_with(Default::default)
-            .entry(META_NAMESPACE.to_owned())
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-    {
-        fields.insert(MOBILE_TARGETS.into(), json!(targets));
-        fields.insert(MOBILE_TOOL.into(), json!(request.tool.to_string()));
-    } else if let Some(fields) = tool_call
-        .meta
-        .as_mut()
-        .and_then(|meta| meta.get_mut(META_NAMESPACE))
-        .and_then(Value::as_object_mut)
-    {
-        fields.remove(MOBILE_TARGETS);
-        fields.remove(MOBILE_TOOL);
-    }
-    match &request.presentation.place {
-        Some(place) => {
-            if let Some(fields) = tool_call
-                .meta
-                .get_or_insert_with(Default::default)
-                .entry(META_NAMESPACE.to_owned())
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-            {
-                fields.insert(PERMISSION_PLACE.into(), json!(place));
-            }
-        }
-        None => {
-            if let Some(fields) = tool_call
-                .meta
-                .as_mut()
-                .and_then(|meta| meta.get_mut(META_NAMESPACE))
-                .and_then(Value::as_object_mut)
-            {
-                fields.remove(PERMISSION_PLACE);
-            }
-        }
+    let targets = request.sheet_targets();
+    let shown = &request.presentation;
+    for (key, value) in [
+        (
+            MOBILE_TOOL,
+            targets.as_ref().map(|_| json!(request.tool.to_string())),
+        ),
+        (MOBILE_TARGETS, targets.map(Value::Array)),
+        (
+            PERMISSION_PLACE,
+            shown.place.as_ref().map(|place| json!(place)),
+        ),
+        (
+            SPACE_BLOCK,
+            shown.space_block.as_ref().map(|block| json!(block)),
+        ),
+    ] {
+        set_meta(&mut tool_call, key, value);
     }
     let options = match request.in_computer() {
         true => permissions::computer_options(request),
@@ -847,6 +825,27 @@ fn permission_request(
         tool_call,
         options,
     ))
+}
+
+/// Sets a field that the request alone may fill. `None` takes away the one a
+/// card brought along.
+fn set_meta(tool_call: &mut ToolCallUpdate, key: &str, value: Option<Value>) {
+    let meta = &mut tool_call.meta;
+    let Some(value) = value else {
+        if let Some(Value::Object(fields)) =
+            meta.as_mut().and_then(|meta| meta.get_mut(META_NAMESPACE))
+        {
+            fields.remove(key);
+        }
+        return;
+    };
+    let fields = meta
+        .get_or_insert_with(Default::default)
+        .entry(META_NAMESPACE)
+        .or_insert_with(|| json!({}));
+    if let Value::Object(fields) = fields {
+        fields.insert(key.to_owned(), value);
+    }
 }
 
 fn permission_content(request: &CaudraPermissionRequest) -> Vec<ToolCallContent> {
@@ -1133,7 +1132,7 @@ pub(crate) fn withdraw_asks(session: &SessionState, cancels: &RunCancels) {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::permissions::{PermissionLifetime, PermissionPreview};
+    use caudra_agent::permissions::{PermissionLifetime, PermissionPreview, SpaceBlock};
     use caudra_agent::secrets::SecretVaults;
     use caudra_agent::tools::test_support::stub_ctx;
     use caudra_agent::types::AskedQuestion;
@@ -1164,6 +1163,9 @@ mod tests {
     const PREVIEW_PNG: &str = "iVBORw0KGgo=";
     const PREVIEW_PATH: &str = "/tmp/caudra/computer-screenshots/preview-0123456789abcdef.png";
     const REQUEST_CARD: &str = "call-1";
+    const SPACE_PATH: &str = "Caudra/Release";
+    const BLOCKED_TOOL: &str = "mcp:deploys.start";
+    const FORGED_TOOL: &str = "history:read";
     const MCP_URL: &str = "https://example.com/authorize";
     const MCP_ELICITATION_ID: &str = "server-elicitation-1";
     const OTHER_MCP_SERVER: &str = "billing";
@@ -1297,6 +1299,31 @@ mod tests {
             "{meta}"
         );
         assert_eq!(asked.options, permissions::permission_options());
+    }
+
+    #[test_case(None ; "from_a_request_without_one")]
+    #[test_case(Some(BLOCKED_TOOL) ; "from_a_request_with_its_own")]
+    fn a_forged_space_block_is_removed(tool: Option<&str>) {
+        let block = |tool: &str| SpaceBlock {
+            space: GENERAL,
+            path: SPACE_PATH.to_owned(),
+            tool: tool.to_owned(),
+        };
+        let own = tool.map(block);
+        let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
+        request.presentation.space_block.clone_from(&own);
+        let mut card = ToolCallUpdate::new(REQUEST_CARD, ToolCallUpdateFields::new());
+        set_meta(&mut card, SPACE_BLOCK, Some(json!(block(FORGED_TOOL))));
+        let sid = SessionId::from(SessionRef::generate().to_string());
+
+        let AgentRequest::RequestPermissionRequest(asked) =
+            permission_request(&sid, REQUEST_CARD.to_owned(), &request, Some(&card))
+        else {
+            panic!("not a permission request");
+        };
+
+        let meta = serde_json::to_value(&asked.tool_call.meta).unwrap();
+        assert_eq!(meta[META_NAMESPACE][SPACE_BLOCK], json!(own));
     }
 
     #[test]

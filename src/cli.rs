@@ -51,6 +51,7 @@ const PERMISSION_MODE_CONFLICT: &str = "--auto cannot be used with --yolo";
 const INCOGNITO_CONFLICT: &str =
     "--incognito opens an interactive tab. Use it alone or with --model and --account.";
 const NO_REFERENCE: &str = "this file has no reference";
+const NO_LIMIT_PART: &str = "limits have no such part";
 const ACP_CONFLICT: &str = "cannot be used with acp";
 const AUTOPILOT_FLAG: &str = "--autopilot";
 const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
@@ -2674,6 +2675,15 @@ pub enum SpaceAction {
         /// What to allow. Under blocked it is the whole entry in one argument, such as "shell git push *"
         item: String,
     },
+    /// Block something in a space, such as a tool or a website
+    Block {
+        space: String,
+        /// The part of its limits to change
+        #[arg(value_parser = blocked_part_parser())]
+        part: LimitPart,
+        /// What to block, such as shell or example.com
+        item: String,
+    },
     /// Let another space use something without moving it there
     Share {
         #[command(flatten)]
@@ -2752,6 +2762,11 @@ impl<T> OrNone<T> {
 fn limit_part_parser() -> PossibleValuesParser {
     let parts = LimitPart::ALL.map(LimitPart::path).into_iter();
     PossibleValuesParser::new(parts.chain([BLOCKED]))
+}
+
+fn blocked_part_parser() -> impl TypedValueParser<Value = LimitPart> {
+    PossibleValuesParser::new(LimitPart::ALL.map(LimitPart::path))
+        .try_map(|part| LimitPart::from_path(&part).ok_or(NO_LIMIT_PART))
 }
 
 fn parse_space_mode(value: &str) -> Result<OrNone<PermissionMode>, String> {

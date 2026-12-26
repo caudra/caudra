@@ -1,21 +1,26 @@
 import { afterEach, expect, test } from "bun:test"
 
 import { AllowDialog } from "#web/spaces/allow-dialog"
+import { SPACES_PAGE } from "#web/spaces/search"
 import { buttonNamed, changeElsewhere, click, mount, saveButton, shows, testId, toastsSaid, unmount } from "#web/test/spaces"
-import { SPACES_PATH, type Allowance, type Written } from "@/spaces/api"
+import { SPACES_PATH, type Allowance, type LimitEdit, type Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { allowWords, CANCEL, FOR_EVERY_SESSION, removesEntry, SHELL_GETS_AROUND, SPACE_CHANGED } from "@/spaces/text"
-import { CLIENT, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { allowWords, BLOCKS_THE_TOOL, blockWords, CANCEL, FOR_EVERY_SESSION, removesEntry, SHELL_GETS_AROUND, SPACE_CHANGED, type ItemWords } from "@/spaces/text"
+import { CLIENT, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 afterEach(unmount)
 
-/** Asks on `hub` whether to allow `allowance` in Release, and keeps what each closing of the dialog brought. */
-async function ask(hub: SpacesHub, allowance: Allowance) {
+const release = spaceOf(TEST_SPACES, RELEASE)!
+
+/** Asks on `hub` about `edit` in its `words`, and keeps what each closing of the dialog brought. */
+async function open(hub: SpacesHub, edit: LimitEdit, words: ItemWords) {
   const closed: (Written | undefined)[] = []
-  const words = allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)
-  const { store } = await mount(hub, <AllowDialog edit={{ kind: "allow", id: RELEASE, allowance }} words={words} close={(saved) => void closed.push(saved)} />, { nodes: [testMachine([])] })
+  const { store } = await mount(hub, <AllowDialog edit={edit} words={words} close={(saved) => void closed.push(saved)} />, { nodes: [testMachine([])] })
   return { store, closed }
 }
+
+const ask = (hub: SpacesHub, allowance: Allowance) => open(hub, { kind: "allow", id: RELEASE, allowance }, allowWords(TEST_SPACES, release, allowance))
+const askToBlock = (hub: SpacesHub, tool: string) => open(hub, { kind: "block", id: RELEASE, part: "tool", item: tool }, blockWords(TEST_SPACES, release, tool))
 
 test("before a space allows something, the dialog says what else that allows, and not who loses by it", async () => {
   const said = toastsSaid()
@@ -40,6 +45,22 @@ test("allowing the shell warns of it, and what is allowed already leaves nothing
   expect([said(), closed.map((saved) => saved === undefined)]).toEqual([[], [true]])
   await click(saveButton())
   expect([said(), closed.at(-1)?.change]).toEqual([[["Release allows this already.", false]], null])
+})
+
+test("before a space blocks a tool, the dialog says who loses it", async () => {
+  const affected = [{ session: "s1", name: "Ship it", space: RELEASE, stops: false, loses: ["shell"] }]
+  await askToBlock(spacesHub({ write: () => written({ affected }) }), "shell")
+  expect([testId("space-allow-warning")?.textContent, testId("space-review-affected")?.textContent]).toEqual([BLOCKS_THE_TOOL, "Ship it in Caudra/Release loses shell."])
+})
+
+test("where another entry still allows the tool, the dialog says so and leads to the limits", async () => {
+  const why = "The entry computer still allows computer:exec. Change that entry in the limits."
+  const { closed } = await askToBlock(spacesHub({ write: () => refused(422, { error: why, kind: "invalid", field: "limits.tools" }) }), "computer:exec")
+  const link = testId("space-allow")!.querySelector("a")!
+  expect([testId("space-allow-problem")?.textContent, shows("space-edit-failed"), saveButton().disabled]).toEqual([why, false, true])
+  expect([link.textContent, link.getAttribute("href")]).toEqual(["Open Release", `${SPACES_PAGE}?space=${RELEASE}&edit=tools`])
+  await click(link)
+  expect(closed).toEqual([undefined])
 })
 
 test("the dialog says that the limits of its space changed, and nothing of another space", async () => {

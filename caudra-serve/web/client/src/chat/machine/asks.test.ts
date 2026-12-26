@@ -72,6 +72,19 @@ test("a question asked again after it was settled is answered as cancelled unsee
   )
 })
 
+test("a permission answered elsewhere takes no answer of this page", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
+    message({ type: "RequestResolved", key: SELF, channel: 1, requestId: ASKED }),
+    effects.expect("AnswerAsk", { requestId: ASKED, answer: CANCELLED }),
+    effects.ignore("ScheduleFlush"),
+    message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
+    effects.none()
+  )
+})
+
 test("a refused answer opens the question again", () => {
   chatStory(
     given(),

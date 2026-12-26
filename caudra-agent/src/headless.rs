@@ -78,6 +78,7 @@ use crate::hooks::manager::RuntimeDeps as HookDeps;
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
+use crate::native::carried;
 use crate::notice::provider_accounts::provider_account_switch_record;
 use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
@@ -986,6 +987,7 @@ impl SessionStore {
     /// What `event` adds to the spend, tool and cache ledgers, as the TUI
     /// records it for the sessions it runs.
     fn record_ledgers(&self, event: &AgentEvent) {
+        let event = ledgered(event);
         let cwd = &self.session.cwd;
         if let Some(turn) = turn_usage(event, cwd) {
             self.writer.record_usage(turn);
@@ -1021,7 +1023,7 @@ impl SessionStore {
     /// finished into the session's own totals, as the TUI folds them for `/usage` and `/tools`,
     /// with what they used and were refused. `true` when any of them moved.
     fn fold_usage(&mut self, envelope: &Envelope) -> bool {
-        let event = &envelope.event;
+        let event = ledgered(&envelope.event);
         match event {
             AgentEvent::ToolDone(done) if self.counted(done) => false,
             AgentEvent::ToolDone(done) => {
@@ -1778,6 +1780,15 @@ impl SessionStore {
             _ => return Ok(()),
         }
         self.submit()
+    }
+}
+
+/// What the ledgers read of `event`: a call that a side question finished is one of the
+/// session's.
+fn ledgered(event: &AgentEvent) -> &AgentEvent {
+    match carried(event) {
+        done @ AgentEvent::ToolDone(_) => done,
+        _ => event,
     }
 }
 
@@ -5896,6 +5907,7 @@ mod tests {
     };
     use caudra_storage::sessions::{RecordCoverage, generate_title};
     use caudra_storage::spaces::GENERAL;
+    use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::UsageLedger;
     use caudra_workspace::WorkspaceChangeService;
@@ -5903,8 +5915,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use crate::agent::aside::{AsideStep, AsideStepKind};
     use crate::agent::change_recording::ChangeRecorder;
     use crate::agent::change_recording::fixture::FakeChanges;
+    use crate::agent::tool_dispatch::SOURCE_NATIVE;
     use crate::autopilot::{ActionName, AutopilotDecision, DecisionKind, StoodDown};
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use crate::headless::test_support::{
@@ -7793,6 +7807,49 @@ mod tests {
                 ("provider_accounts", "openai:work-api", None),
                 ("tools", PERMISSION_TOOL, Some(GENERAL)),
             ]
+        );
+    }
+
+    fn from_a_child(event: AgentEvent) -> Envelope {
+        Envelope {
+            subagent: Some(child()),
+            ..main_run(event)
+        }
+    }
+
+    fn from_a_side_question(event: AgentEvent) -> Envelope {
+        main_run(AgentEvent::AsideStep(AsideStep {
+            aside_id: 1,
+            thread_id: 1,
+            task_id: None,
+            clarifying: false,
+            step: AsideStepKind::Event(Box::new(event)),
+        }))
+    }
+
+    #[test_case(main_run; "in_the_main_chat")]
+    #[test_case(from_a_child; "in_a_subagent")]
+    #[test_case(from_a_side_question; "in_a_side_question")]
+    fn a_session_files_the_calls_it_made(made: fn(AgentEvent) -> Envelope) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let call = PERMISSION_REQUEST_ID.into();
+        let mut done = ToolDoneEvent::success(call, PERMISSION_TOOL.into(), String::new());
+        done.accounting.source = Some(SOURCE_NATIVE.into());
+        done.accounting.outcome = Some(ToolOutcome::Ok);
+
+        let done = AgentEvent::ToolDone(Box::new(done));
+        store.record_event(&made(done)).unwrap();
+        let saves = store.writer.barrier(mem::take(&mut store.unacked), None);
+        smol::block_on(saves.acked()).unwrap();
+
+        let loaded = load(&tmp);
+        let filed = loaded.tool_usage().iter();
+        assert_eq!(
+            filed
+                .map(|row| (row.tool.as_str(), row.source.as_str(), row.calls))
+                .collect::<Vec<_>>(),
+            [(PERMISSION_TOOL, SOURCE_NATIVE, 1)]
         );
     }
 

@@ -1,4 +1,5 @@
 import type { PermissionOption, PermissionOptionKind } from "@agentclientprotocol/sdk"
+import { z } from "zod"
 
 import type { AskAnswer } from "@/acp/connection"
 import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE, DEFERRED_ANSWER, questionReply } from "@/acp/controls"
@@ -24,6 +25,7 @@ import { isDeferred, type QuestionAsk } from "@/chat/question"
 import { commandOf, inputDiff } from "@/chat/tools/model"
 import { ownTool } from "@/chat/tools/registry"
 import type { Ask, RequestId } from "@/chat/types"
+import type { SpaceId } from "@/spaces/api"
 import { sessionFeatures, useApp } from "@/store"
 
 export type Answer = (requestId: RequestId, answer: AskAnswer) => void
@@ -83,6 +85,13 @@ export function permissionPlace(toolCall: PermissionAsk["toolCall"]): string | n
   const meta = toolCall._meta?.caudra
   const place = meta && typeof meta === "object" && "permissionPlace" in meta ? meta.permissionPlace : null
   return typeof place === "string" && place.trim() && safePreview(place) ? place : null
+}
+
+const spaceBlockSchema = z.object({ spaceBlock: z.object({ space: z.string(), tool: z.string().refine(safePreview) }) })
+
+/** The space whose limits could block the call from now on, and the name they would block it by. */
+export function spaceBlock(toolCall: PermissionAsk["toolCall"]): { space: SpaceId; tool: string } | null {
+  return spaceBlockSchema.safeParse(toolCall._meta?.caudra).data?.spaceBlock ?? null
 }
 
 /** One target the call reaches: how and what kind, then the target itself,

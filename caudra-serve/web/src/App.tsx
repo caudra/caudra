@@ -18,7 +18,7 @@ import { askingStart } from "@/chat/machine/selectors"
 import { useApp } from "@/store"
 
 const ProjectQuestion = lazy(() => import("#web/composer/project-question"))
-const AllowRefused = lazy(() => import("#web/spaces/refusal-card").then((module) => ({ default: module.AllowRefused })))
+const LimitQuestion = lazy(() => import("#web/spaces/refusal-card").then((module) => ({ default: module.LimitQuestion })))
 const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }
 
 /** The workspace, which stays mounted behind a fleet page so its tabs, editors and terminals come back as they were.
@@ -45,10 +45,10 @@ export function ProjectQuestionHost() {
   return request === undefined ? null : <Suspense fallback={null}><ProjectQuestion key={request} request={request} /></Suspense>
 }
 
-/** Asks before a card in a chat allows what a space blocked. A signed-out page asks once it is signed in again. */
-export function AllowRefusedHost() {
-  const asked = useApp((state) => state.connection !== "signed-out" && state.allowing !== null)
-  return asked ? <Suspense fallback={null}><AllowRefused /></Suspense> : null
+/** Asks before a card in a chat allows or blocks something in a space. A signed-out page asks once it is signed in again. */
+export function LimitQuestionHost() {
+  const asked = useApp((state) => state.connection !== "signed-out" && state.limitQuestion !== null)
+  return asked ? <Suspense fallback={null}><LimitQuestion /></Suspense> : null
 }
 
 export function App() {
@@ -65,7 +65,7 @@ export function App() {
           <Pages />
           <SessionPickerHost />
           <ProjectQuestionHost />
-          <AllowRefusedHost />
+          <LimitQuestionHost />
         </Shortcuts>
       </SidebarProvider>
       <Toaster

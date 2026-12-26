@@ -1111,6 +1111,7 @@ fn a_session_sees_what_every_space_has_only_while_general_is_the_only_one(comman
 #[test_case(&["space", "export"]; "space_export")]
 #[test_case(&["space", "new", OWNER]; "space_new")]
 #[test_case(&["space", "pause", GENERAL]; "space_pause")]
+#[test_case(&["space", "block", GENERAL, "tools", "shell"]; "space_block")]
 fn a_session_never_manages_spaces_or_sets_the_limits_of_an_agent(command: &[&str]) {
     assert!(refused_in_a_session(&Home::new(), command));
 }

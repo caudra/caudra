@@ -68,6 +68,7 @@ pub(crate) const UNDO_PATH: &str = "/api/spaces/history/{change}/undo";
 pub(crate) const SPACE_PATH: &str = "/api/spaces/{id}";
 pub(crate) const SPACE_ITEMS_PATH: &str = "/api/spaces/{id}/items";
 pub(crate) const ALLOW_PATH: &str = "/api/spaces/{id}/allow";
+pub(crate) const BLOCK_PATH: &str = "/api/spaces/{id}/block";
 pub(crate) const ACTIVITY_PATH: &str = "/api/spaces/{id}/activity";
 
 const DEVICES_ONLY: &str = "Only you can change spaces, from a signed-in browser or phone, or with `caudra space` in your own terminal.";
@@ -101,6 +102,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(SPACE_PATH, patch(change).delete(remove))
         .route(SPACE_ITEMS_PATH, put(hold))
         .route(ALLOW_PATH, post(allow))
+        .route(BLOCK_PATH, post(block))
         .route(ACTIVITY_PATH, get(activity))
 }
 
@@ -280,7 +282,7 @@ impl Fields {
         let (space, name, other, items) = match edit {
             Edit::Create { .. } => (None, NAME_FIELD, PARENT_FIELD, PROJECTS_FIELD),
             Edit::Undo { .. } => (None, NAME_FIELD, PARENT_FIELD, ITEMS_FIELD),
-            Edit::Change { space, .. } | Edit::Allow { space, .. } => {
+            Edit::Change { space, .. } | Edit::Allow { space, .. } | Edit::Block { space, .. } => {
                 (Some(space), NAME_FIELD, PARENT_FIELD, ITEMS_FIELD)
             }
             // The spaces inside a deleted one move to its heir, where their
@@ -450,13 +452,15 @@ async fn activity(
     let Some(config) = state.config_path.clone() else {
         return Err(Refusal::unreadable(NO_CONFIG_DIRECTORY));
     };
-    let mut linked = BTreeSet::new();
-    if let Ok(links) = state.nodes.links() {
-        let nodes = links.views().await.map_err(Refusal::unreadable)?;
-        let trusted = nodes.into_iter().filter(|node| node.revoked_at.is_none());
-        linked.extend(trusted.map(|node| node.id));
-    }
-    let read = move || activity::activity(&state.state_dir, &config, space, &linked);
+    let linked = match state.nodes.links() {
+        Ok(links) => {
+            let nodes = links.views().await.map_err(Refusal::unreadable)?;
+            let trusted = nodes.into_iter().filter(|node| node.revoked_at.is_none());
+            Some(trusted.map(|node| node.id).collect())
+        }
+        Err(_) => None,
+    };
+    let read = move || activity::activity(&state.state_dir, &config, space, linked.as_ref());
     let activity = blocking(read).await?.ok_or_else(|| {
         let gone = SpaceError::NotFound(space);
         Refusal::new(StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND, &gone)
@@ -688,6 +692,25 @@ async fn allow(
     write.make(Edit::Allow { space, what }, preview).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToBlock {
+    part: LimitPart,
+    item: String,
+}
+
+async fn block(
+    write: Write,
+    asked: Result<Query<Asked>, QueryRejection>,
+    RoutePath(id): RoutePath<String>,
+    body: Bytes,
+) -> Answer {
+    let Query(Asked { preview }) = asked?;
+    let space = named(id)?;
+    let ToBlock { part, item } = serde_json::from_slice(&body)?;
+    write.make(Edit::Block { space, part, item }, preview).await
+}
+
 async fn undo(
     write: Write,
     asked: Result<Query<Asked>, QueryRejection>,
@@ -804,6 +827,11 @@ mod tests {
 
     fn allow(space: SpaceId, what: Value) -> Sent {
         (Method::POST, at(ALLOW_PATH, space), what)
+    }
+
+    fn block(space: SpaceId, tool: &str) -> Sent {
+        let what = json!({"part": "tool", "item": tool});
+        (Method::POST, at(BLOCK_PATH, space), what)
     }
 
     fn undo(change: &str) -> Sent {
@@ -931,7 +959,7 @@ mod tests {
 
         /// One write for every route that takes one, each of which would change
         /// something.
-        fn every_write(&self) -> [Sent; 6] {
+        fn every_write(&self) -> [Sent; 7] {
             let space = self.space(OUTER, ALL_SPACES);
             self.database().install_app(APP).unwrap();
             let limits = json!({"limits": {"tools": {"except": [SHELL_TOOL_NAME]}}});
@@ -942,6 +970,7 @@ mod tests {
                 remove(space, GENERAL),
                 hold(space, &[APP], "home"),
                 allow(space, json!({"part": "tool", "item": SHELL_TOOL_NAME})),
+                block(space, "browser"),
                 undo(&limited["change"].to_string()),
             ]
         }
@@ -1044,6 +1073,8 @@ mod tests {
         let space = browser.space(OUTER, ALL_SPACES);
         let inner = browser.space(INNER, space);
         let limited = |limits: Value| change(space, json!({ "limits": limits }));
+        let only = json!({"limits": {"tools": {"only": ["computer"]}}});
+        browser.done(&change(inner, only));
         let project =
             json!({"name": OTHER, "parent": ALL_SPACES, "projects": [ProjectId::generate()]});
         for (sent, field) in [
@@ -1063,6 +1094,7 @@ mod tests {
                 limited(json!({"blocked": [{"tool": "", "scope": "*"}]})),
                 "limits.blocked",
             ),
+            (block(inner, "computer:exec"), "limits.tools"),
             (remove(space, inner), "into"),
             (hold(space, &[APP], "home"), "items"),
         ] {

@@ -93,6 +93,7 @@ A permission prompt shows what the tool will receive and asks you to choose a nu
 
 - To change the scope before answering, press `Left` to broaden it or `Right` to narrow it. The answers update in place.
 - To deny the call, choose `No, and tell the agent what to do instead`. In the one-line field, press `Enter` to send guidance or leave it empty to deny without guidance. `Esc` returns to the answers.
+- Once you use [spaces](/docs/spaces/), a line below that field shows the command that [blocks the tool in the whole space](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt).
 - If a broad scope in [Plan mode](#plan-mode) or a missing project prevents a project rule, Caudra omits that answer and renumbers the rest.
 - If Caudra cannot check a line command by command, as with an inline script, the only choices are `Yes, run it once` and `No, and tell the agent what to do instead`.
 
