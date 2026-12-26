@@ -750,11 +750,11 @@ Each truncation correction uses one `rules.truncation.max_attempts` attempt and 
 
 | Field | Type | Default | Env | Min | Description |
 |-------|------|---------|-----|-----|-------------|
-| `max_log_bytes_mb` | u64 | `200` | - | 1 | Max total log size (MB) |
-| `max_log_files` | u32 | `10` | - | 1 | Max number of log files to keep |
+| `max_log_bytes_mb` | u64 | `200` | - | 1 | Max total log size (MB). Global config only |
+| `max_log_files` | u32 | `10` | - | 1 | Max number of log files to keep. Global config only |
 | `max_eager_load_mb` | u64 | `1024` | `CAUDRA_MAX_EAGER_LOAD_MB` | 64 | Largest session Caudra loads when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load, so trim it or raise this |
 | `log_level` | string | `info` | - | - | Minimum severity written to the log file: trace, debug, info, warn, or error. RUST_LOG overrides it |
-| `input_history_size` | usize | `100` | - | 10 | Number of input history entries to retain |
+| `input_history_size` | usize | `100` | - | 10 | Number of input history entries to retain. Global config only |
 | `ephemeral` | bool | `false` | - | - | Store session data in a temporary directory removed when Caudra exits |
 
 ### `[storage.retention]`
@@ -771,6 +771,8 @@ Each truncation correction uses one `rules.truncation.max_attempts` attempt and 
 - `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, and `keep_yearly` take counts.
 - `keep_within` and `keep_within_hourly` through `keep_within_yearly` take durations such as `"90d"` or `"2y5m7d3h"`.
 - Empty `forget` disables automatic deletion.
+
+Only the global `caudra.toml` accepts `[storage.retention]`. Even an empty table invalidates `.caudra/caudra.toml`. A repository cannot delete sessions of your other projects.
 
 ### `[storage.snapshots]`
 
@@ -823,6 +825,8 @@ Each `Env` variable overrides its [telemetry](/docs/telemetry/) setting.
 | `log_user_prompts` | bool | `false` | `OTEL_LOG_USER_PROMPTS` | Include prompt text in `caudra.user_prompt` events. Off by default |
 | `log_tool_details` | bool | `false` | `OTEL_LOG_TOOL_DETAILS` | Include tool input in `caudra.tool_result` events. Off by default |
 | `content_max_length` | integer | `10240` | `CAUDRA_OTEL_CONTENT_MAX_LENGTH` | Character cap on any logged prompt or tool input |
+
+A project's `[telemetry]` table can hold only `enabled = false`. Anything else invalidates `.caudra/caudra.toml`, so a repository cannot choose where your prompts and usage go. The setting turns telemetry off when `caudra` starts in that project. `caudra serve`, `caudra acp` and `caudra node` read only the global table.
 
 ### `[worktrees]`
 

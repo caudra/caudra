@@ -48,7 +48,7 @@ A slow collector does not stall a turn. Caudra logs each failed export and repor
 
 ## Configuration
 
-Environment variables override `[telemetry]` in `caudra.toml`, even when the file has a more specific setting.
+Environment variables override `[telemetry]` in `caudra.toml`, even when the file has a more specific setting. A project can turn telemetry off with `enabled = false` under `[telemetry]` in its `.caudra/caudra.toml`, and it can change nothing else. That counts for a terminal or a [headless run](/docs/headless/) that starts in the project. `caudra serve`, `caudra acp` and `caudra node` follow only your global `caudra.toml`.
 
 ```mermaid
 flowchart TD

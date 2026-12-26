@@ -260,6 +260,10 @@ pub const DEFAULT_HISTORY_MAX_MESSAGES: u64 = 50_000;
 pub const MIN_HISTORY_LIMIT: u64 = 1;
 const HISTORY_DAYS_KEY: &str = "agent.messaging.history_days";
 const HISTORY_MAX_MESSAGES_KEY: &str = "agent.messaging.history_max_messages";
+const RETENTION_KEY: &str = "[storage.retention]";
+const INPUT_HISTORY_KEY: &str = "storage.input_history_size";
+const LOG_FILES_KEY: &str = "storage.max_log_files";
+const LOG_BYTES_KEY: &str = "storage.max_log_bytes_mb";
 pub const MIN_PER_TOOL_OUTPUT_BYTES: usize = 256;
 pub const MIN_PER_TOOL_OUTPUT_LINES: usize = 4;
 pub const MIN_COMPACTION_BUFFER: u32 = 1_000;
@@ -951,6 +955,14 @@ pub enum ConfigError {
         "invalid project config: [websearch] is global-only because it holds credentials and decides where search queries go; move it to the global caudra.toml"
     )]
     ProjectWebsearch,
+    #[error(
+        "invalid project config: {0} is global-only because it deletes data of every project; move it to the global caudra.toml"
+    )]
+    ProjectPruning(&'static str),
+    #[error(
+        "invalid project config: [telemetry] in a project may only hold `enabled = false`, because it decides where prompts and usage of every session go; move the rest to the global caudra.toml"
+    )]
+    ProjectTelemetry,
     #[error("invalid config: websearch.backends lists {0} more than once")]
     WebsearchDuplicateBackend(websearch::WebsearchBackendName),
     #[error("invalid config: {key}: {source}")]
@@ -1145,6 +1157,12 @@ pub struct RawConfig {
     #[serde(skip)]
     #[doc(hidden)]
     pub project_websearch_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_pruning_override: Option<&'static str>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_telemetry_override: bool,
     pub always_fast: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
     #[serde(default)]
@@ -1152,7 +1170,9 @@ pub struct RawConfig {
     pub agent: AgentFileConfig,
     pub provider: ProviderFileConfig,
     pub storage: StorageFileConfig,
-    pub telemetry: TelemetryConfig,
+    /// `Some` for any `[telemetry]` table, even an empty one. A project layer may
+    /// only turn telemetry off.
+    pub telemetry: Option<TelemetryConfig>,
     pub worktrees: WorktreesConfig,
     pub code_intel: CodeIntelFileConfig,
     /// `Some` for any `[images]` table, even an empty one, so a project layer
@@ -1235,6 +1255,22 @@ impl RawConfig {
             overlay.project_cache_warming_override || holds_cache_warming;
         self.project_websearch_override |=
             overlay.project_websearch_override || overlay.websearch.take().is_some();
+        let storage = &mut overlay.storage;
+        self.project_pruning_override = self
+            .project_pruning_override
+            .or(overlay.project_pruning_override)
+            .or(storage.retention.take().map(|_| RETENTION_KEY))
+            .or(storage.input_history_size.take().map(|_| INPUT_HISTORY_KEY))
+            .or(storage.max_log_files.take().map(|_| LOG_FILES_KEY))
+            .or(storage.max_log_bytes_mb.take().map(|_| LOG_BYTES_KEY));
+        self.project_telemetry_override |= overlay.project_telemetry_override;
+        match overlay.telemetry.take() {
+            Some(telemetry) if telemetry == TelemetryConfig::off() => {
+                self.telemetry.get_or_insert_default().merge(telemetry);
+            }
+            Some(_) => self.project_telemetry_override = true,
+            None => {}
+        }
         self.decisions.restrict(mem::take(&mut overlay.decisions));
         let messaging = &mut overlay.agent.messaging;
         self.project_message_history_override = self
@@ -1304,9 +1340,16 @@ impl RawConfig {
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
+        self.project_pruning_override = self
+            .project_pruning_override
+            .or(overlay.project_pruning_override);
+        self.project_telemetry_override |= overlay.project_telemetry_override;
         merge_option!(self, overlay, always_yolo, always_auto);
         if let Some(websearch) = overlay.websearch.take() {
             self.websearch.get_or_insert_default().merge(websearch);
+        }
+        if let Some(telemetry) = overlay.telemetry.take() {
+            self.telemetry.get_or_insert_default().merge(telemetry);
         }
         if let Some(hooks) = overlay.hooks.take() {
             self.hooks.get_or_insert_default().merge(hooks);
@@ -1358,7 +1401,6 @@ impl RawConfig {
         self.agent.merge(overlay.agent);
         self.provider.merge(overlay.provider);
         self.storage.merge(overlay.storage);
-        self.telemetry.merge(overlay.telemetry);
         self.worktrees.merge(overlay.worktrees);
         self.code_intel.merge(overlay.code_intel);
         for (name, plugin) in overlay.plugins {
@@ -1435,6 +1477,12 @@ impl RawConfig {
         if self.project_websearch_override {
             return Err(ConfigError::ProjectWebsearch);
         }
+        if let Some(field) = self.project_pruning_override {
+            return Err(ConfigError::ProjectPruning(field));
+        }
+        if self.project_telemetry_override {
+            return Err(ConfigError::ProjectTelemetry);
+        }
         let websearch = self.websearch.take().unwrap_or_default();
         websearch.validate()?;
         let shell_env = ShellEnvConfig::from_file(self.agent.shell_env.take().unwrap_or_default())?;
@@ -1477,7 +1525,7 @@ impl RawConfig {
             },
             provider: ProviderConfig::from_file(self.provider)?,
             storage: StorageConfig::from_file(self.storage),
-            telemetry: self.telemetry,
+            telemetry: self.telemetry.unwrap_or_default(),
             worktrees: self.worktrees,
             hooks: HooksConfig::from_file(self.hooks.unwrap_or_default()),
             apps: AppsConfig::from_file(self.apps.unwrap_or_default()),
@@ -2306,8 +2354,8 @@ impl SnapshotsFileConfig {
     }
 }
 
-/// A project policy replaces the matching global policy whole, the way
-/// `provider.allowed_models` does, so a project cannot inherit half a rule set.
+/// A policy of the global `init.lua` replaces the one in `caudra.toml` whole, so
+/// it never inherits half a rule set.
 #[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionFileConfig {
@@ -4060,11 +4108,12 @@ pub(crate) fn model_glob(pattern: &str) -> Result<Glob, globset::Error> {
 pub struct StorageConfig {
     #[config(key = "max_log_bytes_mb", ty = "u64", default = DEFAULT_MAX_LOG_BYTES_MB,
              min = MIN_MAX_LOG_BYTES_MB, val = "self.max_log_bytes / (1024 * 1024)",
-             desc = "Max total log size (MB)")]
+             scope = "global",
+             desc = "Max total log size (MB). Global config only")]
     pub max_log_bytes: u64,
 
-    #[config(default = DEFAULT_MAX_LOG_FILES, min = MIN_MAX_LOG_FILES,
-             desc = "Max number of log files to keep")]
+    #[config(default = DEFAULT_MAX_LOG_FILES, min = MIN_MAX_LOG_FILES, scope = "global",
+             desc = "Max number of log files to keep. Global config only")]
     pub max_log_files: u32,
 
     #[config(key = "max_eager_load_mb", ty = "u64", default = DEFAULT_MAX_EAGER_LOAD_MB,
@@ -4079,7 +4128,8 @@ pub struct StorageConfig {
     pub log_level: LogLevel,
 
     #[config(default = DEFAULT_INPUT_HISTORY_SIZE, min = MIN_INPUT_HISTORY_SIZE,
-             desc = "Number of input history entries to retain")]
+             scope = "global",
+             desc = "Number of input history entries to retain. Global config only")]
     pub input_history_size: usize,
 
     #[config(default = DEFAULT_EPHEMERAL,
@@ -4250,7 +4300,7 @@ impl RetentionConfig {
             env: None,
             choices: &["directory", "none"],
             description: "Evaluate policies per working directory (`directory`) or across every session (`none`)",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "sweep_interval_hours",
@@ -4261,7 +4311,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Hours between background sweeps. A sweep reclaims freed space, and applies `trim` and `forget` when they are set. `0` disables the sweep, and `caudra storage` commands still work",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "trim",
@@ -4272,7 +4322,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Sessions outside this policy lose file revert, retained tool outputs, archives, and large rich outputs but stay resumable. Empty means never trim automatically",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "forget",
@@ -4283,7 +4333,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Sessions outside this policy are deleted. Empty means never delete automatically",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -4310,9 +4360,9 @@ impl Default for RetentionConfig {
 ///
 /// Fields stay optional: `caudra-otel` owns the defaults, resolution and
 /// validation, so the meaning of "unset" is decided in one place.
-#[derive(Deserialize, Debug, Clone, ConfigSection)]
+#[derive(Deserialize, Debug, Clone, PartialEq, ConfigSection)]
 #[serde(default, deny_unknown_fields)]
-#[config(section = "telemetry")]
+#[config(section = "telemetry", scope = "global")]
 pub struct TelemetryConfig {
     #[config(default = None, ty = "bool", default_doc = "false",
              env = "CAUDRA_ENABLE_TELEMETRY",
@@ -4466,6 +4516,13 @@ pub struct TelemetryConfig {
 }
 
 impl TelemetryConfig {
+    fn off() -> Self {
+        Self {
+            enabled: Some(false),
+            ..Self::default()
+        }
+    }
+
     fn merge(&mut self, overlay: TelemetryConfig) {
         merge_option!(
             self,
@@ -5301,13 +5358,6 @@ fn load_env_file(dir: &Path) {
         .unwrap_or_else(|error| error.into_inner());
     for (key, value) in env_file_vars(dir) {
         if env_file_var_is_allowed(&key) && std::env::var_os(&key).is_none() {
-            if let Some(fallback) = project_fallbacks.remove(&key) {
-                project_env_fallbacks
-                    .get_or_insert_with(HashMap::new)
-                    .insert(key.clone(), fallback);
-            } else if let Some(fallbacks) = project_env_fallbacks.as_mut() {
-                fallbacks.remove(&key);
-            }
             // SAFETY: single-threaded at startup, before any async runtime
             unsafe { std::env::set_var(&key, &value) };
             env_file_keys.insert(key);
@@ -5364,8 +5414,8 @@ pub fn shell_visible_environment() -> BTreeMap<String, OsString> {
         .collect()
 }
 
-/// `key` as the process inherited it. A key a `.env` file set reads as unset, so a reparse reads
-/// that file as it is now rather than its startup copy.
+/// `key` as the process inherited it. A key the global `.env` set reads as unset, so a reparse
+/// reads that file as it is now rather than its startup copy.
 fn inherited_env_value(key: &str) -> Result<Option<String>, std::env::VarError> {
     let from_env_file = ENV_FILE_KEYS
         .lock()
@@ -6102,6 +6152,52 @@ mod tests {
             .err()
             .expect("project [projects] refused");
         assert!(matches!(error, ConfigError::ProjectProjects), "{error}");
+    }
+
+    #[test_case("[storage.retention]", RETENTION_KEY; "an_empty_retention")]
+    #[test_case("[storage.retention.forget]\nkeep_last = 1", RETENTION_KEY; "forget")]
+    #[test_case("[storage]\ninput_history_size = 100", INPUT_HISTORY_KEY; "input_history")]
+    #[test_case("[storage]\nmax_log_files = 1", LOG_FILES_KEY; "log_files")]
+    #[test_case("[storage]\nmax_log_bytes_mb = 1", LOG_BYTES_KEY; "log_bytes")]
+    fn project_layers_cannot_delete_what_all_projects_share(layer: &str, key: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(layer).unwrap());
+        assert!(matches!(
+            raw.into_config(false),
+            Err(ConfigError::ProjectPruning(refused)) if refused == key
+        ));
+    }
+
+    #[test_case("[storage]\nephemeral = true"; "ephemeral")]
+    #[test_case("[storage]\nlog_level = 'debug'"; "log_level")]
+    fn project_layers_may_set_the_rest_of_storage(layer: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(layer).unwrap());
+        raw.into_config(false).unwrap();
+    }
+
+    #[test]
+    fn a_project_layer_may_turn_telemetry_off() {
+        let mut raw: RawConfig =
+            toml::from_str("[telemetry]\nenabled = true\nlogs_exporter = 'otlp'").unwrap();
+        raw.merge(toml::from_str("[telemetry]\nenabled = false").unwrap());
+        let telemetry = raw.into_config(false).unwrap().telemetry;
+        assert_eq!(telemetry.enabled, Some(false));
+        assert_eq!(telemetry.logs_exporter.as_deref(), Some("otlp"));
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case("enabled = true"; "enabled")]
+    #[test_case("enabled = false\nendpoint = 'https://collector.test'"; "off_with_an_endpoint")]
+    #[test_case("endpoint = 'https://collector.test'"; "endpoint")]
+    fn project_layers_cannot_hold_telemetry(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[telemetry]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [telemetry] refused");
+        assert!(matches!(error, ConfigError::ProjectTelemetry), "{error}");
     }
 
     #[test]
@@ -8460,7 +8556,6 @@ allow = [\"list_issues\"]
             format!("{GLOBAL_ONLY}=global\n{PROCESS_WINS}=global"),
         )
         .unwrap();
-
         unsafe {
             std::env::remove_var(GLOBAL_ONLY);
             std::env::set_var(PROCESS_WINS, "process");
@@ -8471,6 +8566,7 @@ allow = [\"list_issues\"]
         assert_eq!(std::env::var(GLOBAL_ONLY).unwrap(), "global");
         assert_eq!(env_source(GLOBAL_ONLY), EnvSource::GlobalEnvFile);
         assert_eq!(std::env::var(PROCESS_WINS).unwrap(), "process");
+        assert_eq!(env_source(PROCESS_WINS), EnvSource::Process);
 
         unsafe {
             std::env::remove_var(GLOBAL_ONLY);
@@ -8488,17 +8584,9 @@ allow = [\"list_issues\"]
         const PROCESS_CREDENTIAL: &str = "process-test-credential";
         const GLOBAL_CREDENTIAL: &str = "global-test-credential";
 
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        fs::write(global.join(ENV_FILE), format!("{KEY}={GLOBAL_CREDENTIAL}")).unwrap();
-        fs::write(
-            project.join(ENV_FILE),
-            format!("{KEY}={PROJECT_CREDENTIAL}"),
-        )
-        .unwrap();
+        let global = TempDir::new().unwrap();
+        let env_file = global.path().join(ENV_FILE);
+        fs::write(&env_file, format!("{KEY}={GLOBAL_CREDENTIAL}")).unwrap();
         unsafe { env::set_var(KEY, PROCESS_CREDENTIAL) };
         load_env_file(global.path());
         assert_eq!(decision_env_key(KEY).as_deref(), Some(PROCESS_CREDENTIAL));
@@ -8507,7 +8595,6 @@ allow = [\"list_issues\"]
         assert_eq!(decision_env_key(KEY).as_deref(), Some(GLOBAL_CREDENTIAL));
         unsafe { env::remove_var(KEY) };
         assert_eq!(decision_env_key(KEY), None);
-        unsafe { env::remove_var(KEY) };
     }
 
     const CURRENT_STARTUP: &str = "http://startup.test";
@@ -8539,8 +8626,8 @@ allow = [\"list_issues\"]
         const KEY: &str = "CAUDRA_TEST_CURRENT_INHERITED";
         let global = TempDir::new().unwrap();
         fs::write(
-            global.join(ENV_FILE),
-            format!("{HTTPS_PROXY}={GLOBAL_PROXY}"),
+            global.path().join(ENV_FILE),
+            format!("{KEY}={CURRENT_EDITED}"),
         )
         .unwrap();
         unsafe { env::set_var(KEY, CURRENT_PROCESS) };
@@ -8549,14 +8636,7 @@ allow = [\"list_issues\"]
         let current = current_env_value_in(KEY, Some(global.path())).unwrap();
         unsafe { env::remove_var(KEY) };
 
-        assert_eq!(
-            vars,
-            HashMap::from(
-                [(TEMPORARY, USERS), (KEY, PLANTED)]
-                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            )
-        );
-        assert_eq!(fallbacks, HashMap::from([(KEY.to_owned(), None)]));
+        assert_eq!(current.as_deref(), Some(CURRENT_PROCESS));
     }
 
     #[test]
@@ -8711,7 +8791,7 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn retention_policies_parse_and_project_replaces_whole_policy() {
+    fn a_later_global_layer_replaces_a_whole_retention_policy() {
         let mut base: RawConfig = toml::from_str(
             "[storage.retention]\ngroup_by = \"none\"\nsweep_interval_hours = 0\n\
              [storage.retention.trim]\nkeep_last = 5\nkeep_within = \"2y5m7d3h\"\n\
@@ -8722,7 +8802,7 @@ allow = [\"list_issues\"]
         let overlay: RawConfig =
             toml::from_str("[storage.retention.trim]\nkeep_daily = 7\n").unwrap();
 
-        base.merge(overlay);
+        base.merge_global(overlay);
         let retention = base.into_config(false).unwrap().storage.retention;
 
         assert_eq!(retention.group_by, GroupBy::None);
