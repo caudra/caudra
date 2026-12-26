@@ -110,7 +110,7 @@ export const INSIDE_HINT = "It follows the limits of the space it is in."
 export const THEIR_SESSIONS_COME = "Their sessions, boards and notes come along."
 export const COMPUTERS_ONLY = "Commands only in computers"
 export const COMPUTERS_ONLY_DETAIL =
-  "Blocks the shell, the file tools and local MCP servers on this machine. Agents can still run commands in computers and make documents here."
+  "Blocks the shell, the tools that change files on this machine, and MCP servers that run here or that you add later. Agents can still read files and make documents here, and run commands in computers."
 export const COMPUTERS_ONLY_FAILED = `"${COMPUTERS_ONLY}" could not be loaded.`
 export const PREFERENCES = "Include your general preferences"
 export const PREFERENCES_DETAIL = "Agents here can read the notes in your default memory. They cannot change them."

@@ -19,10 +19,10 @@ Every space can start computers from your [templates](/docs/computers/#publish-a
 
 ## Websites a computer can reach
 
-If a space [limits websites](/docs/spaces/limits/#limit-websites), a computer that one of its agents creates gets the list as its [firewall](/docs/computers/#change-a-firewall).
+If a space [limits websites](/docs/spaces/limits/#limit-websites), a computer that one of its agents creates from an image gets the list as its [firewall](/docs/computers/#change-a-firewall). A linked or disposable computer that an agent creates starts offline.
 
 - With a list of allowed websites, the computer reaches only those hosts and their subdomains, on ports 80 and 443. The list can hold up to 64 hosts.
-- With a list of blocked websites, the computer reaches the rest of the internet.
+- With a list of blocked websites, the computer reaches the rest of the internet. The list can hold up to 256 hosts, and neither a top-level domain such as `com` nor a public IP address.
 
 If a firewall cannot hold the list, the agent can only create computers without a network.
 
@@ -44,6 +44,6 @@ A [session in a computer](/docs/computers/sessions/) follows the limits and the 
 
 The profile of a project belongs to the space of the project. If you share the project, agents of the other space use the same cookies and logins. If you share it for reading, they can read open pages but cannot open or click anything.
 
-A named profile belongs to the space of the agent that created it, or to `General` if you created it.
+A named profile belongs to `General` until you move it, as in `caudra space move browser_profile work Acme`.
 
 If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot open WebSocket, WebTransport or WebRTC connections or start shared or service workers, because Caudra cannot check where these lead. A page that updates live, such as a chat, may stop updating. Tabs you open yourself are not limited, and neither is a tab of an agent while you control it.

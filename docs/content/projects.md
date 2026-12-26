@@ -55,16 +55,16 @@ Caudra never switches a bound folder to another project on its own.
 
 ## The space of a project
 
-Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first. A project that you make with `Split off` on the `Projects` page stays in the space that had the folder. `caudra space move project <project> <space>` moves it, together with its sessions, boards and notes.
+Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first. Inside a project folder that you bound, it joins the space of that project. A folder that already has notes or board cards in `General` stays there. A project that you make with `Split off` on the `Projects` page stays in the space that had the folder. `caudra space move project <project> <space>` moves it, together with its sessions, boards and notes.
 
-Moving a project also [confirms](#bound-by-you-bound-by-evidence) the folders that Caudra matched to it, except a folder that holds a folder of a third space. Undoing the move takes this back.
+Moving a project also [confirms](#bound-by-you-bound-by-evidence) the folders that Caudra matched to it, except a folder that holds a folder of another space. Undoing the move takes this back.
 
 When a folder's project belongs to a space other than `General` and the binding is not [confirmed](#bound-by-you-bound-by-evidence), Caudra asks once before it starts a session there:
 
 | Answer in the terminal | Button in the web UI | What happens |
 | --- | --- | --- |
 | `y` | `Yes, use Acme` | Caudra confirms the binding, as `caudra project bind` does, and the session works in the space of the project. |
-| `n` | `No, use General` | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked, or in `General` if you picked none. |
+| `n` | `No, use General`, or `No, use Release` if you picked `Release` | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked, or in `General` if you picked none. |
 
 - `Cancel` in the web UI starts no session and leaves the folder as it is. Your prompt stays in the message box.
 - A session that you start in a space that may use the project opens without the question. Pick the space with `--space`, or [in the web UI](/docs/spaces/#in-the-web-ui).
