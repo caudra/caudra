@@ -63,8 +63,8 @@ impl SpaceShellEnv {
     /// What the user wrote in `config` reaches every space, but outside General no entry the hub
     /// chose another value for, or none. A remembered secret reaches the space that remembers it,
     /// where it wins over any other value, and those it is shared with, where it only fills a
-    /// name that is free. One deleted or moved since `config` was loaded, which still holds its
-    /// value, reaches nobody through it.
+    /// name that is free. `config` still holds the value it had when it was loaded, and it may be
+    /// deleted, moved or another one since, so its file is read again.
     pub fn of(config: &ShellEnvConfig, space: &SpaceContext) -> Self {
         let view = space.shown();
         let mut env = Self {
@@ -85,8 +85,14 @@ impl SpaceShellEnv {
             if visible {
                 env.secrets.insert(name.clone());
             }
-            visible || !(remembered || is_remembered(state, &config.written, name))
+            let loaded = is_remembered(state, &config.written, name);
+            !loaded && (visible || !remembered)
         });
+        for name in env.secrets.clone() {
+            if is_remembered(state, &config.written, &name) {
+                env.add(state, &name);
+            }
+        }
         for shared in view.tree().items() {
             if shared.kind == ItemKind::Secret
                 && shared.space == view.space()
@@ -107,10 +113,12 @@ impl SpaceShellEnv {
         env
     }
 
+    /// Reads the remembered secret `key`, trimmed as a `{file:<path>}` of the config is.
     fn add(&mut self, state: &StateDir, key: &str) {
         let (_, name) = split_scoped(key);
         match load_remembered_secret(state, key) {
             Ok(Some(value)) => {
+                let value = value.trim().to_owned();
                 self.config.set.insert(name.to_owned(), value);
                 self.secrets.insert(name.to_owned());
             }
@@ -283,8 +291,7 @@ fn remembered_value(state_dir: &StateDir, key: &str) -> Result<SecretValue, Secr
 }
 
 /// Gives the secret `key` names a new value in `scope`. A remembered secret keeps its reference;
-/// only its file changes, which this session's shell commands read from now on and other sessions
-/// at their next config load.
+/// only its file changes, which the shell commands of every session read from now on.
 pub fn replace(
     secrets: &SessionSecrets,
     config: &Path,
@@ -1088,6 +1095,26 @@ mod tests {
                 .contains_key(NAME)
         });
         assert_eq!(received, [false, false, true]);
+    }
+
+    #[test]
+    fn a_name_used_anew_brings_no_session_the_value_it_loaded_before() {
+        const PASTED: &str = "\n";
+        let fixture = Fixture::new(None);
+        let [borrower, lender] = [BORROWER, LENDER].map(|name| fixture.space(name));
+        fixture.remember(NAME, VALUE);
+        let loaded = fixture.shell_env();
+
+        move_remembered(fixture.state_dir(), &fixture.config, NAME, lender).unwrap();
+        fixture.remember(NAME, &format!("{REPLACED}{PASTED}"));
+        fixture.share(NAME, borrower);
+
+        let received = [GENERAL, borrower, lender].map(|space| {
+            let space = SpaceContext::enter(fixture.state_dir(), None, space).unwrap();
+            SpaceShellEnv::of(&loaded, &space).config.set.remove(NAME)
+        });
+        let expected = [REPLACED, REPLACED, VALUE].map(|value| Some(value.to_owned()));
+        assert_eq!(received, expected);
     }
 
     #[test]
