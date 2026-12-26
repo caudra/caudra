@@ -79,18 +79,11 @@ fn image_create_installs_a_snapshot_before_boot_and_never_enables_a_disabled_dev
     });
 }
 
-fn denying(policy: Policy) -> Policy {
-    Policy {
-        denied_hosts: vec![DENIED.to_owned()],
-        ..policy
-    }
-}
-
 /// Creates running computer [`NAME`], which reaches the internet but [`DENIED`].
 async fn denied(computers: &Computers) -> Computer {
     let create = CreateRequest {
         network: Some(ComputerNetwork::Public),
-        firewall: Some(denying(Policy::internet())),
+        firewall: Some(Policy::internet().denying([DENIED])),
         created_by: SESSION.to_owned(),
         ..request(NAME, IMAGE)
     };
@@ -115,7 +108,7 @@ fn a_busy_computer_still_tells_its_rules() {
         assert_eq!(view["status"], BUSY);
         assert_eq!(
             from_value::<Policy>(view["policy"].clone()).unwrap(),
-            denying(Policy::internet())
+            Policy::internet().denying([DENIED])
         );
     });
 }
@@ -132,7 +125,7 @@ fn restart_preserves_denies() {
         reopened.start(NAME, None).await.unwrap();
         assert_eq!(
             fixture.backend.enforced_policy(NAME),
-            Some(denying(Policy::internet()))
+            Some(Policy::internet().denying([DENIED]))
         );
 
         let computer = reopened.get(NAME).await.unwrap();
@@ -143,7 +136,7 @@ fn restart_preserves_denies() {
             .unwrap();
         assert_eq!(
             fixture.backend.saved_policy(NAME),
-            Some(denying(Policy::offline()))
+            Some(Policy::offline().denying([DENIED]))
         );
     });
 }
@@ -188,12 +181,12 @@ fn unconfirmed_updates_fall_back_to_a_verified_block(failure: PolicyFailure) {
         let answer = computers
             .firewall_action(FirewallAction::Apply {
                 target: target(&computer, INITIAL),
-                policy: denying(Policy::internet()),
+                policy: Policy::internet().denying([DENIED]),
             })
             .await
             .unwrap();
         let result = &answer["computers"][0];
-        let blocked = denying(Policy::offline());
+        let blocked = Policy::offline().denying([DENIED]);
         assert!(result["error"].is_string());
         assert_eq!(result["status"], LIVE);
         assert_eq!(result["policy"], serde_json::to_value(&blocked).unwrap());

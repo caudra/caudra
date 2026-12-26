@@ -552,14 +552,7 @@ fn a_session_calls_the_routes_of_the_user(divided: bool, expected: StatusCode) {
     assert_eq!(status, expected);
 }
 
-fn denying(policy: Policy) -> Policy {
-    Policy {
-        denied_hosts: vec![WEBSITE.to_owned()],
-        ..policy
-    }
-}
-
-#[test_case(false, None, Some(denying(Policy::internet())) ; "an_agents_computer")]
+#[test_case(false, None, Some(Policy::internet().denying([WEBSITE])) ; "an_agents_computer")]
 #[test_case(false, Some(ComputerNetwork::None), None ; "one_without_a_network")]
 #[test_case(true, None, Some(Policy::internet()) ; "the_users_own")]
 fn a_new_computer_takes_the_websites_of_its_space(
