@@ -223,3 +223,4 @@ Once you use spaces, you can answer a permission prompt by blocking its tool in 
 - The limit covers every call of the tool. Blocking `shell` refuses all commands, also the ones you would allow. To refuse single commands, [write them under `blocked`](#block-single-commands-and-files).
 - If you close the dialog without saving, the prompt still waits for your answer.
 - `Undo` in the message that confirms the limit allows the tool again. The rejected call stays rejected.
+- [Incognito chats](/docs/sessions/#incognito-sessions) do not offer `Block in Release`.
