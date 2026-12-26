@@ -39,7 +39,7 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::{test_case, test_matrix};
-use tokio::sync::oneshot;
+use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::time;
 use tracing::subscriber;
 
@@ -60,7 +60,6 @@ use crate::events::PROJECTS_EVENT;
 use crate::incognito::INCOGNITO_TICKET_PATH;
 use crate::link::dial::LinkStore;
 use crate::link::linked::{ID_PARAMETER, NODE_REFUSED};
-use crate::link::mail::mail_only_policy;
 use crate::link::projects::keep_projects;
 use crate::link::spaces::UNREAD;
 use crate::link::{HubSpaces, LinkHub, Selection, SpacesView};
@@ -950,11 +949,7 @@ async fn an_edit_elsewhere_interrupts_nothing() {
 
     machine.add_space(NAME);
     machine.add_space(INNER);
-    let relinked = machine.process.relinked_saying(&machine.hub, |hello| {
-        machine_says(true, true)(hello);
-        hello.policy = mail_only_policy();
-    });
-    let _mail = relinked.await;
+    let _mail = machine.process.relinked_for_mail(&machine.hub).await;
     until_linked(&machine.hub, &machine.process.key, 2).await;
 
     let applied = SpacesView {
@@ -969,21 +964,36 @@ async fn an_edit_elsewhere_interrupts_nothing() {
     assert_eq!(heard, SAID);
 }
 
+/// The hello of such a process says that no hub manages the machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_linked_for_mail_alone_leaves_its_machine_managed() {
+    let mut machine = Machine::linked(true, true).await;
+    machine.add_space(NAME);
+    machine.report(Some(REVISION), None);
+    let mut chat = machine.chat(empty()).await;
+    let _chat = machine.process.held().await;
+    let records = || machine.hub.pairing.registry.list().unwrap();
+    let managed = records();
+
+    let _mail = machine.process.relinked_for_mail(&machine.hub).await;
+    until_linked(&machine.hub, &machine.process.key, 2).await;
+
+    assert_eq!(records(), managed);
+    assert_eq!(machine.ask(Entrance::Acp).await, Opened::There);
+    assert_eq!(chat.try_recv(), Err(TryRecvError::Empty));
+}
+
 /// It reports nothing over such a link, and its mail says why it waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_linked_for_mail_alone_is_not_called_outdated() {
-    let (hub, _own, _state) = hub_hosting(SessionId::generate());
-    let machine = Process::link_saying(&hub, |hello| {
-        machine_says(true, true)(hello);
-        hello.policy = mail_only_policy();
-    });
-    let machine = machine.await;
-    until_linked(&hub, &machine.key, 1).await;
-    let database = SessionDatabase::open_state(&hub.store).unwrap();
-    space(&database, NAME, ALL_SPACES, Limits::default());
-    assert!(hub.spaces().look());
+    let machine = Machine::linked(true, true).await;
+    machine.add_space(NAME);
+    let restarted = Arc::new(link_hub(&machine.state.path().canonicalize().unwrap()));
 
-    assert_eq!(hub.blocked(&machine.key).as_deref(), Some(WAITING));
+    let mail = machine.process.relinked_for_mail(&restarted).await;
+    until_linked(&restarted, &mail.key, 1).await;
+
+    assert_eq!(restarted.blocked(&mail.key).as_deref(), Some(WAITING));
 }
 
 /// The hub started just now and has not looked at its spaces yet.

@@ -309,23 +309,21 @@ struct Pairing {
 }
 
 impl Pairing {
-    /// The record of node `id` while it may link, once `label`, the name it
-    /// gives itself when it has none yet, and `management` and `tenure`,
-    /// what it tells, are saved; once it may not, the code its link closes
-    /// with: `Removed` once its record went.
-    fn admit(
-        &self,
-        id: &str,
-        label: Option<&NodeLabel>,
-        management: Management,
-        tenure: Option<&Locator>,
-    ) -> Result<NodeRecord, CloseCode> {
+    /// The record of node `id` while it may link, once what its `hello` says
+    /// of it is saved: its name when it has none yet, and whether this hub
+    /// manages it, and in which tenure. Once it may not link, the code its link
+    /// closes with: `Removed` once its record went.
+    fn admit(&self, id: &str, hello: Option<&Hello>) -> Result<NodeRecord, CloseCode> {
         if self.registry.revoked(id) {
             return Err(CloseCode::Revoked);
         }
-        if let Err(error) = self
-            .registry
-            .told(id, label.map(NodeLabel::as_str), management, tenure)
+        if let Some(hello) = hello
+            && let Err(error) = self.registry.told(
+                id,
+                hello.label.as_ref().map(NodeLabel::as_str),
+                hello.management,
+                hello.tenure.as_ref(),
+            )
         {
             tracing::warn!(node = %id, %error, "could not save what a node told of itself");
         }
@@ -1687,10 +1685,12 @@ impl LinkHub {
     /// `caudra node`, so a process whose link carries channels takes the
     /// place of the one before it there too. Its initial policy is
     /// registered with the process, and `carries` says what its link
-    /// carries. False when the node was revoked meanwhile: a revoke that
-    /// lands after [`Self::admit`] is seen under `linked`, the lock it
-    /// closes links in. False too when a later link took its place while it
-    /// was admitted.
+    /// carries. What the hello says of the node counts only over a link that
+    /// carries channels: a process that links for mail alone never says that
+    /// the hub manages the node. False when the node was revoked meanwhile: a
+    /// revoke that lands after [`Self::admit`] is seen under `linked`, the
+    /// lock it closes links in. False too when a later link took its place
+    /// while it was admitted.
     async fn attach(
         &self,
         id: &str,
@@ -1705,12 +1705,7 @@ impl LinkHub {
             let admitted = match kind {
                 NodeKind::Local => Ok((LOCAL_LABEL.to_owned(), Scope::all(), Management::Managing)),
                 NodeKind::Remote => self
-                    .admit(
-                        id,
-                        hello.label.clone(),
-                        hello.management,
-                        hello.tenure.clone(),
-                    )
+                    .admit(id, (carries == Carries::Channels).then(|| hello.clone()))
                     .await
                     .map(|record| (record.label().to_owned(), record.scopes, record.management)),
             };
@@ -1817,18 +1812,12 @@ impl LinkHub {
 
     /// [`Pairing::admit`], off the runtime's workers. Looks at the spaces
     /// first, so that a machine is held to them from its first link on.
-    async fn admit(
-        &self,
-        id: &str,
-        label: Option<NodeLabel>,
-        management: Management,
-        tenure: Option<Locator>,
-    ) -> Result<NodeRecord, CloseCode> {
+    async fn admit(&self, id: &str, hello: Option<Hello>) -> Result<NodeRecord, CloseCode> {
         let (pairing, spaces) = (Arc::clone(&self.pairing), Arc::clone(&self.spaces));
         let id = id.to_owned();
         blocking(move || {
             spaces.look();
-            pairing.admit(&id, label.as_ref(), management, tenure.as_ref())
+            pairing.admit(&id, hello.as_ref())
         })
         .await
         .unwrap_or(Err(CloseCode::Revoked))

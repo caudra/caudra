@@ -9,12 +9,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
-use caudra_link::control::{Counter, Hello, NodeLabel, ProcessKind};
+use caudra_link::control::{Counter, Hello, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
-    CloseCode, HubAuthenticator, HubTrust, Invitation, Link, LinkOptions, Management, NodeIdentity,
+    CloseCode, HubAuthenticator, HubTrust, Invitation, Link, LinkOptions, NodeIdentity,
     PublicIdentity, Session,
 };
 use test_case::test_case;
@@ -118,16 +118,7 @@ impl Call {
                 .await
                 .unwrap(),
             Self::Admit => {
-                assert!(
-                    hub.admit(
-                        &id,
-                        SELF_NAMED.parse::<NodeLabel>().ok(),
-                        Management::Operational,
-                        None,
-                    )
-                    .await
-                    .is_ok()
-                );
+                assert!(hub.admit(&id, Some(named(&node))).await.is_ok());
                 assert_eq!(registry.list().unwrap()[0].label(), SELF_NAMED);
             }
             Self::LinkEnded => {
@@ -347,6 +338,14 @@ impl Woken {
     }
 }
 
+/// The hello of a process of `node`, which names it.
+fn named(node: &PublicIdentity) -> Hello {
+    Hello {
+        label: SELF_NAMED.parse().ok(),
+        ..hello(node, random_id().unwrap(), ProcessKind::Headless)
+    }
+}
+
 /// The hub's end of a link that `node` opened by pairing with `hub`, over
 /// memory, pinned in `pins`.
 async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> HubLink {
@@ -384,10 +383,7 @@ fn refused_after(
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let link = runtime.block_on(paired_link(&hub, &node, &pins));
     let id = node.public().node_id().to_string();
-    let hello = Hello {
-        label: SELF_NAMED.parse().ok(),
-        ..hello(node.public(), random_id().unwrap(), ProcessKind::Headless)
-    };
+    let hello = named(node.public());
     let disk = Arc::new(StalledDisk::default());
     let stalled = Arc::clone(&disk);
     assert!(
