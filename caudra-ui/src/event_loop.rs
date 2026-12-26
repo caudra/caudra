@@ -865,8 +865,9 @@ impl SessionRuntime {
     /// `prepare` does everything that could refuse the next one, so a
     /// refusal leaves this session running, then its hooks
     /// stop, then `commit` saves it through the shared writer and
-    /// installs the next, whose own runtime the result opens. A session that
-    /// stays after all starts them again at a boundary of its own.
+    /// installs the next, whose own runtime the result opens. The next one
+    /// starts in the mode of its space, as in a tab of its own. A session that
+    /// stays after all starts its hooks again at a boundary of its own.
     fn replace_session<Prepared, T>(
         &mut self,
         ctx: &SpawnCtx,
@@ -877,7 +878,7 @@ impl SessionRuntime {
         self.close_peer();
         self.handles.quiesce();
         self.take_published();
-        commit(&mut self.app, prepared).inspect_err(|_| {
+        let committed = commit(&mut self.app, prepared).inspect_err(|_| {
             let history = self.handles.history.load().messages.to_vec();
             let rewrite_generation = self.app.state.session.meta.rewrite_generation;
             if let Err(error) = self.restore(history, rewrite_generation, None, ctx) {
@@ -888,7 +889,12 @@ impl SessionRuntime {
                 ));
             }
             self.install_peer();
-        })
+        })?;
+        let permissions = &self.app.permissions;
+        if let Some(space) = permissions.space() {
+            permissions.set_seed_mode(ctx.starting_mode(&space));
+        }
+        Ok(committed)
     }
 
     /// Hands the app what the session's runtime already published, so the
@@ -1621,6 +1627,20 @@ impl SpawnCtx {
     fn plan_tab(&self, source: &App) -> Result<SessionTab, String> {
         check_plan_source(source)?;
         self.fresh_tab(&source.state.session, Some(StoredMode::Build))
+    }
+
+    /// [`Self::plan_tab`] for a plan a link hands over: its session starts in the mode of its
+    /// own space, lowered to the link's cap.
+    fn linked_plan_tab(
+        &self,
+        source: &App,
+        handoff: &HostPlanHandoff,
+    ) -> Result<SessionTab, String> {
+        let mut tab = self.plan_tab(source)?;
+        let space = enter_space(&self.storage, &mut tab.session)?;
+        tab.session.meta.permission_mode =
+            Some(handoff.permission_mode(self.starting_mode(&space)));
+        Ok(tab)
     }
 
     #[cfg(test)]
@@ -4352,15 +4372,14 @@ impl<'t> EventLoop<'t> {
             let _ = reply.send(Err(TAB_CLOSED.to_owned()));
             return;
         };
-        let mut tab = match self.ctx.plan_tab(&self.sessions[index].app) {
+        let source = &self.sessions[index].app;
+        let tab = match self.ctx.linked_plan_tab(source, &handoff) {
             Ok(tab) => tab,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
             }
         };
-        let starting = self.ctx.starting_mode(&self.sessions[index].mcp.space);
-        tab.session.meta.permission_mode = Some(handoff.permission_mode(starting));
         let HostPlanHandoff {
             input,
             plan:
@@ -6561,6 +6580,8 @@ mod tests {
     pub(super) const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
     const SPACE_MODEL_TEST: &str =
         "event_loop::tests::a_new_tab_starts_on_a_model_its_space_allows";
+    const ASKING_SPACE: &str = "Client work";
+    const MOVER: &str = "test";
     const ONE_PASSED: &str = "test result: ok. 1 passed";
     pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
     const MISSING_PLAN_PROFILE: &str = "missing-plan-handoff-profile";
@@ -8107,6 +8128,95 @@ mod tests {
         assert_eq!(runtime.app.permissions.mode(), expected);
         assert_eq!(runtime.app.permissions.persisted_mode(), None);
         runtime.handles.cancel();
+    }
+
+    fn load_in_place(runtime: &mut SessionRuntime, ctx: &SpawnCtx) -> Result<(), String> {
+        let current = &runtime.app.state.session;
+        let stored = AppSession::new(&current.model, &current.cwd);
+        runtime
+            .replace_session(
+                ctx,
+                |app| app.prepare_load(stored, LoadProgress::SILENT),
+                |app, prepared| app.commit_load(prepared, &test_model(), LoadProgress::SILENT),
+            )
+            .map(drop)
+    }
+
+    #[test_case(|tab, ctx| tab.replace_session(ctx, App::prepare_session_reset, App::commit_session_reset).map(drop); "new_session")]
+    #[test_case(|tab, ctx| tab.replace_session(ctx, App::prepare_plan_reset, App::commit_plan_reset).map(drop); "plan_session")]
+    #[test_case(load_in_place; "stored_session")]
+    fn a_session_taking_over_a_tab_starts_in_the_mode_its_space_has_now(
+        take_over: fn(&mut SessionRuntime, &SpawnCtx) -> Result<(), String>,
+    ) {
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
+            change_general(&ctx.storage, |general| {
+                general.default_mode = Some(PermissionMode::Yolo);
+            });
+        });
+        change_general(&ctx.storage, |general| {
+            general.default_mode = Some(PermissionMode::Ask);
+        });
+        assert_eq!(runtime.app.permissions.mode(), PermissionMode::Yolo);
+
+        take_over(&mut runtime, &ctx).unwrap();
+
+        assert_eq!(runtime.app.permissions.mode(), PermissionMode::Ask);
+        runtime.handles.cancel();
+    }
+
+    /// The servers of the tab stay those of the space it opened in.
+    #[test]
+    fn a_plan_a_link_hands_over_starts_in_the_mode_of_the_space_its_session_moved_to() {
+        let mut captured = None;
+        let (runtime, ctx) = stored_runtime_prepared(|source, ctx| {
+            captured = Some(captured_plan_action(source));
+            change_general(&ctx.storage, |general| {
+                general.default_mode = Some(PermissionMode::Yolo);
+            });
+        });
+        let session = runtime.id();
+        let database = SessionDatabase::open_state(&ctx.storage).unwrap();
+        let spaces = database.spaces();
+        let asking = spaces.made(ASKING_SPACE);
+        spaces.changed(asking, |space| {
+            space.default_mode = Some(PermissionMode::Ask)
+        });
+        spaces.move_sessions(&[session], asking, MOVER).unwrap();
+        let cwd = PathBuf::from(&runtime.app.state.session.cwd);
+        let reload = config_reload::tests::tab_roots_only(&cwd);
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let PlanHandoff {
+            input,
+            content,
+            header,
+            target,
+            ..
+        } = captured.unwrap();
+
+        event_loop.implement_for_link(PlanAdoption {
+            session,
+            handoff: HostPlanHandoff {
+                input,
+                plan: PlanImplementation {
+                    target,
+                    content,
+                    header,
+                },
+                cwd,
+                space: asking,
+                max_permission_mode: None,
+            },
+            reply: flume::unbounded().0,
+        });
+
+        assert_eq!(event_loop.sessions.len(), 2);
+        let started = &event_loop.sessions[1].app;
+        assert_eq!(started.state.session.space(), Some(asking));
+        assert_eq!(started.permissions.mode(), PermissionMode::Ask);
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
     }
 
     #[test]
