@@ -578,11 +578,10 @@ impl BuiltinToolsInput<'_> {
 impl ContextInventory {
     /// Everything but the project's memory, the one part read from disk.
     pub fn configured(
-        registry: &ToolRegistry,
         profiles: &PromptProfileCatalog,
         task_profiles: &TaskProfileBindings,
         active_profile: Option<&str>,
-        builtins: Option<&BuiltinToolsInput<'_>>,
+        builtins: &BuiltinToolsInput<'_>,
         mcp: Option<&McpSession>,
     ) -> Self {
         let available = task_profiles
@@ -610,11 +609,7 @@ impl ContextInventory {
             task_unavailable_reason: disabled.get(profile.name()).cloned(),
         }));
 
-        let offered = match builtins {
-            Some(builtins) => skill::allowed(registry, builtins.space, builtins.cwd),
-            None => skill::inventory(registry),
-        };
-        let skills = offered
+        let skills = skill::allowed(builtins.registry, builtins.space, builtins.cwd)
             .into_iter()
             .map(|entry| ContextSkill {
                 name: entry.name,
@@ -637,18 +632,14 @@ impl ContextInventory {
                 skills,
                 ..ContextSkillInventory::default()
             },
-            builtins: builtins
-                .map(|builtins| {
-                    builtins.inventory(
-                        &profiles
-                            .resolve(active_profile)
-                            .ok()
-                            .flatten()
-                            .map(|profile| profile.tools().clone())
-                            .unwrap_or_default(),
-                    )
-                })
-                .unwrap_or_default(),
+            builtins: builtins.inventory(
+                &profiles
+                    .resolve(active_profile)
+                    .ok()
+                    .flatten()
+                    .map(|profile| profile.tools().clone())
+                    .unwrap_or_default(),
+            ),
             mcp,
         }
     }
@@ -1374,11 +1365,19 @@ mod tests {
             &EffectiveLimits::default(),
         );
         let inventory = ContextInventory::configured(
-            &ToolRegistry::new(),
             &profiles,
             &task_profiles,
             active_profile,
-            None,
+            &BuiltinToolsInput {
+                registry: &ToolRegistry::new(),
+                filter: &ToolFilter::All,
+                config: &AgentConfig::default(),
+                model: &model,
+                session_plan: false,
+                audience: ToolAudience::MAIN,
+                space: &SpaceContext::detached(),
+                cwd: Path::new(""),
+            },
             None,
         );
         let active = inventory

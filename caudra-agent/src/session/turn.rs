@@ -1007,11 +1007,10 @@ impl TurnAssembler {
         let filter = self.effective_tool_filter();
         let cwd = PathBuf::from(self.cwd());
         let inventory = ContextInventory::configured(
-            &self.base.registry,
             &self.base.prompt_profiles,
             &task_profiles,
             Some(self.profile_name()),
-            Some(&BuiltinToolsInput {
+            &BuiltinToolsInput {
                 registry: &self.base.registry,
                 filter: &filter,
                 config: &self.base.config,
@@ -1020,7 +1019,7 @@ impl TurnAssembler {
                 audience: ToolAudience::MAIN,
                 space: &self.base.space,
                 cwd: &cwd,
-            }),
+            },
             self.mcp.as_ref(),
         );
         Some(PreparedContext {

@@ -2878,11 +2878,10 @@ impl<'h> Agent<'h> {
         let inventory = ContextInventory {
             memory: ContextMemoryInventory::at(&cwd, &self.space),
             ..ContextInventory::configured(
-                &self.registry,
                 &self.prompt_profiles,
                 &task_profiles,
                 self.active_prompt_profile_name.as_deref(),
-                Some(&BuiltinToolsInput {
+                &BuiltinToolsInput {
                     registry: &self.registry,
                     filter: &self.tool_filter,
                     config: &self.config,
@@ -2891,7 +2890,7 @@ impl<'h> Agent<'h> {
                     audience: self.audience,
                     space: &self.space,
                     cwd: &cwd,
-                }),
+                },
                 self.mcp.as_ref(),
             )
         };
