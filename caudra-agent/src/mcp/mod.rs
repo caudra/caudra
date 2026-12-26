@@ -526,35 +526,32 @@ struct McpManagerInner {
     global_dir: Option<PathBuf>,
 }
 
-impl McpManagerInner {
-    /// Holds the servers to `space`, so none it blocks starts.
-    fn within(mut self, space: &SpaceContext) -> Self {
-        for entry in &mut self.entries {
-            if entry.status != McpServerStatus::Disabled
-                && let Some(reason) = blocked_server(space, &entry.name)
-            {
-                entry.status = McpServerStatus::Failed(reason);
-            }
-        }
-        self.space = space.clone();
-        self
-    }
-}
-
 /// Whether the limits of `space` allow `server`, paused or not.
 fn check_server(space: &SpaceContext, server: &str) -> Result<(), SpaceRefusal> {
     let view = space.current()?;
     Ok(view.limits().check(LimitPart::McpServer, server)?)
 }
 
+/// Whether the limits of `space` allow the website that a project's server is at, paused or not:
+/// an agent may have written the file that names it.
+fn check_address(space: &SpaceContext, server: &McpReviewSummary) -> Result<(), SpaceRefusal> {
+    let of_project = server.config_source == McpConfigSource::Project;
+    let address = server.url.as_deref().filter(|_| of_project).map(Url::parse);
+    let Some(Ok(address)) = address else {
+        return Ok(());
+    };
+    Ok(space.current()?.limits().check_url(&address)?)
+}
+
 fn of_project(server: &McpServerInfo) -> bool {
     server.review.config_source == McpConfigSource::Project
 }
 
-/// Why `space` keeps `server` from starting, if it does.
-fn blocked_server(space: &SpaceContext, server: &str) -> Option<String> {
-    let refused = check_server(space, server).err()?;
-    Some(refused.to_string())
+/// Why `space` keeps the server `name` from starting, if it does.
+fn blocked_server(space: &SpaceContext, name: &str, review: &McpReviewSummary) -> Option<String> {
+    let allowed = check_server(space, name);
+    let refused = allowed.and_then(|()| check_address(space, review));
+    Some(refused.err()?.to_string())
 }
 
 #[derive(Default)]
@@ -1149,15 +1146,20 @@ impl McpSession {
     }
 
     /// Answers for a project's server that still runs after its folder was closed to the
-    /// agent's space as for one that does not run.
+    /// agent's space as for one that does not run, and refuses one whose address the space
+    /// blocks by now.
     fn check_open(&self, server: &str) -> Result<(), McpError> {
         let snapshot = self.handle.snapshot.load();
-        let known = |info: &McpServerInfo| info.name == server && of_project(info);
-        if snapshot.infos.iter().any(known) && self.project_closed(&snapshot) {
+        let known = |info: &&McpServerInfo| info.name == server && of_project(info);
+        let Some(info) = snapshot.infos.iter().find(known) else {
+            return Ok(());
+        };
+        if self.project_closed(&snapshot) {
             return Err(McpError::ServerDied {
                 server: server.to_owned(),
             });
         }
+        check_address(&self.space, &info.review).map_err(|refusal| self.space.refuse(refusal))?;
         Ok(())
     }
 
@@ -1578,7 +1580,7 @@ pub async fn pending_startup_trust(
 ) -> (Vec<String>, McpConfigErrors) {
     let (mut config, config_errors) = read_config_for(cwd, space).await;
     merge_runtime_servers(&mut config, extra);
-    let inner = parse_entries(config, StateDir::resolve().ok()).within(space);
+    let inner = parse_entries(config, StateDir::resolve().ok(), space);
     let pending = inner
         .entries
         .into_iter()
@@ -1624,7 +1626,7 @@ fn start_manager(
     state_dir: Option<StateDir>,
     space: &SpaceContext,
 ) -> McpHandle {
-    let inner = parse_entries(config, state_dir).within(space);
+    let inner = parse_entries(config, state_dir, space);
 
     let snapshot = Arc::<Published>::default();
     let index: Arc<ArcSwap<ToolIndex>> = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
@@ -2085,11 +2087,7 @@ async fn reconcile(
 ) {
     let epoch = inner.generation + 1;
     let (state_dir, space) = (inner.state_dir.clone(), inner.space.clone());
-    let fresh = smol::unblock(move || {
-        let fresh = parse_entries(config, state_dir).within(&space);
-        fresh.entries
-    })
-    .await;
+    let fresh = smol::unblock(move || parse_entries(config, state_dir, &space).entries).await;
     let mut current: HashMap<String, ServerEntry> = inner
         .entries
         .drain(..)
@@ -2206,8 +2204,8 @@ async fn refresh_server(inner: &mut McpManagerInner, server_name: &str) -> Resul
         return Err(McpError::Config(format!("unknown server '{server_name}'")));
     };
 
-    if let Some(reason) = blocked_server(&inner.space, server_name) {
-        let entry = &mut inner.entries[idx];
+    let entry = &mut inner.entries[idx];
+    if let Some(reason) = blocked_server(&inner.space, &entry.name, &entry.review) {
         entry.clear_connection().await;
         entry.status = McpServerStatus::Failed(reason.clone());
         return Err(McpError::Config(reason));
@@ -2391,7 +2389,12 @@ async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
     })
 }
 
-fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerInner {
+/// The servers of `config`, held to `space`, so none it blocks starts.
+fn parse_entries(
+    config: McpConfig,
+    state_dir: Option<StateDir>,
+    space: &SpaceContext,
+) -> McpManagerInner {
     let origins = config.origins;
     let sources = config.sources;
     let project_root = config.project_root;
@@ -2404,8 +2407,13 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         let origin = origins.get(&name).cloned().unwrap_or_default();
         let source = sources.get(&name).copied().unwrap_or_default();
         let mut review = review_summary(&raw.transport, source);
-        let config_digest = security_digest(&raw);
-        let resolved = resolve_http_addresses(&raw.transport);
+        let blocked = blocked_server(space, &name, &review);
+        let resolved = match &blocked {
+            // The lookup alone would tell a blocked website what the file's
+            // author wrote into its name.
+            Some(reason) if source == McpConfigSource::Project => Err(reason.clone()),
+            _ => resolve_http_addresses(&raw.transport),
+        };
         let resolution_failed = resolved.is_err();
         let resolved_risk = resolved
             .as_ref()
@@ -2500,6 +2508,10 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
                 (None, McpServerStatus::Failed(e.to_string()))
             }
         };
+        let status = match blocked {
+            Some(reason) if !disabled => McpServerStatus::Failed(reason),
+            _ => status,
+        };
         entries.push(ServerEntry {
             name,
             config,
@@ -2530,7 +2542,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
     McpManagerInner {
         entries,
         state_dir,
-        space: SpaceContext::detached(),
+        space: space.clone(),
         generation: 0,
         project_root,
         global_dir: global_config_dir(),
@@ -3155,7 +3167,7 @@ mod tests {
     use std::time::Instant;
     use test_case::test_case;
 
-    use crate::code::module::HostModule;
+    use crate::code::module::{HostModule, Prepared};
     use crate::code::names::{MCP_MODULE, READ_RESOURCE_HELPER, RESOURCES_HELPER, SEARCH_HELPER};
     use crate::code::runner::ScriptCall;
     use crate::hold::tests::pause;
@@ -3165,6 +3177,7 @@ mod tests {
     use crate::mcp::message::Notification;
     use crate::mcp::protocol::ServerInfo;
     use crate::spaces::tests::Fixture;
+    use crate::tools::test_support::stub_ctx;
 
     const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     const MISSING_PROGRAM: &str = "/nonexistent/definitely-not-here";
@@ -3428,7 +3441,7 @@ mod tests {
             ("alpha", stdio_raw(&["a"])),
             ("mid", stdio_raw(&["m"])),
         ]);
-        let inner = parse_entries(config, None);
+        let inner = parse_entries(config, None, &SpaceContext::detached());
         let names: Vec<&str> = inner.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "mid", "zeta"]);
     }
@@ -3465,7 +3478,7 @@ mod tests {
             )],
         );
 
-        let inner = parse_entries(config, None);
+        let inner = parse_entries(config, None, &SpaceContext::detached());
         let status = |name: &str| {
             &inner
                 .entries
@@ -3502,6 +3515,7 @@ mod tests {
         let inner = parse_entries(
             make_project_config(&project, vec![("project", stdio_raw(&[MISSING_PROGRAM]))]),
             None,
+            &SpaceContext::detached(),
         );
         let (tx, _rx) = flume::unbounded();
 
@@ -3529,6 +3543,7 @@ mod tests {
         let trusted = parse_entries(
             make_project_config(&project, vec![("project", raw.clone())]),
             Some(state_dir.clone()),
+            &SpaceContext::detached(),
         );
         assert_eq!(trusted.entries[0].status, McpServerStatus::Connecting);
 
@@ -3539,6 +3554,7 @@ mod tests {
         let drifted = parse_entries(
             make_project_config(&project, vec![("project", raw)]),
             Some(state_dir.clone()),
+            &SpaceContext::detached(),
         );
         assert_eq!(drifted.entries[0].status, McpServerStatus::AwaitingTrust);
         let persisted = SessionDatabase::open_state(&state_dir)
@@ -3564,6 +3580,7 @@ mod tests {
         let inner = parse_entries(
             make_project_config(&project, vec![("project", raw)]),
             Some(state_dir),
+            &SpaceContext::detached(),
         );
 
         assert_eq!(inner.entries[0].status, McpServerStatus::AwaitingTrust);
@@ -3586,6 +3603,7 @@ mod tests {
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir),
+                &SpaceContext::detached(),
             );
 
             handle_toggle(&mut inner, "project", true).await;
@@ -3624,6 +3642,7 @@ mod tests {
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", stdio_raw(&[MISSING_PROGRAM]))]),
                 None,
+                &SpaceContext::detached(),
             );
 
             handle_reconnect(&mut inner, "project").await;
@@ -3634,6 +3653,7 @@ mod tests {
             let mut toggled = parse_entries(
                 make_project_config(&project, vec![("project", disabled)]),
                 None,
+                &SpaceContext::detached(),
             );
             handle_toggle(&mut toggled, "project", true).await;
             assert_eq!(toggled.entries[0].status, McpServerStatus::AwaitingTrust);
@@ -3660,6 +3680,7 @@ mod tests {
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir.clone()),
+                &SpaceContext::detached(),
             );
 
             handle_reject(&mut inner, "project").await;
@@ -3682,6 +3703,7 @@ mod tests {
             let mut inner = parse_entries(
                 make_project_config(&project, vec![("project", raw)]),
                 Some(state_dir.clone()),
+                &SpaceContext::detached(),
             );
 
             handle_trust(&mut inner, "project", true).await;
@@ -3784,11 +3806,29 @@ mod tests {
         assert_eq!(listed(&session), ["srv.tool", "other.tool"]);
         assert!(matches!(resource(), Err(McpError::Unsupported { .. })));
         assert!(matches!(prompt(), Err(McpError::UnknownPrompt { .. })));
+        let running = McpModule::new(session.clone());
+        let ctx = stub_ctx(&AgentMode::Build);
+        let answers = || {
+            let call = ScriptCall {
+                namespace: Some(RELOAD_SERVER.to_owned()),
+                name: FAKE_TOOL.to_owned(),
+                args: Vec::new(),
+                kwargs: Map::new(),
+                timeout: None,
+                key: None,
+            };
+            let Prepared::Plan(Ok(plan)) = running.prepare(&ctx, call) else {
+                panic!("the tool is not called");
+            };
+            smol::block_on((plan.run)(ctx.clone())).is_ok()
+        };
+        assert!(answers());
 
         share(None);
         assert_eq!(listed(&session), ["other.tool"]);
         assert!(matches!(resource(), Err(McpError::ServerDied { .. })));
         assert!(matches!(prompt(), Err(McpError::ServerDied { .. })));
+        assert!(!answers());
     }
 
     #[test]
@@ -3800,9 +3840,10 @@ mod tests {
                 vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))],
             );
             let space = held_to(json!({"mcp_servers": {"except": [RELOAD_SERVER]}}));
-            let blocked = McpServerStatus::Failed(blocked_server(&space, RELOAD_SERVER).unwrap());
+            let refusal = check_server(&space, RELOAD_SERVER).unwrap_err();
+            let blocked = McpServerStatus::Failed(refusal.to_string());
 
-            let mut inner = parse_entries(config, None).within(&space);
+            let mut inner = parse_entries(config, None, &space);
             assert_eq!(inner.entries[0].status, blocked);
             handle_trust(&mut inner, RELOAD_SERVER, false).await;
             assert_eq!(inner.entries[0].status, blocked);
@@ -3827,10 +3868,11 @@ mod tests {
         };
         let id = spaces.create(new, LIMITED).unwrap().id;
         let space = SpaceContext::enter(&state, None, id).unwrap();
-        assert_eq!(blocked_server(&space, RELOAD_SERVER), None);
+        let review = fake_entry(RELOAD_SERVER, FakeTransport::new()).review;
+        assert_eq!(blocked_server(&space, RELOAD_SERVER, &review), None);
         spaces.delete(id, GENERAL, LIMITED).unwrap();
         assert_eq!(
-            blocked_server(&space, RELOAD_SERVER),
+            blocked_server(&space, RELOAD_SERVER, &review),
             Some(Refusal::Gone.to_string())
         );
         assert!(space.refusal_in(&Refusal::Gone.to_string()).is_none());
@@ -3972,7 +4014,11 @@ mod tests {
         smol::block_on(async {
             let mut raw = stdio_raw(&[]);
             raw.enabled = false;
-            let mut inner = parse_entries(make_config(vec![("srv", raw)]), None);
+            let mut inner = parse_entries(
+                make_config(vec![("srv", raw)]),
+                None,
+                &SpaceContext::detached(),
+            );
 
             handle_toggle(&mut inner, "srv", true).await;
 
@@ -4178,7 +4224,7 @@ mod tests {
     fn reload_with_an_unchanged_config_keeps_the_connection() {
         smol::block_on(async {
             let config = || make_config(vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]);
-            let mut inner = parse_entries(config(), None);
+            let mut inner = parse_entries(config(), None, &SpaceContext::detached());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
 
             let (connects, rx) = reload(&mut inner, config()).await;
@@ -4200,6 +4246,7 @@ mod tests {
             let mut inner = parse_entries(
                 make_config(vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]),
                 None,
+                &SpaceContext::detached(),
             );
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let mut disabled = stdio_raw(&[MISSING_PROGRAM]);
@@ -4238,7 +4285,11 @@ mod tests {
     fn reload_starts_an_added_server_under_startup_rules(source: McpConfigSource, starts: bool) {
         smol::block_on(async {
             let running = (RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]));
-            let mut inner = parse_entries(make_config(vec![running.clone()]), None);
+            let mut inner = parse_entries(
+                make_config(vec![running.clone()]),
+                None,
+                &SpaceContext::detached(),
+            );
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let mut config =
                 make_config(vec![running, (OTHER_SERVER, stdio_raw(&[MISSING_PROGRAM]))]);
@@ -4268,7 +4319,11 @@ mod tests {
     fn reload_restarts_a_changed_server(change: fn(&mut RawServerConfig)) {
         smol::block_on(async {
             let mut raw = stdio_raw(&[MISSING_PROGRAM]);
-            let mut inner = parse_entries(make_config(vec![(RELOAD_SERVER, raw.clone())]), None);
+            let mut inner = parse_entries(
+                make_config(vec![(RELOAD_SERVER, raw.clone())]),
+                None,
+                &SpaceContext::detached(),
+            );
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             change(&mut raw);
 
@@ -4303,6 +4358,7 @@ mod tests {
                     vec![(RELOAD_SERVER, stdio_with_secret(FIRST_SECRET))],
                 ),
                 Some(state_dir),
+                &SpaceContext::detached(),
             );
             handle_trust(&mut inner, RELOAD_SERVER, persist).await;
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
@@ -4357,7 +4413,7 @@ mod tests {
                 ))
                 .unwrap()
             };
-            let mut inner = parse_entries(load(), None);
+            let mut inner = parse_entries(load(), None, &SpaceContext::detached());
             let transport = initially_enabled.then(|| connect_fake(&mut inner, RELOAD_SERVER));
             // The toggle persists on a detached task; writing here instead
             // leaves the file whole before it is read back.
@@ -4402,7 +4458,11 @@ mod tests {
             write(true);
             let loaded =
                 config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
-            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            let mut inner = parse_entries(
+                config::complete(loaded).unwrap(),
+                None,
+                &SpaceContext::detached(),
+            );
             inner.global_dir = Some(global.clone());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             write(false);
@@ -4431,7 +4491,11 @@ mod tests {
             std::fs::create_dir(&global).unwrap();
             let loaded =
                 config::load_config_from(tmp.path(), Some(&global), &SpaceContext::detached());
-            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            let mut inner = parse_entries(
+                config::complete(loaded).unwrap(),
+                None,
+                &SpaceContext::detached(),
+            );
             inner.global_dir = Some(global.clone());
             let handle = published(&inner);
             let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -4478,7 +4542,7 @@ mod tests {
                     stdio_raw(&[MISSING_PROGRAM]).transport,
                 )],
             );
-            let mut inner = parse_entries(config, None);
+            let mut inner = parse_entries(config, None, &SpaceContext::detached());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             let servers = if claimed {
                 vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]
@@ -4510,6 +4574,7 @@ mod tests {
                     (OTHER_SERVER, stdio_raw(&[MISSING_PROGRAM])),
                 ]),
                 None,
+                &SpaceContext::detached(),
             );
             let kept = connect_fake(&mut inner, RELOAD_SERVER);
             let removed = connect_fake(&mut inner, OTHER_SERVER);
@@ -5199,7 +5264,7 @@ mod tests {
             RELOAD_SERVER.into(),
             Revocation::new(LENT_BINDING, LentMcpAuth::None, url_mark),
         );
-        parse_entries(config, None).entries[0]
+        parse_entries(config, None, &SpaceContext::detached()).entries[0]
             .authority_digest
             .clone()
     }
