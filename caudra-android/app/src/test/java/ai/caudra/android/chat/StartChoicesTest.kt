@@ -50,6 +50,32 @@ class StartChoicesTest {
         assertTrue(choices.controls(LAPTOP, catalog).options.all { it.current == NODE_DEFAULT })
     }
 
+    @Test fun aSessionLikeTheLastStartsWithWhatThatOneRan() {
+        choices.choose(HOME, catalog, EFFORT_OPTION, "low")
+        val ran = memoryChoices()
+        ran.choose(HOME, catalog, MODEL_OPTION, "b/two")
+        ran.choose(HOME, catalog, EFFORT_OPTION, "high")
+        ran.choose(HOME, catalog, PERMISSIONS_OPTION, "yolo")
+        choices.used(HOME, "self/1", ran.controls(HOME, catalog))
+
+        val like = choices.like("self/1")
+        assertEquals("YOLO (elevated) · two · high", like.controls(HOME, catalog).startSummary)
+        assertEquals("one · low · Permissions: Default", choices.controls(HOME, catalog).startSummary)
+        assertEquals("one · low · Permissions: Default", choices.like("self/2").controls(HOME, catalog).startSummary)
+        assertEquals("one · low · Permissions: Default", choices.like(null).controls(HOME, catalog).startSummary)
+
+        like.choose(HOME, catalog, PERMISSIONS_OPTION, NODE_DEFAULT)
+        like.choose(HOME, catalog, MODEL_OPTION, "a/one")
+        assertEquals("one · low · Permissions: Default", like.controls(HOME, catalog).startSummary)
+        assertEquals("one · low · Permissions: Default", choices.like("self/1").controls(HOME, catalog).startSummary)
+
+        choices.used(HOME, "self/1", ran.controls(HOME, catalog))
+        val lost = choices.like("self/1")
+        lost.forgetLast()
+        assertEquals("one · low · Permissions: Default", lost.controls(HOME, catalog).startSummary)
+        assertEquals("one · low · Permissions: Default", choices.like("self/1").controls(HOME, catalog).startSummary)
+    }
+
     @Test fun aMissingModelFallsBackAndReturnsWithTheCatalog() {
         choices.choose(HOME, catalog, MODEL_OPTION, "b/two")
         val without = choices.controls(HOME, catalog("a/one")).option(MODEL_OPTION)!!

@@ -983,10 +983,12 @@ internal class ChatController(
     private suspend fun places(requireChoice: Boolean = false) {
         val catalog = catalog(link.machine) { link.request(GET, it) }
         val found = if (catalog.places.any { it.node == SELF_NODE }) catalog.places else home() + catalog.places
+        val last = recent?.let(catalog::forSession)
+        if (target == null && last == null) choices.forgetLast()
         val selected = when {
             requireChoice -> null
             target != null -> found.find { it.key == target }
-            else -> recent?.let(catalog::forSession) ?: found.firstOrNull { it.node == SELF_NODE }
+            else -> last ?: found.firstOrNull { it.node == SELF_NODE }
         }
         if (selected != null) target = selected.key
         val notice = when {

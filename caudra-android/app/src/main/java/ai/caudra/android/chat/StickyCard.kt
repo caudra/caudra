@@ -11,25 +11,41 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.Remeasurement
+import androidx.compose.ui.layout.RemeasurementModifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+
+private val FOLLOW_AGAIN = 72.dp
+private val TURN_BACK = 8.dp
 
 internal val LocalStickyPlace = compositionLocalOf<StickyPlace?> { null }
 
 /** Where a card's title pins: on the bottom-anchored list [viewport] shows, below the [top] that the titles around it take up. */
 internal class StickyPlace(val viewport: StickyViewport, val top: () -> Int = { 0 })
 
-internal class StickyViewport(private val list: LazyListState) {
+internal class StickyViewport(private val list: LazyListState) : RemeasurementModifier {
     var coordinates: LayoutCoordinates? = null
+    private var remeasurement: Remeasurement? = null
+    private var newest: Any? = null
+    private var fromEnd = 0
     val height get() = coordinates?.size?.height ?: 0
 
     fun position(card: LayoutCoordinates): Int? = coordinates?.takeIf { it.isAttached && card.isAttached }?.localPositionOf(card, Offset.Zero)?.y?.roundToInt()
@@ -40,6 +56,68 @@ internal class StickyViewport(private val list: LazyListState) {
         val fromEnd = layout.viewportSize.height - y - 1
         val row = layout.visibleItemsInfo.firstOrNull { fromEnd in it.offset until it.offset + it.size } ?: return
         list.requestScrollToItem(row.index, shift - lost - row.offset)
+    }
+
+    /** Leaves what the reader sees in place when a row at the end gets [grown] pixels taller, unless the list follows its end. */
+    fun grow(grown: Int) = shift(maxOf(grown, 0))
+
+    /** Does the same when rows arrive or change below the newest row the reader sees, which the list would anchor to its end. */
+    fun settle() {
+        val rows = list.layoutInfo.visibleItemsInfo
+        val end = rows.firstOrNull()?.takeIf { it.index == 0 }
+        val pushed = if (end == null) 0 else rows.find { it.key == newest }?.let { it.offset - end.offset - fromEnd } ?: 0
+        val next = rows.getOrNull(1)?.takeIf { end != null }
+        newest = next?.key
+        fromEnd = if (next != null && end != null) next.offset - end.offset else 0
+        shift(pushed)
+    }
+
+    private fun shift(pixels: Int) {
+        if (pixels == 0 || !list.canScrollBackward) return
+        list.dispatchRawDelta(pixels.toFloat())
+        remeasurement?.forceRemeasure()
+    }
+
+    override fun onRemeasurementAvailable(remeasurement: Remeasurement) {
+        this.remeasurement = remeasurement
+    }
+}
+
+/** Follows a running list's end again once the reader's own scroll toward it stops close by. A scroll the other way never does. */
+@Composable
+internal fun rememberFollowAgain(list: LazyListState, running: Boolean): NestedScrollConnection {
+    val scope = rememberCoroutineScope()
+    val near = with(LocalDensity.current) { FOLLOW_AGAIN.roundToPx() }
+    val slip = with(LocalDensity.current) { TURN_BACK.toPx() }
+    val live by rememberUpdatedState(running)
+    return remember(list, near, slip) {
+        object : NestedScrollConnection {
+            private var towardEnd = 0f
+
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                towardEnd = (towardEnd - available.y).coerceIn(-slip, slip)
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val close = list.firstVisibleItemIndex == 0 || list.firstVisibleItemIndex == 1 && list.firstVisibleItemScrollOffset <= near
+                if (live && towardEnd > 0 && close && list.canScrollBackward) scope.launch { list.animateScrollToItem(0) }
+                towardEnd = 0f
+                return Velocity.Zero
+            }
+        }
+    }
+}
+
+/** Holds the reader's place in the frame that draws the growth. The list itself would place its rows one frame later, which shows as a jump. */
+@Composable
+internal fun Modifier.growsInPlace(): Modifier {
+    val viewport = LocalStickyPlace.current?.viewport ?: return this
+    val height = remember(viewport) { intArrayOf(0) }
+    return onGloballyPositioned { row ->
+        val grown = if (height[0] == 0) 0 else row.size.height - height[0]
+        height[0] = row.size.height
+        viewport.grow(grown)
     }
 }
 

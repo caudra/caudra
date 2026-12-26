@@ -5,6 +5,7 @@ import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.ChatScreen
 import ai.caudra.android.chat.Draft
 import ai.caudra.android.chat.Incognito
+import ai.caudra.android.chat.NEW_DRAFT
 import ai.caudra.android.computers.COMPUTERS
 import ai.caudra.android.computers.Computers
 import ai.caudra.android.files.ProjectFiles
@@ -174,7 +175,12 @@ class MainActivity : GuardedActivity() {
         if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         if (incoming.action == shortcutAction) {
             setIntent(Intent(Intent.ACTION_MAIN))
-            incoming.getStringExtra(SHORTCUT_ID)?.let(model::openShortcut)
+            incoming.getStringExtra(SHORTCUT_ID)?.let { model.openShortcut(it, incoming.getStringExtra(Intent.EXTRA_PROCESS_TEXT).orEmpty()) }
+            return
+        }
+        if (incoming.action == Intent.ACTION_ASSIST) {
+            setIntent(Intent(Intent.ACTION_MAIN))
+            model.openShortcut(NEW_SESSION)
             return
         }
         if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
@@ -376,7 +382,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
             if (conversation == null) ProjectFiles(browser, checkout, draft = { text ->
                 if (model.state.value.active == server) {
                     val drafts = model.drafts(server).messages
-                    val route = "new:${checkout.key}"
+                    val route = NEW_DRAFT + checkout.key
                     try {
                         drafts[route] = mergeShare(drafts[route] ?: Draft(), Draft(text))
                         destinationKey = checkout.key
@@ -431,6 +437,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
             }
             val row = if (beginning != null) null else state.shortcutSession(link.id)
             if (state.offline || (beginning == null && row == null)) {
+                if (selected == "") draftGeneration++
                 val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this hub."
                 Toast.makeText(model.getApplication(), message, Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
@@ -511,7 +518,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     if (tab == Tab.Home && selected == null && !menu && state.link == null && !state.offline && state.sessions != null) {
         NotificationSetup(model.push, name) { overlay = Overlay.Notifications }
     }
-    val start: (String?) -> Unit = { destinationKey = it; begin = null; selected = "" }
+    val start: (String?) -> Unit = { destinationKey = it; begin = null; selected = ""; draftGeneration++ }
     val select: (Tab) -> Unit = { tab = it; selected = null; fromInbox = false }
     BackHandler(tab != Tab.Home || conversation != null) {
         if (conversation != null) close() else select(Tab.Home)
