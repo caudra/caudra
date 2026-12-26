@@ -389,9 +389,10 @@ pub(super) fn settle(
 ) -> Result<(), SpaceError> {
     MailQueue::open(store)?.hold(&opened.agent, opened.session)?;
     let database = SessionDatabase::open_state(store)?;
-    let spaces = database.spaces();
-    let space = spaces.session_space(opened.session)?.unwrap_or(space);
-    spaces.follow_sessions(node, &[(opened.session, space)].into())
+    database.spaces().atomically(|spaces| {
+        let space = spaces.session_space(opened.session)?.unwrap_or(space);
+        spaces.follow_sessions(node, &[(opened.session, space)].into())
+    })
 }
 
 /// Asks `node`'s host, as the agent host held by `controller`, to open the
