@@ -4584,9 +4584,13 @@ mod tests {
 
         /// Asks the hub as its owner.
         fn ask(&self, request: MailCommand) -> smol::Task<CommandAnswer> {
+            self.ask_as(MailActor::Owner, request)
+        }
+
+        fn ask_as(&self, actor: MailActor, request: MailCommand) -> smol::Task<CommandAnswer> {
             let router = self.caller.connection.router.clone();
             let command = MailCommand::As {
-                actor: MailActor::Owner,
+                actor,
                 request: Box::new(request),
             };
             smol::spawn(async move { router.command(node(HUB), command).await })
@@ -5848,6 +5852,33 @@ mod tests {
         assert_eq!(receipt.recipients[0].handle.as_deref(), Some(FULL_ALIAS));
         let with = LogChannel::With { handle: to.into() };
         assert_eq!(fixture.owner_log(with).len(), 1);
+    }
+
+    /// The owner and a session in General share a script's keys, so what the
+    /// session repeats may have gone to another space.
+    #[test]
+    fn a_repeat_from_general_names_no_session_of_another_space() {
+        let fixture = Divided::new();
+        let send = MailCommand::Send {
+            from: LABEL.into(),
+            to: ALIAS.into(),
+            text: TEXT.into(),
+            key: Some(RETRY_KEY.into()),
+            quiet: false,
+        };
+        let sent = fixture.ask(send.clone());
+        fixture.owner.take();
+        let sent = receipt_of(smol::block_on(sent));
+        let session = MailActor::Session {
+            session: fixture.caller.route.session,
+            space: GENERAL,
+        };
+
+        let repeated = receipt_of(smol::block_on(fixture.ask_as(session, send)));
+
+        assert_eq!(repeated.message_id, sent.message_id);
+        assert_eq!(sent.recipients[0].title, NAME);
+        assert_eq!(repeated.recipients[0].title, handle_address(ALIAS));
     }
 
     #[test]

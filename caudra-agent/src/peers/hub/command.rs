@@ -195,6 +195,13 @@ impl<S: MailStore> MailRouter<S> {
                 let tree = lock(&router.state).tree().unwrap_or_default();
                 show_recipients(&tree, &mut receipt, destinations);
             }
+            // A repeat may answer for what the owner sent to another space.
+            for (recipient, destination) in receipt.recipients.iter_mut().zip(destinations) {
+                let space = destination.space.unwrap_or(GENERAL);
+                if sender.viewer.is_some_and(|viewer| viewer != space) {
+                    recipient.title = handle_address(&named.handle);
+                }
+            }
             untargeted(receipt)
         };
         let now = (router.options.clock)();
@@ -643,8 +650,7 @@ impl<S: MailStore> RouterState<S> {
             .alias_for(Some(viewer), &named.handle, named.agent)
             .map_err(QueueRefusal::Store)?;
         let home = split_scoped(&key).0;
-        let own = home == viewer;
-        let reached = own || self.authorize(&target, delivery).is_ok();
+        let reached = home == viewer || self.authorize(&target, delivery).is_ok();
         let holder = self.alias_holder(&key).filter(|_| reached);
         let route = match (bound, &holder) {
             (Bound::Any, _) | (Bound::Saved(_), None) => target.clone(),
@@ -680,7 +686,7 @@ impl<S: MailStore> RouterState<S> {
         let destination = Destination {
             target: self.qualified(&target, Some(viewer)),
             session: recipient.session.clone(),
-            title: holder.filter(|_| own).map_or(handle, |peer| peer.name),
+            title: holder.map_or(handle, |peer| peer.name),
             handle: recipient.handle.clone(),
             node: None,
             space: (space != GENERAL).then_some(space),
