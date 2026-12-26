@@ -38,7 +38,7 @@ use caudra_config::decisions::{
     DecisionFeature as FeatureSetting, DecisionFeatures, DecisionPreset, DecisionProtocol,
     DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
-use caudra_config::limits::{LimitPart, ModelUse, Refusal};
+use caudra_config::limits::{LevelOwner, LimitPart, ModelUse, Refusal};
 use caudra_config::named_endpoint::KeySource;
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
 use caudra_config::spaces::{Price, SpaceContext};
@@ -60,7 +60,7 @@ use caudra_storage::decision_log::{
     StatsThresholds,
 };
 use caudra_storage::endpoint_usage::UsageClass;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::SessionError;
 use caudra_storage::spaces::SpaceSpend;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
@@ -803,6 +803,13 @@ impl Decisions {
         self
     }
 
+    /// The space whose content alone the engine may read, once there is
+    /// another one.
+    pub(crate) fn own_space(&self) -> Option<SpaceId> {
+        let view = self.1.as_ref()?.held();
+        view.tree().is_divided().then(|| view.space())
+    }
+
     pub fn config(&self) -> &DecisionsConfig {
         &self.0.config
     }
@@ -915,14 +922,27 @@ impl Decisions {
         feature.mode(&self.0.config.features)
     }
 
-    /// Whether `feature` runs: it is on, and the space allows the model.
+    /// Whether `feature` runs: it is on, and the space allows the model. Where
+    /// it does not, enforced Auto screening finds the model unavailable, and so
+    /// does enforced content screening unless a space decided to go without:
+    /// an agent never takes a guard from its child.
     pub fn enabled(&self, feature: &DecisionFeature) -> bool {
         self.configured(feature)
             && self.1.as_ref().is_none_or(|space| {
-                space.held().limits().allows(
-                    LimitPart::Model(ModelUse::Decision),
-                    &self.spec(self.model()),
-                )
+                let model = LimitPart::Model(ModelUse::Decision);
+                match space.held().limits().check(model, &self.spec(self.model())) {
+                    Ok(()) => true,
+                    Err(blocked) => {
+                        *self.mode(feature) == FeatureMode::Enforce
+                            && match feature {
+                                DecisionFeature::AutoScreening => true,
+                                DecisionFeature::ContentScreening => {
+                                    !matches!(blocked.by, LevelOwner::Space { .. })
+                                }
+                                _ => false,
+                            }
+                    }
+                }
             })
     }
 
@@ -1720,6 +1740,7 @@ mod tests {
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionThresholds, DecisionsConfig,
         FeatureMode, RawDecisionsConfig,
     };
+    use caudra_config::limits::LevelOwner;
     use caudra_config::spaces::{Price, SpaceContext};
     use caudra_decision::wire::{
         MAX_IMAGE_BYTES, MAX_IMAGE_ID_CHARS, MAX_IMAGES, MAX_REQUEST_BYTES, MAX_STATE_CHARS,
@@ -3761,15 +3782,25 @@ mod tests {
         assert!(requests.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn a_blocked_model_turns_its_features_off() {
+    #[test_case(LevelOwner::Space { id: GENERAL, name: ENDPOINT_NAME.into() }, false; "by_its_space")]
+    #[test_case(LevelOwner::Task(ENDPOINT_NAME.into()), true; "by_the_agent_that_started_it")]
+    fn a_blocked_model_leaves_only_enforced_screening_on(by: LevelOwner, screens: bool) {
         let root = tempfile::tempdir().unwrap();
-        let (service, requests) = answering(root.path());
+        let (mut service, requests) = answering(root.path());
+        let features = &mut Arc::get_mut(&mut service.0).unwrap().config.features;
+        features.content_screening = FeatureMode::Enforce;
         let limits = json!({"models": {"decisions": {"only": []}}});
         let space = SpaceContext::detached()
-            .with_limits(ENDPOINT_NAME, serde_json::from_value(limits).unwrap())
+            .with_level(by, serde_json::from_value(limits).unwrap())
             .unwrap();
-        assert!(smol::block_on(ask_advice(&service.in_space(&space))).is_none());
+        let service = service.in_space(&space);
+        assert!(smol::block_on(ask_advice(&service)).is_none());
+        assert!(service.enabled(&DecisionFeature::AutoScreening));
+        assert_eq!(service.enabled(&DecisionFeature::ContentScreening), screens);
+        let context = DecisionContext::default();
+        let screening = smol::block_on(service.screen_content(SCREENED_TEXT, &context, &|_| {}));
+        let withheld = matches!(screening, Screening::Withheld { .. });
+        assert_eq!(withheld, screens);
         assert!(requests.lock().unwrap().is_empty());
     }
 

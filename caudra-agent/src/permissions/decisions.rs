@@ -580,6 +580,7 @@ mod tests {
     use async_trait::async_trait;
     use caudra_config::decisions::{AutoRestriction, DecisionEndpoint, DecisionProtocol};
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionsConfig, ToolKey};
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
@@ -755,6 +756,29 @@ mod tests {
             );
             let calls = service.calls.load(Ordering::Relaxed);
             assert!(calls == 1 || (may_time_out_before_dispatch && calls == 0));
+        });
+    }
+
+    #[test]
+    fn auto_asks_where_the_decision_model_is_blocked() {
+        smol::block_on(async {
+            let service = service(
+                Behavior::Probability(0.0),
+                FeatureMode::Enforce,
+                FeatureMode::Off,
+                false,
+            );
+            let limits = json!({"models": {"decisions": {"only": []}}});
+            let space = SpaceContext::detached()
+                .with_limits(FIRST_COMMAND, serde_json::from_value(limits).unwrap())
+                .unwrap();
+            let manager = default_mgr();
+            manager.enter(&space);
+            manager.set_session_mode(Some(PermissionMode::Auto));
+            manager.set_decisions(Some(service.decisions));
+            let run = enforce_shell_without_prompt(&manager, &[FIRST_COMMAND], false).await;
+            assert!(run.is_err());
+            assert_eq!(service.calls.load(Ordering::Relaxed), 0);
         });
     }
 
