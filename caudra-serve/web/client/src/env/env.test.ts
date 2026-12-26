@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import type { HostRow, HubEntry, HubEnvReply } from "@/env/api"
-import { EXPIRED, heldConflict, timeLeft } from "@/env/text"
+import { envClient, type HostRow, type HubEntry, type HubEnvReply } from "@/env/api"
+import { EXPIRED, forwardingDetail, heldConflict, SOURCE_LABELS, timeLeft } from "@/env/text"
 import { changesOf, planOf, rowsOf, switchesOf } from "@/headless/use-hub-assignments"
 import { entryGroups, inUse, siblingsOf, usesByDefault } from "@/headless/use-hub-env"
 import { envRefusal, hostGroups, setOps } from "@/headless/use-node-env"
@@ -115,6 +115,14 @@ test("host variables group by whether they are forwarded, filtered by name", () 
     ["unforwardable", ["BASH_ENV"]],
   ])
   expect(hostGroups(rows, "aws").flatMap(([, shown]) => shown.map((row) => row.name))).toEqual(["AWS_REGION"])
+})
+
+test("an older node tells of a variable that only the .env file of a project sets", async () => {
+  const row: HostRow = { name: "API_URL", source: "project_env_file", forwarding: { state: "unforwardable", detail: "project_env_file" } }
+  const reply = { revision: "1", set: [], pass: [], host: [row], remembered: [], session_secrets: [], lent: [] }
+  const client = envClient(async () => Response.json(reply), { getItem: () => null, setItem: () => {}, removeItem: () => {} })
+  expect((await client.read(GPU)).host).toEqual([row])
+  expect([SOURCE_LABELS[row.source], forwardingDetail(row.forwarding)]).toEqual(["Project .env", "Only the project's .env sets it"])
 })
 
 test("a session secret says how long it has left", () => {
