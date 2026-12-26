@@ -33,6 +33,7 @@ import {
   type Signals,
 } from "@/sessions/send-to"
 import type { Source, WorktreeFile } from "@/sessions/source"
+import type { SpaceId } from "@/spaces/api"
 import { candidatePlace } from "@/spaces/place"
 import { TEST_PAGE } from "@/test/page"
 import { CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
@@ -214,9 +215,15 @@ test("a candidate names the space of its session, unless that is General, whiche
   })
 })
 
-test("a candidate whose project moved names the space it is in now, not the one an older list showed", () => {
-  const app = store([{ ...APP, sessions: [{ ...CHOSEN, space: RELEASE }] }])
-  app.setState({ spaces: TEST_SPACES, known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } } })
+test("a candidate whose project moved names the space it is in now, not the one an older list or another machine showed", () => {
+  const listing = (space: SpaceId) => [{ ...APP, sessions: [{ ...CHOSEN, space }] }]
+  const app = store(listing(RELEASE))
+  app.setState({
+    spaces: TEST_SPACES,
+    known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } },
+    nodeListing: { kind: "listed", nodes: [LINKED_MACHINE] },
+    nodeProjects: { [OTHER_NODE]: listing(CLIENT) },
+  })
 
   const [candidate] = ranked(app.getState(), FILE, SIGNALS)
 

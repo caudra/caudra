@@ -193,8 +193,8 @@ function knownSessions(state: RankState, gone: ReadonlySet<string>): ListedSessi
     for (const project of projectsOf(state, node) ?? []) {
       for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) {
         const row = rows.get(session.id)
-        if (row) rows.set(row.id, { ...row, space: session.space })
-        else add(projectRow(session, node))
+        if (!row) add(projectRow(session, node))
+        else if (projectNode(state, nodeOf(row)) === node) rows.set(row.id, { ...row, space: session.space })
       }
     }
   }

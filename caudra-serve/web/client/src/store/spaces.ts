@@ -100,11 +100,11 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
       },
       hearSpaces: () => {
         void refreshSpaces()
-        const { group, space, search, archived, hearSessions, searchSessions, showArchived } = get()
+        const { group, space, search, archived, archiveLoading, hearSessions, searchSessions, showArchived } = get()
         hearSessions(group === null ? SELF_NODE : nodeOf(group))
         if (space === null) return
         if (search !== null) void searchSessions(search.words)
-        if (archived !== null) void showArchived()
+        if (archived !== null || archiveLoading) void showArchived()
       },
       spaceOffers: {},
       askSpaceOffer: async (session, space) => {

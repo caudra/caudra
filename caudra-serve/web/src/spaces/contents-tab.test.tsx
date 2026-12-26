@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 
 import { buttonNamed, changeElsewhere, choose, click, menuOf, offeredBy, openSpaces, openTab, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
-import { GENERAL, SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
+import { GENERAL, SPACE_ITEMS_PATH, SPACES_PATH, STALE, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
 import {
   belongsTo,
@@ -19,6 +19,7 @@ import {
   sharedItems,
   sharedWith,
   SHARES_BROWSER,
+  SPACE_CHANGED,
   SPACE_GONE,
   STOP_SHARING,
   stoppedSharing,
@@ -26,7 +27,7 @@ import {
 } from "@/spaces/text"
 import { NO_COMPUTERS } from "@/store/computers"
 import { testNodeId } from "@/test/ids"
-import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
+import { CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
 const READ_HERE = `${belongsTo("Caudra")} · read only`
 
@@ -154,6 +155,26 @@ test.each<[string, Partial<SpaceItem>]>([
   hub.items = { revision: 13, items: [{ ...CAUDRA_PROJECT, ...same }] }
   await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
   expect(shows("space-changed")).toBe(true)
+})
+
+test.each([SPACES_PATH, SPACE_ITEMS_PATH])("an item moves only as the user saw it while %j fails, and both lists are read again when that is too old", async (path) => {
+  const hub = holding([CAUDRA_PROJECT])
+  const { store } = await openContents(hub)
+  await pick(CAUDRA_PROJECT, MOVE_ITEM)
+  await choose(testId("space-item-into"), "Client")
+  hub.write = (sent) => (sent.revision === '"13"' ? saves(CLIENT)(sent) : refused(STALE, { error: SPACE_CHANGED, kind: "stale_revision" }))
+  hub.down = [path]
+  hub.items = { revision: 13, items: [{ ...CAUDRA_PROJECT, home: CAUDRA }] }
+  await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
+  await act(async () => store.getState().refreshSpaceItems())
+  await pause()
+  expect([testId("space-edit-failed")?.textContent, saveButton().disabled]).toEqual([SPACE_CHANGED, true])
+
+  hub.down = []
+  await click(buttonNamed(TRY_AGAIN))
+  await pause()
+  await pause()
+  expect([shows("space-edit-failed"), shows("space-changed"), saveButton().disabled]).toEqual([false, true, false])
 })
 
 test("a chosen space that is gone is said in the dialog alone, until another is chosen", async () => {

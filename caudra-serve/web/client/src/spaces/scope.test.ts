@@ -138,6 +138,18 @@ test("an open search and the archive of a picked space lose what moved out of it
   expect(shown()).toEqual([[], []])
 })
 
+test("the archive of a picked space that still loads when the spaces change shows what the space holds then", async () => {
+  const { listSessions, store } = load(browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) }).storage)
+  const before = Promise.withResolvers<SessionPage>()
+  listSessions.mockReturnValueOnce(before.promise).mockResolvedValue({ sessions: [], nextCursor: null })
+  const loading = store.getState().showArchived()
+  store.getState().hearSpaces()
+  before.resolve({ sessions: [LISTED], nextCursor: null })
+  await loading
+  await settled()
+  expect(store.getState().archived).toEqual([])
+})
+
 test("a page without a picked space reads no spaces to list the sessions", async () => {
   const { hub, listSessions, store } = load(browser().storage)
 

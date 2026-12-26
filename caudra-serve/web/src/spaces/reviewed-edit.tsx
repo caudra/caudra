@@ -47,6 +47,9 @@ export interface ReviewedEdit {
   retry: () => void
 }
 
+/** Whether the user picked what `edit` moves or shares from the items that the page lists beside the spaces. */
+const picksItems = (edit: SpaceEdit | null) => edit?.kind === "hold" || (edit?.kind === "create" && (edit.space.projects ?? []).length > 0)
+
 /**
  * Previews `edit` a moment after its last change, and saves it once the preview of that very draft is back. Null is a
  * draft with nothing to save. Callers build `edit` from the spaces in the store, so a change elsewhere makes it anew
@@ -55,8 +58,11 @@ export interface ReviewedEdit {
  */
 export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Written) => void, leave: (written: Written) => void, base?: unknown): ReviewedEdit {
   const client = useApp((state) => state.spacesClient)
-  const revision = useApp((state) => state.spaces?.revision)
+  const ofItems = picksItems(edit)
+  // Each list is read by itself and can fail to load, so the older one says what the user saw.
+  const revision = useApp(({ spaces, spaceItems }) => (ofItems && spaces && spaceItems && spaceItems.revision < spaces.revision ? spaceItems : spaces)?.revision)
   const reread = useApp((state) => state.refreshSpaces)
+  const rereadItems = useApp((state) => state.refreshSpaceItems)
   const checkSignIn = useApp((state) => state.refresh)
   const [opened] = useState(() => JSON.stringify(base))
   const [attempt, setAttempt] = useState(0)
@@ -83,7 +89,7 @@ export function useReviewedEdit(edit: SpaceEdit | null, onSaved: (written: Writt
     })
     if (message === null) return
     if (!open.current) toast.error(message)
-    if (status === GONE || status === STALE) await reread()
+    if (status === GONE || status === STALE) await Promise.all([reread(), ofItems && rereadItems()])
     fail(message)
   }
 
