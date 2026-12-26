@@ -1056,13 +1056,13 @@ fn focused_space(tabs: &[SessionTab], focused: usize) -> Option<SpaceId> {
 
 /// The space a restart has to name to go on where the focused tab worked. A
 /// saved session is reopened in its own, and General alone needs no name. A
-/// database that does not answer stops no restart: the space of the tab is
-/// named then, which is right for a saved session too.
+/// database that does not answer stops no restart: a tab with a message counts
+/// as saved then.
 fn space_to_name(tabs: &[SessionTab], focused: usize, storage: &StateDir) -> Option<SpaceId> {
     let space = focused_space(tabs, focused)?;
     let named = needs_its_space(tabs, storage).unwrap_or_else(|error| {
         tracing::warn!(%error, "could not read whether a restart has to name its space");
-        space != GENERAL
+        space != GENERAL && tabs.iter().all(|tab| tab.session.messages().is_empty())
     });
     named.then_some(space)
 }
@@ -2423,13 +2423,14 @@ fn exit_report(summary: &ExitSummary, rich: bool) -> String {
 mod tests {
     use super::*;
     use crate::cmd::load_config;
+    use caudra_agent::History;
     use caudra_agent::engine::run_in_process;
     use caudra_agent::permissions::pattern_recognition::{
         CandidateEvidence, InvocationOutcome, ObservationProvenance, SupportCount,
     };
     use caudra_agent::projects;
     use caudra_config::RawConfig;
-    use caudra_providers::{HistoryItem, HistoryItemKind};
+    use caudra_providers::{HistoryItem, HistoryItemKind, Message};
     use caudra_storage::id::{AgentId, ItemId, MessageId};
     use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::permission_patterns::{
@@ -2458,6 +2459,7 @@ mod tests {
 
     const TEST_MODEL: &str = "test/model";
     const TEST_CWD: &str = "/tmp";
+    const PROMPT: &str = "Fix the parser";
     const PATTERN_TEST_WAIT: Duration = Duration::from_secs(10);
     const NAMED: &str = "named";
     const OUTER_SPACE: &str = "Caudra";
@@ -3268,18 +3270,25 @@ mod tests {
         assert_eq!(space, named.then_some(spaces.outer));
     }
 
-    #[test]
-    fn a_restart_names_the_space_of_the_tab_without_a_database() {
+    #[test_case(false; "nothing_was_said")]
+    #[test_case(true; "a_tab_holds_a_message")]
+    fn a_restart_without_a_database_names_the_space_of_an_empty_tab(said: bool) {
         let spaces = Divided::new(DecidedBy::Operator);
-        let tabs = [spaces.outer, GENERAL].map(|space| {
+        let mut tabs = [spaces.outer, GENERAL].map(|space| {
             fresh_tab(TEST_MODEL, &spaces.folder, Some(space), &spaces.storage).unwrap()
         });
+        if said {
+            let prompt = Message::user(PROMPT.into());
+            tabs[1]
+                .session
+                .replace_messages(History::new(vec![prompt]).into_items());
+        }
         let broken = StateDir::from_path(spaces.storage.path().with_file_name("broken"));
         fs::create_dir_all(broken.path().join(SESSIONS_DB_FILE)).unwrap();
 
         let named = [0, 1].map(|focused| space_to_name(&tabs, focused, &broken));
 
-        assert_eq!(named, [Some(spaces.outer), None]);
+        assert_eq!(named, [(!said).then_some(spaces.outer), None]);
     }
 
     #[test]
@@ -4498,7 +4507,7 @@ mod tests {
         use test_case::test_case;
 
         use super::super::{add_groups, join_launch_groups, reserve_launch_name, subscribe_launch};
-        use super::{TEST_CWD, TEST_MODEL};
+        use super::{PROMPT, TEST_CWD, TEST_MODEL};
 
         const LAUNCH_NAME: &str = "ci-watcher";
         const LAUNCH_HANDLE: &str = "peer_ci-watcher";
@@ -4506,7 +4515,6 @@ mod tests {
         const STORED_TOPIC: &str = "deploy";
         const LAUNCH_GROUP: &str = "reviewers";
         const STORED_GROUP: &str = "auditors";
-        const RESUMED_PROMPT: &str = "Fix the parser";
 
         fn peer_host(directory: &TempDir) -> PeerHost {
             PeerHost::start_in(directory.path().to_owned(), Arc::default()).unwrap()
@@ -4519,7 +4527,7 @@ mod tests {
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             if resumed {
                 session.replace_messages(
-                    History::new(vec![Message::user(RESUMED_PROMPT.into())]).into_items(),
+                    History::new(vec![Message::user(PROMPT.into())]).into_items(),
                 );
             }
             let title = session.title.clone();
