@@ -19,7 +19,7 @@ use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, SpaceError};
 
 use super::matching::evidence;
-use super::sync::merge_candidates;
+use super::sync::{awaits_answer, merge_candidates};
 use super::{
     BoundFolder, BoundFolders, Folder, ProjectsError, bound, keeper_home, open, project_kind,
     refused, sweep_registry,
@@ -196,7 +196,9 @@ pub(crate) fn move_to_space(
 /// Puts the tree that `hub` sent in place of this machine's own, and then runs
 /// `with` in the same transaction, so that a project it takes from the hub is
 /// in its space from the start. A project that changes its space takes its
-/// sessions and memory collections along, as in [`move_to_space`]. The secrets
+/// sessions and memory collections along, as in [`move_to_space`]. One that
+/// still [`awaits_answer`] moves alone, because the hub knows its id from
+/// elsewhere, and an agent there may have taken it from a marker. The secrets
 /// of a space that is gone follow once all of that is committed. A tree that is
 /// refused is refused before anything looks at the sessions. Blocks on storage
 /// and on git.
@@ -222,12 +224,19 @@ where
     } else {
         SessionsByFolder::new()
     };
+    let registry = database.project_registry();
     let value = spaces.atomically(|spaces| {
         for (project, space) in spaces.install(hub, sent)? {
+            if registry
+                .get(project)?
+                .is_some_and(|known| awaits_answer(&known))
+            {
+                continue;
+            }
             let former = own.home(ItemKind::Project, &project.to_string());
             bring_along(database, &sessions, project, former, space, HUB_ACTOR)?;
         }
-        with(&database.project_registry())
+        with(&registry)
     })?;
     if let Some(config) = config {
         hand_over_leftovers(database, config);

@@ -83,6 +83,7 @@ Caudra writes the marker only on request. Commit it for other checkouts or sync 
 
 - Sessions in subfolders of a marked plain folder use its project.
 - The marker binds only when [`auto_bind`](#how-a-folder-binds) is on, you own the folder, and the project's root commits do not contradict the folder's. Otherwise Caudra only suggests the project. A marker binding is never confirmed.
+- On a node that a [hub](#hubs-and-nodes) manages, a project that the node first meets in a marker belongs to the space it has on the hub. If the hub does not know the project, it belongs to `General` until you move it.
 - Caudra ignores a marker that does not hold exactly one `id`, with a warning.
 - `--marker` refuses to replace a marker that names another project. Add `--force` to replace it.
 

@@ -332,7 +332,7 @@ fn decide(
         let owner = owner(database, state, folder)?;
         let home = owner.unwrap_or(space);
         let mut decision = match marked {
-            Some(project) => by_marker(registry, project, &fingerprint, home, auto_bind, now)?,
+            Some(project) => by_marker(database, project, &fingerprint, home, auto_bind, now)?,
             None => by_evidence(registry, &fingerprint, home, auto_bind)?,
         };
         if let (Some(owner), Some(project)) = (owner, decision.project)
@@ -464,15 +464,18 @@ fn by_evidence(
 /// project even before any registry knows it. A marker can ship with any
 /// repository, so it binds only what `auto_bind` and ownership allow and
 /// never against the project's root commits, and only a checkout of this
-/// machine's user adopts an id no registry knows.
+/// machine's user adopts an id no registry knows. Such a project belongs to
+/// `space`, unless a hub manages this machine. Then only the hub says where it
+/// belongs, because it may know the project.
 fn by_marker(
-    registry: &ProjectRegistry<'_>,
+    database: &SessionDatabase,
     project: ProjectId,
     fingerprint: &Fingerprint,
     space: SpaceId,
     auto_bind: bool,
     now: u64,
 ) -> Result<Decision, ProjectsError> {
+    let registry = &database.project_registry();
     let known = registry.get(project)?.is_some();
     if !known {
         if !fingerprint.trusted {
@@ -493,7 +496,13 @@ fn by_marker(
             revision: ADOPTED_REVISION,
             synced: false,
         })?;
-        registry.place(project, space)?;
+        let hub = database
+            .spaces()
+            .managed_by()
+            .map_err(ProjectRegistryError::from)?;
+        if hub.is_none() {
+            registry.place(project, space)?;
+        }
     }
     let project = registry.canonical(project)?;
     let binds = auto_bind && fingerprint.trusted && !contradicted(registry, project, fingerprint)?;

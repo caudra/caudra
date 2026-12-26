@@ -781,7 +781,7 @@ impl NodeProjects {
         let told = told(&database, applied)?;
         let unsynced: Vec<ProjectRecord> = unsynced
             .into_iter()
-            .filter(|record| issued_here(record) && !skip.contains(&record.id) && told(record.id))
+            .filter(|record| awaits_answer(record) && !skip.contains(&record.id) && told(record.id))
             .take(MAX_OFFERED)
             .collect();
         if unsynced.is_empty() {
@@ -1039,9 +1039,10 @@ fn keep(
     Ok(())
 }
 
-/// Whether this machine issued `record`, itself or from a checkout's marker.
-fn issued_here(record: &ProjectRecord) -> bool {
-    [LOCAL_NODE, MARKER_ISSUER].contains(&record.issued_by.as_str())
+/// Whether this machine issued `record`, itself or from a checkout's marker,
+/// and no hub answered its offer yet.
+pub(super) fn awaits_answer(record: &ProjectRecord) -> bool {
+    !record.synced && [LOCAL_NODE, MARKER_ISSUER].contains(&record.issued_by.as_str())
 }
 
 /// The projects a folder of this machine's own user is bound to.
@@ -1082,9 +1083,11 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::super::marker::write_marker;
     use super::super::resolve::Resolver;
     use super::*;
     use crate::StoredSession;
+    use crate::engine::run_in_process;
     use crate::spaces::tests::space;
 
     const HUB: &str = "hub";
@@ -1293,6 +1296,19 @@ mod tests {
     fn home(state: &StateDir, project: ProjectId) -> SpaceId {
         let tree = open(state).unwrap().spaces().tree().unwrap();
         tree.home(ItemKind::Project, &project.to_string())
+    }
+
+    /// Saves a session of `space` that works in `cwd`.
+    fn session_in(state: &StateDir, cwd: &Path, space: SpaceId) -> SessionId {
+        let mut session = StoredSession::new(MODEL, cwd.to_str().unwrap());
+        session.set_space(Some(space));
+        open(state).unwrap().save(&session, None).unwrap();
+        session.id
+    }
+
+    fn space_of(state: &StateDir, session: SessionId) -> Option<SpaceId> {
+        let database = open(state).unwrap();
+        database.spaces().session_space(session).unwrap()
     }
 
     fn canonical(state: &StateDir, project: ProjectId) -> ProjectId {
@@ -1703,6 +1719,54 @@ mod tests {
         assert_eq!(fixture.hub.review(own).unwrap(), candidates);
     }
 
+    /// An agent can write a marker above its folder, or clone a repository that
+    /// has one, with the id of a project the machine never held.
+    #[test_case(|fixture, theirs| fixture.hub_clone(theirs, true) ; "of_another_space")]
+    #[test_case(|fixture, _| fixture.hub_project(REMOTE) ; "that_never_left_general")]
+    fn a_marker_with_a_project_of_the_hub_moves_neither_it_nor_a_session(
+        project: fn(&Fixture, SpaceId) -> ProjectId,
+    ) {
+        run_in_process();
+        let fixture = Fixture::new();
+        let [ours, theirs] = [FIRST, SECOND].map(|name| space(&fixture.hub_state, name));
+        let project = project(&fixture, theirs);
+        let node = fixture.node(NODE_A);
+        link(&fixture.hub, NODE_A, &node);
+        let state = fixture.state(NODE_A);
+        let marked = fixture.folder(NODE_A, FIRST);
+        let cwd = marked.join(SECOND);
+        fs::create_dir(&cwd).unwrap();
+        let resolver = Resolver::new(state.clone(), true);
+        assert_eq!(resolver.project_at(&cwd, ours, NOW), None);
+        let session = session_in(&state, &cwd, ours);
+
+        write_marker(&marked, project, false).unwrap();
+        resolver.project_at(&cwd, ours, NOW);
+        link(&fixture.hub, NODE_A, &node);
+
+        assert_eq!(space_of(&state, session), Some(ours));
+        assert_eq!(home(&state, project), home(&fixture.hub_state, project));
+    }
+
+    /// Somebody opened a checkout with its marker on the hub before.
+    #[test]
+    fn linking_moves_no_session_with_a_project_the_hub_has_already() {
+        run_in_process();
+        let fixture = Fixture::new();
+        let theirs = space(&fixture.hub_state, FIRST);
+        let state = fixture.state(NODE_A);
+        let project = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let session = session_in(&state, &fixture.folder(NODE_A, FIRST), GENERAL);
+        let checkout = fixture.folder(HUB, FIRST);
+        write_marker(&checkout, project, false).unwrap();
+        Resolver::new(fixture.hub_state.clone(), true).project_at(&checkout, theirs, NOW);
+
+        link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+
+        assert_eq!(home(&state, project), theirs);
+        assert_eq!(space_of(&state, session), Some(GENERAL));
+    }
+
     #[test]
     fn a_match_in_the_heir_of_a_deleted_space_takes_a_project_offered_in_it() {
         let fixture = Fixture::new();
@@ -1848,11 +1912,8 @@ mod tests {
     fn a_node_tells_the_space_of_each_conversation_of_an_agent() {
         let fixture = Fixture::new();
         let state = fixture.state(NODE_A);
-        let cwd = state.persistent_path().to_str().unwrap();
         let agents = [GENERAL, space(&state, FIRST)].map(|space| {
-            let mut session = StoredSession::new(MODEL, cwd);
-            session.set_space(Some(space));
-            open(&state).unwrap().save(&session, None).unwrap();
+            let session = session_in(&state, state.persistent_path(), space);
             let agent = WokenAgent {
                 id: &AgentId::generate(),
                 generation: 1,
@@ -1861,9 +1922,9 @@ mod tests {
                 limits: &Limits::default(),
             };
             MailJournal::open(&state)
-                .and_then(|mut journal| journal.bind_session(&agent, &session.id, NOW))
+                .and_then(|mut journal| journal.bind_session(&agent, &session, NOW))
                 .unwrap();
-            (session.id, space)
+            (session, space)
         });
 
         let told = fixture

@@ -1052,8 +1052,10 @@ mod tests {
         let hub = HubProjects::open(&hub_state).unwrap();
         let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
         let offered = node.offer(&BTreeSet::new(), false).unwrap();
-        hub.offer(MACHINE, &offered, &BTreeMap::new(), START)
+        let answers = hub
+            .offer(MACHINE, &offered, &BTreeMap::new(), START)
             .unwrap();
+        node.take(&answers[0], None, START).unwrap();
         let install = || {
             let (ProjectsFrame::Spaces(tree), _) = hub.spaces(MACHINE, START).unwrap() else {
                 panic!("a hub sends its spaces first");
