@@ -40,7 +40,9 @@ use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
 use crate::prompt_queue::QUEUE_CHANGED;
 use crate::server::{ALREADY_OPEN, Open, TabParams};
 use crate::tabs::{Publication, TAB_SESSION, TabChannel, TabOpen};
-use crate::test_support::{FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC, client_space};
+use crate::test_support::{
+    FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC, client_space, in_general,
+};
 use crate::translate::META_NAMESPACE;
 use crate::turn::{DELIVERY_STEER, META_DELIVERY};
 
@@ -934,13 +936,10 @@ fn a_natively_opened_session_shows_its_clients_no_prompt_its_native_client_sends
         let host = Host::start();
         let mut client = host.connect();
         let (cwd, script) = client.project(PROJECT);
-        let attachment = smol::block_on(host.host.open_native(
-            Open::New {
-                cwd: cwd.clone(),
-                space: GENERAL,
-            },
-            TabParams::default(),
-        ))
+        let attachment = smol::block_on(
+            host.host
+                .open_native(in_general(&cwd), TabParams::default()),
+        )
         .unwrap();
         let sid = json!(attachment.events.snapshot.session_id.unwrap().to_string());
         client.reopen(methods::SESSION_RESUME, &sid, &cwd);

@@ -51,6 +51,8 @@ pub use manage::{
 };
 pub use marker::{MARKER_PATH, write_marker};
 
+#[cfg(debug_assertions)]
+use crate::engine::run_in_process;
 use matching::evidence;
 use resolve::Resolver;
 
@@ -67,6 +69,8 @@ const MARKER_ISSUER: &str = "marker";
 /// The revision of a project taken under an id issued elsewhere.
 const ADOPTED_REVISION: u64 = 1;
 pub(crate) const GIT_MARKER: &str = ".git";
+#[cfg(debug_assertions)]
+pub const CLIENT_SPACE: &str = "Client";
 const UNKNOWN_NAME: &str = "no project named";
 const AMBIGUOUS_NAME: &str = "more than one project is named";
 const CHOOSE_ID: &str = "choose an id";
@@ -177,6 +181,23 @@ pub fn bind(
     by: DecidedBy,
 ) -> Result<ProjectMatch, ProjectsError> {
     bind_with_marker(state, cwd, project, by, None)
+}
+
+/// Makes the space [`CLIENT_SPACE`] with a project of that name, which `folder` is bound to, for
+/// tests: no session of another space may work in `folder` then.
+#[cfg(debug_assertions)]
+pub fn client_space(state: &StateDir, folder: &Path) -> SpaceId {
+    run_in_process();
+    let database = open(state).unwrap();
+    let space = database.spaces().made(CLIENT_SPACE);
+    let registry = database.project_registry();
+    let project = registry
+        .create(CLIENT_SPACE, ProjectKind::Folder, LOCAL_NODE, false)
+        .unwrap()
+        .id;
+    registry.place(project, space).unwrap();
+    bind(state, folder, project, DecidedBy::Operator).unwrap();
+    space
 }
 
 fn bind_with_marker(

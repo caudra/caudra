@@ -918,6 +918,7 @@ mod tests {
         WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
     };
     use caudra_agent::peers::ReleaseWhen;
+    use caudra_agent::projects::client_space;
     #[cfg(unix)]
     use caudra_agent::session::control::{
         ForkDraft, ForkedSession, HostFork, HostImplemented, QueuedMessage,
@@ -991,9 +992,7 @@ mod tests {
     use crate::event_loop::canonical_cwd;
     use crate::event_loop::config_reload::tests::tab_roots_only;
     #[cfg(unix)]
-    use crate::event_loop::tests::{
-        captured_plan_action, change_general, client_space, plan_spawn_context,
-    };
+    use crate::event_loop::tests::{captured_plan_action, change_general, plan_spawn_context};
     use crate::event_loop::tests::{
         drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
