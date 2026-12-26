@@ -773,7 +773,7 @@ mod tests {
     async fn store_listing(addresses: Vec<HubAddress>) -> (LinkStore, tempfile::TempDir) {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
-        store.save_pin(&pin(addresses)).await.unwrap();
+        store.pair_pin(&pin(addresses)).await.unwrap();
         (store, state)
     }
 

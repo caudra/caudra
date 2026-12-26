@@ -392,15 +392,18 @@ impl HubTrust {
         Ok(Self::decode(self.file.load()?.data.as_deref())?.hubs)
     }
 
-    /// Saves `pin`, keeping the management of a pin saved before. A new pin
-    /// enrolls as its own management asks, in the same write, except that
-    /// one asking to manage while another hub manages stays operational.
+    /// Saves `pin` over the one saved before, keeping its management. Fails
+    /// `Authentication` once [`Self::remove`] took that one away, so a link
+    /// still up never brings a hub back.
     pub fn save(&self, pin: &HubPin) -> Result<()> {
         self.store(pin, false)
     }
 
-    /// Saves `pin` as [`Self::save`] does, as a new invitation pairs it: a
-    /// pin of a hub that removed this node starts over as a new one.
+    /// Saves `pin` as a new invitation pairs it, adding it when no pin of
+    /// the hub was saved before or the hub removed this node, and otherwise
+    /// as [`Self::save`] does. A pin it adds enrolls as its own management
+    /// asks, in the same write, except that one asking to manage while
+    /// another hub manages stays operational.
     pub fn pair(&self, pin: &HubPin) -> Result<()> {
         self.store(pin, true)
     }
@@ -427,6 +430,8 @@ impl HubTrust {
                     management: old.management,
                     ..pin.clone()
                 };
+            } else if !pairing {
+                return Err(LinkError::Authentication);
             } else {
                 let management = match pin.management {
                     Management::Managing if registry.managed() => Management::Operational,
@@ -736,7 +741,7 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         for id in ids {
-            trust.save(&pin(id, Management::Operational)).unwrap();
+            trust.pair(&pin(id, Management::Operational)).unwrap();
         }
         (directory, trust)
     }
@@ -772,6 +777,20 @@ mod tests {
         assert_eq!(managements(&trust), [Management::OptedOut]);
     }
 
+    /// A link that read the pin before `caudra link remove` took it away
+    /// saves it after.
+    #[test]
+    fn a_late_save_never_brings_a_removed_hub_back() {
+        let (_directory, trust) = trusting(&[FIRST]);
+        let read = trust.list().unwrap().remove(0);
+        assert!(trust.remove(FIRST).unwrap());
+
+        let saved = trust.save(&read);
+
+        assert!(matches!(saved, Err(LinkError::Authentication)));
+        assert_eq!(trust.list().unwrap(), []);
+    }
+
     #[test_case(SECOND, Management::Managing, &[Management::Operational, Management::Managing] ; "managing_takes_it_from_the_other")]
     #[test_case(FIRST, Management::OptedOut, &[Management::OptedOut, Management::Operational] ; "opting_out_leaves_the_others")]
     fn at_most_one_hub_manages(id: &str, management: Management, expected: &[Management]) {
@@ -803,10 +822,10 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         for management in before {
-            trust.save(&pin(FIRST, *management)).unwrap();
+            trust.pair(&pin(FIRST, *management)).unwrap();
         }
 
-        trust.save(&pin(SECOND, asked)).unwrap();
+        trust.pair(&pin(SECOND, asked)).unwrap();
 
         assert_eq!(managements(&trust).last(), Some(&expected));
     }
@@ -816,7 +835,7 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         let managing = pin(FIRST, Management::Managing);
-        trust.save(&managing).unwrap();
+        trust.pair(&managing).unwrap();
 
         trust
             .revoke(&managing.identity.ed25519_public, NOW_MS)
@@ -836,7 +855,7 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         let managing = pin(FIRST, Management::Managing);
-        trust.save(&managing).unwrap();
+        trust.pair(&managing).unwrap();
 
         trust
             .mark_removed(
@@ -868,7 +887,7 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         let first = pin(FIRST, Management::Operational);
-        trust.save(&first).unwrap();
+        trust.pair(&first).unwrap();
         trust
             .pair(&HubPin {
                 created_at: NOW_MS,
@@ -1034,7 +1053,7 @@ mod tests {
         let hub = hub_id(&trust, FIRST);
         let enrollment = trust.enrollment(&hub, NOW_MS).unwrap().unwrap();
         if pairing {
-            trust.save(&pin(UNKNOWN, Management::Operational)).unwrap();
+            trust.pair(&pin(UNKNOWN, Management::Operational)).unwrap();
         } else {
             trust.remove(SECOND).unwrap();
         }
@@ -1070,7 +1089,7 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         trust
-            .save(&HubPin {
+            .pair(&HubPin {
                 expires_at: Some(NOW_MS),
                 ..pin(FIRST, Management::Managing)
             })
@@ -1102,7 +1121,7 @@ mod tests {
         trust.set_management(FIRST, Management::Managing).unwrap();
         let before = tenure(&trust);
 
-        trust.save(&pin(SECOND, Management::Operational)).unwrap();
+        trust.pair(&pin(SECOND, Management::Operational)).unwrap();
         trust.set_management(FIRST, Management::Managing).unwrap();
 
         assert!(before.is_some());
@@ -1114,12 +1133,12 @@ mod tests {
         let directory = private_directory();
         let trust = HubTrust::open(directory.path()).unwrap();
         let managing = pin(FIRST, Management::Managing);
-        trust.save(&managing).unwrap();
+        trust.pair(&managing).unwrap();
         let before = tenure(&trust).unwrap();
 
         trust.remove(FIRST).unwrap();
         assert_eq!(tenure(&trust), None);
-        trust.save(&managing).unwrap();
+        trust.pair(&managing).unwrap();
 
         assert_ne!(tenure(&trust).unwrap(), before);
     }

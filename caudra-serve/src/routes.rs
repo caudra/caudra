@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
+use caudra_files::scm::engine::MERGE_LIMITS;
 use caudra_integrations::Hub;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
@@ -149,6 +150,9 @@ pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
 /// first installs Caudra takes tens of seconds.
 const CHANGE_BUDGET: Duration = Duration::from_secs(10 * 60);
 const MEDIA_READ_BUDGET: Duration = Duration::from_secs(30);
+/// The longest any other read holds its connection open. The slowest, a merge, waits for its place
+/// in the git engine for as long as it may then run.
+const READ_BUDGET: Duration = MERGE_LIMITS.time.saturating_mul(2);
 /// The headers a node's reply keeps on the hub's origin: none of them
 /// redirects the browser, stores anything on the origin or clears it.
 const NODE_REPLY_HEADERS: [HeaderName; 25] = [
@@ -615,12 +619,12 @@ async fn delivered(
     let answered = async {
         match addressed(nodes, class, caller, request).await {
             Ok((node, request)) => {
-                let reply = if matches!(*request.method(), Method::GET | Method::HEAD)
-                    && request.uri().path().starts_with(media::PREFIX)
-                {
-                    media_read(node, request).await
-                } else {
+                let reply = if !matches!(*request.method(), Method::GET | Method::HEAD) {
                     node.http(request).await
+                } else if request.uri().path().starts_with(media::PREFIX) {
+                    read(node, request, MEDIA_READ_BUDGET).await
+                } else {
+                    read(node, request, READ_BUDGET).await
                 };
                 let keys = audit
                     .as_ref()
@@ -642,19 +646,21 @@ async fn delivered(
     response
 }
 
-async fn media_read(node: Arc<dyn Node>, request: Request) -> Response {
+/// What `node` answers a read, whose connection it holds open for up to `budget` until the reply
+/// is sent.
+async fn read(node: Arc<dyn Node>, request: Request, budget: Duration) -> Response {
     let started = Instant::now();
     let head = request.method() == Method::HEAD;
     let hold = request
         .extensions()
         .get::<Lifetime>()
-        .map(|lifetime| lifetime.hold(MEDIA_READ_BUDGET));
+        .map(|lifetime| lifetime.hold(budget));
     let reply = node.http(request).await;
     tracing::debug!(
         head,
         status = reply.status().as_u16(),
         elapsed_ms = started.elapsed().as_millis(),
-        "received media headers"
+        "received the headers of a read"
     );
     match hold {
         Some(hold) if !head && reply.status().is_success() => reply.map(|body| hold.through(body)),
@@ -1764,9 +1770,9 @@ mod tests {
         }
     }
 
-    struct SlowMedia;
+    struct SlowBody;
 
-    impl Node for SlowMedia {
+    impl Node for SlowBody {
         fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
             None
         }
@@ -1784,15 +1790,20 @@ mod tests {
         }
     }
 
-    #[test_case(Method::GET, true; "a_slow_image")]
-    #[test_case(Method::HEAD, false; "metadata_has_no_body")]
+    #[test_case(Method::GET, format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}"), true; "a_slow_image")]
+    #[test_case(Method::HEAD, format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}"), false; "metadata_has_no_body")]
+    #[test_case(Method::GET, SELF_PROJECTS.to_owned(), true; "another_slow_read")]
     #[tokio::test(start_paused = true)]
-    async fn a_media_read_on_an_aged_connection_drains_after_its_body(method: Method, held: bool) {
-        let nodes = Nodes::of_self(Arc::new(SlowMedia));
+    async fn a_read_on_an_aged_connection_drains_after_its_body(
+        method: Method,
+        uri: String,
+        held: bool,
+    ) {
+        let nodes = Nodes::of_self(Arc::new(SlowBody));
         let lifetime = Lifetime::starting_now(CONNECTION_LIFETIME);
         let request = Request::builder()
             .method(method)
-            .uri(format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}"))
+            .uri(uri)
             .extension(lifetime.clone())
             .body(Body::empty())
             .unwrap();
@@ -1817,9 +1828,9 @@ mod tests {
             .unwrap();
     }
 
-    struct SlowChange;
+    struct SlowAnswer;
 
-    impl Node for SlowChange {
+    impl Node for SlowAnswer {
         fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
             None
         }
@@ -1833,11 +1844,13 @@ mod tests {
         }
     }
 
+    #[test_case(Method::GET; "get")]
+    #[test_case(Method::HEAD; "head")]
     #[test_case(Method::POST; "post")]
     #[test_case(Method::DELETE; "delete")]
     #[tokio::test(start_paused = true)]
-    async fn a_slow_change_on_an_aged_connection_drains_after_its_answer(method: Method) {
-        let nodes = Nodes::of_self(Arc::new(SlowChange));
+    async fn a_slow_request_on_an_aged_connection_drains_after_its_answer(method: Method) {
+        let nodes = Nodes::of_self(Arc::new(SlowAnswer));
         let lifetime = Lifetime::starting_now(CONNECTION_LIFETIME);
         let request = Request::builder()
             .method(method)
@@ -1858,6 +1871,7 @@ mod tests {
             () = drained => panic!("the connection drained before the answer"),
         };
         assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+        drop(reply);
         time::timeout(DRAIN_BUDGET * 2, lifetime.drained(DRAIN_BUDGET))
             .await
             .unwrap();

@@ -2122,8 +2122,8 @@ mod tests {
             let root = state.path().canonicalize().unwrap();
             let trust = Arc::new(HubTrust::open(&root).unwrap());
             let managing = pin(MANAGING);
-            trust.save(&managing).unwrap();
-            trust.save(&pin(OTHER)).unwrap();
+            trust.pair(&managing).unwrap();
+            trust.pair(&pin(OTHER)).unwrap();
             trust.set_management(MANAGING, management).unwrap();
             let leases = HubLeases::open(&root, Arc::clone(&trust) as Managers).unwrap();
             Self {

@@ -1308,7 +1308,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     textwrap.dedent(provision_run).strip(), provisioning.strip()
                 )
                 self.assertNotIn("if:", suite_header)
-                self.assertNotIn("continue-on-error:", body)
+                self.assertEqual(
+                    [
+                        step.partition("\n")[0]
+                        for step in steps
+                        if "continue-on-error:" in step
+                    ],
+                    ["name: Upload build timings"] if workflow == "release" else [],
+                )
                 if workflow == "release":
                     self.assertIn("if: runner.os == 'macOS'\n", provision_header)
                     selection = textwrap.dedent("""\
@@ -1602,18 +1609,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         positions = [nix["build"].index(command) for command in swap_commands]
         self.assertEqual(positions, sorted(positions))
 
-    def test_release_prefetches_both_locked_graphs_before_caudra_build(self):
+    def test_release_fetches_and_attributes_every_graph_before_the_long_build(self):
         _, jobs = self.workflow("release")
         commands = (
             "cargo fetch --locked --manifest-path Cargo.toml",
             GUEST_FETCH,
             SYNTAX_GUEST_FETCH,
+            "python3 scripts/build-attribution.py \\",
             (
                 "cargo build --locked --release -p caudra -p caudra-workcell "
                 "--features caudra-serve/web-ui "
                 "--bin caudra --bin js-runtime-smoke --target ${{ matrix.target }}"
             ),
-            "python3 scripts/build-attribution.py \\",
         )
         for job in ("build-linux", "build-other"):
             with self.subTest(job=job):
