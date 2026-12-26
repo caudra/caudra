@@ -9,7 +9,7 @@ import { Switch } from "#web/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
 import type { SpaceId, SpaceItem, SpacesView, SpaceView } from "@/spaces/api"
-import { itemKey, spaceOf } from "@/spaces/model"
+import { itemKey, spaceOf, tickOf } from "@/spaces/model"
 import { CHOOSE_SPACE, TRY_AGAIN } from "@/spaces/text"
 
 export function Group({ title, children, ...props }: { title: string } & ComponentProps<"section">) {
@@ -94,17 +94,18 @@ export function Option({ label, detail, on, turn, testId }: { label: string; det
 }
 
 /** Items to check, each beside the space it is in now. Two of one name there also show their detail, such as the folder
- * of a project. `checked` holds their keys, which count for nothing while `disabled`. */
+ * of a project. `checked` holds their ticks, which count for nothing while `disabled`. */
 export function ItemChecks({ view, items, checked, disabled = false, onChange }: { view: SpacesView; items: SpaceItem[]; checked: string[]; disabled?: boolean; onChange: (checked: string[]) => void }) {
   const isTwin = ({ name, home }: SpaceItem) => items.filter((item) => item.name === name && item.home === home).length > 1
   return (
     <ul className="flex flex-col">
       {items.map((item) => {
         const key = itemKey(item)
+        const tick = tickOf(item)
         return (
           <li key={key}>
             <label className={cn("flex min-h-8 cursor-pointer items-center gap-2 py-1 pointer-coarse:min-h-11", disabled && "cursor-not-allowed opacity-60")}>
-              <Checkbox checked={checked.includes(key) && !disabled} disabled={disabled} onCheckedChange={(on) => onChange(on === true ? [...checked, key] : checked.filter((known) => known !== key))} data-testid="space-item-check" data-item={key} />
+              <Checkbox checked={checked.includes(tick) && !disabled} disabled={disabled} onCheckedChange={(on) => onChange(on === true ? [...checked, tick] : checked.filter((known) => known !== tick))} data-testid="space-item-check" data-item={key} />
               <span className="min-w-0 flex-1 wrap-anywhere">
                 {item.name}
                 {isTwin(item) && <span className="block text-xs text-muted-foreground">{item.detail}</span>}

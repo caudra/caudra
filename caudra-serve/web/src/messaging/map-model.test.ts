@@ -135,6 +135,23 @@ test("hiding wildcards routes each matching topic straight to its subscriber", (
   expect(link?.change).toMatchObject({ action: "unsubscribe", value: EVERY_CI, topic: FAILURES })
 })
 
+test.each([
+  [OPS, "exact"],
+  ["**", `via ${CLIENT}/**`],
+])("a topic leads to who subscribes to %p in a space it is shared with, and to no group there", (pattern, label) => {
+  const inClient = (name: string) => `${CLIENT}/${name}`
+  const [jobs] = snapshot().groups
+  const data = snapshot({
+    participants: [participant(BUILD, HUB, "Hub", { space: CLIENT, topics: [inClient(pattern)] })],
+    topics: [topic(OPS, { also: [inClient(OPS)] })], agents: [], groups: [{ ...jobs!, name: inClient(JOBS), patterns: ["**"] }],
+  })
+  const graph = routingGraph(data, view({ flipped: new Set([machineId(HUB)]) }))
+
+  expect(edge(graph, topicId(OPS), memberId(BUILD))?.label).toBe(label)
+  expect(edge(graph, topicId(OPS), patternId(inClient("**")))).toBeUndefined()
+  expect(graph.nodes.filter(node => node.kind === "topic").map(node => node.ref)).toEqual([OPS])
+})
+
 test("a machine scope keeps its sessions and counts the subscribers outside it", () => {
   const graph = routingGraph(snapshot(), view({ scope: HUB }))
 

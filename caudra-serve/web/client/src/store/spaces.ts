@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { shared } from "@/lib/share"
 import { spacesClient, type LimitEdit, type SpaceId, type SpaceItems, type SpacesClient, type SpacesView, type Written } from "@/spaces/api"
 import { divided, spaceOf } from "@/spaces/model"
 import type { ItemWords } from "@/spaces/text"
@@ -24,7 +25,8 @@ export interface SpacesState {
   refreshSpaceItems: () => Promise<void>
   /** Reads the spaces now and whenever a session stops working, as it spent something, until the returned stop. */
   watchSpaces: () => () => void
-  /** Hears that the spaces changed, which can change what the session list shows. */
+  /** Hears that the spaces changed, which can change what the session list shows, and for a picked space what an open
+   * search and the archive show. */
   hearSpaces: () => void
   /** The tools the server offers as the only ones of a space, once a chat asked, or null for none to show. */
   spaceOffers: Record<SpaceId, string[] | null>
@@ -70,7 +72,7 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
     const refreshSpaces = inOrder(
       client.spaces,
       (spaces) => {
-        set({ spaces, spacesError: null })
+        set({ spaces: shared(get().spaces, spaces), spacesError: null })
         const { space, pickProject } = get()
         if (space !== null && !(divided(spaces) && spaceOf(spaces, space))) pickProject(null)
       },
@@ -98,8 +100,11 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
       },
       hearSpaces: () => {
         void refreshSpaces()
-        const { group, hearSessions } = get()
+        const { group, space, search, archived, hearSessions, searchSessions, showArchived } = get()
         hearSessions(group === null ? SELF_NODE : nodeOf(group))
+        if (space === null) return
+        if (search !== null) void searchSessions(search.words)
+        if (archived !== null) void showArchived()
       },
       spaceOffers: {},
       askSpaceOffer: async (session, space) => {

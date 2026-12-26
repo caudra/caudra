@@ -56,7 +56,9 @@ export type AgentView = {
   conversation: { session: string; generation: number } | null
 }
 
-export type Topic = { name: string; description: string; archived: boolean; revision: number; count: number; latest_ms: number | null }
+/** `also` holds its names in the spaces it is shared with, where its bare name means it. The hub does not list them, so the
+ * page sets them. */
+export type Topic = { name: string; description: string; archived: boolean; revision: number; count: number; latest_ms: number | null; also?: string[] }
 export type WorkGroup = {
   name: string
   patterns: string[]

@@ -17,16 +17,23 @@ export interface PlaceInSpace {
   place: string
 }
 
-/** The home of the picked project, which a list of its sessions leaves unnamed, or General while none is picked. */
-export function pickedHome(state: AppState): SpaceId {
-  const { group } = state
-  return (group && groupProject(group, projectsOf(state, nodeOf(group)) ?? [])?.spaces?.[0]) ?? GENERAL
+/** The home of the picked project, which a list of its sessions leaves unnamed, or General while none is picked. Each row
+ * asks on every change of the store, so nothing looks for it while there is no other space. */
+export function pickedHome(state: Pick<AppState, "group" | "spaces" | "projectTree" | "nodeProjects">): SpaceId {
+  const { group, spaces } = state
+  if (group === null || spaces === null || !divided(spaces)) return GENERAL
+  return groupProject(group, projectsOf(state, nodeOf(group)) ?? [])?.spaces?.[0] ?? GENERAL
+}
+
+/** The home of the project at `cwd` on `node`, as far as the page knows. */
+export function homeAt(state: AppState, node: NodeId, cwd: string): SpaceId | undefined {
+  return checkoutAt(cwd, projectsOf(state, node) ?? [])?.project.spaces?.[0]
 }
 
 /** The space a new chat in `cwd` on `node` opens in, as far as the page knows: the one it asks for, else the home of the
  * project there. */
 export function openingSpace(state: AppState, node: NodeId, cwd: string): SpaceId | undefined {
-  return askedSpace(state, node, cwd) ?? checkoutAt(cwd, projectsOf(state, node) ?? [])?.project.spaces?.[0]
+  return askedSpace(state, node, cwd) ?? homeAt(state, node, cwd)
 }
 
 /** Where `session` works, in a list that leaves the space `unnamed` out. */

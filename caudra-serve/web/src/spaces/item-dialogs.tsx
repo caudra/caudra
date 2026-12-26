@@ -5,8 +5,8 @@ import { Notice } from "#web/components/surfaces/notice"
 import { Choice, Group, ItemChecks, SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
-import { ALL_SPACES, ITEM_KINDS, type Access, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import { isMovable, isReadable, itemKey, proposedAccess } from "@/spaces/model"
+import { ALL_SPACES, ITEM_KINDS, type Access, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView, type Written } from "@/spaces/api"
+import { isMovable, isReadable, proposedAccess, tickOf } from "@/spaces/model"
 import {
   ACCESS,
   ACCESS_NAMES,
@@ -33,6 +33,9 @@ import {
 
 const FIELDS = ["items"]
 const refOf = ({ kind, item }: ItemRef): ItemRef => ({ kind, item })
+/** The change to offer an undo of, or null as soon as a topic or a saved secret is among `items`, as the server refuses to
+ * undo those. */
+const undoable = (items: ItemRef[], { change }: Written) => (items.every(({ kind }) => isMovable(kind)) ? change : null)
 
 interface ItemDialogProps {
   view: SpacesView
@@ -67,9 +70,9 @@ export function ShareItemDialog({ view, item, close }: ItemDialogProps) {
   const into = others.find(({ id }) => id === chosen)
   const review = useReviewedEdit(
     into === undefined ? null : { kind: "hold", id: into.id, items: [refOf(item)], access },
-    ({ change }) => said(sharedItems([item.name], into?.name ?? ""), change),
+    (written) => said(sharedItems([item.name], into?.name ?? ""), undoable([item], written)),
     close,
-    item.shared,
+    [item.home, item.shared],
   )
   const title = shareItemTitle(item.name)
   return (
@@ -83,7 +86,7 @@ export function ShareItemDialog({ view, item, close }: ItemDialogProps) {
 
 export function StopSharingDialog({ space, item, close }: Omit<ItemDialogProps, "view"> & { space: SpaceView }) {
   const said = useSaidSaved()
-  const review = useReviewedEdit({ kind: "hold", id: space.id, items: [refOf(item)], access: null }, ({ change }) => said(stoppedSharing(item.name, space.name), change), close)
+  const review = useReviewedEdit({ kind: "hold", id: space.id, items: [refOf(item)], access: null }, (written) => said(stoppedSharing(item.name, space.name), undoable([item], written)), close)
   return <ReviewedDialog title={stopSharingTitle(item.name, space.name)} action={STOP_SHARING} icon={UnlinkIcon} review={review} close={close} testId="space-item-stop" />
 }
 
@@ -94,15 +97,15 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
   const [checked, setChecked] = useState<string[]>([])
   const [asked, setAsked] = useState<Access | null>(null)
   const offered = items.filter(({ kind, shared }) => (way === "move" ? isMovable(kind) : !shared.some((share) => share.space === space.id)))
-  const ticked = offered.filter((item) => checked.includes(itemKey(item)))
+  const ticked = offered.filter((item) => checked.includes(tickOf(item)))
   const access = asked ?? (ticked.every(({ kind }) => isReadable(kind)) ? proposedAccess(ticked) : "use")
   const isOff = (kind: ItemKind) => way === "share" && access === "read" && !isReadable(kind)
   const chosen = ticked.filter(({ kind }) => !isOff(kind))
   const review = useReviewedEdit(
     chosen.length === 0 ? null : { kind: "hold", id: space.id, items: chosen.map(refOf), access: way === "move" ? "home" : access },
-    ({ change }) => {
+    (written) => {
       const names = chosen.map(({ name }) => name)
-      said(way === "move" ? movedItems(names, space.name) : sharedItems(names, space.name), change)
+      said(way === "move" ? movedItems(names, space.name) : sharedItems(names, space.name), undoable(chosen, written))
     },
     close,
   )

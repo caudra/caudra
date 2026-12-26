@@ -203,7 +203,7 @@ test("a candidate names the space of its session, unless that is General, whiche
   app.setState({
     spaces: TEST_SPACES,
     known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } },
-    projectTree: [{ ...APP, sessions: [CHOSEN, OLDER, { ...VISITED, space: RELEASE }] }],
+    projectTree: [{ ...APP, sessions: [OLDER, { ...VISITED, space: RELEASE }] }],
   })
   const found = foundCandidates([{ id: "found", title: "", cwd: ROOT, time: "", snippet: [], space: CLIENT }], false, new Set())
 
@@ -212,6 +212,15 @@ test("a candidate names the space of its session, unless that is General, whiche
   expect(Object.fromEntries(places)).toMatchObject({
     [CHOSEN.id]: { space: "Client", place: APP.name }, [VISITED.id]: { space: "Release" }, [OLDER.id]: { space: null }, found: { space: "Client" },
   })
+})
+
+test("a candidate whose project moved names the space it is in now, not the one an older list showed", () => {
+  const app = store([{ ...APP, sessions: [{ ...CHOSEN, space: RELEASE }] }])
+  app.setState({ spaces: TEST_SPACES, known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } } })
+
+  const [candidate] = ranked(app.getState(), FILE, SIGNALS)
+
+  expect(candidatePlace(app.getState(), candidate!).space).toBe("Release")
 })
 
 test("only the leading few suggest themselves, and only the latest that rest are listed", () => {

@@ -9,7 +9,7 @@ import type { Draft } from "@/composer/draft"
 import { DEFAULT_EFFORT_NAME } from "#web/composer/pickers"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
-import SessionStarter, { CHOOSE_PLACE } from "#web/sessions/session-starter"
+import SessionStarter, { CHOOSE_PLACE, PROJECT_MOVED } from "#web/sessions/session-starter"
 import { DEFAULT_MODE_NOTE, START_MODE_FEATURE, type FreshWorktree } from "@/sessions/start"
 import type { SpaceId } from "@/spaces/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -231,6 +231,22 @@ test("a chat in a fresh worktree asks for the space that was picked when it was 
   await act(async () => created.resolve(CREATED))
 
   expect(newSession.mock.calls).toEqual([[CREATED.root, undefined, SELF_NODE, PLACEMENT, undefined, RELEASE]])
+})
+
+test("a chat in a fresh worktree waits for another start when its project moves to another space meanwhile", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root, projectTree: [{ ...REPO, spaces: [CLIENT] }] })
+  const created = Promise.withResolvers<typeof CREATED>()
+  act(() => store.setState({ spaces: TEST_SPACES, freshWorktree: () => created.promise }))
+  toggle(container)
+  await start(container)
+  act(() => store.setState({ projectTree: [{ ...REPO, worktrees: [...REPO.worktrees, CREATED], spaces: [RELEASE] }] }))
+  await act(async () => created.resolve(CREATED))
+
+  expect(newSession).not.toHaveBeenCalled()
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(PROJECT_MOVED)
+  expect(chip(container).textContent).toStartWith("Release · ")
+  await start(container)
+  expect(newSession.mock.calls).toEqual([[CREATED.root, undefined, SELF_NODE, PLACEMENT, undefined, null]])
 })
 
 test("a changed source branch must be reviewed before creating a worktree", async () => {

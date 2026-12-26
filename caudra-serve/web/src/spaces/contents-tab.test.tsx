@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 
 import { buttonNamed, changeElsewhere, choose, click, menuOf, offeredBy, openSpaces, openTab, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
-import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
+import { GENERAL, SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
 import {
   belongsTo,
@@ -25,6 +25,7 @@ import {
   TRY_AGAIN,
 } from "@/spaces/text"
 import { NO_COMPUTERS } from "@/store/computers"
+import { testNodeId } from "@/test/ids"
 import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
 const READ_HERE = `${belongsTo("Caudra")} · read only`
@@ -107,6 +108,22 @@ test("what cannot be read alone is shared for use, without a choice or a warning
   expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "secret", item: TOKEN.item }], access: "use" })
 })
 
+test("no undo is offered for a topic or a saved secret, also not in a change with others", async () => {
+  const said = toastsSaid()
+  await openContents(holding([WEBSITE, IDEAS, TOKEN]))
+  await pick(TOKEN, SHARE_ITEM)
+  await choose(testId("space-item-into"), "Client")
+  await pause()
+  await click(saveButton())
+  await click(testId("space-add-start"))
+  await click(testId("space-add-way-share"))
+  await click(itemBox(IDEAS))
+  await click(itemBox(WEBSITE))
+  await pause()
+  await click(saveButton())
+  expect(said()).toEqual([[sharedItems(["NPM_TOKEN"], "Client"), false], [sharedItems(["ideas", "website"], "Release"), false]])
+})
+
 test("a space stops using what another shares with it", async () => {
   const said = toastsSaid()
   const hub = holding(ITEMS)
@@ -129,7 +146,8 @@ test("an item that is added elsewhere joins the contents", async () => {
 test.each<[string, Partial<SpaceItem>]>([
   [MOVE_ITEM, { home: CAUDRA }],
   [SHARE_ITEM, { shared: [] }],
-])("the dialog behind %j says when what it changes was changed elsewhere", async (action, same) => {
+  [SHARE_ITEM, { home: CAUDRA }],
+])("the dialog behind %j says when what it changes was changed elsewhere to %j", async (action, same) => {
   const hub = holding([CAUDRA_PROJECT])
   const { store } = await openContents(hub)
   await pick(CAUDRA_PROJECT, action)
@@ -201,6 +219,19 @@ test("several items are added in one change, and one that is read only leaves ou
   expect(said()).toEqual([[sharedItems(["website"], "Release"), true]])
 })
 
+test("an item that is moved elsewhere has to be ticked again", async () => {
+  const hub = holding([WEBSITE, BUILDER])
+  const { store } = await openContents(hub)
+  await click(testId("space-add-start"))
+  await click(itemBox(WEBSITE))
+  await click(itemBox(BUILDER))
+  hub.items = { revision: 13, items: [{ ...WEBSITE, home: CAUDRA }, BUILDER] }
+  await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
+  await pause()
+  expect([WEBSITE, BUILDER].map((item) => itemBox(item)?.getAttribute("aria-checked"))).toEqual(["false", "true"])
+  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "computer", item: "cmp_1" }], access: "home" })
+})
+
 test("what can be added stands by name, and two projects of one name in one space with their folders", async () => {
   const project = (item: string, name: string, home = CLIENT) => testItem("project", item, name, { home, detail: `~/${item}` })
   await openContents(holding([project("prj_1", "website"), project("prj_2", "website", CAUDRA), project("prj_3", "docs"), project("prj_4", "website")]))
@@ -225,6 +256,20 @@ test("a computer of a linked machine takes its name from there, and one that no 
   expect(hub.read).toContain(computersPath(gpu.id))
   await act(async () => store.setState({ computers: { [gpu.id]: { ...NO_COMPUTERS, listing: [{ id: "cmp_2", name: "trainer" } as Computer] } } }))
   expect(testIds("space-item").map(({ textContent }) => textContent)).toEqual(["trainergpu"])
+})
+
+test("a computer of a linked machine that no space got yet is in General, unless that machine has spaces of its own", async () => {
+  const listing = (id: string, name: string) => ({ ...NO_COMPUTERS, listing: [{ id, name } as Computer] })
+  const gpu = testMachine([], { spaces: { confirmed: TEST_SPACES.revision, blocked: null } })
+  const apart = testMachine([], { id: testNodeId("apart"), label: "apart", spaces: { confirmed: null, blocked: "apart has spaces of its own." } })
+  const hub = holding([WEBSITE])
+  const { store } = await openSpaces(hub, { space: GENERAL, tab: "contents" }, [gpu, apart])
+  await act(async () => store.setState({ computers: { [gpu.id]: listing("cmp_2", "trainer"), [apart.id]: listing("cmp_3", "builder") } }))
+  expect(testIds("space-item").map(({ textContent }) => textContent)).toEqual(["trainergpu"])
+  await pick(testItem("computer", "cmp_2", "trainer"), MOVE_ITEM)
+  await choose(testId("space-item-into"), "Client")
+  await pause()
+  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "computer", item: "cmp_2" }], access: "home" })
 })
 
 test.each<[string, SpaceItem[], string]>([

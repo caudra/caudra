@@ -10,7 +10,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { Textarea } from "#web/components/ui/textarea"
 import { SpaceLine } from "#web/spaces/space-line"
-import { matchingGroups, matches, matchingPatterns, MembershipEditor, placeOf, recipients, SELECT, validTopic, type Selection } from "./memberships"
+import { matchingGroups, matchingPatterns, MembershipEditor, namesOf, placeOf, reaches, recipients, SELECT, validTopic, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
 import { Directory, Recent, ROW, stateOf } from "./participants"
 import { SpaceNote, TOPIC_SPACE } from "./space-field"
@@ -19,18 +19,19 @@ function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
 }
 
-/** What each participant of the topic's own space takes of `topic`. */
-function subscriptions(data: Snapshot, topic: string) {
-  return recipients(data).filter(target => target.space === splitName(topic).space).map(target => {
-    const active = target.live?.topics.filter(p => matches(p, topic)) ?? []
-    const saved = target.agent?.revision?.definition.topics?.filter(p => matches(p, topic)) ?? []
+/** What each participant takes of `topic`, in its own space and in each it is shared with. */
+function subscriptions(data: Snapshot, topic: Topic) {
+  const spaces = namesOf(topic).map(name => splitName(name).space)
+  return recipients(data).filter(target => spaces.includes(target.space)).map(target => {
+    const active = target.live?.topics.filter(p => reaches(p, topic)) ?? []
+    const saved = target.agent?.revision?.definition.topics?.filter(p => reaches(p, topic)) ?? []
     return { target, active, saved, patterns: [...new Set([...active, ...saved])] }
   })
 }
 
 function ArchivePreview({ topic, data, go }: MessagingProps & { topic: Topic }) {
   const read = useReadNames()
-  const subscribers = subscriptions(data, topic.name).filter(s => s.patterns.length)
+  const subscribers = subscriptions(data, topic).filter(s => s.patterns.length)
   const groups = matchingGroups(data.groups, topic.name)
   return <section className="space-y-3 wrap-anywhere">
     <p>Archiving <strong>{read(topic.name)}</strong> blocks new posts and thread replies on every machine. History, subscriptions, accepted deliveries and queued work stay intact.</p>
@@ -110,13 +111,13 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
   const [adding, setAdding] = useState(false)
   const [query, setQuery] = useState("")
   const [checked, setChecked] = useState<string[]>([])
-  const scoped = subscriptions(data, topic.name).filter(({ target }) => !search.node || target.node === search.node)
+  const scoped = subscriptions(data, topic).filter(({ target }) => !search.node || target.node === search.node)
   const matches = scoped.filter(row => row.patterns.length)
   const rows = adding ? scoped.filter(({ target }) => `${target.name} ${target.machine} ${target.live?.handle ?? ""}`.toLowerCase().includes(query.trim().toLowerCase())) : matches
   const editable = rows.map(row => row.target).filter(t => t.live?.control || t.agent?.revision)
   const targets = editable.filter(t => checked.includes(t.id))
   const selectedPatterns = rows.filter(r => checked.includes(r.target.id)).flatMap(r => r.patterns)
-  const value = adding || selectedPatterns.includes(topic.name) ? topic.name : selectedPatterns[0]
+  const value = adding || selectedPatterns.some(p => !p.includes("*")) ? topic.name : selectedPatterns[0]
   return <section className="space-y-2 border-t pt-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-medium">Subscriptions · {matches.length}{search.node && " in scope"}</h3>
@@ -136,7 +137,7 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
           <input type="checkbox" disabled={!allowed} aria-label={`Select ${target.name} on ${target.machine}`} checked={checked.includes(target.id)} onChange={e => setChecked(e.target.checked ? [...checked, target.id] : checked.filter(id => id !== target.id))} />
           <div className="min-w-0 text-xs text-muted-foreground">
             <button className="text-left text-sm font-medium text-foreground hover:underline" onClick={() => go({ view: "participants", participant: target.id })}>{target.name}</button> · {read(placeOf(target))} · {stateOf(target, data)}
-            {patterns.map(pattern => <p key={pattern}>{pattern === topic.name ? "Exact" : `Wildcard ${splitName(pattern).name}`} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
+            {patterns.map(pattern => <p key={pattern}>{pattern.includes("*") ? `Wildcard ${splitName(pattern).name}` : "Exact"} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
             {!allowed && <p>Read-only · requires mail:control</p>}
           </div>
         </div>
@@ -181,7 +182,7 @@ export function Topics(props: MessagingProps) {
   const [query, setQuery] = useState("")
   const [edit, setEdit] = useState<CatalogEdit>()
   const [selection, setSelection] = useState<Selection>()
-  const selected = data.topics.find(t => t.name === search.topic)
+  const selected = data.topics.find(t => namesOf(t).some(name => name === search.topic))
   const shown = data.topics.filter(t => (!search.status || category(t).toLowerCase() === search.status) && `${read(t.name)} ${t.description}`.toLowerCase().includes(query.trim().toLowerCase()))
   return <>
     <Directory selected={search.topic} back={() => go({ topic: undefined })} detail={selected ?

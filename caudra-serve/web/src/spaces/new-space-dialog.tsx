@@ -9,7 +9,7 @@ import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed
 import { useSaidSaved } from "#web/spaces/saved"
 import type { Go } from "#web/spaces/search"
 import type { Limits, SpaceId, SpacesView } from "@/spaces/api"
-import { byName, itemKey } from "@/spaces/model"
+import { byName, tickOf } from "@/spaces/model"
 import type { Budget } from "@/spaces/refusal"
 import {
   COMPUTERS_ONLY,
@@ -75,7 +75,7 @@ export function NewSpaceDialog({ view, parent, close, go }: { view: SpacesView; 
       space: {
         name,
         parent: draft.parent,
-        projects: projects.filter((project) => draft.projects.includes(itemKey(project))).map(({ item }) => item),
+        projects: projects.filter((project) => draft.projects.includes(tickOf(project))).map(({ item }) => item),
         limits: { ...(draft.computersOnly ? inComputers : null), budget: draft.budget },
         preferences: draft.preferences,
       },

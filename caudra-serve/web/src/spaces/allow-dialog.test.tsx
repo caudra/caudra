@@ -6,7 +6,7 @@ import { buttonNamed, changeElsewhere, click, mount, saveButton, shows, testId, 
 import { SPACES_PATH, type Allowance, type LimitEdit, type Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
 import { allowWords, BLOCKS_THE_TOOL, blockWords, CANCEL, FOR_EVERY_SESSION, removesEntry, SHELL_GETS_AROUND, SPACE_CHANGED, type ItemWords } from "@/spaces/text"
-import { CLIENT, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 afterEach(unmount)
 
@@ -70,4 +70,12 @@ test("the dialog says that the limits of its space changed, and nothing of anoth
   expect(shows("space-changed")).toBe(false)
   await changeElsewhere(hub, store, withSpace(hub.view, RELEASE, { limits: { effort: "low" } }))
   expect(testId("space-changed")?.textContent).toBe(SPACE_CHANGED)
+})
+
+test("a space that gave its name to another goes by its new one in the dialog, which says that it changed", async () => {
+  const hub = spacesHub()
+  const { store } = await ask(hub, { part: "tool", item: "browser:open" })
+  const renamed = withSpace(TEST_SPACES, RELEASE, { name: "Launch", path: "Caudra/Launch" })
+  await changeElsewhere(hub, store, { ...renamed, spaces: [...renamed.spaces, testSpace(NEW_SPACE, "Release", { parent: CAUDRA, path: "Caudra/Release", depth: 2 })] })
+  expect([testId("space-allow")?.querySelector("h2")?.textContent, shows("space-changed")]).toEqual(["Allow browser:open in Caudra/Launch?", true])
 })

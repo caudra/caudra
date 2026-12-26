@@ -2,7 +2,7 @@ import { useState } from "react"
 
 import { GENERAL, type SpaceId } from "@/spaces/api"
 import { bareMemberships, scopedName, splitName } from "@/spaces/names"
-import type { Participant, Snapshot, WorkGroup } from "@/store/messaging"
+import type { Participant, Snapshot, Topic, WorkGroup } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -59,6 +59,13 @@ export function matches(pattern: string, topic: string) {
   if (segments.at(-1) === "**" ? parts.length < segments.length : parts.length !== segments.length) return false
   return segments.every((part, i) => part === "*" || part === "**" || part === parts[i])
 }
+
+/** Every name a subscription can have for `topic`: its own, and the ones in the spaces it is shared with. */
+export const namesOf = ({ name, also = [] }: Pick<Topic, "name" | "also">) => [name, ...also]
+
+/** Whether a subscription to `pattern` gets the posts on `topic`. The patterns of a group take only topics of its own space,
+ * so `matches` is enough for them. */
+export const reaches = (pattern: string, topic: Pick<Topic, "name" | "also">) => namesOf(topic).some(name => matches(pattern, name))
 
 /** A pattern of `group`, which the hub lists by its bare name, by `scopedName`. */
 export const patternOf = (group: Pick<WorkGroup, "name">, pattern: string) => scopedName(splitName(group.name).space, pattern)
@@ -128,18 +135,18 @@ function Coverage({ data, current, next, change }: {
   const groups = next?.groups ?? current.groups ?? []
   const group = action === "join" || action === "leave"
   const patterns = values(change)
-  const topics = new Set(data.topics.map(t => t.name).filter(name => group || patterns.some(pattern => matches(pattern, name))))
-  if (!group) for (const pattern of patterns) if (!pattern.includes("*")) topics.add(pattern)
+  const topics: Pick<Topic, "name" | "also">[] = data.topics.filter(topic => group || patterns.some(pattern => reaches(pattern, topic)))
+  if (!group) for (const name of patterns) if (!name.includes("*") && !topics.some(topic => reaches(name, topic))) topics.push({ name })
   const changed: string[] = []
   const covered: string[] = []
-  if (!group) for (const name of topics) {
-    const was = before.some(p => matches(p, name))
-    const now = after.filter(p => matches(p, name))
-    if (was !== !!now.length) changed.push(name)
-    else if (was) covered.push(`${name} via ${now.filter(p => before.includes(p)).join(", ")}`)
+  if (!group) for (const topic of topics) {
+    const was = before.some(p => reaches(p, topic))
+    const now = after.filter(p => reaches(p, topic))
+    if (was !== !!now.length) changed.push(topic.name)
+    else if (was) covered.push(`${topic.name} via ${now.filter(p => before.includes(p)).join(", ")}`)
   }
   const overlap = data.groups.filter(g => groups.includes(g.name) && (!group || g.name === value) &&
-    [...topics].some(name => after.some(p => matches(p, name)) && matchingPatterns(g, name).length))
+    topics.some(topic => after.some(p => reaches(p, topic)) && matchingPatterns(g, topic.name).length))
   return <>
     {changed.length > 0 && <p>{action === "unsubscribe" ? "Loses" : "Adds"} coverage: {read(changed.join(", "))}</p>}
     {covered.length > 0 && <p>Still covered: {read(covered.join("; "))}</p>}
@@ -223,7 +230,8 @@ export function MembershipEditor({ data, refresh, selection, close }: Pick<Messa
   const change = { action, value }
   const group = action === "join" || action === "leave"
   const patterns = targets.flatMap(t => [t.live, t.agent?.revision?.definition].flatMap(m => m?.topics ?? []))
-  const known = group ? data.groups.map(g => g.name) : [...patterns, ...data.topics.map(t => t.name)]
+  const known = group ? data.groups.map(g => g.name) : [...patterns, ...data.topics.flatMap(namesOf)]
+  const topic = data.topics.find(t => t.name === selection.topic)
   const choices = [...new Set(known.map(splitName).filter(({ space }) => targets.some(t => t.space === space)).map(({ name }) => name))]
   const valid = group || action === "broadcasts" ? !!value : values(change).every(pattern => validTopic(pattern, true))
   const plans = targets.map(t => plan(t, change, applyLive))
@@ -268,7 +276,7 @@ export function MembershipEditor({ data, refresh, selection, close }: Pick<Messa
               <option value="true">On</option><option value="false">Off</option>
             </select> : selection.topic ? <select aria-label="Topic pattern" className={SELECT} value={value} onChange={e => setInput(e.target.value)}>
               <option value={selection.topic}>{read(selection.topic)}</option>
-              {action === "unsubscribe" && [...new Set(patterns)].filter(p => p !== selection.topic && matches(p, selection.topic!)).map(p => <option key={p} value={p}>{read(p)}</option>)}
+              {action === "unsubscribe" && topic && [...new Set(patterns)].filter(p => p.includes("*") && reaches(p, topic)).map(p => <option key={p} value={p}>{read(p)}</option>)}
             </select> : <>
               <Input className="min-w-32 flex-1" list="membership-options" aria-label={group ? "Group" : "Topic pattern"} placeholder={group ? "Group name" : "ci.failures, release.**"} value={input} onChange={e => setInput(e.target.value)} />
               <datalist id="membership-options">{choices.map(v => <option key={v} value={v} />)}</datalist>
