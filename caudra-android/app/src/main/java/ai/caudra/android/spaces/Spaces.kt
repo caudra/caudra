@@ -118,6 +118,9 @@ internal fun plainDollars(usd: Double): String = usd.toBigDecimal().stripTrailin
 internal fun dollarsIn(text: String): Double? = text.trim().toDoubleOrNull()?.takeIf(Double::isFinite)
 internal fun tokensIn(text: String): Long? = text.filterNot { it == ',' || it.isWhitespace() }.toLongOrNull()
 
+/** What the amounts in the raise dialog are typed for. They are forgotten once it changes, because $100 a month is not $100 a day. */
+internal fun typedFor(space: Space): Pair<Budget?, Period> = space.budget to space.spent.per
+
 /** Whether a raise may put `new` in the place of `now`. An amount the budget does not have stays out of it. */
 private fun <T : Comparable<T>> fits(now: T?, spent: T, new: T?) = if (now == null) new == null else new != null && new >= now && new > spent
 

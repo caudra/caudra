@@ -130,8 +130,8 @@ private fun PauseDialog(spaces: SpacesModel, tree: SpaceTree, space: Space, clos
 /** Asks for a higher amount in place of each one the budget has. A field nobody typed in follows the budget as it is now. */
 @Composable
 private fun RaiseDialog(spaces: SpacesModel, tree: SpaceTree, space: Space, close: () -> Unit) {
-    var typedDollars by remember { mutableStateOf<String?>(null) }
-    var typedTokens by remember { mutableStateOf<String?>(null) }
+    var typedDollars by remember(typedFor(space)) { mutableStateOf<String?>(null) }
+    var typedTokens by remember(typedFor(space)) { mutableStateOf<String?>(null) }
     val dollars = space.budget?.usd?.let { typedDollars ?: plainDollars(it) }
     val tokens = space.budget?.tokens?.let { typedTokens ?: count(it) }
     val raised = Budget(dollars?.let(::dollarsIn), tokens?.let(::tokensIn))
