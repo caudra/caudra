@@ -487,7 +487,7 @@ test("a node that hands the hub management is listed as managed without listing 
 })
 
 test("a node tells how far it follows the spaces", async () => {
-  const blocked = "Update Caudra on build box to open sessions there."
+  const blocked = "Update Caudra on build box so that agents can work there."
   const { tell, listed } = await presenceStore([{ ...LINKED, spaces: { confirmed: null, blocked } }])
   expect(listed()?.spaces?.blocked).toBe(blocked)
 

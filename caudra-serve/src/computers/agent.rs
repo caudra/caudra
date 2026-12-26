@@ -15,10 +15,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
     AGENT_PATH, AgentCall, AgentReply, AgentRequest, ComputerReview, DEFAULT_EXEC_TIMEOUT_SECS,
-    DEFAULT_READ_BYTES, DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
-    MAX_READ_BYTES, MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PrivateKind,
-    PrivateLaunch, ReadReply, SinceReply, USER_HOLDS_FIELD, UpdatePlanReply, UpdateSkipReply,
-    UpdateTargetReply,
+    DEFAULT_READ_BYTES, DescribeReply, ExecReply, MAX_CALL_BYTES, MAX_EXEC_TIMEOUT_SECS,
+    MAX_FILE_BYTES, MAX_READ_BYTES, MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
+    PrivateKind, PrivateLaunch, ReadReply, SinceReply, USER_HOLDS_FIELD, UpdatePlanReply,
+    UpdateSkipReply, UpdateTargetReply,
 };
 use caudra_computer::backend::{
     BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec, Size,
@@ -68,9 +68,6 @@ const UPDATE_WAIT: Duration = Duration::from_secs(8 * 60);
 const EXEC_GRACE: Duration = Duration::from_secs(5);
 /// How long a caller waits for an answer: longer than the longest command.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(MAX_EXEC_TIMEOUT_SECS + 60);
-/// The largest call is an upload of the largest file in base64; the rest fits in the headroom.
-const AGENT_BODY_LIMIT: usize = MAX_FILE_BYTES.div_ceil(3) * 4 + AGENT_CALL_HEADROOM;
-const AGENT_CALL_HEADROOM: usize = 64 * 1024;
 /// The most bytes a UTF-8 character continues for after its first.
 const MAX_CONTINUATION_BYTES: usize = 3;
 const NEWLINE: u8 = b'\n';
@@ -109,7 +106,7 @@ const KILL_BUDGET: Duration = Duration::from_secs(10);
 pub(crate) fn command_line_routes() -> Router<Arc<NodeState>> {
     Router::new().route(
         AGENT_PATH,
-        post(agent).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)),
+        post(agent).layer(DefaultBodyLimit::max(MAX_CALL_BYTES)),
     )
 }
 

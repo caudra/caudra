@@ -7,7 +7,7 @@ import { CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, saves, spacesHub, TEST_SPA
 
 const UNPROCESSABLE = 422
 const NAME_TAKEN = "There is already a space named Website."
-const GPU_STOPS = "Update Caudra on gpu to open sessions there. Its version does not know spaces and limits."
+const GPU_STOPS = "Update Caudra on gpu so that agents can work there. Its version does not know spaces and limits."
 const IN_COMPUTERS = { tools: { except: ["shell"] }, mcp_servers: { only: ["github"] } }
 const WEBSITE = testItem("project", "prj_1", "website")
 

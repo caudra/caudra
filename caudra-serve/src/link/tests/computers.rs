@@ -365,6 +365,17 @@ fn agent(linked: &Linked, via: Via, request: AgentRequest) -> Result<Value, Stri
     reply.into()
 }
 
+/// What the node answers `request` of the user at the hub's command line.
+fn user(linked: &Linked, request: AgentRequest) -> Result<Value, String> {
+    let secret = linked.rig.hub.server.secret().expose();
+    let call = AgentCall {
+        user: true,
+        session: None,
+        ..call(request)
+    };
+    replied(&posted_as(linked, secret, &call)).into()
+}
+
 fn node_state(linked: &Linked) -> StateDir {
     StateDir::from_path(linked.node.root().to_owned())
 }
@@ -447,6 +458,37 @@ fn linked_call_keeps_space() {
     let made = create_in(&linked, space).unwrap();
     let store = ComputerStore::open(&node_state(&linked)).unwrap();
     assert_eq!(store.space(id_of(&made)).unwrap(), space);
+}
+
+/// The hub gives a space every computer the user names, also one of a machine that does not apply
+/// the spaces of the hub. No agent of the hub reaches that machine's computers then, only the user.
+#[test_case(false; "that_nobody_manages")]
+#[test_case(true; "with_spaces_of_its_own")]
+fn an_agent_of_general_finds_no_computer_of_a_space_on_a_machine(own_spaces: bool) {
+    let (node, _) = computing_node();
+    let linked = if own_spaces {
+        space_in(&StateDir::from_path(node.root().to_owned()));
+        managed(node.with_store())
+    } else {
+        Linked::start_with(node)
+    };
+    let made = created(&linked);
+    let id = made[ID_FIELD].as_str().unwrap();
+    database(linked.rig.hub.state_dir.persistent_path())
+        .spaces()
+        .set_home(ItemKind::Computer, id, hub_space(&linked), OWNER)
+        .unwrap();
+    let get = || AgentRequest::Get {
+        name: NAME.to_owned(),
+    };
+
+    let found = [Via::Session, Via::CommandLine].map(|via| agent(&linked, via, get()));
+    let by_user = user(&linked, get()).unwrap();
+
+    let node = linked.rig.node(&linked.id).unwrap();
+    let blocked = node["spaces"]["blocked"].as_str().unwrap();
+    assert_eq!(found, [Err(blocked.to_owned()), Err(blocked.to_owned())]);
+    assert_eq!(by_user[ID_FIELD], id);
 }
 
 /// Creates computer [`NAME`] on the machine for an agent of the hub that works in `space`.
@@ -838,7 +880,7 @@ fn a_machine_that_cannot_enforce_is_skipped(unfit: Unfit) {
         Unfit::Source | Unfit::Target => {
             hub_space(&linked);
             format!(
-                "Update Caudra on {label} to open sessions there. Its version does not know spaces and limits."
+                "Update Caudra on {label} so that agents can work there. Its version does not know spaces and limits."
             )
         }
         Unfit::OwnSpace => {
@@ -1451,19 +1493,7 @@ fn a_linked_node_keeps_drafts_private_and_refuses_a_stale_seal() {
 #[test]
 fn a_linked_user_can_keep_a_disposable_but_a_session_cannot_change_its_firewall() {
     let (linked, _service) = computing();
-    let user = |request| -> Result<Value, String> {
-        let call = AgentCall {
-            user: true,
-            session: None,
-            ..call(request)
-        };
-        replied(&posted_as(
-            &linked,
-            linked.rig.hub.server.secret().expose(),
-            &call,
-        ))
-        .into()
-    };
+    let user = |request| user(&linked, request);
     let images = user(AgentRequest::Images).unwrap();
     let base = images
         .as_array()

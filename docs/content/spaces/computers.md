@@ -13,6 +13,7 @@ A computer belongs to one space, together with its terminals, screenshots and do
 - A computer that you create belongs to `General`. `caudra space move computer devbox Acme` moves it to `Acme`.
 - A clone belongs to the space of the computer it was made from, and is shared with nobody.
 - A computer that [moves to another machine](/docs/computers/#move-and-copy-computers) keeps its space and the spaces it is shared with. A copy on another machine belongs to the space of the original, and is shared with nobody.
+- Once you use spaces, limits or pauses, agents on the hub can use the computers of a linked machine only if the machine [applies the hub's spaces](/docs/spaces/#spaces-on-linked-machines). You can always use them.
 
 Agents of a space you share a computer with can use it like one of their own. If you share it for reading, they can see its screen and read its files and terminals. They cannot run commands in it or change it.
 

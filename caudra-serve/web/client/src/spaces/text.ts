@@ -22,7 +22,7 @@ export const WHO_THIS_AFFECTS = "Who this affects"
 export const NOTHING_USED = "No open session has used anything this blocks."
 export const HOLDS_FOR_OPEN = "This also holds for the sessions that are open now."
 export const LINKED_SESSIONS = "Sessions on linked machines follow the same limits and are not listed here."
-export const MACHINES_STOP = "Once you use spaces, these machines open no more sessions:"
+export const MACHINES_STOP = "Once you use spaces, these machines open no more sessions, and agents on this hub cannot use their computers:"
 export const andMore = (count: number) => `and ${count} more`
 
 export const SPACES = "Spaces"

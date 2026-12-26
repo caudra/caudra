@@ -1,7 +1,7 @@
 //! Which linked machines may hold sessions while the hub's spaces are in use:
 //! only those that apply the spaces, as each says on its `projects` channel.
-//! What opens a session on a machine asks its [`MachineGate`], and so does
-//! mail for a conversation that is open there.
+//! What opens a session on a machine asks its [`MachineGate`], and so do mail
+//! for a conversation that is open there and an agent's call to a computer.
 
 use std::collections::BTreeSet;
 use std::mem;
@@ -109,10 +109,10 @@ impl TreeState {
                 format!("{node} has not applied your spaces and limits yet. Try again in a moment.")
             }
             Self::TooOld => format!(
-                "Update Caudra on {node} to open sessions there. Its version does not know spaces and limits."
+                "Update Caudra on {node} so that agents can work there. Its version does not know spaces and limits."
             ),
             Self::NotManaged => format!(
-                "Let this hub manage {node} to open sessions there. Spaces and limits apply only on machines that this hub manages."
+                "Let this hub manage {node} so that agents can work there. Spaces and limits apply only on machines that this hub manages."
             ),
             Self::OwnSpaces => format!(
                 "{node} has spaces or limits of its own. To keep them, stop managing {node} from this hub. To use the spaces of this hub there, stop managing it, clear its own spaces and limits, then manage it again."

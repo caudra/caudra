@@ -24,7 +24,7 @@ A [`caudra node`](/docs/serve/nodes/) on a supported Mac or Linux machine runs c
 
 Once a machine is linked, the **Computers** page lists each machine's computers under its name, and **New computer** asks which machine to use when more than one has its kernel. When a machine goes offline, the page keeps its last list, marked **Offline**, and offers no actions on it until the machine links again. A computer's details page on that machine shows what it was created with, as last listed, and nothing more.
 
-A session on the server reaches a linked machine's computers when a `computer` call names the machine's id from the **Nodes** page in its `node` option. The session that asks keeps its own permission prompts and grants. A session on a `caudra node` reaches only that machine's computers. When `caudra serve` runs from the same state directory on that machine, the server runs its computers, and the node refuses the hub's computer calls.
+A session on the server reaches a linked machine's computers when a `computer` call names the machine's id from the **Nodes** page in its `node` option. While the hub uses spaces, limits or pauses, the machine must [apply them](/docs/spaces/#spaces-on-linked-machines). The session that asks keeps its own permission prompts and grants. A session on a `caudra node` reaches only that machine's computers. When `caudra serve` runs from the same state directory on that machine, the server runs its computers, and the node refuses the hub's computer calls.
 
 ## Create a computer
 

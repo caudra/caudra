@@ -100,7 +100,7 @@ test("a name the hub refuses is named in nodesError and changes nothing", async 
 })
 
 const APPLIED = { confirmed: 12, blocked: null }
-const BLOCKED = "Update Caudra on gpu to open sessions there."
+const BLOCKED = "Update Caudra on gpu so that agents can work there."
 
 test.each<[string, Partial<LinkedNode>, string | null]>([
   ["a machine that applies the spaces", { spaces: APPLIED }, null],

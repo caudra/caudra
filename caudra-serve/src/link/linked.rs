@@ -6,9 +6,11 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::Json;
+use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
+use caudra_agent::tools::native::computer::wire::{AGENT_PATH, AgentReply, MAX_CALL_BYTES};
 use caudra_link::identity::random_id;
 use caudra_link::{Acting, Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader};
 use caudra_storage::id::SessionId;
@@ -22,6 +24,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::sync::{oneshot, watch};
 use tokio::time;
@@ -171,8 +174,8 @@ impl Node for LinkedNode {
 
     /// Sends `request` on a channel that names whom the hub acts for, and
     /// tells the node in a header only the hub sets whether it came from a
-    /// page the hub served. Only a request that [`opens_session`] passes the
-    /// gate.
+    /// page the hub served. Only a request that [`opens_session`] and an
+    /// agent's call to a computer pass the gate.
     fn http(&self, mut request: Request) -> BoxFuture<'static, Response> {
         let caller = request.extensions_mut().remove::<Caller>();
         let principal = caller.as_ref().and_then(|caller| caller.principal.as_ref());
@@ -204,7 +207,9 @@ impl Node for LinkedNode {
         let lifetime = request.extensions_mut().remove::<Lifetime>();
         let link = self.link.clone();
         let policy = self.policy.clone();
-        let gate = if opens_session(request.uri().path()) {
+        let path = request.uri().path();
+        let calls_computer = path == AGENT_PATH;
+        let gate = if calls_computer || opens_session(path) {
             self.gate.clone()
         } else {
             MachineGate::default()
@@ -212,7 +217,13 @@ impl Node for LinkedNode {
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
             if let Err(blocked) = gate.ready().await {
-                return (StatusCode::FORBIDDEN, format!("{blocked}\n")).into_response();
+                if !calls_computer {
+                    return (StatusCode::FORBIDDEN, format!("{blocked}\n")).into_response();
+                }
+                let Some(from_user) = made_by_user(request).await else {
+                    return Json(AgentReply::Error(blocked)).into_response();
+                };
+                request = from_user;
             }
             match open(
                 &link.link,
@@ -241,6 +252,21 @@ fn opens_session(path: &str) -> bool {
         || TAKE_OVER_PATH
             .split_once(ID_PARAMETER)
             .is_some_and(|(before, after)| path.starts_with(before) && path.ends_with(after))
+}
+
+/// `call` to a computer, unless an agent makes it. The user reaches the
+/// computers of every machine.
+async fn made_by_user(call: Request) -> Option<Request> {
+    #[derive(Deserialize)]
+    struct Made {
+        #[serde(default)]
+        user: bool,
+    }
+    let (parts, body) = call.into_parts();
+    let body = to_bytes(body, MAX_CALL_BYTES).await.ok()?;
+    let made: Made = serde_json::from_slice(&body).ok()?;
+    made.user
+        .then(|| Request::from_parts(parts, Body::from(body)))
 }
 
 /// `response` once `policy` reached the revision the node says it depends

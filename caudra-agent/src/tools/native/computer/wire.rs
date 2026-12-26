@@ -22,6 +22,9 @@ const HUB_PROFILE_BINDING: &str = "hub_profile";
 pub const AGENT_PATH: &str = "/computers/agent";
 /// The largest file `write`, `upload` and `download` move.
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// The largest call is an upload of the largest file in base64; the rest fits in the headroom.
+pub const MAX_CALL_BYTES: usize = MAX_FILE_BYTES.div_ceil(3) * 4 + CALL_HEADROOM_BYTES;
+const CALL_HEADROOM_BYTES: usize = 64 * 1024;
 /// The bytes of a file one `read` answers when the call names no `length`.
 pub const DEFAULT_READ_BYTES: usize = 256 * 1024;
 /// The most one `read` answers: a page of control characters, each escaped to six bytes in JSON,

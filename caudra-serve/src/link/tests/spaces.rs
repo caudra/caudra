@@ -106,13 +106,13 @@ const TOO_OLD: Unfit = Unfit {
     known: false,
     managed: true,
     refused: None,
-    said: "Update Caudra on studio to open sessions there. Its version does not know spaces and limits.",
+    said: "Update Caudra on studio so that agents can work there. Its version does not know spaces and limits.",
 };
 const NOT_MANAGED: Unfit = Unfit {
     known: true,
     managed: false,
     refused: None,
-    said: "Let this hub manage studio to open sessions there. Spaces and limits apply only on machines that this hub manages.",
+    said: "Let this hub manage studio so that agents can work there. Spaces and limits apply only on machines that this hub manages.",
 };
 const OWN_SPACES: Unfit = Unfit {
     known: true,
