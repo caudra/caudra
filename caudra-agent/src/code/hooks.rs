@@ -1034,23 +1034,25 @@ mod tests {
         ) -> (ScriptReply, Option<PermissionRequest>) {
             let mut call = std::pin::pin!(self.call(ARM, vec![spec]));
             let Some(answer) = answer else {
-                let reply = call.await;
+                let asked = async { panic!("{NO_PROMPT_EXPECTED}: {:?}", self.prompt().await) };
+                let reply = future::race(call, asked).await;
                 assert!(!self.prompted(), "{NO_PROMPT_EXPECTED}");
                 return (reply, None);
             };
-            let request = loop {
-                let event = future::race(
-                    async { self.events.recv_async().await.unwrap().event },
-                    async { panic!("{PROMPT_EXPECTED}: {:?}", (&mut call).await) },
-                )
-                .await;
-                if let AgentEvent::PermissionRequest(request) = event {
-                    break request;
-                }
-            };
+            let unasked = async { panic!("{PROMPT_EXPECTED}: {:?}", (&mut call).await) };
+            let request = future::race(self.prompt(), unasked).await;
             meanwhile();
             assert!(self.permissions.answer(&request.id, answer));
-            (call.await, Some(*request))
+            (call.await, Some(request))
+        }
+
+        async fn prompt(&self) -> PermissionRequest {
+            loop {
+                let event = self.events.recv_async().await.unwrap().event;
+                if let AgentEvent::PermissionRequest(request) = event {
+                    return *request;
+                }
+            }
         }
 
         fn prompted(&self) -> bool {
