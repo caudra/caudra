@@ -99,13 +99,15 @@ private fun cents(usd: Double) = String.format(Locale.US, "$%,.2f", usd)
 private fun dollars(usd: Double) = cents(usd).removeSuffix(".00")
 internal fun count(tokens: Long) = String.format(Locale.US, "%,d", tokens)
 
+/** What `space` spent of its budget, or this month without one: in dollars or, if that is zero, in tokens. */
 internal fun spendText(space: Space): String {
     val (usd, tokens, per) = space.spent
     val amounts = listOfNotNull(
         space.budget?.usd?.let { "${cents(usd)} of ${dollars(it)}" },
         space.budget?.tokens?.let { "${count(tokens)} of ${count(it)} tokens" },
     )
-    return "${amounts.ifEmpty { listOf(cents(usd)) }.joinToString()} ${per.now}"
+    val spent = if (usd > 0 || tokens == 0L) cents(usd) else "${count(tokens)} tokens"
+    return "${amounts.ifEmpty { listOf(spent) }.joinToString()} ${per.now}"
 }
 
 internal fun pauseText(tree: SpaceTree, space: Space): String? =

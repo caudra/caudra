@@ -1,3 +1,4 @@
+import { formatTokens } from "@/chat/turn/facts"
 import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
@@ -296,13 +297,13 @@ export function spaceSummary({ limits, default_mode }: SpaceView, projects: stri
   return [listText(projects), default_mode && `starts in ${MODE_NAMES[default_mode]}`, limited.length > 0 && `limits ${limited.join(", ")}`].filter(Boolean).join(PLACE_SEPARATOR)
 }
 
-/** What a space spent of its budget, or this month without one. */
+/** What a space spent of its budget, or this month without one: in dollars or, if that is zero, in tokens. */
 export function spendText({ spent, limits: { budget } }: SpaceView): string {
-  const amounts = budget && [
-    budget.usd !== undefined && `${CENTS.format(spent.usd)} of ${dollars(budget.usd)}`,
-    budget.tokens !== undefined && `${countText(spent.tokens)} of ${countText(budget.tokens)} tokens`,
-  ]
-  return `${amounts ? amounts.filter(Boolean).join(", ") : CENTS.format(spent.usd)} ${PERIOD_NOW[spent.per]}`
+  const usd = CENTS.format(spent.usd)
+  const amounts = budget
+    ? [budget.usd !== undefined && `${usd} of ${dollars(budget.usd)}`, budget.tokens !== undefined && `${countText(spent.tokens)} of ${countText(budget.tokens)} tokens`]
+    : [spent.usd > 0 || spent.tokens === 0 ? usd : `${formatTokens(spent.tokens)} tokens`]
+  return `${amounts.filter(Boolean).join(", ")} ${PERIOD_NOW[spent.per]}`
 }
 
 /** What a change takes from an open session in the space at `path`, which a space still to be made does not have. */

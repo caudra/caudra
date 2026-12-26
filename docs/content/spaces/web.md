@@ -18,7 +18,7 @@ Each space stands below the one it is in, with `All spaces` at the top. Its row 
 | Part of the row | Meaning |
 | --- | --- |
 | Text below the name | The projects of the space, the [permission mode](/docs/spaces/#permission-mode-of-a-space) its sessions start in, and the limits it sets itself |
-| Amount | What the space and the spaces inside it spent of its [budget](/docs/spaces/limits/#set-a-budget). Without a budget, what they spent this month. |
+| Amount | What the space and the spaces inside it spent of its [budget](/docs/spaces/limits/#set-a-budget). Without a budget, what they spent this month in dollars or, if that is zero, in tokens. |
 | Bar | The spent share of the budget, amber from 80% on and red once the budget is spent |
 | `2 running`, `1 waiting` | Sessions that are working and sessions that wait for you, including those in the spaces inside |
 | `Paused` | You paused this space or one around it |

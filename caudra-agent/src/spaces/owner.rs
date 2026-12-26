@@ -958,19 +958,22 @@ pub struct Spent {
 
 impl Spent {
     /// Says it against the space's own `budget`, as in `$12.30 of $20 this
-    /// week`, or in dollars when it has none.
+    /// week`. Without one it is in dollars or, if that is zero, in tokens.
     pub fn of(&self, budget: Option<&Budget>) -> String {
         let spent = dollars(self.amount.micros);
+        let tokens = format_integer(self.amount.tokens);
         let amount = match budget {
+            None if self.amount.micros == 0 && self.amount.tokens > 0 => {
+                format!("{tokens} tokens")
+            }
             None => spent,
             Some(budget) => {
                 let usd = budget
                     .micros()
                     .map(|usd| format!("{spent} of {}", dollars(usd).trim_end_matches(NO_CENTS)));
-                let tokens = budget.tokens.map(|tokens| {
-                    let spent = format_integer(self.amount.tokens);
-                    format!("{spent} of {} tokens", format_integer(tokens))
-                });
+                let tokens = budget
+                    .tokens
+                    .map(|most| format!("{tokens} of {} tokens", format_integer(most)));
                 usd.into_iter().chain(tokens).collect::<Vec<_>>().join(", ")
             }
         };
@@ -2299,15 +2302,22 @@ mod tests {
         assert_eq!((exact.changes.len(), exact.more), (HISTORY_PAGE, false));
     }
 
-    #[test_case(None, "$12.30 this month" ; "without_one")]
-    #[test_case(Some(json!({"usd": 20, "per": "week"})), "$12.30 of $20 this week" ; "in_dollars")]
-    #[test_case(Some(json!({"usd": 1234.5, "per": "day"})), "$12.30 of $1,234.50 today" ; "with_cents")]
-    #[test_case(Some(json!({"tokens": 5_000_000, "per": "week"})), "1,830,000 of 5,000,000 tokens this week" ; "in_tokens")]
-    #[test_case(Some(json!({"usd": 20, "tokens": 5_000_000, "per": "month"})), "$12.30 of $20, 1,830,000 of 5,000,000 tokens this month" ; "in_both")]
-    fn spending_is_said_against_the_budget(budget: Option<Value>, expected: &str) {
+    #[test_case(12.299, 1_830_000, None, "$12.30 this month" ; "without_one")]
+    #[test_case(0.0, 1_830_000, None, "1,830,000 tokens this month" ; "without_one_or_a_price")]
+    #[test_case(0.0, 0, None, "$0.00 this month" ; "nothing")]
+    #[test_case(12.299, 0, Some(json!({"usd": 20, "per": "week"})), "$12.30 of $20 this week" ; "in_dollars")]
+    #[test_case(12.299, 0, Some(json!({"usd": 1234.5, "per": "day"})), "$12.30 of $1,234.50 today" ; "with_cents")]
+    #[test_case(0.0, 1_830_000, Some(json!({"tokens": 5_000_000, "per": "week"})), "1,830,000 of 5,000,000 tokens this week" ; "in_tokens")]
+    #[test_case(12.299, 1_830_000, Some(json!({"usd": 20, "tokens": 5_000_000, "per": "month"})), "$12.30 of $20, 1,830,000 of 5,000,000 tokens this month" ; "in_both")]
+    fn spending_is_said_against_the_budget(
+        usd: f64,
+        tokens: u64,
+        budget: Option<Value>,
+        expected: &str,
+    ) {
         let budget: Option<Budget> = budget.map(|budget| from_value(budget).unwrap());
         let spent = Spent {
-            amount: SpaceSpend::new(12.299, 1_830_000),
+            amount: SpaceSpend::new(usd, tokens),
             per: budget
                 .as_ref()
                 .map_or(BudgetPeriod::Month, |budget| budget.per),
