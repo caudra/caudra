@@ -118,7 +118,7 @@ const OWN_SPACES: Unfit = Unfit {
     known: true,
     managed: true,
     refused: Some(TreeRefusal::OwnSpaces),
-    said: "studio has spaces or limits of its own. To keep them, stop managing studio from this hub. To use the spaces of this hub there, stop managing it, clear its own spaces and limits, then manage it again.",
+    said: "studio has spaces, limits or a permission mode of its own. To keep them, stop managing studio from this hub. To use the spaces of this hub there, stop managing it, delete or reset them there, then manage it again.",
 };
 const FAILED: Unfit = Unfit {
     known: true,
@@ -1018,6 +1018,18 @@ async fn a_machine_linked_for_mail_alone_is_not_called_outdated() {
     until_linked(&restarted, &mail.key, 1).await;
 
     assert_eq!(restarted.blocked(&mail.key).as_deref(), Some(WAITING));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_process_linked_for_mail_alone_hides_no_outdated_one() {
+    let machine = Machine::linked(false, true).await;
+    machine.add_space(NAME);
+
+    let _mail = machine.process.relinked_for_mail(&machine.hub).await;
+    until_linked(&machine.hub, &machine.process.key, 2).await;
+
+    let blocked = machine.hub.blocked(&machine.process.key);
+    assert_eq!(blocked.as_deref(), Some(TOO_OLD.said));
 }
 
 /// The hub started just now and has not looked at its spaces yet.

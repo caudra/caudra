@@ -115,7 +115,7 @@ impl TreeState {
                 "Let this hub manage {node} so that agents can work there. Spaces and limits apply only on machines that this hub manages."
             ),
             Self::OwnSpaces => format!(
-                "{node} has spaces or limits of its own. To keep them, stop managing {node} from this hub. To use the spaces of this hub there, stop managing it, clear its own spaces and limits, then manage it again."
+                "{node} has spaces, limits or a permission mode of its own. To keep them, stop managing {node} from this hub. To use the spaces of this hub there, stop managing it, delete or reset them there, then manage it again."
             ),
             Self::Failed => format!(
                 "{node} could not apply the spaces and limits of this hub. It keeps the last ones it could read, and its log says why."
@@ -145,7 +145,8 @@ impl MachineSpaces {
     }
 
     /// Notes a link that carries no channels, over which a machine says only
-    /// whether its version knows spaces.
+    /// whether its version knows spaces. While another process of it serves
+    /// sessions, the version of that one counts.
     pub(super) fn introduced(&mut self, known: bool) {
         self.known |= known;
     }

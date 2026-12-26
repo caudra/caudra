@@ -1756,7 +1756,7 @@ impl LinkHub {
         if carries == Carries::Channels {
             node.management = management;
             node.spaces.relinked(knows_spaces);
-        } else {
+        } else if node.serving().next().is_none() {
             node.spaces.introduced(knows_spaces);
         }
         node.spaces.settle(node.management);
