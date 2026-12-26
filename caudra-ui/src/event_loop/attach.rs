@@ -987,6 +987,8 @@ mod tests {
     use crate::components::{Action, key};
     #[cfg(unix)]
     use crate::components::{ExitRequest, PlanHandoff, Status, test_model};
+    #[cfg(unix)]
+    use crate::event_loop::canonical_cwd;
     use crate::event_loop::config_reload::tests::tab_roots_only;
     #[cfg(unix)]
     use crate::event_loop::tests::{
@@ -1288,6 +1290,33 @@ mod tests {
                 panic!("another step landed");
             };
             assert_eq!(reserved.map(|held| held.len()), Ok(2));
+        });
+        hosted.stop();
+    }
+
+    /// The folder belongs to the space of the other tab.
+    #[cfg(unix)]
+    #[test]
+    fn a_tab_stays_where_it_is_when_its_host_refuses_the_folder() {
+        let hosted = Hosted::start();
+        let folder = TempDir::new().unwrap();
+        let destination = canonical_cwd(folder.path()).unwrap();
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &hosted.address());
+            let storage = event_loop.ctx.storage.clone();
+            let client = client_space(&storage, &destination);
+            let client = SpaceContext::enter(&storage, None, client).unwrap();
+            event_loop.sessions[0].app.permissions.enter(&client);
+            let process = event_loop.ctx.permissions.project_cwd();
+            for runtime in &mut event_loop.sessions {
+                runtime.app.state.session_mut().cwd = process.to_string_lossy().into_owned();
+            }
+
+            assert!(event_loop.change_working_directory_now(0, destination.clone()));
+
+            let folders = [0, 1]
+                .map(|index| PathBuf::from(&event_loop.sessions[index].app.state.session.cwd));
+            assert_eq!(folders, [destination, process]);
         });
         hosted.stop();
     }
