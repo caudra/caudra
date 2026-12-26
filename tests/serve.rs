@@ -11,12 +11,16 @@ extern crate dev_dylib;
 mod computer_sessions;
 #[path = "serve/session_holders.rs"]
 mod session_holders;
+#[cfg(caudra_computers)]
 #[path = "serve/space_hub.rs"]
 mod space_hub;
+#[cfg(caudra_computers)]
 #[path = "serve/space_limits.rs"]
 mod space_limits;
+#[cfg(caudra_computers)]
 #[path = "serve/space_machine.rs"]
 mod space_machine;
+#[cfg(caudra_computers)]
 #[path = "serve/spaces.rs"]
 mod spaces;
 

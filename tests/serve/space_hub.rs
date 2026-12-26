@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use super::computer_sessions::{FAKE_COMPUTERS_ENV, FAKE_ON};
-use super::session_holders::{Acp, chunk, completion, finish};
+use super::session_holders::{Acp, TURN, chunk, completion, finish};
 use super::{Browser, CONFIG_HOME, Home, NAMESPACE, Server};
 
 /// `OUTER` holds `OWNER`, which holds `INNER`. `SIBLING` lies beside `OUTER`.
@@ -42,6 +42,7 @@ pub(super) const REQUEST_TOKENS: u64 = PROMPT_TOKENS + ANSWER_TOKENS;
 const TOOL_CALLS: &str = "tool_calls";
 const STOP: &str = "stop";
 const CALL_PREFIX: &str = "call-";
+const CLOSE: u64 = 7;
 
 /// What happens when the model is asked next.
 pub(super) enum Step {
@@ -308,6 +309,31 @@ continual_learning = false
         let meta = json!({"caudra": {"model": model}});
         let session = acp.create_with(&self.folder(space), meta);
         (acp, session)
+    }
+}
+
+impl Acp<'_> {
+    pub(super) fn prompt(&mut self, session: &str, text: &str) -> Value {
+        let ended = self.turn(session, text);
+        assert!(ended["result"].is_object(), "{ended}");
+        ended["result"].clone()
+    }
+
+    /// Prompts the session and waits for how the turn ends, which may be an error.
+    pub(super) fn turn(&mut self, session: &str, text: &str) -> Value {
+        self.begin(session, text);
+        self.ended()
+    }
+
+    /// Waits for how the turn that began ends, which may be an error.
+    pub(super) fn ended(&mut self) -> Value {
+        self.until(|frame, _| frame["id"] == TURN)
+    }
+
+    /// Ends the session, so that whoever opens it next reads it from the disk.
+    pub(super) fn close(&mut self, session: &str) {
+        self.send(CLOSE, "session/close", json!({"sessionId": session}));
+        self.result(CLOSE);
     }
 }
 

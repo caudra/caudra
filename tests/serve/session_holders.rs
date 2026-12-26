@@ -35,11 +35,10 @@ const SELF_NODE: &str = "self";
 const ACP_PROTOCOL: &str = "caudra.acp";
 const INITIALIZE: u64 = 1;
 const OPEN: u64 = 2;
-const TURN: u64 = 3;
+pub(super) const TURN: u64 = 3;
 const LIST: u64 = 4;
 const OBSERVE: u64 = 5;
 const DELETE: u64 = 6;
-const CLOSE: u64 = 7;
 const SESSION_DELETE: &str = "session/delete";
 const HOLDERS: &str = "[serve]\nsession_holders = true";
 const PROMPT: &str = "Tell me when the server is back.";
@@ -315,12 +314,6 @@ impl<'a> Acp<'a> {
             .to_owned()
     }
 
-    /// Ends the session, so that whoever opens it next reads it from the disk.
-    pub(super) fn close(&mut self, session: &str) {
-        self.send(CLOSE, "session/close", json!({"sessionId": session}));
-        self.result(CLOSE);
-    }
-
     pub(super) fn load(&mut self, cwd: &Path, session: &str) -> Value {
         self.send(
             OPEN,
@@ -330,29 +323,12 @@ impl<'a> Acp<'a> {
         self.until(|frame, _| frame["id"] == OPEN)
     }
 
-    pub(super) fn prompt(&mut self, session: &str, text: &str) -> Value {
-        let ended = self.turn(session, text);
-        assert!(ended["result"].is_object(), "{ended}");
-        ended["result"].clone()
-    }
-
-    /// Prompts the session and waits for how the turn ends, which may be an error.
-    pub(super) fn turn(&mut self, session: &str, text: &str) -> Value {
-        self.begin(session, text);
-        self.ended()
-    }
-
     pub(super) fn begin(&mut self, session: &str, text: &str) {
         self.send(
             TURN,
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
         );
-    }
-
-    /// Waits for how the turn that began ends, which may be an error.
-    pub(super) fn ended(&mut self) -> Value {
-        self.until(|frame, _| frame["id"] == TURN)
     }
 
     fn delete(&mut self, session: &str) -> Value {
@@ -367,7 +343,7 @@ impl<'a> Acp<'a> {
             .expect("send ACP");
     }
 
-    fn result(&mut self, id: u64) -> Value {
+    pub(super) fn result(&mut self, id: u64) -> Value {
         let frame = self.until(|frame, _| frame["id"] == id);
         assert!(frame["result"].is_object(), "{frame}");
         frame["result"].clone()
