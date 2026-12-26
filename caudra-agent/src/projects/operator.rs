@@ -19,7 +19,7 @@ use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{Access, GENERAL, HUB_ACTOR, HubTree, ItemKind, SpaceError};
 
 use super::matching::evidence;
-use super::sync::{awaits_answer, merge_candidates};
+use super::sync::merge_candidates;
 use super::{
     BoundFolder, BoundFolders, Folder, ProjectsError, bound, keeper_home, open, project_kind,
     refused, sweep_registry,
@@ -196,10 +196,11 @@ pub(crate) fn move_to_space(
 /// Puts the tree that `hub` sent in place of this machine's own, and then runs
 /// `with` in the same transaction, so that a project it takes from the hub is
 /// in its space from the start. A project that changes its space takes its
-/// sessions and memory collections along, as in [`move_to_space`]. One that
-/// still [`awaits_answer`] moves alone, because the hub knows its id from
-/// elsewhere, and an agent there may have taken it from a marker. The secrets
-/// of a space that is gone follow once all of that is committed. A tree that is
+/// sessions and memory collections along, as in [`move_to_space`]. One that is
+/// not `synced` moves alone: `hub` has not answered for it yet, and may have its
+/// id from a marker that an agent there opened. A move that the user made there
+/// before the answer leaves the sessions here behind too. The secrets of a
+/// space that is gone follow once all of that is committed. A tree that is
 /// refused is refused before anything looks at the sessions. Blocks on storage
 /// and on git.
 pub fn install_tree<T, E>(
@@ -214,23 +215,23 @@ where
 {
     let spaces = database.spaces();
     let own = spaces.replaceable(hub, sent)?;
+    let registry = database.project_registry();
+    let aliases = registry.aliases()?.into_iter();
+    let merged: BTreeSet<_> = aliases.map(|(alias, _)| alias.to_string()).collect();
     let moves = sent.tree.items().any(|held| {
         held.kind == ItemKind::Project
             && held.access == Access::Home
             && own.home(held.kind, &held.item) != held.space
+            && !merged.contains(&held.item)
     });
     let sessions = if moves {
         by_folder(database, |_| true)?
     } else {
         SessionsByFolder::new()
     };
-    let registry = database.project_registry();
     let value = spaces.atomically(|spaces| {
         for (project, space) in spaces.install(hub, sent)? {
-            if registry
-                .get(project)?
-                .is_some_and(|known| awaits_answer(&known))
-            {
+            if registry.get(project)?.is_some_and(|known| !known.synced) {
                 continue;
             }
             let former = own.home(ItemKind::Project, &project.to_string());

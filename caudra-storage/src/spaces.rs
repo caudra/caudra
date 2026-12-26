@@ -182,14 +182,17 @@ const SELECT_ITEMS: &str = "SELECT kind, item, space, access FROM space_items";
 const SELECT_ITEM: &str =
     "SELECT kind, item, space, access FROM space_items WHERE kind = ?1 AND item = ?2";
 const DELETE_ITEM: &str = "DELETE FROM space_items WHERE kind = ?1 AND item = ?2";
-/// What the tree for a machine names: each computer, and each project the
-/// registry still has, whose home or shares ever changed, and each memory
-/// collection the machine has.
+/// What the tree for a machine names, and what it is now, for a project that
+/// became another one: each computer, and each project the registry still has,
+/// whose home or shares ever changed, and each memory collection the machine
+/// has.
 const SELECT_NAMED: &str = "
-    SELECT kind, item FROM (SELECT change ->> '$.kind' AS kind, change ->> '$.item' AS item
-                            FROM space_revisions WHERE change ->> '$.on' = 'item')
-    WHERE kind = 'computer' OR kind = 'project' AND item IN (SELECT id FROM projects)
-    UNION SELECT 'memory', collection FROM memory_sync_members WHERE node = ?1";
+    SELECT kind, item, coalesce(project_id, item) AS became
+    FROM (SELECT change ->> '$.kind' AS kind, change ->> '$.item' AS item
+          FROM space_revisions WHERE change ->> '$.on' = 'item')
+    LEFT JOIN project_aliases ON kind = 'project' AND alias = item
+    WHERE kind = 'computer' OR kind = 'project' AND became IN (SELECT id FROM projects)
+    UNION SELECT 'memory', collection, collection FROM memory_sync_members WHERE node = ?1";
 /// Each memory collection with targets, once for every project it shows in that
 /// is still here.
 const SELECT_SHOWN: &str = "
@@ -1431,43 +1434,41 @@ impl Spaces<'_> {
     }
 
     /// The sessions and the memory collections that came from `from` to `to`
-    /// along with `project`.
+    /// along with `project` the last time it did.
     fn came_with(
         &self,
         project: &str,
         from: SpaceId,
         to: SpaceId,
     ) -> Result<(BTreeSet<SessionId>, BTreeSet<String>), SpaceError> {
-        let (mut sessions, mut collections) = (BTreeSet::new(), BTreeSet::new());
         let history = self.history(Some(to), None, EVERY_EDIT)?;
-        for edit in history.chunk_by(|newer, older| newer.batch == older.batch) {
-            let moved = |wanted| {
-                edit.iter().filter_map(move |made| match &made.change {
-                    Change::Item {
-                        kind,
-                        item,
-                        before,
-                        after,
-                    } if *kind == wanted && (home_in(before), home_in(after)) == (from, to) => {
-                        Some(item)
-                    }
-                    _ => None,
-                })
-            };
-            if !moved(ItemKind::Project).any(|item| item == project) {
-                continue;
+        let moved = |made: &Revision, wanted| match &made.change {
+            Change::Item {
+                kind,
+                item,
+                before,
+                after,
+            } if *kind == wanted && (home_in(before), home_in(after)) == (from, to) => {
+                Some(item.clone())
             }
-            collections.extend(moved(ItemKind::Memory).cloned());
-            for made in edit {
-                if let Change::Sessions {
+            _ => None,
+        };
+        let brought = |edit: &&[Revision]| {
+            edit.iter()
+                .any(|made| moved(made, ItemKind::Project).as_deref() == Some(project))
+        };
+        let newest = history
+            .chunk_by(|newer, older| newer.batch == older.batch)
+            .find(brought);
+        let (mut sessions, mut collections) = (BTreeSet::new(), BTreeSet::new());
+        for made in newest.into_iter().flatten() {
+            match &made.change {
+                Change::Sessions {
                     sessions: along,
                     before,
                     after,
-                } = &made.change
-                    && (*before, *after) == (Some(from), to)
-                {
-                    sessions.extend(along);
-                }
+                } if (*before, *after) == (Some(from), to) => sessions.extend(along),
+                _ => collections.extend(moved(made, ItemKind::Memory)),
             }
         }
         Ok((sessions, collections))
@@ -1767,10 +1768,10 @@ impl Spaces<'_> {
         let mut items = BTreeMap::new();
         while let Some(row) = named.next()? {
             let kind = parse_column(row, 0, ITEM_KIND_FIELD)?;
-            let item: String = row.get(1)?;
-            let mut holders = tree.accesses(kind, &item).cloned().unwrap_or_default();
-            holders.insert(tree.home(kind, &item), Access::Home);
-            items.insert((kind, item), holders);
+            let became: String = row.get(2)?;
+            let mut holders = tree.accesses(kind, &became).cloned().unwrap_or_default();
+            holders.insert(tree.home(kind, &became), Access::Home);
+            items.insert((kind, row.get(1)?), holders);
         }
         tree.items = items;
         Ok(HubTree { tree, gone })
@@ -1808,7 +1809,9 @@ impl Spaces<'_> {
 
     /// Puts the tree `hub` sent in place of this machine's own, and returns
     /// each project that moved with the space it is in now. A tree that is
-    /// refused changes nothing, and neither does the same one again.
+    /// refused changes nothing, and neither does the same one again. From a hub
+    /// that did not manage this machine until now, it leaves no project
+    /// `synced`, because that hub has not answered for any.
     pub fn install(
         &self,
         hub: &str,
@@ -1826,6 +1829,7 @@ impl Spaces<'_> {
                     managing: true,
                 };
                 record(connection, ALL_SPACES, HUB_ACTOR, &change)?;
+                connection.execute("UPDATE projects SET synced = 0", [])?;
             }
 
             let unversioned = |space: &Space| Space {
@@ -2614,6 +2618,19 @@ pub(crate) fn place(
     })?)
 }
 
+/// Records again whom `item` belongs to and is shared with, so that the tree
+/// for a machine names it.
+pub(crate) fn affirm(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    actor: &str,
+) -> Result<(), SessionError> {
+    let rows = item_rows(connection, kind, item)?;
+    let home = home_in(&rows);
+    replace_item(connection, kind, item, home, actor, rows.clone(), rows)
+}
+
 /// Forgets `item`, which `actor` removed.
 pub(crate) fn forget(
     connection: &Connection,
@@ -2621,12 +2638,22 @@ pub(crate) fn forget(
     item: &str,
     actor: &str,
 ) -> Result<(), SessionError> {
-    let rows = item_rows(connection, kind, item)?;
-    if rows.is_empty() {
+    if item_rows(connection, kind, item)?.is_empty() {
         return Ok(());
     }
+    retire(connection, kind, item, actor)
+}
+
+/// Forgets `item` like [`forget`], and records where it was also when that is
+/// General, for [`last_home`].
+pub(crate) fn retire(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    actor: &str,
+) -> Result<(), SessionError> {
+    let before = with_home(kind, item, item_rows(connection, kind, item)?);
     connection.execute(DELETE_ITEM, params![kind.as_str(), item])?;
-    let before = with_home(kind, item, rows);
     let home = home_in(&before);
     let change = Change::Item {
         kind,
@@ -2664,6 +2691,32 @@ pub(crate) fn home(
     item: &str,
 ) -> Result<SpaceId, SessionError> {
     Ok(tree(connection)?.home(kind, item))
+}
+
+/// The space `item` was in when its home or shares changed last, or it was
+/// removed, or the one that took over from that. `None` if none of that ever
+/// happened.
+pub(crate) fn last_home(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+) -> Result<Option<SpaceId>, SessionError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT change FROM space_revisions
+         WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = ?1
+             AND change ->> '$.item' = ?2
+         ORDER BY revision DESC LIMIT 1",
+    )?;
+    let mut rows = statement.query(params![kind.as_str(), item])?;
+    let Some(Change::Item { before, after, .. }) = rows
+        .next()?
+        .map(|row| json(row, 0, CHANGE_FIELD))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let newest = if after.is_empty() { before } else { after };
+    resolve(connection, home_in(&newest))
 }
 
 pub(crate) fn session_space(
@@ -2759,7 +2812,8 @@ fn resolve_all(
 }
 
 /// Gives each thing `sent` names the home and the shares it has on `hub`, and
-/// returns the projects that moved.
+/// returns the projects that moved. One that became another project here is
+/// left out.
 fn take_items(
     connection: &Connection,
     hub: &str,
@@ -2767,6 +2821,7 @@ fn take_items(
 ) -> Result<Vec<(ProjectId, SpaceId)>, SpaceError> {
     let own = tree(connection)?;
     let mut accepted = connection.prepare_cached(SELECT_ACCEPTED)?;
+    let mut merged = connection.prepare_cached("SELECT 1 FROM project_aliases WHERE alias = ?1")?;
     let mut moved = Vec::new();
     for ((kind, item), holders) in &sent.items {
         for space in holders.keys() {
@@ -2774,6 +2829,7 @@ fn take_items(
         }
         let taken = match kind {
             ItemKind::Memory => accepted.exists(params![item, hub])?,
+            ItemKind::Project => !merged.exists([item])?,
             _ => kind.travels(),
         };
         if !taken {

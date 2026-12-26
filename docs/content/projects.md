@@ -83,7 +83,8 @@ Caudra writes the marker only on request. Commit it for other checkouts or sync 
 
 - Sessions in subfolders of a marked plain folder use its project.
 - The marker binds only when [`auto_bind`](#how-a-folder-binds) is on, you own the folder, and the project's root commits do not contradict the folder's. Otherwise Caudra only suggests the project. A marker binding is never confirmed.
-- On a node that a [hub](#hubs-and-nodes) manages, a project that the node first meets in a marker belongs to the space it has on the hub. If the hub does not know the project, it belongs to `General` until you move it.
+- On a node that a [hub](#hubs-and-nodes) manages, a project that the node first meets in a marker belongs to the space it has on the hub. If the hub does not know the project, it belongs to `General` until you move it. In a checkout inside a folder that you bound to a project of another space, Caudra then only suggests the project.
+- If a project that you deleted comes back through a marker, it belongs to the space it had before.
 - Caudra ignores a marker that does not hold exactly one `id`, with a warning.
 - `--marker` refuses to replace a marker that names another project. Add `--force` to replace it.
 
@@ -97,7 +98,7 @@ An unlinked machine assigns its own project IDs. Each node still identifies fold
 | No match | The project joins under its original ID. |
 | Multiple matches, a match in another space, or a matching repository you do not own | The project joins separately. Review the suggested merge on `Projects`. |
 
-A match in another space still counts if the node has the project in `General` and both repositories hold the same root commit.
+A match in another space still counts if the node has the project in `General` and both repositories hold the same root commit. When a folder joins a project of another space this way or through a marker, its notes and board cards go along. Its earlier sessions stay in `General`, and Caudra [asks you](#the-space-of-a-project) before it starts the next one there.
 
 The node sends project names, remotes, root commits, folder bindings, and full paths. `Projects` shows those paths. The hub returns only the projects and aliases the node needs, never another node's evidence. A node with spaces of its own tells its hub only about the projects in `General`. Once it takes the hub's spaces, the hub hears about the others at once.
 

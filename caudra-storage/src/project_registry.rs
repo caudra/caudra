@@ -475,13 +475,28 @@ impl ProjectRegistry<'_> {
         self.store(ADOPT_PROJECT, record)
     }
 
-    /// Makes `project`, which was just stored here, belong to `space`.
+    /// Makes `project`, which was just stored here, belong to `space`, or, if
+    /// it was here before, to the space it had then. Else whoever brings its id
+    /// back would move what is left of it to their own space.
     pub fn place(&self, project: ProjectId, space: SpaceId) -> Result<(), ProjectRegistryError> {
+        let project = project.to_string();
+        let held = spaces::last_home(self.connection, ItemKind::Project, &project)?;
         Ok(spaces::place(
             self.connection,
             ItemKind::Project,
+            &project,
+            held.unwrap_or(space),
+            SPACE_ACTOR,
+        )?)
+    }
+
+    /// Records again where `project` belongs, so that the tree for each machine
+    /// names it, also one that never left General.
+    pub fn affirm_home(&self, project: ProjectId) -> Result<(), ProjectRegistryError> {
+        Ok(spaces::affirm(
+            self.connection,
+            ItemKind::Project,
             &project.to_string(),
-            space,
             SPACE_ACTOR,
         )?)
     }
@@ -587,10 +602,12 @@ impl ProjectRegistry<'_> {
                 .prepare_cached(rewrite)?
                 .execute(params![id, None::<String>])?;
         }
-        let deleted = transaction.prepare_cached(DELETE_PROJECT)?.execute([&id])?;
-        spaces::forget(&transaction, ItemKind::Project, &id, SPACE_ACTOR)?;
+        let deleted = transaction.prepare_cached(DELETE_PROJECT)?.execute([&id])? > 0;
+        if deleted {
+            spaces::retire(&transaction, ItemKind::Project, &id, SPACE_ACTOR)?;
+        }
         transaction.commit()?;
-        Ok(deleted > 0)
+        Ok(deleted)
     }
 
     /// Marks the project as part of a hub's registry.
@@ -632,7 +649,7 @@ impl ProjectRegistry<'_> {
         if self.home(from)? != self.home(into)? {
             return Err(ProjectRegistryError::Apart { from, into });
         }
-        spaces::forget(
+        spaces::retire(
             &transaction,
             ItemKind::Project,
             &from.to_string(),
@@ -1580,6 +1597,43 @@ mod tests {
         let ([project, _], _) = apart(&database);
         assert!(database.project_registry().delete(project).unwrap());
         assert_eq!(database.spaces().tree().unwrap().items().count(), 0);
+    }
+
+    /// A checkout with its marker can bring it back in any space.
+    #[test]
+    fn a_project_that_comes_back_is_where_it_was() {
+        let (_temp, database) = open();
+        let ([held, in_general], space) = apart(&database);
+        let (registry, spaces) = (database.project_registry(), database.spaces());
+        let asked = NewSpace {
+            name: OTHER_NAME.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let asked = spaces.create(asked, SPACE_ACTOR).unwrap().id;
+        let create = || registry.create(NAME, ProjectKind::Git, LOCAL_NODE, false);
+        let [merged, new] = [create(), create()].map(|project| project.unwrap().id);
+        let known = |project| registry.get(project).unwrap().unwrap();
+        let [held, in_general, merged, new] = [held, in_general, merged, new].map(known);
+        let back = |project: &ProjectRecord| {
+            registry.insert(project).unwrap();
+            registry.place(project.id, asked).unwrap();
+            home_of(&database, project.id)
+        };
+
+        registry.merge(merged.id, in_general.id).unwrap();
+        for project in [&held, &in_general] {
+            assert!(registry.delete(project.id).unwrap());
+        }
+        assert_eq!(
+            [&held, &in_general, &merged, &new].map(back),
+            [space, GENERAL, GENERAL, asked]
+        );
+
+        registry.delete(held.id).unwrap();
+        spaces.delete(space, GENERAL, SPACE_ACTOR).unwrap();
+        assert_eq!(back(&held), GENERAL);
     }
 
     #[test]

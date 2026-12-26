@@ -100,8 +100,8 @@ The separation covers what agents do through Caudra's own tools. A command in th
 A session works in the space of its folder's project. A folder without a project of its own belongs to the project folder around it that you bound, and otherwise to `General`.
 
 - `caudra --space Acme` picks a space for a folder that has no project, or whose project is shared with that space.
-- A repository that is new to Caudra becomes a project of the space where a session first opens it. `caudra --space Acme` puts it into `Acme`, and `caudra` alone into `General`. Inside a project folder that you bound, it joins the space of that project instead.
-- A folder that already has notes or board cards in `General` stays there.
+- A repository that is new to Caudra becomes a project of the space where a session first opens it. `caudra --space Acme` puts it into `Acme`, and `caudra` alone into `General`. Inside a project folder that you bound, it joins the space of that project instead. On a linked machine, a repository with a [project marker](/docs/projects/#the-project-marker) gets the space that its project has on the hub.
+- A folder that already has notes or board cards in `General` stays there, unless it [joins a project of the hub](/docs/projects/#hubs-and-nodes) when you link its machine.
 - When a folder matches a project of another space only by its remote or its marker, Caudra [asks you once](/docs/projects/#the-space-of-a-project) whether it belongs to that project. A headless run stops with an error instead.
 - Forks, subagents, sessions that agents start and fresh sessions that implement a plan stay in the space they came from.
 - `/cd` moves a session only into folders its space may use.
