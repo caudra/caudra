@@ -24,7 +24,7 @@ use smol::{Timer, future};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::native::{PROJECT, PROMPT, REPLY, queue, texts_until_reply};
+use super::native::{PROJECT, PROMPT, REPLY, in_general, queue, texts_until_reply};
 use super::{Client, Host, Reply, is_response, methods, update_kind, updates};
 use crate::activity::{ActivityChange, ActivitySink};
 use crate::claims::SESSION_CLOSED_METHOD;
@@ -40,9 +40,7 @@ use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
 use crate::prompt_queue::QUEUE_CHANGED;
 use crate::server::{ALREADY_OPEN, Open, TabParams};
 use crate::tabs::{Publication, TAB_SESSION, TabChannel, TabOpen};
-use crate::test_support::{
-    FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC, client_space, in_general,
-};
+use crate::test_support::{FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC, client_space};
 use crate::translate::META_NAMESPACE;
 use crate::turn::{DELIVERY_STEER, META_DELIVERY};
 

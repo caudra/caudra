@@ -42,7 +42,6 @@ use caudra_providers::{
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{SessionLease, StoredPlanTarget};
-use caudra_storage::spaces::GENERAL;
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -62,7 +61,7 @@ use crate::outbound::{
     AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState, TURN_STARTED_METHOD,
 };
 use crate::ownership::SessionOwnership;
-use crate::server::{Connection, ConnectionRole, Hosting, Incoming, Open, Server, SessionSlot};
+use crate::server::{Connection, ConnectionRole, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
 use crate::structured;
 use crate::translate::META_NAMESPACE;
@@ -599,14 +598,6 @@ pub(crate) fn state_dir() -> StateDir {
             .path()
             .to_path_buf(),
     )
-}
-
-/// Opens a new session of General in `cwd`.
-pub(crate) fn in_general(cwd: impl Into<PathBuf>) -> Open {
-    Open::New {
-        cwd: cwd.into(),
-        space: GENERAL,
-    }
 }
 
 /// The directory every test session that starts runs in.

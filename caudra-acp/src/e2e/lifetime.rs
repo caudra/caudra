@@ -23,7 +23,7 @@ use test_case::test_case;
 
 use super::joins::{Serving, host, join, joined_across_a_link, next_frame, publish, session_of};
 use super::methods::SESSION_CLOSE;
-use super::native::PROJECT;
+use super::native::{PROJECT, in_general};
 use super::{Client, Host};
 use crate::errors::NOT_SERVED;
 use crate::native::WireChannelFrame;
@@ -31,7 +31,7 @@ use crate::owner::{AttachedSession, NativeAttachment};
 use crate::server::{Open, SharedMcp, SharedMcpStart, TabMcp, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::MemoryLink;
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, in_general};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
 
 const MCP_SERVER: &str = "host";
 const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";

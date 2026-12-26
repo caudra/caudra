@@ -27,10 +27,10 @@ use caudra_workcell::WorkcellHost;
 use serde_json::json;
 use test_case::test_case;
 
-use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, texts_until_reply};
+use super::native::{PROJECT, PROMPT, REPLY, in_general, open_tab, queue, texts_until_reply};
 use super::{Host, Reply, isolated, params};
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
-use crate::test_support::{SELECTED_SPEC, TestProviderAccounts, in_general};
+use crate::test_support::{SELECTED_SPEC, TestProviderAccounts};
 use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
 const TAB_TURNS_PER_HOUR: u32 = 7;

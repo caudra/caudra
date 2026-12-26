@@ -918,6 +918,7 @@ mod tests {
         WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
     };
     use caudra_agent::peers::ReleaseWhen;
+    #[cfg(unix)]
     use caudra_agent::projects::client_space;
     #[cfg(unix)]
     use caudra_agent::session::control::{

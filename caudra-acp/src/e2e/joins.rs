@@ -42,7 +42,7 @@ use smol::{Task, Timer, future};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
+use super::native::{PROJECT, PROMPT, REPLY, in_general, open_tab, queue, said, texts_until_reply};
 use super::{Host, Reply, Script, params};
 use crate::AcpParams;
 use crate::errors::NOT_SERVED;
@@ -62,9 +62,7 @@ use crate::policy::{
 use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
-use crate::test_support::{
-    CLIENT_SPACE, FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC, client_space, in_general,
-};
+use crate::test_support::{CLIENT_SPACE, FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC, client_space};
 
 const BEFORE_SUBSCRIBING: usize = 8;
 const RACING: usize = 256;

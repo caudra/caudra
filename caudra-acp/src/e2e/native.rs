@@ -31,6 +31,7 @@ use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
+use caudra_storage::spaces::GENERAL;
 use serde_json::{Value, json};
 use smol::{Timer, future};
 use test_case::test_case;
@@ -46,7 +47,7 @@ use crate::owner::NativeAttachment;
 use crate::server::{
     ALREADY_OPEN, FOREIGN_LEASE, NO_TABS, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams,
 };
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, history_items, in_general};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, history_items};
 
 pub(super) const PROJECT: &str = "project";
 pub(super) const PROMPT: &str = "rename foo to bar";
@@ -347,6 +348,14 @@ fn listed(host: &Host, id: SessionId) -> bool {
     smol::block_on(host.host.sessions())
         .iter()
         .any(|open| open.id == id)
+}
+
+/// Opens a new session of General in `cwd`.
+pub(super) fn in_general(cwd: impl Into<PathBuf>) -> Open {
+    Open::New {
+        cwd: cwd.into(),
+        space: GENERAL,
+    }
 }
 
 /// What the host opens for a native client that opens `opened` for a tab asking `tab`.
