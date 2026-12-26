@@ -229,7 +229,7 @@ The button below the message box depends on where you opened the side question. 
 
 ### Approvals and questions
 
-In Ask mode, a tool that needs approval shows a card with what it would do: the command, the diff of a file edit or the whole content of a file write, the permission scopes each choice covers, any decision engine caution, and the tool's exact input. Below it is one button per choice, named as Caudra names it, such as allowing it once or rejecting it.
+In Ask mode, a tool that needs approval shows a card with what it would do: the command, the diff of a file edit or the whole content of a file write, the permission scopes each choice covers, any decision engine caution, and the tool's exact input. Below it is one button per choice, named as Caudra names it, such as allowing it once or rejecting it. Once you use [spaces](/docs/spaces/), another button [blocks the tool in the whole space](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt).
 
 Questions from the `question` tool and forms that an MCP server asks for show as a form with a field per answer: text, a number, a checkbox, or a choice of one or several. The form checks required fields and numbers before it sends.
 

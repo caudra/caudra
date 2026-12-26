@@ -52,6 +52,8 @@ The `Limits` tab lists every limit with the value this space sets. The lines bel
 
 Check names in the list, or type a name and press `Enter`. [Limits](/docs/spaces/limits/) explains what each one covers.
 
+You can also change a limit from a chat, by [allowing what a space blocked](/docs/spaces/limits/#allow-something-from-a-chat) or [blocking the tool of a permission prompt](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt).
+
 ### See who a change affects
 
 Before you save, the dialog lists the open sessions that lose something they have used, such as `Fix the login in Acme loses shell.` It knows this for tools, MCP servers and models. Other limits hold for open sessions too, but the dialog cannot say for which of them that matters.
